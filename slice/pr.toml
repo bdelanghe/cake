@@ -1,0 +1,16 @@
+[meta]
+base = "origin/main"
+
+[[slice]]
+id = "pr/crates"
+title = "crates"
+take = ["crates/**"]
+
+[[slice]]
+id = "pr/docs"
+title = "docs and site"
+take = ["docs/**", "site/**", "notes/**"]
+
+[fridge]
+why = "not yet cut"
+take = ["pr/**", "goldens/**", "examples/**", "scripts/**", "test-fixtures/**", "modules/**", "Cargo.lock", "flake.*", "justfile", "*.md", "*.toml", "*.json", ".*", ".**"]

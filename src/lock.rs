@@ -1,0 +1,99 @@
+//! `cake.lock`: what `cake ice` pins. A cake is iced when its plan resolves (every hunk in exactly
+//! one slice or the fridge), the slices then the fridge rebuild wip's tree, and the lock on disk matches.
+
+use std::path::Path;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::cut::Cut;
+use crate::resolve::resolve;
+use crate::tree;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    pub owner: String,
+    pub tree: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lock {
+    pub plan_sha256: String,
+    /// Commit ids the refs resolved to when the cake was iced.
+    pub base: String,
+    pub wip: String,
+    pub final_tree: String,
+    pub steps: Vec<Step>,
+}
+
+impl Lock {
+    pub fn to_toml(&self) -> String {
+        toml::to_string(self).expect("lock serializes")
+    }
+    pub fn parse(text: &str) -> Result<Lock> {
+        Ok(toml::from_str(text)?)
+    }
+}
+
+/// Ice the cake: `Ok(lock)` when iced; `Err(reasons)` (the crumbs and problems) when not.
+pub fn ice(
+    repo: &Path,
+    base: &str,
+    wip: &str,
+    plan_text: &str,
+    cut: &Cut,
+) -> Result<Lock, Vec<String>> {
+    let fail = |e: anyhow::Error| vec![e.to_string()];
+    let us = tree::units(repo, base, wip).map_err(fail)?;
+    match resolve(&us, cut) {
+        Err(p) => Err(p.iter().map(|x| x.to_string()).collect()),
+        Ok(owned) => ice_with(repo, base, wip, plan_text, cut, &us, &owned),
+    }
+}
+
+/// `ice` for a caller that already resolved (so a verb diffs and resolves once).
+pub fn ice_with(
+    repo: &Path,
+    base: &str,
+    wip: &str,
+    plan_text: &str,
+    cut: &Cut,
+    us: &[crate::diff::Unit],
+    owned: &tree::Owned,
+) -> Result<Lock, Vec<String>> {
+    let fail = |e: anyhow::Error| vec![e.to_string()];
+    let out = tempfile::tempdir().map_err(|e| fail(e.into()))?;
+    let made = tree::slice_with(repo, base, cut, out.path(), us, owned).map_err(fail)?;
+    tree::tree_check_with(repo, base, wip, cut, us, owned).map_err(fail)?;
+    let id = |r: &str| tree::rev(repo, r).map_err(fail);
+    let final_tree = made.last().map(|(_, t)| t.clone()).unwrap_or_default();
+    Ok(Lock {
+        plan_sha256: format!("{:x}", Sha256::digest(plan_text.as_bytes())),
+        base: id(base)?,
+        wip: id(wip)?,
+        final_tree,
+        steps: made
+            .into_iter()
+            .map(|(owner, tree)| Step { owner, tree })
+            .collect(),
+    })
+}
+
+/// Why `on_disk` no longer matches a fresh `now`; empty = still iced.
+pub fn stale(on_disk: &Lock, now: &Lock) -> Vec<String> {
+    let mut why = Vec::new();
+    if on_disk.plan_sha256 != now.plan_sha256 {
+        why.push("the plan changed since the lock was written".to_string());
+    }
+    if on_disk.base != now.base {
+        why.push(format!("base moved: {} -> {}", on_disk.base, now.base));
+    }
+    if on_disk.wip != now.wip {
+        why.push(format!("wip moved: {} -> {}", on_disk.wip, now.wip));
+    }
+    if on_disk.steps != now.steps {
+        why.push("the step trees differ".to_string());
+    }
+    why
+}
