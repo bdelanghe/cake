@@ -216,10 +216,15 @@ fn main() -> Result<()> {
                     Ok(cake::plan::owners_of(&us, owned, &cut)),
                     lock::ice_with(&repo, &base_of(&cut), &wip, &text, &cut, &us, owned).err(),
                 ),
-                Err(p) => (Err(p.iter().map(|x| x.to_string()).collect::<Vec<_>>()), None),
+                Err(p) => (
+                    Err(p.iter().map(|x| x.to_string()).collect::<Vec<_>>()),
+                    None,
+                ),
             };
             match (&shown, as_json) {
-                (Ok(owners), true) => show(json!({"iced": iced.is_none(), "reasons": iced.unwrap_or_default(), "owners": owners})),
+                (Ok(owners), true) => show(
+                    json!({"iced": iced.is_none(), "reasons": iced.unwrap_or_default(), "owners": owners}),
+                ),
                 (Err(why), true) => show(json!({"iced": false, "reasons": why, "owners": []})),
                 (Ok(owners), false) => {
                     for o in owners {
@@ -250,7 +255,10 @@ fn main() -> Result<()> {
             let moved = cake::plan::move_hunk(&text, sel, owner)?;
             let cut = Cut::parse(&moved)?;
             let now = lock::ice(&repo, &base_of(&cut), &wip, &moved, &cut).map_err(|why| {
-                anyhow::anyhow!("not iced after the move, plan left unchanged: {}", why.join("; "))
+                anyhow::anyhow!(
+                    "not iced after the move, plan left unchanged: {}",
+                    why.join("; ")
+                )
             })?;
             std::fs::write(&plan, &moved)?;
             std::fs::write(arg(&args, "--lock", "cake.lock"), now.to_toml())?;
