@@ -183,12 +183,7 @@ impl Jj {
     /// File-level ice on TreeIds: every changed file is claimed by exactly one owner fileset, and
     /// restoring each owner's files from `wip` onto `base`, in order, ends at wip's tree.
     /// Returns (owner, tree id after it) or the problems. Hunk-level selection is not here yet.
-    pub fn ice_files(
-        &self,
-        base: &str,
-        wip: &str,
-        owners: &[(String, String)],
-    ) -> Result<Iced> {
+    pub fn ice_files(&self, base: &str, wip: &str, owners: &[(String, String)]) -> Result<Iced> {
         let (b, w) = (self.tree_of(base)?, self.tree_of(wip)?);
         let ms: Vec<(String, Box<dyn Matcher>)> = owners
             .iter()

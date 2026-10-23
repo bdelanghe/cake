@@ -282,7 +282,9 @@ const PLAN: &str = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt','shared.txt']
 #[test]
 fn the_fridge_table_is_named_fridge_and_the_old_box_and_hold_names_still_parse() {
     for name in ["fridge", "box", "hold"] {
-        let c = cut(&format!("[[slice]]\nid='a'\ntitle='t'\ntake=['x']\n[{name}]\ntake=['y']\n"));
+        let c = cut(&format!(
+            "[[slice]]\nid='a'\ntitle='t'\ntake=['x']\n[{name}]\ntake=['y']\n"
+        ));
         assert_eq!(c.fridge.take, ["y"], "[{name}]");
     }
 }
@@ -351,7 +353,10 @@ fn ice_check_is_read_only_and_fails_without_a_matching_lock() {
     let o = run(&["--check"]);
     assert!(!o.status.success(), "no lock yet: not iced");
     assert!(String::from_utf8_lossy(&o.stderr).contains("not iced"));
-    assert!(!d.path().join("cake.lock").exists(), "--check writes nothing");
+    assert!(
+        !d.path().join("cake.lock").exists(),
+        "--check writes nothing"
+    );
     assert!(run(&[]).status.success());
     assert!(d.path().join("cake.lock").exists());
     assert!(run(&["--check"]).status.success(), "lock matches");
@@ -361,11 +366,23 @@ fn cake_json(d: &Path, verb: &[&str]) -> (bool, serde_json::Value) {
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(d)
         .args(verb)
-        .args(["--repo", ".", "--wip", "wip", "--plan", "plan.toml", "--json"])
+        .args([
+            "--repo",
+            ".",
+            "--wip",
+            "wip",
+            "--plan",
+            "plan.toml",
+            "--json",
+        ])
         .output()
         .unwrap();
-    let v = serde_json::from_slice(&o.stdout)
-        .unwrap_or_else(|e| panic!("{verb:?}: stdout is not JSON ({e}): {}", String::from_utf8_lossy(&o.stdout)));
+    let v = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{verb:?}: stdout is not JSON ({e}): {}",
+            String::from_utf8_lossy(&o.stdout)
+        )
+    });
     (o.status.success(), v)
 }
 
@@ -397,7 +414,12 @@ fn every_verb_speaks_json_with_the_same_structs() {
 
     let (ok, v) = cake_json(p, &["list"]);
     assert!(ok);
-    assert!(v.as_array().unwrap().iter().any(|h| h["path"] == "new.txt" && h["id"].is_string()));
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["path"] == "new.txt" && h["id"].is_string())
+    );
 
     let (ok, v) = cake_json(p, &["slice", "--out", "out"]);
     assert!(ok);
@@ -413,7 +435,13 @@ fn a_cake_that_is_not_iced_says_so_in_json_and_exits_nonzero() {
     let (ok, v) = cake_json(d.path(), &["ice"]);
     assert!(!ok);
     assert_eq!(v["iced"], false);
-    assert!(v["reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains("shared.txt")));
+    assert!(
+        v["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("shared.txt"))
+    );
     assert!(!d.path().join("cake.lock").exists());
     let (ok, v) = cake_json(d.path(), &["crumbs"]);
     assert!(!ok, "crumbs exist");
@@ -475,12 +503,23 @@ fn show_lists_every_owner_with_its_hunks() {
 fn the_cli_has_plan_show_and_move() {
     let d = repo();
     let us = units(d.path(), "main", "wip").unwrap();
-    let sel = format!("a.txt#{}", us.iter().find(|u| u.path == "a.txt").unwrap().id);
+    let sel = format!(
+        "a.txt#{}",
+        us.iter().find(|u| u.path == "a.txt").unwrap().id
+    );
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_cake"))
             .current_dir(d.path())
             .args(args)
-            .args(["--repo", ".", "--wip", "wip", "--plan", "plan.toml", "--json"])
+            .args([
+                "--repo",
+                ".",
+                "--wip",
+                "wip",
+                "--plan",
+                "plan.toml",
+                "--json",
+            ])
             .output()
             .unwrap()
     };
@@ -496,7 +535,11 @@ fn the_cli_has_plan_show_and_move() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["iced"], true);
-    assert!(std::fs::read_to_string(d.path().join("plan.toml")).unwrap().contains(&sel));
+    assert!(
+        std::fs::read_to_string(d.path().join("plan.toml"))
+            .unwrap()
+            .contains(&sel)
+    );
     assert!(d.path().join("cake.lock").exists(), "move re-ices");
 }
 
@@ -514,7 +557,13 @@ fn a_closed_stdout_ends_the_verb_quietly() {
     git(p, &["commit", "-qm", "base"]);
     git(p, &["checkout", "-q", "-b", "wip"]);
     let after: String = (0..6000)
-        .map(|i| if i % 2 == 0 { format!("CHANGED{i}\n") } else { format!("line{i}\n") })
+        .map(|i| {
+            if i % 2 == 0 {
+                format!("CHANGED{i}\n")
+            } else {
+                format!("line{i}\n")
+            }
+        })
         .collect();
     std::fs::write(p.join("big.txt"), after).unwrap();
     git(p, &["commit", "-qam", "wip"]);
@@ -530,7 +579,11 @@ fn a_closed_stdout_ends_the_verb_quietly() {
     let o = c.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!err.contains("panicked"), "{err}");
-    assert!(o.status.success(), "a closed pipe is not an error: {:?} {err}", o.status);
+    assert!(
+        o.status.success(),
+        "a closed pipe is not an error: {:?} {err}",
+        o.status
+    );
 }
 
 #[test]
@@ -548,7 +601,11 @@ fn a_drafted_fridge_has_no_empty_why_and_slice_ids_never_collide_with_reserved_n
     let c = cut(&text);
     let ids: Vec<&str> = c.slices.iter().map(|s| s.id.as_str()).collect();
     assert!(!ids.contains(&"pr/pr"), "{ids:?}");
-    assert_eq!(ids.iter().filter(|i| **i == "pr/root").count(), 1, "{ids:?}");
+    assert_eq!(
+        ids.iter().filter(|i| **i == "pr/root").count(),
+        1,
+        "{ids:?}"
+    );
     let mut sorted = ids.clone();
     sorted.sort();
     sorted.dedup();

@@ -41,9 +41,11 @@ fn git(repo: &Path, args: &[&str], envs: &[(&str, &str)], stdin: Option<&str>) -
 
 /// The commit id a ref resolves to.
 pub fn rev(repo: &Path, r: &str) -> Result<String> {
-    Ok(git(repo, &["rev-parse", &format!("{r}^{{commit}}")], &[], None)?
-        .trim()
-        .to_string())
+    Ok(
+        git(repo, &["rev-parse", &format!("{r}^{{commit}}")], &[], None)?
+            .trim()
+            .to_string(),
+    )
 }
 
 /// The units of `base..wip`.
