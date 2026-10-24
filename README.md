@@ -29,11 +29,24 @@ binds 127.0.0.1 only; PR/Stack routes, `GET /user`, `GET .../stacks`; GraphQL an
 not implemented"). All GitHub request/response shapes are UNVERIFIED: they come from notes and gh-stack's
 endpoint names, not GitHub's OpenAPI description.
 
+Also built: the hunk query as a library, `jj_verbs::hunks` (hunk model and ids ported from jj-hunk, the query
+language, jj-hunk's JSON/YAML spec, `Jj::file_changes/select/list/tree_with` over jj-lib trees; see
+crates/jj-verbs/NOTICE). The predicate semantics are my reading (jj-hunk 0.3.0 has no query language) and
+are written at the top of `hunks/query.rs`. Shelf life: a slice is fresh under 7 days and stale from 7
+(`[meta] stale_after = "14d"`, or per slice); `cake ice` stamps each slice's `baked` time into cake.lock and
+re-icing keeps it; `show --foryou` lists the stale slices oldest first with land / fridge / toss; the fridge
+stops the clock (`[fridge] since = "YYYY-MM-DD"`) and `show --fridge` asks "still want this?" after 90 days.
+`toss <slice|fridge> [--apply]` (a dry run first; `--apply` takes it out of the plan and logs it in
+`cake.oplog`; `undo` puts the last toss back) and `new --from-pop <dir>` (drafts a plan on the pop's stand,
+refuses a pop that edited a stick file; the `.cake-pop.toml` keys `stand` and `stick` are UNVERIFIED).
+
 Not built: `serve pr` against real GitHub (no TLS client, no token handling), `serve pr --test`,
 `serve pop <slice> [--remote] [--reroot]` (replaces serve subtree), `consume <pop>`, `stand`, `torte`,
-`toss`, `new --from-pop`, stale/shelf-life, `cake mcp`, `cake ui`, the hunk query (`jj_verbs::hunks`), jj-lib
-hunk selection (the CLI still uses git for hunks; jj-verbs only does the file-level check), fakehub's
-GraphQL operations, reviews and checks, `xtask dev-review`. There are no pop export/import verbs.
+`cake mcp`, `cake ui`, the CLI using the hunk query (it still selects by `path#id` with git; plan `hunks =`,
+lock pinning by `lines()`), `split` / `squash_into` (commit rewriting), toss at the jj level (abandoning
+changes, bookmarks, closing PRs: there are no jj changes or bookmarks yet, so toss edits the plan and the
+wip is not rewritten), the age from the PR's `created_at` (the shelf uses the lock's `baked` time),
+fakehub's GraphQL operations, reviews and checks, `xtask dev-review`. There are no pop export/import verbs.
 There is no `taste`: CI on each stacked PR covers it. See toolpath pr/112.
 
 ## OPEN question (design call, Bobby): what does `cake plan` draft for independent directories?

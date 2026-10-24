@@ -11,6 +11,7 @@ cake-core = { path = "../cake-core" }
 cake-gh = { path = "../cake-gh" }
 jj-verbs = { path = "../jj-verbs" }
 serde_json.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

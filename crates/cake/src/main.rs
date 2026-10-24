@@ -39,6 +39,11 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   plan    draft a cut file from the wip: one slice per top-level directory, iced as written
   show    the whole cake: every owner with its hunks, and whether it is iced
   move <path#id> <owner|fridge>   send one hunk elsewhere; re-ices, and leaves the plan alone if it would not be iced
+  show --foryou | --fridge   the stale slices (oldest first, with land / fridge / toss), or the fridge and how long it has been there
+  toss <slice|fridge> [--apply]   throw a slice away on purpose: a dry run says what goes; --apply takes it out of the plan and logs it (cake.oplog)
+  undo    put back the last toss
+  new --from-pop <dir> [--wip REV] [--out plan.toml]   a pop's work becomes its own cake: a plan drafted on the pop's stand; refused if it edited a stick file
+  (clock: --now <unix seconds> for reproducible output)
 every verb takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
 
 fn arg(args: &[String], flag: &str, default: &str) -> String {
@@ -47,6 +52,17 @@ fn arg(args: &[String], flag: &str, default: &str) -> String {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| default.to_string())
+}
+
+/// Append one line to a file (the op log is append-only).
+fn append_line(path: &str, line: &str) -> Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(f, "{line}")?;
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -375,6 +391,150 @@ fn main() -> Result<()> {
                 show(json!({"iced": true, "moved": sel, "to": owner, "steps": now.steps}));
             } else {
                 println!("moved {sel} to {owner}; iced, cake.lock written");
+            }
+        }
+        Some("toss") => {
+            let id = match args.get(1) {
+                Some(i) if !i.starts_with("--") => i.clone(),
+                _ => bail!("usage: cake toss <slice|fridge> [--apply]"),
+            };
+            let apply = args.iter().any(|a| a == "--apply");
+            let text = std::fs::read_to_string(&plan)?;
+            let cut = Cut::parse(&text)?;
+            // refuses an unknown slice and one another slice is based on, before any work
+            let (new_plan, taken) = cake_core::plan::toss_slice(&text, &id)?;
+            let base = base_of(&cut);
+            let (us, owned) = tree::resolved(&repo, &base, &wip, &cut)?;
+            let hunks: Vec<String> = owned
+                .get(&id)
+                .map(|ix| {
+                    ix.iter()
+                        .map(|&i| format!("{}#{}", us[i].path, us[i].id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let without = tree::tree_without(&repo, &base, &cut, &us, &owned, &id)?;
+            if apply {
+                std::fs::write(&plan, &new_plan)?;
+                let mut rec = serde_json::to_value(&taken)?;
+                rec["at"] = json!(ts);
+                rec["verb"] = json!("toss");
+                rec["hunks"] = json!(hunks);
+                append_line(&arg(&args, "--oplog", "cake.oplog"), &rec.to_string())?;
+            }
+            if as_json {
+                show(json!({
+                    "applied": apply,
+                    "slice": id,
+                    "hunks": hunks,
+                    "wip_tree_without": without,
+                    "note": if apply {
+                        "the plan no longer has it and `cake undo` brings it back; the wip commit still holds these hunks, so the cake is not iced until the wip is re-cut to wip_tree_without"
+                    } else {
+                        "dry run: nothing changed; add --apply"
+                    },
+                }));
+            } else {
+                println!(
+                    "{} {id}: {} hunks; the wip without them is tree {without}",
+                    if apply { "tossed" } else { "would toss" },
+                    hunks.len()
+                );
+                for h in &hunks {
+                    println!("  {h}");
+                }
+            }
+        }
+        Some("undo") => {
+            let path = arg(&args, "--oplog", "cake.oplog");
+            let log = std::fs::read_to_string(&path).unwrap_or_default();
+            // a toss pushes, an undo pops: the top is what to put back
+            let mut stack: Vec<serde_json::Value> = Vec::new();
+            for l in log.lines().filter(|l| !l.trim().is_empty()) {
+                let v: serde_json::Value = serde_json::from_str(l)?;
+                match v["verb"].as_str() {
+                    Some("toss") => stack.push(v),
+                    Some("undo") => {
+                        stack.pop();
+                    }
+                    _ => {}
+                }
+            }
+            let Some(top) = stack.pop() else {
+                bail!("nothing to undo in {path}");
+            };
+            let taken: cake_core::plan::Tossed = serde_json::from_value(top.clone())?;
+            let text = std::fs::read_to_string(&plan)?;
+            std::fs::write(&plan, cake_core::plan::untoss(&text, &taken)?)?;
+            append_line(
+                &path,
+                &json!({"at": ts, "verb": "undo", "id": taken.id}).to_string(),
+            )?;
+            if as_json {
+                show(json!({"undone": "toss", "slice": taken.id}));
+            } else {
+                println!("undone: {} is back in the plan", taken.id);
+            }
+        }
+        Some("new") => {
+            let pop = match args.iter().position(|a| a == "--from-pop") {
+                Some(i) => args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("--from-pop takes a pop directory"))?,
+                None => bail!("usage: cake new --from-pop <pop dir> [--wip REV] [--out plan.toml]"),
+            };
+            let pop = PathBuf::from(pop);
+            // UNVERIFIED shape (the spec only says `.cake-pop.toml` lists the stick): `stand` is the
+            // pop's stand; `stick` the read-only files.
+            let meta: toml::Table =
+                toml::from_str(&std::fs::read_to_string(pop.join(".cake-pop.toml"))?)?;
+            let stand = meta
+                .get("stand")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!(".cake-pop.toml has no stand"))?
+                .to_string();
+            let stick: Vec<String> = meta
+                .get("stick")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let us = tree::units(&pop, &stand, &wip)?;
+            let mut touched: Vec<&str> = us
+                .iter()
+                .filter(|u| {
+                    stick
+                        .iter()
+                        .any(|s| s == &u.path || cake_core::resolve::glob(s, &u.path))
+                })
+                .map(|u| u.path.as_str())
+                .collect();
+            touched.dedup();
+            if !touched.is_empty() {
+                bail!(
+                    "the pop edited stick file(s) {}: stick files are read-only, so it does not graduate",
+                    touched.join(", ")
+                );
+            }
+            let text = cake_core::plan::draft_with_base(&us, &stand);
+            let slices = text.matches("[[slice]]").count();
+            let out = arg(&args, "--out", "");
+            if !out.is_empty() {
+                std::fs::write(&out, &text)?;
+            }
+            if as_json {
+                show(json!({"stand": stand, "hunks": us.len(), "slices": slices, "plan": out}));
+            } else if out.is_empty() {
+                print!("{text}");
+            } else {
+                println!(
+                    "drafted {out}: {} hunks in {slices} slices on stand {stand}",
+                    us.len()
+                );
             }
         }
         _ => bail!("{USAGE}"),
