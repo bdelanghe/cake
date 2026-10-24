@@ -4,6 +4,8 @@
 //! temp dir whose store points at the existing git repo (`init_external_git`), the git refs are
 //! imported, and trees are compared by TreeId. Slices are fileset-selected (jj's own syntax).
 
+pub mod hunks;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -220,5 +222,287 @@ impl Jj {
             ));
         }
         Ok(Ok(out))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// the hunk query over trees
+
+use futures::AsyncReadExt as _;
+use hunks::diff::hunks_of;
+use hunks::query::{FileChange, Filesets, Picked, Query};
+use jj_lib::backend::TreeValue;
+use jj_lib::merge::Diff;
+
+impl Filesets for Jj {
+    fn matcher(&self, text: &str) -> Result<Box<dyn Matcher>> {
+        Jj::matcher(self, text)
+    }
+}
+
+/// A file's bytes and executable bit in one side of a diff; `None` when the path is absent there.
+type Side = Option<(Vec<u8>, bool)>;
+
+fn is_binary(bytes: &[u8]) -> bool {
+    // the heuristic git and jj use: a NUL in the first 8000 bytes; also anything that is not UTF-8
+    bytes[..bytes.len().min(8000)].contains(&0) || std::str::from_utf8(bytes).is_err()
+}
+
+impl Jj {
+    async fn read_side(
+        &self,
+        tree: &MergedTree,
+        path: &jj_lib::repo_path::RepoPath,
+        v: &jj_lib::backend::MergedTreeValue,
+    ) -> Result<Side> {
+        let Some(one) = v.as_resolved() else {
+            return Err(anyhow!(
+                "{}: conflicted; resolve it before slicing",
+                path.as_internal_file_string()
+            ));
+        };
+        match one {
+            None => Ok(None),
+            Some(TreeValue::File { id, executable, .. }) => {
+                let mut r = tree.store().read_file(path, id).await?;
+                let mut buf = Vec::new();
+                r.read_to_end(&mut buf).await?;
+                Ok(Some((buf, *executable)))
+            }
+            // symlinks and submodules carry no text to select hunks from
+            Some(_) => Ok(Some((Vec::new(), false))),
+        }
+    }
+
+    /// Everything that differs between two commits, as [`FileChange`]s with their hunks. A path
+    /// that disappears and one that appears with byte-identical content are one rename (exact
+    /// content only; jj-lib's copy tracking is not used).
+    pub fn file_changes(&self, base: &str, wip: &str) -> Result<Vec<FileChange>> {
+        let (a, b) = (self.tree_of(base)?, self.tree_of(wip)?);
+        pollster::block_on(async {
+            let all = jj_lib::matchers::EverythingMatcher;
+            let mut stream = a.diff_stream(&b, &all);
+            let mut sides: Vec<(String, Side, Side)> = Vec::new();
+            while let Some(e) = stream.next().await {
+                let Diff { before, after } = e.values?;
+                let before = self.read_side(&a, &e.path, &before).await?;
+                let after = self.read_side(&b, &e.path, &after).await?;
+                sides.push((e.path.as_internal_file_string().to_string(), before, after));
+            }
+            // fold exact-content (delete, add) pairs into renames
+            let mut out: Vec<FileChange> = Vec::new();
+            let mut gone: Vec<(String, Vec<u8>, bool)> = Vec::new();
+            let mut added: Vec<(String, Vec<u8>, bool)> = Vec::new();
+            for (path, before, after) in sides {
+                match (before, after) {
+                    (Some((x, ex)), None) => gone.push((path, x, ex)),
+                    (None, Some((y, ey))) => added.push((path, y, ey)),
+                    (Some((x, ex)), Some((y, ey))) => {
+                        out.push(change(Some(path.clone()), Some(path), &x, &y, ex != ey))
+                    }
+                    (None, None) => {}
+                }
+            }
+            for (path, y, ey) in added {
+                if let Some(i) = gone.iter().position(|(_, x, _)| *x == y && !y.is_empty()) {
+                    let (old, x, ex) = gone.remove(i);
+                    out.push(change(Some(old), Some(path), &x, &y, ex != ey));
+                } else {
+                    out.push(change(None, Some(path), &[], &y, false));
+                }
+            }
+            for (path, x, _) in gone {
+                out.push(change(Some(path), None, &x, &[], false));
+            }
+            out.sort_by(|p, q| p.path().cmp(q.path()));
+            Ok(out)
+        })
+    }
+
+    /// What `query` picks in every changed file (files with nothing picked are listed with an
+    /// empty [`Picked`]).
+    pub fn select(
+        &self,
+        base: &str,
+        wip: &str,
+        query: &Query,
+    ) -> Result<Vec<(FileChange, Picked)>> {
+        self.file_changes(base, wip)?
+            .into_iter()
+            .map(|f| {
+                let p = query.eval(&f, self)?;
+                Ok((f, p))
+            })
+            .collect()
+    }
+}
+
+fn change(
+    before_path: Option<String>,
+    after_path: Option<String>,
+    before: &[u8],
+    after: &[u8],
+    mode_changed: bool,
+) -> FileChange {
+    let binary = is_binary(before) || is_binary(after);
+    FileChange {
+        before_path,
+        after_path,
+        mode_changed,
+        binary_changed: binary && before != after,
+        hunks: if binary {
+            Vec::new()
+        } else {
+            hunks_of(
+                std::str::from_utf8(before).unwrap_or_default(),
+                std::str::from_utf8(after).unwrap_or_default(),
+            )
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// building trees from picks
+
+use hunks::HunkInfo;
+use hunks::diff::Diffed;
+use jj_lib::backend::CopyId;
+use jj_lib::merge::Merge;
+use jj_lib::merged_tree_builder::MergedTreeBuilder;
+
+impl Jj {
+    async fn bytes_at(&self, tree: &MergedTree, path: &str) -> Result<Side> {
+        let p = RepoPathBuf::from_relative_path(path)?;
+        let v = tree.path_value(&p).await?;
+        self.read_side(tree, &p, &v).await
+    }
+
+    /// The text of a file in a tree: `None` when the path is absent or the file is not text.
+    pub fn file_text(&self, tree: &MergedTree, path: &str) -> Result<Option<String>> {
+        let side = pollster::block_on(self.bytes_at(tree, path))?;
+        Ok(side.and_then(|(b, _)| {
+            if is_binary(&b) {
+                None
+            } else {
+                String::from_utf8(b).ok()
+            }
+        }))
+    }
+
+    pub fn file_exists(&self, tree: &MergedTree, path: &str) -> Result<bool> {
+        Ok(pollster::block_on(self.bytes_at(tree, path))?.is_some())
+    }
+
+    pub fn file_executable(&self, tree: &MergedTree, path: &str) -> Result<bool> {
+        Ok(pollster::block_on(self.bytes_at(tree, path))?.is_some_and(|(_, x)| x))
+    }
+
+    /// `base`'s tree with the `picks` of the `base..wip` diff applied and nothing else: picked
+    /// hunks edit the text, picked file-level changes (rename, mode, binary) move the file. Pass
+    /// the CUMULATIVE picks to build the tree after several steps; the last step's tree is wip's
+    /// when every hunk and file-level change has been picked once.
+    pub fn tree_with(
+        &self,
+        base: &str,
+        wip: &str,
+        picks: &[(FileChange, Picked)],
+    ) -> Result<MergedTree> {
+        let (a, b) = (self.tree_of(base)?, self.tree_of(wip)?);
+        pollster::block_on(async {
+            let store = a.store().clone();
+            let mut builder = MergedTreeBuilder::new(a.clone());
+            for (f, p) in picks {
+                if p.is_empty() {
+                    continue;
+                }
+                let before = match &f.before_path {
+                    Some(bp) => self.bytes_at(&a, bp).await?,
+                    None => None,
+                };
+                let after = match &f.after_path {
+                    Some(ap) => self.bytes_at(&b, ap).await?,
+                    None => None,
+                };
+                let renamed = p.file
+                    && matches!((&f.before_path, &f.after_path), (Some(x), Some(y)) if x != y);
+                // where the file lives in the result
+                let target = if renamed || f.before_path.is_none() {
+                    f.after_path.clone()
+                } else {
+                    f.before_path.clone()
+                };
+                let Some(target) = target else { continue };
+                // content
+                let before_bytes = before.as_ref().map(|(x, _)| x.as_slice()).unwrap_or(&[]);
+                let after_bytes = after.as_ref().map(|(x, _)| x.as_slice()).unwrap_or(&[]);
+                let content: Vec<u8> = if f.binary_changed {
+                    if p.file {
+                        after_bytes.to_vec()
+                    } else {
+                        before_bytes.to_vec()
+                    }
+                } else if p.hunks.is_empty() {
+                    before_bytes.to_vec()
+                } else {
+                    let (bt, at) = (
+                        std::str::from_utf8(before_bytes).unwrap_or_default(),
+                        std::str::from_utf8(after_bytes).unwrap_or_default(),
+                    );
+                    Diffed::new(bt, at)
+                        .apply(|h| p.hunks.contains(&h.index))
+                        .into_bytes()
+                };
+                let exec = if p.file && f.mode_changed {
+                    after.as_ref().is_some_and(|(_, x)| *x)
+                } else {
+                    before
+                        .as_ref()
+                        .map(|(_, x)| *x)
+                        .or(after.as_ref().map(|(_, x)| *x))
+                        .unwrap_or(false)
+                };
+                let created =
+                    before.is_some() || !p.hunks.is_empty() || (p.file && f.binary_changed);
+                let deleted = f.after_path.is_none() && content.is_empty() && !p.hunks.is_empty();
+                let tpath = RepoPathBuf::from_relative_path(&target)?;
+                if renamed && let Some(old) = &f.before_path {
+                    builder.set_or_remove(RepoPathBuf::from_relative_path(old)?, Merge::absent());
+                }
+                if deleted || !created {
+                    builder.set_or_remove(tpath, Merge::absent());
+                } else {
+                    let mut cur = futures::io::Cursor::new(content);
+                    let id = store.write_file(&tpath, &mut cur).await?;
+                    builder.set_or_remove(
+                        tpath,
+                        Merge::normal(TreeValue::File {
+                            id,
+                            executable: exec,
+                            copy_id: CopyId::placeholder(),
+                        }),
+                    );
+                }
+            }
+            Ok(builder.write_tree().await?)
+        })
+    }
+
+    /// The hunks `query` picks, as serializable records (`--json`), in path order.
+    pub fn list(&self, base: &str, wip: &str, query: &Query) -> Result<Vec<HunkInfo>> {
+        let mut out = Vec::new();
+        for (f, p) in self.select(base, wip, query)? {
+            for h in f.hunks.iter().filter(|h| p.hunks.contains(&h.index)) {
+                out.push(HunkInfo {
+                    path: f.path().to_string(),
+                    before_path: f
+                        .before_path
+                        .clone()
+                        .filter(|b| Some(b) != f.after_path.as_ref()),
+                    lines_id: h.lines_id(f.path()),
+                    hunk: h.clone(),
+                });
+            }
+        }
+        Ok(out)
     }
 }
