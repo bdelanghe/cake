@@ -1,17 +1,20 @@
-[package]
-name = "cake"
+[workspace]
+members = ["crates/jj-verbs", "crates/cake-core", "crates/cake-gh", "crates/cake"]
+resolver = "2"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Cut a wip commit into ordered slices plus a box, on jj-lib; proof that nothing is lost or doubled"
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
 futures = "0.3"
+# pinned exactly: all jj access lives in jj-verbs
 jj-lib = "=0.46.0"
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 toml = "0.8"
-serde_json = "1"

@@ -1,0 +1,17 @@
+[package]
+name = "cake"
+description = "The cake CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cake-core = { path = "../cake-core" }
+cake-gh = { path = "../cake-gh" }
+jj-verbs = { path = "../jj-verbs" }
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
