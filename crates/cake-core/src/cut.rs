@@ -17,6 +17,8 @@ pub struct Cut {
 pub struct Meta {
     pub base: Option<String>,
     pub gate: Option<String>,
+    /// How long before a slice is stale: `7d` (the default), overridable per slice.
+    pub stale_after: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -27,12 +29,17 @@ pub struct Slice {
     pub base: Option<String>,
     pub body: Option<String>,
     pub take: Vec<String>,
+    /// This slice's own threshold (`3d`, `2w`); absent = the plan's.
+    pub stale_after: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Hold {
     pub take: Vec<String>,
     pub why: Option<String>,
+    /// When the fridge was filled on purpose (`YYYY-MM-DD`). The clock of what is in it does not
+    /// run; after 90 days `show --fridge` asks "still want this?".
+    pub since: Option<String>,
 }
 
 impl Cut {

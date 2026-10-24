@@ -15,6 +15,10 @@ use crate::tree;
 pub struct Step {
     pub owner: String,
     pub tree: String,
+    /// When this slice was first sliced (unix seconds), carried across re-slicing by [`stamp`].
+    /// Never set for the fridge. Not part of whether a lock is stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baked: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +79,11 @@ pub fn ice_with(
         final_tree,
         steps: made
             .into_iter()
-            .map(|(owner, tree)| Step { owner, tree })
+            .map(|(owner, tree)| Step {
+                owner,
+                tree,
+                baked: None,
+            })
             .collect(),
     })
 }
@@ -92,8 +100,30 @@ pub fn stale(on_disk: &Lock, now: &Lock) -> Vec<String> {
     if on_disk.wip != now.wip {
         why.push(format!("wip moved: {} -> {}", on_disk.wip, now.wip));
     }
-    if on_disk.steps != now.steps {
+    let trees = |l: &Lock| -> Vec<(String, String)> {
+        l.steps
+            .iter()
+            .map(|s| (s.owner.clone(), s.tree.clone()))
+            .collect()
+    };
+    if trees(on_disk) != trees(now) {
         why.push("the step trees differ".to_string());
     }
     why
+}
+
+/// Give every slice of `lock` its `baked` time: the one `prev` had for the same slice id (so a
+/// slice keeps its age through re-slicing), else `now`. The fridge is never stamped: its clock does
+/// not run.
+pub fn stamp(lock: &mut Lock, prev: Option<&Lock>, now: u64) {
+    for s in &mut lock.steps {
+        if s.owner == "fridge" {
+            s.baked = None;
+            continue;
+        }
+        s.baked = prev
+            .and_then(|p| p.steps.iter().find(|x| x.owner == s.owner))
+            .and_then(|x| x.baked)
+            .or(Some(now));
+    }
 }

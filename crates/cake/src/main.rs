@@ -58,6 +58,22 @@ fn main() -> Result<()> {
     let load = || -> Result<Cut> { Cut::parse(&std::fs::read_to_string(&plan)?) };
     let base_of = |c: &Cut| arg(&args, "--base", c.meta.base.as_deref().unwrap_or("main"));
     let show = |v: serde_json::Value| println!("{v}");
+    // the clock: --now <unix seconds> (tests, reproducible output) or the system time
+    let ts: u64 = match args.iter().position(|a| a == "--now") {
+        Some(i) => args
+            .get(i + 1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| anyhow::anyhow!("--now takes unix seconds"))?,
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs(),
+    };
+    let lock_file = arg(&args, "--lock", "cake.lock");
+    let prev_lock = || -> Option<lock::Lock> {
+        std::fs::read_to_string(&lock_file)
+            .ok()
+            .and_then(|t| lock::Lock::parse(&t).ok())
+    };
     match args.first().map(String::as_str) {
         Some("ice") => {
             let text = std::fs::read_to_string(&plan)?;
@@ -97,7 +113,10 @@ fn main() -> Result<()> {
                     bail!("not iced: {lock_path} is stale or missing (run `cake ice` to re-ice)");
                 }
             } else {
-                std::fs::write(&lock_path, now.to_toml())?;
+                // a slice keeps the age it had in the last lock; a new one starts now
+                let mut stamped = now.clone();
+                lock::stamp(&mut stamped, prev_lock().as_ref(), ts);
+                std::fs::write(&lock_path, stamped.to_toml())?;
             }
             if as_json {
                 show(json!({
@@ -252,6 +271,47 @@ fn main() -> Result<()> {
         Some("show") => {
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
+            let shelf = cake_core::shelf::report(&cut, prev_lock().as_ref(), ts)?;
+            // --foryou / --fridge need only the plan and the lock: no diff
+            if args.iter().any(|a| a == "--foryou") {
+                if as_json {
+                    show(json!({ "foryou": shelf.foryou }));
+                } else if shelf.foryou.is_empty() {
+                    println!("nothing is stale");
+                } else {
+                    for f in &shelf.foryou {
+                        println!("{}  [{}]", f.line, f.choices.join(" / "));
+                    }
+                }
+                return Ok(());
+            }
+            if args.iter().any(|a| a == "--fridge") {
+                if as_json {
+                    show(json!({ "fridge": shelf.fridge, "take": cut.fridge.take }));
+                } else {
+                    let f = shelf.fridge.as_ref();
+                    println!(
+                        "fridge: {}",
+                        f.and_then(|f| f.why.as_deref())
+                            .unwrap_or("(no reason given)")
+                    );
+                    for t in &cut.fridge.take {
+                        println!("  {t}");
+                    }
+                    if let Some(r) = f.and_then(|f| f.review.as_ref()) {
+                        println!(
+                            "  in the fridge {} days{}",
+                            r.age_days,
+                            if r.still_want {
+                                ": still want this?"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                }
+                return Ok(());
+            }
             // one diff and one resolve for the owners and for the iced check
             let us = tree::units(&repo, &base_of(&cut), &wip)?;
             let resolved = resolve(&us, &cut);
@@ -267,7 +327,7 @@ fn main() -> Result<()> {
             };
             match (&shown, as_json) {
                 (Ok(owners), true) => show(
-                    json!({"iced": iced.is_none(), "reasons": iced.unwrap_or_default(), "owners": owners}),
+                    json!({"iced": iced.is_none(), "reasons": iced.unwrap_or_default(), "owners": owners, "shelf": shelf}),
                 ),
                 (Err(why), true) => show(json!({"iced": false, "reasons": why, "owners": []})),
                 (Ok(owners), false) => {
@@ -278,6 +338,9 @@ fn main() -> Result<()> {
                         }
                     }
                     println!("{}", if iced.is_none() { "iced" } else { "not iced" });
+                    for f in &shelf.foryou {
+                        println!("stale: {}  [{}]", f.line, f.choices.join(" / "));
+                    }
                 }
                 (Err(why), false) => {
                     for x in why {
@@ -305,7 +368,9 @@ fn main() -> Result<()> {
                 )
             })?;
             std::fs::write(&plan, &moved)?;
-            std::fs::write(arg(&args, "--lock", "cake.lock"), now.to_toml())?;
+            let mut stamped = now.clone();
+            lock::stamp(&mut stamped, prev_lock().as_ref(), ts);
+            std::fs::write(&lock_file, stamped.to_toml())?;
             if as_json {
                 show(json!({"iced": true, "moved": sel, "to": owner, "steps": now.steps}));
             } else {
