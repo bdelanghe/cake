@@ -1,0 +1,25 @@
+[package]
+name = "cake-gh"
+description = "GitHub for cake: typed PR and native Stack requests, and fakehub (a stateful fake for the local review loop)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# fakehub: the HTTP server around `Fake`. DEV/TEST only: it binds loopback and talks to no one.
+fake = ["dep:axum", "dep:tokio"]
+
+[[bin]]
+name = "fakehub"
+required-features = ["fake"]
+
+[dependencies]
+anyhow.workspace = true
+cake-core = { path = "../cake-core" }
+serde.workspace = true
+serde_json.workspace = true
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "json"], optional = true }
+tokio = { version = "=1.52.3", default-features = false, features = ["rt-multi-thread", "net", "macros", "sync", "io-util"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "=1.52.3", default-features = false, features = ["rt-multi-thread", "net", "macros", "sync", "io-util"] }

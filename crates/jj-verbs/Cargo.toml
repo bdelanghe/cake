@@ -1,0 +1,13 @@
+[package]
+name = "jj-verbs"
+description = "jj-lib verbs for cake: the only crate that links jj-lib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures.workspace = true
+jj-lib.workspace = true
+pollster.workspace = true
+tempfile.workspace = true

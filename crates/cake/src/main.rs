@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
-use cake::{
+use cake_core::{
     cut::Cut,
     lock,
     resolve::{Problem, resolve},
@@ -196,9 +196,53 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Some("serve") if args.get(1).map(String::as_str) == Some("pr") => {
+            let text = std::fs::read_to_string(&plan)?;
+            let cut = Cut::parse(&text)?;
+            let gh_repo = arg(&args, "--github-repo", "");
+            if gh_repo.is_empty() {
+                bail!("usage: cake serve pr --github-repo owner/name --dry-run");
+            }
+            // only an iced cake is served
+            if let Err(why) = lock::ice(&repo, &base_of(&cut), &wip, &text, &cut) {
+                for x in &why {
+                    eprintln!("{x}");
+                }
+                bail!("not iced: {} problem(s); not serving", why.len());
+            }
+            let requests = cake_gh::plan_pr(&cut, &gh_repo)?;
+            let dry = args.iter().any(|a| a == "--dry-run");
+            let url = arg(&args, "--github", "");
+            if !dry && url.is_empty() {
+                bail!(
+                    "serve pr needs --dry-run (print the requests) or --github http://127.0.0.1:PORT (a local fakehub); the real GitHub client is not built"
+                );
+            }
+            if !dry {
+                let made = cake_gh::client::run_plan(&url, &requests)?;
+                if as_json {
+                    show(json!({"iced": true, "served": made
+                        .iter()
+                        .map(|(s, n)| json!({"slice": s, "pr": n}))
+                        .collect::<Vec<_>>(), "github": url}));
+                } else {
+                    for (s, n) in &made {
+                        println!("{s} -> PR #{n}");
+                    }
+                }
+                return Ok(());
+            }
+            if as_json {
+                show(json!({"iced": true, "dry_run": true, "requests": requests}));
+            } else {
+                for r in &requests {
+                    println!("{} {}\n  {}", r.method, r.path, r.body);
+                }
+            }
+        }
         Some("plan") => {
             let us = tree::units(&repo, &arg(&args, "--base", "main"), &wip)?;
-            let text = cake::plan::draft(&us);
+            let text = cake_core::plan::draft(&us);
             if as_json {
                 show(json!({ "plan": text }));
             } else {
@@ -213,7 +257,7 @@ fn main() -> Result<()> {
             let resolved = resolve(&us, &cut);
             let (shown, iced) = match &resolved {
                 Ok(owned) => (
-                    Ok(cake::plan::owners_of(&us, owned, &cut)),
+                    Ok(cake_core::plan::owners_of(&us, owned, &cut)),
                     lock::ice_with(&repo, &base_of(&cut), &wip, &text, &cut, &us, owned).err(),
                 ),
                 Err(p) => (
@@ -252,7 +296,7 @@ fn main() -> Result<()> {
                 _ => bail!("usage: cake move <path#id> <owner|fridge>"),
             };
             let text = std::fs::read_to_string(&plan)?;
-            let moved = cake::plan::move_hunk(&text, sel, owner)?;
+            let moved = cake_core::plan::move_hunk(&text, sel, owner)?;
             let cut = Cut::parse(&moved)?;
             let now = lock::ice(&repo, &base_of(&cut), &wip, &moved, &cut).map_err(|why| {
                 anyhow::anyhow!(

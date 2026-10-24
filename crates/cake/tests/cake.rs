@@ -1,10 +1,10 @@
 use std::path::Path;
 use std::process::Command;
 
-use cake::cut::Cut;
-use cake::diff::{hunk_id, parse};
-use cake::resolve::{Problem, glob, resolve};
-use cake::tree::{tree_check, units};
+use cake_core::cut::Cut;
+use cake_core::diff::{hunk_id, parse};
+use cake_core::resolve::{Problem, glob, resolve};
+use cake_core::tree::{tree_check, units};
 
 fn git(d: &Path, a: &[&str]) {
     let o = Command::new("git")
@@ -177,7 +177,7 @@ fn a_glob_loses_to_an_exact_path() {
 
 #[test]
 fn slice_writes_a_patch_and_tree_per_slice_and_the_stack_ends_at_wips_tree() {
-    use cake::tree::slice;
+    use cake_core::tree::slice;
     let d = repo();
     let c = cut(
         "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt']\n[box]\ntake=['new.txt']\nwhy='held'\n",
@@ -219,7 +219,7 @@ fn crlf_lines_survive_the_cut() {
 
 #[test]
 fn jj_lib_ices_files_by_fileset_on_tree_ids() {
-    use cake::jj::{FileProblem, Jj};
+    use jj_verbs::{FileProblem, Jj};
     let d = repo();
     let sha = |r: &str| {
         let o = Command::new("git")
@@ -291,7 +291,7 @@ fn the_fridge_table_is_named_fridge_and_the_old_box_and_hold_names_still_parse()
 
 #[test]
 fn ice_computes_a_lock_that_pins_plan_commits_and_every_step_tree() {
-    use cake::lock::ice;
+    use cake_core::lock::ice;
     let d = repo();
     let lock = ice(d.path(), "main", "wip", PLAN, &cut(PLAN)).unwrap();
     assert_eq!(lock.steps.len(), 2, "pr/1 then the fridge");
@@ -306,13 +306,13 @@ fn ice_computes_a_lock_that_pins_plan_commits_and_every_step_tree() {
         "the last step is wip's tree"
     );
     // round trip through the file format
-    let again = cake::lock::Lock::parse(&lock.to_toml()).unwrap();
+    let again = cake_core::lock::Lock::parse(&lock.to_toml()).unwrap();
     assert_eq!(again, lock);
 }
 
 #[test]
 fn a_cake_with_an_unclaimed_hunk_is_not_iced_and_names_the_crumbs() {
-    use cake::lock::ice;
+    use cake_core::lock::ice;
     let d = repo();
     let p = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt']\n[box]\ntake=['new.txt']\n";
     let why = ice(d.path(), "main", "wip", p, &cut(p)).unwrap_err();
@@ -322,7 +322,7 @@ fn a_cake_with_an_unclaimed_hunk_is_not_iced_and_names_the_crumbs() {
 
 #[test]
 fn a_stale_lock_is_not_iced_with_the_reason() {
-    use cake::lock::{ice, stale};
+    use cake_core::lock::{ice, stale};
     let d = repo();
     let lock = ice(d.path(), "main", "wip", PLAN, &cut(PLAN)).unwrap();
     assert!(stale(&lock, &lock).is_empty());
@@ -450,7 +450,7 @@ fn a_cake_that_is_not_iced_says_so_in_json_and_exits_nonzero() {
 
 #[test]
 fn plan_drafts_a_plan_that_is_iced_as_written() {
-    use cake::{lock::ice, plan::draft};
+    use cake_core::{lock::ice, plan::draft};
     let d = repo();
     let us = units(d.path(), "main", "wip").unwrap();
     let text = draft(&us);
@@ -463,7 +463,7 @@ fn plan_drafts_a_plan_that_is_iced_as_written() {
 
 #[test]
 fn move_sends_one_hunk_to_another_owner_and_the_cake_stays_iced() {
-    use cake::{lock::ice, plan::move_hunk};
+    use cake_core::{lock::ice, plan::move_hunk};
     let d = repo();
     let us = units(d.path(), "main", "wip").unwrap();
     let hunk = us.iter().find(|u| u.path == "shared.txt").unwrap();
@@ -487,7 +487,7 @@ fn move_sends_one_hunk_to_another_owner_and_the_cake_stays_iced() {
 
 #[test]
 fn show_lists_every_owner_with_its_hunks() {
-    use cake::plan::show;
+    use cake_core::plan::show;
     let d = repo();
     let us = units(d.path(), "main", "wip").unwrap();
     let c = cut(PLAN);
@@ -588,7 +588,7 @@ fn a_closed_stdout_ends_the_verb_quietly() {
 
 #[test]
 fn a_drafted_fridge_has_no_empty_why_and_slice_ids_never_collide_with_reserved_names() {
-    use cake::{diff::Unit, plan::draft};
+    use cake_core::{diff::Unit, plan::draft};
     let u = |path: &str| Unit {
         path: path.into(),
         id: "000000000000".into(),
@@ -611,4 +611,184 @@ fn a_drafted_fridge_has_no_empty_why_and_slice_ids_never_collide_with_reserved_n
     sorted.dedup();
     assert_eq!(sorted.len(), ids.len(), "unique: {ids:?}");
     assert_eq!(ids, ["pr/dir-pr", "pr/dir-root", "pr/src", "pr/root"]);
+}
+
+#[test]
+fn only_jj_verbs_links_jj_lib() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for (name, links) in [("jj-verbs", true), ("cake-core", false), ("cake", false)] {
+        let t = std::fs::read_to_string(crates.join(name).join("Cargo.toml")).unwrap();
+        assert_eq!(t.contains("jj-lib"), links, "{name}/Cargo.toml");
+    }
+    let root = std::fs::read_to_string(crates.join("../Cargo.toml")).unwrap();
+    assert!(
+        root.contains("jj-lib = \"=0.46.0\""),
+        "jj-lib is pinned exactly"
+    );
+}
+
+#[test]
+fn serve_pr_dry_run_prints_the_requests_and_sends_nothing() {
+    let d = repo();
+    std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(d.path())
+            .args([
+                "serve",
+                "pr",
+                "--repo",
+                ".",
+                "--wip",
+                "wip",
+                "--plan",
+                "plan.toml",
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let o = run(&["--github-repo", "o/r", "--dry-run"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let reqs = v["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 3, "2 PRs + 1 stack");
+    assert_eq!(reqs[2]["path"], "/repos/o/r/stacks");
+    assert_eq!(v["iced"], true, "serve pr checks the cake is iced first");
+    // without --dry-run the real path is not built: it must refuse, not guess
+    let o = run(&["--github-repo", "o/r"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--dry-run"));
+    // a cake that is not iced is not served
+    std::fs::write(
+        d.path().join("plan.toml"),
+        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[fridge]\ntake=[]\n",
+    )
+    .unwrap();
+    let o = run(&["--github-repo", "o/r", "--dry-run"]);
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("not iced"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn a_slice_based_on_the_trunk_is_valid_and_independent() {
+    use cake_core::lock::ice;
+    let d = repo();
+    let p = "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='solo'\nbase='main'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n";
+    assert!(ice(d.path(), "main", "wip", p, &cut(p)).is_ok());
+}
+
+/// End to end on loopback: this test spawns the `fakehub` binary (built beside `cake`:
+/// `cargo build -p cake-gh --features fake --bin fakehub`), runs `cake serve pr --github` against it
+/// and asks fakehub what it holds. The child is killed when the test ends. Skips when fakehub is
+/// not built. With CAKE_E2E_REPO/BASE/WIP/PLAN set it serves that cut instead of the fixture.
+#[test]
+fn serve_pr_against_a_spawned_fakehub() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Instant;
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let cake = Path::new(env!("CARGO_BIN_EXE_cake"));
+    let fakehub = cake.with_file_name("fakehub");
+    if !fakehub.is_file() {
+        eprintln!("SKIPPED: {} is not built", fakehub.display());
+        return;
+    }
+    let mut child = Command::new(&fakehub)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let _guard = Kill(child);
+    let url = line
+        .trim()
+        .trim_start_matches("fakehub listening on ")
+        .to_string();
+    assert!(url.starts_with("http://127.0.0.1:"), "{line}");
+
+    let fixture;
+    let (repo_dir, base, wip, plan): (String, String, String, String) = match std::env::var(
+        "CAKE_E2E_REPO",
+    ) {
+        Ok(r) => (
+            r,
+            std::env::var("CAKE_E2E_BASE").unwrap(),
+            std::env::var("CAKE_E2E_WIP").unwrap(),
+            std::env::var("CAKE_E2E_PLAN").unwrap(),
+        ),
+        Err(_) => {
+            fixture = repo();
+            let plan = fixture.path().join("plan.toml");
+            std::fs::write(&plan, "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+            (
+                fixture.path().display().to_string(),
+                "main".into(),
+                "wip".into(),
+                plan.display().to_string(),
+            )
+        }
+    };
+    let t = Instant::now();
+    let o = Command::new(cake)
+        .args([
+            "serve", "pr", "--repo", &repo_dir, "--base", &base, "--wip", &wip, "--plan", &plan,
+        ])
+        .args(["--github-repo", "o/r", "--github", &url, "--json"])
+        .current_dir(std::env::temp_dir())
+        .output()
+        .unwrap();
+    let took = t.elapsed();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let served = v["served"].as_array().unwrap();
+    eprintln!(
+        "E2E served {} PRs in {took:?}: {}",
+        served.len(),
+        v["served"]
+    );
+    assert!(!served.is_empty());
+    let (st, stacks) = fakehub_get(&url, "/repos/o/r/stacks");
+    assert_eq!(st, 200);
+    eprintln!("E2E fakehub stacks: {stacks}");
+    let in_stacks: usize = stacks
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["pull_requests"].as_array().unwrap().len())
+        .sum();
+    assert!(in_stacks <= served.len());
+}
+
+/// GET against a loopback fakehub without any HTTP crate.
+fn fakehub_get(url: &str, path: &str) -> (u16, serde_json::Value) {
+    use std::io::{Read, Write};
+    let addr = url.trim_start_matches("http://");
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let status = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body = raw.split("\r\n\r\n").nth(1).unwrap_or("null");
+    (
+        status,
+        serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+    )
 }
