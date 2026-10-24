@@ -1,0 +1,32 @@
+jj-verbs: third-party notices
+
+hunks/diff.rs and hunks/spec.rs are ported from jj-hunk 0.3.0
+  https://github.com/laulauland/jj-hunk
+  License: MIT (declared as `license = "MIT"` in its Cargo.toml; the published crate ships no
+  LICENSE file, so there is no copyright line to reproduce here).
+What is ported: the hunk model (type, removed, added, line ranges, three lines of context), the
+`hunk-<sha256>` id construction, hunk id normalization (`hunk-`, `id:`, `sha:`, `sha256:`
+prefixes), and the JSON/YAML selection spec shape (`files`, `hunks`, `ids`, `action`, `default`).
+What is not: jj-hunk drives the `jj` binary as a merge tool; jj-verbs uses jj-lib only, and
+computes the line diff with jj-lib instead of the `similar` crate.
+
+The query language in hunks/query.rs (predicates, operators, argument forms) follows the
+specification in CAKE-HUNK-QUERY-2026-10-23.md; its predicate semantics are documented at the top
+of that file.
+
+MIT License text (the standard text; copyright holder not stated upstream):
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+  associated documentation files (the "Software"), to deal in the Software without restriction,
+  including without limitation the rights to use, copy, modify, merge, publish, distribute,
+  sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+  NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
+  OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

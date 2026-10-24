@@ -15,6 +15,8 @@ jj-lib = "=0.46.0"
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# jj-hunk's spec files are YAML too; the crate is deprecated upstream, pinned exactly (what jj-hunk 0.3.0 uses)
+serde_yaml = "=0.9.34"
 sha2 = "0.10"
 tempfile = "3"
 toml = "0.8"
