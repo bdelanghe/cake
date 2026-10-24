@@ -792,3 +792,112 @@ fn fakehub_get(url: &str, path: &str) -> (u16, serde_json::Value) {
         serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
     )
 }
+
+// ---- shelf life through the CLI -------------------------------------------------------------
+
+const DAY: u64 = 24 * 3600;
+
+fn shelf_cake(extra: &str) -> tempfile::TempDir {
+    let d = repo();
+    std::fs::write(
+        d.path().join("plan.toml"),
+        format!("[meta]\nbase='main'\n{extra}\n[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt']\n[fridge]\ntake=['new.txt']\nwhy='waiting on review'\nsince='2026-08-01'\n"),
+    )
+    .unwrap();
+    d
+}
+
+fn cake_at(d: &Path, verb: &[&str], now: u64) -> (bool, String, serde_json::Value) {
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(d)
+        .args(verb)
+        .args([
+            "--repo",
+            ".",
+            "--wip",
+            "wip",
+            "--plan",
+            "plan.toml",
+            "--json",
+            "--now",
+            &now.to_string(),
+        ])
+        .output()
+        .unwrap();
+    let v = serde_json::from_slice(&o.stdout).unwrap_or(serde_json::Value::Null);
+    (
+        o.status.success(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+        v,
+    )
+}
+
+#[test]
+fn ice_stamps_baked_times_and_re_icing_keeps_a_slices_age() {
+    let d = shelf_cake("");
+    let t0 = 1_800_000_000;
+    assert!(cake_at(d.path(), &["ice"], t0).0);
+    let lock = std::fs::read_to_string(d.path().join("cake.lock")).unwrap();
+    assert_eq!(
+        lock.matches(&format!("baked = {t0}")).count(),
+        2,
+        "two slices, not the fridge: {lock}"
+    );
+    // later, the plan gains a slice by splitting: pr/1 keeps its age, the new one starts now
+    assert!(cake_at(d.path(), &["ice"], t0 + 9 * DAY).0);
+    let lock2 = std::fs::read_to_string(d.path().join("cake.lock")).unwrap();
+    assert_eq!(
+        lock2.matches(&format!("baked = {t0}")).count(),
+        2,
+        "ages carried: {lock2}"
+    );
+    // --check does not care about baked times
+    assert!(cake_at(d.path(), &["ice", "--check"], t0 + 99 * DAY).0);
+}
+
+#[test]
+fn show_reports_fresh_and_stale_and_the_foryou_list_oldest_first() {
+    let d = shelf_cake("");
+    let t0 = 1_800_000_000;
+    assert!(cake_at(d.path(), &["ice"], t0).0);
+    let (ok, _, v) = cake_at(d.path(), &["show"], t0 + 2 * DAY);
+    assert!(ok);
+    assert_eq!(v["shelf"]["owners"][0]["state"], "fresh");
+    assert_eq!(v["shelf"]["foryou"], serde_json::json!([]));
+    let (_, _, v) = cake_at(d.path(), &["show"], t0 + 9 * DAY);
+    assert_eq!(v["shelf"]["owners"][0]["state"], "stale");
+    assert_eq!(v["shelf"]["owners"][0]["age_days"], 9);
+    assert_eq!(
+        v["shelf"]["foryou"][0]["choices"],
+        serde_json::json!(["land", "fridge", "toss"])
+    );
+    // the plan's threshold overrides the default
+    let d2 = shelf_cake("stale_after='30d'");
+    assert!(cake_at(d2.path(), &["ice"], t0).0);
+    let (_, _, v) = cake_at(d2.path(), &["show"], t0 + 9 * DAY);
+    assert_eq!(v["shelf"]["owners"][0]["state"], "fresh");
+}
+
+#[test]
+fn show_foryou_and_show_fridge_print_just_those() {
+    let d = shelf_cake("");
+    let t0 = 1_800_000_000;
+    assert!(cake_at(d.path(), &["ice"], t0).0);
+    let (ok, _, v) = cake_at(d.path(), &["show", "--foryou"], t0 + 10 * DAY);
+    assert!(ok);
+    let list = v["foryou"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(list[0]["line"].as_str().unwrap().contains("10 days"));
+    let (_, _, v) = cake_at(d.path(), &["show", "--fridge"], 1_792_800_000 + 100 * DAY);
+    assert_eq!(v["fridge"]["why"], "waiting on review");
+    assert_eq!(
+        v["fridge"]["review"]["still_want"], true,
+        "filled 2026-08-01, now ~2027: more than 90 days"
+    );
+    let (_, _, v) = cake_at(d.path(), &["show", "--fridge"], parse_day("2026-08-15"));
+    assert_eq!(v["fridge"]["review"]["still_want"], false);
+}
+
+fn parse_day(s: &str) -> u64 {
+    cake_core::shelf::parse_date(s).unwrap()
+}
