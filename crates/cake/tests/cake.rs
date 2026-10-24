@@ -901,3 +901,188 @@ fn show_foryou_and_show_fridge_print_just_those() {
 fn parse_day(s: &str) -> u64 {
     cake_core::shelf::parse_date(s).unwrap()
 }
+
+// ---- toss, undo, new --from-pop --------------------------------------------------------------
+
+const TOSS_PLAN: &str = "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n";
+
+fn tree_of(d: &Path, rev: &str) -> String {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(d)
+        .args(["rev-parse", &format!("{rev}^{{tree}}")])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+#[test]
+fn toss_is_a_dry_run_that_says_what_would_go_and_apply_removes_the_slice_and_undo_brings_it_back() {
+    let d = repo();
+    std::fs::write(d.path().join("plan.toml"), TOSS_PLAN).unwrap();
+    let before = std::fs::read_to_string(d.path().join("plan.toml")).unwrap();
+    let (ok, err, v) = cake_at(d.path(), &["toss", "pr/2"], 1_800_000_000);
+    assert!(ok, "{err}");
+    assert_eq!(v["applied"], false);
+    assert_eq!(v["slice"], "pr/2");
+    assert_eq!(
+        v["hunks"].as_array().unwrap().len(),
+        3,
+        "two in shared.txt, one new file"
+    );
+    let wip_tree = tree_of(d.path(), "wip");
+    assert_ne!(
+        v["wip_tree_without"], wip_tree,
+        "the wip without that slice is a different tree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("plan.toml")).unwrap(),
+        before,
+        "a dry run changes nothing"
+    );
+    assert!(!d.path().join("cake.oplog").exists());
+
+    let (ok, err, v) = cake_at(d.path(), &["toss", "pr/2", "--apply"], 1_800_000_000);
+    assert!(ok, "{err}");
+    assert_eq!(v["applied"], true);
+    let after = std::fs::read_to_string(d.path().join("plan.toml")).unwrap();
+    assert!(!after.contains("pr/2") && after.contains("pr/1"), "{after}");
+    let log = std::fs::read_to_string(d.path().join("cake.oplog")).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    assert!(log.contains("\"toss\"") && log.contains("pr/2"));
+
+    let (ok, err, v) = cake_at(d.path(), &["undo"], 1_800_000_100);
+    assert!(ok, "{err}");
+    assert_eq!(v["undone"], "toss");
+    let back = std::fs::read_to_string(d.path().join("plan.toml")).unwrap();
+    assert!(
+        back.contains("pr/2") && back.contains("shared.txt"),
+        "{back}"
+    );
+    assert!(
+        cake_at(d.path(), &["ice"], 1_800_000_200).0,
+        "the restored cake is iced again"
+    );
+    // nothing left to undo after the last op is undone
+    assert!(!cake_at(d.path(), &["undo"], 1_800_000_300).0);
+}
+
+#[test]
+fn toss_refuses_an_unknown_slice_and_a_slice_others_are_based_on_and_never_the_fridge_unnamed() {
+    let d = repo();
+    let plan = "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\nbase='pr/1'\ntake=['shared.txt']\n[fridge]\ntake=['new.txt']\n";
+    std::fs::write(d.path().join("plan.toml"), plan).unwrap();
+    let (ok, err, _) = cake_at(d.path(), &["toss", "pr/9", "--apply"], 1);
+    assert!(!ok && err.contains("pr/9"), "{err}");
+    let (ok, err, _) = cake_at(d.path(), &["toss", "pr/1", "--apply"], 1);
+    assert!(
+        !ok && err.contains("pr/2") && err.contains("based on"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("plan.toml")).unwrap(),
+        plan,
+        "refused: unchanged"
+    );
+    // the fridge only when named
+    let (ok, err, v) = cake_at(d.path(), &["toss", "fridge"], 1);
+    assert!(ok, "{err}");
+    assert_eq!(v["slice"], "fridge");
+    assert_eq!(v["hunks"].as_array().unwrap().len(), 1);
+}
+
+fn pop_repo() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    git(p, &["init", "-q", "-b", "main"]);
+    git(p, &["config", "user.email", "t@t"]);
+    git(p, &["config", "user.name", "t"]);
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    std::fs::write(p.join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+    std::fs::write(p.join("src/lib.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(
+        p.join(".cake-pop.toml"),
+        "stand = \"main\"\nstick = [\"Cargo.toml\"]\n",
+    )
+    .unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "stand"]);
+    git(p, &["checkout", "-q", "-b", "work"]);
+    std::fs::write(p.join("src/lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    std::fs::write(p.join("src/new.rs"), "fn n() {}\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "pop work"]);
+    d
+}
+
+#[test]
+fn new_from_pop_drafts_a_plan_for_the_pops_work_on_its_own_stand() {
+    let pop = pop_repo();
+    let out = tempfile::tempdir().unwrap();
+    let plan_path = out.path().join("plan.toml");
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .args([
+            "new",
+            "--from-pop",
+            pop.path().to_str().unwrap(),
+            "--wip",
+            "work",
+            "--out",
+            plan_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["stand"], "main");
+    assert_eq!(v["hunks"], 2);
+    let plan = std::fs::read_to_string(&plan_path).unwrap();
+    assert!(
+        plan.contains("base = \"main\""),
+        "its own stand is the base: {plan}"
+    );
+    assert!(plan.contains("src/**"), "{plan}");
+    // and the drafted plan is iced as written
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(out.path())
+        .args([
+            "ice",
+            "--repo",
+            pop.path().to_str().unwrap(),
+            "--wip",
+            "work",
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn a_pop_that_edited_a_stick_file_does_not_graduate() {
+    let pop = pop_repo();
+    let p = pop.path();
+    std::fs::write(p.join("Cargo.toml"), "[package]\nname='changed'\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "touched the stick"]);
+    let out = tempfile::tempdir().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .args([
+            "new",
+            "--from-pop",
+            p.to_str().unwrap(),
+            "--wip",
+            "work",
+            "--out",
+            out.path().join("plan.toml").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("Cargo.toml") && err.contains("stick"), "{err}");
+    assert!(!out.path().join("plan.toml").exists());
+}

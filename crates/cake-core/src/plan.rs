@@ -154,3 +154,93 @@ fn edit_take(tbl: &mut toml::Table, selector: &str, add: bool) {
         }
     }
 }
+
+/// [`draft`] with `[meta] base = "<stand>"` on top: a cake whose stand is not `main`.
+pub fn draft_with_base(units: &[Unit], base: &str) -> String {
+    format!("[meta]\nbase = {}\n\n{}", q(base), draft(units))
+}
+
+/// What a toss took out of the plan, enough to put it back: `kind` is `slice` or `fridge`.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct Tossed {
+    pub kind: String,
+    /// where the slice was in the plan (unused for the fridge)
+    pub index: usize,
+    pub id: String,
+    /// the slice (or fridge) table, as TOML
+    pub toml: String,
+}
+
+/// Take slice `id` (or, named, `fridge`) out of the plan. Refuses an unknown id and a slice another
+/// slice names as its `base`. Returns the new plan and what was taken. Comments are not kept.
+pub fn toss_slice(plan: &str, id: &str) -> Result<(String, Tossed)> {
+    let mut t: toml::Table = toml::from_str(plan)?;
+    if id == "fridge" {
+        let key = ["fridge", "box", "hold"]
+            .into_iter()
+            .find(|k| t.contains_key(*k))
+            .ok_or_else(|| anyhow!("the plan has no fridge"))?;
+        let old = t.remove(key).expect("found above");
+        let mut empty = toml::Table::new();
+        empty.insert("take".into(), toml::Value::Array(vec![]));
+        t.insert("fridge".into(), toml::Value::Table(empty));
+        let taken = Tossed {
+            kind: "fridge".into(),
+            index: 0,
+            id: id.into(),
+            toml: toml::to_string(&old)?,
+        };
+        return Ok((toml::to_string(&t)?, taken));
+    }
+    let Some(toml::Value::Array(slices)) = t.get_mut("slice") else {
+        bail!("the plan has no slices");
+    };
+    let Some(index) = slices
+        .iter()
+        .position(|s| s.get("id").and_then(|v| v.as_str()) == Some(id))
+    else {
+        bail!("no slice {id:?} in the plan");
+    };
+    if let Some(dep) = slices
+        .iter()
+        .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(|i| (i, s)))
+        .find(|(_, s)| s.get("base").and_then(|v| v.as_str()) == Some(id))
+        .map(|(i, _)| i.to_string())
+    {
+        bail!("{dep} is based on {id}; toss or re-base {dep} first");
+    }
+    let removed = slices.remove(index);
+    let taken = Tossed {
+        kind: "slice".into(),
+        index,
+        id: id.into(),
+        toml: toml::to_string(&removed)?,
+    };
+    Ok((toml::to_string(&t)?, taken))
+}
+
+/// Put back what [`toss_slice`] took.
+pub fn untoss(plan: &str, taken: &Tossed) -> Result<String> {
+    let mut t: toml::Table = toml::from_str(plan)?;
+    let table: toml::Table = toml::from_str(&taken.toml)?;
+    if taken.kind == "fridge" {
+        t.insert("fridge".into(), toml::Value::Table(table));
+        t.remove("box");
+        t.remove("hold");
+    } else {
+        let slices = t
+            .entry("slice")
+            .or_insert_with(|| toml::Value::Array(vec![]))
+            .as_array_mut()
+            .ok_or_else(|| anyhow!("slice is not an array"))?;
+        if slices
+            .iter()
+            .any(|s| s.get("id").and_then(|v| v.as_str()) == Some(taken.id.as_str()))
+        {
+            bail!("the plan already has a slice {}", taken.id);
+        }
+        let at = taken.index.min(slices.len());
+        slices.insert(at, toml::Value::Table(table));
+    }
+    Ok(toml::to_string(&t)?)
+}

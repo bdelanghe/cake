@@ -202,6 +202,7 @@ dependencies = [
  "jj-verbs",
  "serde_json",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

@@ -210,3 +210,38 @@ pub fn tree_check_with(
     }
     Ok(())
 }
+
+/// The tree `base` becomes when every owner EXCEPT `skip` is applied: wip without that owner's
+/// hunks. Writes nothing but a scratch index; returns the tree id.
+pub fn tree_without(
+    repo: &Path,
+    base: &str,
+    cut: &Cut,
+    us: &[Unit],
+    owned: &Owned,
+    skip: &str,
+) -> Result<String> {
+    let idx = tempfile::NamedTempFile::new()?;
+    let idx_path = idx.path().to_str().unwrap().to_string();
+    let env = [("GIT_INDEX_FILE", idx_path.as_str())];
+    std::fs::remove_file(idx.path()).ok();
+    git(repo, &["read-tree", base], &env, None)?;
+    let order: Vec<String> = cut
+        .slices
+        .iter()
+        .map(|s| s.id.clone())
+        .chain(["fridge".to_string()])
+        .collect();
+    for o in order.iter().filter(|o| *o != skip) {
+        let Some(ix) = owned.get(o) else { continue };
+        let refs: Vec<&Unit> = ix.iter().map(|&i| &us[i]).collect();
+        git(
+            repo,
+            &["apply", "--cached", "--unidiff-zero", "--binary", "-"],
+            &env,
+            Some(&patch_of(&refs)),
+        )
+        .with_context(|| format!("apply {o}"))?;
+    }
+    Ok(git(repo, &["write-tree"], &env, None)?.trim().to_string())
+}
