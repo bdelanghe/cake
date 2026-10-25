@@ -43,7 +43,8 @@ refuses a pop that edited a stick file; the `.cake-pop.toml` keys `stand` and `s
 Not built: `serve pr` against real GitHub (no TLS client, no token handling), `serve pr --test`,
 `serve pop <slice> [--remote] [--reroot]` (replaces serve subtree), `consume <pop>`, `stand`, `torte`,
 `cake mcp`, `cake ui`, the CLI using the hunk query (it still selects by `path#id` with git; plan `hunks =`,
-lock pinning by `lines()`), `split` / `squash_into` (commit rewriting), toss at the jj level (abandoning
+lock pinning by `lines()`; `Jj::split` and `Jj::squash_into` exist as library calls and no verb uses them yet,
+`squash_into` only into a parent), toss at the jj level (abandoning
 changes, bookmarks, closing PRs: there are no jj changes or bookmarks yet, so toss edits the plan and the
 wip is not rewritten), the age from the PR's `created_at` (the shelf uses the lock's `baked` time),
 fakehub's GraphQL operations, reviews and checks, `xtask dev-review`. There are no pop export/import verbs.

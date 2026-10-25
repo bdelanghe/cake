@@ -26,7 +26,9 @@ use jj_lib::workspace::Workspace;
 
 pub struct Jj {
     _dir: tempfile::TempDir,
-    repo: Arc<ReadonlyRepo>,
+    /// the repo as of the last rewrite (commits made by `split`/`squash_into` are in its index)
+    repo: std::sync::Mutex<Arc<ReadonlyRepo>>,
+    store: Arc<jj_lib::store::Store>,
     root: PathBuf,
     aliases: FilesetAliasesMap,
 }
@@ -64,10 +66,26 @@ impl Jj {
             &git_dir,
         ))
         .map_err(|e| anyhow!("init jj over {}: {e}", git_dir.display()))?;
+        // import the git refs, so the commits they point at are in jj's index and can be rewritten
+        // (this is the temp jj repo's view; the git repo's refs are not touched)
+        let repo_arc = pollster::block_on(async {
+            let mut tx = repo_arc.start_transaction();
+            let options = jj_lib::git::GitImportOptions {
+                abandon_unreachable_commits: false,
+                record_synthetic_predecessors: false,
+                remote_auto_track_bookmarks: Default::default(),
+            };
+            jj_lib::git::import_refs(tx.repo_mut(), &options)
+                .await
+                .map_err(|e| anyhow!("import git refs: {e}"))?;
+            tx.repo_mut().rebase_descendants().await?;
+            Ok::<_, anyhow::Error>(tx.commit("import git refs").await?)
+        })?;
         Ok(Jj {
             root: dir.path().to_path_buf(),
             _dir: dir,
-            repo: repo_arc,
+            store: repo_arc.store().clone(),
+            repo: std::sync::Mutex::new(repo_arc),
             aliases: FilesetAliasesMap::new(),
         })
     }
@@ -83,8 +101,16 @@ impl Jj {
     pub fn tree_of(&self, rev: &str) -> Result<MergedTree> {
         let hex = self.resolve_git(rev)?;
         let id = CommitId::try_from_hex(&hex).ok_or_else(|| anyhow!("bad commit id {hex}"))?;
-        let commit = self.repo.store().get_commit(&id)?;
+        let commit = self.store.get_commit(&id)?;
         Ok(commit.tree())
+    }
+
+    fn repo(&self) -> Arc<ReadonlyRepo> {
+        self.repo.lock().expect("repo lock").clone()
+    }
+
+    fn set_repo(&self, repo: Arc<ReadonlyRepo>) {
+        *self.repo.lock().expect("repo lock") = repo;
     }
 
     fn resolve_git(&self, rev: &str) -> Result<String> {
@@ -93,8 +119,7 @@ impl Jj {
         }
         use jj_lib::git_backend::GitBackend;
         let backend = self
-            .repo
-            .store()
+            .store
             .backend_impl::<GitBackend>()
             .ok_or_else(|| anyhow!("not a git backend"))?;
         let g = backend.git_repo();
@@ -279,14 +304,18 @@ impl Jj {
     /// content only; jj-lib's copy tracking is not used).
     pub fn file_changes(&self, base: &str, wip: &str) -> Result<Vec<FileChange>> {
         let (a, b) = (self.tree_of(base)?, self.tree_of(wip)?);
-        pollster::block_on(async {
+        pollster::block_on(self.changes_between(&a, &b))
+    }
+
+    async fn changes_between(&self, a: &MergedTree, b: &MergedTree) -> Result<Vec<FileChange>> {
+        {
             let all = jj_lib::matchers::EverythingMatcher;
-            let mut stream = a.diff_stream(&b, &all);
+            let mut stream = a.diff_stream(b, &all);
             let mut sides: Vec<(String, Side, Side)> = Vec::new();
             while let Some(e) = stream.next().await {
                 let Diff { before, after } = e.values?;
-                let before = self.read_side(&a, &e.path, &before).await?;
-                let after = self.read_side(&b, &e.path, &after).await?;
+                let before = self.read_side(a, &e.path, &before).await?;
+                let after = self.read_side(b, &e.path, &after).await?;
                 sides.push((e.path.as_internal_file_string().to_string(), before, after));
             }
             // fold exact-content (delete, add) pairs into renames
@@ -316,7 +345,7 @@ impl Jj {
             }
             out.sort_by(|p, q| p.path().cmp(q.path()));
             Ok(out)
-        })
+        }
     }
 
     /// What `query` picks in every changed file (files with nothing picked are listed with an
@@ -408,7 +437,16 @@ impl Jj {
         picks: &[(FileChange, Picked)],
     ) -> Result<MergedTree> {
         let (a, b) = (self.tree_of(base)?, self.tree_of(wip)?);
-        pollster::block_on(async {
+        pollster::block_on(self.tree_with_trees(&a, &b, picks))
+    }
+
+    async fn tree_with_trees(
+        &self,
+        a: &MergedTree,
+        b: &MergedTree,
+        picks: &[(FileChange, Picked)],
+    ) -> Result<MergedTree> {
+        {
             let store = a.store().clone();
             let mut builder = MergedTreeBuilder::new(a.clone());
             for (f, p) in picks {
@@ -416,11 +454,11 @@ impl Jj {
                     continue;
                 }
                 let before = match &f.before_path {
-                    Some(bp) => self.bytes_at(&a, bp).await?,
+                    Some(bp) => self.bytes_at(a, bp).await?,
                     None => None,
                 };
                 let after = match &f.after_path {
-                    Some(ap) => self.bytes_at(&b, ap).await?,
+                    Some(ap) => self.bytes_at(b, ap).await?,
                     None => None,
                 };
                 let renamed = p.file
@@ -484,7 +522,7 @@ impl Jj {
                 }
             }
             Ok(builder.write_tree().await?)
-        })
+        }
     }
 
     /// The hunks `query` picks, as serializable records (`--json`), in path order.
@@ -504,5 +542,145 @@ impl Jj {
             }
         }
         Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// rewriting commits by hunk
+
+/// What [`Jj::split`] made: commit ids (40 hex). No ref was moved.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SplitReport {
+    /// the picked hunks, on the original's parents
+    pub first: String,
+    /// the rest: the original's tree, now on top of `first`
+    pub second: String,
+}
+
+/// What [`Jj::squash_into`] made.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SquashReport {
+    /// the parent with the picked hunks added
+    pub into: String,
+    /// the child, same tree as before, on the rewritten parent
+    pub from: String,
+}
+
+impl Jj {
+    fn commit_of(&self, rev: &str) -> Result<jj_lib::commit::Commit> {
+        let hex = self.resolve_git(rev)?;
+        let id = CommitId::try_from_hex(&hex).ok_or_else(|| anyhow!("bad commit id {hex}"))?;
+        Ok(self.store.get_commit(&id)?)
+    }
+
+    /// The parents of a commit, as 40-hex ids.
+    pub fn parents_of(&self, rev: &str) -> Result<Vec<String>> {
+        Ok(self
+            .commit_of(rev)?
+            .parent_ids()
+            .iter()
+            .map(|i| i.hex())
+            .collect())
+    }
+
+    pub fn description_of(&self, rev: &str) -> Result<String> {
+        Ok(self.commit_of(rev)?.description().to_string())
+    }
+
+    /// Split `commit` in two by hunk: a first commit with only what `query` picks (on the original's
+    /// parents) and a second with the rest, whose tree is the original's. Descendants are rebased.
+    /// Refuses a query that picks nothing or everything. Like all of Jj it moves no git ref; the new
+    /// commits are returned by id.
+    pub fn split(&self, rev: &str, query: &Query, description: &str) -> Result<SplitReport> {
+        let commit = self.commit_of(rev)?;
+        pollster::block_on(async {
+            let repo = self.repo();
+            let parent_tree = commit.parent_tree(repo.as_ref()).await?;
+            let tree = commit.tree();
+            let changes = self.changes_between(&parent_tree, &tree).await?;
+            let picks: Vec<(FileChange, Picked)> = changes
+                .into_iter()
+                .map(|f| {
+                    let p = query.eval(&f, self)?;
+                    Ok((f, p))
+                })
+                .collect::<Result<_>>()?;
+            let first_tree = self.tree_with_trees(&parent_tree, &tree, &picks).await?;
+            if first_tree.tree_ids() == parent_tree.tree_ids() {
+                return Err(anyhow!(
+                    "the query picks nothing: there is nothing to split off"
+                ));
+            }
+            if first_tree.tree_ids() == tree.tree_ids() {
+                return Err(anyhow!(
+                    "the query picks everything: nothing would be left for the second commit"
+                ));
+            }
+            let mut tx = repo.start_transaction();
+            let first = tx
+                .repo_mut()
+                .new_commit(commit.parent_ids().to_vec(), first_tree)
+                .set_description(description)
+                .write()
+                .await?;
+            let second = tx
+                .repo_mut()
+                .rewrite_commit(&commit)
+                .set_parents(vec![first.id().clone()])
+                .set_tree(tree)
+                .write()
+                .await?;
+            tx.repo_mut().rebase_descendants().await?;
+            self.set_repo(tx.commit("cake split").await?);
+            Ok(SplitReport {
+                first: first.id().hex(),
+                second: second.id().hex(),
+            })
+        })
+    }
+
+    /// Move what `query` picks out of `from` and into its parent `into`. `from` keeps its tree (its
+    /// diff just shrinks); descendants are rebased. Only `into` = a parent of `from` is supported.
+    pub fn squash_into(&self, from: &str, into: &str, query: &Query) -> Result<SquashReport> {
+        let from_c = self.commit_of(from)?;
+        let into_c = self.commit_of(into)?;
+        if !from_c.parent_ids().contains(into_c.id()) {
+            return Err(anyhow!(
+                "{into} is not a parent of {from}: only squashing into a parent is supported"
+            ));
+        }
+        pollster::block_on(async {
+            let (into_tree, from_tree) = (into_c.tree(), from_c.tree());
+            let changes = self.changes_between(&into_tree, &from_tree).await?;
+            let picks: Vec<(FileChange, Picked)> = changes
+                .into_iter()
+                .map(|f| {
+                    let p = query.eval(&f, self)?;
+                    Ok((f, p))
+                })
+                .collect::<Result<_>>()?;
+            let new_into_tree = self.tree_with_trees(&into_tree, &from_tree, &picks).await?;
+            let mut tx = self.repo().start_transaction();
+            let new_into = tx
+                .repo_mut()
+                .rewrite_commit(&into_c)
+                .set_tree(new_into_tree)
+                .write()
+                .await?;
+            // the child keeps its tree and moves onto the rewritten parent
+            let new_from = tx
+                .repo_mut()
+                .rewrite_commit(&from_c)
+                .set_parents(vec![new_into.id().clone()])
+                .set_tree(from_tree)
+                .write()
+                .await?;
+            tx.repo_mut().rebase_descendants().await?;
+            self.set_repo(tx.commit("cake squash").await?);
+            Ok(SquashReport {
+                into: new_into.id().hex(),
+                from: new_from.id().hex(),
+            })
+        })
     }
 }
