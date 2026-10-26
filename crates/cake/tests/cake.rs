@@ -1086,3 +1086,47 @@ fn a_pop_that_edited_a_stick_file_does_not_graduate() {
     assert!(err.contains("Cargo.toml") && err.contains("stick"), "{err}");
     assert!(!out.path().join("plan.toml").exists());
 }
+
+/// An insert-only `-U0` hunk carries no context, so `git apply` places it by the `+` line number,
+/// which is wip's numbering. A slice that takes a later hunk of a file without the earlier ones
+/// must still land it after the same base line.
+#[test]
+fn a_later_insert_hunk_taken_alone_lands_at_its_base_line() {
+    use cake_core::tree::slice;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    git(p, &["init", "-q", "-b", "main"]);
+    git(p, &["config", "user.email", "t@t"]);
+    git(p, &["config", "user.name", "t"]);
+    let lines = |v: &[&str]| v.iter().map(|l| format!("{l}\n")).collect::<String>();
+    let base: Vec<String> = (1..=10).map(|i| i.to_string()).collect();
+    let base: Vec<&str> = base.iter().map(String::as_str).collect();
+    std::fs::write(p.join("f"), lines(&base)).unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "base"]);
+    git(p, &["checkout", "-q", "-b", "wip"]);
+    let wip = [
+        "1", "2", "A1", "A2", "3", "4", "5", "6", "7", "8", "B", "9", "10",
+    ];
+    std::fs::write(p.join("f"), lines(&wip)).unwrap();
+    git(p, &["commit", "-qam", "wip"]);
+    let us = units(p, "main", "wip").unwrap();
+    assert_eq!(us.len(), 2);
+    let c = cut(&format!(
+        "[[slice]]\nid = \"pr/b\"\ntitle = \"b\"\ntake = [\"f#{}\"]\n[fridge]\ntake = [\"f\"]\n",
+        us[1].id
+    ));
+    let out = tempfile::tempdir().unwrap();
+    let made = slice(p, "main", "wip", &c, out.path()).unwrap();
+    let shown = Command::new("git")
+        .arg("-C")
+        .arg(p)
+        .args(["show", &format!("{}:f", made[0].1)])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&shown.stdout),
+        lines(&["1", "2", "3", "4", "5", "6", "7", "8", "B", "9", "10"])
+    );
+    tree_check(p, "main", "wip", &c).unwrap();
+}

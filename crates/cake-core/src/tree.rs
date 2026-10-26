@@ -67,16 +67,78 @@ pub fn units(repo: &Path, base: &str, wip: &str) -> Result<Vec<Unit>> {
     Ok(parse(&d))
 }
 
-fn patch_of(units: &[&Unit]) -> String {
+/// Apply units `ix` to the scratch index (which already has `applied`), then count them applied.
+fn apply(
+    repo: &Path,
+    env: &[(&str, &str)],
+    us: &[Unit],
+    ix: &[usize],
+    applied: &mut Vec<usize>,
+) -> Result<()> {
+    git(
+        repo,
+        &["apply", "--cached", "--unidiff-zero", "--binary", "-"],
+        env,
+        Some(&patch_at(us, ix, applied)),
+    )?;
+    applied.extend_from_slice(ix);
+    Ok(())
+}
+
+/// `@@ -a[,k] +b[,m] @@<rest>` -> (a, k, m, rest).
+fn hunk_header(line: &str) -> Option<(i64, i64, i64, &str)> {
+    let s = line.strip_prefix("@@ -")?;
+    let (ranges, rest) = s.split_once(" @@")?;
+    let (old, new) = ranges.split_once(" +")?;
+    let range = |r: &str| -> Option<(i64, i64)> {
+        match r.split_once(',') {
+            Some((a, n)) => Some((a.parse().ok()?, n.parse().ok()?)),
+            None => Some((r.parse().ok()?, 1)),
+        }
+    };
+    let (a, k) = range(old)?;
+    let (_, m) = range(new)?;
+    Some((a, k, m, rest))
+}
+
+/// The patch for units `ix` (in diff order) onto a tree that already has units `applied`. The units
+/// come from one `base..wip` diff, so their `+` line numbers are wip's; with `-U0` an insert has no
+/// context and `git apply` places it by that number. Each header is renumbered for the tree it
+/// lands on: the old side shifted by the `applied` hunks above it in the file, the new side also by
+/// the hunks above it in this patch.
+fn patch_at(us: &[Unit], ix: &[usize], applied: &[usize]) -> String {
+    let delta = |j: usize, path: &str, a: i64| -> i64 {
+        let u = &us[j];
+        match (u.path == path, u.body.lines().next().and_then(hunk_header)) {
+            (true, Some((aj, kj, mj, _))) if aj < a => mj - kj,
+            _ => 0,
+        }
+    };
     let mut out = String::new();
     let mut last = "";
-    for u in units {
+    for (n, &i) in ix.iter().enumerate() {
+        let u = &us[i];
         if u.header != last {
             out.push_str(&u.header);
             last = &u.header;
         }
-        if !u.body.is_empty() {
-            out.push_str(&u.body);
+        if u.body.is_empty() {
+            continue;
+        }
+        let (first, lines) = u.body.split_once('\n').unwrap_or((&u.body, ""));
+        match hunk_header(first) {
+            Some((a, k, m, rest)) => {
+                let prev: i64 = applied.iter().map(|&j| delta(j, &u.path, a)).sum();
+                let here: i64 = ix[..n].iter().map(|&j| delta(j, &u.path, a)).sum();
+                let old = a + prev;
+                let new = old + here + i64::from(k == 0) - i64::from(m == 0);
+                out.push_str(&format!("@@ -{old},{k} +{new},{m} @@{rest}"));
+            }
+            None => out.push_str(first),
+        }
+        out.push('\n');
+        if !lines.is_empty() {
+            out.push_str(lines);
             out.push('\n');
         }
     }
@@ -128,6 +190,7 @@ pub fn slice_with(
     git(repo, &["read-tree", base], &env, None)?;
     let mut prev = git(repo, &["write-tree"], &env, None)?.trim().to_string();
     let mut made = Vec::new();
+    let mut applied = Vec::new();
     let order: Vec<String> = cut
         .slices
         .iter()
@@ -136,14 +199,7 @@ pub fn slice_with(
         .collect();
     for o in order {
         if let Some(ix) = owned.get(&o) {
-            let refs: Vec<&Unit> = ix.iter().map(|&i| &us[i]).collect();
-            git(
-                repo,
-                &["apply", "--cached", "--unidiff-zero", "--binary", "-"],
-                &env,
-                Some(&patch_of(&refs)),
-            )
-            .with_context(|| format!("apply {o}"))?;
+            apply(repo, &env, us, ix, &mut applied).with_context(|| format!("apply {o}"))?;
         }
         let tree = git(repo, &["write-tree"], &env, None)?.trim().to_string();
         let patch = git(
@@ -188,16 +244,10 @@ pub fn tree_check_with(
         .map(|s| s.id.clone())
         .chain(["fridge".to_string()])
         .collect();
+    let mut applied = Vec::new();
     for o in &order {
         let Some(ix) = owned.get(o) else { continue };
-        let refs: Vec<&Unit> = ix.iter().map(|&i| &us[i]).collect();
-        git(
-            repo,
-            &["apply", "--cached", "--unidiff-zero", "--binary", "-"],
-            &env,
-            Some(&patch_of(&refs)),
-        )
-        .with_context(|| format!("apply {o}"))?;
+        apply(repo, &env, us, ix, &mut applied).with_context(|| format!("apply {o}"))?;
     }
     let got = git(repo, &["write-tree"], &env, None)?;
     let want = git(repo, &["rev-parse", &format!("{wip}^{{tree}}")], &[], None)?;
@@ -232,16 +282,10 @@ pub fn tree_without(
         .map(|s| s.id.clone())
         .chain(["fridge".to_string()])
         .collect();
+    let mut applied = Vec::new();
     for o in order.iter().filter(|o| *o != skip) {
         let Some(ix) = owned.get(o) else { continue };
-        let refs: Vec<&Unit> = ix.iter().map(|&i| &us[i]).collect();
-        git(
-            repo,
-            &["apply", "--cached", "--unidiff-zero", "--binary", "-"],
-            &env,
-            Some(&patch_of(&refs)),
-        )
-        .with_context(|| format!("apply {o}"))?;
+        apply(repo, &env, us, ix, &mut applied).with_context(|| format!("apply {o}"))?;
     }
     Ok(git(repo, &["write-tree"], &env, None)?.trim().to_string())
 }
