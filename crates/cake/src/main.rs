@@ -37,6 +37,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   fridge  list the hunks held back in the fridge with the plan's reason
   list    every hunk with its id
   plan    draft a cut file from the wip: one slice per top-level directory, iced as written
+  plan --from-pr-records <dir>   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported
   show    the whole cake: every owner with its hunks, and whether it is iced
   move <path#id> <owner|fridge>   send one hunk elsewhere; re-ices, and leaves the plan alone if it would not be iced
   show --foryou | --fridge   the stale slices (oldest first, with land / fridge / toss), or the fridge and how long it has been there
@@ -276,7 +277,47 @@ fn main() -> Result<()> {
             }
         }
         Some("plan") => {
-            let us = tree::units(&repo, &arg(&args, "--base", "main"), &wip)?;
+            let base = arg(&args, "--base", "main");
+            let us = tree::units(&repo, &base, &wip)?;
+            if let Some(i) = args.iter().position(|a| a == "--from-pr-records") {
+                let dir = args
+                    .get(i + 1)
+                    .filter(|d| !d.starts_with("--"))
+                    .ok_or_else(|| anyhow::anyhow!("--from-pr-records takes a directory"))?;
+                let (recs, hold) = cake_core::records::read_dir(std::path::Path::new(dir))?;
+                let (text, rep) = cake_core::records::plan(&recs, &hold, &us, &base);
+                if as_json {
+                    show(json!({ "plan": text, "report": rep }));
+                } else {
+                    print!("{text}");
+                    eprintln!(
+                        "{} slice(s), {} record(s) not cut (no Paths), {} shared file(s) kept by the earliest, {} leftover file(s) put in the fridge",
+                        rep.slices.len(),
+                        rep.not_cut.len(),
+                        rep.shared.len(),
+                        rep.leftovers.len()
+                    );
+                    for (s, b) in &rep.base_unresolved {
+                        eprintln!("base unresolved: {s}: Base: {b} (stacks on the previous slice)");
+                    }
+                    for (o, p) in &rep.unmatched {
+                        eprintln!("names nothing in the diff: {o}: {p}");
+                    }
+                    for (o, p) in &rep.untranslated {
+                        eprintln!("fileset form not translated: {o}: {p}");
+                    }
+                    for (p, w, rest) in &rep.shared {
+                        eprintln!(
+                            "shared: {p} kept by {w} (also named by {})",
+                            rest.join(", ")
+                        );
+                    }
+                    for p in &rep.leftovers {
+                        eprintln!("leftover: {p}");
+                    }
+                }
+                return Ok(());
+            }
             let text = cake_core::plan::draft(&us);
             if as_json {
                 show(json!({ "plan": text }));
