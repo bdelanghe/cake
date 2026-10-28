@@ -63,11 +63,11 @@ fn each_slice_is_one_described_commit_stacked_from_main_and_the_wip_is_untouched
     assert_eq!(b[1].parent, b[0].commit);
     assert_eq!(
         out(p, &["log", "-1", "--format=%B", &b[0].commit]),
-        "feat(a): a\n\n## Why\nbecause a."
+        "feat(a): a\n\n## Why\nbecause a.\n\nCake-Slice: 01-a"
     );
     assert_eq!(
         out(p, &["log", "-1", "--format=%B", &b[1].commit]),
-        "feat(b): b"
+        "feat(b): b\n\nCake-Slice: 02-b"
     );
     // the wip's author and dates
     assert_eq!(

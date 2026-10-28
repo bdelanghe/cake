@@ -39,11 +39,12 @@ impl Baked {
     }
 }
 
-/// The message of a slice's commit: its title, then its prose.
-pub fn message(title: &str, prose: Option<&str>) -> String {
+/// The message of a slice's commit: its title, then its prose, then the `Cake-Slice` trailer
+/// that names the slice (stable however its PR title or branch is named).
+pub fn message(title: &str, prose: Option<&str>, slice: &str) -> String {
     match prose.map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => format!("{title}\n\n{p}\n"),
-        None => format!("{title}\n"),
+        Some(p) => format!("{title}\n\n{p}\n\nCake-Slice: {slice}\n"),
+        None => format!("{title}\n\nCake-Slice: {slice}\n"),
     }
 }
 
@@ -116,7 +117,7 @@ pub fn bake(
                 (step.tree.clone(), vec![])
             }
         };
-        let msg = message(&s.title, s.prose.as_deref());
+        let msg = message(&s.title, s.prose.as_deref(), &s.id);
         let commit = git(
             repo,
             &[

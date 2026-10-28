@@ -25,6 +25,12 @@ pub struct Meta {
     /// The branch a PR on the base goes into, when `base` is not a branch name (a commit, or
     /// `origin/main`). Absent = `base`.
     pub trunk: Option<String>,
+    /// How a slice's branch is named when the slice has no `head` of its own: `{n}` its place in
+    /// the plan (1..), `{id}` its id, `{slug}` the first three words of its `outcome` (else its id).
+    /// Absent = `head_prefix` + id. E.g. `stack/{n}-{slug}`.
+    pub branch: Option<String>,
+    /// The most words a slice's `outcome` may have (default 6); `ice` fails a longer one.
+    pub title_words: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -48,6 +54,12 @@ pub struct Slice {
     /// The slice's prose (markdown): the body of the commit `cake bake` makes for it, and so the
     /// prose of its PR. Seeded once from a record's `## Why` and `## What changes`, then owned here.
     pub prose: Option<String>,
+    /// What the PR does, in plain words (at most `[meta] title_words`): the PR title is then
+    /// `<n>/<m> <outcome>`, and the conventional commit subject moves into the body.
+    pub outcome: Option<String>,
+    /// The branch this slice's PR is on, when it must not follow `[meta] branch`: an open PR keeps
+    /// its head (GitHub closes a PR whose head branch is renamed; measured, docs/naming.md).
+    pub head: Option<String>,
     pub take: Vec<String>,
     /// This slice's own threshold (`3d`, `2w`); absent = the plan's.
     pub stale_after: Option<String>,
