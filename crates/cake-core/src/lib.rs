@@ -4,6 +4,7 @@ pub mod cut;
 pub mod derive;
 pub mod diff;
 pub mod lock;
+pub mod pins;
 pub mod plan;
 pub mod records;
 pub mod resolve;

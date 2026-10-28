@@ -114,7 +114,8 @@ PR but not in the tree check. `cake plan` drafts one linear chain; independent d
 
 ## Naming
 
-See docs/naming.md: slice ids are stable (`Cake-Slice` trailer); a slice `outcome` makes the PR title `<n>/<m> <outcome>`
+See docs/naming.md: `cake pin <slice>` / `unpin` (planning → pinned: PR ready, held still by `ice --check`); every body opens with a
+glance `n/m · outcome · phase` and the why in one sentence. Slice ids are stable (`Cake-Slice` trailer); a slice `outcome` makes the PR title `<n>/<m> <outcome>`
 (budget `[meta] title_words`, default 6, enforced by `ice`); `[meta] branch` names new branches; an open PR keeps its head.
 
 ## GitHub wire types are generated

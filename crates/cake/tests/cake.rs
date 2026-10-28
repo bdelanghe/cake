@@ -628,6 +628,74 @@ fn only_jj_verbs_links_jj_lib() {
 }
 
 #[test]
+fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() {
+    let d = repo();
+    let p = d.path();
+    let plan = |title: &str| {
+        format!(
+            "[[slice]]\nid='pr/1'\ntitle='{title}'\noutcome='A5 is kept'\ndraft=true\nprose=\"## Why\\nA5 was lost on export. It mattered.\\n\\n## What changes\\n- a.txt\"\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ndraft=true\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n"
+        )
+    };
+    std::fs::write(p.join("plan.toml"), plan("fix(a): a5 survives")).unwrap();
+    let cake = |a: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .args(a)
+            .args(["--wip", "wip", "--plan", "plan.toml"])
+            .output()
+            .unwrap()
+    };
+    let serve = || {
+        let o = cake(&["serve", "pr", "--github-repo", "o/r", "--dry-run", "--json"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+    };
+    // drafting: the glance says planning, and the PR is a draft
+    let v = serve();
+    let body = v["requests"][0]["body"]["body"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        body.starts_with(
+            "> **1/2 · A5 is kept · planning**\n> A5 was lost on export.\n\n`fix(a): a5 survives`"
+        ),
+        "{body}"
+    );
+    assert_eq!(v["requests"][0]["body"]["draft"], true);
+    // pin: ready for review, and the glance says pinned
+    assert!(cake(&["ice"]).status.success());
+    let o = cake(&["pin", "pr/1"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v = serve();
+    assert!(
+        v["requests"][0]["body"]["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("> **1/2 · A5 is kept · pinned**")
+    );
+    assert!(
+        v["requests"][0]["body"].get("draft").is_none(),
+        "pinned = ready for review"
+    );
+    assert_eq!(
+        v["requests"][1]["body"]["draft"], true,
+        "pr/2 is still planning"
+    );
+    assert!(cake(&["ice", "--check"]).status.success());
+    // a pinned slice's PR body may not move: the plan's subject changes, ice --check fails
+    std::fs::write(p.join("plan.toml"), plan("fix(a): a5 is kept on export")).unwrap();
+    assert!(cake(&["ice"]).status.success());
+    let o = cake(&["ice", "--check"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("pr/1: pinned, but its PR body changed"));
+    // unpinned, it is free again
+    assert!(cake(&["unpin", "pr/1"]).status.success());
+    assert!(cake(&["ice", "--check"]).status.success());
+    assert!(!p.join("cake.pins").exists(), "no pins, no file");
+}
+
+#[test]
 fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_the_body() {
     let d = repo();
     std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='fix(a): a5 survives'\noutcome='A5 is kept'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
@@ -654,7 +722,7 @@ fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_t
         v["requests"][0]["body"]["body"]
             .as_str()
             .unwrap()
-            .starts_with("`fix(a): a5 survives`\n\n")
+            .starts_with("> **1/2 · A5 is kept · ready**\n\n`fix(a): a5 survives`\n\n")
     );
     assert_eq!(
         v["requests"][1]["body"]["title"], "two",
