@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::diff::Unit;
-use crate::resolve::glob;
+use crate::resolve::{claims, glob};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -163,6 +163,10 @@ struct Owner {
     take: Vec<String>,
 }
 
+/// What a plan drafted from PR records never serves by default: the records and patches themselves
+/// (`pr/`), qualifier's local `.qual` annotations, and the CLAUDE.md hunk that points at qualifier.
+pub const NEVER: &[&str] = &["pr/**", ".qual", "**/.qual", "CLAUDE.md~qualifier"];
+
 fn q(s: &str) -> String {
     toml::Value::String(s.to_string()).to_string()
 }
@@ -170,13 +174,16 @@ fn q(s: &str) -> String {
 /// The cut file for `records` over the diff `units`, with `hold` (HOLD.md's Paths) as the fridge.
 /// `linear`: every record stacks on the one before, as `pr/cut.sh` cuts them (`jj split` keeps the
 /// rest on top), and the `Base:` lines stay in the bodies only; otherwise a `Base:` naming `main`
-/// or an earlier record becomes the slice's base.
+/// or an earlier record becomes the slice's base. `never`: what no slice may serve (`[fridge]
+/// never`); a record's selector that reaches it is narrowed to the rest (exact paths, or hunk ids
+/// where a file is partly never served).
 pub fn plan(
     records: &[Record],
     hold: &[String],
     units: &[Unit],
     base: &str,
     linear: bool,
+    never: &[String],
 ) -> (String, Report) {
     let mut paths: Vec<&str> = units.iter().map(|u| u.path.as_str()).collect();
     paths.dedup();
@@ -258,6 +265,29 @@ pub fn plan(
     }
     let n = owners.len() - 1;
     owners[n].take.extend(rep.leftovers.iter().cloned());
+    let is_never = |u: &Unit| never.iter().any(|x| claims(x, u));
+    for o in owners[..n].iter_mut() {
+        let mut take: Vec<String> = vec![];
+        for t in &o.take {
+            let hits: Vec<&Unit> = units.iter().filter(|u| claims(t, u)).collect();
+            if !hits.iter().any(|u| is_never(u)) {
+                take.push(t.clone());
+                continue;
+            }
+            for u in hits.iter().filter(|u| !is_never(u)) {
+                let partly = units.iter().any(|x| x.path == u.path && is_never(x));
+                let sel = if partly {
+                    format!("{}#{}", u.path, u.id)
+                } else {
+                    u.path.clone()
+                };
+                if !take.contains(&sel) {
+                    take.push(sel);
+                }
+            }
+        }
+        o.take = take;
+    }
 
     let list = |t: &[String]| {
         t.iter()
@@ -294,6 +324,9 @@ pub fn plan(
         out += &format!("take = [\n{}]\n", list(&owners[i].take));
     }
     out += "\n[fridge]\nwhy = \"HOLD.md: not in any PR\"\n";
+    if !never.is_empty() {
+        out += &format!("never = [\n{}]\n", list(never));
+    }
     if !rep.leftovers.is_empty() {
         out += &format!(
             "# {} leftover file(s) after the HOLD.md patterns: no record and not HOLD.md names them\n",
