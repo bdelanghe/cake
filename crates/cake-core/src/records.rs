@@ -34,6 +34,8 @@ pub struct Record {
     pub body: String,
     /// the Paths block, one jj fileset pattern per line
     pub paths: Vec<String>,
+    /// the `## Proves` section's list items: moved into the plan (`proves`), which owns them
+    pub proves: Vec<String>,
 }
 
 /// The fenced block after the line starting `Paths (`.
@@ -59,6 +61,21 @@ pub fn paths_block(text: &str) -> Vec<String> {
     out
 }
 
+/// The list items (`- x` or `* x`) under a `## Proves` heading, up to the next heading.
+pub fn proves_section(text: &str) -> Vec<String> {
+    text.lines()
+        .skip_while(|l| l.trim() != "## Proves")
+        .skip(1)
+        .take_while(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let t = l.trim_start();
+            t.strip_prefix("- ")
+                .or_else(|| t.strip_prefix("* "))
+                .map(|x| x.trim().to_string())
+        })
+        .collect()
+}
+
 pub fn parse_record(stem: &str, text: &str) -> Record {
     let title = text
         .lines()
@@ -79,6 +96,7 @@ pub fn parse_record(stem: &str, text: &str) -> Record {
         base,
         body,
         paths: paths_block(text),
+        proves: proves_section(text),
     }
 }
 
@@ -261,7 +279,18 @@ pub fn plan(
         if let Some(b) = &bases[i] {
             out += &format!("base = {}\n", q(b));
         }
-        out += &format!("body = {}\ndraft = true\n", q(&r.body));
+        // the body is derived by `cake serve pr`, never copied from the record; draft as
+        // pr/open.sh opens it
+        out += "draft = true\n";
+        if !r.proves.is_empty() {
+            out += &format!(
+                "proves = [\n{}]\n",
+                r.proves
+                    .iter()
+                    .map(|p| format!("  {},\n", q(p)))
+                    .collect::<String>()
+            );
+        }
         out += &format!("take = [\n{}]\n", list(&owners[i].take));
     }
     out += "\n[fridge]\nwhy = \"HOLD.md: not in any PR\"\n";

@@ -24,10 +24,19 @@ Every verb takes `--json` (one JSON value on stdout, same data as the text).
   open (recorded `GET .../pulls?state=open` and `GET .../stacks` replies, or the fakehub): a slice whose branch has an
   open PR keeps it and gets a `PATCH` for each of base, title, body that differs (an app's footer on the body is
   kept); a missing one is created; the Stack is kept, extended with `add`, or unstacked and made again. Every
-  difference is named (also `draft`, which REST cannot change, and an open PR on a slice's branch no slice serves).
-  `--remote R` compares each slice's tree with `R/<branch>`: same, differs, missing.
-- `cake plan --from-pr-records <dir> --linear`  as `pr/cut.sh` cuts: each record on the one before; the record is
-  the body and the PR a draft, as `pr/open.sh` opens it; the ids are the branch names (`head_prefix = ""`).
+  difference is named (also an open PR on a slice's branch no slice serves). `--remote R` compares each slice's
+  tree with `R/<branch>`: same, differs, missing. `--bodies` prints each derived title and body.
+- The PR body is derived, never copied: prose from the commits in `base..wip` that change only the slice's files
+  (outside the fridge; `wip:` and `HOLD` commits are private and never prose), the lead commit's subject as the
+  title (else the plan's), then the stack position and base, the files with their sizes, the `#[test]` functions
+  the slice adds, and the plan's `proves`. A squashed wip has no per-slice commit, and the body says so.
+- The PR's state lives in the plan: `draft`, `assignees`, `reviewers`, `labels` per slice (absent = not managed).
+  Serving makes GitHub match (REST for assignees, reviewers, labels; GitHub's GraphQL `markPullRequestReadyForReview`
+  / `convertPullRequestToDraft` for draft, the one thing REST cannot set). `cake ice --check --github-repo o/r
+  --open pulls.json [--stacks stacks.json]` fails when GitHub has drifted from what the cake derives.
+- `cake plan --from-pr-records <dir> --linear`  as `pr/cut.sh` cuts: each record on the one before; title, paths,
+  `draft = true` (as `pr/open.sh` opens) and the record's `## Proves` items move into the plan; the record's text is
+  not the body. The ids are the branch names (`head_prefix = ""`).
 
 ## Built / not built
 

@@ -29,7 +29,7 @@ pub fn operation<'a>(spec: &'a Value, method: &str, path: &str) -> Result<&'a Va
             && t.iter().zip(&segs).all(|(t, s)| {
                 if t.starts_with('{') {
                     // an integer path parameter must be digits
-                    !matches!(*t, "{pull_number}" | "{stack_number}")
+                    !matches!(*t, "{pull_number}" | "{stack_number}" | "{issue_number}")
                         || s.bytes().all(|b| b.is_ascii_digit())
                 } else {
                     t == s
@@ -77,32 +77,51 @@ pub fn type_ok(schema: &Value, v: &Value) -> Result<(), String> {
 }
 
 /// `req` against the published description: the route exists, the body has every required field,
-/// no field the description does not name, and each field's type and array bounds.
+/// no field the description does not name, and each field's type and array bounds. A body
+/// described by `oneOf` conforms when one alternative does.
 pub fn conforms(spec: &Value, req: &Request) -> Result<(), String> {
     let op = operation(spec, &req.method, &req.path)?;
+    let id = op["operationId"].as_str().unwrap_or("?");
     let schema = &op["requestBody"];
-    if schema.is_null() {
+    if schema.is_null() || (schema["nullable"] == true && req.body.is_null()) {
         return if req.body.is_null() || req.body == json!({}) {
             Ok(())
         } else {
-            Err(format!(
-                "{} takes no body, got {}",
-                op["operationId"], req.body
-            ))
+            Err(format!("{id} takes no body, got {}", req.body))
         };
     }
-    let body = req.body.as_object().ok_or("body is not an object")?;
+    match schema["oneOf"].as_array() {
+        Some(alts) => {
+            let why: Vec<String> = alts
+                .iter()
+                .map(|a| body_conforms(a, &req.body).err().unwrap_or_default())
+                .collect();
+            if why.iter().any(String::is_empty) {
+                Ok(())
+            } else {
+                Err(format!("{id}: no alternative fits: {}", why.join("; ")))
+            }
+        }
+        None => body_conforms(schema, &req.body).map_err(|e| format!("{id}: {e}")),
+    }
+}
+
+fn body_conforms(schema: &Value, body: &Value) -> Result<(), String> {
+    if schema["type"] == "array" {
+        return type_ok(schema, body);
+    }
+    let body = body.as_object().ok_or("body is not an object")?;
     for r in schema["required"].as_array().into_iter().flatten() {
         if !body.contains_key(r.as_str().unwrap()) {
-            return Err(format!("{}: {r} is required", op["operationId"]));
+            return Err(format!("{r} is required"));
         }
     }
     for (k, v) in body {
         let prop = &schema["properties"][k];
         if prop.is_null() {
-            return Err(format!("{}: no property {k}", op["operationId"]));
+            return Err(format!("no property {k}"));
         }
-        type_ok(prop, v).map_err(|e| format!("{}: {k}: {e}", op["operationId"]))?;
+        type_ok(prop, v).map_err(|e| format!("{k}: {e}"))?;
     }
     Ok(())
 }
@@ -131,4 +150,11 @@ pub fn toolpath_open_stack() -> Vec<Pr> {
         Pr::from_github(&list[0]).unwrap()
     })
     .collect()
+}
+
+pub fn golden_text(rel: &str) -> String {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(rel);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p:?}: {e}"))
 }

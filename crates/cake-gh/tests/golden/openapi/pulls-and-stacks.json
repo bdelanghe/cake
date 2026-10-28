@@ -962,6 +962,551 @@
           }
         }
       }
+    },
+    "/repos/{owner}/{repo}/issues/{issue_number}/assignees": {
+      "post": {
+        "operationId": "issues/add-assignees",
+        "summary": "Add assignees to an issue",
+        "description": "Adds up to 10 assignees to an issue. Users already assigned to an issue are not replaced.",
+        "parameters": [
+          {
+            "name": "owner",
+            "description": "The account owner of the repository. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "description": "The name of the repository without the `.git` extension. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issue_number",
+            "description": "The number that identifies the issue.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "type": "object",
+          "properties": {
+            "assignees": {
+              "type": "array",
+              "description": "Usernames of people to assign this issue to. _NOTE: Only users with push access can add assignees to an issue. Assignees are silently ignored otherwise._",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "login": {
+                        "type": "string",
+                        "description": "The login of the user to assign."
+                      },
+                      "rationale": {
+                        "type": "string",
+                        "description": "Optional reasoning for adding this assignee."
+                      },
+                      "suggest": {
+                        "type": "boolean",
+                        "description": "If `true`, the assignee is stored as a pending suggestion for human review rather than applied directly."
+                      },
+                      "confidence": {
+                        "type": "string",
+                        "description": "The confidence level for this assignee choice.",
+                        "enum": [
+                          "low",
+                          "medium",
+                          "high"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "login"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "$ref": "#/components/schemas/issue"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "issues/remove-assignees",
+        "summary": "Remove assignees from an issue",
+        "description": "Removes one or more assignees from an issue.",
+        "parameters": [
+          {
+            "name": "owner",
+            "description": "The account owner of the repository. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "description": "The name of the repository without the `.git` extension. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issue_number",
+            "description": "The number that identifies the issue.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "type": "object",
+          "properties": {
+            "assignees": {
+              "type": "array",
+              "description": "Usernames of assignees to remove from an issue. _NOTE: Only users with push access can remove assignees from an issue. Assignees are silently ignored otherwise._",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/schemas/issue"
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers": {
+      "post": {
+        "operationId": "pulls/request-reviewers",
+        "summary": "Request reviewers for a pull request",
+        "description": "Requests reviews for a pull request from a given set of users and/or teams.\nThis endpoint triggers [notifications](https://docs.github.com/github/managing-subscriptions-and-notifications-on-github/about-notifications). Creating content too quickly using this endpoint may result in secondary rate limiting. For more information, see \"[Rate limits for the API](https://docs.github.com/rest/using-the-rest-api/rate-limits-for-the-rest-api#about-secondary-rate-limits)\" and \"[Best practices for using the REST API](https://docs.github.com/rest/guides/best-practices-for-using-the-rest-api).\"",
+        "parameters": [
+          {
+            "name": "owner",
+            "description": "The account owner of the repository. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "description": "The name of the repository without the `.git` extension. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "description": "The number that identifies the pull request.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "type": "object",
+          "properties": {
+            "reviewers": {
+              "type": "array",
+              "description": "An array of user `login`s that will be requested.",
+              "items": {
+                "type": "string"
+              }
+            },
+            "team_reviewers": {
+              "type": "array",
+              "description": "An array of team `slug`s that will be requested.",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "anyOf": [
+            {
+              "required": [
+                "reviewers"
+              ]
+            },
+            {
+              "required": [
+                "team_reviewers"
+              ]
+            }
+          ]
+        },
+        "responses": {
+          "201": {
+            "$ref": "#/components/schemas/pull-request-simple"
+          },
+          "422": {},
+          "403": {
+            "$ref": "#/components/responses/forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/service_unavailable"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "pulls/remove-requested-reviewers",
+        "summary": "Remove requested reviewers from a pull request",
+        "description": "Removes review requests from a pull request for a given set of users and/or teams.",
+        "parameters": [
+          {
+            "name": "owner",
+            "description": "The account owner of the repository. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "description": "The name of the repository without the `.git` extension. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "description": "The number that identifies the pull request.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "type": "object",
+          "properties": {
+            "reviewers": {
+              "type": "array",
+              "description": "An array of user `login`s that will be removed.",
+              "items": {
+                "type": "string"
+              }
+            },
+            "team_reviewers": {
+              "type": "array",
+              "description": "An array of team `slug`s that will be removed.",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "reviewers"
+          ]
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/schemas/pull-request-simple"
+          },
+          "422": {
+            "$ref": "#/components/responses/validation_failed"
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/issues/{issue_number}/labels": {
+      "put": {
+        "operationId": "issues/set-labels",
+        "summary": "Set labels for an issue",
+        "description": "Removes any previous labels and sets the new labels for an issue.",
+        "parameters": [
+          {
+            "name": "owner",
+            "description": "The account owner of the repository. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "description": "The name of the repository without the `.git` extension. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issue_number",
+            "description": "The number that identifies the issue.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "labels": {
+                  "type": "array",
+                  "minItems": 1,
+                  "description": "The names of the labels to set for the issue. The labels you set replace any existing labels. You can pass an empty array to remove all labels. Alternatively, you can pass a single label as a `string` or an `array` of labels directly, but GitHub recommends passing an object with the `labels` key. You can also add labels to the existing labels for an issue. For more information, see \"[Add labels to an issue](https://docs.github.com/rest/issues/labels#add-labels-to-an-issue).\"",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "object",
+              "properties": {
+                "labels": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "responses": {
+          "200": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/label"
+            }
+          },
+          "301": {
+            "$ref": "#/components/responses/moved_permanently"
+          },
+          "404": {
+            "$ref": "#/components/responses/not_found"
+          },
+          "410": {
+            "$ref": "#/components/responses/gone"
+          },
+          "422": {
+            "$ref": "#/components/responses/validation_failed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "issues/remove-all-labels",
+        "summary": "Remove all labels from an issue",
+        "description": "Removes all labels from an issue.",
+        "parameters": [
+          {
+            "name": "owner",
+            "description": "The account owner of the repository. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "description": "The name of the repository without the `.git` extension. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issue_number",
+            "description": "The number that identifies the issue.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": null,
+        "responses": {
+          "204": {},
+          "301": {
+            "$ref": "#/components/responses/moved_permanently"
+          },
+          "404": {
+            "$ref": "#/components/responses/not_found"
+          },
+          "410": {
+            "$ref": "#/components/responses/gone"
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/pulls/{pull_number}/merge-async": {
+      "put": {
+        "operationId": "pulls/merge-async",
+        "summary": "Merge a pull request asynchronously",
+        "description": "Merges a pull request into the base branch in the background or adds it to a merge queue. Background processing allows certain types of errors to be retried and reduces the risk of timeouts for complex merges.\n\nThis is the required API for merging stacked pull requests. For a stacked pull request, the operation includes all open downstack pull requests.\n\nA new asynchronous merge request returns a `202` response with a UUID that can be used to [fetch the result of the merge](https://docs.github.com/rest/pulls/pulls#get-the-result-of-an-asynchronous-merge). If another asynchronous merge request is already pending for this pull request, a `409` response returns that request's UUID and merge options instead.\n\nIf the pull request is already merged or already in a merge queue, a `200` response is returned immediately. A `merged` result includes the merge commit OID. An `enqueued` result means the pull request was added to the merge queue, not that it has merged.\n\nIf the pull request cannot be merged (e.g. because it is closed, or still a draft) this result will be returned immediately with a `400` response status. Branch protection rules and repository rules are not run at this stage, only basic pull request state checks are performed.",
+        "parameters": [
+          {
+            "name": "owner",
+            "description": "The account owner of the repository. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "description": "The name of the repository without the `.git` extension. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "description": "The number that identifies the pull request.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "type": "object",
+          "nullable": true,
+          "properties": {
+            "commit_title": {
+              "type": "string",
+              "description": "Title for the automatic commit message. Only supported for direct merges."
+            },
+            "commit_message": {
+              "type": "string",
+              "description": "Extra detail to append to automatic commit message. Only supported for direct merges."
+            },
+            "sha": {
+              "type": "string",
+              "description": "SHA that pull request head must match to allow merge. If not provided, the current head of the PR at the time of the request will be used; if the PR is pushed in between the merge being requested and being executed, the merge will be cancelled."
+            },
+            "merge_method": {
+              "type": "string",
+              "description": "The merge method to use for a direct merge. Only supported for direct merges.",
+              "enum": [
+                "merge",
+                "squash",
+                "rebase"
+              ]
+            },
+            "merge_action": {
+              "type": "string",
+              "description": "The action that will be taken to merge the pull request. `direct_merge` merges the pull request directly without using a merge queue; `merge_queue` adds the pull request to a merge queue; `default` uses a merge queue if one is configured for the target branch, or merges directly otherwise. If omitted, defaults to `default`.",
+              "enum": [
+                "default",
+                "direct_merge",
+                "merge_queue"
+              ]
+            },
+            "bypass_rules": {
+              "type": "boolean",
+              "default": false,
+              "description": "Whether to bypass repository rules that the authenticated actor is permitted to bypass."
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/schemas/pull-request-merge-async-result"
+          },
+          "200": {
+            "$ref": "#/components/schemas/pull-request-merge-async-result"
+          },
+          "409": {
+            "$ref": "#/components/schemas/pull-request-merge-async-result"
+          },
+          "400": {
+            "$ref": "#/components/schemas/pull-request-merge-async-result"
+          },
+          "422": {
+            "$ref": "#/components/responses/validation_failed"
+          },
+          "403": {
+            "$ref": "#/components/responses/forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/not_found"
+          }
+        }
+      }
     }
   },
   "schemas": {

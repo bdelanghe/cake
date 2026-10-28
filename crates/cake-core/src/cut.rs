@@ -36,6 +36,15 @@ pub struct Slice {
     pub body: Option<String>,
     /// Open the PR as a draft (absent = ready for review).
     pub draft: Option<bool>,
+    /// The PR's state lives here; GitHub is its projection. Absent = cake leaves that field alone;
+    /// present (even empty) = GitHub is made to hold exactly this list.
+    pub assignees: Option<Vec<String>>,
+    /// Requested reviewers (logins).
+    pub reviewers: Option<Vec<String>>,
+    pub labels: Option<Vec<String>>,
+    /// The claims this slice proves, one per line ("claim → test"); the body's `## Proves`.
+    #[serde(default)]
+    pub proves: Vec<String>,
     pub take: Vec<String>,
     /// This slice's own threshold (`3d`, `2w`); absent = the plan's.
     pub stale_after: Option<String>,
