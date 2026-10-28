@@ -743,10 +743,25 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         .iter()
         .map(|r| r["path"].as_str().unwrap())
         .collect();
-    assert_eq!(paths, ["/repos/o/r/pulls", "/repos/o/r/stacks"], "{v}");
-    assert_eq!(v["requests"][0]["body"]["base"], "cake/pr/1");
+    // the open PR's body is not what the repo derives: patched; pr/2 is created; the stack made
     assert_eq!(
-        v["requests"][1]["body"]["pull_requests"],
+        paths,
+        [
+            "/repos/o/r/pulls/1",
+            "/repos/o/r/pulls",
+            "/repos/o/r/stacks"
+        ],
+        "{v}"
+    );
+    assert!(
+        v["requests"][0]["body"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("1 of 2 · into `main` · under `cake/pr/2`")
+    );
+    assert_eq!(v["requests"][1]["body"]["base"], "cake/pr/1");
+    assert_eq!(
+        v["requests"][2]["body"]["pull_requests"],
         serde_json::json!([1, {"$pr": "pr/2"}]),
         "the open PR keeps its number"
     );
@@ -756,7 +771,7 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         .iter()
         .map(|d| d["field"].as_str().unwrap())
         .collect();
-    assert_eq!(fields, ["pr", "stack"]);
+    assert_eq!(fields, ["body", "pr", "stack"]);
     let states: Vec<&str> = v["branches"]
         .as_array()
         .unwrap()
@@ -783,6 +798,86 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         .unwrap();
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("--open"));
+}
+
+#[test]
+fn ice_check_fails_when_github_drifted_from_what_the_cake_derives() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\nreviewers=['octo']\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    let cake = |a: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .args(a)
+            .args(["--wip", "wip", "--plan", "plan.toml"])
+            .output()
+            .unwrap()
+    };
+    assert!(cake(&["ice"]).status.success());
+    // serve the cake on a fakehub from the dry run's requests, then record what is open
+    let dry = cake(&["serve", "pr", "--github-repo", "o/r", "--dry-run", "--json"]);
+    let dry: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let reqs: Vec<cake_gh::Request> = dry["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| cake_gh::Request {
+            method: r["method"].as_str().unwrap().into(),
+            path: r["path"].as_str().unwrap().into(),
+            body: r["body"].clone(),
+            slice: r["slice"].as_str().map(str::to_string),
+        })
+        .collect();
+    let mut f = cake_gh::Fake::default();
+    f.run(&reqs).unwrap();
+    let record = |f: &mut cake_gh::Fake| {
+        let (_, open) = f
+            .handle(
+                "GET",
+                "/repos/o/r/pulls?state=open",
+                serde_json::Value::Null,
+            )
+            .unwrap();
+        let (_, stacks) = f
+            .handle("GET", "/repos/o/r/stacks", serde_json::Value::Null)
+            .unwrap();
+        std::fs::write(p.join("open.json"), open.to_string()).unwrap();
+        std::fs::write(p.join("stacks.json"), stacks.to_string()).unwrap();
+    };
+    record(&mut f);
+    let check = |a: &[&str]| {
+        cake(
+            &[
+                &[
+                    "ice",
+                    "--check",
+                    "--github-repo",
+                    "o/r",
+                    "--open",
+                    "open.json",
+                    "--stacks",
+                    "stacks.json",
+                ][..],
+                a,
+            ]
+            .concat(),
+        )
+    };
+    let o = check(&[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // a reviewer removed by hand on GitHub is drift: the plan says octo
+    f.handle(
+        "DELETE",
+        "/repos/o/r/pulls/1/requested_reviewers",
+        serde_json::json!({"reviewers": ["octo"]}),
+    )
+    .unwrap();
+    record(&mut f);
+    let o = check(&["--json"]);
+    assert!(!o.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["drift"][0]["field"], "reviewers", "{v}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("drifted"));
 }
 
 #[test]

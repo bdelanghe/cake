@@ -1,8 +1,8 @@
 //! fakehub: an HTTP server around [`Fake`]. DEV/TEST only. It binds the listener it is given (the
 //! binary binds 127.0.0.1), holds state in memory and talks to no one.
 //!
-//! The REST shapes are [`Fake::handle`]'s (checked against GitHub's OpenAPI description); the
-//! GraphQL answer below is marked UNVERIFIED.
+//! The shapes are [`Fake::handle`]'s: REST checked against GitHub's OpenAPI description, the two
+//! GraphQL draft/ready mutations against its published GraphQL schema.
 
 use std::sync::{Arc, Mutex};
 
@@ -59,18 +59,6 @@ async fn route(
             }
         }
     };
-    if method == Method::POST && uri.path() == "/graphql" {
-        // UNVERIFIED: GitHub answers GraphQL errors with 200 and an `errors` array. Operations are
-        // keyed by operationName; none is implemented yet, and each says so by name.
-        let op = json_body
-            .get("operationName")
-            .and_then(Value::as_str)
-            .unwrap_or("(none)");
-        return reply(
-            200,
-            json!({ "errors": [{ "message": format!("fakehub: GraphQL operation {op} is not implemented") }] }),
-        );
-    }
     let mut f = fake.lock().expect("fakehub state");
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     match f.handle(method.as_str(), path, json_body) {
