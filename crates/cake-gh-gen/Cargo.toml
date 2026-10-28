@@ -1,0 +1,16 @@
+[package]
+name = "cake-gh-gen"
+description = "Generates cake-gh's GitHub wire types from a pinned subset of GitHub's OpenAPI description"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+# typify: JSON Schema -> Rust types (the subset's schemas are JSON Schema once OpenAPI's nullable is rewritten)
+typify = "=0.8.0"
+prettyplease = "0.2"
+syn = { version = "2", features = ["full"] }
+schemars = "0.8"

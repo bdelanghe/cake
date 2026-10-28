@@ -1,0 +1,101 @@
+//! Recorded real GitHub replies deserialize into the generated wire types.
+
+mod common;
+
+use cake_gh::generated::{
+    PullRequest, PullRequestSimple, PullRequestStack, PullRequestStackMinimal,
+};
+use common::golden;
+
+#[test]
+fn recorded_pull_requests_and_stacks_deserialize_into_the_generated_types() {
+    let mut n = 0;
+    for e in std::fs::read_dir(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/github/toolpath"),
+    )
+    .unwrap()
+    {
+        let name = e.unwrap().file_name().into_string().unwrap();
+        if name.starts_with("pulls-head-") {
+            let v = golden(&format!("github/toolpath/{name}"));
+            let prs: Vec<PullRequestSimple> =
+                serde_json::from_value(v).unwrap_or_else(|err| panic!("{name}: {err}"));
+            n += prs.len();
+        }
+    }
+    assert_eq!(n, 12, "the open stack #359..#370");
+    let stacks: Vec<PullRequestStackMinimal> =
+        serde_json::from_value(golden("github/toolpath/stacks.json")).unwrap();
+    assert_eq!(stacks.len(), 19);
+    for f in ["pulls-create-2", "pulls-create-3"] {
+        let pr: PullRequest = serde_json::from_value(golden(&format!("github/cake/{f}.json")))
+            .unwrap_or_else(|err| panic!("{f}: {err}"));
+        assert!(pr.number == 2 || pr.number == 3);
+    }
+    let st: PullRequestStack =
+        serde_json::from_value(golden("github/cake/stacks-create-4.json")).unwrap();
+    assert_eq!(st.number, 4);
+}
+
+/// Every request body cake builds is a value of the generated request type for its operation.
+#[test]
+fn every_request_body_cake_builds_is_a_generated_request_type() {
+    use cake_gh::generated as g;
+    let mut c = cake_core::cut::Cut::parse(
+        "[meta]\nbase='main'\n[[slice]]\nid='a'\ntitle='a'\ntake=['a']\n[[slice]]\nid='b'\ntitle='b'\nbody='x'\ndraft=true\nassignees=['me']\nreviewers=['you']\nlabels=['cake']\ntake=['b']\n[fridge]\ntake=[]\n",
+    )
+    .unwrap();
+    let mut reqs = cake_gh::plan_pr(&c, "o/r").unwrap();
+    // and the update requests: a PR that drifted on every field
+    let mut f = cake_gh::Fake::default();
+    f.run(&reqs).unwrap();
+    c.slices[1].reviewers = Some(vec![]);
+    c.slices[1].assignees = Some(vec![]);
+    c.slices[1].title = "b2".into();
+    let (_, open) = f
+        .handle(
+            "GET",
+            "/repos/o/r/pulls?state=open",
+            serde_json::Value::Null,
+        )
+        .unwrap();
+    let open: Vec<cake_gh::Pr> = open
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| cake_gh::Pr::from_github(v).unwrap())
+        .collect();
+    reqs.extend(
+        cake_gh::plan_update(&c, "o/r", &open, &[])
+            .unwrap()
+            .requests,
+    );
+    let mut seen = 0;
+    for r in &reqs {
+        let mut b = r.body.clone();
+        cake_gh::substitute(&mut b, &[("a".into(), 1), ("b".into(), 2)]).unwrap();
+        let ok = match (r.method.as_str(), r.path.rsplit('/').next().unwrap()) {
+            ("POST", "pulls") => serde_json::from_value::<g::PullsCreateBody>(b).map(drop),
+            ("PATCH", _) => serde_json::from_value::<g::PullsUpdateBody>(b).map(drop),
+            ("POST", "stacks") => serde_json::from_value::<g::StacksCreateBody>(b).map(drop),
+            ("POST", "assignees") => {
+                serde_json::from_value::<g::IssuesAddAssigneesBody>(b).map(drop)
+            }
+            ("DELETE", "assignees") => {
+                serde_json::from_value::<g::IssuesRemoveAssigneesBody>(b).map(drop)
+            }
+            ("POST", "requested_reviewers") => {
+                serde_json::from_value::<g::PullsRequestReviewersBody>(b).map(drop)
+            }
+            ("DELETE", "requested_reviewers") => {
+                serde_json::from_value::<g::PullsRemoveRequestedReviewersBody>(b).map(drop)
+            }
+            ("PUT", "labels") => serde_json::from_value::<g::IssuesSetLabelsBody>(b).map(drop),
+            ("POST", "graphql") => Ok(()),
+            other => panic!("no generated type for {other:?}"),
+        };
+        ok.unwrap_or_else(|e| panic!("{} {}: {e}", r.method, r.path));
+        seen += 1;
+    }
+    assert!(seen >= 8, "{reqs:#?}");
+}
