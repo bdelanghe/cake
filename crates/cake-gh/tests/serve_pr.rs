@@ -71,7 +71,7 @@ fn the_fridge_is_never_a_pr() {
 }
 
 #[test]
-fn running_the_plan_against_fakehub_gives_stack_1_of_prs_1_2_3() {
+fn running_the_plan_against_fakehub_gives_stack_4_of_prs_1_2_3() {
     let mut fake = Fake::default();
     let numbers = fake
         .run(&plan_pr(&cut(""), "bdelanghe/cake-demo").unwrap())
@@ -85,7 +85,11 @@ fn running_the_plan_against_fakehub_gives_stack_1_of_prs_1_2_3() {
         ]
     );
     assert_eq!(fake.stacks().len(), 1);
-    assert_eq!(fake.stacks()[0].number, 1);
+    assert_eq!(
+        fake.stacks()[0].number,
+        4,
+        "a stack is numbered from the issue and PR sequence"
+    );
     assert_eq!(fake.stacks()[0].pull_requests, [1, 2, 3]);
 }
 
@@ -121,7 +125,7 @@ fn fakehub_refuses_what_github_refuses_and_names_unknown_routes() {
     let (st, body) = f
         .handle("POST", "/repos/o/r/stacks", json!({"pull_requests":[a, b]}))
         .unwrap();
-    assert_eq!((st, body["number"].as_u64()), (201, Some(1)));
+    assert_eq!((st, body["number"].as_u64()), (201, Some(4)));
     let (st, _) = f
         .handle("POST", "/repos/o/r/stacks", json!({"pull_requests":[a, b]}))
         .unwrap();
@@ -130,18 +134,17 @@ fn fakehub_refuses_what_github_refuses_and_names_unknown_routes() {
     let (st, _) = f
         .handle(
             "POST",
-            "/repos/o/r/stacks/1/add",
+            "/repos/o/r/stacks/4/add",
             json!({"pull_requests":[d]}),
         )
         .unwrap();
     assert_eq!(st, 200);
     assert_eq!(f.stacks()[0].pull_requests, [a, b, d]);
     let (st, _) = f
-        .handle("POST", "/repos/o/r/stacks/1/unstack", json!({}))
+        .handle("POST", "/repos/o/r/stacks/4/unstack", json!(null))
         .unwrap();
-    assert_eq!(st, 200);
+    assert_eq!(st, 204, "every PR unstacked: the stack dissolves");
     assert!(f.stacks().is_empty());
-    // (UNVERIFIED shape; fakehub-only helper so a human can see what was served)
     let (st, body) = f.handle("GET", "/repos/o/r/stacks", json!(null)).unwrap();
     assert_eq!(st, 200);
     assert_eq!(body, json!([]), "unstacked above");
