@@ -39,10 +39,50 @@ pub struct Request {
 
 /// The branch a slice's PR is opened from: the plan's `head_prefix` (default `cake/`), then its id.
 pub fn head_of(cut: &Cut, slice_id: &str) -> String {
-    format!(
-        "{}{slice_id}",
-        cut.meta.head_prefix.as_deref().unwrap_or("cake/")
-    )
+    let Some((i, s)) = cut
+        .slices
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.id == slice_id)
+    else {
+        return format!(
+            "{}{slice_id}",
+            cut.meta.head_prefix.as_deref().unwrap_or("cake/")
+        );
+    };
+    if let Some(h) = &s.head {
+        return h.clone();
+    }
+    match &cut.meta.branch {
+        Some(t) => t
+            .replace("{n}", &(i + 1).to_string())
+            .replace("{id}", slice_id)
+            .replace("{slug}", &slug(s.outcome.as_deref().unwrap_or(slice_id))),
+        None => format!(
+            "{}{slice_id}",
+            cut.meta.head_prefix.as_deref().unwrap_or("cake/")
+        ),
+    }
+}
+
+/// The first three words of `text`, lowercased, letters and digits only, joined by `-`.
+pub fn slug(text: &str) -> String {
+    text.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// The title people read: `<n>/<m> <outcome>` when the slice has an outcome.
+pub fn reader_title(n: usize, m: usize, outcome: &str) -> String {
+    format!("{n}/{m} {}", outcome.trim())
 }
 
 /// The PR one slice wants. The plan holds all of it; GitHub is its projection.

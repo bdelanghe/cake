@@ -158,3 +158,26 @@ fn fakehub_refuses_what_github_refuses_and_names_unknown_routes() {
         "{body}"
     );
 }
+
+#[test]
+fn branches_follow_the_plans_naming_rule_and_a_pinned_head_is_kept() {
+    let c = Cut::parse(
+        "[meta]\nbase='main'\nbranch='stack/{n}-{slug}'\n\
+         [[slice]]\nid='00-agents'\ntitle='test(agents): x'\noutcome='Agents run from pinned binaries'\ntake=['a']\n\
+         [[slice]]\nid='01-convo'\ntitle='fix(convo): y'\nhead='pr/01-convo-breakdowns'\ntake=['b']\n\
+         [[slice]]\nid='02-z'\ntitle='z'\ntake=['c']\n\
+         [fridge]\ntake=[]\n",
+    )
+    .unwrap();
+    assert_eq!(cake_gh::head_of(&c, "00-agents"), "stack/1-agents-run-from");
+    // an open PR keeps its head: GitHub closes a PR whose head branch is renamed
+    assert_eq!(cake_gh::head_of(&c, "01-convo"), "pr/01-convo-breakdowns");
+    // no outcome: the slug is the id's
+    assert_eq!(cake_gh::head_of(&c, "02-z"), "stack/3-02z");
+    let reqs = plan_pr(&c, "o/r").unwrap();
+    assert_eq!(reqs[1].body["base"], "stack/1-agents-run-from");
+    assert_eq!(
+        cake_gh::reader_title(1, 15, " Agents run from pinned binaries "),
+        "1/15 Agents run from pinned binaries"
+    );
+}

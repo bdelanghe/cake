@@ -112,6 +112,11 @@ Known limits: `ice` applies slices cumulatively in order, so a slice based on th
 PR but not in the tree check. `cake plan` drafts one linear chain; independent directories would better be
 `base = "main"` slices (stacks merge bottom-up only).
 
+## Naming
+
+See docs/naming.md: slice ids are stable (`Cake-Slice` trailer); a slice `outcome` makes the PR title `<n>/<m> <outcome>`
+(budget `[meta] title_words`, default 6, enforced by `ice`); `[meta] branch` names new branches; an open PR keeps its head.
+
 ## GitHub wire types are generated
 
 `crates/cake-gh/src/generated.rs` is generated, never edited: `crates/cake-gh/spec/github-subset.json` is the part of

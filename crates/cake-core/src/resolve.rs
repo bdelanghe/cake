@@ -27,6 +27,12 @@ pub enum Problem {
     BadBase { slice: String, base: String },
     /// A `path#id` selector names a hunk the diff does not have.
     VanishedHunk { owner: String, selector: String },
+    /// A slice's `outcome` has more words than `[meta] title_words` allows.
+    TitleOverBudget {
+        slice: String,
+        words: usize,
+        budget: usize,
+    },
     /// A slice claims what `[fridge] never` says no slice may serve.
     NeverServed {
         slice: String,
@@ -52,6 +58,14 @@ impl std::fmt::Display for Problem {
                     "{owner}: hunk selector {selector} matches nothing in the diff"
                 )
             }
+            Problem::TitleOverBudget {
+                slice,
+                words,
+                budget,
+            } => write!(
+                f,
+                "{slice}: outcome is {words} words; the title budget is {budget} (plain words people read)"
+            ),
             Problem::NeverServed {
                 slice,
                 path,
@@ -130,6 +144,17 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<BTreeMap<String, Vec<usize>>
             });
         }
         seen.push(&s.id);
+        let budget = cut.meta.title_words.unwrap_or(6);
+        if let Some(o) = &s.outcome {
+            let words = o.split_whitespace().count();
+            if words > budget {
+                problems.push(Problem::TitleOverBudget {
+                    slice: s.id.clone(),
+                    words,
+                    budget,
+                });
+            }
+        }
     }
     let owners: Vec<(&str, &Vec<String>)> = cut
         .slices

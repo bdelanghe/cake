@@ -628,6 +628,41 @@ fn only_jj_verbs_links_jj_lib() {
 }
 
 #[test]
+fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_the_body() {
+    let d = repo();
+    std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='fix(a): a5 survives'\noutcome='A5 is kept'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(d.path())
+        .args([
+            "serve",
+            "pr",
+            "--wip",
+            "wip",
+            "--plan",
+            "plan.toml",
+            "--github-repo",
+            "o/r",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["requests"][0]["body"]["title"], "1/2 A5 is kept");
+    assert!(
+        v["requests"][0]["body"]["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("`fix(a): a5 survives`\n\n")
+    );
+    assert_eq!(
+        v["requests"][1]["body"]["title"], "two",
+        "no outcome: the subject stays the title"
+    );
+}
+
+#[test]
 fn serve_pr_dry_run_prints_the_requests_and_sends_nothing() {
     let d = repo();
     std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();

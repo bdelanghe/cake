@@ -222,3 +222,41 @@ fn a_records_why_and_what_seed_the_plans_prose_once() {
         Some("## Why\nbecause.\n\n## What changes\n- a.rs")
     );
 }
+
+#[test]
+fn an_outcome_over_the_title_budget_is_a_problem() {
+    let units = [unit("a.rs")];
+    let plan = |outcome: &str, budget: &str| {
+        Cut::parse(&format!(
+            "[meta]\nbase='main'\n{budget}\n[[slice]]\nid='a'\ntitle='t'\noutcome='{outcome}'\ntake=['a.rs']\n[fridge]\ntake=[]\n"
+        ))
+        .unwrap()
+    };
+    assert!(resolve(&units, &plan("Agents run from pinned binaries", "")).is_ok());
+    let probs = resolve(
+        &units,
+        &plan("Agents run from pinned and hash verified binaries", ""),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            probs[0],
+            Problem::TitleOverBudget {
+                words: 8,
+                budget: 6,
+                ..
+            }
+        ),
+        "{probs:?}"
+    );
+    assert!(
+        resolve(
+            &units,
+            &plan(
+                "Agents run from pinned and hash verified binaries",
+                "title_words = 8"
+            )
+        )
+        .is_ok()
+    );
+}
