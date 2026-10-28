@@ -24,7 +24,8 @@ Every verb takes `--json` (one JSON value on stdout, same data as the text).
   gh reads its own token at run time; cake never reads, holds or stores one. State is read per slice branch
   (`GET .../pulls?head=owner:branch`, then `GET .../stacks?pull_request=N`), so a repo with many open PRs is read
   exactly. Before sending anything, every slice's branch must be on GitHub (`GET .../branches/{b}`) at the same
-  commit as the local baked branch, else nothing is sent. Push the baked branches first. A GraphQL `errors`
+  tree as the local baked branch, else nothing is sent (a commit GitHub rewrote with the same tree is reconciled; see
+  docs/signing.md). Push the baked branches first. A GraphQL `errors`
   reply stops the run.
 - `cake serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R]`  serve onto what is already
   open (recorded `GET .../pulls?state=open` and `GET .../stacks` replies, or the fakehub): a slice whose branch has an

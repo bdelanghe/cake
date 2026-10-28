@@ -801,6 +801,51 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
 }
 
 #[test]
+fn a_branch_github_rewrote_with_the_same_tree_is_reconciled_and_a_different_tree_is_not() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\n",
+    )
+    .unwrap();
+    let cake = |a: &[&str], gh: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .env("CAKE_GH", gh)
+            .args(a)
+            .args(["--wip", "wip", "--plan", "plan.toml"])
+            .output()
+            .unwrap()
+    };
+    let o = cake(&["bake", "--apply", "--json"], Path::new("gh"));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let baked: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let tree = baked["branches"][0]["tree"].as_str().unwrap().to_string();
+    // a stand-in gh: the branch is on GitHub at ANOTHER commit (rewritten server side) with `tree`
+    let gh_for = |tree: &str| {
+        let gh = p.join(format!("gh-{}", &tree[..8]));
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\ncat > /dev/null\ncase \"$*\" in\n *branches/*) printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"0000000000000000000000000000000000000001\",\"commit\":{{\"tree\":{{\"sha\":\"{tree}\"}}}}}}}}' ;;\n *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        gh
+    };
+    let serve = ["serve", "pr", "--github-repo", "o/r", "--github", "gh"];
+    let o = cake(&serve, &gh_for(&tree));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("pr/1 -> PR #7"));
+    let o = cake(&serve, &gh_for("ffffffffffffffffffffffffffffffffffffffff"));
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nothing was sent"));
+}
+
+#[test]
 fn serve_pr_to_github_sends_nothing_until_every_slice_branch_is_pushed() {
     let d = repo();
     let p = d.path();

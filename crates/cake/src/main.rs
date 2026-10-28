@@ -552,12 +552,17 @@ fn main() -> Result<()> {
                             slice: None,
                         },
                     )?;
+                    // the TREE decides: a commit GitHub rewrote (a server-side rebase, a signed
+                    // copy) whose tree is still the slice's is reconciled, not drift
                     let there = v["commit"]["sha"].as_str().unwrap_or("");
-                    let local = tree::rev(&repo, &format!("refs/heads/{h}")).ok();
+                    let there_tree = v["commit"]["commit"]["tree"]["sha"].as_str().unwrap_or("");
+                    let local = tree::tree_of(&repo, &format!("refs/heads/{h}"));
                     if st != 200 {
                         wrong.push(format!("{h}: not on GitHub ({st})"));
-                    } else if let Some(l) = local.filter(|l| l != there) {
-                        wrong.push(format!("{h}: GitHub has {there}, the baked branch is {l}"));
+                    } else if let Some(l) = local.filter(|l| l != there_tree) {
+                        wrong.push(format!(
+                            "{h}: GitHub's {there} has tree {there_tree}, the baked branch's tree is {l}"
+                        ));
                     }
                 }
                 if !wrong.is_empty() {
