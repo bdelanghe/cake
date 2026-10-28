@@ -85,6 +85,12 @@ pub const OPERATIONS: &[(&str, &str, &str, &str)] = &[
         "",
     ),
     ("get", "/repos/{owner}/{repo}/branches/{branch}", "", ""),
+    (
+        "get",
+        "/repos/{owner}/{repo}/rules/branches/{branch}",
+        "",
+        "",
+    ),
 ];
 
 /// OpenAPI 3.0 to JSON Schema for typify: `nullable`, `$ref` targets (a reference to a nullable

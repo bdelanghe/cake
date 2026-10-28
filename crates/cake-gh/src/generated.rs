@@ -3366,6 +3366,6507 @@ for RepositoryPullRequestCreationPolicy {
         value.parse()
     }
 }
+///Parameters to be used for the branch_name_pattern rule
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleBranchNamePattern {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleBranchNamePatternParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleBranchNamePatternType,
+}
+///`RepositoryRuleBranchNamePatternParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleBranchNamePatternParameters {
+    ///How this rule appears when configuring it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///If true, the rule will fail if the pattern matches.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub negate: ::std::option::Option<bool>,
+    ///The operator to use for matching.
+    pub operator: RepositoryRuleBranchNamePatternParametersOperator,
+    ///The pattern to match with.
+    pub pattern: ::std::string::String,
+}
+///The operator to use for matching.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleBranchNamePatternParametersOperator {
+    #[serde(rename = "starts_with")]
+    StartsWith,
+    #[serde(rename = "ends_with")]
+    EndsWith,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "regex")]
+    Regex,
+}
+impl ::std::fmt::Display for RepositoryRuleBranchNamePatternParametersOperator {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::StartsWith => f.write_str("starts_with"),
+            Self::EndsWith => f.write_str("ends_with"),
+            Self::Contains => f.write_str("contains"),
+            Self::Regex => f.write_str("regex"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleBranchNamePatternParametersOperator {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "starts_with" => Ok(Self::StartsWith),
+            "ends_with" => Ok(Self::EndsWith),
+            "contains" => Ok(Self::Contains),
+            "regex" => Ok(Self::Regex),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleBranchNamePatternParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleBranchNamePatternParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleBranchNamePatternType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleBranchNamePatternType {
+    #[serde(rename = "branch_name_pattern")]
+    BranchNamePattern,
+}
+impl ::std::fmt::Display for RepositoryRuleBranchNamePatternType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::BranchNamePattern => f.write_str("branch_name_pattern"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleBranchNamePatternType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "branch_name_pattern" => Ok(Self::BranchNamePattern),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleBranchNamePatternType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleBranchNamePatternType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Enforce minimum line coverage thresholds on pull requests. This rule evaluates uploaded coverage data but does not wait for coverage uploads. To ensure coverage is evaluated before merging, make each status check associated with a coverage upload a required status check.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCodeCoverage {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleCodeCoverageParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleCodeCoverageType,
+}
+///`RepositoryRuleCodeCoverageParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
+pub struct RepositoryRuleCodeCoverageParameters {
+    ///The maximum percentage points that line coverage may drop relative to the default branch. Pull requests that reduce line coverage by more than this amount will be blocked.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub max_coverage_drop: ::std::option::Option<f32>,
+    ///The absolute minimum line coverage percentage required. Pull requests with line coverage below this threshold will be blocked.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub minimum_coverage: ::std::option::Option<f32>,
+}
+///`RepositoryRuleCodeCoverageType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCodeCoverageType {
+    #[serde(rename = "code_coverage")]
+    CodeCoverage,
+}
+impl ::std::fmt::Display for RepositoryRuleCodeCoverageType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CodeCoverage => f.write_str("code_coverage"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCodeCoverageType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "code_coverage" => Ok(Self::CodeCoverage),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleCodeCoverageType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RepositoryRuleCodeCoverageType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Choose which severity levels of code quality results should block pull request merges. When configured, a code quality analysis must be done on the pull request before the changes can be merged.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCodeQuality {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleCodeQualityParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleCodeQualityType,
+}
+///`RepositoryRuleCodeQualityParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCodeQualityParameters {
+    ///The lowest severity level at which code quality reviews need to be resolved before commits can be merged.
+    pub severity: RepositoryRuleCodeQualityParametersSeverity,
+}
+///The lowest severity level at which code quality reviews need to be resolved before commits can be merged.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCodeQualityParametersSeverity {
+    #[serde(rename = "errors")]
+    Errors,
+    #[serde(rename = "warnings")]
+    Warnings,
+    #[serde(rename = "notes")]
+    Notes,
+    #[serde(rename = "all")]
+    All,
+}
+impl ::std::fmt::Display for RepositoryRuleCodeQualityParametersSeverity {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Errors => f.write_str("errors"),
+            Self::Warnings => f.write_str("warnings"),
+            Self::Notes => f.write_str("notes"),
+            Self::All => f.write_str("all"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCodeQualityParametersSeverity {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "errors" => Ok(Self::Errors),
+            "warnings" => Ok(Self::Warnings),
+            "notes" => Ok(Self::Notes),
+            "all" => Ok(Self::All),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleCodeQualityParametersSeverity {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleCodeQualityParametersSeverity {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleCodeQualityType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCodeQualityType {
+    #[serde(rename = "code_quality")]
+    CodeQuality,
+}
+impl ::std::fmt::Display for RepositoryRuleCodeQualityType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CodeQuality => f.write_str("code_quality"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCodeQualityType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "code_quality" => Ok(Self::CodeQuality),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleCodeQualityType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RepositoryRuleCodeQualityType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Choose which tools must provide code scanning results before the reference is updated. When configured, code scanning must be enabled and have results for both the commit and the reference being updated.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCodeScanning {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleCodeScanningParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleCodeScanningType,
+}
+///`RepositoryRuleCodeScanningParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCodeScanningParameters {
+    ///Tools that must provide code scanning results for this rule to pass.
+    pub code_scanning_tools: ::std::vec::Vec<RepositoryRuleParamsCodeScanningTool>,
+}
+///`RepositoryRuleCodeScanningType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCodeScanningType {
+    #[serde(rename = "code_scanning")]
+    CodeScanning,
+}
+impl ::std::fmt::Display for RepositoryRuleCodeScanningType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CodeScanning => f.write_str("code_scanning"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCodeScanningType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "code_scanning" => Ok(Self::CodeScanning),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleCodeScanningType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RepositoryRuleCodeScanningType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Parameters to be used for the commit_author_email_pattern rule
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCommitAuthorEmailPattern {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<
+        RepositoryRuleCommitAuthorEmailPatternParameters,
+    >,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleCommitAuthorEmailPatternType,
+}
+///`RepositoryRuleCommitAuthorEmailPatternParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCommitAuthorEmailPatternParameters {
+    ///How this rule appears when configuring it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///If true, the rule will fail if the pattern matches.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub negate: ::std::option::Option<bool>,
+    ///The operator to use for matching.
+    pub operator: RepositoryRuleCommitAuthorEmailPatternParametersOperator,
+    ///The pattern to match with.
+    pub pattern: ::std::string::String,
+}
+///The operator to use for matching.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCommitAuthorEmailPatternParametersOperator {
+    #[serde(rename = "starts_with")]
+    StartsWith,
+    #[serde(rename = "ends_with")]
+    EndsWith,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "regex")]
+    Regex,
+}
+impl ::std::fmt::Display for RepositoryRuleCommitAuthorEmailPatternParametersOperator {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::StartsWith => f.write_str("starts_with"),
+            Self::EndsWith => f.write_str("ends_with"),
+            Self::Contains => f.write_str("contains"),
+            Self::Regex => f.write_str("regex"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCommitAuthorEmailPatternParametersOperator {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "starts_with" => Ok(Self::StartsWith),
+            "ends_with" => Ok(Self::EndsWith),
+            "contains" => Ok(Self::Contains),
+            "regex" => Ok(Self::Regex),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleCommitAuthorEmailPatternParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleCommitAuthorEmailPatternParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleCommitAuthorEmailPatternType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCommitAuthorEmailPatternType {
+    #[serde(rename = "commit_author_email_pattern")]
+    CommitAuthorEmailPattern,
+}
+impl ::std::fmt::Display for RepositoryRuleCommitAuthorEmailPatternType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CommitAuthorEmailPattern => f.write_str("commit_author_email_pattern"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCommitAuthorEmailPatternType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "commit_author_email_pattern" => Ok(Self::CommitAuthorEmailPattern),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleCommitAuthorEmailPatternType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleCommitAuthorEmailPatternType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Parameters to be used for the commit_message_pattern rule
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCommitMessagePattern {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleCommitMessagePatternParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleCommitMessagePatternType,
+}
+///`RepositoryRuleCommitMessagePatternParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCommitMessagePatternParameters {
+    ///How this rule appears when configuring it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///If true, the rule will fail if the pattern matches.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub negate: ::std::option::Option<bool>,
+    ///The operator to use for matching.
+    pub operator: RepositoryRuleCommitMessagePatternParametersOperator,
+    ///The pattern to match with.
+    pub pattern: ::std::string::String,
+}
+///The operator to use for matching.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCommitMessagePatternParametersOperator {
+    #[serde(rename = "starts_with")]
+    StartsWith,
+    #[serde(rename = "ends_with")]
+    EndsWith,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "regex")]
+    Regex,
+}
+impl ::std::fmt::Display for RepositoryRuleCommitMessagePatternParametersOperator {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::StartsWith => f.write_str("starts_with"),
+            Self::EndsWith => f.write_str("ends_with"),
+            Self::Contains => f.write_str("contains"),
+            Self::Regex => f.write_str("regex"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCommitMessagePatternParametersOperator {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "starts_with" => Ok(Self::StartsWith),
+            "ends_with" => Ok(Self::EndsWith),
+            "contains" => Ok(Self::Contains),
+            "regex" => Ok(Self::Regex),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleCommitMessagePatternParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleCommitMessagePatternParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleCommitMessagePatternType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCommitMessagePatternType {
+    #[serde(rename = "commit_message_pattern")]
+    CommitMessagePattern,
+}
+impl ::std::fmt::Display for RepositoryRuleCommitMessagePatternType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CommitMessagePattern => f.write_str("commit_message_pattern"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCommitMessagePatternType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "commit_message_pattern" => Ok(Self::CommitMessagePattern),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleCommitMessagePatternType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleCommitMessagePatternType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Parameters to be used for the committer_email_pattern rule
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCommitterEmailPattern {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleCommitterEmailPatternParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleCommitterEmailPatternType,
+}
+///`RepositoryRuleCommitterEmailPatternParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCommitterEmailPatternParameters {
+    ///How this rule appears when configuring it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///If true, the rule will fail if the pattern matches.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub negate: ::std::option::Option<bool>,
+    ///The operator to use for matching.
+    pub operator: RepositoryRuleCommitterEmailPatternParametersOperator,
+    ///The pattern to match with.
+    pub pattern: ::std::string::String,
+}
+///The operator to use for matching.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCommitterEmailPatternParametersOperator {
+    #[serde(rename = "starts_with")]
+    StartsWith,
+    #[serde(rename = "ends_with")]
+    EndsWith,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "regex")]
+    Regex,
+}
+impl ::std::fmt::Display for RepositoryRuleCommitterEmailPatternParametersOperator {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::StartsWith => f.write_str("starts_with"),
+            Self::EndsWith => f.write_str("ends_with"),
+            Self::Contains => f.write_str("contains"),
+            Self::Regex => f.write_str("regex"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCommitterEmailPatternParametersOperator {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "starts_with" => Ok(Self::StartsWith),
+            "ends_with" => Ok(Self::EndsWith),
+            "contains" => Ok(Self::Contains),
+            "regex" => Ok(Self::Regex),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleCommitterEmailPatternParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleCommitterEmailPatternParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleCommitterEmailPatternType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCommitterEmailPatternType {
+    #[serde(rename = "committer_email_pattern")]
+    CommitterEmailPattern,
+}
+impl ::std::fmt::Display for RepositoryRuleCommitterEmailPatternType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CommitterEmailPattern => f.write_str("committer_email_pattern"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCommitterEmailPatternType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "committer_email_pattern" => Ok(Self::CommitterEmailPattern),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleCommitterEmailPatternType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleCommitterEmailPatternType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Request Copilot code review for new pull requests automatically if the author has access to Copilot code review and AI credits.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCopilotCodeReview {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleCopilotCodeReviewParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleCopilotCodeReviewType,
+}
+///`RepositoryRuleCopilotCodeReviewParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
+pub struct RepositoryRuleCopilotCodeReviewParameters {
+    ///Copilot automatically reviews draft pull requests before they are marked as ready for review.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub review_draft_pull_requests: ::std::option::Option<bool>,
+    ///Copilot automatically reviews each new push to the pull request.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub review_on_push: ::std::option::Option<bool>,
+}
+///`RepositoryRuleCopilotCodeReviewType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCopilotCodeReviewType {
+    #[serde(rename = "copilot_code_review")]
+    CopilotCodeReview,
+}
+impl ::std::fmt::Display for RepositoryRuleCopilotCodeReviewType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CopilotCodeReview => f.write_str("copilot_code_review"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCopilotCodeReviewType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "copilot_code_review" => Ok(Self::CopilotCodeReview),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleCopilotCodeReviewType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleCopilotCodeReviewType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Only allow users with bypass permission to create matching refs.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleCreation {
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleCreationType,
+}
+///`RepositoryRuleCreationType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleCreationType {
+    #[serde(rename = "creation")]
+    Creation,
+}
+impl ::std::fmt::Display for RepositoryRuleCreationType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Creation => f.write_str("creation"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleCreationType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "creation" => Ok(Self::Creation),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleCreationType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RepositoryRuleCreationType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Only allow users with bypass permissions to delete matching refs.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDeletion {
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleDeletionType,
+}
+///`RepositoryRuleDeletionType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDeletionType {
+    #[serde(rename = "deletion")]
+    Deletion,
+}
+impl ::std::fmt::Display for RepositoryRuleDeletionType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Deletion => f.write_str("deletion"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDeletionType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "deletion" => Ok(Self::Deletion),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDeletionType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RepositoryRuleDeletionType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///A repository rule with ruleset details.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum RepositoryRuleDetailed {
+    Variant0 {
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant0RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant0Type,
+    },
+    Variant1 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant1Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant1RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant1Type,
+    },
+    Variant2 {
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant2RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant2Type,
+    },
+    Variant3 {
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant3RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant3Type,
+    },
+    Variant4 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant4Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant4RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant4Type,
+    },
+    Variant5 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant5Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant5RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant5Type,
+    },
+    Variant6 {
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant6RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant6Type,
+    },
+    Variant7 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant7Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant7RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant7Type,
+    },
+    Variant8 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant8Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant8RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant8Type,
+    },
+    Variant9 {
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant9RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant9Type,
+    },
+    Variant10 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant10Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant10RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant10Type,
+    },
+    Variant11 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant11Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant11RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant11Type,
+    },
+    Variant12 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant12Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant12RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant12Type,
+    },
+    Variant13 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant13Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant13RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant13Type,
+    },
+    Variant14 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant14Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant14RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant14Type,
+    },
+    Variant15 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant15Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant15RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant15Type,
+    },
+    Variant16 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant16Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant16RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant16Type,
+    },
+    Variant17 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant17Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant17RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant17Type,
+    },
+    Variant18 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant18Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant18RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant18Type,
+    },
+    Variant19 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant19Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant19RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant19Type,
+    },
+    Variant20 {
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant20RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant20Type,
+    },
+    Variant21 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant21Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant21RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant21Type,
+    },
+    Variant22 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant22Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant22RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant22Type,
+    },
+    Variant23 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant23Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant23RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant23Type,
+    },
+    Variant24 {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        parameters: ::std::option::Option<RepositoryRuleDetailedVariant24Parameters>,
+        ///The ID of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_id: ::std::option::Option<i64>,
+        ///The name of the source of the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source: ::std::option::Option<::std::string::String>,
+        ///The type of source for the ruleset that includes this rule.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        ruleset_source_type: ::std::option::Option<
+            RepositoryRuleDetailedVariant24RulesetSourceType,
+        >,
+        #[serde(rename = "type")]
+        type_: RepositoryRuleDetailedVariant24Type,
+    },
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant0RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant0RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant0RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant0RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant0RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant0Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant0Type {
+    #[serde(rename = "creation")]
+    Creation,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant0Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Creation => f.write_str("creation"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant0Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "creation" => Ok(Self::Creation),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant0Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant0Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant10Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant10Parameters {
+    ///How this rule appears when configuring it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///If true, the rule will fail if the pattern matches.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub negate: ::std::option::Option<bool>,
+    ///The operator to use for matching.
+    pub operator: RepositoryRuleDetailedVariant10ParametersOperator,
+    ///The pattern to match with.
+    pub pattern: ::std::string::String,
+}
+///The operator to use for matching.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant10ParametersOperator {
+    #[serde(rename = "starts_with")]
+    StartsWith,
+    #[serde(rename = "ends_with")]
+    EndsWith,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "regex")]
+    Regex,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant10ParametersOperator {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::StartsWith => f.write_str("starts_with"),
+            Self::EndsWith => f.write_str("ends_with"),
+            Self::Contains => f.write_str("contains"),
+            Self::Regex => f.write_str("regex"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant10ParametersOperator {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "starts_with" => Ok(Self::StartsWith),
+            "ends_with" => Ok(Self::EndsWith),
+            "contains" => Ok(Self::Contains),
+            "regex" => Ok(Self::Regex),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleDetailedVariant10ParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant10ParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant10RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant10RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant10RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant10RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant10RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant10Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant10Type {
+    #[serde(rename = "commit_message_pattern")]
+    CommitMessagePattern,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant10Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CommitMessagePattern => f.write_str("commit_message_pattern"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant10Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "commit_message_pattern" => Ok(Self::CommitMessagePattern),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant10Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant10Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant11Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant11Parameters {
+    ///How this rule appears when configuring it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///If true, the rule will fail if the pattern matches.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub negate: ::std::option::Option<bool>,
+    ///The operator to use for matching.
+    pub operator: RepositoryRuleDetailedVariant11ParametersOperator,
+    ///The pattern to match with.
+    pub pattern: ::std::string::String,
+}
+///The operator to use for matching.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant11ParametersOperator {
+    #[serde(rename = "starts_with")]
+    StartsWith,
+    #[serde(rename = "ends_with")]
+    EndsWith,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "regex")]
+    Regex,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant11ParametersOperator {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::StartsWith => f.write_str("starts_with"),
+            Self::EndsWith => f.write_str("ends_with"),
+            Self::Contains => f.write_str("contains"),
+            Self::Regex => f.write_str("regex"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant11ParametersOperator {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "starts_with" => Ok(Self::StartsWith),
+            "ends_with" => Ok(Self::EndsWith),
+            "contains" => Ok(Self::Contains),
+            "regex" => Ok(Self::Regex),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleDetailedVariant11ParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant11ParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant11RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant11RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant11RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant11RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant11RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant11Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant11Type {
+    #[serde(rename = "commit_author_email_pattern")]
+    CommitAuthorEmailPattern,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant11Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CommitAuthorEmailPattern => f.write_str("commit_author_email_pattern"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant11Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "commit_author_email_pattern" => Ok(Self::CommitAuthorEmailPattern),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant11Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant11Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant12Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant12Parameters {
+    ///How this rule appears when configuring it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///If true, the rule will fail if the pattern matches.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub negate: ::std::option::Option<bool>,
+    ///The operator to use for matching.
+    pub operator: RepositoryRuleDetailedVariant12ParametersOperator,
+    ///The pattern to match with.
+    pub pattern: ::std::string::String,
+}
+///The operator to use for matching.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant12ParametersOperator {
+    #[serde(rename = "starts_with")]
+    StartsWith,
+    #[serde(rename = "ends_with")]
+    EndsWith,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "regex")]
+    Regex,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant12ParametersOperator {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::StartsWith => f.write_str("starts_with"),
+            Self::EndsWith => f.write_str("ends_with"),
+            Self::Contains => f.write_str("contains"),
+            Self::Regex => f.write_str("regex"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant12ParametersOperator {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "starts_with" => Ok(Self::StartsWith),
+            "ends_with" => Ok(Self::EndsWith),
+            "contains" => Ok(Self::Contains),
+            "regex" => Ok(Self::Regex),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleDetailedVariant12ParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant12ParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant12RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant12RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant12RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant12RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant12RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant12Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant12Type {
+    #[serde(rename = "committer_email_pattern")]
+    CommitterEmailPattern,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant12Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CommitterEmailPattern => f.write_str("committer_email_pattern"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant12Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "committer_email_pattern" => Ok(Self::CommitterEmailPattern),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant12Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant12Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant13Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant13Parameters {
+    ///How this rule appears when configuring it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///If true, the rule will fail if the pattern matches.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub negate: ::std::option::Option<bool>,
+    ///The operator to use for matching.
+    pub operator: RepositoryRuleDetailedVariant13ParametersOperator,
+    ///The pattern to match with.
+    pub pattern: ::std::string::String,
+}
+///The operator to use for matching.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant13ParametersOperator {
+    #[serde(rename = "starts_with")]
+    StartsWith,
+    #[serde(rename = "ends_with")]
+    EndsWith,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "regex")]
+    Regex,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant13ParametersOperator {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::StartsWith => f.write_str("starts_with"),
+            Self::EndsWith => f.write_str("ends_with"),
+            Self::Contains => f.write_str("contains"),
+            Self::Regex => f.write_str("regex"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant13ParametersOperator {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "starts_with" => Ok(Self::StartsWith),
+            "ends_with" => Ok(Self::EndsWith),
+            "contains" => Ok(Self::Contains),
+            "regex" => Ok(Self::Regex),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleDetailedVariant13ParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant13ParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant13RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant13RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant13RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant13RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant13RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant13Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant13Type {
+    #[serde(rename = "branch_name_pattern")]
+    BranchNamePattern,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant13Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::BranchNamePattern => f.write_str("branch_name_pattern"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant13Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "branch_name_pattern" => Ok(Self::BranchNamePattern),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant13Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant13Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant14Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant14Parameters {
+    ///How this rule appears when configuring it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///If true, the rule will fail if the pattern matches.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub negate: ::std::option::Option<bool>,
+    ///The operator to use for matching.
+    pub operator: RepositoryRuleDetailedVariant14ParametersOperator,
+    ///The pattern to match with.
+    pub pattern: ::std::string::String,
+}
+///The operator to use for matching.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant14ParametersOperator {
+    #[serde(rename = "starts_with")]
+    StartsWith,
+    #[serde(rename = "ends_with")]
+    EndsWith,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "regex")]
+    Regex,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant14ParametersOperator {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::StartsWith => f.write_str("starts_with"),
+            Self::EndsWith => f.write_str("ends_with"),
+            Self::Contains => f.write_str("contains"),
+            Self::Regex => f.write_str("regex"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant14ParametersOperator {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "starts_with" => Ok(Self::StartsWith),
+            "ends_with" => Ok(Self::EndsWith),
+            "contains" => Ok(Self::Contains),
+            "regex" => Ok(Self::Regex),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleDetailedVariant14ParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant14ParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant14RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant14RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant14RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant14RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant14RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant14Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant14Type {
+    #[serde(rename = "tag_name_pattern")]
+    TagNamePattern,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant14Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::TagNamePattern => f.write_str("tag_name_pattern"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant14Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "tag_name_pattern" => Ok(Self::TagNamePattern),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant14Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant14Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant15Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant15Parameters {
+    ///Allow repositories and branches to be created if a check would otherwise prohibit it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub do_not_enforce_on_create: ::std::option::Option<bool>,
+    ///Workflows that must pass for this rule to pass.
+    pub workflows: ::std::vec::Vec<RepositoryRuleParamsWorkflowFileReference>,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant15RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant15RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant15RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant15RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant15RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant15Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant15Type {
+    #[serde(rename = "workflows")]
+    Workflows,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant15Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Workflows => f.write_str("workflows"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant15Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "workflows" => Ok(Self::Workflows),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant15Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant15Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant16Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant16Parameters {
+    ///Tools that must provide code scanning results for this rule to pass.
+    pub code_scanning_tools: ::std::vec::Vec<RepositoryRuleParamsCodeScanningTool>,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant16RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant16RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant16RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant16RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant16RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant16Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant16Type {
+    #[serde(rename = "code_scanning")]
+    CodeScanning,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant16Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CodeScanning => f.write_str("code_scanning"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant16Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "code_scanning" => Ok(Self::CodeScanning),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant16Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant16Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant17Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant17Parameters {
+    ///The lowest severity level at which code quality reviews need to be resolved before commits can be merged.
+    pub severity: RepositoryRuleDetailedVariant17ParametersSeverity,
+}
+///The lowest severity level at which code quality reviews need to be resolved before commits can be merged.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant17ParametersSeverity {
+    #[serde(rename = "errors")]
+    Errors,
+    #[serde(rename = "warnings")]
+    Warnings,
+    #[serde(rename = "notes")]
+    Notes,
+    #[serde(rename = "all")]
+    All,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant17ParametersSeverity {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Errors => f.write_str("errors"),
+            Self::Warnings => f.write_str("warnings"),
+            Self::Notes => f.write_str("notes"),
+            Self::All => f.write_str("all"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant17ParametersSeverity {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "errors" => Ok(Self::Errors),
+            "warnings" => Ok(Self::Warnings),
+            "notes" => Ok(Self::Notes),
+            "all" => Ok(Self::All),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleDetailedVariant17ParametersSeverity {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant17ParametersSeverity {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant17RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant17RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant17RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant17RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant17RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant17Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant17Type {
+    #[serde(rename = "code_quality")]
+    CodeQuality,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant17Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CodeQuality => f.write_str("code_quality"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant17Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "code_quality" => Ok(Self::CodeQuality),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant17Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant17Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant18Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
+pub struct RepositoryRuleDetailedVariant18Parameters {
+    ///The maximum percentage points that line coverage may drop relative to the default branch. Pull requests that reduce line coverage by more than this amount will be blocked.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub max_coverage_drop: ::std::option::Option<f32>,
+    ///The absolute minimum line coverage percentage required. Pull requests with line coverage below this threshold will be blocked.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub minimum_coverage: ::std::option::Option<f32>,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant18RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant18RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant18RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant18RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant18RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant18Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant18Type {
+    #[serde(rename = "code_coverage")]
+    CodeCoverage,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant18Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CodeCoverage => f.write_str("code_coverage"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant18Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "code_coverage" => Ok(Self::CodeCoverage),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant18Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant18Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant19Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
+pub struct RepositoryRuleDetailedVariant19Parameters {
+    ///Copilot automatically reviews draft pull requests before they are marked as ready for review.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub review_draft_pull_requests: ::std::option::Option<bool>,
+    ///Copilot automatically reviews each new push to the pull request.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub review_on_push: ::std::option::Option<bool>,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant19RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant19RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant19RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant19RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant19RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant19Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant19Type {
+    #[serde(rename = "copilot_code_review")]
+    CopilotCodeReview,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant19Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::CopilotCodeReview => f.write_str("copilot_code_review"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant19Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "copilot_code_review" => Ok(Self::CopilotCodeReview),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant19Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant19Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant1Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant1Parameters {
+    ///Branch can pull changes from its upstream repository
+    pub update_allows_fetch_and_merge: bool,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant1RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant1RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant1RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant1RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant1RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant1Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant1Type {
+    #[serde(rename = "update")]
+    Update,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant1Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Update => f.write_str("update"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant1Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "update" => Ok(Self::Update),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant1Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant1Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant20RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant20RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant20RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant20RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant20RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant20Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant20Type {
+    #[serde(rename = "license_compliance_scanning")]
+    LicenseComplianceScanning,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant20Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::LicenseComplianceScanning => f.write_str("license_compliance_scanning"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant20Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "license_compliance_scanning" => Ok(Self::LicenseComplianceScanning),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant20Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant20Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant21Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant21Parameters {
+    ///Files matching these patterns are allowed even when they also match a restricted path.
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub ignored_file_paths: ::std::vec::Vec<::std::string::String>,
+    ///The file paths that are restricted from being pushed to the commit graph.
+    pub restricted_file_paths: ::std::vec::Vec<::std::string::String>,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant21RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant21RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant21RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant21RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant21RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant21Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant21Type {
+    #[serde(rename = "file_path_restriction")]
+    FilePathRestriction,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant21Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::FilePathRestriction => f.write_str("file_path_restriction"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant21Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "file_path_restriction" => Ok(Self::FilePathRestriction),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant21Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant21Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant22Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant22Parameters {
+    ///The maximum amount of characters allowed in file paths.
+    pub max_file_path_length: ::std::num::NonZeroU64,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant22RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant22RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant22RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant22RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant22RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant22Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant22Type {
+    #[serde(rename = "max_file_path_length")]
+    MaxFilePathLength,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant22Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::MaxFilePathLength => f.write_str("max_file_path_length"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant22Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "max_file_path_length" => Ok(Self::MaxFilePathLength),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant22Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant22Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant23Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant23Parameters {
+    ///The file extensions that are restricted from being pushed to the commit graph.
+    pub restricted_file_extensions: ::std::vec::Vec<::std::string::String>,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant23RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant23RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant23RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant23RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant23RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant23Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant23Type {
+    #[serde(rename = "file_extension_restriction")]
+    FileExtensionRestriction,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant23Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::FileExtensionRestriction => f.write_str("file_extension_restriction"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant23Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "file_extension_restriction" => Ok(Self::FileExtensionRestriction),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant23Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant23Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant24Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant24Parameters {
+    ///Files matching these patterns may exceed the maximum size.
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub ignored_file_paths: ::std::vec::Vec<::std::string::String>,
+    ///The maximum file size allowed in megabytes. This limit does not apply to Git Large File Storage (Git LFS).
+    pub max_file_size: ::std::num::NonZeroU64,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant24RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant24RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant24RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant24RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant24RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant24Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant24Type {
+    #[serde(rename = "max_file_size")]
+    MaxFileSize,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant24Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::MaxFileSize => f.write_str("max_file_size"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant24Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "max_file_size" => Ok(Self::MaxFileSize),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant24Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant24Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant2RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant2RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant2RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant2RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant2RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant2Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant2Type {
+    #[serde(rename = "deletion")]
+    Deletion,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant2Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Deletion => f.write_str("deletion"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant2Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "deletion" => Ok(Self::Deletion),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant2Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant2Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant3RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant3RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant3RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant3RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant3RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant3Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant3Type {
+    #[serde(rename = "required_linear_history")]
+    RequiredLinearHistory,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant3Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::RequiredLinearHistory => f.write_str("required_linear_history"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant3Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "required_linear_history" => Ok(Self::RequiredLinearHistory),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant3Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant3Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant4Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant4Parameters {
+    ///Maximum time for a required status check to report a conclusion. After this much time has elapsed, checks that have not reported a conclusion will be assumed to have failed
+    pub check_response_timeout_minutes: ::std::num::NonZeroU64,
+    ///When set to ALLGREEN, the merge commit created by merge queue for each PR in the group must pass all required checks to merge. When set to HEADGREEN, only the commit at the head of the merge group, i.e. the commit containing changes from all of the PRs in the group, must pass its required checks to merge.
+    pub grouping_strategy: RepositoryRuleDetailedVariant4ParametersGroupingStrategy,
+    ///Limit the number of queued pull requests requesting checks and workflow runs at the same time.
+    pub max_entries_to_build: i64,
+    ///The maximum number of PRs that will be merged together in a group.
+    pub max_entries_to_merge: i64,
+    ///Method to use when merging changes from queued pull requests.
+    pub merge_method: RepositoryRuleDetailedVariant4ParametersMergeMethod,
+    ///The minimum number of PRs that will be merged together in a group.
+    pub min_entries_to_merge: i64,
+    ///The time merge queue should wait after the first PR is added to the queue for the minimum group size to be met. After this time has elapsed, the minimum group size will be ignored and a smaller group will be merged.
+    pub min_entries_to_merge_wait_minutes: i64,
+}
+///When set to ALLGREEN, the merge commit created by merge queue for each PR in the group must pass all required checks to merge. When set to HEADGREEN, only the commit at the head of the merge group, i.e. the commit containing changes from all of the PRs in the group, must pass its required checks to merge.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant4ParametersGroupingStrategy {
+    #[serde(rename = "ALLGREEN")]
+    Allgreen,
+    #[serde(rename = "HEADGREEN")]
+    Headgreen,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant4ParametersGroupingStrategy {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Allgreen => f.write_str("ALLGREEN"),
+            Self::Headgreen => f.write_str("HEADGREEN"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant4ParametersGroupingStrategy {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "ALLGREEN" => Ok(Self::Allgreen),
+            "HEADGREEN" => Ok(Self::Headgreen),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleDetailedVariant4ParametersGroupingStrategy {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant4ParametersGroupingStrategy {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Method to use when merging changes from queued pull requests.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant4ParametersMergeMethod {
+    #[serde(rename = "MERGE")]
+    Merge,
+    #[serde(rename = "SQUASH")]
+    Squash,
+    #[serde(rename = "REBASE")]
+    Rebase,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant4ParametersMergeMethod {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Merge => f.write_str("MERGE"),
+            Self::Squash => f.write_str("SQUASH"),
+            Self::Rebase => f.write_str("REBASE"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant4ParametersMergeMethod {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "MERGE" => Ok(Self::Merge),
+            "SQUASH" => Ok(Self::Squash),
+            "REBASE" => Ok(Self::Rebase),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleDetailedVariant4ParametersMergeMethod {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant4ParametersMergeMethod {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant4RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant4RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant4RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant4RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant4RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant4Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant4Type {
+    #[serde(rename = "merge_queue")]
+    MergeQueue,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant4Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::MergeQueue => f.write_str("merge_queue"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant4Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "merge_queue" => Ok(Self::MergeQueue),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant4Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant4Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant5Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant5Parameters {
+    ///The environments that must be successfully deployed to before branches can be merged.
+    pub required_deployment_environments: ::std::vec::Vec<::std::string::String>,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant5RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant5RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant5RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant5RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant5RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant5Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant5Type {
+    #[serde(rename = "required_deployments")]
+    RequiredDeployments,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant5Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::RequiredDeployments => f.write_str("required_deployments"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant5Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "required_deployments" => Ok(Self::RequiredDeployments),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant5Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant5Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant6RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant6RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant6RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant6RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant6RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant6Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant6Type {
+    #[serde(rename = "required_signatures")]
+    RequiredSignatures,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant6Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::RequiredSignatures => f.write_str("required_signatures"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant6Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "required_signatures" => Ok(Self::RequiredSignatures),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant6Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant6Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant7Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant7Parameters {
+    ///Array of allowed merge methods. Allowed values include `merge`, `squash`, and `rebase`. At least one option must be enabled.
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub allowed_merge_methods: ::std::vec::Vec<
+        RepositoryRuleDetailedVariant7ParametersAllowedMergeMethodsItem,
+    >,
+    ///New, reviewable commits pushed will dismiss previous pull request review approvals.
+    pub dismiss_stale_reviews_on_push: bool,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub dismissal_restriction: ::std::option::Option<
+        RepositoryRuleParamsDismissalRestriction,
+    >,
+    ///Require an approving review in pull requests that modify files that have a designated code owner.
+    pub require_code_owner_review: bool,
+    ///When Copilot opens a pull request without a human collaborator, require one more approving review if a non-zero approval count is required.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub require_extra_approval_for_unattributed_changes: ::std::option::Option<bool>,
+    ///Whether the most recent reviewable push must be approved by someone other than the person who pushed it.
+    pub require_last_push_approval: bool,
+    ///The number of approving reviews that are required before a pull request can be merged.
+    pub required_approving_review_count: i64,
+    ///All conversations on code must be resolved before a pull request can be merged.
+    pub required_review_thread_resolution: bool,
+    ///A collection of reviewers and associated file patterns. Each reviewer has a list of file patterns which determine the files that reviewer is required to review.
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub required_reviewers: ::std::vec::Vec<
+        RepositoryRuleParamsRequiredReviewerConfiguration,
+    >,
+}
+///`RepositoryRuleDetailedVariant7ParametersAllowedMergeMethodsItem`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant7ParametersAllowedMergeMethodsItem {
+    #[serde(rename = "merge")]
+    Merge,
+    #[serde(rename = "squash")]
+    Squash,
+    #[serde(rename = "rebase")]
+    Rebase,
+}
+impl ::std::fmt::Display
+for RepositoryRuleDetailedVariant7ParametersAllowedMergeMethodsItem {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Merge => f.write_str("merge"),
+            Self::Squash => f.write_str("squash"),
+            Self::Rebase => f.write_str("rebase"),
+        }
+    }
+}
+impl ::std::str::FromStr
+for RepositoryRuleDetailedVariant7ParametersAllowedMergeMethodsItem {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "merge" => Ok(Self::Merge),
+            "squash" => Ok(Self::Squash),
+            "rebase" => Ok(Self::Rebase),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleDetailedVariant7ParametersAllowedMergeMethodsItem {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant7ParametersAllowedMergeMethodsItem {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant7RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant7RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant7RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant7RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant7RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant7Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant7Type {
+    #[serde(rename = "pull_request")]
+    PullRequest,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant7Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::PullRequest => f.write_str("pull_request"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant7Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "pull_request" => Ok(Self::PullRequest),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant7Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant7Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant8Parameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleDetailedVariant8Parameters {
+    ///Allow repositories and branches to be created if a check would otherwise prohibit it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub do_not_enforce_on_create: ::std::option::Option<bool>,
+    ///Status checks that are required.
+    pub required_status_checks: ::std::vec::Vec<
+        RepositoryRuleParamsStatusCheckConfiguration,
+    >,
+    ///Whether pull requests targeting a matching branch must be tested with the latest code. This setting will not take effect unless at least one status check is enabled.
+    pub strict_required_status_checks_policy: bool,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant8RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant8RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant8RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant8RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant8RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant8Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant8Type {
+    #[serde(rename = "required_status_checks")]
+    RequiredStatusChecks,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant8Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::RequiredStatusChecks => f.write_str("required_status_checks"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant8Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "required_status_checks" => Ok(Self::RequiredStatusChecks),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant8Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant8Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant9RulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant9RulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant9RulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant9RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant9RulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleDetailedVariant9Type`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleDetailedVariant9Type {
+    #[serde(rename = "non_fast_forward")]
+    NonFastForward,
+}
+impl ::std::fmt::Display for RepositoryRuleDetailedVariant9Type {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::NonFastForward => f.write_str("non_fast_forward"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleDetailedVariant9Type {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "non_fast_forward" => Ok(Self::NonFastForward),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleDetailedVariant9Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleDetailedVariant9Type {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Prevent commits that include files with specified file extensions from being pushed to the commit graph.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleFileExtensionRestriction {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<
+        RepositoryRuleFileExtensionRestrictionParameters,
+    >,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleFileExtensionRestrictionType,
+}
+///`RepositoryRuleFileExtensionRestrictionParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleFileExtensionRestrictionParameters {
+    ///The file extensions that are restricted from being pushed to the commit graph.
+    pub restricted_file_extensions: ::std::vec::Vec<::std::string::String>,
+}
+///`RepositoryRuleFileExtensionRestrictionType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleFileExtensionRestrictionType {
+    #[serde(rename = "file_extension_restriction")]
+    FileExtensionRestriction,
+}
+impl ::std::fmt::Display for RepositoryRuleFileExtensionRestrictionType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::FileExtensionRestriction => f.write_str("file_extension_restriction"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleFileExtensionRestrictionType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "file_extension_restriction" => Ok(Self::FileExtensionRestriction),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleFileExtensionRestrictionType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleFileExtensionRestrictionType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Prevent commits that include changes in specified file and folder paths from being pushed to the commit graph. This includes absolute paths that contain file names.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleFilePathRestriction {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleFilePathRestrictionParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleFilePathRestrictionType,
+}
+///`RepositoryRuleFilePathRestrictionParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleFilePathRestrictionParameters {
+    ///Files matching these patterns are allowed even when they also match a restricted path.
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub ignored_file_paths: ::std::vec::Vec<::std::string::String>,
+    ///The file paths that are restricted from being pushed to the commit graph.
+    pub restricted_file_paths: ::std::vec::Vec<::std::string::String>,
+}
+///`RepositoryRuleFilePathRestrictionType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleFilePathRestrictionType {
+    #[serde(rename = "file_path_restriction")]
+    FilePathRestriction,
+}
+impl ::std::fmt::Display for RepositoryRuleFilePathRestrictionType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::FilePathRestriction => f.write_str("file_path_restriction"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleFilePathRestrictionType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "file_path_restriction" => Ok(Self::FilePathRestriction),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleFilePathRestrictionType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleFilePathRestrictionType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Enforce any added or changed dependencies to comply with the organization's license policy.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleLicenseComplianceScanning {
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleLicenseComplianceScanningType,
+}
+///`RepositoryRuleLicenseComplianceScanningType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleLicenseComplianceScanningType {
+    #[serde(rename = "license_compliance_scanning")]
+    LicenseComplianceScanning,
+}
+impl ::std::fmt::Display for RepositoryRuleLicenseComplianceScanningType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::LicenseComplianceScanning => f.write_str("license_compliance_scanning"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleLicenseComplianceScanningType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "license_compliance_scanning" => Ok(Self::LicenseComplianceScanning),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleLicenseComplianceScanningType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleLicenseComplianceScanningType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Prevent commits that include file paths that exceed the specified character limit from being pushed to the commit graph.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleMaxFilePathLength {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleMaxFilePathLengthParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleMaxFilePathLengthType,
+}
+///`RepositoryRuleMaxFilePathLengthParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleMaxFilePathLengthParameters {
+    ///The maximum amount of characters allowed in file paths.
+    pub max_file_path_length: ::std::num::NonZeroU64,
+}
+///`RepositoryRuleMaxFilePathLengthType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleMaxFilePathLengthType {
+    #[serde(rename = "max_file_path_length")]
+    MaxFilePathLength,
+}
+impl ::std::fmt::Display for RepositoryRuleMaxFilePathLengthType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::MaxFilePathLength => f.write_str("max_file_path_length"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleMaxFilePathLengthType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "max_file_path_length" => Ok(Self::MaxFilePathLength),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleMaxFilePathLengthType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleMaxFilePathLengthType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Prevent commits with individual files that exceed the specified limit from being pushed to the commit graph.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleMaxFileSize {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleMaxFileSizeParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleMaxFileSizeType,
+}
+///`RepositoryRuleMaxFileSizeParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleMaxFileSizeParameters {
+    ///Files matching these patterns may exceed the maximum size.
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub ignored_file_paths: ::std::vec::Vec<::std::string::String>,
+    ///The maximum file size allowed in megabytes. This limit does not apply to Git Large File Storage (Git LFS).
+    pub max_file_size: ::std::num::NonZeroU64,
+}
+///`RepositoryRuleMaxFileSizeType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleMaxFileSizeType {
+    #[serde(rename = "max_file_size")]
+    MaxFileSize,
+}
+impl ::std::fmt::Display for RepositoryRuleMaxFileSizeType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::MaxFileSize => f.write_str("max_file_size"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleMaxFileSizeType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "max_file_size" => Ok(Self::MaxFileSize),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleMaxFileSizeType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RepositoryRuleMaxFileSizeType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Merges must be performed via a merge queue.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleMergeQueue {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleMergeQueueParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleMergeQueueType,
+}
+///`RepositoryRuleMergeQueueParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleMergeQueueParameters {
+    ///Maximum time for a required status check to report a conclusion. After this much time has elapsed, checks that have not reported a conclusion will be assumed to have failed
+    pub check_response_timeout_minutes: ::std::num::NonZeroU64,
+    ///When set to ALLGREEN, the merge commit created by merge queue for each PR in the group must pass all required checks to merge. When set to HEADGREEN, only the commit at the head of the merge group, i.e. the commit containing changes from all of the PRs in the group, must pass its required checks to merge.
+    pub grouping_strategy: RepositoryRuleMergeQueueParametersGroupingStrategy,
+    ///Limit the number of queued pull requests requesting checks and workflow runs at the same time.
+    pub max_entries_to_build: i64,
+    ///The maximum number of PRs that will be merged together in a group.
+    pub max_entries_to_merge: i64,
+    ///Method to use when merging changes from queued pull requests.
+    pub merge_method: RepositoryRuleMergeQueueParametersMergeMethod,
+    ///The minimum number of PRs that will be merged together in a group.
+    pub min_entries_to_merge: i64,
+    ///The time merge queue should wait after the first PR is added to the queue for the minimum group size to be met. After this time has elapsed, the minimum group size will be ignored and a smaller group will be merged.
+    pub min_entries_to_merge_wait_minutes: i64,
+}
+///When set to ALLGREEN, the merge commit created by merge queue for each PR in the group must pass all required checks to merge. When set to HEADGREEN, only the commit at the head of the merge group, i.e. the commit containing changes from all of the PRs in the group, must pass its required checks to merge.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleMergeQueueParametersGroupingStrategy {
+    #[serde(rename = "ALLGREEN")]
+    Allgreen,
+    #[serde(rename = "HEADGREEN")]
+    Headgreen,
+}
+impl ::std::fmt::Display for RepositoryRuleMergeQueueParametersGroupingStrategy {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Allgreen => f.write_str("ALLGREEN"),
+            Self::Headgreen => f.write_str("HEADGREEN"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleMergeQueueParametersGroupingStrategy {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "ALLGREEN" => Ok(Self::Allgreen),
+            "HEADGREEN" => Ok(Self::Headgreen),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleMergeQueueParametersGroupingStrategy {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleMergeQueueParametersGroupingStrategy {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Method to use when merging changes from queued pull requests.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleMergeQueueParametersMergeMethod {
+    #[serde(rename = "MERGE")]
+    Merge,
+    #[serde(rename = "SQUASH")]
+    Squash,
+    #[serde(rename = "REBASE")]
+    Rebase,
+}
+impl ::std::fmt::Display for RepositoryRuleMergeQueueParametersMergeMethod {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Merge => f.write_str("MERGE"),
+            Self::Squash => f.write_str("SQUASH"),
+            Self::Rebase => f.write_str("REBASE"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleMergeQueueParametersMergeMethod {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "MERGE" => Ok(Self::Merge),
+            "SQUASH" => Ok(Self::Squash),
+            "REBASE" => Ok(Self::Rebase),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleMergeQueueParametersMergeMethod {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleMergeQueueParametersMergeMethod {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleMergeQueueType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleMergeQueueType {
+    #[serde(rename = "merge_queue")]
+    MergeQueue,
+}
+impl ::std::fmt::Display for RepositoryRuleMergeQueueType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::MergeQueue => f.write_str("merge_queue"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleMergeQueueType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "merge_queue" => Ok(Self::MergeQueue),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleMergeQueueType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RepositoryRuleMergeQueueType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Prevent users with push access from force pushing to refs.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleNonFastForward {
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleNonFastForwardType,
+}
+///`RepositoryRuleNonFastForwardType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleNonFastForwardType {
+    #[serde(rename = "non_fast_forward")]
+    NonFastForward,
+}
+impl ::std::fmt::Display for RepositoryRuleNonFastForwardType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::NonFastForward => f.write_str("non_fast_forward"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleNonFastForwardType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "non_fast_forward" => Ok(Self::NonFastForward),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleNonFastForwardType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleNonFastForwardType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///An actor allowed to dismiss pull request reviews
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleParamsActor {
+    ///ID of the actor that can dismiss reviews.
+    pub id: i64,
+    ///The type of the actor
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleParamsActorType,
+}
+///The type of the actor
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleParamsActorType {
+    User,
+    Team,
+    IntegrationInstallation,
+    RepositoryRole,
+}
+impl ::std::fmt::Display for RepositoryRuleParamsActorType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::User => f.write_str("User"),
+            Self::Team => f.write_str("Team"),
+            Self::IntegrationInstallation => f.write_str("IntegrationInstallation"),
+            Self::RepositoryRole => f.write_str("RepositoryRole"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleParamsActorType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "User" => Ok(Self::User),
+            "Team" => Ok(Self::Team),
+            "IntegrationInstallation" => Ok(Self::IntegrationInstallation),
+            "RepositoryRole" => Ok(Self::RepositoryRole),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleParamsActorType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RepositoryRuleParamsActorType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///A tool that must provide code scanning results for this rule to pass.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleParamsCodeScanningTool {
+    ///The severity level at which code scanning results that raise alerts block a reference update. For more information on alert severity levels, see "[About code scanning alerts](https://docs.github.com/code-security/code-scanning/managing-code-scanning-alerts/about-code-scanning-alerts#about-alert-severity-and-security-severity-levels)."
+    pub alerts_threshold: RepositoryRuleParamsCodeScanningToolAlertsThreshold,
+    ///The severity level at which code scanning results that raise security alerts block a reference update. For more information on security severity levels, see "[About code scanning alerts](https://docs.github.com/code-security/code-scanning/managing-code-scanning-alerts/about-code-scanning-alerts#about-alert-severity-and-security-severity-levels)."
+    pub security_alerts_threshold: RepositoryRuleParamsCodeScanningToolSecurityAlertsThreshold,
+    ///The name of a code scanning tool
+    pub tool: ::std::string::String,
+}
+///The severity level at which code scanning results that raise alerts block a reference update. For more information on alert severity levels, see "[About code scanning alerts](https://docs.github.com/code-security/code-scanning/managing-code-scanning-alerts/about-code-scanning-alerts#about-alert-severity-and-security-severity-levels)."
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleParamsCodeScanningToolAlertsThreshold {
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "errors")]
+    Errors,
+    #[serde(rename = "errors_and_warnings")]
+    ErrorsAndWarnings,
+    #[serde(rename = "all")]
+    All,
+}
+impl ::std::fmt::Display for RepositoryRuleParamsCodeScanningToolAlertsThreshold {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::None => f.write_str("none"),
+            Self::Errors => f.write_str("errors"),
+            Self::ErrorsAndWarnings => f.write_str("errors_and_warnings"),
+            Self::All => f.write_str("all"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleParamsCodeScanningToolAlertsThreshold {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "none" => Ok(Self::None),
+            "errors" => Ok(Self::Errors),
+            "errors_and_warnings" => Ok(Self::ErrorsAndWarnings),
+            "all" => Ok(Self::All),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleParamsCodeScanningToolAlertsThreshold {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleParamsCodeScanningToolAlertsThreshold {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The severity level at which code scanning results that raise security alerts block a reference update. For more information on security severity levels, see "[About code scanning alerts](https://docs.github.com/code-security/code-scanning/managing-code-scanning-alerts/about-code-scanning-alerts#about-alert-severity-and-security-severity-levels)."
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleParamsCodeScanningToolSecurityAlertsThreshold {
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "critical")]
+    Critical,
+    #[serde(rename = "high_or_higher")]
+    HighOrHigher,
+    #[serde(rename = "medium_or_higher")]
+    MediumOrHigher,
+    #[serde(rename = "all")]
+    All,
+}
+impl ::std::fmt::Display
+for RepositoryRuleParamsCodeScanningToolSecurityAlertsThreshold {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::None => f.write_str("none"),
+            Self::Critical => f.write_str("critical"),
+            Self::HighOrHigher => f.write_str("high_or_higher"),
+            Self::MediumOrHigher => f.write_str("medium_or_higher"),
+            Self::All => f.write_str("all"),
+        }
+    }
+}
+impl ::std::str::FromStr
+for RepositoryRuleParamsCodeScanningToolSecurityAlertsThreshold {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "none" => Ok(Self::None),
+            "critical" => Ok(Self::Critical),
+            "high_or_higher" => Ok(Self::HighOrHigher),
+            "medium_or_higher" => Ok(Self::MediumOrHigher),
+            "all" => Ok(Self::All),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRuleParamsCodeScanningToolSecurityAlertsThreshold {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleParamsCodeScanningToolSecurityAlertsThreshold {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Specify people, teams, or apps allowed to dismiss pull request reviews.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleParamsDismissalRestriction {
+    ///Specify people, teams, or apps allowed to dismiss pull request reviews.
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub allowed_actors: ::std::vec::Vec<RepositoryRuleParamsActor>,
+    ///Whether to restrict review dismissal to specific actors.
+    pub enabled: bool,
+}
+///A reviewing team, and file patterns describing which files they must approve changes to.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleParamsRequiredReviewerConfiguration {
+    ///Array of file patterns. Pull requests which change matching files must be approved by the specified team. File patterns use fnmatch syntax.
+    pub file_patterns: ::std::vec::Vec<::std::string::String>,
+    ///Minimum number of approvals required from the specified team. If set to zero, the team will be added to the pull request but approval is optional.
+    pub minimum_approvals: i64,
+    pub reviewer: RepositoryRuleParamsReviewer,
+}
+///A required reviewing team
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleParamsReviewer {
+    ///ID of the reviewer which must review changes to matching files.
+    pub id: i64,
+    ///The type of the reviewer
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleParamsReviewerType,
+}
+///The type of the reviewer
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleParamsReviewerType {
+    Team,
+}
+impl ::std::fmt::Display for RepositoryRuleParamsReviewerType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Team => f.write_str("Team"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleParamsReviewerType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Team" => Ok(Self::Team),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleParamsReviewerType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleParamsReviewerType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Required status check
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleParamsStatusCheckConfiguration {
+    ///The status check context name that must be present on the commit.
+    pub context: ::std::string::String,
+    ///The optional integration ID that this status check must originate from.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub integration_id: ::std::option::Option<i64>,
+}
+///A workflow that must run for this rule to pass
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleParamsWorkflowFileReference {
+    ///The path to the workflow file
+    pub path: ::std::string::String,
+    ///The ref (branch or tag) of the workflow file to use
+    #[serde(rename = "ref", skip_serializing_if = "::std::option::Option::is_none")]
+    pub ref_: ::std::option::Option<::std::string::String>,
+    ///The ID of the repository where the workflow is defined
+    pub repository_id: i64,
+    ///The commit SHA of the workflow file to use
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub sha: ::std::option::Option<::std::string::String>,
+}
+///Require all commits be made to a non-target branch and submitted via a pull request before they can be merged.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRulePullRequest {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRulePullRequestParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRulePullRequestType,
+}
+///`RepositoryRulePullRequestParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRulePullRequestParameters {
+    ///Array of allowed merge methods. Allowed values include `merge`, `squash`, and `rebase`. At least one option must be enabled.
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub allowed_merge_methods: ::std::vec::Vec<
+        RepositoryRulePullRequestParametersAllowedMergeMethodsItem,
+    >,
+    ///New, reviewable commits pushed will dismiss previous pull request review approvals.
+    pub dismiss_stale_reviews_on_push: bool,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub dismissal_restriction: ::std::option::Option<
+        RepositoryRuleParamsDismissalRestriction,
+    >,
+    ///Require an approving review in pull requests that modify files that have a designated code owner.
+    pub require_code_owner_review: bool,
+    ///When Copilot opens a pull request without a human collaborator, require one more approving review if a non-zero approval count is required.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub require_extra_approval_for_unattributed_changes: ::std::option::Option<bool>,
+    ///Whether the most recent reviewable push must be approved by someone other than the person who pushed it.
+    pub require_last_push_approval: bool,
+    ///The number of approving reviews that are required before a pull request can be merged.
+    pub required_approving_review_count: i64,
+    ///All conversations on code must be resolved before a pull request can be merged.
+    pub required_review_thread_resolution: bool,
+    ///A collection of reviewers and associated file patterns. Each reviewer has a list of file patterns which determine the files that reviewer is required to review.
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub required_reviewers: ::std::vec::Vec<
+        RepositoryRuleParamsRequiredReviewerConfiguration,
+    >,
+}
+///`RepositoryRulePullRequestParametersAllowedMergeMethodsItem`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRulePullRequestParametersAllowedMergeMethodsItem {
+    #[serde(rename = "merge")]
+    Merge,
+    #[serde(rename = "squash")]
+    Squash,
+    #[serde(rename = "rebase")]
+    Rebase,
+}
+impl ::std::fmt::Display for RepositoryRulePullRequestParametersAllowedMergeMethodsItem {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Merge => f.write_str("merge"),
+            Self::Squash => f.write_str("squash"),
+            Self::Rebase => f.write_str("rebase"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRulePullRequestParametersAllowedMergeMethodsItem {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "merge" => Ok(Self::Merge),
+            "squash" => Ok(Self::Squash),
+            "rebase" => Ok(Self::Rebase),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for RepositoryRulePullRequestParametersAllowedMergeMethodsItem {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRulePullRequestParametersAllowedMergeMethodsItem {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRulePullRequestType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRulePullRequestType {
+    #[serde(rename = "pull_request")]
+    PullRequest,
+}
+impl ::std::fmt::Display for RepositoryRulePullRequestType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::PullRequest => f.write_str("pull_request"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRulePullRequestType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "pull_request" => Ok(Self::PullRequest),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRulePullRequestType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RepositoryRulePullRequestType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Choose which environments must be successfully deployed to before refs can be pushed into a ref that matches this rule.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleRequiredDeployments {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleRequiredDeploymentsParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleRequiredDeploymentsType,
+}
+///`RepositoryRuleRequiredDeploymentsParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleRequiredDeploymentsParameters {
+    ///The environments that must be successfully deployed to before branches can be merged.
+    pub required_deployment_environments: ::std::vec::Vec<::std::string::String>,
+}
+///`RepositoryRuleRequiredDeploymentsType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleRequiredDeploymentsType {
+    #[serde(rename = "required_deployments")]
+    RequiredDeployments,
+}
+impl ::std::fmt::Display for RepositoryRuleRequiredDeploymentsType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::RequiredDeployments => f.write_str("required_deployments"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleRequiredDeploymentsType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "required_deployments" => Ok(Self::RequiredDeployments),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleRequiredDeploymentsType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleRequiredDeploymentsType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Prevent merge commits from being pushed to matching refs.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleRequiredLinearHistory {
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleRequiredLinearHistoryType,
+}
+///`RepositoryRuleRequiredLinearHistoryType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleRequiredLinearHistoryType {
+    #[serde(rename = "required_linear_history")]
+    RequiredLinearHistory,
+}
+impl ::std::fmt::Display for RepositoryRuleRequiredLinearHistoryType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::RequiredLinearHistory => f.write_str("required_linear_history"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleRequiredLinearHistoryType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "required_linear_history" => Ok(Self::RequiredLinearHistory),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleRequiredLinearHistoryType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleRequiredLinearHistoryType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Commits pushed to matching refs must have verified signatures.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleRequiredSignatures {
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleRequiredSignaturesType,
+}
+///`RepositoryRuleRequiredSignaturesType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleRequiredSignaturesType {
+    #[serde(rename = "required_signatures")]
+    RequiredSignatures,
+}
+impl ::std::fmt::Display for RepositoryRuleRequiredSignaturesType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::RequiredSignatures => f.write_str("required_signatures"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleRequiredSignaturesType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "required_signatures" => Ok(Self::RequiredSignatures),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleRequiredSignaturesType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleRequiredSignaturesType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Choose which status checks must pass before the ref is updated. When enabled, commits must first be pushed to another ref where the checks pass.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleRequiredStatusChecks {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleRequiredStatusChecksParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleRequiredStatusChecksType,
+}
+///`RepositoryRuleRequiredStatusChecksParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleRequiredStatusChecksParameters {
+    ///Allow repositories and branches to be created if a check would otherwise prohibit it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub do_not_enforce_on_create: ::std::option::Option<bool>,
+    ///Status checks that are required.
+    pub required_status_checks: ::std::vec::Vec<
+        RepositoryRuleParamsStatusCheckConfiguration,
+    >,
+    ///Whether pull requests targeting a matching branch must be tested with the latest code. This setting will not take effect unless at least one status check is enabled.
+    pub strict_required_status_checks_policy: bool,
+}
+///`RepositoryRuleRequiredStatusChecksType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleRequiredStatusChecksType {
+    #[serde(rename = "required_status_checks")]
+    RequiredStatusChecks,
+}
+impl ::std::fmt::Display for RepositoryRuleRequiredStatusChecksType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::RequiredStatusChecks => f.write_str("required_status_checks"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleRequiredStatusChecksType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "required_status_checks" => Ok(Self::RequiredStatusChecks),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleRequiredStatusChecksType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleRequiredStatusChecksType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///User-defined metadata to store domain-specific information limited to 8 keys with scalar values.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
+pub struct RepositoryRuleRulesetInfo {
+    ///The ID of the ruleset that includes this rule.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub ruleset_id: ::std::option::Option<i64>,
+    ///The name of the source of the ruleset that includes this rule.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub ruleset_source: ::std::option::Option<::std::string::String>,
+    ///The type of source for the ruleset that includes this rule.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub ruleset_source_type: ::std::option::Option<
+        RepositoryRuleRulesetInfoRulesetSourceType,
+    >,
+}
+///The type of source for the ruleset that includes this rule.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleRulesetInfoRulesetSourceType {
+    Repository,
+    Organization,
+}
+impl ::std::fmt::Display for RepositoryRuleRulesetInfoRulesetSourceType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Repository => f.write_str("Repository"),
+            Self::Organization => f.write_str("Organization"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleRulesetInfoRulesetSourceType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "Repository" => Ok(Self::Repository),
+            "Organization" => Ok(Self::Organization),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleRulesetInfoRulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleRulesetInfoRulesetSourceType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Parameters to be used for the tag_name_pattern rule
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleTagNamePattern {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleTagNamePatternParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleTagNamePatternType,
+}
+///`RepositoryRuleTagNamePatternParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleTagNamePatternParameters {
+    ///How this rule appears when configuring it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub name: ::std::option::Option<::std::string::String>,
+    ///If true, the rule will fail if the pattern matches.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub negate: ::std::option::Option<bool>,
+    ///The operator to use for matching.
+    pub operator: RepositoryRuleTagNamePatternParametersOperator,
+    ///The pattern to match with.
+    pub pattern: ::std::string::String,
+}
+///The operator to use for matching.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleTagNamePatternParametersOperator {
+    #[serde(rename = "starts_with")]
+    StartsWith,
+    #[serde(rename = "ends_with")]
+    EndsWith,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "regex")]
+    Regex,
+}
+impl ::std::fmt::Display for RepositoryRuleTagNamePatternParametersOperator {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::StartsWith => f.write_str("starts_with"),
+            Self::EndsWith => f.write_str("ends_with"),
+            Self::Contains => f.write_str("contains"),
+            Self::Regex => f.write_str("regex"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleTagNamePatternParametersOperator {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "starts_with" => Ok(Self::StartsWith),
+            "ends_with" => Ok(Self::EndsWith),
+            "contains" => Ok(Self::Contains),
+            "regex" => Ok(Self::Regex),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleTagNamePatternParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleTagNamePatternParametersOperator {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`RepositoryRuleTagNamePatternType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleTagNamePatternType {
+    #[serde(rename = "tag_name_pattern")]
+    TagNamePattern,
+}
+impl ::std::fmt::Display for RepositoryRuleTagNamePatternType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::TagNamePattern => f.write_str("tag_name_pattern"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleTagNamePatternType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "tag_name_pattern" => Ok(Self::TagNamePattern),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleTagNamePatternType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for RepositoryRuleTagNamePatternType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Only allow users with bypass permission to update matching refs.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleUpdate {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleUpdateParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleUpdateType,
+}
+///`RepositoryRuleUpdateParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleUpdateParameters {
+    ///Branch can pull changes from its upstream repository
+    pub update_allows_fetch_and_merge: bool,
+}
+///`RepositoryRuleUpdateType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleUpdateType {
+    #[serde(rename = "update")]
+    Update,
+}
+impl ::std::fmt::Display for RepositoryRuleUpdateType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Update => f.write_str("update"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleUpdateType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "update" => Ok(Self::Update),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleUpdateType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RepositoryRuleUpdateType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Require all changes made to a targeted branch to pass the specified workflows before they can be merged.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleWorkflows {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub parameters: ::std::option::Option<RepositoryRuleWorkflowsParameters>,
+    #[serde(rename = "type")]
+    pub type_: RepositoryRuleWorkflowsType,
+}
+///`RepositoryRuleWorkflowsParameters`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RepositoryRuleWorkflowsParameters {
+    ///Allow repositories and branches to be created if a check would otherwise prohibit it.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub do_not_enforce_on_create: ::std::option::Option<bool>,
+    ///Workflows that must pass for this rule to pass.
+    pub workflows: ::std::vec::Vec<RepositoryRuleParamsWorkflowFileReference>,
+}
+///`RepositoryRuleWorkflowsType`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum RepositoryRuleWorkflowsType {
+    #[serde(rename = "workflows")]
+    Workflows,
+}
+impl ::std::fmt::Display for RepositoryRuleWorkflowsType {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Workflows => f.write_str("workflows"),
+        }
+    }
+}
+impl ::std::str::FromStr for RepositoryRuleWorkflowsType {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "workflows" => Ok(Self::Workflows),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for RepositoryRuleWorkflowsType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for RepositoryRuleWorkflowsType {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
 /**The default value for a squash merge commit message:
 
 - `PR_BODY` - default to the pull request's body.

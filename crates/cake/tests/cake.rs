@@ -828,7 +828,7 @@ fn a_branch_github_rewrote_with_the_same_tree_is_reconciled_and_a_different_tree
         std::fs::write(
             &gh,
             format!(
-                "#!/bin/sh\ncat > /dev/null\ncase \"$*\" in\n *branches/*) printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"0000000000000000000000000000000000000001\",\"commit\":{{\"tree\":{{\"sha\":\"{tree}\"}}}}}}}}' ;;\n *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\nesac\n"
+                "#!/bin/sh\ncat > /dev/null\ncase \"$*\" in\n *rules/branches/*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n *branches/*) printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"0000000000000000000000000000000000000001\",\"commit\":{{\"tree\":{{\"sha\":\"{tree}\"}}}}}}}}' ;;\n *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\nesac\n"
             ),
         )
         .unwrap();
@@ -846,6 +846,63 @@ fn a_branch_github_rewrote_with_the_same_tree_is_reconciled_and_a_different_tree
 }
 
 #[test]
+fn serve_pr_stops_when_a_slice_branch_requires_signed_commits() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    // the rules reply is bdelanghe/home main's, recorded: it has required_signatures
+    let rules = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../cake-gh/tests/golden/github/rules/bdelanghe-home-main.json");
+    let log = p.join("gh.log");
+    let gh = p.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{log}'\ncat > /dev/null\ncase \"$*\" in\n *rules/branches/*) printf 'HTTP/2.0 200 OK\\n\\n'; cat '{rules}' ;;\n *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\nesac\n",
+            log = log.display(),
+            rules = rules.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .env("CAKE_GH", &gh)
+            .args([
+                "serve",
+                "pr",
+                "--wip",
+                "wip",
+                "--plan",
+                "plan.toml",
+                "--github-repo",
+                "o/r",
+                "--github",
+                "gh",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    // a dry run warns and still prints the requests
+    let o = run(&["--dry-run"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cake/pr/1:"));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("requires signed commits"));
+    // a send stops before anything but GETs
+    let o = run(&[]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cake's are unsigned"));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.lines().all(|l| l.starts_with("api -X GET ")),
+        "{calls}"
+    );
+}
+
+#[test]
 fn serve_pr_to_github_sends_nothing_until_every_slice_branch_is_pushed() {
     let d = repo();
     let p = d.path();
@@ -856,7 +913,7 @@ fn serve_pr_to_github_sends_nothing_until_every_slice_branch_is_pushed() {
     std::fs::write(
         &gh,
         format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\ncat > /dev/null\nprintf 'HTTP/2.0 404 Not Found\\n\\n{{\"message\":\"Not Found\"}}'\n",
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncat > /dev/null\ncase \"$*\" in\n *rules/branches/*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n *) printf 'HTTP/2.0 404 Not Found\\n\\n{{\"message\":\"Not Found\"}}' ;;\nesac\n",
             log.display()
         ),
     )

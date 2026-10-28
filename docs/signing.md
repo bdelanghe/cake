@@ -18,3 +18,13 @@ So:
   branches stay deterministic and unsigned, and what reaches main is signed with the same tree. `cake land` should squash.
 - A branch GitHub rewrote is judged by its tree. `cake serve pr --github gh` accepts a pushed branch whose commit differs from the baked one
   when the tree is the same: reconciled, not drift. A different tree still stops the send.
+
+## What this depends on: no signature rule on the slice branches
+cake's slice commits are unsigned on purpose: the same wip and plan must give the same commits. That works only while no rule
+requires signed commits on the slice branches.
+- A ruleset can exist and still target no branch: its name says nothing about what it covers. Trust only
+  `GET /repos/{owner}/{repo}/rules/branches/{branch}` for the branch in question; `[]` means no rule applies there.
+- bdelanghe/home's main does carry `required_signatures` (recorded in `crates/cake-gh/tests/golden/github/rules/`).
+`cake serve pr --github gh` reads each slice branch's rules (`GET .../rules/branches/{branch}`, typed from the description) on every
+run. A dry run names any branch that requires signed commits. A send stops before anything but GETs:
+"a slice branch requires signed commits and cake's are unsigned: nothing was sent".
