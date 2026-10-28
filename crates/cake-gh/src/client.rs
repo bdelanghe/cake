@@ -1,6 +1,8 @@
-//! A blocking client for `cake serve pr --github <url>`. It speaks plain HTTP/1.1 to LOOPBACK ONLY
-//! (fakehub); anything else is refused before a socket is opened. The real GitHub client (TLS, a
-//! token) is deliberately not here. No credential is ever read or sent.
+//! A blocking client for `cake serve pr --github <where>`. Two transports:
+//! - `--github gh`: real GitHub through the GitHub CLI (`gh api`). gh reads its own token from its
+//!   keyring at run time; cake never reads, holds, prints or stores a credential.
+//! - `--github http://127.0.0.1:PORT`: plain HTTP/1.1 to a LOOPBACK fakehub; any other URL is
+//!   refused before a socket is opened.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -14,7 +16,7 @@ use crate::{Request, substitute, substitute_path};
 fn loopback_authority(base: &str) -> Result<String> {
     let Some(rest) = base.strip_prefix("http://") else {
         bail!(
-            "{base}: only http:// on loopback is supported (the real GitHub client is not built)"
+            "{base}: give --github gh (real GitHub through the GitHub CLI) or http:// on loopback (a fakehub)"
         );
     };
     let authority = rest.split('/').next().unwrap_or("");
@@ -34,6 +36,12 @@ fn loopback_authority(base: &str) -> Result<String> {
 
 /// Send one request; returns (status, JSON body, `Null` when the body is empty or not JSON).
 pub fn send(base: &str, req: &Request) -> Result<(u16, Value)> {
+    if base == "gh" {
+        return send_gh(
+            &std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
+            req,
+        );
+    }
     let addr = loopback_authority(base)?;
     let payload = if req.body.is_null() {
         String::new()
@@ -93,7 +101,8 @@ pub fn run_plan(base: &str, reqs: &[Request]) -> Result<Vec<(String, u64)>> {
         substitute(&mut sent.body, &made)?;
         sent.path = substitute_path(&sent.path, &made)?;
         let (status, reply) = send(base, &sent)?;
-        if status >= 300 {
+        // GraphQL reports a failure as a 200 with `errors`
+        if status >= 300 || reply.get("errors").is_some_and(|e| !e.is_null()) {
             bail!("{} {} -> {status}: {reply}", r.method, r.path);
         }
         if let (Some(id), Some(n)) = (&r.slice, reply.get("number").and_then(Value::as_u64)) {
@@ -101,4 +110,50 @@ pub fn run_plan(base: &str, reqs: &[Request]) -> Result<Vec<(String, u64)>> {
         }
     }
     Ok(made)
+}
+
+/// One request through `gh api` (`gh` is the GitHub CLI binary to run). REST: `gh api -X METHOD
+/// PATH -i [--input -]`; `/graphql`: `gh api graphql -i --input -`. The status comes from the `-i`
+/// status line, so a 4xx is an answer, not an error.
+pub fn send_gh(gh: &str, req: &Request) -> Result<(u16, Value)> {
+    use std::process::{Command, Stdio};
+    let mut c = Command::new(gh);
+    c.arg("api");
+    if req.path == "/graphql" {
+        c.arg("graphql");
+    } else {
+        c.args(["-X", &req.method, req.path.trim_start_matches('/')]);
+    }
+    c.arg("-i");
+    let body = (!req.body.is_null()).then(|| req.body.to_string());
+    if body.is_some() {
+        c.args(["--input", "-"]);
+    }
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(|e| anyhow::anyhow!("run {gh}: {e}"))?;
+    {
+        let mut i = child.stdin.take().expect("piped");
+        if let Some(b) = &body {
+            i.write_all(b.as_bytes())?;
+        }
+    }
+    let o = child.wait_with_output()?;
+    let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
+    let Some(status) = text
+        .lines()
+        .next()
+        .filter(|l| l.starts_with("HTTP/"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+    else {
+        bail!(
+            "{gh} api {}: no HTTP status: {}",
+            req.path,
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    };
+    let body = text.split_once("\n\n").map(|(_, b)| b).unwrap_or("");
+    Ok((status, serde_json::from_str(body).unwrap_or(Value::Null)))
 }

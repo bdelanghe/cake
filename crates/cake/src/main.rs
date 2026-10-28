@@ -40,7 +40,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   list    every hunk with its id
   plan    draft a cut file from the wip: one slice per top-level directory, iced as written
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
-  serve pr --github-repo o/r --dry-run | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain
+  serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
   serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R] [--bodies]   onto what is already open: keep each slice's open PR (PATCH what differs), name every difference; --remote compares each slice's tree with R/<branch>; titles and bodies are derived from the commits and the cut
   show    the whole cake: every owner with its hunks, and whether it is iced
   move <path#id> <owner|fridge>   send one hunk elsewhere; re-ices, and leaves the plan alone if it would not be iced
@@ -123,12 +123,22 @@ fn derived_wants(
     Ok(ws)
 }
 
+/// Every slice's branch name.
+fn heads_of(cut: &Cut) -> Vec<String> {
+    cut.slices
+        .iter()
+        .map(|s| cake_gh::head_of(cut, &s.id))
+        .collect()
+}
+
 /// What is open on GitHub: recorded replies (`--open`: GET .../pulls?state=open, `--stacks`: GET
-/// .../stacks) or, without them, read from the `--github` fakehub. `None` when neither is given.
+/// .../stacks) or, without them, read through `--github` (gh, or a fakehub) for the branches
+/// `heads`. `None` when neither is given.
 fn github_state(
     args: &[String],
     url: &str,
     gh_repo: &str,
+    heads: &[String],
 ) -> Result<Option<(Vec<cake_gh::Pr>, Vec<cake_gh::Stack>)>> {
     let read_json = |flag: &str| -> Result<Option<serde_json::Value>> {
         match arg(args, flag, "").as_str() {
@@ -151,17 +161,40 @@ fn github_state(
         }
         Ok(v)
     };
-    let open = match read_json("--open")? {
-        Some(v) => v,
+    // read from GitHub (gh) or a fakehub: each slice's branch looked up by head, so a repository
+    // with more open PRs than one page holds is read exactly; then the stacks those PRs are in
+    let (open, stacks) = match read_json("--open")? {
+        Some(v) => (
+            v,
+            read_json("--stacks")?.unwrap_or_else(|| serde_json::json!([])),
+        ),
         None if !url.is_empty() => {
-            fetch(format!("/repos/{gh_repo}/pulls?state=open&per_page=100"))?
+            let owner = gh_repo.split('/').next().unwrap_or("");
+            let mut prs = vec![];
+            for h in heads {
+                prs.push(fetch(format!(
+                    "/repos/{gh_repo}/pulls?head={owner}:{h}&state=open"
+                ))?);
+            }
+            let open = serde_json::Value::Array(prs);
+            let mut stacks: Vec<serde_json::Value> = vec![];
+            for p in cake_gh::flatten(&open) {
+                let Some(n) = p["number"].as_u64() else {
+                    continue;
+                };
+                if stacks.iter().any(|s| {
+                    s["pull_requests"]
+                        .as_array()
+                        .is_some_and(|l| l.iter().any(|x| x["number"] == n))
+                }) {
+                    continue;
+                }
+                let found = fetch(format!("/repos/{gh_repo}/stacks?pull_request={n}"))?;
+                stacks.extend(cake_gh::flatten(&found).into_iter().cloned());
+            }
+            (open, serde_json::Value::Array(stacks))
         }
         None => return Ok(None),
-    };
-    let stacks = match read_json("--stacks")? {
-        Some(v) => v,
-        None if !url.is_empty() => fetch(format!("/repos/{gh_repo}/stacks"))?,
-        None => serde_json::json!([]),
     };
     let open = cake_gh::flatten(&open)
         .into_iter()
@@ -242,7 +275,8 @@ fn main() -> Result<()> {
                 let gh_repo = arg(&args, "--github-repo", "");
                 let url = arg(&args, "--github", "");
                 if !gh_repo.is_empty()
-                    && let Some((open, stacks)) = github_state(&args, &url, &gh_repo)?
+                    && let Some((open, stacks)) =
+                        github_state(&args, &url, &gh_repo, &heads_of(&cut))?
                 {
                     let ws = derived_wants(&repo, &base, &wip, &cut, &now)?;
                     let drift =
@@ -460,7 +494,7 @@ fn main() -> Result<()> {
             let url = arg(&args, "--github", "");
             if !dry && url.is_empty() {
                 bail!(
-                    "serve pr needs --dry-run (print the requests) or --github http://127.0.0.1:PORT (a local fakehub); the real GitHub client is not built"
+                    "serve pr needs --dry-run (print the requests), --github gh (send them to GitHub through the GitHub CLI) or --github http://127.0.0.1:PORT (a local fakehub)"
                 );
             }
             // titles and bodies are derived from the repo, never taken from the plan
@@ -468,7 +502,8 @@ fn main() -> Result<()> {
             // --update: serve onto what is open (recorded replies, or the fakehub)
             let update = args.iter().any(|a| a == "--update");
             let (requests, differences) = if update {
-                let Some((open, stacks)) = github_state(&args, &url, &gh_repo)? else {
+                let Some((open, stacks)) = github_state(&args, &url, &gh_repo, &heads_of(&cut))?
+                else {
                     bail!(
                         "serve pr --update --dry-run needs --open <file> (a recorded GET .../pulls?state=open)"
                     );
@@ -503,6 +538,35 @@ fn main() -> Result<()> {
                     })
                     .collect()
             };
+            if !dry && url == "gh" {
+                // before anything is sent: every slice's branch is on GitHub, and where a local
+                // branch of that name exists (`cake bake --apply`), GitHub has that same commit
+                let mut wrong = vec![];
+                for h in heads_of(&cut) {
+                    let (st, v) = cake_gh::client::send(
+                        &url,
+                        &cake_gh::Request {
+                            method: "GET".into(),
+                            path: format!("/repos/{gh_repo}/branches/{h}"),
+                            body: serde_json::Value::Null,
+                            slice: None,
+                        },
+                    )?;
+                    let there = v["commit"]["sha"].as_str().unwrap_or("");
+                    let local = tree::rev(&repo, &format!("refs/heads/{h}")).ok();
+                    if st != 200 {
+                        wrong.push(format!("{h}: not on GitHub ({st})"));
+                    } else if let Some(l) = local.filter(|l| l != there) {
+                        wrong.push(format!("{h}: GitHub has {there}, the baked branch is {l}"));
+                    }
+                }
+                if !wrong.is_empty() {
+                    for w in &wrong {
+                        eprintln!("{w}");
+                    }
+                    bail!("push the slice branches first: nothing was sent");
+                }
+            }
             if !dry {
                 let made = cake_gh::client::run_plan(&url, &requests)?;
                 if as_json {
