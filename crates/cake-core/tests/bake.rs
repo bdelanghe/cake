@@ -49,7 +49,7 @@ const PLAN: &str = "[meta]\nbase = 'main'\nhead_prefix = 'pr/'\n\
 fn baked(p: &Path, plan: &str) -> Vec<cake_core::bake::Baked> {
     let cut = Cut::parse(plan).unwrap();
     let lock = ice(p, "main", "wip", plan, &cut).unwrap();
-    bake(p, "main", "wip", &cut, &lock, |id| format!("pr/{id}")).unwrap()
+    bake(p, "main", "wip", &cut, &lock, |id| format!("pr/{id}"), None).unwrap()
 }
 
 #[test]
@@ -130,10 +130,143 @@ fn a_plan_that_is_not_one_chain_is_refused() {
     let plan = PLAN.replace("id = '02-b'", "id = '02-b'\nbase = 'main'");
     let cut = Cut::parse(&plan).unwrap();
     let lock = ice(p, "main", "wip", &plan, &cut).unwrap();
-    let e = bake(p, "main", "wip", &cut, &lock, |id| id.to_string()).unwrap_err();
+    let e = bake(p, "main", "wip", &cut, &lock, |id| id.to_string(), None).unwrap_err();
     assert!(
         e.to_string()
             .contains("stacks every slice on the one before"),
         "{e}"
+    );
+}
+
+/// main: README; wip: one commit with a two-crate workspace (a, b) and its lock.
+fn workspace(a_needs_b: bool) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    out(p, &["init", "-q", "-b", "main"]);
+    out(p, &["config", "user.email", "me@x"]);
+    out(p, &["config", "user.name", "me"]);
+    std::fs::write(p.join("README"), "r\n").unwrap();
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-qm", "base"]);
+    out(p, &["checkout", "-qb", "wip"]);
+    std::fs::write(
+        p.join("Cargo.toml"),
+        "[workspace]\nmembers = [\n    \"crates/a\",\n    \"crates/b\",\n]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for c in ["a", "b"] {
+        std::fs::create_dir_all(p.join(format!("crates/{c}/src"))).unwrap();
+        let dep = if c == "a" && a_needs_b {
+            "\n[dependencies]\nb = { path = \"../b\" }\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            p.join(format!("crates/{c}/Cargo.toml")),
+            format!("[package]\nname = \"{c}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{dep}"),
+        )
+        .unwrap();
+        std::fs::write(p.join(format!("crates/{c}/src/lib.rs")), "").unwrap();
+    }
+    let o = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(p)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-qm", "wip: the workspace"]);
+    d
+}
+
+const WS_PLAN: &str = "[meta]\nbase = 'main'\n\
+    [[slice]]\nid = 'a'\ntitle = 'a'\ntake = ['Cargo.toml', 'Cargo.lock', 'crates/a/**']\n\
+    [[slice]]\nid = 'b'\ntitle = 'b'\ntake = ['crates/b/**']\n\
+    [fridge]\ntake = ['README']\n";
+
+#[test]
+fn each_slice_gets_a_workspace_of_the_crates_it_has_and_a_pruned_lock() {
+    let d = workspace(false);
+    let p = d.path();
+    let b = baked(p, WS_PLAN);
+    assert_eq!(b[0].dropped, ["crates/b"]);
+    let toml = out(p, &["show", &format!("{}:Cargo.toml", b[0].commit)]);
+    assert!(
+        toml.contains("\"crates/a\"") && !toml.contains("\"crates/b\""),
+        "{toml}"
+    );
+    let lock = out(p, &["show", &format!("{}:Cargo.lock", b[0].commit)]);
+    assert!(
+        lock.contains("name = \"a\"") && !lock.contains("name = \"b\""),
+        "{lock}"
+    );
+    // the top slice has every crate: the wip's own workspace and lock
+    assert!(b[1].dropped.is_empty());
+    assert_eq!(
+        out(
+            p,
+            &[
+                "diff",
+                "--name-only",
+                &b[1].commit,
+                "wip",
+                "--",
+                "Cargo.toml",
+                "Cargo.lock"
+            ]
+        ),
+        ""
+    );
+    // and it is the same every time
+    assert_eq!(
+        baked(p, WS_PLAN)
+            .iter()
+            .map(|x| &x.commit)
+            .collect::<Vec<_>>(),
+        b.iter().map(|x| &x.commit).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_slice_whose_workspace_does_not_load_or_whose_gate_fails_is_refused() {
+    // a needs b by path, but b comes in the slice above: a's workspace cannot load
+    let d = workspace(true);
+    let p = d.path();
+    let cut = Cut::parse(WS_PLAN).unwrap();
+    let lock = ice(p, "main", "wip", WS_PLAN, &cut).unwrap();
+    let e = bake(p, "main", "wip", &cut, &lock, |id| id.to_string(), None).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("a: its tree does not build"),
+        "{e:#}"
+    );
+    // a gate runs in each slice's tree
+    let d = workspace(false);
+    let p = d.path();
+    let lock = ice(p, "main", "wip", WS_PLAN, &cut).unwrap();
+    let e = bake(
+        p,
+        "main",
+        "wip",
+        &cut,
+        &lock,
+        |id| id.to_string(),
+        Some("test -d crates/b"),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("a: its tree does not build"),
+        "{e:#}"
+    );
+    assert!(
+        bake(
+            p,
+            "main",
+            "wip",
+            &cut,
+            &lock,
+            |id| id.to_string(),
+            Some("test -d crates/a")
+        )
+        .is_ok()
     );
 }
