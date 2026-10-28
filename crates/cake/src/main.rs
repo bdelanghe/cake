@@ -33,6 +33,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
+  pin <slice> / unpin <slice>   a pinned slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unpinned (cake.pins)
   bake [--apply]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
@@ -78,6 +79,7 @@ fn derived_wants(
     wip: &str,
     cut: &Cut,
     iced: &lock::Lock,
+    pins: &cake_core::pins::Pins,
 ) -> Result<cake_gh::Wants> {
     use cake_core::derive;
     let mut ws = cake_gh::wants(cut)?;
@@ -117,11 +119,31 @@ fn derived_wants(
                 format!("`{subject}`\n\n")
             }
             None => {
-                w.title = subject;
+                w.title = subject.clone();
                 String::new()
             }
         };
-        w.body = lead
+        // a pinned slice is done planning: its PR is ready for review
+        let pinned = pins.get(&w.slice).is_some();
+        if pinned {
+            w.draft = false;
+        }
+        let phase = if pinned {
+            "pinned"
+        } else if w.draft {
+            "planning"
+        } else {
+            "ready"
+        };
+        // the glance: place, what it does, its phase; then why, in one sentence
+        let what = s.outcome.clone().unwrap_or(subject);
+        let mut glance = format!("> **{}/{} · {what} · {phase}**\n", w.n, w.m);
+        if let Some(why) = s.prose.as_deref().and_then(why_sentence) {
+            glance += &format!("> {why}\n");
+        }
+        w.body = glance
+            + "\n"
+            + &lead
             + &derive::body(
                 f,
                 &derive::Place {
@@ -134,6 +156,47 @@ fn derived_wants(
             );
     }
     Ok(ws)
+}
+
+/// The first sentence of the prose's `## Why` section (else of its first paragraph).
+fn why_sentence(prose: &str) -> Option<String> {
+    let mut lines = prose.lines();
+    let after_why: Vec<&str> = prose
+        .lines()
+        .skip_while(|l| l.trim() != "## Why")
+        .skip(1)
+        .take_while(|l| !l.starts_with("## "))
+        .collect();
+    let para: String = if after_why.is_empty() {
+        lines
+            .by_ref()
+            .skip_while(|l| l.trim().is_empty() || l.starts_with('#'))
+            .take_while(|l| !l.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        after_why
+            .iter()
+            .skip_while(|l| l.trim().is_empty())
+            .take_while(|l| !l.trim().is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let para = para.trim();
+    if para.is_empty() {
+        return None;
+    }
+    // up to the first ". " (a sentence end), else the whole paragraph
+    Some(match para.find(". ") {
+        Some(i) => para[..=i].to_string(),
+        None => para.to_string(),
+    })
+}
+
+/// The pins (`--pins`, default `cake.pins`).
+fn pins_now(args: &[String]) -> Result<cake_core::pins::Pins> {
+    cake_core::pins::Pins::load(&arg(args, "--pins", "cake.pins"))
 }
 
 /// Every slice's branch name.
@@ -283,6 +346,31 @@ fn main() -> Result<()> {
                     }
                     bail!("not iced: {lock_path} is stale or missing (run `cake ice` to re-ice)");
                 }
+                // pinned slices hold still: same tree, same PR body, until unpinned
+                let pins = pins_now(&args)?;
+                if !pins.pins.is_empty() {
+                    let ws = derived_wants(&repo, &base, &wip, &cut, &now, &pins)?;
+                    let held: Vec<(String, String, String)> = ws
+                        .list
+                        .iter()
+                        .map(|w| {
+                            let tree = now
+                                .steps
+                                .iter()
+                                .find(|s| s.owner == w.slice)
+                                .map(|s| s.tree.clone())
+                                .unwrap_or_default();
+                            (w.slice.clone(), tree, w.body.clone())
+                        })
+                        .collect();
+                    let why = pins.moved(&held);
+                    if !why.is_empty() {
+                        for x in &why {
+                            eprintln!("{x}");
+                        }
+                        bail!("a pinned slice moved: {} problem(s)", why.len());
+                    }
+                }
                 // --github-repo with --open (or --github): the served PRs must be what the plan and
                 // the repo derive (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
                 let gh_repo = arg(&args, "--github-repo", "");
@@ -291,7 +379,7 @@ fn main() -> Result<()> {
                     && let Some((open, stacks)) =
                         github_state(&args, &url, &gh_repo, &heads_of(&cut))?
                 {
-                    let ws = derived_wants(&repo, &base, &wip, &cut, &now)?;
+                    let ws = derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?)?;
                     let drift =
                         cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?.differences;
                     if !drift.is_empty() {
@@ -411,6 +499,64 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Some(verb @ ("pin" | "unpin")) => {
+            let Some(slice) = args.get(1).filter(|s| !s.starts_with("--")).cloned() else {
+                bail!("usage: cake {verb} <slice>");
+            };
+            let text = std::fs::read_to_string(&plan)?;
+            let cut = Cut::parse(&text)?;
+            if !cut.slices.iter().any(|s| s.id == slice) {
+                bail!("{slice} is not a slice of {plan}");
+            }
+            let path = arg(&args, "--pins", "cake.pins");
+            let mut pins = cake_core::pins::Pins::load(&path)?;
+            if verb == "unpin" {
+                if !pins.unpin(&slice) {
+                    bail!("{slice} is not pinned");
+                }
+                pins.save(&path)?;
+                println!(
+                    "{slice}: unpinned; free to change (its PR goes back to its plan's draft state on the next serve)"
+                );
+                return Ok(());
+            }
+            let base = base_of(&cut);
+            let iced = match lock::ice(&repo, &base, &wip, &text, &cut) {
+                Ok(l) => l,
+                Err(why) => {
+                    for x in &why {
+                        eprintln!("{x}");
+                    }
+                    bail!("not iced: a slice is pinned only from an iced cake");
+                }
+            };
+            let tree = iced
+                .steps
+                .iter()
+                .find(|s| s.owner == slice)
+                .map(|s| s.tree.clone())
+                .unwrap_or_default();
+            // the body is derived as pinned (its glance says so), then recorded
+            pins.pin(&slice, &tree, "");
+            let ws = derived_wants(&repo, &base, &wip, &cut, &iced, &pins)?;
+            let body = ws
+                .list
+                .iter()
+                .find(|w| w.slice == slice)
+                .map(|w| w.body.clone())
+                .unwrap_or_default();
+            pins.pin(&slice, &tree, &body);
+            pins.save(&path)?;
+            if as_json {
+                show(
+                    json!({"pinned": slice, "tree": tree, "body_sha256": cake_core::pins::sha256(&body)}),
+                );
+            } else {
+                println!(
+                    "{slice}: pinned at tree {tree}; serve marks its PR ready; ice --check holds it still until `cake unpin {slice}`"
+                );
+            }
+        }
         Some("bake") => {
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
@@ -511,7 +657,7 @@ fn main() -> Result<()> {
                 );
             }
             // titles and bodies are derived from the repo, never taken from the plan
-            let ws = derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced)?;
+            let ws = derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?)?;
             // --update: serve onto what is open (recorded replies, or the fakehub)
             let update = args.iter().any(|a| a == "--update");
             let (requests, differences) = if update {

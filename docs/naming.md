@@ -11,3 +11,16 @@
 - **An open PR keeps its head branch.** Measured on bdelanghe/cake on 2026-10-28: renaming a PR's head branch with
   `POST /repos/{o}/{r}/branches/{branch}/rename` (201) left the PR's head at the old name and CLOSED the PR (throwaway PR #16).
   So the head of an open PR is pinned (`head`), and only new stacks follow the naming rule.
+
+## Phases: draft, then pin, then continue
+"There is a time for planning and then there is what already happened." Every derived PR body opens with a glance:
+
+    > **1/15 · Agents run from pinned binaries · planning**
+    > <the first sentence of the slice's ## Why>
+
+- **planning:** the slice's PR is a draft and free to change.
+- **pinned:** `cake pin <slice>` records the slice's tree and the sha256 of its PR body in `cake.pins`. `cake serve pr` then marks
+  its PR ready for review, and `cake ice --check` fails if the slice's tree or PR body moves, until `cake unpin <slice>`.
+- **ready:** a slice with `draft = false` that is not pinned.
+- **merged:** GitHub's state; nothing for cake to hold.
+CI status is not in the glance. It is GitHub's to show and it changes after the body is written.
