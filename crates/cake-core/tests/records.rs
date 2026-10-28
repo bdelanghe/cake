@@ -21,7 +21,8 @@ fn a_record_gives_title_base_body_and_paths() {
     assert_eq!(r.id, "pr/01-convo");
     assert_eq!(r.title, "fix(convo): keep breakdowns");
     assert_eq!(r.base.as_deref(), Some("main"));
-    assert!(r.body.starts_with("Status:"));
+    // the body is the whole record, as pr/open.sh sends it
+    assert_eq!(r.body, REC);
     assert_eq!(
         r.paths,
         ["crates/a/src/lib.rs", "glob:\"docs/**\"", "\"crates/b\""]
@@ -68,6 +69,7 @@ fn a_shared_file_stays_with_the_earliest_record_and_leftovers_go_to_the_fridge()
         &["glob:\"docs/**\"".into()],
         &units,
         "origin/main",
+        false,
     );
     assert_eq!(rep.slices, ["pr/01-a", "pr/02-b"]);
     assert_eq!(rep.not_cut, ["pr/03-c"]);
@@ -78,4 +80,41 @@ fn a_shared_file_stays_with_the_earliest_record_and_leftovers_go_to_the_fridge()
     assert_eq!(owned["pr/01-a"], [0, 1, 2]);
     assert_eq!(owned["fridge"], [3]);
     assert!(!owned.contains_key("pr/02-b"));
+}
+
+#[test]
+fn linear_stacks_every_record_on_the_one_before_as_cut_sh_does() {
+    let units = [unit("a.rs"), unit("b.rs"), unit("c.rs")];
+    let rec = |stem: &str, base: &str, path: &str| {
+        parse_record(
+            stem,
+            &format!("# {stem}\n\nStatus: draft · Base: {base}\n\nPaths (x):\n```\n{path}\n```\n"),
+        )
+    };
+    // the Base: lines say 01 and 02 are both on main and 03 on 01: pr/cut.sh still splits them in
+    // order, each on the one before
+    let recs = [
+        rec("01-a", "main", "a.rs"),
+        rec("02-b", "main", "b.rs"),
+        rec("03-c", "pr/01-a", "c.rs"),
+    ];
+    let (text, rep) = plan(&recs, &[], &units, "77dc16a", true);
+    let cut = Cut::parse(&text).unwrap();
+    assert!(cut.slices.iter().all(|s| s.base.is_none()), "{text}");
+    assert!(rep.base_unresolved.is_empty());
+    assert!(
+        cut.slices[1]
+            .body
+            .as_deref()
+            .unwrap()
+            .contains("Base: main")
+    );
+    // the ids are the branch names; PRs on the base go into main
+    assert_eq!(cut.meta.head_prefix.as_deref(), Some(""));
+    assert_eq!(cut.meta.trunk.as_deref(), Some("main"));
+    // without linear the Base: lines decide
+    let (text, _) = plan(&recs, &[], &units, "77dc16a", false);
+    let cut = Cut::parse(&text).unwrap();
+    assert_eq!(cut.slices[1].base.as_deref(), Some("main"));
+    assert_eq!(cut.slices[2].base.as_deref(), Some("pr/01-a"));
 }

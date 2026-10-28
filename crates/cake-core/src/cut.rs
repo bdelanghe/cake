@@ -19,6 +19,12 @@ pub struct Meta {
     pub gate: Option<String>,
     /// How long before a slice is stale: `7d` (the default), overridable per slice.
     pub stale_after: Option<String>,
+    /// What a slice's branch is called: this prefix, then the slice id. Absent = `cake/`; a plan
+    /// drafted from PR records says `""` (the ids are already the branch names pr/cut.sh makes).
+    pub head_prefix: Option<String>,
+    /// The branch a PR on the base goes into, when `base` is not a branch name (a commit, or
+    /// `origin/main`). Absent = `base`.
+    pub trunk: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -28,6 +34,8 @@ pub struct Slice {
     /// The earlier slice this one stacks on; absent = the previous slice (or the base).
     pub base: Option<String>,
     pub body: Option<String>,
+    /// Open the PR as a draft (absent = ready for review).
+    pub draft: Option<bool>,
     pub take: Vec<String>,
     /// This slice's own threshold (`3d`, `2w`); absent = the plan's.
     pub stale_after: Option<String>,
