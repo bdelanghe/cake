@@ -377,9 +377,29 @@ fn main() -> Result<()> {
                     bail!("not iced: {} problem(s); nothing baked", why.len());
                 }
             };
-            let baked = cake_core::bake::bake(&repo, &base, &wip, &cut, &iced, |id| {
-                cake_gh::head_of(&cut, id)
-            })?;
+            // --gate: run the plan's gate ([meta] gate) in every slice; --gate-cmd CMD: this one
+            let gate_cmd = arg(&args, "--gate-cmd", "");
+            let gate: Option<String> = if !gate_cmd.is_empty() {
+                Some(gate_cmd)
+            } else if args.iter().any(|a| a == "--gate") {
+                Some(
+                    cut.meta
+                        .gate
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("--gate: the plan has no [meta] gate"))?,
+                )
+            } else {
+                None
+            };
+            let baked = cake_core::bake::bake(
+                &repo,
+                &base,
+                &wip,
+                &cut,
+                &iced,
+                |id| cake_gh::head_of(&cut, id),
+                gate.as_deref(),
+            )?;
             let apply = args.iter().any(|a| a == "--apply");
             if apply {
                 cake_core::bake::apply(&repo, &baked)?;
@@ -387,7 +407,7 @@ fn main() -> Result<()> {
             if as_json {
                 show(json!({"iced": true, "applied": apply, "branches": baked
                     .iter()
-                    .map(|b| json!({"slice": b.slice, "branch": b.branch, "commit": b.commit, "parent": b.parent, "tree": b.tree, "was": b.was, "state": b.state()}))
+                    .map(|b| json!({"slice": b.slice, "branch": b.branch, "commit": b.commit, "parent": b.parent, "tree": b.tree, "was": b.was, "state": b.state(), "dropped_members": b.dropped}))
                     .collect::<Vec<_>>()}));
             } else {
                 for b in &baked {
@@ -402,6 +422,12 @@ fn main() -> Result<()> {
                             .map(|w| format!("(was {})", &w[..12.min(w.len())]))
                             .unwrap_or_default()
                     );
+                    if !b.dropped.is_empty() {
+                        println!(
+                            "  workspace members not in this slice: {}",
+                            b.dropped.join(", ")
+                        );
+                    }
                 }
                 println!(
                     "{}",

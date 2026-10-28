@@ -24,6 +24,8 @@ pub struct Baked {
     pub tree: String,
     /// where `branch` points now (`None`: no such branch)
     pub was: Option<String>,
+    /// workspace members taken out because their crate is not in this slice
+    pub dropped: Vec<String>,
 }
 
 impl Baked {
@@ -55,6 +57,7 @@ pub fn bake(
     cut: &Cut,
     lock: &Lock,
     branch_of: impl Fn(&str) -> String,
+    gate: Option<&str>,
 ) -> Result<Vec<Baked>> {
     let trunk = cut.meta.base.as_deref();
     for (i, s) in cut.slices.iter().enumerate() {
@@ -98,9 +101,20 @@ pub fn bake(
     ];
     let mut parent = rev(repo, base)?;
     let mut out = vec![];
+    // every slice is checked; the ones that do not build are reported together
+    let mut broken: Vec<String> = vec![];
     for s in &cut.slices {
         let Some(step) = lock.steps.iter().find(|x| x.owner == s.id) else {
             bail!("{}: no slice tree in the lock", s.id);
+        };
+        // a Cargo workspace is derived for the slice and must load (and pass the gate, if given)
+        let (tree, dropped) = match crate::cargo::derive(repo, &step.tree, wip, gate) {
+            Ok(Some(d)) => (d.tree, d.dropped),
+            Ok(None) => (step.tree.clone(), vec![]),
+            Err(e) => {
+                broken.push(format!("{}: its tree does not build: {e:#}", s.id));
+                (step.tree.clone(), vec![])
+            }
         };
         let msg = message(&s.title, s.prose.as_deref());
         let commit = git(
@@ -108,7 +122,7 @@ pub fn bake(
             &[
                 "commit-tree",
                 "--no-gpg-sign",
-                &step.tree,
+                &tree,
                 "-p",
                 &parent,
                 "-F",
@@ -139,10 +153,19 @@ pub fn bake(
             branch,
             commit: commit.clone(),
             parent: parent.clone(),
-            tree: step.tree.clone(),
+            tree,
+            dropped,
             was,
         });
         parent = commit;
+    }
+    if !broken.is_empty() {
+        bail!(
+            "{} of {} slice(s) do not build:\n{}",
+            broken.len(),
+            cut.slices.len(),
+            broken.join("\n")
+        );
     }
     Ok(out)
 }
