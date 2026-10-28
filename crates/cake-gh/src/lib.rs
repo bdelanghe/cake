@@ -16,6 +16,9 @@
 pub mod client;
 #[cfg(feature = "fake")]
 pub mod fakehub;
+// written by cake-gh-gen (prettyplease); rustfmt would make it differ from what the generator writes
+#[rustfmt::skip]
+pub mod generated;
 
 use anyhow::{Result, bail};
 use cake_core::cut::Cut;
@@ -589,56 +592,66 @@ pub struct Pr {
 }
 
 impl Pr {
-    /// One element of `GET /repos/{o}/{r}/pulls` (or the reply to a create): `number`, `head.ref`,
-    /// `base.ref`, `title`, `body` (null when empty), `draft`, `state`, `node_id`,
-    /// `assignees[].login`, `requested_reviewers[].login`, `labels[].name`.
+    /// One element of `GET /repos/{o}/{r}/pulls`, or the reply to a create, get or update: parsed
+    /// as the generated `pull-request-simple` (every reply that carries a PR is a superset of it).
     pub fn from_github(v: &Value) -> Result<Pr> {
-        let s = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
-        let names = |k: &str, field: &str| -> Vec<String> {
-            v[k].as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x[field].as_str().map(str::to_string))
-                .collect()
-        };
+        let p: generated::PullRequestSimple = serde_json::from_value(v.clone())
+            .map_err(|e| anyhow::anyhow!("not a pull request ({e}): {v}"))?;
         Ok(Pr {
-            number: v["number"]
-                .as_u64()
-                .ok_or_else(|| anyhow::anyhow!("a pull request without a number: {v}"))?,
-            head: s("/head/ref").ok_or_else(|| anyhow::anyhow!("no head.ref"))?,
-            base: s("/base/ref").ok_or_else(|| anyhow::anyhow!("no base.ref"))?,
-            title: s("/title").unwrap_or_default(),
-            body: s("/body").unwrap_or_default(),
-            draft: v["draft"].as_bool().unwrap_or(false),
-            state: s("/state").unwrap_or_else(|| "open".into()),
-            node_id: s("/node_id").unwrap_or_default(),
-            assignees: names("assignees", "login"),
-            reviewers: names("requested_reviewers", "login"),
-            labels: names("labels", "name"),
+            number: p.number as u64,
+            head: p.head.ref_,
+            base: p.base.ref_,
+            title: p.title,
+            body: p.body.unwrap_or_default(),
+            draft: p.draft.unwrap_or(false),
+            state: p.state,
+            node_id: p.node_id,
+            assignees: p.assignees.into_iter().map(|u| u.login).collect(),
+            reviewers: p.requested_reviewers.into_iter().map(|u| u.login).collect(),
+            labels: p.labels.into_iter().map(|l| l.name).collect(),
         })
     }
 
-    /// The pull-request-minimal fields (`id`, `number`, `url`, `head`, `base`) plus what cake reads.
-    /// Shas are not known to the fake: they are empty.
+    /// The reply fakehub gives: a real recorded reply (`tests/golden/github/cake/pulls-create-2.json`,
+    /// a `pull-request`) with this PR's fields in place, so it parses as GitHub's does.
     fn to_github(&self, repo: &str) -> Value {
-        let side = |r: &str| json!({ "ref": r, "sha": "", "repo": { "id": 1, "url": format!("https://api.github.com/repos/{repo}"), "name": repo.rsplit('/').next().unwrap_or(repo) } });
-        let logins = |v: &[String]| v.iter().map(|l| json!({ "login": l })).collect::<Vec<_>>();
-        json!({
-            "id": self.number,
-            "node_id": self.node_id,
-            "number": self.number,
-            "url": format!("https://api.github.com/repos/{repo}/pulls/{}", self.number),
-            "html_url": format!("https://github.com/{repo}/pull/{}", self.number),
-            "head": side(&self.head),
-            "base": side(&self.base),
-            "title": self.title,
-            "body": if self.body.is_empty() { Value::Null } else { json!(self.body) },
-            "draft": self.draft,
-            "state": self.state,
-            "assignees": logins(&self.assignees),
-            "requested_reviewers": logins(&self.reviewers),
-            "labels": self.labels.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>(),
-        })
+        static TEMPLATE: &str = include_str!("../tests/golden/github/cake/pulls-create-2.json");
+        let mut v: Value = serde_json::from_str(TEMPLATE).expect("the recorded reply is JSON");
+        let user = v["user"].clone();
+        let login = |l: &str| {
+            let mut u = user.clone();
+            u["login"] = json!(l);
+            u
+        };
+        let n = self.number;
+        v["id"] = json!(n);
+        v["number"] = json!(n);
+        v["node_id"] = json!(self.node_id);
+        v["url"] = json!(format!("https://api.github.com/repos/{repo}/pulls/{n}"));
+        v["html_url"] = json!(format!("https://github.com/{repo}/pull/{n}"));
+        for (side, r) in [("head", &self.head), ("base", &self.base)] {
+            v[side]["ref"] = json!(r);
+            v[side]["label"] = json!(format!("{}:{r}", repo.split('/').next().unwrap_or("")));
+            v[side]["sha"] = json!("");
+        }
+        v["title"] = json!(self.title);
+        v["body"] = if self.body.is_empty() {
+            Value::Null
+        } else {
+            json!(self.body)
+        };
+        v["draft"] = json!(self.draft);
+        v["state"] = json!(self.state);
+        v["assignees"] = json!(self.assignees.iter().map(|l| login(l)).collect::<Vec<_>>());
+        v["requested_reviewers"] =
+            json!(self.reviewers.iter().map(|l| login(l)).collect::<Vec<_>>());
+        v["labels"] = json!(
+            self.labels
+                .iter()
+                .map(|l| json!({ "id": 1, "node_id": "", "url": "", "name": l, "description": "", "color": "ededed", "default": false, "archived_at": null, "archived_by": null }))
+                .collect::<Vec<_>>()
+        );
+        v
     }
 }
 
@@ -650,24 +663,14 @@ pub struct Stack {
 }
 
 impl Stack {
-    /// One element of `GET /repos/{o}/{r}/stacks` (pull-request-stack-minimal) or a stack reply.
+    /// One element of `GET /repos/{o}/{r}/stacks` or a stack reply: parsed as the generated
+    /// `pull-request-stack-minimal`.
     pub fn from_github(v: &Value) -> Result<Stack> {
-        let number = v["number"]
-            .as_u64()
-            .ok_or_else(|| anyhow::anyhow!("a stack without a number: {v}"))?;
-        let pull_requests = v["pull_requests"]
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("stack {number} has no pull_requests"))?
-            .iter()
-            .map(|p| {
-                p["number"]
-                    .as_u64()
-                    .ok_or_else(|| anyhow::anyhow!("stack {number}: an entry without a number"))
-            })
-            .collect::<Result<_>>()?;
+        let s: generated::PullRequestStackMinimal = serde_json::from_value(v.clone())
+            .map_err(|e| anyhow::anyhow!("not a stack ({e}): {v}"))?;
         Ok(Stack {
-            number,
-            pull_requests,
+            number: s.number as u64,
+            pull_requests: s.pull_requests.iter().map(|p| p.number as u64).collect(),
         })
     }
 }
