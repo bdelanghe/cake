@@ -1,0 +1,39 @@
+name: check
+# CI green is the merge gate. One job: the workspace tests, then the cake gate.
+#
+# The gate: `cake ice --check` over cake/self (cake's own history after the prototype, cut by
+# crate). It writes nothing and fails unless the slices plus the fridge rebuild the wip's tree
+# exactly and cake/self/cake.lock still matches. After a change that is meant to move a slice
+# tree, re-ice with:
+#   cake ice --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949 --now 1793232000
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v7.0.1; the whole history: the gate's base and wip are past commits
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: cargo test
+        run: cargo test --workspace --all-features --locked
+      - name: cake ice --check (cake/self)
+        run: >-
+          cargo run --locked -q -p cake --
+          ice --check --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949
