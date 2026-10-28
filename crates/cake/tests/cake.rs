@@ -696,6 +696,53 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
 }
 
 #[test]
+fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
+    let d = repo();
+    std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\nreviewers=['octo']\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\noutcome='Second thing'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    let run = |extra: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(d.path())
+            .args([
+                "serve",
+                "pr",
+                "--wip",
+                "wip",
+                "--plan",
+                "plan.toml",
+                "--github-repo",
+                "o/r",
+                "--dry-run",
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+    };
+    let all = run(&[]);
+    assert_eq!(
+        all["requests"].as_array().unwrap().len(),
+        4,
+        "2 PRs, pr/1's reviewer, the stack"
+    );
+    let one = run(&["--only", "pr/1"]);
+    let reqs = one["requests"].as_array().unwrap();
+    let paths: Vec<&str> = reqs.iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/repos/o/r/pulls",
+            "/repos/o/r/pulls/{pr:pr/1}/requested_reviewers"
+        ]
+    );
+    assert_eq!(
+        reqs[0]["body"]["title"], "1/2 First thing",
+        "its place in the whole plan"
+    );
+}
+
+#[test]
 fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_the_body() {
     let d = repo();
     std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='fix(a): a5 survives'\noutcome='A5 is kept'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
