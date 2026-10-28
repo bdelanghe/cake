@@ -108,17 +108,30 @@ fn derived_wants(
             }];
         }
         let f = &f;
-        w.title = derive::title(f, &s.title);
-        w.body = derive::body(
-            f,
-            &derive::Place {
-                n: w.n,
-                m: w.m,
-                into: w.base.clone(),
-                above: w.above.clone(),
-            },
-            &s.proves,
-        );
+        let subject = derive::title(f, &s.title);
+        // with an outcome, people read `<n>/<m> <outcome>`; the conventional subject goes first
+        // in the body
+        let lead = match &s.outcome {
+            Some(o) => {
+                w.title = cake_gh::reader_title(w.n, w.m, o);
+                format!("`{subject}`\n\n")
+            }
+            None => {
+                w.title = subject;
+                String::new()
+            }
+        };
+        w.body = lead
+            + &derive::body(
+                f,
+                &derive::Place {
+                    n: w.n,
+                    m: w.m,
+                    into: w.base.clone(),
+                    above: w.above.clone(),
+                },
+                &s.proves,
+            );
     }
     Ok(ws)
 }
