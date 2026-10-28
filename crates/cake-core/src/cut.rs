@@ -45,6 +45,9 @@ pub struct Slice {
     /// The claims this slice proves, one per line ("claim → test"); the body's `## Proves`.
     #[serde(default)]
     pub proves: Vec<String>,
+    /// The slice's prose (markdown): the body of the commit `cake bake` makes for it, and so the
+    /// prose of its PR. Seeded once from a record's `## Why` and `## What changes`, then owned here.
+    pub prose: Option<String>,
     pub take: Vec<String>,
     /// This slice's own threshold (`3d`, `2w`); absent = the plan's.
     pub stale_after: Option<String>,

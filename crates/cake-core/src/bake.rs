@@ -1,0 +1,161 @@
+//! `cake bake`: the slice branches, generated from the one wip commit. The wip is never rewritten.
+//!
+//! Each slice becomes one commit whose tree is the slice tree `cake ice` proves (so the top slice
+//! plus the fridge is the wip's tree), stacked from the base in plan order, described by the
+//! slice's title and its `prose` from the plan. Author, committer and dates are the wip commit's,
+//! so the same wip and plan give the same commits: a branch moves only when its slice, or a slice
+//! below it, changed.
+
+use std::path::Path;
+
+use anyhow::{Result, bail};
+use serde::Serialize;
+
+use crate::cut::Cut;
+use crate::lock::Lock;
+use crate::tree::{git, rev};
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Baked {
+    pub slice: String,
+    pub branch: String,
+    pub commit: String,
+    pub parent: String,
+    pub tree: String,
+    /// where `branch` points now (`None`: no such branch)
+    pub was: Option<String>,
+}
+
+impl Baked {
+    /// `new`, `same` or `moves`
+    pub fn state(&self) -> &'static str {
+        match &self.was {
+            None => "new",
+            Some(w) if *w == self.commit => "same",
+            Some(_) => "moves",
+        }
+    }
+}
+
+/// The message of a slice's commit: its title, then its prose.
+pub fn message(title: &str, prose: Option<&str>) -> String {
+    match prose.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => format!("{title}\n\n{p}\n"),
+        None => format!("{title}\n"),
+    }
+}
+
+/// Make (in the object store only) each slice's commit; `branch_of` names its branch. Every slice
+/// stacks on the one before: a plan whose slices are not one chain is refused, since `ice`'s slice
+/// trees are cumulative in plan order.
+pub fn bake(
+    repo: &Path,
+    base: &str,
+    wip: &str,
+    cut: &Cut,
+    lock: &Lock,
+    branch_of: impl Fn(&str) -> String,
+) -> Result<Vec<Baked>> {
+    let trunk = cut.meta.base.as_deref();
+    for (i, s) in cut.slices.iter().enumerate() {
+        let below = (i > 0).then(|| cut.slices[i - 1].id.as_str());
+        let ok = match s.base.as_deref() {
+            None => true,
+            Some(b) => Some(b) == below || (i == 0 && (b == "main" || Some(b) == trunk)),
+        };
+        if !ok {
+            bail!(
+                "{}: bake stacks every slice on the one before; base {} is not",
+                s.id,
+                s.base.as_deref().unwrap_or("")
+            );
+        }
+    }
+    // who and when: the wip commit's, so baking is a function of the wip and the plan
+    let who = git(
+        repo,
+        &[
+            "log",
+            "-1",
+            "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd",
+            "--date=raw",
+            wip,
+        ],
+        &[],
+        None,
+    )?;
+    let f: Vec<&str> = who.trim_end().split('\0').collect();
+    if f.len() != 6 {
+        bail!("cannot read the author and committer of {wip}");
+    }
+    let env = [
+        ("GIT_AUTHOR_NAME", f[0]),
+        ("GIT_AUTHOR_EMAIL", f[1]),
+        ("GIT_AUTHOR_DATE", f[2]),
+        ("GIT_COMMITTER_NAME", f[3]),
+        ("GIT_COMMITTER_EMAIL", f[4]),
+        ("GIT_COMMITTER_DATE", f[5]),
+    ];
+    let mut parent = rev(repo, base)?;
+    let mut out = vec![];
+    for s in &cut.slices {
+        let Some(step) = lock.steps.iter().find(|x| x.owner == s.id) else {
+            bail!("{}: no slice tree in the lock", s.id);
+        };
+        let msg = message(&s.title, s.prose.as_deref());
+        let commit = git(
+            repo,
+            &[
+                "commit-tree",
+                "--no-gpg-sign",
+                &step.tree,
+                "-p",
+                &parent,
+                "-F",
+                "-",
+            ],
+            &env,
+            Some(&msg),
+        )?
+        .trim()
+        .to_string();
+        let branch = branch_of(&s.id);
+        let was = git(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/heads/{branch}"),
+            ],
+            &[],
+            None,
+        )
+        .ok()
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty());
+        out.push(Baked {
+            slice: s.id.clone(),
+            branch,
+            commit: commit.clone(),
+            parent: parent.clone(),
+            tree: step.tree.clone(),
+            was,
+        });
+        parent = commit;
+    }
+    Ok(out)
+}
+
+/// Point each branch at its baked commit (local refs only; nothing is pushed).
+pub fn apply(repo: &Path, baked: &[Baked]) -> Result<()> {
+    for b in baked.iter().filter(|b| b.state() != "same") {
+        git(
+            repo,
+            &["update-ref", &format!("refs/heads/{}", b.branch), &b.commit],
+            &[],
+            None,
+        )?;
+    }
+    Ok(())
+}
