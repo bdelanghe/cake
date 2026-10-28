@@ -1,4 +1,5 @@
 pub mod bake;
+pub mod cargo;
 pub mod cut;
 pub mod derive;
 pub mod diff;

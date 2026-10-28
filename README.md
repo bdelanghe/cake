@@ -44,6 +44,10 @@ Every verb takes `--json` (one JSON value on stdout, same data as the text).
   are the wip commit's and nothing is signed, so the same wip and plan give the same commits: a branch moves only
   when its slice or one below it changed. A dry run prints new / same / moves per branch; `--apply` points the
   local branches. Nothing is pushed. `serve pr` takes each slice's title and prose from the same message.
+  A slice tree with a root Cargo `[workspace]` gets its own: `members` keeps the crates the slice has, `Cargo.lock`
+  is the wip's pruned by `cargo metadata --offline` (no version moves), and the workspace must load
+  (`cargo metadata --offline --locked`) or the slice is refused; `--gate` runs the plan's `[meta] gate` (or
+  `--gate-cmd CMD`) in every slice's tree. Every slice is checked and the ones that do not build are listed together.
 - `[fridge] never = [...]`  what no slice may serve (selectors as in `take`, plus `path~text`: the hunks of `path`
   whose changed lines contain `text`). It is the fridge's; a slice that claims it is a problem, so `ice` and
   `ice --check` fail. `plan --from-pr-records` writes `pr/**`, `.qual`, `**/.qual`, `CLAUDE.md~qualifier` (or
