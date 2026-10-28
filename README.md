@@ -110,3 +110,12 @@ No default has been changed; the tests pin option A.
 Known limits: `ice` applies slices cumulatively in order, so a slice based on the trunk is independent as a
 PR but not in the tree check. `cake plan` drafts one linear chain; independent directories would better be
 `base = "main"` slices (stacks merge bottom-up only).
+
+## GitHub wire types are generated
+
+`crates/cake-gh/src/generated.rs` is generated, never edited: `crates/cake-gh/spec/github-subset.json` is the part of
+github/rest-api-description (pinned by commit) that cake reads and sends — pulls, reviewers, assignees, labels, stacks,
+merge-async, check-runs, branches — and `cargo run -p cake-gh-gen -- subset <api.github.com.json> <commit>` then
+`-- generate` (typify) rebuild both. A test regenerates and fails on any difference; recorded real replies must parse
+into the generated types, and every request body cake builds must be a value of its generated request type. The
+GraphQL draft/ready mutations are checked against an extract of GitHub's published GraphQL schema.
