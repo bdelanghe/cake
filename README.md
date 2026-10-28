@@ -37,6 +37,13 @@ Every verb takes `--json` (one JSON value on stdout, same data as the text).
 - `cake plan --from-pr-records <dir> --linear`  as `pr/cut.sh` cuts: each record on the one before; title, paths,
   `draft = true` (as `pr/open.sh` opens) and the record's `## Proves` items move into the plan; the record's text is
   not the body. The ids are the branch names (`head_prefix = ""`).
+- `cake bake [--apply]`  the slice branches, generated from the one wip commit (the wip is never rewritten): one
+  commit per slice, stacked from the base in plan order, its tree the slice tree `ice` proves (so the top slice plus
+  the fridge is the wip's tree), its message the slice's `title` and `prose` (the plan owns the prose; `plan
+  --from-pr-records` seeds it once from each record's `## Why` and `## What changes`). Author, committer and dates
+  are the wip commit's and nothing is signed, so the same wip and plan give the same commits: a branch moves only
+  when its slice or one below it changed. A dry run prints new / same / moves per branch; `--apply` points the
+  local branches. Nothing is pushed. `serve pr` takes each slice's title and prose from the same message.
 - `[fridge] never = [...]`  what no slice may serve (selectors as in `take`, plus `path~text`: the hunks of `path`
   whose changed lines contain `text`). It is the fridge's; a slice that claims it is a problem, so `ice` and
   `ice --check` fail. `plan --from-pr-records` writes `pr/**`, `.qual`, `**/.qual`, `CLAUDE.md~qualifier` (or

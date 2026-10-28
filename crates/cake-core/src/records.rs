@@ -36,6 +36,8 @@ pub struct Record {
     pub paths: Vec<String>,
     /// the `## Proves` section's list items: moved into the plan (`proves`), which owns them
     pub proves: Vec<String>,
+    /// the `## Why` and `## What changes` sections, headings kept: seeds the plan's `prose`
+    pub prose: String,
 }
 
 /// The fenced block after the line starting `Paths (`.
@@ -59,6 +61,18 @@ pub fn paths_block(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The `heading` line and what follows it, up to the next `## ` heading or a `Paths (` line; "" if absent.
+pub fn section(text: &str, heading: &str) -> String {
+    let mut lines = text.lines().skip_while(|l| l.trim() != heading);
+    let Some(h) = lines.next() else {
+        return String::new();
+    };
+    let rest: Vec<&str> = lines
+        .take_while(|l| !l.starts_with("## ") && !l.starts_with("Paths ("))
+        .collect();
+    format!("{h}\n{}", rest.join("\n")).trim_end().to_string()
 }
 
 /// The list items (`- x` or `* x`) under a `## Proves` heading, up to the next heading.
@@ -97,6 +111,11 @@ pub fn parse_record(stem: &str, text: &str) -> Record {
         body,
         paths: paths_block(text),
         proves: proves_section(text),
+        prose: [section(text, "## Why"), section(text, "## What changes")]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
     }
 }
 
@@ -312,6 +331,9 @@ pub fn plan(
         // the body is derived by `cake serve pr`, never copied from the record; draft as
         // pr/open.sh opens it
         out += "draft = true\n";
+        if !r.prose.is_empty() {
+            out += &format!("prose = {}\n", q(&r.prose));
+        }
         if !r.proves.is_empty() {
             out += &format!(
                 "proves = [\n{}]\n",

@@ -33,6 +33,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
+  bake [--apply]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   fridge  list the hunks held back in the fridge with the plan's reason
@@ -87,15 +88,26 @@ fn derived_wants(
         .collect();
     let facts = derive::facts(repo, base, wip, &steps)?;
     for w in &mut ws.list {
-        let f = facts
+        let mut f = facts
             .iter()
             .find(|f| f.slice == w.slice)
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("{}: no slice tree in the lock", w.slice))?;
         let s = cut
             .slices
             .iter()
             .find(|s| s.id == w.slice)
             .expect("wants come from the cut");
+        // a slice with prose in the plan is served from the commit `cake bake` makes for it: its
+        // title and prose are that commit's message
+        if let Some(p) = &s.prose {
+            f.commits = vec![derive::Commit {
+                id: String::new(),
+                subject: s.title.clone(),
+                body: p.trim().to_string(),
+            }];
+        }
+        let f = &f;
         w.title = derive::title(f, &s.title);
         w.body = derive::body(
             f,
@@ -350,6 +362,55 @@ fn main() -> Result<()> {
                 for (p, i, f) in &hunks {
                     println!("{p}#{i}\t{f}");
                 }
+            }
+        }
+        Some("bake") => {
+            let text = std::fs::read_to_string(&plan)?;
+            let cut = Cut::parse(&text)?;
+            let base = base_of(&cut);
+            let iced = match lock::ice(&repo, &base, &wip, &text, &cut) {
+                Ok(l) => l,
+                Err(why) => {
+                    for x in &why {
+                        eprintln!("{x}");
+                    }
+                    bail!("not iced: {} problem(s); nothing baked", why.len());
+                }
+            };
+            let baked = cake_core::bake::bake(&repo, &base, &wip, &cut, &iced, |id| {
+                cake_gh::head_of(&cut, id)
+            })?;
+            let apply = args.iter().any(|a| a == "--apply");
+            if apply {
+                cake_core::bake::apply(&repo, &baked)?;
+            }
+            if as_json {
+                show(json!({"iced": true, "applied": apply, "branches": baked
+                    .iter()
+                    .map(|b| json!({"slice": b.slice, "branch": b.branch, "commit": b.commit, "parent": b.parent, "tree": b.tree, "was": b.was, "state": b.state()}))
+                    .collect::<Vec<_>>()}));
+            } else {
+                for b in &baked {
+                    println!(
+                        "{} {}: {} {}",
+                        b.state(),
+                        b.branch,
+                        &b.commit[..12],
+                        b.was
+                            .as_deref()
+                            .filter(|w| *w != b.commit)
+                            .map(|w| format!("(was {})", &w[..12.min(w.len())]))
+                            .unwrap_or_default()
+                    );
+                }
+                println!(
+                    "{}",
+                    if apply {
+                        "local branches written; nothing pushed"
+                    } else {
+                        "dry run: nothing written; add --apply to point the local branches"
+                    }
+                );
             }
         }
         Some("serve") if args.get(1).map(String::as_str) == Some("pr") => {
