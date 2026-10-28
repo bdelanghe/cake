@@ -1,8 +1,8 @@
 //! fakehub: an HTTP server around [`Fake`]. DEV/TEST only. It binds the listener it is given (the
 //! binary binds 127.0.0.1), holds state in memory and talks to no one.
 //!
-//! The request and response shapes come from Bobby's notes, not from GitHub's OpenAPI description
-//! or the addendum; anything marked UNVERIFIED below is my inference.
+//! The REST shapes are [`Fake::handle`]'s (checked against GitHub's OpenAPI description); the
+//! GraphQL answer below is marked UNVERIFIED.
 
 use std::sync::{Arc, Mutex};
 
@@ -31,7 +31,12 @@ fn reply(status: u16, body: Value) -> impl IntoResponse {
     (
         StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         [(header::CONTENT_TYPE, "application/json")],
-        body.to_string(),
+        // a 204 (unstack dissolving a stack) has no body
+        if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        },
     )
 }
 
@@ -67,7 +72,8 @@ async fn route(
         );
     }
     let mut f = fake.lock().expect("fakehub state");
-    match f.handle(method.as_str(), uri.path(), json_body) {
+    let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+    match f.handle(method.as_str(), path, json_body) {
         Ok((status, body)) => reply(status, body),
         Err(e) => reply(400, json!({ "message": format!("fakehub: {e}") })),
     }

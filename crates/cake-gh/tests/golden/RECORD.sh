@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Re-record the goldens in this directory. Every file here is a real response or an extract of a
+# published description; none is written by hand. Needs `gh` (logged in) and `jq`.
+#   RECORD.sh openapi <path to api.github.com.json at a pinned commit of github/rest-api-description>
+#   RECORD.sh toolpath     GETs only (empathic/toolpath is public; nothing is sent to it)
+# The bdelanghe/cake responses under github/cake/ were recorded once, by hand, when the PRs and
+# the stack they describe were made (the command is in each file's sibling .cmd).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+case "${1:-}" in
+  openapi)
+    spec=${2:?api.github.com.json}
+    commit=${3:?the github/rest-api-description commit it came from}
+    jq --arg c "$commit" '
+      def ops: {"/repos/{owner}/{repo}/pulls": ["get","post"], "/repos/{owner}/{repo}/pulls/{pull_number}": ["get","patch"], "/repos/{owner}/{repo}/stacks": ["get","post"], "/repos/{owner}/{repo}/stacks/{stack_number}": ["get"], "/repos/{owner}/{repo}/stacks/{stack_number}/add": ["post"], "/repos/{owner}/{repo}/stacks/{stack_number}/unstack": ["post"]};
+      . as $d | {
+        "source": {"repo": "github/rest-api-description", "commit": $c, "file": "descriptions/api.github.com/api.github.com.json", "info_version": .info.version},
+        "paths": (ops | with_entries(.key as $p | .value = (.value | map({key: ., value: ($d.paths[$p][.] | {operationId, summary, description, parameters: (.parameters | map(if ."$ref" then ($d.components.parameters[."$ref" | split("/") | last]) else . end)), requestBody: (.requestBody.content."application/json".schema // null), responses: (.responses | map_values(if ."$ref" then {"$ref": ."$ref"} else (.content."application/json".schema // {}) end))})}) | from_entries))),
+        "schemas": ($d.components.schemas | {"pull-request-stack-minimal", "pull-request-stack-pull-request", "pull-request-minimal"})
+      }' "$spec" > "$here/openapi/pulls-and-stacks.json"
+    ;;
+  toolpath)
+    out="$here/github/toolpath"; mkdir -p "$out"
+    # the open stack #359..#370, one exact head lookup per branch (what a client does before creating)
+    for b in pr/01-convo-breakdowns pr/02-goldens-core pr/06-resume-fixes pr/07-insta-goldens \
+             pr/08-resume-opencode pr/09-antigravity-format pr/10-opencode-session-ids \
+             pr/11-harness-formats pr/12-goldens-all-harnesses pr/13-webmock pr/14-claims-audit \
+             pr/15-no-secrets pr/118-ci-hardening; do
+      gh api "repos/empathic/toolpath/pulls?head=empathic:$b&state=open" > "$out/pulls-head-${b//\//-}.json"
+    done
+    gh api "repos/empathic/toolpath/stacks" > "$out/stacks.json"
+    gh api "repos/empathic/toolpath/stacks?pull_request=359" > "$out/stacks-pull_request-359.json"
+    ;;
+  *) echo "usage: RECORD.sh openapi <spec.json> <commit> | toolpath" >&2; exit 2;;
+esac
