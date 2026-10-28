@@ -57,6 +57,12 @@ pub struct Hold {
     /// When the fridge was filled on purpose (`YYYY-MM-DD`). The clock of what is in it does not
     /// run; after 90 days `show --fridge` asks "still want this?".
     pub since: Option<String>,
+    /// What no slice may ever serve (PR records, patches, local annotations): selectors like
+    /// `take` (also `path~text`, a hunk of `path` whose changed lines contain `text`). What they
+    /// match is the fridge's; a slice that claims it is a problem, so `ice` (and `ice --check`)
+    /// fails.
+    #[serde(default)]
+    pub never: Vec<String>,
 }
 
 impl Cut {
