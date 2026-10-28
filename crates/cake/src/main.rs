@@ -538,6 +538,36 @@ fn main() -> Result<()> {
                     })
                     .collect()
             };
+            // cake's slice commits are unsigned (docs/signing.md): a branch whose rules require
+            // signatures cannot take them. Checked on every gh run; a dry run warns, a send stops.
+            if url == "gh" {
+                let mut signed = vec![];
+                for h in heads_of(&cut) {
+                    let (st, v) = cake_gh::client::send(
+                        &url,
+                        &cake_gh::Request {
+                            method: "GET".into(),
+                            path: format!("/repos/{gh_repo}/rules/branches/{h}"),
+                            body: serde_json::Value::Null,
+                            slice: None,
+                        },
+                    )?;
+                    if st != 200 {
+                        bail!("GET rules for {h} -> {st}: {v}");
+                    }
+                    for r in cake_gh::signature_rules(&v)? {
+                        signed.push(format!("{h}: {r} requires signed commits"));
+                    }
+                }
+                for s in &signed {
+                    eprintln!("{s}");
+                }
+                if !signed.is_empty() && !dry {
+                    bail!(
+                        "a slice branch requires signed commits and cake's are unsigned (docs/signing.md): nothing was sent"
+                    );
+                }
+            }
             if !dry && url == "gh" {
                 // before anything is sent: every slice's branch is on GitHub, and where a local
                 // branch of that name exists (`cake bake --apply`), GitHub has that same commit

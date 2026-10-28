@@ -99,3 +99,12 @@ fn every_request_body_cake_builds_is_a_generated_request_type() {
     }
     assert!(seen >= 8, "{reqs:#?}");
 }
+
+#[test]
+fn a_required_signatures_rule_is_found_in_a_recorded_rules_reply() {
+    // bdelanghe/home's main requires signatures; toolpath's pr/01 branch has no rules at all
+    let home = cake_gh::signature_rules(&golden("github/rules/bdelanghe-home-main.json")).unwrap();
+    assert_eq!(home.len(), 1, "{home:?}");
+    let tp = golden("github/rules/empathic-toolpath-pr-01-convo-breakdowns.json");
+    assert!(cake_gh::signature_rules(&tp).unwrap().is_empty());
+}
