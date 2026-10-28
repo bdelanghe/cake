@@ -225,6 +225,7 @@ dependencies = [
  "cake-core",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml",
 ]
