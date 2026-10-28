@@ -801,6 +801,55 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
 }
 
 #[test]
+fn serve_pr_to_github_sends_nothing_until_every_slice_branch_is_pushed() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    // a stand-in gh: every GET answers 404 (no PRs, no branches) and every call is logged
+    let log = p.join("gh.log");
+    let gh = p.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncat > /dev/null\nprintf 'HTTP/2.0 404 Not Found\\n\\n{{\"message\":\"Not Found\"}}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(p)
+        .env("CAKE_GH", &gh)
+        .args([
+            "serve",
+            "pr",
+            "--wip",
+            "wip",
+            "--plan",
+            "plan.toml",
+            "--github-repo",
+            "o/r",
+            "--github",
+            "gh",
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("cake/pr/1: not on GitHub (404)"), "{err}");
+    assert!(
+        err.contains("push the slice branches first: nothing was sent"),
+        "{err}"
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.lines().all(|l| l.starts_with("api -X GET ")),
+        "{calls}"
+    );
+}
+
+#[test]
 fn ice_check_fails_when_github_drifted_from_what_the_cake_derives() {
     let d = repo();
     let p = d.path();

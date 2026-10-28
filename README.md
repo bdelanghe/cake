@@ -20,6 +20,12 @@ Every verb takes `--json` (one JSON value on stdout, same data as the text).
 
 - `cake serve pr --github-repo o/r --dry-run`  print the GitHub requests (one PR per slice, one native Stack per chain); sends nothing. Only an iced cake is served.
 - `cake serve pr --github-repo o/r --github http://127.0.0.1:PORT`  send them to a local fakehub (loopback http only; no token, no TLS).
+- `cake serve pr --github-repo o/r --github gh [--update] [--dry-run]`  real GitHub, through the GitHub CLI (`gh api`):
+  gh reads its own token at run time; cake never reads, holds or stores one. State is read per slice branch
+  (`GET .../pulls?head=owner:branch`, then `GET .../stacks?pull_request=N`), so a repo with many open PRs is read
+  exactly. Before sending anything, every slice's branch must be on GitHub (`GET .../branches/{b}`) at the same
+  commit as the local baked branch, else nothing is sent. Push the baked branches first. A GraphQL `errors`
+  reply stops the run.
 - `cake serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R]`  serve onto what is already
   open (recorded `GET .../pulls?state=open` and `GET .../stacks` replies, or the fakehub): a slice whose branch has an
   open PR keeps it and gets a `PATCH` for each of base, title, body that differs (an app's footer on the body is
@@ -76,7 +82,7 @@ stops the clock (`[fridge] since = "YYYY-MM-DD"`) and `show --fridge` asks "stil
 `cake.oplog`; `undo` puts the last toss back) and `new --from-pop <dir>` (drafts a plan on the pop's stand,
 refuses a pop that edited a stick file; the `.cake-pop.toml` keys `stand` and `stick` are UNVERIFIED).
 
-Not built: `serve pr` against real GitHub (no TLS client, no token handling), `serve pr --test`,
+Not built: `serve pr --test`,
 `serve pop <slice> [--remote] [--reroot]` (replaces serve subtree), `consume <pop>`, `stand`, `torte`,
 `cake mcp`, `cake ui`, the CLI using the hunk query (it still selects by `path#id` with git; plan `hunks =`,
 lock pinning by `lines()`; `Jj::split` and `Jj::squash_into` exist as library calls and no verb uses them yet,
