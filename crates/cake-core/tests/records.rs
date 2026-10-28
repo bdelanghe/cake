@@ -102,13 +102,9 @@ fn linear_stacks_every_record_on_the_one_before_as_cut_sh_does() {
     let cut = Cut::parse(&text).unwrap();
     assert!(cut.slices.iter().all(|s| s.base.is_none()), "{text}");
     assert!(rep.base_unresolved.is_empty());
-    assert!(
-        cut.slices[1]
-            .body
-            .as_deref()
-            .unwrap()
-            .contains("Base: main")
-    );
+    // nothing of the record is copied as the body (cake serve pr derives it); drafts, as pr/open.sh
+    assert!(cut.slices.iter().all(|s| s.body.is_none()), "{text}");
+    assert!(cut.slices.iter().all(|s| s.draft == Some(true)));
     // the ids are the branch names; PRs on the base go into main
     assert_eq!(cut.meta.head_prefix.as_deref(), Some(""));
     assert_eq!(cut.meta.trunk.as_deref(), Some("main"));
@@ -117,4 +113,26 @@ fn linear_stacks_every_record_on_the_one_before_as_cut_sh_does() {
     let cut = Cut::parse(&text).unwrap();
     assert_eq!(cut.slices[1].base.as_deref(), Some("main"));
     assert_eq!(cut.slices[2].base.as_deref(), Some("pr/01-a"));
+}
+
+#[test]
+fn a_records_proves_list_moves_into_the_plan() {
+    let units = [unit("a.rs")];
+    let r = parse_record(
+        "01-a",
+        "# a\n\nStatus: draft · Base: main\n\n## Proves\n- totals keep breakdowns → test_total_usage_breakdowns_round_trip\n* a second claim\n\n## Why\n- not a claim\n\nPaths (x):\n```\na.rs\n```\n",
+    );
+    assert_eq!(
+        r.proves,
+        [
+            "totals keep breakdowns → test_total_usage_breakdowns_round_trip",
+            "a second claim"
+        ]
+    );
+    let (text, _) = plan(&[r], &[], &units, "main", true);
+    assert_eq!(
+        Cut::parse(&text).unwrap().slices[0].proves.len(),
+        2,
+        "{text}"
+    );
 }

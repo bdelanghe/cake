@@ -2,6 +2,7 @@
 # Re-record the goldens in this directory. Every file here is a real response or an extract of a
 # published description; none is written by hand. Needs `gh` (logged in) and `jq`.
 #   RECORD.sh openapi <path to api.github.com.json at a pinned commit of github/rest-api-description>
+#   RECORD.sh graphql <schema.docs.graphql> <fetched date>   the draft/ready mutations
 #   RECORD.sh toolpath     GETs only (empathic/toolpath is public; nothing is sent to it)
 # The bdelanghe/cake responses under github/cake/ were recorded once, by hand, when the PRs and
 # the stack they describe were made (github/cake/RECORDED.md has the commands).
@@ -12,12 +13,28 @@ case "${1:-}" in
     spec=${2:?api.github.com.json}
     commit=${3:?the github/rest-api-description commit it came from}
     jq --arg c "$commit" '
-      def ops: {"/repos/{owner}/{repo}/pulls": ["get","post"], "/repos/{owner}/{repo}/pulls/{pull_number}": ["get","patch"], "/repos/{owner}/{repo}/stacks": ["get","post"], "/repos/{owner}/{repo}/stacks/{stack_number}": ["get"], "/repos/{owner}/{repo}/stacks/{stack_number}/add": ["post"], "/repos/{owner}/{repo}/stacks/{stack_number}/unstack": ["post"]};
+      def ops: {"/repos/{owner}/{repo}/pulls": ["get","post"], "/repos/{owner}/{repo}/pulls/{pull_number}": ["get","patch"], "/repos/{owner}/{repo}/stacks": ["get","post"], "/repos/{owner}/{repo}/stacks/{stack_number}": ["get"], "/repos/{owner}/{repo}/stacks/{stack_number}/add": ["post"], "/repos/{owner}/{repo}/stacks/{stack_number}/unstack": ["post"], "/repos/{owner}/{repo}/issues/{issue_number}/assignees": ["post","delete"], "/repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers": ["post","delete"], "/repos/{owner}/{repo}/issues/{issue_number}/labels": ["put","delete"], "/repos/{owner}/{repo}/pulls/{pull_number}/merge-async": ["put"]};
       . as $d | {
         "source": {"repo": "github/rest-api-description", "commit": $c, "file": "descriptions/api.github.com/api.github.com.json", "info_version": .info.version},
         "paths": (ops | with_entries(.key as $p | .value = (.value | map({key: ., value: ($d.paths[$p][.] | {operationId, summary, description, parameters: (.parameters | map(if ."$ref" then ($d.components.parameters[."$ref" | split("/") | last]) else . end)), requestBody: (.requestBody.content."application/json".schema // null), responses: (.responses | map_values(if ."$ref" then {"$ref": ."$ref"} else (.content."application/json".schema // {}) end))})}) | from_entries))),
         "schemas": ($d.components.schemas | {"pull-request-stack-minimal", "pull-request-stack-pull-request", "pull-request-minimal"})
       }' "$spec" > "$here/openapi/pulls-and-stacks.json"
+    ;;
+  graphql)
+    # the two draft/ready mutations and their input types, from GitHub's published GraphQL schema
+    schema=${2:?schema.docs.graphql (https://docs.github.com/public/fpt/schema.docs.graphql)}
+    fetched=${3:?the date it was fetched}
+    mkdir -p "$here/graphql"
+    {
+      echo "# extract of https://docs.github.com/public/fpt/schema.docs.graphql, fetched $fetched (RECORD.sh graphql)"
+      for m in convertPullRequestToDraft markPullRequestReadyForReview; do
+        echo "# Mutation.$m"
+        awk -v m="  $m(" 'index($0, m) == 1 {p=1} p {print} p && /^  \)/ {exit}' "$schema"
+      done
+      for t in ConvertPullRequestToDraftInput MarkPullRequestReadyForReviewInput; do
+        awk -v t="input $t {" '$0 == t {p=1} p {print} p && /^}/ {exit}' "$schema"
+      done
+    } > "$here/graphql/pull-request-draft.graphql"
     ;;
   toolpath)
     out="$here/github/toolpath"; mkdir -p "$out"

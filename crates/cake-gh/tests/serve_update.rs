@@ -15,10 +15,11 @@ fn cut_of(prs: &[Pr], extra: &str) -> Cut {
     let mut t = "[meta]\nbase = \"77dc16a\"\ntrunk = \"main\"\nhead_prefix = \"\"\n".to_string();
     for p in prs {
         t += &format!(
-            "[[slice]]\nid = {}\ntitle = {}\nbody = {}\ntake = [{}]\n",
+            "[[slice]]\nid = {}\ntitle = {}\nbody = {}\ndraft = {}\ntake = [{}]\n",
             q(&p.head),
             q(&p.title),
             q(app_footer(&p.body).0),
+            p.draft,
             q(&format!("{}/**", p.head))
         );
     }
@@ -44,9 +45,9 @@ fn the_open_toolpath_stack_served_onto_itself_changes_no_pr_and_makes_the_native
         json!((359..=370).collect::<Vec<u64>>())
     );
     let fields: Vec<&str> = u.differences.iter().map(|d| d.field.as_str()).collect();
-    assert_eq!(fields.iter().filter(|f| **f == "draft").count(), 11);
+    assert_eq!(fields.iter().filter(|f| **f == "draft").count(), 0);
     assert_eq!(fields.iter().filter(|f| **f == "stack").count(), 1);
-    assert_eq!(fields.len(), 12, "{:#?}", u.differences);
+    assert_eq!(fields.len(), 1, "{:#?}", u.differences);
     for r in &u.requests {
         conforms(&spec(), r).unwrap();
     }
@@ -219,4 +220,161 @@ fn an_app_footer_is_githubs_not_the_cakes_and_survives_a_body_patch() {
         "{sent}"
     );
     assert_eq!(app_footer(sent).1, footer);
+}
+
+/// `cut_of` with extra plan lines for the first slice.
+fn cut_first(prs: &[Pr], first: &str) -> Cut {
+    let mut c = cut_of(prs, "");
+    let s = &mut c.slices[0];
+    let extra: toml::Table = toml::from_str(first).unwrap();
+    let get = |k: &str| {
+        extra.get(k).map(|v| {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    s.assignees = get("assignees");
+    s.reviewers = get("reviewers");
+    s.labels = get("labels");
+    s.draft = extra.get("draft").and_then(|v| v.as_bool());
+    c
+}
+
+#[test]
+fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_match() {
+    let prs = toolpath_open_stack();
+    // #359 is ready with akesling requested (recorded); the plan says draft, no reviewers, bdelanghe
+    // assigned, one label
+    let c = cut_first(
+        &prs,
+        "draft = true\nreviewers = []\nassignees = [\"bdelanghe\"]\nlabels = [\"cake\"]",
+    );
+    let u = plan_update(&c, "empathic/toolpath", &prs, &[]).unwrap();
+    let mine: Vec<_> = u
+        .requests
+        .iter()
+        .filter(|r| r.path.contains("/359/") || r.path == "/graphql")
+        .collect();
+    let sent: Vec<(&str, &str)> = mine
+        .iter()
+        .map(|r| (r.method.as_str(), r.path.as_str()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("POST", "/graphql"),
+            ("POST", "/repos/empathic/toolpath/issues/359/assignees"),
+            (
+                "DELETE",
+                "/repos/empathic/toolpath/pulls/359/requested_reviewers"
+            ),
+            ("PUT", "/repos/empathic/toolpath/issues/359/labels"),
+        ]
+    );
+    assert_eq!(
+        mine[0].body["variables"]["id"], "PR_kwDOROwo188AAAABIvXIRw",
+        "by the PR's node id"
+    );
+    assert!(
+        mine[0].body["query"]
+            .as_str()
+            .unwrap()
+            .contains("convertPullRequestToDraft(input: {pullRequestId: $id})")
+    );
+    assert_eq!(mine[2].body, json!({"reviewers": ["akesling"]}));
+    let fields: Vec<&str> = u
+        .differences
+        .iter()
+        .filter(|d| d.pr == Some(359))
+        .map(|d| d.field.as_str())
+        .collect();
+    assert_eq!(fields, ["draft", "assignees", "reviewers", "labels"]);
+    for r in mine.iter().filter(|r| r.path != "/graphql") {
+        conforms(&spec(), r).unwrap_or_else(|e| panic!("{} {}: {e}", r.method, r.path));
+    }
+    // absent fields are not managed: no request, no difference
+    let quiet = plan_update(
+        &cut_first(&prs, "draft = false"),
+        "empathic/toolpath",
+        &prs,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        quiet
+            .requests
+            .iter()
+            .all(|r| !r.path.contains("/359/") && r.path != "/graphql")
+    );
+}
+
+#[test]
+fn the_draft_mutations_are_the_ones_githubs_graphql_schema_publishes() {
+    let schema = common::golden_text("graphql/pull-request-draft.graphql");
+    for m in ["convertPullRequestToDraft", "markPullRequestReadyForReview"] {
+        assert!(schema.contains(&format!("  {m}(")), "{m}");
+    }
+    assert_eq!(schema.matches("pullRequestId: ID!").count(), 2);
+}
+
+#[test]
+fn on_fakehub_a_new_slice_gets_its_state_and_a_drifted_one_is_put_back() {
+    let mut c = chain(&["a", "b"]);
+    c.slices[1].assignees = Some(vec!["bdelanghe".into()]);
+    c.slices[1].reviewers = Some(vec!["octo".into()]);
+    c.slices[1].labels = Some(vec!["cake".into()]);
+    c.slices[1].draft = Some(true);
+    let mut f = Fake::default();
+    // the new PR's number is not known yet: its state requests name it {pr:b}
+    let reqs = plan_pr(&c, "o/r").unwrap();
+    assert!(
+        reqs.iter()
+            .any(|r| r.path == "/repos/o/r/issues/{pr:b}/assignees")
+    );
+    f.run(&reqs).unwrap();
+    let (open, stacks) = state(&mut f);
+    let b = open.iter().find(|p| p.head == "cake/b").unwrap();
+    assert!(b.draft);
+    assert_eq!(
+        (&b.assignees, &b.reviewers, &b.labels),
+        (
+            &vec!["bdelanghe".to_string()],
+            &vec!["octo".to_string()],
+            &vec!["cake".to_string()]
+        )
+    );
+    assert!(
+        plan_update(&c, "o/r", &open, &stacks)
+            .unwrap()
+            .differences
+            .is_empty()
+    );
+    // someone clicks ready and requests another reviewer on GitHub: drift, and serving puts it back
+    f.handle(
+        "POST",
+        "/graphql",
+        json!({"query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }", "variables": {"id": b.node_id}}),
+    )
+    .unwrap();
+    f.handle(
+        "POST",
+        &format!("/repos/o/r/pulls/{}/requested_reviewers", b.number),
+        json!({"reviewers": ["someone"]}),
+    )
+    .unwrap();
+    let (open, stacks) = state(&mut f);
+    let u = plan_update(&c, "o/r", &open, &stacks).unwrap();
+    let fields: Vec<&str> = u.differences.iter().map(|d| d.field.as_str()).collect();
+    assert_eq!(fields, ["draft", "reviewers"]);
+    f.run(&u.requests).unwrap();
+    let (open, stacks) = state(&mut f);
+    assert!(
+        plan_update(&c, "o/r", &open, &stacks)
+            .unwrap()
+            .differences
+            .is_empty()
+    );
 }

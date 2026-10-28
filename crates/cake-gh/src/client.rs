@@ -8,7 +8,7 @@ use std::net::TcpStream;
 use anyhow::{Result, bail};
 use serde_json::Value;
 
-use crate::{Request, substitute};
+use crate::{Request, substitute, substitute_path};
 
 /// The `host:port` of a loopback `http://` URL, or the reason it is refused.
 fn loopback_authority(base: &str) -> Result<String> {
@@ -91,6 +91,7 @@ pub fn run_plan(base: &str, reqs: &[Request]) -> Result<Vec<(String, u64)>> {
     for r in reqs {
         let mut sent = r.clone();
         substitute(&mut sent.body, &made)?;
+        sent.path = substitute_path(&sent.path, &made)?;
         let (status, reply) = send(base, &sent)?;
         if status >= 300 {
             bail!("{} {} -> {status}: {reply}", r.method, r.path);

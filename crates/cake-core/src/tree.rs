@@ -9,7 +9,12 @@ use crate::cut::Cut;
 use crate::diff::{Unit, parse};
 use crate::resolve::resolve;
 
-fn git(repo: &Path, args: &[&str], envs: &[(&str, &str)], stdin: Option<&str>) -> Result<String> {
+pub(crate) fn git(
+    repo: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin: Option<&str>,
+) -> Result<String> {
     use std::io::Write;
     use std::process::Stdio;
     let mut c = Command::new("git");

@@ -1,0 +1,37 @@
+# extract of https://docs.github.com/public/fpt/schema.docs.graphql, fetched 2026-10-28 (RECORD.sh graphql)
+# Mutation.convertPullRequestToDraft
+  convertPullRequestToDraft(
+    """
+    Parameters for ConvertPullRequestToDraft
+    """
+    input: ConvertPullRequestToDraftInput!
+  ): ConvertPullRequestToDraftPayload @docsCategory(name: "pulls")
+# Mutation.markPullRequestReadyForReview
+  markPullRequestReadyForReview(
+    """
+    Parameters for MarkPullRequestReadyForReview
+    """
+    input: MarkPullRequestReadyForReviewInput!
+  ): MarkPullRequestReadyForReviewPayload @docsCategory(name: "pulls")
+input ConvertPullRequestToDraftInput {
+  """
+  A unique identifier for the client performing the mutation.
+  """
+  clientMutationId: String
+
+  """
+  ID of the pull request to convert to draft
+  """
+  pullRequestId: ID! @possibleTypes(concreteTypes: ["PullRequest"])
+}
+input MarkPullRequestReadyForReviewInput {
+  """
+  A unique identifier for the client performing the mutation.
+  """
+  clientMutationId: String
+
+  """
+  ID of the pull request to be marked as ready for review.
+  """
+  pullRequestId: ID! @possibleTypes(concreteTypes: ["PullRequest"])
+}
