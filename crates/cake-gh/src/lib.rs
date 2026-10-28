@@ -277,7 +277,8 @@ fn state_requests(
         method: method.into(),
         path,
         body,
-        slice: None,
+        // the slice it serves (a `--only` serve keeps it); its reply is the PR, or GraphQL data
+        slice: Some(w.slice.clone()),
     };
     // draft <-> ready has no REST field: GitHub's GraphQL mutations, by the PR's node id
     if p.draft != w.draft {

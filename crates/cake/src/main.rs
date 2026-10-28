@@ -42,6 +42,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   plan    draft a cut file from the wip: one slice per top-level directory, iced as written
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
+  serve pr ... --only SLICE   serve just that slice of the whole plan (repeatable); it keeps its n/m place
   serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R] [--bodies]   onto what is already open: keep each slice's open PR (PATCH what differs), name every difference; --remote compares each slice's tree with R/<branch>; titles and bodies are derived from the commits and the cut
   show    the whole cake: every owner with its hunks, and whether it is iced
   move <path#id> <owner|fridge>   send one hunk elsewhere; re-ices, and leaves the plan alone if it would not be iced
@@ -683,6 +684,33 @@ fn main() -> Result<()> {
             } else {
                 (cake_gh::plan_pr_with(&ws, &gh_repo)?, vec![])
             };
+            // --only <slice> (repeatable): serve just those slices of the whole plan, so their titles
+            // and bodies keep their place in it (`1/15 …`); stack requests wait for the rest
+            let only: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--only")
+                .map(|w| w[1].clone())
+                .collect();
+            for o in &only {
+                if !cut.slices.iter().any(|s| &s.id == o) {
+                    bail!("--only {o}: not a slice of {plan}");
+                }
+            }
+            let (requests, differences) = if only.is_empty() {
+                (requests, differences)
+            } else {
+                let mine = |s: &Option<String>| s.as_ref().is_some_and(|s| only.contains(s));
+                (
+                    requests.into_iter().filter(|r| mine(&r.slice)).collect(),
+                    differences.into_iter().filter(|d| mine(&d.slice)).collect(),
+                )
+            };
+            let served_heads: Vec<String> = heads_of(&cut)
+                .into_iter()
+                .zip(cut.slices.iter())
+                .filter(|(_, s)| only.is_empty() || only.contains(&s.id))
+                .map(|(h, _)| h)
+                .collect();
             let bodies: Vec<serde_json::Value> = ws
                 .list
                 .iter()
@@ -712,7 +740,7 @@ fn main() -> Result<()> {
             // signatures cannot take them. Checked on every gh run; a dry run warns, a send stops.
             if url == "gh" {
                 let mut signed = vec![];
-                for h in heads_of(&cut) {
+                for h in served_heads.clone() {
                     let (st, v) = cake_gh::client::send(
                         &url,
                         &cake_gh::Request {
@@ -742,7 +770,7 @@ fn main() -> Result<()> {
                 // before anything is sent: every slice's branch is on GitHub, and where a local
                 // branch of that name exists (`cake bake --apply`), GitHub has that same commit
                 let mut wrong = vec![];
-                for h in heads_of(&cut) {
+                for h in served_heads.clone() {
                     let (st, v) = cake_gh::client::send(
                         &url,
                         &cake_gh::Request {
