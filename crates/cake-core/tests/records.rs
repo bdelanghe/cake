@@ -207,3 +207,18 @@ fn what_is_never_served_stays_in_the_fridge_even_when_a_record_names_it() {
         ]
     );
 }
+
+#[test]
+fn a_records_why_and_what_seed_the_plans_prose_once() {
+    let units = [unit("a.rs")];
+    let r = parse_record(
+        "01-a",
+        "# a\n\nStatus: draft · Base: main\n\n## Why\nbecause.\n\n## What changes\n- a.rs\n\n## Verification\nran it\n\nPaths (x):\n```\na.rs\n```\n",
+    );
+    assert_eq!(r.prose, "## Why\nbecause.\n\n## What changes\n- a.rs");
+    let (text, _) = plan(&[r], &[], &units, "main", true, &[]);
+    assert_eq!(
+        Cut::parse(&text).unwrap().slices[0].prose.as_deref(),
+        Some("## Why\nbecause.\n\n## What changes\n- a.rs")
+    );
+}
