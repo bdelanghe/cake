@@ -1095,3 +1095,24 @@ fn numbers(body: &Value) -> Result<Vec<u64>> {
         })
         .collect()
 }
+
+/// The rules that require signed commits, from a `GET /repos/{o}/{r}/rules/branches/{branch}` reply
+/// (parsed as the generated `repository-rule-detailed`): each one's ruleset (`ruleset_source`, or
+/// its id). cake's slice commits are deterministic and unsigned (docs/signing.md), so a branch
+/// with such a rule cannot take them.
+pub fn signature_rules(reply: &Value) -> Result<Vec<String>> {
+    let rules: Vec<generated::RepositoryRuleDetailed> = serde_json::from_value(reply.clone())
+        .map_err(|e| anyhow::anyhow!("not a list of branch rules ({e}): {reply}"))?;
+    Ok(rules
+        .iter()
+        .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+        .filter(|r| r["type"] == "required_signatures")
+        .map(|r| {
+            r["ruleset_source"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| r["ruleset_id"].as_i64().map(|i| format!("ruleset {i}")))
+                .unwrap_or_else(|| "a ruleset".into())
+        })
+        .collect())
+}

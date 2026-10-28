@@ -4809,6 +4809,1310 @@
         }
       ]
     },
+    "repository-rule-branch-name-pattern": {
+      "description": "Parameters to be used for the branch_name_pattern rule",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "name": {
+              "description": "How this rule appears when configuring it.",
+              "type": "string"
+            },
+            "negate": {
+              "description": "If true, the rule will fail if the pattern matches.",
+              "type": "boolean"
+            },
+            "operator": {
+              "description": "The operator to use for matching.",
+              "enum": [
+                "starts_with",
+                "ends_with",
+                "contains",
+                "regex"
+              ],
+              "type": "string"
+            },
+            "pattern": {
+              "description": "The pattern to match with.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operator",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "branch_name_pattern"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-code-coverage": {
+      "description": "Enforce minimum line coverage thresholds on pull requests. This rule evaluates uploaded coverage data but does not wait for coverage uploads. To ensure coverage is evaluated before merging, make each status check associated with a coverage upload a required status check.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "max_coverage_drop": {
+              "description": "The maximum percentage points that line coverage may drop relative to the default branch. Pull requests that reduce line coverage by more than this amount will be blocked.",
+              "format": "float",
+              "maximum": 100.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "minimum_coverage": {
+              "description": "The absolute minimum line coverage percentage required. Pull requests with line coverage below this threshold will be blocked.",
+              "format": "float",
+              "maximum": 100.0,
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "code_coverage"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-code-quality": {
+      "description": "Choose which severity levels of code quality results should block pull request merges. When configured, a code quality analysis must be done on the pull request before the changes can be merged.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "severity": {
+              "description": "The lowest severity level at which code quality reviews need to be resolved before commits can be merged.",
+              "enum": [
+                "errors",
+                "warnings",
+                "notes",
+                "all"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "severity"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "code_quality"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-code-scanning": {
+      "description": "Choose which tools must provide code scanning results before the reference is updated. When configured, code scanning must be enabled and have results for both the commit and the reference being updated.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "code_scanning_tools": {
+              "description": "Tools that must provide code scanning results for this rule to pass.",
+              "items": {
+                "$ref": "#/definitions/repository-rule-params-code-scanning-tool"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "code_scanning_tools"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "code_scanning"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-commit-author-email-pattern": {
+      "description": "Parameters to be used for the commit_author_email_pattern rule",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "name": {
+              "description": "How this rule appears when configuring it.",
+              "type": "string"
+            },
+            "negate": {
+              "description": "If true, the rule will fail if the pattern matches.",
+              "type": "boolean"
+            },
+            "operator": {
+              "description": "The operator to use for matching.",
+              "enum": [
+                "starts_with",
+                "ends_with",
+                "contains",
+                "regex"
+              ],
+              "type": "string"
+            },
+            "pattern": {
+              "description": "The pattern to match with.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operator",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "commit_author_email_pattern"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-commit-message-pattern": {
+      "description": "Parameters to be used for the commit_message_pattern rule",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "name": {
+              "description": "How this rule appears when configuring it.",
+              "type": "string"
+            },
+            "negate": {
+              "description": "If true, the rule will fail if the pattern matches.",
+              "type": "boolean"
+            },
+            "operator": {
+              "description": "The operator to use for matching.",
+              "enum": [
+                "starts_with",
+                "ends_with",
+                "contains",
+                "regex"
+              ],
+              "type": "string"
+            },
+            "pattern": {
+              "description": "The pattern to match with.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operator",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "commit_message_pattern"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-committer-email-pattern": {
+      "description": "Parameters to be used for the committer_email_pattern rule",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "name": {
+              "description": "How this rule appears when configuring it.",
+              "type": "string"
+            },
+            "negate": {
+              "description": "If true, the rule will fail if the pattern matches.",
+              "type": "boolean"
+            },
+            "operator": {
+              "description": "The operator to use for matching.",
+              "enum": [
+                "starts_with",
+                "ends_with",
+                "contains",
+                "regex"
+              ],
+              "type": "string"
+            },
+            "pattern": {
+              "description": "The pattern to match with.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operator",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "committer_email_pattern"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-copilot-code-review": {
+      "description": "Request Copilot code review for new pull requests automatically if the author has access to Copilot code review and AI credits.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "review_draft_pull_requests": {
+              "description": "Copilot automatically reviews draft pull requests before they are marked as ready for review.",
+              "type": "boolean"
+            },
+            "review_on_push": {
+              "description": "Copilot automatically reviews each new push to the pull request.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "copilot_code_review"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-creation": {
+      "description": "Only allow users with bypass permission to create matching refs.",
+      "properties": {
+        "type": {
+          "enum": [
+            "creation"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-deletion": {
+      "description": "Only allow users with bypass permissions to delete matching refs.",
+      "properties": {
+        "type": {
+          "enum": [
+            "deletion"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-detailed": {
+      "description": "A repository rule with ruleset details.",
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-creation"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-update"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-deletion"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-required-linear-history"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-merge-queue"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-required-deployments"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-required-signatures"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-pull-request"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-required-status-checks"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-non-fast-forward"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-commit-message-pattern"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-commit-author-email-pattern"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-committer-email-pattern"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-branch-name-pattern"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-tag-name-pattern"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-workflows"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-code-scanning"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-code-quality"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-code-coverage"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-copilot-code-review"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-license-compliance-scanning"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-file-path-restriction"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-max-file-path-length"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-file-extension-restriction"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/repository-rule-max-file-size"
+            },
+            {
+              "$ref": "#/definitions/repository-rule-ruleset-info"
+            }
+          ]
+        }
+      ],
+      "type": "object"
+    },
+    "repository-rule-file-extension-restriction": {
+      "description": "Prevent commits that include files with specified file extensions from being pushed to the commit graph.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "restricted_file_extensions": {
+              "description": "The file extensions that are restricted from being pushed to the commit graph.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "restricted_file_extensions"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "file_extension_restriction"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-file-path-restriction": {
+      "description": "Prevent commits that include changes in specified file and folder paths from being pushed to the commit graph. This includes absolute paths that contain file names.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "ignored_file_paths": {
+              "description": "Files matching these patterns are allowed even when they also match a restricted path.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "restricted_file_paths": {
+              "description": "The file paths that are restricted from being pushed to the commit graph.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "restricted_file_paths"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "file_path_restriction"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-license-compliance-scanning": {
+      "description": "Enforce any added or changed dependencies to comply with the organization's license policy.",
+      "properties": {
+        "type": {
+          "enum": [
+            "license_compliance_scanning"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-max-file-path-length": {
+      "description": "Prevent commits that include file paths that exceed the specified character limit from being pushed to the commit graph.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "max_file_path_length": {
+              "description": "The maximum amount of characters allowed in file paths.",
+              "maximum": 32767,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "max_file_path_length"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "max_file_path_length"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-max-file-size": {
+      "description": "Prevent commits with individual files that exceed the specified limit from being pushed to the commit graph.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "ignored_file_paths": {
+              "description": "Files matching these patterns may exceed the maximum size.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "max_file_size": {
+              "description": "The maximum file size allowed in megabytes. This limit does not apply to Git Large File Storage (Git LFS).",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "max_file_size"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "max_file_size"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-merge-queue": {
+      "description": "Merges must be performed via a merge queue.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "check_response_timeout_minutes": {
+              "description": "Maximum time for a required status check to report a conclusion. After this much time has elapsed, checks that have not reported a conclusion will be assumed to have failed",
+              "maximum": 360,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "grouping_strategy": {
+              "description": "When set to ALLGREEN, the merge commit created by merge queue for each PR in the group must pass all required checks to merge. When set to HEADGREEN, only the commit at the head of the merge group, i.e. the commit containing changes from all of the PRs in the group, must pass its required checks to merge.",
+              "enum": [
+                "ALLGREEN",
+                "HEADGREEN"
+              ],
+              "type": "string"
+            },
+            "max_entries_to_build": {
+              "description": "Limit the number of queued pull requests requesting checks and workflow runs at the same time.",
+              "maximum": 100,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_entries_to_merge": {
+              "description": "The maximum number of PRs that will be merged together in a group.",
+              "maximum": 100,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "merge_method": {
+              "description": "Method to use when merging changes from queued pull requests.",
+              "enum": [
+                "MERGE",
+                "SQUASH",
+                "REBASE"
+              ],
+              "type": "string"
+            },
+            "min_entries_to_merge": {
+              "description": "The minimum number of PRs that will be merged together in a group.",
+              "maximum": 100,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_entries_to_merge_wait_minutes": {
+              "description": "The time merge queue should wait after the first PR is added to the queue for the minimum group size to be met. After this time has elapsed, the minimum group size will be ignored and a smaller group will be merged.",
+              "maximum": 360,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "check_response_timeout_minutes",
+            "grouping_strategy",
+            "max_entries_to_build",
+            "max_entries_to_merge",
+            "merge_method",
+            "min_entries_to_merge",
+            "min_entries_to_merge_wait_minutes"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "merge_queue"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-non-fast-forward": {
+      "description": "Prevent users with push access from force pushing to refs.",
+      "properties": {
+        "type": {
+          "enum": [
+            "non_fast_forward"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-params-actor": {
+      "description": "An actor allowed to dismiss pull request reviews",
+      "properties": {
+        "id": {
+          "description": "ID of the actor that can dismiss reviews.",
+          "type": "integer"
+        },
+        "type": {
+          "description": "The type of the actor",
+          "enum": [
+            "User",
+            "Team",
+            "IntegrationInstallation",
+            "RepositoryRole"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-params-code-scanning-tool": {
+      "description": "A tool that must provide code scanning results for this rule to pass.",
+      "properties": {
+        "alerts_threshold": {
+          "description": "The severity level at which code scanning results that raise alerts block a reference update. For more information on alert severity levels, see \"[About code scanning alerts](https://docs.github.com/code-security/code-scanning/managing-code-scanning-alerts/about-code-scanning-alerts#about-alert-severity-and-security-severity-levels).\"",
+          "enum": [
+            "none",
+            "errors",
+            "errors_and_warnings",
+            "all"
+          ],
+          "type": "string"
+        },
+        "security_alerts_threshold": {
+          "description": "The severity level at which code scanning results that raise security alerts block a reference update. For more information on security severity levels, see \"[About code scanning alerts](https://docs.github.com/code-security/code-scanning/managing-code-scanning-alerts/about-code-scanning-alerts#about-alert-severity-and-security-severity-levels).\"",
+          "enum": [
+            "none",
+            "critical",
+            "high_or_higher",
+            "medium_or_higher",
+            "all"
+          ],
+          "type": "string"
+        },
+        "tool": {
+          "description": "The name of a code scanning tool",
+          "type": "string"
+        }
+      },
+      "required": [
+        "alerts_threshold",
+        "security_alerts_threshold",
+        "tool"
+      ],
+      "type": "object"
+    },
+    "repository-rule-params-dismissal-restriction": {
+      "description": "Specify people, teams, or apps allowed to dismiss pull request reviews.",
+      "properties": {
+        "allowed_actors": {
+          "description": "Specify people, teams, or apps allowed to dismiss pull request reviews.",
+          "items": {
+            "$ref": "#/definitions/repository-rule-params-actor"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "description": "Whether to restrict review dismissal to specific actors.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "repository-rule-params-required-reviewer-configuration": {
+      "description": "A reviewing team, and file patterns describing which files they must approve changes to.",
+      "properties": {
+        "file_patterns": {
+          "description": "Array of file patterns. Pull requests which change matching files must be approved by the specified team. File patterns use fnmatch syntax.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "minimum_approvals": {
+          "description": "Minimum number of approvals required from the specified team. If set to zero, the team will be added to the pull request but approval is optional.",
+          "type": "integer"
+        },
+        "reviewer": {
+          "$ref": "#/definitions/repository-rule-params-reviewer"
+        }
+      },
+      "required": [
+        "file_patterns",
+        "minimum_approvals",
+        "reviewer"
+      ],
+      "type": "object"
+    },
+    "repository-rule-params-reviewer": {
+      "description": "A required reviewing team",
+      "properties": {
+        "id": {
+          "description": "ID of the reviewer which must review changes to matching files.",
+          "type": "integer"
+        },
+        "type": {
+          "description": "The type of the reviewer",
+          "enum": [
+            "Team"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-params-status-check-configuration": {
+      "description": "Required status check",
+      "properties": {
+        "context": {
+          "description": "The status check context name that must be present on the commit.",
+          "type": "string"
+        },
+        "integration_id": {
+          "description": "The optional integration ID that this status check must originate from.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "context"
+      ],
+      "type": "object"
+    },
+    "repository-rule-params-workflow-file-reference": {
+      "description": "A workflow that must run for this rule to pass",
+      "properties": {
+        "path": {
+          "description": "The path to the workflow file",
+          "type": "string"
+        },
+        "ref": {
+          "description": "The ref (branch or tag) of the workflow file to use",
+          "type": "string"
+        },
+        "repository_id": {
+          "description": "The ID of the repository where the workflow is defined",
+          "type": "integer"
+        },
+        "sha": {
+          "description": "The commit SHA of the workflow file to use",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "repository_id"
+      ],
+      "type": "object"
+    },
+    "repository-rule-pull-request": {
+      "description": "Require all commits be made to a non-target branch and submitted via a pull request before they can be merged.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "allowed_merge_methods": {
+              "description": "Array of allowed merge methods. Allowed values include `merge`, `squash`, and `rebase`. At least one option must be enabled.",
+              "items": {
+                "enum": [
+                  "merge",
+                  "squash",
+                  "rebase"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "dismiss_stale_reviews_on_push": {
+              "description": "New, reviewable commits pushed will dismiss previous pull request review approvals.",
+              "type": "boolean"
+            },
+            "dismissal_restriction": {
+              "$ref": "#/definitions/repository-rule-params-dismissal-restriction"
+            },
+            "require_code_owner_review": {
+              "description": "Require an approving review in pull requests that modify files that have a designated code owner.",
+              "type": "boolean"
+            },
+            "require_extra_approval_for_unattributed_changes": {
+              "description": "When Copilot opens a pull request without a human collaborator, require one more approving review if a non-zero approval count is required.",
+              "type": "boolean"
+            },
+            "require_last_push_approval": {
+              "description": "Whether the most recent reviewable push must be approved by someone other than the person who pushed it.",
+              "type": "boolean"
+            },
+            "required_approving_review_count": {
+              "description": "The number of approving reviews that are required before a pull request can be merged.",
+              "maximum": 10,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "required_review_thread_resolution": {
+              "description": "All conversations on code must be resolved before a pull request can be merged.",
+              "type": "boolean"
+            },
+            "required_reviewers": {
+              "description": "A collection of reviewers and associated file patterns. Each reviewer has a list of file patterns which determine the files that reviewer is required to review.",
+              "items": {
+                "$ref": "#/definitions/repository-rule-params-required-reviewer-configuration"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "dismiss_stale_reviews_on_push",
+            "require_code_owner_review",
+            "require_last_push_approval",
+            "required_approving_review_count",
+            "required_review_thread_resolution"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "pull_request"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-required-deployments": {
+      "description": "Choose which environments must be successfully deployed to before refs can be pushed into a ref that matches this rule.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "required_deployment_environments": {
+              "description": "The environments that must be successfully deployed to before branches can be merged.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "required_deployment_environments"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "required_deployments"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-required-linear-history": {
+      "description": "Prevent merge commits from being pushed to matching refs.",
+      "properties": {
+        "type": {
+          "enum": [
+            "required_linear_history"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-required-signatures": {
+      "description": "Commits pushed to matching refs must have verified signatures.",
+      "properties": {
+        "type": {
+          "enum": [
+            "required_signatures"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-required-status-checks": {
+      "description": "Choose which status checks must pass before the ref is updated. When enabled, commits must first be pushed to another ref where the checks pass.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "do_not_enforce_on_create": {
+              "description": "Allow repositories and branches to be created if a check would otherwise prohibit it.",
+              "type": "boolean"
+            },
+            "required_status_checks": {
+              "description": "Status checks that are required.",
+              "items": {
+                "$ref": "#/definitions/repository-rule-params-status-check-configuration"
+              },
+              "type": "array"
+            },
+            "strict_required_status_checks_policy": {
+              "description": "Whether pull requests targeting a matching branch must be tested with the latest code. This setting will not take effect unless at least one status check is enabled.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "required_status_checks",
+            "strict_required_status_checks_policy"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "required_status_checks"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-ruleset-info": {
+      "description": "User-defined metadata to store domain-specific information limited to 8 keys with scalar values.",
+      "properties": {
+        "ruleset_id": {
+          "description": "The ID of the ruleset that includes this rule.",
+          "type": "integer"
+        },
+        "ruleset_source": {
+          "description": "The name of the source of the ruleset that includes this rule.",
+          "type": "string"
+        },
+        "ruleset_source_type": {
+          "description": "The type of source for the ruleset that includes this rule.",
+          "enum": [
+            "Repository",
+            "Organization"
+          ],
+          "type": "string"
+        }
+      }
+    },
+    "repository-rule-tag-name-pattern": {
+      "description": "Parameters to be used for the tag_name_pattern rule",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "name": {
+              "description": "How this rule appears when configuring it.",
+              "type": "string"
+            },
+            "negate": {
+              "description": "If true, the rule will fail if the pattern matches.",
+              "type": "boolean"
+            },
+            "operator": {
+              "description": "The operator to use for matching.",
+              "enum": [
+                "starts_with",
+                "ends_with",
+                "contains",
+                "regex"
+              ],
+              "type": "string"
+            },
+            "pattern": {
+              "description": "The pattern to match with.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operator",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "tag_name_pattern"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-update": {
+      "description": "Only allow users with bypass permission to update matching refs.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "update_allows_fetch_and_merge": {
+              "description": "Branch can pull changes from its upstream repository",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "update_allows_fetch_and_merge"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "update"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "repository-rule-workflows": {
+      "description": "Require all changes made to a targeted branch to pass the specified workflows before they can be merged.",
+      "properties": {
+        "parameters": {
+          "properties": {
+            "do_not_enforce_on_create": {
+              "description": "Allow repositories and branches to be created if a check would otherwise prohibit it.",
+              "type": "boolean"
+            },
+            "workflows": {
+              "description": "Workflows that must pass for this rule to pass.",
+              "items": {
+                "$ref": "#/definitions/repository-rule-params-workflow-file-reference"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "workflows"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "enum": [
+            "workflows"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
     "simple-user": {
       "description": "A GitHub user.",
       "properties": {
