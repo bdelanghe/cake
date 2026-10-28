@@ -1,0 +1,37 @@
+# cake's own history as a cake: everything after the prototype (64f5898), up to 1e05949, cut by
+# crate. CI ices it on every run (`cake ice --check`): the slices plus the fridge must rebuild
+# 1e05949's tree exactly and cake.lock beside this file must still match, so a change to cake
+# that moves a hunk, a tree or the lock format fails CI before it reaches a real wip.
+# Re-ice after an intended change: see .github/workflows/check.yml for the command.
+
+[meta]
+base = "64f5898"
+
+[[slice]]
+id = "self/jj-verbs"
+title = "jj-verbs: the one crate that links jj-lib, and the hunk query"
+take = ["crates/jj-verbs/**"]
+
+[[slice]]
+id = "self/cake-core"
+title = "cake-core: cut file, hunks, resolve, ice and lock, plan, records, shelf"
+take = ["crates/cake-core/**"]
+
+[[slice]]
+id = "self/cake-gh"
+title = "cake-gh: PR and Stack requests, fakehub"
+take = ["crates/cake-gh/**"]
+
+[[slice]]
+id = "self/cli"
+title = "the cake CLI moves into crates/cake"
+take = ["crates/cake/**", "src/**", "tests/**"]
+
+[[slice]]
+id = "self/workspace"
+title = "the workspace, its lockfile and README"
+take = ["Cargo.toml", "Cargo.lock", "README.md"]
+
+[fridge]
+why = "the old in-repo plan, deleted in the workspace move"
+take = ["cake/slice/pr.toml"]
