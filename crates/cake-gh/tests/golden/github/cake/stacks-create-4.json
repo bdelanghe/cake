@@ -1,0 +1,113 @@
+{
+  "id": 2739541,
+  "number": 4,
+  "node_id": "PRS_kwDOVVKFBc4AKc1V",
+  "url": "https://api.github.com/repos/bdelanghe/cake/stacks/4",
+  "base": {
+    "ref": "main"
+  },
+  "open": true,
+  "created_at": "2026-10-28T17:01:57Z",
+  "pull_requests": [
+    {
+      "url": "https://api.github.com/repos/bdelanghe/cake/pulls/2",
+      "id": 5054310817,
+      "number": 2,
+      "head": {
+        "ref": "gh/verified-shapes",
+        "sha": "94ff13d393803a38d3a6f81bcb28c41d6d72b43a",
+        "repo": {
+          "id": 1431471365,
+          "url": "https://api.github.com/repos/bdelanghe/cake",
+          "name": "cake"
+        }
+      },
+      "base": {
+        "ref": "main",
+        "sha": "8d3ca07e0cc49fba9fcd75389eaec628f5f634b5",
+        "repo": {
+          "id": 1431471365,
+          "url": "https://api.github.com/repos/bdelanghe/cake",
+          "name": "cake"
+        }
+      },
+      "node_id": "PR_kwDOVVKFBc8AAAABLUKpoQ",
+      "title": "cake-gh: GitHub shapes checked against the OpenAPI description and recorded responses",
+      "state": "open",
+      "merged_at": null,
+      "draft": false,
+      "html_url": "https://github.com/bdelanghe/cake/pull/2",
+      "user": {
+        "login": "bdelanghe",
+        "id": 1240090,
+        "node_id": "MDQ6VXNlcjEyNDAwOTA=",
+        "avatar_url": "https://avatars.githubusercontent.com/u/1240090?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/bdelanghe",
+        "html_url": "https://github.com/bdelanghe",
+        "followers_url": "https://api.github.com/users/bdelanghe/followers",
+        "following_url": "https://api.github.com/users/bdelanghe/following{/other_user}",
+        "gists_url": "https://api.github.com/users/bdelanghe/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/bdelanghe/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/bdelanghe/subscriptions",
+        "organizations_url": "https://api.github.com/users/bdelanghe/orgs",
+        "repos_url": "https://api.github.com/users/bdelanghe/repos",
+        "events_url": "https://api.github.com/users/bdelanghe/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/bdelanghe/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      }
+    },
+    {
+      "url": "https://api.github.com/repos/bdelanghe/cake/pulls/3",
+      "id": 5054463097,
+      "number": 3,
+      "head": {
+        "ref": "serve/update-in-place",
+        "sha": "71718e8648669378a3fba65273760aa13551bd18",
+        "repo": {
+          "id": 1431471365,
+          "url": "https://api.github.com/repos/bdelanghe/cake",
+          "name": "cake"
+        }
+      },
+      "base": {
+        "ref": "gh/verified-shapes",
+        "sha": "94ff13d393803a38d3a6f81bcb28c41d6d72b43a",
+        "repo": {
+          "id": 1431471365,
+          "url": "https://api.github.com/repos/bdelanghe/cake",
+          "name": "cake"
+        }
+      },
+      "node_id": "PR_kwDOVVKFBc8AAAABLUT8eQ",
+      "title": "cake serve pr --update: serve onto an existing stack in place, naming every difference",
+      "state": "open",
+      "merged_at": null,
+      "draft": false,
+      "html_url": "https://github.com/bdelanghe/cake/pull/3",
+      "user": {
+        "login": "bdelanghe",
+        "id": 1240090,
+        "node_id": "MDQ6VXNlcjEyNDAwOTA=",
+        "avatar_url": "https://avatars.githubusercontent.com/u/1240090?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/bdelanghe",
+        "html_url": "https://github.com/bdelanghe",
+        "followers_url": "https://api.github.com/users/bdelanghe/followers",
+        "following_url": "https://api.github.com/users/bdelanghe/following{/other_user}",
+        "gists_url": "https://api.github.com/users/bdelanghe/gists{/gist_id}",
+        "starred_url": "https://api.github.com/users/bdelanghe/starred{/owner}{/repo}",
+        "subscriptions_url": "https://api.github.com/users/bdelanghe/subscriptions",
+        "organizations_url": "https://api.github.com/users/bdelanghe/orgs",
+        "repos_url": "https://api.github.com/users/bdelanghe/repos",
+        "events_url": "https://api.github.com/users/bdelanghe/events{/privacy}",
+        "received_events_url": "https://api.github.com/users/bdelanghe/received_events",
+        "type": "User",
+        "user_view_type": "public",
+        "site_admin": false
+      }
+    }
+  ]
+}

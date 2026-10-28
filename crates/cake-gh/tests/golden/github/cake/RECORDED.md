@@ -1,0 +1,8 @@
+Recorded 2026-10-28 on bdelanghe/cake, by the requests beside each reply (`*.request.json`):
+
+    gh api -X POST repos/bdelanghe/cake/pulls --input pulls-create-2.request.json   > pulls-create-2.json   (PR #2)
+    gh api -X POST repos/bdelanghe/cake/pulls --input pulls-create-3.request.json   > pulls-create-3.json   (PR #3, on #2's branch)
+    gh api -X POST repos/bdelanghe/cake/stacks --input stacks-create-4.request.json > stacks-create-4.json  (201; the stack of #2 and #3)
+    gh api 'repos/bdelanghe/cake/stacks?pull_request=3'                             > stacks-pull_request-3.json
+
+They are the PRs that brought these goldens in; they cannot be re-recorded, only replaced by new ones.

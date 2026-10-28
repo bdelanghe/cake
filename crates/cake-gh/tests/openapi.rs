@@ -254,3 +254,75 @@ fn fakehub_answers_in_the_published_shapes() {
         (&json!("main"), &json!("B"))
     );
 }
+
+#[test]
+fn real_creates_on_bdelanghe_cake_conform_and_the_stack_takes_the_next_issue_number() {
+    let s = spec();
+    // the requests that were sent, checked against the description, and GitHub's replies
+    for (req, path) in [
+        ("pulls-create-2", "/repos/bdelanghe/cake/pulls"),
+        ("pulls-create-3", "/repos/bdelanghe/cake/pulls"),
+        ("stacks-create-4", "/repos/bdelanghe/cake/stacks"),
+    ] {
+        let r = Request {
+            method: "POST".into(),
+            path: path.into(),
+            body: golden(&format!("github/cake/{req}.request.json")),
+            slice: None,
+        };
+        conforms(&s, &r).unwrap_or_else(|e| panic!("{req}: {e}"));
+    }
+    let required = |schema: &Value| -> Vec<String> {
+        schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap().to_string())
+            .collect()
+    };
+    let p2 = golden("github/cake/pulls-create-2.json");
+    let p3 = golden("github/cake/pulls-create-3.json");
+    for (p, n, base) in [(&p2, 2, "main"), (&p3, 3, "gh/verified-shapes")] {
+        for r in required(&s["schemas"]["pull-request-minimal"]) {
+            assert!(p.get(&r).is_some(), "#{n}: {r} missing");
+        }
+        let pr = Pr::from_github(p).unwrap();
+        assert_eq!((pr.number, pr.base.as_str()), (n, base));
+    }
+    let st = golden("github/cake/stacks-create-4.json");
+    let created = &s["paths"]["/repos/{owner}/{repo}/stacks"]["post"]["responses"]["201"];
+    for r in required(created) {
+        assert!(st.get(&r).is_some(), "stack: {r} missing");
+    }
+    let stack = Stack::from_github(&st).unwrap();
+    assert_eq!(stack.pull_requests, [2, 3]);
+    assert_eq!(stack.number, 4, "after PRs #2 and #3, the stack is #4");
+    assert_eq!(st["base"]["ref"], "main", "the bottom PR's base");
+    let listed = golden("github/cake/stacks-pull_request-3.json");
+    assert_eq!(Stack::from_github(&listed[0]).unwrap(), stack);
+    // fakehub, sent the same requests after one earlier PR (#1, as on bdelanghe/cake), numbers
+    // them the same and answers the stack with every top-level field GitHub did
+    let mut f = Fake::default();
+    f.handle(
+        "POST",
+        "/repos/o/r/pulls",
+        json!({"head": "ci/ice-check-gate", "base": "main"}),
+    )
+    .unwrap();
+    for (req, n) in [("pulls-create-2", 2), ("pulls-create-3", 3)] {
+        let b = golden(&format!("github/cake/{req}.request.json"));
+        let (code, reply) = f.handle("POST", "/repos/o/r/pulls", b).unwrap();
+        assert_eq!((code, reply["number"].as_u64()), (201, Some(n)));
+    }
+    let (code, fake) = f
+        .handle(
+            "POST",
+            "/repos/o/r/stacks",
+            golden("github/cake/stacks-create-4.request.json"),
+        )
+        .unwrap();
+    assert_eq!((code, &fake["number"]), (201, &json!(4)));
+    for k in st.as_object().unwrap().keys() {
+        assert!(fake.get(k).is_some(), "fakehub's stack reply lacks {k}");
+    }
+}
