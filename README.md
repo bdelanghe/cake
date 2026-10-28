@@ -7,7 +7,8 @@ Cut a wip commit into ordered slices plus a fridge.
 
 - `cake slice`  patch + tree per slice (plan: cake/slice/pr.toml)
 - `cake ice`    slices + fridge rebuild wip exactly (every hunk once, tree identical): the cake is iced, or not iced; writes cake.lock
-- `cake ice --check`  read-only CI gate: writes nothing; fails unless iced and cake.lock matches
+- `cake ice --check`  read-only CI gate: writes nothing; fails unless iced and cake.lock matches. cake's own CI
+  (`.github/workflows/check.yml`) runs it over `cake/self`, cake's history after the prototype cut by crate
 - `cake crumbs` why a cake is not iced: the hunks nobody claimed
 - `cake fridge` what is held back and why (plan table `[fridge]`; `[box]` and `[hold]` still parse)
 - `cake list`   hunks with ids; select one with `path#id`
