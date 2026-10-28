@@ -196,7 +196,8 @@ fn why_sentence(prose: &str) -> Option<String> {
         let word = before.rsplit(' ').next().unwrap_or("");
         let abbrev = matches!(word, "e.g" | "i.e" | "vs" | "etc" | "cf");
         let next_upper = b.get(i + 2).is_some_and(|c| c.is_ascii_uppercase());
-        let balanced = before.matches('"').count() % 2 == 0 && before.matches('`').count() % 2 == 0;
+        let balanced = before.matches('"').count().is_multiple_of(2)
+            && before.matches('`').count().is_multiple_of(2);
         if !abbrev && next_upper && balanced {
             return Some(para[..=i].to_string());
         }
