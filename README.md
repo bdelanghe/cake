@@ -26,9 +26,11 @@ Every verb takes `--json` (one JSON value on stdout, same data as the text).
 Built: slice, ice (+ `--check`, cake.lock), crumbs, fridge, list, plan, show, move, `--json` on all of them,
 `serve pr` (dry run, and against fakehub), the `cake-gh` crate (typed PR/Stack requests, `Fake` state
 machine, loopback client), and `fakehub` (`cargo build -p cake-gh --features fake --bin fakehub`;
-binds 127.0.0.1 only; PR/Stack routes, `GET /user`, `GET .../stacks`; GraphQL answers "operation X is
-not implemented"). All GitHub request/response shapes are UNVERIFIED: they come from notes and gh-stack's
-endpoint names, not GitHub's OpenAPI description.
+binds 127.0.0.1 only; the PR and Stack routes, `GET /user`; GraphQL answers "operation X is not
+implemented"). The GitHub shapes are checked against GitHub's OpenAPI description (github/rest-api-description
+c66e298: PR create/update/list and the native Stack API: create, list, get, add, unstack) and against
+recorded real responses, in `crates/cake-gh/tests/golden` (`RECORD.sh` re-records them; nothing there is
+written by hand).
 
 Also built: the hunk query as a library, `jj_verbs::hunks` (hunk model and ids ported from jj-hunk, the query
 language, jj-hunk's JSON/YAML spec, `Jj::file_changes/select/list/tree_with` over jj-lib trees; see
