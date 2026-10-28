@@ -676,6 +676,116 @@ fn serve_pr_dry_run_prints_the_requests_and_sends_nothing() {
 }
 
 #[test]
+fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    // what is open: pr/1's PR, on a fakehub (its replies follow the published shapes)
+    let mut f = cake_gh::Fake::default();
+    f.handle(
+        "POST",
+        "/repos/o/r/pulls",
+        serde_json::json!({"head": "cake/pr/1", "base": "main", "title": "one", "body": ""}),
+    )
+    .unwrap();
+    let (_, open) = f
+        .handle(
+            "GET",
+            "/repos/o/r/pulls?state=open",
+            serde_json::Value::Null,
+        )
+        .unwrap();
+    std::fs::write(p.join("open.json"), open.to_string()).unwrap();
+    // origin/cake/pr/1 holds exactly pr/1's tree; origin/cake/pr/2 is missing
+    let lock = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(p)
+        .args(["ice", "--wip", "wip", "--plan", "plan.toml", "--json"])
+        .output()
+        .unwrap();
+    let lock: serde_json::Value = serde_json::from_slice(&lock.stdout).unwrap();
+    let tree = lock["steps"][0]["tree"].as_str().unwrap();
+    let c = Command::new("git")
+        .current_dir(p)
+        .args(["commit-tree", tree, "-m", "pr/1"])
+        .output()
+        .unwrap();
+    let c = String::from_utf8(c.stdout).unwrap();
+    git(
+        p,
+        &["update-ref", "refs/remotes/origin/cake/pr/1", c.trim()],
+    );
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(p)
+        .args([
+            "serve",
+            "pr",
+            "--wip",
+            "wip",
+            "--plan",
+            "plan.toml",
+            "--github-repo",
+            "o/r",
+            "--dry-run",
+            "--update",
+            "--open",
+            "open.json",
+            "--remote",
+            "origin",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let paths: Vec<&str> = v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["/repos/o/r/pulls", "/repos/o/r/stacks"], "{v}");
+    assert_eq!(v["requests"][0]["body"]["base"], "cake/pr/1");
+    assert_eq!(
+        v["requests"][1]["body"]["pull_requests"],
+        serde_json::json!([1, {"$pr": "pr/2"}]),
+        "the open PR keeps its number"
+    );
+    let fields: Vec<&str> = v["differences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, ["pr", "stack"]);
+    let states: Vec<&str> = v["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["same", "missing"]);
+    // --update with neither --open nor --github has nothing to compare against
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(p)
+        .args([
+            "serve",
+            "pr",
+            "--wip",
+            "wip",
+            "--plan",
+            "plan.toml",
+            "--github-repo",
+            "o/r",
+            "--dry-run",
+            "--update",
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--open"));
+}
+
+#[test]
 fn a_slice_based_on_the_trunk_is_valid_and_independent() {
     use cake_core::lock::ice;
     let d = repo();

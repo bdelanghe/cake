@@ -34,22 +34,37 @@ pub struct Request {
     pub slice: Option<String>,
 }
 
-/// The branch a slice's PR is opened from.
-pub fn head_of(slice_id: &str) -> String {
-    format!("cake/{slice_id}")
+/// The branch a slice's PR is opened from: the plan's `head_prefix` (default `cake/`), then its id.
+pub fn head_of(cut: &Cut, slice_id: &str) -> String {
+    format!(
+        "{}{slice_id}",
+        cut.meta.head_prefix.as_deref().unwrap_or("cake/")
+    )
 }
 
-/// The requests that serve the cake's slices as PRs on `repo` (`owner/name`): one PR per slice in
-/// order, each based on the PR below it (or the base branch), then one native Stack per chain of
-/// two or more. The fridge is never a PR. A slice whose `base` is the base branch starts its own
-/// chain.
-pub fn plan_pr(cut: &Cut, repo: &str) -> Result<Vec<Request>> {
+/// The PR one slice wants.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Want {
+    pub slice: String,
+    pub head: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+}
+
+/// What every slice wants, in order, and the chains (indexes into the wants, bottom to top): each
+/// slice is based on the PR below it (or the base branch); a slice whose `base` is the base branch
+/// starts its own chain. The fridge is never a PR.
+pub fn wants(cut: &Cut) -> Result<(Vec<Want>, Vec<Vec<usize>>)> {
     let trunk = cut.meta.base.clone().unwrap_or_else(|| "main".to_string());
-    let mut reqs = Vec::new();
-    let mut stacks: Vec<Vec<&str>> = Vec::new();
+    // the branch a PR on the base goes into: `[meta] trunk`, else the base itself
+    let branch = cut.meta.trunk.clone().unwrap_or_else(|| trunk.clone());
+    let mut out = Vec::new();
+    let mut chains: Vec<Vec<usize>> = Vec::new();
     for (i, s) in cut.slices.iter().enumerate() {
         let parent: Option<&str> = match s.base.as_deref() {
-            Some(b) if b == trunk || b == "main" => None,
+            Some(b) if b == trunk || b == branch || b == "main" => None,
             Some(b) => Some(b),
             None if i > 0 => Some(cut.slices[i - 1].id.as_str()),
             None => None,
@@ -59,43 +74,287 @@ pub fn plan_pr(cut: &Cut, repo: &str) -> Result<Vec<Request>> {
                 if !cut.slices[..i].iter().any(|x| x.id == p) {
                     bail!("{}: base {p} is not an earlier slice", s.id);
                 }
-                head_of(p)
+                head_of(cut, p)
             }
-            None => trunk.clone(),
+            None => branch.clone(),
         };
-        reqs.push(Request {
-            method: "POST".into(),
-            path: format!("/repos/{repo}/pulls"),
-            body: json!({
-                "title": s.title,
-                "body": s.body.clone().unwrap_or_default(),
-                "head": head_of(&s.id),
-                "base": base,
-            }),
-            slice: Some(s.id.clone()),
-        });
         match parent {
-            None => stacks.push(vec![s.id.as_str()]),
+            None => chains.push(vec![i]),
             Some(p) => {
-                let Some(chain) = stacks.iter_mut().find(|c| c.last() == Some(&p)) else {
+                let Some(chain) = chains
+                    .iter_mut()
+                    .find(|c| c.last().is_some_and(|&j| cut.slices[j].id == p))
+                else {
                     bail!(
                         "{}: stacks are linear; {p} already has a slice on top of it",
                         s.id
                     );
                 };
-                chain.push(s.id.as_str());
+                chain.push(i);
             }
         }
-    }
-    for chain in stacks.iter().filter(|c| c.len() >= 2) {
-        reqs.push(Request {
-            method: "POST".into(),
-            path: format!("/repos/{repo}/stacks"),
-            body: json!({ "pull_requests": chain.iter().map(|id| json!({"$pr": id})).collect::<Vec<_>>() }),
-            slice: None,
+        out.push(Want {
+            slice: s.id.clone(),
+            head: head_of(cut, &s.id),
+            base,
+            title: s.title.clone(),
+            body: s.body.clone().unwrap_or_default(),
+            draft: s.draft.unwrap_or(false),
         });
     }
+    Ok((out, chains))
+}
+
+fn create_pr(repo: &str, w: &Want) -> Request {
+    Request {
+        method: "POST".into(),
+        path: format!("/repos/{repo}/pulls"),
+        body: {
+            let mut b = json!({ "title": w.title, "body": w.body, "head": w.head, "base": w.base });
+            if w.draft {
+                b["draft"] = json!(true);
+            }
+            b
+        },
+        slice: Some(w.slice.clone()),
+    }
+}
+
+fn create_stack(repo: &str, items: Vec<Value>) -> Request {
+    Request {
+        method: "POST".into(),
+        path: format!("/repos/{repo}/stacks"),
+        body: json!({ "pull_requests": items }),
+        slice: None,
+    }
+}
+
+/// The requests that serve the cake's slices as new PRs on `repo` (`owner/name`): one PR per slice
+/// in order, then one native Stack per chain of two or more.
+pub fn plan_pr(cut: &Cut, repo: &str) -> Result<Vec<Request>> {
+    let (ws, chains) = wants(cut)?;
+    let mut reqs: Vec<Request> = ws.iter().map(|w| create_pr(repo, w)).collect();
+    for chain in chains.iter().filter(|c| c.len() >= 2) {
+        let items = chain
+            .iter()
+            .map(|&i| json!({ "$pr": ws[i].slice }))
+            .collect();
+        reqs.push(create_stack(repo, items));
+    }
     Ok(reqs)
+}
+
+/// One way GitHub differs from what the cake serves.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Difference {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    /// `pr` (no open PR), `base`, `title`, `body`, `draft`, `stack`, `unserved` (an open PR on a
+    /// slice's branch that no slice serves)
+    pub field: String,
+    pub github: Value,
+    pub cake: Value,
+}
+
+impl std::fmt::Display for Difference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let who = match (&self.pr, &self.slice) {
+            (Some(n), Some(s)) => format!("#{n} {s}"),
+            (None, Some(s)) => s.clone(),
+            (Some(n), None) => format!("#{n}"),
+            (None, None) => "stack".into(),
+        };
+        let show = |v: &Value| match v {
+            Value::String(s) if s.len() > 60 || s.contains('\n') => {
+                format!("({} chars)", s.chars().count())
+            }
+            Value::String(s) => s.clone(),
+            v => v.to_string(),
+        };
+        write!(
+            f,
+            "{who}: {}: github {} -> cake {}",
+            self.field,
+            show(&self.github),
+            show(&self.cake)
+        )
+    }
+}
+
+/// What serving onto an existing GitHub state takes: the requests, in order, and every difference
+/// they settle (or, for `draft`, only name: the REST API cannot change it).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Update {
+    pub requests: Vec<Request>,
+    pub differences: Vec<Difference>,
+}
+
+/// Serve the cake onto what is already open on `repo`: a slice whose head has an open PR keeps it
+/// (`PATCH` only the fields that differ: base, title, body); a slice without one gets a new PR.
+/// Each chain of two or more becomes a native Stack: kept when an existing stack already is the
+/// chain, extended with `add` when it is the chain's bottom, else unstacked and made again. `open`
+/// is the open PRs (`GET .../pulls?state=open`), `stacks` the repository's stacks.
+pub fn plan_update(cut: &Cut, repo: &str, open: &[Pr], stacks: &[Stack]) -> Result<Update> {
+    let (ws, chains) = wants(cut)?;
+    let mut reqs = Vec::new();
+    let mut diffs = Vec::new();
+    // slice -> its PR's number, when one is open
+    let mut number: Vec<Option<u64>> = Vec::new();
+    for w in &ws {
+        let Some(p) = open.iter().find(|p| p.head == w.head && p.state == "open") else {
+            diffs.push(Difference {
+                slice: Some(w.slice.clone()),
+                pr: None,
+                field: "pr".into(),
+                github: Value::Null,
+                cake: json!(format!("{} into {}", w.head, w.base)),
+            });
+            reqs.push(create_pr(repo, w));
+            number.push(None);
+            continue;
+        };
+        let mut patch = serde_json::Map::new();
+        // a footer an app appended to the body is GitHub's, not the cake's: compared without it,
+        // and kept when the body is patched
+        let (gh_body, footer) = app_footer(&p.body);
+        for (field, github, cake) in [
+            ("base", p.base.as_str(), w.base.as_str()),
+            ("title", &p.title, &w.title),
+            ("body", gh_body, &w.body),
+        ] {
+            if github.trim_end() != cake.trim_end() {
+                let sent = if field == "body" && !footer.is_empty() {
+                    format!("{}\n\n{footer}", cake.trim_end())
+                } else {
+                    cake.to_string()
+                };
+                patch.insert(field.into(), json!(sent));
+                diffs.push(Difference {
+                    slice: Some(w.slice.clone()),
+                    pr: Some(p.number),
+                    field: field.into(),
+                    github: json!(github),
+                    cake: json!(cake),
+                });
+            }
+        }
+        // named only: PATCH .../pulls/{n} has no draft field in the published description
+        if p.draft != w.draft {
+            diffs.push(Difference {
+                slice: Some(w.slice.clone()),
+                pr: Some(p.number),
+                field: "draft".into(),
+                github: json!(p.draft),
+                cake: json!(w.draft),
+            });
+        }
+        if !patch.is_empty() {
+            reqs.push(Request {
+                method: "PATCH".into(),
+                path: format!("/repos/{repo}/pulls/{}", p.number),
+                body: Value::Object(patch),
+                slice: Some(w.slice.clone()),
+            });
+        }
+        number.push(Some(p.number));
+    }
+    // an open PR stacked on a slice's branch that no slice serves (a slice dropped from the cake):
+    // named, never closed
+    for p in open.iter().filter(|p| p.state == "open") {
+        if !ws.iter().any(|w| w.head == p.head) && ws.iter().any(|w| w.head == p.base) {
+            diffs.push(Difference {
+                slice: None,
+                pr: Some(p.number),
+                field: "unserved".into(),
+                github: json!(format!("{} on {}", p.head, p.base)),
+                cake: Value::Null,
+            });
+        }
+    }
+    let item = |i: usize| match number[i] {
+        Some(n) => json!(n),
+        None => json!({ "$pr": ws[i].slice }),
+    };
+    for chain in chains.iter().filter(|c| c.len() >= 2) {
+        let want: Vec<Value> = chain.iter().map(|&i| item(i)).collect();
+        let known: Vec<u64> = chain.iter().filter_map(|&i| number[i]).collect();
+        let held = stacks
+            .iter()
+            .find(|s| s.pull_requests.iter().any(|n| known.contains(n)));
+        let Some(s) = held else {
+            diffs.push(Difference {
+                slice: None,
+                pr: None,
+                field: "stack".into(),
+                github: Value::Null,
+                cake: json!(want),
+            });
+            reqs.push(create_stack(repo, want));
+            continue;
+        };
+        let have: Vec<Value> = s.pull_requests.iter().map(|n| json!(n)).collect();
+        if have == want {
+            continue;
+        }
+        diffs.push(Difference {
+            slice: None,
+            pr: Some(s.number),
+            field: "stack".into(),
+            github: json!(have),
+            cake: json!(want),
+        });
+        if want.starts_with(&have) {
+            reqs.push(Request {
+                method: "POST".into(),
+                path: format!("/repos/{repo}/stacks/{}/add", s.number),
+                body: json!({ "pull_requests": want[have.len()..] }),
+                slice: None,
+            });
+        } else {
+            reqs.push(Request {
+                method: "POST".into(),
+                path: format!("/repos/{repo}/stacks/{}/unstack", s.number),
+                body: Value::Null,
+                slice: None,
+            });
+            reqs.push(create_stack(repo, want));
+        }
+    }
+    Ok(Update {
+        requests: reqs,
+        differences: diffs,
+    })
+}
+
+/// `body` split before a footer an app appended: the last `<!-- NAME:footer -->` whose
+/// `<!-- /NAME:footer -->` closes the body (on toolpath, codesmith's; golden
+/// `github/toolpath/pulls-head-pr-01-convo-breakdowns.json`). No footer: (`body`, "").
+pub fn app_footer(body: &str) -> (&str, &str) {
+    let end = body.trim_end();
+    let Some(close) = end.rfind("<!-- /") else {
+        return (body, "");
+    };
+    let Some(name) = end[close + 6..]
+        .strip_suffix(":footer -->")
+        .filter(|n| !n.is_empty() && !n.contains(char::is_whitespace))
+    else {
+        return (body, "");
+    };
+    match end.rfind(&format!("<!-- {name}:footer -->")) {
+        Some(open) => (&body[..open], &body[open..]),
+        None => (body, ""),
+    }
+}
+
+/// A JSON array of GitHub objects, or an array of such arrays (one recorded reply per lookup,
+/// joined): flattened, in order.
+pub fn flatten(v: &Value) -> Vec<&Value> {
+    match v {
+        Value::Array(a) => a.iter().flat_map(flatten).collect(),
+        v => vec![v],
+    }
 }
 
 /// Replace every `{"$pr": slice id}` in a stack body with the PR number made for that slice.

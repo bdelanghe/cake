@@ -20,6 +20,14 @@ Every verb takes `--json` (one JSON value on stdout, same data as the text).
 
 - `cake serve pr --github-repo o/r --dry-run`  print the GitHub requests (one PR per slice, one native Stack per chain); sends nothing. Only an iced cake is served.
 - `cake serve pr --github-repo o/r --github http://127.0.0.1:PORT`  send them to a local fakehub (loopback http only; no token, no TLS).
+- `cake serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R]`  serve onto what is already
+  open (recorded `GET .../pulls?state=open` and `GET .../stacks` replies, or the fakehub): a slice whose branch has an
+  open PR keeps it and gets a `PATCH` for each of base, title, body that differs (an app's footer on the body is
+  kept); a missing one is created; the Stack is kept, extended with `add`, or unstacked and made again. Every
+  difference is named (also `draft`, which REST cannot change, and an open PR on a slice's branch no slice serves).
+  `--remote R` compares each slice's tree with `R/<branch>`: same, differs, missing.
+- `cake plan --from-pr-records <dir> --linear`  as `pr/cut.sh` cuts: each record on the one before; the record is
+  the body and the PR a draft, as `pr/open.sh` opens it; the ids are the branch names (`head_prefix = ""`).
 
 ## Built / not built
 
