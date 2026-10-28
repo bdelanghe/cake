@@ -183,15 +183,25 @@ fn why_sentence(prose: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let para = para.trim();
+    // a list item reads as a sentence without its marker
+    let para = para.trim().trim_start_matches("- ").trim();
     if para.is_empty() {
         return None;
     }
-    // up to the first ". " (a sentence end), else the whole paragraph
-    Some(match para.find(". ") {
-        Some(i) => para[..=i].to_string(),
-        None => para.to_string(),
-    })
+    // up to the first sentence end: ". " before a capital, not after an abbreviation (e.g., i.e.)
+    // and not inside quotes or backticks; else the whole paragraph
+    let b = para.as_bytes();
+    for (i, _) in para.match_indices(". ") {
+        let before = &para[..i];
+        let word = before.rsplit(' ').next().unwrap_or("");
+        let abbrev = matches!(word, "e.g" | "i.e" | "vs" | "etc" | "cf");
+        let next_upper = b.get(i + 2).is_some_and(|c| c.is_ascii_uppercase());
+        let balanced = before.matches('"').count() % 2 == 0 && before.matches('`').count() % 2 == 0;
+        if !abbrev && next_upper && balanced {
+            return Some(para[..=i].to_string());
+        }
+    }
+    Some(para.to_string())
 }
 
 /// The pins (`--pins`, default `cake.pins`).
