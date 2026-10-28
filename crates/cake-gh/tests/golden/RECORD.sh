@@ -4,7 +4,7 @@
 #   RECORD.sh openapi <path to api.github.com.json at a pinned commit of github/rest-api-description>
 #   RECORD.sh toolpath     GETs only (empathic/toolpath is public; nothing is sent to it)
 # The bdelanghe/cake responses under github/cake/ were recorded once, by hand, when the PRs and
-# the stack they describe were made (the command is in each file's sibling .cmd).
+# the stack they describe were made (github/cake/RECORDED.md has the commands).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 case "${1:-}" in
