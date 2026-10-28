@@ -29,7 +29,8 @@ pub struct Record {
     pub title: String,
     /// `Base:` from the Status line, verbatim up to the next ` · `
     pub base: Option<String>,
-    /// the record's markdown after the title (the PR body)
+    /// the PR body: the whole record, title line included, as `pr/open.sh` sends it
+    /// (`gh pr create --draft --body-file`)
     pub body: String,
     /// the Paths block, one jj fileset pattern per line
     pub paths: Vec<String>,
@@ -66,10 +67,7 @@ pub fn parse_record(stem: &str, text: &str) -> Record {
         .trim_start_matches('#')
         .trim()
         .to_string();
-    let body = text
-        .split_once('\n')
-        .map(|(_, b)| b.trim_start_matches('\n').to_string())
-        .unwrap_or_default();
+    let body = text.to_string();
     let base = text
         .lines()
         .find(|l| l.starts_with("Status:"))
@@ -152,7 +150,16 @@ fn q(s: &str) -> String {
 }
 
 /// The cut file for `records` over the diff `units`, with `hold` (HOLD.md's Paths) as the fridge.
-pub fn plan(records: &[Record], hold: &[String], units: &[Unit], base: &str) -> (String, Report) {
+/// `linear`: every record stacks on the one before, as `pr/cut.sh` cuts them (`jj split` keeps the
+/// rest on top), and the `Base:` lines stay in the bodies only; otherwise a `Base:` naming `main`
+/// or an earlier record becomes the slice's base.
+pub fn plan(
+    records: &[Record],
+    hold: &[String],
+    units: &[Unit],
+    base: &str,
+    linear: bool,
+) -> (String, Report) {
     let mut paths: Vec<&str> = units.iter().map(|u| u.path.as_str()).collect();
     paths.dedup();
     let mut rep = Report::default();
@@ -172,6 +179,7 @@ pub fn plan(records: &[Record], hold: &[String], units: &[Unit], base: &str) -> 
             }
         }
         let b = match r.base.as_deref() {
+            _ if linear => None,
             Some("main") => Some("main".to_string()),
             Some(b) if owners.iter().any(|o| o.id == b) => Some(b.to_string()),
             Some(b) => {
@@ -241,15 +249,19 @@ pub fn plan(records: &[Record], hold: &[String], units: &[Unit], base: &str) -> 
     let mut out = format!(
         "# drafted by `cake plan --from-pr-records`: one slice per record with a Paths block, in file order;\n\
          # HOLD.md is the fridge; a file several records name stays with the earliest (jj split order)\n\
-         [meta]\nbase = {}\n",
+         # the ids are the branch names pr/cut.sh makes; PRs on the base go into main\n\
+         [meta]\nbase = {}\ntrunk = \"main\"\nhead_prefix = \"\"\n",
         q(base)
     );
+    if linear {
+        out += "# linear: each slice stacks on the one before (pr/cut.sh order); the Base: lines are in the bodies\n";
+    }
     for (i, r) in cut.iter().enumerate() {
         out += &format!("\n[[slice]]\nid = {}\ntitle = {}\n", q(&r.id), q(&r.title));
         if let Some(b) = &bases[i] {
             out += &format!("base = {}\n", q(b));
         }
-        out += &format!("body = {}\n", q(&r.body));
+        out += &format!("body = {}\ndraft = true\n", q(&r.body));
         out += &format!("take = [\n{}]\n", list(&owners[i].take));
     }
     out += "\n[fridge]\nwhy = \"HOLD.md: not in any PR\"\n";

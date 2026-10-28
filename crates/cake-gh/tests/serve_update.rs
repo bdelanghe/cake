@@ -1,0 +1,222 @@
+//! `serve pr --update`: serving a cake onto what GitHub already has open. The open state is the
+//! recorded toolpath stack (#359..#370) or a fakehub.
+
+mod common;
+
+use cake_core::cut::Cut;
+use cake_gh::{Fake, Pr, Stack, app_footer, plan_pr, plan_update, substitute};
+use common::{conforms, spec, toolpath_open_stack};
+use serde_json::{Value, json};
+
+/// A cut whose slices are the open stack's PRs, in order, each on the one before, with the titles
+/// and bodies GitHub holds: what `plan --from-pr-records --linear` drafts when the records match.
+fn cut_of(prs: &[Pr], extra: &str) -> Cut {
+    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let mut t = "[meta]\nbase = \"77dc16a\"\ntrunk = \"main\"\nhead_prefix = \"\"\n".to_string();
+    for p in prs {
+        t += &format!(
+            "[[slice]]\nid = {}\ntitle = {}\nbody = {}\ntake = [{}]\n",
+            q(&p.head),
+            q(&p.title),
+            q(app_footer(&p.body).0),
+            q(&format!("{}/**", p.head))
+        );
+    }
+    t += extra;
+    t += "[fridge]\ntake = []\n";
+    Cut::parse(&t).unwrap()
+}
+
+#[test]
+fn the_open_toolpath_stack_served_onto_itself_changes_no_pr_and_makes_the_native_stack() {
+    let prs = toolpath_open_stack();
+    let u = plan_update(&cut_of(&prs, ""), "empathic/toolpath", &prs, &[]).unwrap();
+    // every branch, base, title and body already matches: no PR is created or patched
+    assert!(
+        u.requests.iter().all(|r| r.path.ends_with("/stacks")),
+        "{:#?}",
+        u.requests
+    );
+    // #359..#370 is base-chained but not a native stack (golden stacks-pull_request-359.json)
+    assert_eq!(u.requests.len(), 1);
+    assert_eq!(
+        u.requests[0].body["pull_requests"],
+        json!((359..=370).collect::<Vec<u64>>())
+    );
+    let fields: Vec<&str> = u.differences.iter().map(|d| d.field.as_str()).collect();
+    assert_eq!(fields.iter().filter(|f| **f == "draft").count(), 11);
+    assert_eq!(fields.iter().filter(|f| **f == "stack").count(), 1);
+    assert_eq!(fields.len(), 12, "{:#?}", u.differences);
+    for r in &u.requests {
+        conforms(&spec(), r).unwrap();
+    }
+}
+
+#[test]
+fn a_slice_dropped_from_the_middle_retargets_the_next_pr_and_names_the_dropped_one() {
+    let prs = toolpath_open_stack();
+    // without pr/06-resume-fixes (#361): pr/07 (#362) now sits on pr/02
+    let kept: Vec<Pr> = prs
+        .iter()
+        .filter(|p| p.head != "pr/06-resume-fixes")
+        .cloned()
+        .collect();
+    let u = plan_update(&cut_of(&kept, ""), "empathic/toolpath", &prs, &[]).unwrap();
+    let patch: Vec<_> = u.requests.iter().filter(|r| r.method == "PATCH").collect();
+    assert_eq!(patch.len(), 1);
+    assert_eq!(patch[0].path, "/repos/empathic/toolpath/pulls/362");
+    assert_eq!(patch[0].body, json!({"base": "pr/02-goldens-core"}));
+    let unserved: Vec<_> = u
+        .differences
+        .iter()
+        .filter(|d| d.field == "unserved")
+        .collect();
+    assert_eq!(unserved.len(), 1);
+    assert_eq!(unserved[0].pr, Some(361));
+    assert!(
+        u.differences
+            .iter()
+            .any(|d| d.field == "base" && d.pr == Some(362)),
+        "{:#?}",
+        u.differences
+    );
+    for r in &u.requests {
+        conforms(&spec(), r).unwrap();
+    }
+}
+
+#[test]
+fn a_new_slice_on_top_is_a_new_pr_on_the_top_branch_and_joins_the_stack() {
+    let prs = toolpath_open_stack();
+    let top =
+        "[[slice]]\nid = \"pr/118-ci-hardening\"\ntitle = \"ci: hardening\"\ntake = [\"x\"]\n";
+    let u = plan_update(&cut_of(&prs, top), "empathic/toolpath", &prs, &[]).unwrap();
+    let create = u
+        .requests
+        .iter()
+        .find(|r| r.path.ends_with("/pulls"))
+        .unwrap();
+    assert_eq!(create.body["head"], "pr/118-ci-hardening");
+    assert_eq!(create.body["base"], "pr/15-no-secrets");
+    let stack = u.requests.last().unwrap();
+    assert_eq!(
+        stack.body["pull_requests"].as_array().unwrap().last(),
+        Some(&json!({"$pr": "pr/118-ci-hardening"}))
+    );
+    let mut sent = stack.clone();
+    substitute(&mut sent.body, &[("pr/118-ci-hardening".into(), 371)]).unwrap();
+    conforms(&spec(), &sent).unwrap();
+}
+
+#[test]
+fn a_title_or_body_that_drifted_is_patched_in_place() {
+    let prs = toolpath_open_stack();
+    let mut want = prs.clone();
+    want[0].title = "fix(convo): breakdowns survive extraction".into();
+    let u = plan_update(&cut_of(&want, ""), "empathic/toolpath", &prs, &[]).unwrap();
+    let patch = u.requests.iter().find(|r| r.method == "PATCH").unwrap();
+    assert_eq!(patch.path, "/repos/empathic/toolpath/pulls/359");
+    assert_eq!(
+        patch.body,
+        json!({"title": "fix(convo): breakdowns survive extraction"})
+    );
+    conforms(&spec(), patch).unwrap();
+}
+
+/// Serve a cut on a fakehub, then read back what is open, the way `--update` does.
+fn state(f: &mut Fake) -> (Vec<Pr>, Vec<Stack>) {
+    let (_, open) = f
+        .handle("GET", "/repos/o/r/pulls?state=open", Value::Null)
+        .unwrap();
+    let (_, stacks) = f.handle("GET", "/repos/o/r/stacks", Value::Null).unwrap();
+    (
+        open.as_array()
+            .unwrap()
+            .iter()
+            .map(|v| Pr::from_github(v).unwrap())
+            .collect(),
+        stacks
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| Stack::from_github(v).unwrap())
+            .collect(),
+    )
+}
+
+fn chain(ids: &[&str]) -> Cut {
+    let mut t = "[meta]\nbase='main'\n".to_string();
+    for id in ids {
+        t += &format!("[[slice]]\nid='{id}'\ntitle='{id}'\ntake=['{id}']\n");
+    }
+    Cut::parse(&(t + "[fridge]\ntake=[]\n")).unwrap()
+}
+
+#[test]
+fn on_fakehub_a_served_cake_is_unchanged_and_a_grown_one_extends_its_stack() {
+    let mut f = Fake::default();
+    f.run(&plan_pr(&chain(&["a", "b"]), "o/r").unwrap())
+        .unwrap();
+    let (open, stacks) = state(&mut f);
+    let same = plan_update(&chain(&["a", "b"]), "o/r", &open, &stacks).unwrap();
+    assert!(
+        same.requests.is_empty() && same.differences.is_empty(),
+        "{same:#?}"
+    );
+
+    let grown = plan_update(&chain(&["a", "b", "c"]), "o/r", &open, &stacks).unwrap();
+    let paths: Vec<&str> = grown.requests.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["/repos/o/r/pulls", "/repos/o/r/stacks/3/add"]);
+    f.run(&grown.requests).unwrap();
+    assert_eq!(f.stacks()[0].pull_requests, [1, 2, 4]);
+    let (open, stacks) = state(&mut f);
+    let again = plan_update(&chain(&["a", "b", "c"]), "o/r", &open, &stacks).unwrap();
+    assert!(again.requests.is_empty(), "{again:#?}");
+}
+
+#[test]
+fn on_fakehub_a_reordered_cake_retargets_and_remakes_its_stack() {
+    let mut f = Fake::default();
+    f.run(&plan_pr(&chain(&["a", "b", "c"]), "o/r").unwrap())
+        .unwrap();
+    let (open, stacks) = state(&mut f);
+    // c moves below b
+    let u = plan_update(&chain(&["a", "c", "b"]), "o/r", &open, &stacks).unwrap();
+    let sent: Vec<(&str, &str)> = u
+        .requests
+        .iter()
+        .map(|r| (r.method.as_str(), r.path.as_str()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("PATCH", "/repos/o/r/pulls/3"),
+            ("PATCH", "/repos/o/r/pulls/2"),
+            ("POST", "/repos/o/r/stacks/4/unstack"),
+            ("POST", "/repos/o/r/stacks"),
+        ]
+    );
+    f.run(&u.requests).unwrap();
+    assert_eq!(f.stacks().len(), 1);
+    assert_eq!(f.stacks()[0].pull_requests, [1, 3, 2]);
+}
+
+#[test]
+fn an_app_footer_is_githubs_not_the_cakes_and_survives_a_body_patch() {
+    let prs = toolpath_open_stack();
+    let (body, footer) = app_footer(&prs[0].body);
+    assert!(footer.starts_with("<!-- codesmith:footer -->"), "{footer}");
+    assert!(footer.trim_end().ends_with("<!-- /codesmith:footer -->"));
+    assert!(body.starts_with("# fix(convo): per-turn token breakdowns"));
+    assert_eq!(app_footer("no footer"), ("no footer", ""));
+    let mut want = prs.clone();
+    want[0].body = "a new body".into();
+    let u = plan_update(&cut_of(&want, ""), "empathic/toolpath", &prs, &[]).unwrap();
+    let patch = u.requests.iter().find(|r| r.method == "PATCH").unwrap();
+    let sent = patch.body["body"].as_str().unwrap();
+    assert!(
+        sent.starts_with("a new body\n\n<!-- codesmith:footer -->"),
+        "{sent}"
+    );
+    assert_eq!(app_footer(sent).1, footer);
+}
