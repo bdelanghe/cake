@@ -37,6 +37,11 @@ Every verb takes `--json` (one JSON value on stdout, same data as the text).
 - `cake plan --from-pr-records <dir> --linear`  as `pr/cut.sh` cuts: each record on the one before; title, paths,
   `draft = true` (as `pr/open.sh` opens) and the record's `## Proves` items move into the plan; the record's text is
   not the body. The ids are the branch names (`head_prefix = ""`).
+- `[fridge] never = [...]`  what no slice may serve (selectors as in `take`, plus `path~text`: the hunks of `path`
+  whose changed lines contain `text`). It is the fridge's; a slice that claims it is a problem, so `ice` and
+  `ice --check` fail. `plan --from-pr-records` writes `pr/**`, `.qual`, `**/.qual`, `CLAUDE.md~qualifier` (or
+  `--never SEL`, repeated) and narrows a record's selectors around them (exact paths, or hunk ids for a file that is
+  only partly never served).
 
 ## Built / not built
 

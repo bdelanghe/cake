@@ -27,6 +27,13 @@ pub enum Problem {
     BadBase { slice: String, base: String },
     /// A `path#id` selector names a hunk the diff does not have.
     VanishedHunk { owner: String, selector: String },
+    /// A slice claims what `[fridge] never` says no slice may serve.
+    NeverServed {
+        slice: String,
+        path: String,
+        id: String,
+        never: String,
+    },
 }
 
 impl std::fmt::Display for Problem {
@@ -45,6 +52,15 @@ impl std::fmt::Display for Problem {
                     "{owner}: hunk selector {selector} matches nothing in the diff"
                 )
             }
+            Problem::NeverServed {
+                slice,
+                path,
+                id,
+                never,
+            } => write!(
+                f,
+                "{slice}: carries {path}#{id}, which no slice may serve ([fridge] never: {never})"
+            ),
         }
     }
 }
@@ -69,7 +85,17 @@ pub fn glob(pattern: &str, path: &str) -> bool {
     go(pattern.as_bytes(), path.as_bytes())
 }
 
+/// Whether `selector` claims `u`, and how strongly. `path#id` is one hunk; `path~text` is every hunk
+/// of `path` whose changed lines contain `text`; a path is the file; a pattern with `*` a glob.
 fn claim(selector: &str, u: &Unit) -> Option<Strength> {
+    if let Some((p, text)) = selector.split_once('~') {
+        let changed = u
+            .body
+            .lines()
+            .filter(|l| l.starts_with('+') || l.starts_with('-'))
+            .any(|l| l.contains(text));
+        return (p == u.path && changed).then_some(Strength::Hunk);
+    }
     if let Some((p, id)) = selector.split_once('#') {
         return (p == u.path && id == u.id).then_some(Strength::Hunk);
     }
@@ -80,6 +106,11 @@ fn claim(selector: &str, u: &Unit) -> Option<Strength> {
     } else {
         None
     }
+}
+
+/// Whether `selector` claims `u` at all.
+pub fn claims(selector: &str, u: &Unit) -> bool {
+    claim(selector, u).is_some()
 }
 
 /// owner name -> the units it owns, or every problem found.
@@ -118,6 +149,21 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<BTreeMap<String, Vec<usize>>
     }
     let mut out: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, u) in units.iter().enumerate() {
+        // never served: the fridge's, whoever else names it; a slice that does is a problem
+        if let Some(never) = cut.fridge.never.iter().find(|n| claim(n, u).is_some()) {
+            for (owner, takes) in owners.iter().filter(|(o, _)| *o != "fridge") {
+                if takes.iter().any(|t| claim(t, u).is_some()) {
+                    problems.push(Problem::NeverServed {
+                        slice: owner.to_string(),
+                        path: u.path.clone(),
+                        id: u.id.clone(),
+                        never: never.clone(),
+                    });
+                }
+            }
+            out.entry("fridge".to_string()).or_default().push(i);
+            continue;
+        }
         let mut best: Option<Strength> = None;
         let mut who: Vec<&str> = Vec::new();
         for (owner, takes) in &owners {

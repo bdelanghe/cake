@@ -38,7 +38,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   fridge  list the hunks held back in the fridge with the plan's reason
   list    every hunk with its id
   plan    draft a cut file from the wip: one slice per top-level directory, iced as written
-  plan --from-pr-records <dir> [--linear]   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
+  plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain
   serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R] [--bodies]   onto what is already open: keep each slice's open PR (PATCH what differs), name every difference; --remote compares each slice's tree with R/<branch>; titles and bodies are derived from the commits and the cut
   show    the whole cake: every owner with its hunks, and whether it is iced
@@ -479,7 +479,20 @@ fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("--from-pr-records takes a directory"))?;
                 let (recs, hold) = cake_core::records::read_dir(std::path::Path::new(dir))?;
                 let linear = args.iter().any(|a| a == "--linear");
-                let (text, rep) = cake_core::records::plan(&recs, &hold, &us, &base, linear);
+                // --never <selector> (repeatable) replaces the default never-served list
+                let mut never: Vec<String> = args
+                    .windows(2)
+                    .filter(|w| w[0] == "--never")
+                    .map(|w| w[1].clone())
+                    .collect();
+                if never.is_empty() {
+                    never = cake_core::records::NEVER
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                }
+                let (text, rep) =
+                    cake_core::records::plan(&recs, &hold, &us, &base, linear, &never);
                 if as_json {
                     show(json!({ "plan": text, "report": rep }));
                 } else {

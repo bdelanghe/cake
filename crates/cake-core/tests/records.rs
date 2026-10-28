@@ -1,7 +1,7 @@
 use cake_core::cut::Cut;
 use cake_core::diff::Unit;
 use cake_core::records::{fileset_to_take, parse_record, paths_block, plan};
-use cake_core::resolve::resolve;
+use cake_core::resolve::{Problem, resolve};
 
 fn unit(path: &str) -> Unit {
     Unit {
@@ -70,6 +70,7 @@ fn a_shared_file_stays_with_the_earliest_record_and_leftovers_go_to_the_fridge()
         &units,
         "origin/main",
         false,
+        &[],
     );
     assert_eq!(rep.slices, ["pr/01-a", "pr/02-b"]);
     assert_eq!(rep.not_cut, ["pr/03-c"]);
@@ -98,7 +99,7 @@ fn linear_stacks_every_record_on_the_one_before_as_cut_sh_does() {
         rec("02-b", "main", "b.rs"),
         rec("03-c", "pr/01-a", "c.rs"),
     ];
-    let (text, rep) = plan(&recs, &[], &units, "77dc16a", true);
+    let (text, rep) = plan(&recs, &[], &units, "77dc16a", true, &[]);
     let cut = Cut::parse(&text).unwrap();
     assert!(cut.slices.iter().all(|s| s.base.is_none()), "{text}");
     assert!(rep.base_unresolved.is_empty());
@@ -109,7 +110,7 @@ fn linear_stacks_every_record_on_the_one_before_as_cut_sh_does() {
     assert_eq!(cut.meta.head_prefix.as_deref(), Some(""));
     assert_eq!(cut.meta.trunk.as_deref(), Some("main"));
     // without linear the Base: lines decide
-    let (text, _) = plan(&recs, &[], &units, "77dc16a", false);
+    let (text, _) = plan(&recs, &[], &units, "77dc16a", false, &[]);
     let cut = Cut::parse(&text).unwrap();
     assert_eq!(cut.slices[1].base.as_deref(), Some("main"));
     assert_eq!(cut.slices[2].base.as_deref(), Some("pr/01-a"));
@@ -129,10 +130,80 @@ fn a_records_proves_list_moves_into_the_plan() {
             "a second claim"
         ]
     );
-    let (text, _) = plan(&[r], &[], &units, "main", true);
+    let (text, _) = plan(&[r], &[], &units, "main", true, &[]);
     assert_eq!(
         Cut::parse(&text).unwrap().slices[0].proves.len(),
         2,
         "{text}"
+    );
+}
+
+fn hunk(path: &str, id: &str, body: &str) -> Unit {
+    Unit {
+        path: path.into(),
+        id: id.into(),
+        header: String::new(),
+        body: body.into(),
+        whole_file: false,
+    }
+}
+
+#[test]
+fn what_is_never_served_stays_in_the_fridge_even_when_a_record_names_it() {
+    let units = [
+        unit("crates/a/lib.rs"),
+        unit("pr/00-a.md"),
+        unit("pr/patches/00-a.patch"),
+        unit("crates/a/.qual"),
+        hunk(
+            "CLAUDE.md",
+            "aaaaaaaaaaaa",
+            "@@ -1 +1 @@\n+cargo is on the PATH\n",
+        ),
+        hunk(
+            "CLAUDE.md",
+            "bbbbbbbbbbbb",
+            "@@ -9 +9 @@\n+If qualifier might be relevant, run `qualifier agents` first.\n",
+        ),
+    ];
+    // the record names its own record and patch, the crate (with its .qual) and CLAUDE.md
+    let r = parse_record(
+        "00-a",
+        "# a\n\nStatus: draft · Base: main\n\nPaths (x):\n```\ncrates/a\npr/00-a.md\npr/patches/00-a.patch\nCLAUDE.md\n```\n",
+    );
+    let never: Vec<String> = cake_core::records::NEVER
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (text, _) = plan(&[r], &[], &units, "main", true, &never);
+    let cut = Cut::parse(&text).unwrap();
+    assert_eq!(cut.fridge.never, never);
+    assert_eq!(
+        cut.slices[0].take,
+        ["crates/a/lib.rs", "CLAUDE.md#aaaaaaaaaaaa"],
+        "{text}"
+    );
+    let owned = resolve(&units, &cut).expect("iced as drafted");
+    assert_eq!(owned["pr/00-a"], [0, 4]);
+    assert_eq!(owned["fridge"], [1, 2, 3, 5]);
+    // a slice that takes what is never served is a problem: ice, and so ice --check, fails
+    let mut bad = cut.clone();
+    bad.slices[0].take = vec!["crates/a/**".into(), "CLAUDE.md".into(), "pr/**".into()];
+    let probs = resolve(&units, &bad).unwrap_err();
+    let carried: Vec<String> = probs
+        .iter()
+        .filter_map(|p| match p {
+            Problem::NeverServed { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        carried,
+        [
+            "pr/00-a.md",
+            "pr/patches/00-a.patch",
+            "crates/a/.qual",
+            "CLAUDE.md"
+        ]
     );
 }
