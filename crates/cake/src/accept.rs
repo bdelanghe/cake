@@ -105,13 +105,25 @@ pub struct SliceRecord {
     pub checks: Vec<cake_gh::land::Run>,
 }
 
+/// One line of `land-audit.jsonl` per merge call (`cake land --apply`), landed or not: Pace reads
+/// stacks that needed more than one merge, refusals and their reasons, and signature → merge time.
 #[derive(Debug, Clone, Serialize)]
 pub struct Record {
     pub at: String,
     pub repo: String,
-    pub plan_sha256: String,
-    pub accepted_failed: String,
-    pub approval: Approval,
+    /// the native Stack the landing PR is in, if any
+    pub stack: Option<u64>,
+    /// this merge call's place in the run (1 = the first; a run past a failed check merges one
+    /// PR at a time from the bottom)
+    pub merge_index: usize,
+    /// `merged`, `failed` or `refused` (with `reason`), or null on a dry run
+    pub status: Option<String>,
+    pub reason: Option<String>,
+    /// the landing PR's `merged_at`, read back after the merge (GitHub's clock)
+    pub merged_at: Option<String>,
+    pub plan_sha256: Option<String>,
+    pub accepted_failed: Option<String>,
+    pub approval: Option<Approval>,
     pub slices: Vec<SliceRecord>,
     pub landing_pr: Option<u64>,
     pub applied: bool,
@@ -122,18 +134,27 @@ pub struct Record {
 impl Record {
     /// The record as markdown (the PR comment, the printed text).
     pub fn markdown(&self) -> String {
+        let (Some(accepted), Some(approval), Some(plan)) =
+            (&self.accepted_failed, &self.approval, &self.plan_sha256)
+        else {
+            return format!(
+                "cake land: #{} in {}",
+                self.landing_pr.unwrap_or(0),
+                self.repo
+            );
+        };
         let mut s = format!(
             "**cake land: landing past a failed `{}`, on Bobby's signed approval**\n\n\
              - repo: `{}`\n- plan sha256 (as approved, before pins): `{}`\n\
              - approval: chitin `{}` from `{}`, verified by `{}`, at {}\n  > {}\n\n",
-            self.accepted_failed,
+            accepted,
             self.repo,
-            self.plan_sha256,
-            self.approval.msg_id,
-            self.approval.from,
-            self.approval.verified,
-            self.approval.ts,
-            self.approval.text.replace('\n', "\n  > ")
+            plan,
+            approval.msg_id,
+            approval.from,
+            approval.verified,
+            approval.ts,
+            approval.text.replace('\n', "\n  > ")
         );
         for sl in &self.slices {
             s += &format!(
@@ -143,7 +164,7 @@ impl Record {
                 sl.head_sha
             );
             for r in &sl.checks {
-                let mark = if r.name == self.accepted_failed {
+                let mark = if r.name == *accepted {
                     "ACCEPTED AS FAILED"
                 } else {
                     "green"
@@ -158,11 +179,16 @@ impl Record {
     }
 
     /// The squash commit's extra message: the same record, short.
-    pub fn commit_message(&self) -> String {
-        format!(
-            "Landed by cake land past a failed `{}` (by design on .github changes), on Bobby's approval chitin {} (verified by {}), plan sha256 {}. Audit: <cake state>/land-audit.jsonl.",
-            self.accepted_failed, self.approval.msg_id, self.approval.verified, self.plan_sha256
-        )
+    pub fn commit_message(&self) -> Option<String> {
+        let (a, ap, plan) = (
+            self.accepted_failed.as_ref()?,
+            self.approval.as_ref()?,
+            self.plan_sha256.as_ref()?,
+        );
+        Some(format!(
+            "Landed by cake land past a failed `{a}` (by design on .github changes), on Bobby's approval chitin {} (verified by {}), plan sha256 {plan}. Audit: <cake state>/land-audit.jsonl.",
+            ap.msg_id, ap.verified
+        ))
     }
 }
 

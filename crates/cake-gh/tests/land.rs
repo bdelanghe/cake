@@ -204,6 +204,40 @@ fn an_accepted_failure_lands_past_exactly_that_check_with_the_rules_bypassed() {
     let req = l.request.unwrap();
     assert_eq!(req.body["bypass_rules"], true);
     common::conforms(&common::spec(), &req).unwrap();
+    // past a failed check the rules are bypassed, and GitHub allows that only for the bottom-most
+    // unmerged PR of a stack: the run lands one PR at a time, bottom first
+    assert_eq!(req.path, "/repos/o/r/pulls/1/merge-async");
+    let mut top = req.clone();
+    top.path = "/repos/o/r/pulls/2/merge-async".into();
+    top.body["sha"] = json!(prs[1].head_sha);
+    let (st, v) = f.handle(&top.method, &top.path, top.body.clone()).unwrap();
+    assert_eq!(st, 400, "{v}");
+    assert!(
+        v["details"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("bottom-most")
+    );
+    let (st, _) = f.handle(&req.method, &req.path, req.body.clone()).unwrap();
+    assert_eq!(st, 202);
+    // the next run starts above what this one landed
+    let open_now = open(&mut f);
+    let l = cake_gh::land::plan_land_after(
+        &ws,
+        "o/r",
+        &open_now,
+        "main",
+        &|_| true,
+        &mut |s| accepting(&mut f, s),
+        &["a".into()],
+    )
+    .unwrap();
+    assert_eq!(l.steps.len(), 1, "{:?}", l.steps);
+    assert_eq!(
+        l.request.unwrap().path,
+        "/repos/o/r/pulls/2/merge-async",
+        "b, now on main"
+    );
     // without accepting, the same checks do not land
     let l = plan_land(&ws, "o/r", &prs, "main", &|_| true, &mut |s| {
         checks(&mut f, s)

@@ -1,4 +1,4 @@
-//! `cake land`: a bors-style queue over a stack. From the bottom of the plan's first chain, the
+//! `cake land`: a bors-style queue over a stack. From the bottom of each of the plan's chains, the
 //! longest run of slices that are ready to land: each has an open PR, is pinned (`cake pin`: done
 //! planning), is not a draft, and its head commit's checks are all green. The bottom one's PR
 //! must be on the trunk. Then ONE request lands the whole run: `PUT …/pulls/{top}/merge-async`
@@ -156,16 +156,57 @@ pub fn plan_land(
     pinned: &dyn Fn(&str) -> bool,
     checks: &mut dyn FnMut(&str) -> anyhow::Result<Checks>,
 ) -> anyhow::Result<Landing> {
+    plan_land_after(wants, repo, open, trunk, pinned, checks, &[])
+}
+
+/// [`plan_land`], with the bottom of the chain already landed by this run (`landed`: their slices,
+/// merged one at a time): the queue starts above them.
+pub fn plan_land_after(
+    wants: &Wants,
+    repo: &str,
+    open: &[Pr],
+    trunk: &str,
+    pinned: &dyn Fn(&str) -> bool,
+    checks: &mut dyn FnMut(&str) -> anyhow::Result<Checks>,
+    landed: &[String],
+) -> anyhow::Result<Landing> {
+    // every chain is its own queue; the first chain with a ready run gives this run's request
+    // (`cake land --apply` repeats until none is ready)
+    let mut all = Landing {
+        steps: vec![],
+        request: None,
+    };
+    for c in &wants.chains {
+        let l = land_chain(wants, c, repo, open, trunk, pinned, checks, landed)?;
+        all.steps.extend(l.steps);
+        if all.request.is_none() {
+            all.request = l.request;
+        }
+    }
+    Ok(all)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn land_chain(
+    wants: &Wants,
+    chain: &[usize],
+    repo: &str,
+    open: &[Pr],
+    trunk: &str,
+    pinned: &dyn Fn(&str) -> bool,
+    checks: &mut dyn FnMut(&str) -> anyhow::Result<Checks>,
+    landed: &[String],
+) -> anyhow::Result<Landing> {
     let mut steps = vec![];
     let mut top: Option<&Pr> = None;
-    let Some(chain) = wants.chains.first() else {
-        return Ok(Landing {
-            steps,
-            request: None,
-        });
-    };
     let mut stopped = false;
     let mut accepted: Vec<(String, String)> = vec![];
+    let chain: Vec<usize> = chain
+        .iter()
+        .copied()
+        .skip_while(|&i| landed.contains(&wants.list[i].slice))
+        .collect();
+    let chain = &chain;
     for (k, &i) in chain.iter().enumerate() {
         let w = &wants.list[i];
         let pr = open.iter().find(|p| p.head == w.head && p.state == "open");
@@ -209,13 +250,24 @@ pub fn plan_land(
             }),
         });
     }
-    let request = top.map(|p| Request {
+    // the accepted failure is a required check, so the merge passes the rules, on the record; GitHub
+    // lets rules be bypassed only for the bottom-most unmerged PR of a stack (measured 2026-10-29:
+    // 400 "Rules can only be bypassed when merging the bottom-most unmerged pull request in the
+    // stack"), so such a run lands one PR at a time from the bottom (`cake land --apply` repeats)
+    let target = if accepted.is_empty() {
+        top
+    } else {
+        top.and(chain.first().and_then(|&i| {
+            open.iter()
+                .find(|p| p.head == wants.list[i].head && p.state == "open")
+        }))
+    };
+    let request = target.map(|p| Request {
         method: "PUT".into(),
         path: format!("/repos/{repo}/pulls/{}/merge-async", p.number),
         body: if accepted.is_empty() {
             json!({ "merge_method": "squash", "sha": p.head_sha })
         } else {
-            // the accepted failure is a required check: the merge passes the rules, on the record
             json!({ "merge_method": "squash", "sha": p.head_sha, "bypass_rules": true })
         },
         slice: None,
