@@ -83,11 +83,27 @@ fn the_next_slice_is_put_on_the_squash_as_itself() {
 }
 
 #[test]
-fn a_trunk_that_moved_on_is_the_authors_rebase() {
+fn a_trunk_that_moved_on_elsewhere_gets_the_change_replayed() {
     let d = repo();
     let p = d.path();
     std::fs::write(p.join("other"), "x\n").unwrap();
     out(p, &["add", "-A"]);
-    out(p, &["commit", "-qm", "something else landed"]);
+    out(p, &["commit", "-qm", "another plan landed"]);
+    let new = reparent_onto(p, "main", "stack")
+        .unwrap()
+        .expect("replayed");
+    assert_eq!(
+        out(p, &["rev-parse", &format!("{new}^")]),
+        out(p, &["rev-parse", "main"])
+    );
+    assert_eq!(out(p, &["show", &format!("{new}:map.ts")]), "sha = v2");
+    assert_eq!(out(p, &["show", &format!("{new}:other")]), "x");
+}
+
+#[test]
+fn a_trunk_that_conflicts_is_the_authors_rebase() {
+    let d = repo();
+    let p = d.path();
+    commit(p, "sha = v9\n", "someone else edited the line");
     assert_eq!(reparent_onto(p, "main", "stack").unwrap(), None);
 }
