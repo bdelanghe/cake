@@ -189,17 +189,17 @@ fn enclosing(text: &[&str], at: usize) -> Option<(String, usize)> {
     None
 }
 
-/// The dependencies of a resolved cake: `owner_of[i]` names unit i's owner, `order` gives each
-/// owner's place (the fridge last).
+/// The dependencies of a resolved cake: `owner_of[i]` names unit i's owner, `sees(user, has)` says
+/// whether `has`'s hunks are in `user`'s tree ([`crate::cut::Cut::sees`]: the owner itself, the
+/// slices it stands on; the fridge sees everything).
 pub fn deps(
     repo: &Path,
     base: &str,
     wip: &str,
     units: &[Unit],
     owner_of: &[String],
-    order: &BTreeMap<String, usize>,
+    sees: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Vec<Dep>> {
-    let rank = |o: &str| order.get(o).copied().unwrap_or(usize::MAX);
     let sel = |u: &Unit| format!("{}#{}", u.path, u.id);
     let mut out = vec![];
     // use before definition
@@ -248,8 +248,8 @@ pub fn deps(
                 if ds.is_empty() {
                     continue;
                 }
-                // defined at or before this owner: fine
-                if ds.iter().any(|&d| rank(&owner_of[d]) <= rank(&owner_of[i])) {
+                // defined in this owner or one it stands on: fine
+                if ds.iter().any(|&d| sees(&owner_of[i], &owner_of[d])) {
                     continue;
                 }
                 if known(n) {
@@ -303,7 +303,8 @@ pub fn deps(
     }
     for (s, f, d) in &fields {
         for (i, u) in units.iter().enumerate() {
-            if rank(&owner_of[i]) <= rank(&owner_of[*d]) || !u.path.ends_with(".rs") {
+            // an initializer in the field's own owner, or one it stands on, is in its tree
+            if sees(&owner_of[*d], &owner_of[i]) || !u.path.ends_with(".rs") {
                 continue;
             }
             let Some(start) = new_start(u) else { continue };
