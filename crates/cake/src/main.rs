@@ -1000,7 +1000,7 @@ fn main() -> Result<()> {
                 .skip_while(|s| s.pr != landed_to)
                 .skip(1)
                 .any(|s| s.ready);
-            if apply && accepting.is_some() && result["status"] == "merged" && more {
+            if apply && result["status"] == "merged" && more {
                 let now_landed: Vec<String> = landing
                     .steps
                     .iter()
