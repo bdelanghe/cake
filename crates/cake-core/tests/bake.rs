@@ -379,3 +379,31 @@ fn without_only_the_broken_slice_above_is_refused() {
         "{e:#}"
     );
 }
+
+#[test]
+fn the_gate_runs_in_a_tree_with_no_cargo_workspace() {
+    // repo() has no Cargo.toml: nothing to derive, but the gate still decides
+    let d = repo();
+    let p = d.path();
+    let cut = Cut::parse(PLAN).unwrap();
+    let lock = ice(p, "main", "wip", PLAN, &cut).unwrap();
+    let gated = |g: &str| {
+        bake(
+            p,
+            "main",
+            "wip",
+            &cut,
+            &lock,
+            |id| id.to_string(),
+            Some(g),
+            None,
+        )
+    };
+    let e = gated("test -f b.rs").unwrap_err();
+    assert!(
+        format!("{e:#}").contains("01-a: its tree does not build"),
+        "{e:#}"
+    );
+    assert!(!format!("{e:#}").contains("02-b"), "{e:#}");
+    assert!(gated("test -f a.rs").is_ok());
+}
