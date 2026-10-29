@@ -2,7 +2,8 @@
 //! (Ruling 2026-10-29, option (a).)
 //! - A slice is landed when the trunk has its content, matched by content, not by order or by PR:
 //!   for every path the slice changes (its lock step against the one below it), the trunk's blob
-//!   at that path is the one this slice, or a slice above it, left there. The lock on disk (the
+//!   at that path is the one this slice, or a slice above it, left there; or, where the trunk also
+//!   changed those files on its own, the slice's patch for them reverses cleanly on the trunk. The lock on disk (the
 //!   cake as it was iced before the landing) is the reference, so the match does not depend on
 //!   the wip. A slice's root `Cargo.toml` and `Cargo.lock` are what `cake bake` derived for it
 //!   ([`crate::cargo`]), so those two also match a derived step tree.
@@ -74,7 +75,8 @@ pub fn marks(
             0 => format!("{}^{{tree}}", lock.base),
             _ => steps[i - 1].tree.clone(),
         };
-        let mut differs: Option<String> = None;
+        // paths whose whole blob is not one this slice (or one above it) left
+        let mut rest: Vec<String> = vec![];
         for path in changed(repo, &below, &s.tree)? {
             let have = blob(repo, &onto_tree, &path);
             let above = &steps[i..];
@@ -93,20 +95,43 @@ pub fn marks(
                 }
             }
             if !hit {
-                differs = Some(path);
-                break;
+                rest.push(path);
             }
         }
+        // main also changed those files on its own: the slice landed if its hunks are there, i.e.
+        // its patch for them reverses cleanly on main
+        let landed = rest.is_empty() || reverses(repo, &below, &s.tree, &rest, &onto_tree)?;
         out.push(Mark {
             slice: s.owner.clone(),
-            landed: differs.is_none(),
-            why: match differs {
-                None => format!("{onto} has its content"),
-                Some(p) => format!("{onto} differs at {p}"),
+            landed,
+            why: match (landed, rest.first()) {
+                (true, None) => format!("{onto} has its content"),
+                (true, Some(_)) => {
+                    format!("{onto} has its hunks (and changes of its own around them)")
+                }
+                (false, p) => format!("{onto} differs at {}", p.map(String::as_str).unwrap_or("?")),
             },
         });
     }
     Ok(out)
+}
+
+/// Whether the patch `from`..`to` for `paths` reverse-applies cleanly to the tree `onto`.
+fn reverses(repo: &Path, from: &str, to: &str, paths: &[String], onto: &str) -> Result<bool> {
+    let mut args = vec!["diff", "--binary", "--no-renames", from, to, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let patch = git(repo, &args, &[], None)?;
+    let dir = tempfile::tempdir()?;
+    let index = dir.path().join("index");
+    let env = [("GIT_INDEX_FILE", index.to_str().unwrap())];
+    git(repo, &["read-tree", onto], &env, None)?;
+    Ok(git(
+        repo,
+        &["apply", "--cached", "--check", "-R"],
+        &env,
+        Some(&patch),
+    )
+    .is_ok())
 }
 
 /// Whether the author has rebased `wip` onto `onto` (`onto` is an ancestor of it).
