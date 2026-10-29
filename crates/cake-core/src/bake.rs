@@ -48,6 +48,7 @@ pub fn message(title: &str, prose: Option<&str>, slice: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Make (in the object store only) each slice's commit; `branch_of` names its branch. Every slice
 /// stacks on the one before: a plan whose slices are not one chain is refused, since `ice`'s slice
 /// trees are cumulative in plan order.
@@ -59,7 +60,13 @@ pub fn bake(
     lock: &Lock,
     branch_of: impl Fn(&str) -> String,
     gate: Option<&str>,
+    only: Option<&str>,
 ) -> Result<Vec<Baked>> {
+    if let Some(o) = only
+        && !cut.slices.iter().any(|s| s.id == o)
+    {
+        bail!("--only {o}: not a slice of the plan");
+    }
     let trunk = cut.meta.base.as_deref();
     for (i, s) in cut.slices.iter().enumerate() {
         let below = (i > 0).then(|| cut.slices[i - 1].id.as_str());
@@ -159,6 +166,10 @@ pub fn bake(
             was,
         });
         parent = commit;
+        // --only: the slices below it are baked (it stacks on them), the ones above are not
+        if only == Some(s.id.as_str()) {
+            break;
+        }
     }
     if !broken.is_empty() {
         bail!(

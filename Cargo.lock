@@ -200,6 +200,7 @@ dependencies = [
  "cake-core",
  "cake-gh",
  "jj-verbs",
+ "serde",
  "serde_json",
  "tempfile",
  "toml",
