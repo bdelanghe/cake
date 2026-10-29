@@ -97,6 +97,21 @@ pub fn approval(chitin: &str, state: &Path, id: &str) -> Result<Approval> {
     })
 }
 
+/// Refuse `id` when a line of the void list `void` (read from `path`; one id prefix of ≥8 per
+/// line, `#` comments) names it, either way round: a prefix given on the command line or a full id.
+pub fn not_void(void: &str, path: &str, id: &str) -> Result<()> {
+    for line in void.lines() {
+        let v = line.split('#').next().unwrap_or("").trim();
+        if v.len() >= 8 && id.len() >= 8 && (id.starts_with(v) || v.starts_with(id)) {
+            bail!(
+                "approval {id} is void ({path}: {}); nothing lands on it",
+                line.trim()
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SliceRecord {
     pub slice: String,
@@ -248,5 +263,14 @@ mod tests {
         );
         assert!(approval(&chitin, d.path(), "2575").is_err());
         assert!(approval(&chitin, d.path(), "deadbeef").is_err());
+    }
+
+    #[test]
+    fn a_void_approval_is_refused_by_prefix_or_full_id() {
+        let void = "# void\ndbf8e721  # approved by mistake\n";
+        assert!(not_void(void, "V", "dbf8e721ccfb").is_err());
+        assert!(not_void(void, "V", "dbf8e721").is_err());
+        assert!(not_void(void, "V", "2c0e49dd4d17").is_ok());
+        assert!(not_void("", "V", "dbf8e721").is_ok());
     }
 }
