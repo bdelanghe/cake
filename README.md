@@ -147,3 +147,16 @@ not by order or PR: for every path a slice changes in cake.lock, REF holds what 
 has rebased the wip onto REF; cake never rewrites the wip. Then `--apply` drops the landed slices and their pins,
 re-points a slice that stood on a landed one, keeps each remaining slice's branch name (the new numbering must not
 rename an open PR's branch), sets `[meta] base` to REF and re-ices. When every slice has landed, the cake is eaten.
+
+## Serving what moved (`cake watch`)
+`cake watch --targets T --state D [--land]` makes one pass over the wip branches named in `T`. Each entry gives `repo`,
+`clone`, `branch` and `dir` (the cake's `plan.toml`, `cake.lock` and `cake.pins`). For each branch whose head is not
+the one last served, it:
+1. syncs what landed;
+2. ices the new head (a plan that no longer cuts the wip is reported, and nothing is sent);
+3. unpins slices whose content moved;
+4. bakes, gated by `[meta] gate`;
+5. pushes the slice branches with a lease;
+6. serves with `--update`.
+With `--land`, it then lands the ready run. empathic/* is never watched. launchd or the lander starts it; it does not
+poll.

@@ -1,0 +1,184 @@
+//! `cake watch` end to end, offline: a bare "origin" holding main and a wip branch, a stand-in gh
+//! that answers from it, and real pushes.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn git(d: &Path, a: &[&str]) -> String {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(d)
+        .args(a)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{a:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout).unwrap().trim().to_string()
+}
+
+fn script(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+struct World {
+    _d: tempfile::TempDir,
+    work: PathBuf,
+    origin: PathBuf,
+    root: PathBuf,
+    gh: PathBuf,
+    log: PathBuf,
+}
+
+const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\nbranch='stack/{n}-{id}'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\n";
+
+fn world() -> World {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().to_path_buf();
+    let work = root.join("work");
+    let origin = root.join("origin.git");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-q", "-b", "main"]);
+    git(&work, &["config", "user.email", "t@t"]);
+    git(&work, &["config", "user.name", "t"]);
+    std::fs::write(work.join("a.txt"), "a\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "base"]);
+    git(&work, &["checkout", "-qb", "wip/x"]);
+    std::fs::write(work.join("a.txt"), "a\nA\n").unwrap();
+    std::fs::write(work.join("b.txt"), "b\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "wip: all"]);
+    git(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+    git(
+        &work,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&work, &["push", "-q", "origin", "main", "wip/x"]);
+    let log = root.join("calls.log");
+    // gh: branches answer from origin (404 when absent); rules/pulls/stacks lists are empty;
+    // a POST answers PR #7
+    let gh = root.join("gh");
+    script(
+        &gh,
+        &format!(
+            "#!/bin/sh\necho \"gh $*\" >> '{log}'\ncat > /dev/null\ncase \"$*\" in\n\
+             *rules/branches/*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
+             *repos/o/r/branches/*) b=${{4#repos/o/r/branches/}}; b=${{b%% *}}\n\
+               if c=$(git --git-dir='{origin}' rev-parse -q --verify \"refs/heads/$b\"); then t=$(git --git-dir='{origin}' rev-parse \"$c^{{tree}}\"); printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"%s\",\"commit\":{{\"tree\":{{\"sha\":\"%s\"}}}}}}}}' \"$c\" \"$t\"; else printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; fi ;;\n\
+             *-X\\ GET*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
+             *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n\
+             esac\n",
+            log = log.display(),
+            origin = origin.display()
+        ),
+    );
+    World {
+        _d: d,
+        work,
+        origin,
+        root,
+        gh,
+        log,
+    }
+}
+
+fn targets(w: &World, repo: &str, with_plan: bool) -> PathBuf {
+    let dir = w.root.join("cake-x");
+    std::fs::create_dir_all(&dir).unwrap();
+    if with_plan {
+        std::fs::write(dir.join("plan.toml"), PLAN).unwrap();
+    }
+    let t = w.root.join("targets.toml");
+    std::fs::write(
+        &t,
+        format!(
+            "[[wip]]\nrepo = '{repo}'\nclone = '{}'\nbranch = 'wip/x'\ndir = '{}'\n",
+            w.work.display(),
+            dir.display()
+        ),
+    )
+    .unwrap();
+    t
+}
+
+fn watch(w: &World, t: &Path) -> serde_json::Value {
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.work)
+        .env("CAKE_GH", &w.gh)
+        .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
+        .arg(w.root.join("state"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+fn calls(w: &World) -> String {
+    std::fs::read_to_string(&w.log).unwrap_or_default()
+}
+
+#[test]
+fn a_moved_wip_is_baked_pushed_and_served_once() {
+    let w = world();
+    let t = targets(&w, "o/r", true);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["state"], "served", "{v}");
+    let pushed = git(
+        &w.origin,
+        &["for-each-ref", "--format=%(refname)", "refs/heads/stack"],
+    );
+    assert_eq!(pushed, "refs/heads/stack/1-one\nrefs/heads/stack/2-two");
+    // the top slice branch is the wip's tree
+    assert_eq!(
+        git(&w.origin, &["rev-parse", "stack/2-two^{tree}"]),
+        git(&w.origin, &["rev-parse", "wip/x^{tree}"])
+    );
+    assert_eq!(
+        calls(&w).matches("-X POST repos/o/r/pulls").count(),
+        2,
+        "{}",
+        calls(&w)
+    );
+    // nothing moved: nothing is sent again
+    let before = calls(&w).len();
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["state"], "unchanged", "{v}");
+    assert_eq!(calls(&w).len(), before);
+}
+
+#[test]
+fn a_wip_the_plan_no_longer_cuts_sends_nothing() {
+    let w = world();
+    let t = targets(&w, "o/r", true);
+    // the author adds a file no slice claims
+    std::fs::write(w.work.join("c.txt"), "c\n").unwrap();
+    git(&w.work, &["add", "-A"]);
+    git(&w.work, &["commit", "-qm", "wip: more"]);
+    git(&w.work, &["push", "-q", "origin", "wip/x"]);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["state"], "not-iced", "{v}");
+    assert!(v[0]["detail"].as_str().unwrap().contains("c.txt"), "{v}");
+    assert!(git(&w.origin, &["for-each-ref", "refs/heads/stack"]).is_empty());
+    assert!(!calls(&w).contains("-X POST"));
+}
+
+#[test]
+fn no_plan_and_empathic_are_reported_and_send_nothing() {
+    let w = world();
+    let v = watch(&w, &targets(&w, "o/r", false));
+    assert_eq!(v[0]["state"], "no-plan", "{v}");
+    let v = watch(&w, &targets(&w, "empathic/toolpath", true));
+    assert_eq!(v[0]["state"], "failed", "{v}");
+    assert!(
+        v[0]["detail"].as_str().unwrap().contains("never watched"),
+        "{v}"
+    );
+    assert!(git(&w.origin, &["for-each-ref", "refs/heads/stack"]).is_empty());
+    assert!(!calls(&w).contains("-X POST"));
+}

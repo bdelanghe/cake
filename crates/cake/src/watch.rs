@@ -1,0 +1,243 @@
+//! `cake watch`: serve every wip branch that moved, so nobody has to ask. For each wip in the
+//! targets file it fetches the branch and, when its head is not the one last served:
+//! 1. `cake sync --apply` onto the trunk: slices the trunk already has leave the plan (once the
+//!    author has rebased the wip; cake never rewrites it);
+//! 2. `cake ice` on the new head: a plan that no longer cuts the wip is reported, nothing is sent;
+//! 3. a pinned slice whose tree moved is unpinned: changed content goes back to planning (its PR
+//!    to draft) until it is pinned again;
+//! 4. `cake bake --apply`, gated by the plan's `[meta] gate` when it has one: a slice that does
+//!    not build is reported, nothing is sent;
+//! 5. each slice branch (stack/*, pr/*, cake/* only) is pushed with a lease on what was there;
+//! 6. `cake serve pr --update` through gh; the head is recorded as served.
+//!
+//! With `--land` it then runs `cake land --apply`, which lands only pinned, ready, green slices.
+//! Never for empathic/*. A run is one pass: launchd (or the lander) starts it.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Deserialize)]
+pub struct Wip {
+    /// `owner/name` on GitHub
+    pub repo: String,
+    /// a clone of it (its `origin` is the repo)
+    pub clone: PathBuf,
+    /// the wip branch, e.g. `wip/artificial-viewer`
+    pub branch: String,
+    /// the cake's directory: `plan.toml`, `cake.lock`, `cake.pins`
+    pub dir: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Targets {
+    #[serde(rename = "wip", default)]
+    pub wips: Vec<Wip>,
+}
+
+/// What one pass did for one wip.
+#[derive(Debug, Serialize)]
+pub struct Outcome {
+    pub branch: String,
+    pub head: String,
+    /// `unchanged`, `no-plan`, `not-iced`, `not-built`, `served`, `failed`
+    pub state: String,
+    pub detail: String,
+}
+
+fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
+    let o = Command::new(prog)
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("run {prog}"))?;
+    if !o.status.success() {
+        bail!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stderr).trim(),
+            String::from_utf8_lossy(&o.stdout).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+fn served_file(state: &Path, w: &Wip) -> PathBuf {
+    let name: String = format!("{}#{}", w.repo, w.branch)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    state.join(format!("{name}.served"))
+}
+
+/// One pass over every wip.
+pub fn watch_once(cake: &str, t: &Targets, state: &Path, land: bool) -> Result<Vec<Outcome>> {
+    std::fs::create_dir_all(state)?;
+    let mut out = vec![];
+    for w in &t.wips {
+        let o = match one(cake, w, state, land) {
+            Ok(o) => o,
+            Err(e) => Outcome {
+                branch: w.branch.clone(),
+                head: String::new(),
+                state: "failed".into(),
+                detail: format!("{e:#}"),
+            },
+        };
+        out.push(o);
+    }
+    Ok(out)
+}
+
+fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
+    if w.repo.starts_with("empathic/") {
+        bail!(
+            "{}: empathic is never watched (its PRs are Bobby's)",
+            w.repo
+        );
+    }
+    let outcome = |head: &str, state: &str, detail: String| Outcome {
+        branch: w.branch.clone(),
+        head: head.into(),
+        state: state.into(),
+        detail,
+    };
+    let c = &w.clone;
+    run(c, "git", &["fetch", "-q", "origin", &w.branch])?;
+    let head = run(c, "git", &["rev-parse", "FETCH_HEAD"])?
+        .trim()
+        .to_string();
+    let served = served_file(state, w);
+    if std::fs::read_to_string(&served).unwrap_or_default().trim() == head {
+        return Ok(outcome(&head, "unchanged", "already served".into()));
+    }
+    let plan = w.dir.join("plan.toml");
+    if !plan.is_file() {
+        return Ok(outcome(
+            &head,
+            "no-plan",
+            format!("{} has no plan at {}", w.branch, plan.display()),
+        ));
+    }
+    let text = std::fs::read_to_string(&plan)?;
+    let cut = cake_core::cut::Cut::parse(&text)?;
+    let trunk = cut.meta.trunk.clone().unwrap_or_else(|| "main".into());
+    run(c, "git", &["fetch", "-q", "origin", &trunk])?;
+    let s = |p: &Path| p.to_string_lossy().to_string();
+    let (lock, pins) = (s(&w.dir.join("cake.lock")), s(&w.dir.join("cake.pins")));
+    let common = [
+        "--plan".to_string(),
+        s(&plan),
+        "--lock".into(),
+        lock.clone(),
+        "--pins".into(),
+        pins.clone(),
+        "--wip".into(),
+        head.clone(),
+    ];
+    let with = |verb: &[&str]| -> Vec<String> {
+        verb.iter()
+            .map(|x| x.to_string())
+            .chain(common.iter().cloned())
+            .collect()
+    };
+    let call = |v: Vec<String>| -> Result<String> {
+        let a: Vec<&str> = v.iter().map(String::as_str).collect();
+        run(c, cake, &a)
+    };
+    // 1. what landed leaves the plan (only once the wip is rebased)
+    if std::path::Path::new(&lock).is_file() {
+        call(with(&[
+            "sync",
+            "--apply",
+            "--onto",
+            &format!("origin/{trunk}"),
+        ]))?;
+    }
+    // 2. the plan must still cut the wip
+    if let Err(e) = call(with(&["ice"])) {
+        return Ok(outcome(&head, "not-iced", format!("{e:#}")));
+    }
+    // 3. a pinned slice whose tree moved goes back to planning
+    let l = cake_core::lock::Lock::parse(&std::fs::read_to_string(&lock)?)?;
+    let mut p = cake_core::pins::Pins::load(&pins)?;
+    let moved: Vec<String> = p
+        .pins
+        .iter()
+        .filter(|x| {
+            !l.steps
+                .iter()
+                .any(|s| s.owner == x.slice && s.tree == x.tree)
+        })
+        .map(|x| x.slice.clone())
+        .collect();
+    for m in &moved {
+        p.unpin(m);
+    }
+    p.save(&pins)?;
+    // 4. bake, gated by the plan's gate
+    let mut bake = vec!["bake", "--apply", "--json"];
+    if cut.meta.gate.is_some() {
+        bake.push("--gate");
+    }
+    let baked: Value = match call(with(&bake)) {
+        Ok(j) => serde_json::from_str(&j)?,
+        Err(e) => return Ok(outcome(&head, "not-built", format!("{e:#}"))),
+    };
+    // 5. push each slice branch, with a lease on what is there
+    for b in baked["branches"].as_array().into_iter().flatten() {
+        let branch = b["branch"].as_str().unwrap_or("");
+        if !["stack/", "pr/", "cake/"]
+            .iter()
+            .any(|p| branch.starts_with(p))
+        {
+            bail!("{branch}: not a slice branch (stack/*, pr/*, cake/*); nothing pushed");
+        }
+        let there = run(
+            c,
+            "git",
+            &["ls-remote", "origin", &format!("refs/heads/{branch}")],
+        )?;
+        let lease = there.split_whitespace().next().unwrap_or("");
+        run(
+            c,
+            "git",
+            &[
+                "push",
+                "-q",
+                &format!("--force-with-lease={branch}:{lease}"),
+                "origin",
+                &format!("refs/heads/{branch}:refs/heads/{branch}"),
+            ],
+        )?;
+    }
+    // 6. serve; then, asked to, land what is ready
+    call(with(&[
+        "serve",
+        "pr",
+        "--github-repo",
+        &w.repo,
+        "--github",
+        "gh",
+        "--update",
+    ]))?;
+    let mut detail = format!("served {}", w.repo);
+    if !moved.is_empty() {
+        detail += &format!("; unpinned (content moved): {}", moved.join(", "));
+    }
+    if land {
+        let l = call(with(&[
+            "land",
+            "--github-repo",
+            &w.repo,
+            "--github",
+            "gh",
+            "--apply",
+        ]))?;
+        detail += &format!("; land: {}", l.trim().lines().last().unwrap_or(""));
+    }
+    std::fs::write(&served, &head)?;
+    Ok(outcome(&head, "served", detail))
+}
