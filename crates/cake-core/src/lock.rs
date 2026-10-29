@@ -49,6 +49,9 @@ pub fn ice(
     cut: &Cut,
 ) -> Result<Lock, Vec<String>> {
     let fail = |e: anyhow::Error| vec![e.to_string()];
+    if cut.by_commit() {
+        return ice_by_commit(repo, base, wip, plan_text, cut);
+    }
     let us = tree::units(repo, base, wip).map_err(fail)?;
     match resolve(&us, cut) {
         Err(p) => Err(p.iter().map(|x| x.to_string()).collect()),
@@ -65,6 +68,85 @@ pub fn ice(
             ice_with(repo, base, wip, plan_text, cut, &us, &owned)
         }
     }
+}
+
+/// Ice a plan whose slices are commits: every slice names a commit, the commits are one line of
+/// history from the base to the wip in plan order (each the first-parent descendant of the one
+/// before, the first of the base), and the last one's tree is the wip's. Each step is its commit's
+/// tree; there is no fridge to cut (an empty step closes the lock as for any cake).
+fn ice_by_commit(
+    repo: &Path,
+    base: &str,
+    wip: &str,
+    plan_text: &str,
+    cut: &Cut,
+) -> Result<Lock, Vec<String>> {
+    let fail = |e: anyhow::Error| vec![format!("{e:#}")];
+    let id = |r: &str| tree::rev(repo, r).map_err(fail);
+    let mut why = vec![];
+    let mut steps = vec![];
+    let mut below = id(base)?;
+    for s in &cut.slices {
+        let Some(c) = &s.commit else {
+            why.push(format!(
+                "{}: a plan of commits needs a commit on every slice",
+                s.id
+            ));
+            continue;
+        };
+        let c = match tree::rev(repo, c) {
+            Ok(c) => c,
+            Err(e) => {
+                why.push(format!("{}: commit {c}: {e:#}", s.id));
+                continue;
+            }
+        };
+        if s.base.is_some() {
+            why.push(format!(
+                "{}: a slice of commits stands on the commit before it; no `base`",
+                s.id
+            ));
+        }
+        if !tree::is_ancestor(repo, &below, &c) || below == c {
+            why.push(format!(
+                "{}: {} does not come after {} in the wip's history",
+                s.id,
+                &c[..12],
+                &below[..12]
+            ));
+        }
+        let t = tree::tree_of(repo, &c).unwrap_or_default();
+        steps.push(Step {
+            owner: s.id.clone(),
+            tree: t,
+            baked: None,
+        });
+        below = c;
+    }
+    let w = id(wip)?;
+    if below != w && tree::tree_of(repo, &below) != tree::tree_of(repo, &w) {
+        why.push(format!(
+            "the last slice's commit {} is not the wip {}: every commit must be a slice",
+            &below[..12.min(below.len())],
+            &w[..12]
+        ));
+    }
+    if !why.is_empty() {
+        return Err(why);
+    }
+    let final_tree = tree::tree_of(repo, &w).unwrap_or_default();
+    steps.push(Step {
+        owner: "fridge".into(),
+        tree: final_tree.clone(),
+        baked: None,
+    });
+    Ok(Lock {
+        plan_sha256: format!("{:x}", Sha256::digest(plan_text.as_bytes())),
+        base: id(base)?,
+        wip: w,
+        final_tree,
+        steps,
+    })
 }
 
 /// What each owner needs from a later one ([`crate::deps`]), for a resolved cake.
