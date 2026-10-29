@@ -1,0 +1,130 @@
+//! `cake land`: the longest ready run from the bottom lands with one squash merge-async.
+
+mod common;
+
+use cake_core::cut::Cut;
+use cake_gh::land::{Checks, plan_land};
+use cake_gh::{Fake, Pr, plan_pr, wants};
+use common::golden;
+use serde_json::{Value, json};
+
+fn chain(ids: &[&str]) -> Cut {
+    let mut t = "[meta]\nbase='main'\n".to_string();
+    for id in ids {
+        t += &format!("[[slice]]\nid='{id}'\ntitle='{id}'\ntake=['{id}']\n");
+    }
+    Cut::parse(&(t + "[fridge]\ntake=[]\n")).unwrap()
+}
+
+fn open(f: &mut Fake) -> Vec<Pr> {
+    let (_, v) = f
+        .handle("GET", "/repos/o/r/pulls?state=open", Value::Null)
+        .unwrap();
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|p| Pr::from_github(p).unwrap())
+        .collect()
+}
+
+fn checks(f: &mut Fake, sha: &str) -> anyhow::Result<Checks> {
+    let (_, v) = f
+        .handle(
+            "GET",
+            &format!("/repos/o/r/commits/{sha}/check-runs"),
+            Value::Null,
+        )
+        .unwrap();
+    Checks::from_github(&v)
+}
+
+#[test]
+fn a_recorded_green_check_run_list_is_green() {
+    assert_eq!(
+        Checks::from_github(&golden("github/cake/check-runs-74690c0.json")).unwrap(),
+        Checks::Green
+    );
+}
+
+#[test]
+fn the_ready_run_from_the_bottom_lands_with_one_request_on_its_top() {
+    let c = chain(&["a", "b", "c"]);
+    let mut f = Fake::default();
+    f.run(&plan_pr(&c, "o/r").unwrap()).unwrap();
+    let prs = open(&mut f);
+    let sha = |n: u64| prs.iter().find(|p| p.number == n).unwrap().head_sha.clone();
+    // a and b green; c's checks still running
+    f.set_checks(&sha(1), &[("test", "completed", Some("success"))]);
+    f.set_checks(
+        &sha(2),
+        &[
+            ("test", "completed", Some("success")),
+            ("lint", "completed", Some("skipped")),
+        ],
+    );
+    f.set_checks(&sha(3), &[("test", "in_progress", None)]);
+    let ws = wants(&c).unwrap();
+    // nothing pinned yet: nothing lands
+    let l = plan_land(&ws, "o/r", &prs, "main", &|_| false, &mut |s| {
+        checks(&mut f, s)
+    })
+    .unwrap();
+    assert!(l.request.is_none());
+    assert_eq!(l.steps[0].why, "not pinned (still planning)");
+    // all pinned: a and b land in one request on b, with b's head as checked; c waits
+    let l = plan_land(&ws, "o/r", &prs, "main", &|_| true, &mut |s| {
+        checks(&mut f, s)
+    })
+    .unwrap();
+    let ready: Vec<bool> = l.steps.iter().map(|s| s.ready).collect();
+    assert_eq!(ready, [true, true, false]);
+    assert_eq!(l.steps[2].why, "checks are still running");
+    let req = l.request.unwrap();
+    assert_eq!(req.path, "/repos/o/r/pulls/2/merge-async");
+    assert_eq!(req.body, json!({"merge_method": "squash", "sha": sha(2)}));
+    common::conforms(&common::spec(), &req).unwrap();
+    // sent to fakehub: the stack's PRs up to b merge; c stays open
+    let (st, v) = f.handle(&req.method, &req.path, req.body.clone()).unwrap();
+    assert_eq!(st, 202);
+    let uuid = v["details"]["uuid"].as_str().unwrap();
+    let (_, r) = f
+        .handle("GET", &format!("{}/{uuid}", req.path), Value::Null)
+        .unwrap();
+    assert_eq!(r["status"], "merged");
+    let left: Vec<u64> = open(&mut f).iter().map(|p| p.number).collect();
+    assert_eq!(left, [3]);
+}
+
+#[test]
+fn a_failed_check_a_draft_or_a_push_after_the_check_does_not_land() {
+    let c = chain(&["a", "b"]);
+    let mut f = Fake::default();
+    f.run(&plan_pr(&c, "o/r").unwrap()).unwrap();
+    let prs = open(&mut f);
+    let ws = wants(&c).unwrap();
+    f.set_checks(&prs[0].head_sha, &[("test", "completed", Some("failure"))]);
+    let l = plan_land(&ws, "o/r", &prs, "main", &|_| true, &mut |s| {
+        checks(&mut f, s)
+    })
+    .unwrap();
+    assert!(l.request.is_none());
+    assert_eq!(l.steps[0].why, "checks failed: test (failure)");
+    assert_eq!(l.steps[1].why, "waits for the slice below it");
+    // green, but a push lands after the check: GitHub refuses the stale sha
+    f.set_checks(&prs[0].head_sha, &[("test", "completed", Some("success"))]);
+    let l = plan_land(&ws, "o/r", &prs, "main", &|s| s == "a", &mut |s| {
+        checks(&mut f, s)
+    })
+    .unwrap();
+    let req = l.request.unwrap();
+    f.push_head(1, &"9".repeat(40));
+    let (_, v) = f.handle(&req.method, &req.path, req.body.clone()).unwrap();
+    let uuid = v["details"]["uuid"].as_str().unwrap();
+    let (_, r) = f
+        .handle("GET", &format!("{}/{uuid}", req.path), Value::Null)
+        .unwrap();
+    assert_eq!(r["status"], "failed");
+    assert_eq!(open(&mut f).len(), 2, "nothing merged");
+    // no checks at all is not green
+    assert_eq!(checks(&mut f, &"8".repeat(40)).unwrap(), Checks::None);
+}
