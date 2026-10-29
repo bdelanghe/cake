@@ -1,7 +1,10 @@
 //! `cake land`: a bors-style queue over a stack. From the bottom of each of the plan's chains, the
 //! longest run of slices that are ready to land: each has an open PR, is pinned (`cake pin`: done
 //! planning), is not a draft, and its head commit's checks are all green. The bottom one's PR
-//! must be on the trunk. Then ONE request lands the whole run: `PUT …/pulls/{top}/merge-async`
+//! must be on the trunk. Then the run lands one PR at a time from the bottom, each with one
+//! `PUT …/pulls/{n}/merge-async` (a stacked merge on the top PR can fail a required_signatures
+//! rule, and a bypass is allowed only on the bottom-most PR); `cake land --apply` repeats. Formerly
+//! ONE request landed the whole run: `PUT …/pulls/{top}/merge-async`
 //! with `merge_method = squash` (GitHub signs a squash; docs/signing.md) and `sha` = the top PR's
 //! head as checked, so a push after the check makes GitHub refuse instead of landing unchecked
 //! code. For a stacked PR GitHub merges the open PRs below it too.
@@ -254,14 +257,15 @@ fn land_chain(
     // lets rules be bypassed only for the bottom-most unmerged PR of a stack (measured 2026-10-29:
     // 400 "Rules can only be bypassed when merging the bottom-most unmerged pull request in the
     // stack"), so such a run lands one PR at a time from the bottom (`cake land --apply` repeats)
-    let target = if accepted.is_empty() {
-        top
-    } else {
-        top.and(chain.first().and_then(|&i| {
-            open.iter()
-                .find(|p| p.head == wants.list[i].head && p.state == "open")
-        }))
-    };
+    // and a stacked merge-async on the top PR can fail a branch's required_signatures rule
+    // (measured 2026-10-29, bdelanghe/home #870 over #866: "Commits must have verified
+    // signatures."), while the squash of a single PR is GitHub-signed: so every run lands one PR
+    // at a time from the bottom, each a signed squash
+    let _ = accepted;
+    let target = top.and(chain.first().and_then(|&i| {
+        open.iter()
+            .find(|p| p.head == wants.list[i].head && p.state == "open")
+    }));
     let request = target.map(|p| Request {
         method: "PUT".into(),
         path: format!("/repos/{repo}/pulls/{}/merge-async", p.number),
