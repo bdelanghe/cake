@@ -249,7 +249,7 @@ fn restack_after(
     open: &[cake_gh::Pr],
     steps: &[cake_gh::land::Step],
     landed_to: Option<u64>,
-) -> Result<()> {
+) -> Result<usize> {
     use cake_core::tree::{reparent_onto, rev};
     let remote = arg(args, "--remote", "origin");
     let above: Vec<&cake_gh::Pr> = steps
@@ -259,7 +259,7 @@ fn restack_after(
         .map_while(|s| open.iter().find(|p| Some(p.number) == s.pr))
         .collect();
     if above.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let git = |a: &[&str]| -> Result<()> {
         let st = std::process::Command::new("git")
@@ -282,6 +282,7 @@ fn restack_after(
     fetch.extend(refs.iter().map(String::as_str));
     git(&fetch)?;
     let mut onto = rev(repo, &format!("{remote}/{trunk}"))?;
+    let mut moved = 0;
     for p in above {
         let Some(new) = reparent_onto(repo, &onto, &p.head_sha)? else {
             if rev(repo, &format!("{}^", p.head_sha)).ok().as_deref() == Some(onto.as_str()) {
@@ -309,8 +310,9 @@ fn restack_after(
             &new[..7]
         );
         onto = new;
+        moved += 1;
     }
-    Ok(())
+    Ok(moved)
 }
 
 /// The pins (`--pins`, default `cake.pins`).
@@ -1125,8 +1127,11 @@ fn main() -> Result<()> {
                     .nth(1)
                     .and_then(|n| n.parse::<u64>().ok())
             });
+            // a restacked PR has a new head whose checks have not run yet: the next landing waits
+            // for them (a later `cake land`), never the old head's green
+            let mut restacked = 0;
             if apply && result["status"] == "merged" {
-                restack_after(&repo, &args, &trunk, &open, &landing.steps, landed_to)?;
+                restacked = restack_after(&repo, &args, &trunk, &open, &landing.steps, landed_to)?;
             }
             let more = landing
                 .steps
@@ -1134,7 +1139,7 @@ fn main() -> Result<()> {
                 .skip_while(|s| s.pr != landed_to)
                 .skip(1)
                 .any(|s| s.ready);
-            if apply && result["status"] == "merged" && more {
+            if apply && result["status"] == "merged" && more && restacked == 0 {
                 let now_landed: Vec<String> = landing
                     .steps
                     .iter()
