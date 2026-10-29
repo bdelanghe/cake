@@ -124,6 +124,9 @@ pub struct Record {
     pub plan_sha256: Option<String>,
     pub accepted_failed: Option<String>,
     pub approval: Option<Approval>,
+    /// the standing ruling under which an all-green landing passed the rules for unsigned PR
+    /// commits only (bdelanghe/home), when it did
+    pub signatures_ruling: Option<Approval>,
     pub slices: Vec<SliceRecord>,
     pub landing_pr: Option<u64>,
     pub applied: bool,
