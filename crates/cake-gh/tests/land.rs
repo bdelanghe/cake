@@ -211,3 +211,48 @@ fn an_accepted_failure_lands_past_exactly_that_check_with_the_rules_bypassed() {
     .unwrap();
     assert!(l.request.is_none());
 }
+
+#[test]
+fn only_the_latest_run_of_each_check_counts() {
+    // recorded: #859's head had an `enable` cancelled by a newer push and an `enable` that passed
+    let v = golden("github/home/check-runs-859-42e29fd.json");
+    let names: Vec<String> = cake_gh::land::runs(&v)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    let mut sorted = names.clone();
+    sorted.dedup();
+    assert_eq!(names.len(), sorted.len(), "one run per name: {names:?}");
+    let enable = cake_gh::land::runs(&v)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "enable")
+        .unwrap();
+    assert_eq!(enable.conclusion, "success");
+    // the fake: a cancelled run, then its re-run that passed: green
+    let c = chain(&["a"]);
+    let mut f = Fake::default();
+    f.run(&plan_pr(&c, "o/r").unwrap()).unwrap();
+    let prs = open(&mut f);
+    f.set_checks(
+        &prs[0].head_sha,
+        &[
+            ("enable", "completed", Some("cancelled")),
+            ("enable", "completed", Some("success")),
+        ],
+    );
+    assert_eq!(checks(&mut f, &prs[0].head_sha).unwrap(), Checks::Green);
+    // and the other way round: a later failure is a failure
+    f.set_checks(
+        &prs[0].head_sha,
+        &[
+            ("enable", "completed", Some("success")),
+            ("enable", "completed", Some("failure")),
+        ],
+    );
+    assert_eq!(
+        checks(&mut f, &prs[0].head_sha).unwrap(),
+        Checks::Failed(vec!["enable (failure)".into()])
+    );
+}
