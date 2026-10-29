@@ -159,3 +159,53 @@ fn a_slice_based_on_a_landed_one_stands_on_what_that_one_stood_on() {
     );
     assert!(format!("{:#}", e.unwrap_err()).contains("the cake is eaten"));
 }
+
+#[test]
+fn a_slice_is_landed_when_main_has_its_hunks_and_changed_the_same_file_elsewhere() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    git(p, &["init", "-q", "-b", "main"]);
+    git(p, &["config", "user.email", "t@t"]);
+    git(p, &["config", "user.name", "t"]);
+    let lines = |edit: &dyn Fn(usize) -> Option<String>| -> String {
+        (1..=30)
+            .map(|i| edit(i).unwrap_or_else(|| format!("line {i}\n")))
+            .collect()
+    };
+    write(p, "a.txt", &lines(&|_| None));
+    write(p, "b.txt", "b\n");
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "base"]);
+    git(p, &["checkout", "-q", "-b", "wip"]);
+    write(
+        p,
+        "a.txt",
+        &lines(&|i| (i == 5).then(|| "line 5, the slice's\n".into())),
+    );
+    write(p, "b.txt", "b on the wip\n");
+    git(p, &["commit", "-qam", "wip"]);
+    write(
+        p,
+        "plan.toml",
+        "[meta]\nbase = 'main'\n[[slice]]\nid = 'one'\ntitle = 'one'\ntake = ['a.txt']\n[[slice]]\nid = 'two'\ntitle = 'two'\ntake = ['b.txt']\n[fridge]\ntake = []\n",
+    );
+    ok(cake(p, &["ice"]));
+    // main lands one, and someone else edits a.txt far from its hunk
+    git(p, &["checkout", "-q", "main"]);
+    write(
+        p,
+        "a.txt",
+        &lines(&|i| match i {
+            5 => Some("line 5, the slice's\n".into()),
+            25 => Some("line 25, main's own\n".into()),
+            _ => None,
+        }),
+    );
+    git(p, &["commit", "-qam", "land one; and more"]);
+    let out = ok(cake(p, &["sync"]));
+    assert!(
+        out.contains("landed one: main has its hunks (and changes of its own around them)"),
+        "{out}"
+    );
+    assert!(out.contains("open   two: main differs at b.txt"), "{out}");
+}
