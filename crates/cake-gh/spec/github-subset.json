@@ -19,12 +19,20 @@
       "description": "The status of auto merging a pull request.",
       "properties": {
         "commit_message": {
+          "$comment": "nullable: measured 2026-10-29 on a private repo PR armed by an App: auto_merge.commit_message null",
           "description": "Commit message for the merge commit.",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "commit_title": {
+          "$comment": "nullable: measured 2026-10-29 on a private repo PR armed by an App: auto_merge.commit_title null",
           "description": "Title for the merge commit message.",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "enabled_by": {
           "$ref": "#/definitions/simple-user"
@@ -41,9 +49,7 @@
       },
       "required": [
         "enabled_by",
-        "merge_method",
-        "commit_title",
-        "commit_message"
+        "merge_method"
       ],
       "type": "object"
     },
