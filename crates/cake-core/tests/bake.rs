@@ -134,28 +134,26 @@ fn baking_again_is_the_same_commits_and_a_branch_moves_only_when_its_slice_or_on
 }
 
 #[test]
-fn a_plan_that_is_not_one_chain_is_refused() {
+fn a_slice_on_the_trunk_bakes_on_the_base_with_only_its_own_hunks() {
     let d = repo();
     let p = d.path();
+    let main = out(p, &["rev-parse", "main"]);
     let plan = PLAN.replace("id = '02-b'", "id = '02-b'\nbase = 'main'");
-    let cut = Cut::parse(&plan).unwrap();
-    let lock = ice(p, "main", "wip", &plan, &cut).unwrap();
-    let e = bake(
-        p,
-        "main",
-        "wip",
-        &cut,
-        &lock,
-        |id| id.to_string(),
-        None,
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        e.to_string()
-            .contains("stacks every slice on the one before"),
-        "{e}"
-    );
+    let b = baked(p, &plan);
+    // both stand on main: two independent PRs, not a stack
+    assert_eq!(b[0].parent, main);
+    assert_eq!(b[1].parent, main);
+    let files = |c: &str| out(p, &["ls-tree", "--name-only", c]);
+    assert_eq!(files(&b[0].commit), "README\na.rs");
+    assert_eq!(files(&b[1].commit), "README\nb.rs", "b without a's hunks");
+    // in either order of the plan: the same trees
+    let swapped = "[meta]\nbase = 'main'\nhead_prefix = 'pr/'\n\
+        [[slice]]\nid = '02-b'\ntitle = 'feat(b): b'\nbase = 'main'\ntake = ['b.rs']\n\
+        [[slice]]\nid = '01-a'\ntitle = 'feat(a): a'\nprose = \"## Why\\nbecause a.\"\nbase = 'main'\ntake = ['a.rs']\n\
+        [fridge]\ntake = ['notes.md']\n";
+    let c = baked(p, swapped);
+    assert_eq!(c[0].tree, b[1].tree);
+    assert_eq!(c[1].tree, b[0].tree);
 }
 
 /// main: README; wip: one commit with a two-crate workspace (a, b) and its lock.

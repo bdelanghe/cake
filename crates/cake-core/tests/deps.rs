@@ -157,3 +157,43 @@ fn known_names_other_crates_tests_and_new_literals_are_not_dependencies() {
         deps_of(d.path(), plan)
     );
 }
+
+#[test]
+fn a_slice_on_the_trunk_needs_what_another_chain_defines_and_plan_chains_it() {
+    // the wip: c/src/lib.rs gains `pub fn fresh()`, and c/src/make.rs (a separate slice) calls it
+    let d = repo(&[
+        (
+            "c/src/lib.rs",
+            "pub struct Turn {\n    pub text: String,\n}\n\npub fn old() {}\n\npub fn fresh() {}\n",
+        ),
+        (
+            "c/src/make.rs",
+            "use crate::Turn;\n\npub fn make() -> Turn {\n    crate::fresh();\n    Turn {\n        text: String::new(),\n    }\n}\n",
+        ),
+    ]);
+    let p = d.path();
+    // both on the trunk: lib comes first in the plan, but make does not stand on it, so make's
+    // tree lacks `fresh`: a dependency (as one chain, lib first, there is none)
+    let two = |make_base: &str| {
+        format!(
+            "[[slice]]\nid='lib'\ntitle='lib'\nbase='main'\ntake=['c/src/lib.rs']\n[[slice]]\nid='make'\ntitle='make'\nbase='{make_base}'\ntake=['c/src/make.rs']\n[fridge]\ntake=[]\n"
+        )
+    };
+    let ds = deps_of(p, &two("main"));
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    assert!(ds[0].starts_with("make: c/src/make.rs#"), "{ds:?}");
+    assert!(deps_of(p, &two("lib")).is_empty());
+    // what `cake plan` does with it: make stands on lib (lib moved first when it came later)
+    let later = "[[slice]]\nid='make'\ntitle='make'\nbase='main'\ntake=['c/src/make.rs']\n[[slice]]\nid='lib'\ntitle='lib'\nbase='main'\ntake=['c/src/lib.rs']\n[fridge]\ntake=[]\n";
+    let cut = Cut::parse(later).unwrap();
+    let us = units(p, "main", "wip").unwrap();
+    let owned = resolve(&us, &cut).unwrap();
+    let found = dependencies(p, "main", "wip", &cut, &us, &owned).unwrap();
+    let (plan, made) = cake_core::plan::chain_by_deps(later, &found).unwrap();
+    assert_eq!(made, [("make".to_string(), "lib".to_string())]);
+    let c = Cut::parse(&plan).unwrap();
+    let ids: Vec<&str> = c.slices.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["lib", "make"]);
+    assert_eq!(c.slices[1].base.as_deref(), Some("lib"));
+    assert!(deps_of(p, &plan).is_empty());
+}

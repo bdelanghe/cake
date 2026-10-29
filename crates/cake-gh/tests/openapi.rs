@@ -337,3 +337,40 @@ fn a_pr_in_a_native_stack_parses_with_its_short_stack_field() {
     let pr = Pr::from_github(&v).unwrap();
     assert_eq!(pr.number, 3);
 }
+
+/// The goldens are not decoration: a recorded reply whose shape drifts (a field renamed, a required
+/// one gone, a type changed) fails to parse. Each mutation of a real recorded PR must be refused.
+#[test]
+fn a_recorded_reply_that_drifts_is_refused() {
+    let good = golden("github/cake/pulls-3-stacked.json");
+    assert!(Pr::from_github(&good).is_ok());
+    let drift = |f: &dyn Fn(&mut Value)| {
+        let mut v = good.clone();
+        f(&mut v);
+        Pr::from_github(&v)
+    };
+    // renamed: `number` -> `num`
+    assert!(
+        drift(&|v| {
+            let n = v.as_object_mut().unwrap().remove("number").unwrap();
+            v["num"] = n;
+        })
+        .is_err()
+    );
+    // a required field gone: `head`
+    assert!(
+        drift(&|v| {
+            v.as_object_mut().unwrap().remove("head");
+        })
+        .is_err()
+    );
+    // a type changed: `draft` as a string
+    assert!(drift(&|v| v["draft"] = json!("false")).is_err());
+    // the stack's base ref gone (required by the description)
+    assert!(
+        drift(&|v| {
+            v["stack"]["base"].as_object_mut().unwrap().remove("ref");
+        })
+        .is_err()
+    );
+}

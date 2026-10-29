@@ -236,6 +236,29 @@ pub fn slice_with(
     Ok(made)
 }
 
+/// The tree of `owners`' hunks alone on `base` (applied in the order given): a slice's own tree is
+/// its chain's owners, bottom first. For a plan that is one chain it equals the cumulative step tree.
+pub fn tree_of_owners(
+    repo: &Path,
+    base: &str,
+    us: &[Unit],
+    owned: &Owned,
+    owners: &[&str],
+) -> Result<String> {
+    let idx = tempfile::NamedTempFile::new()?;
+    let idx_path = idx.path().to_str().unwrap().to_string();
+    let env = [("GIT_INDEX_FILE", idx_path.as_str())];
+    std::fs::remove_file(idx.path()).ok();
+    git(repo, &["read-tree", base], &env, None)?;
+    let mut applied = Vec::new();
+    for o in owners {
+        if let Some(ix) = owned.get(*o) {
+            apply(repo, &env, us, ix, &mut applied).with_context(|| format!("apply {o}"))?;
+        }
+    }
+    Ok(git(repo, &["write-tree"], &env, None)?.trim().to_string())
+}
+
 /// Apply each slice in order, then the fridge, on a scratch index starting at `base`; the result must be
 /// wip's tree. Returns the tree id after each owner, in order.
 pub fn tree_check(repo: &Path, base: &str, wip: &str, cut: &Cut) -> Result<()> {
