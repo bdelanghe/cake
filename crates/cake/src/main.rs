@@ -39,6 +39,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
+  sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF, --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
@@ -711,6 +712,96 @@ fn main() -> Result<()> {
             }
             if apply && landing.request.is_some() && result["status"] != "merged" {
                 bail!("the landing did not merge: {result}");
+            }
+        }
+        Some("sync") => {
+            // after a landing (cake-core sync.rs): which slices the trunk has, by content; the plan
+            // shrinks only once the author has rebased the wip onto it. Dry run unless --apply.
+            let text = std::fs::read_to_string(&plan)?;
+            let cut = Cut::parse(&text)?;
+            let onto = arg(&args, "--onto", &base_of(&cut));
+            let Some(was) = prev_lock() else {
+                bail!("cake sync reads {lock_file}: the cake as iced before the landing");
+            };
+            let marks = cake_core::sync::marks(&repo, &was, &onto, &mut |t| {
+                Ok(cake_core::cargo::derive(&repo, t, &was.wip, None)?.map(|d| d.tree))
+            })?;
+            let landed: Vec<String> = marks
+                .iter()
+                .filter(|m| m.landed)
+                .map(|m| m.slice.clone())
+                .collect();
+            let rebased = cake_core::sync::rebased(&repo, &onto, &wip);
+            let mut new_plan: Option<String> = None;
+            let eaten = landed.len() == cut.slices.len();
+            if !landed.is_empty() && rebased && !eaten {
+                // keep every remaining slice's branch: the new numbering must not rename it
+                let first = cake_core::sync::shrink(&text, &landed, &onto, &Default::default())?;
+                let after = Cut::parse(&first)?;
+                let heads = cut
+                    .slices
+                    .iter()
+                    .filter(|s| !landed.contains(&s.id))
+                    .map(|s| (s.id.clone(), cake_gh::head_of(&cut, &s.id)))
+                    .filter(|(id, h)| cake_gh::head_of(&after, id) != *h)
+                    .collect();
+                new_plan = Some(cake_core::sync::shrink(&text, &landed, &onto, &heads)?);
+            }
+            let apply = args.iter().any(|a| a == "--apply");
+            let mut written = false;
+            if let (true, Some(p)) = (apply, &new_plan) {
+                let c = Cut::parse(p)?;
+                let now = lock::ice(&repo, &onto, &wip, p, &c).map_err(|why| {
+                    anyhow::anyhow!(
+                        "not iced after the sync, plan left unchanged: {}",
+                        why.join("; ")
+                    )
+                })?;
+                std::fs::write(&plan, p)?;
+                let mut stamped = now.clone();
+                lock::stamp(&mut stamped, Some(&was), ts);
+                std::fs::write(&lock_file, stamped.to_toml())?;
+                let pins_path = arg(&args, "--pins", "cake.pins");
+                let mut pins = cake_core::pins::Pins::load(&pins_path)?;
+                for l in &landed {
+                    pins.unpin(l);
+                }
+                pins.save(&pins_path)?;
+                written = true;
+            }
+            if as_json {
+                show(json!({
+                    "onto": onto, "marks": marks, "rebased": rebased,
+                    "plan": new_plan, "written": written, "eaten": eaten,
+                }));
+            } else {
+                for m in &marks {
+                    println!(
+                        "{} {}: {}",
+                        if m.landed { "landed" } else { "open  " },
+                        m.slice,
+                        m.why
+                    );
+                }
+                match (landed.is_empty(), rebased, written) {
+                    (true, _, _) => println!("nothing has landed on {onto}"),
+                    _ if eaten => println!(
+                        "every slice has landed on {onto}: the cake is eaten (nothing left to plan)"
+                    ),
+                    (false, false, _) => println!(
+                        "the plan waits: the wip is not rebased onto {onto} yet (cake never rewrites it)"
+                    ),
+                    (false, true, false) => {
+                        println!(
+                            "dry run: --apply drops {} and re-bases the plan on {onto}",
+                            landed.join(", ")
+                        )
+                    }
+                    (false, true, true) => println!(
+                        "dropped {}; the plan stands on {onto}; iced, cake.lock written",
+                        landed.join(", ")
+                    ),
+                }
             }
         }
         Some("bake") => {

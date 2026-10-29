@@ -10,4 +10,5 @@ pub mod plan;
 pub mod records;
 pub mod resolve;
 pub mod shelf;
+pub mod sync;
 pub mod tree;
