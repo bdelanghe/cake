@@ -3783,53 +3783,44 @@
       ]
     },
     "pull-request-stack": {
+      "description": "The stack information associated with a pull request.",
       "properties": {
         "base": {
           "properties": {
             "ref": {
+              "description": "The base ref of the stack this pull request belongs to.",
+              "type": "string"
+            },
+            "sha": {
+              "description": "The base SHA of the stack this pull request belongs to.",
               "type": "string"
             }
           },
           "required": [
-            "ref"
+            "ref",
+            "sha"
           ],
           "type": "object"
         },
-        "created_at": {
-          "type": "string"
-        },
         "id": {
+          "description": "The ID of the stack that this pull request belongs to.",
           "type": "integer"
-        },
-        "node_id": {
-          "type": "string"
         },
         "number": {
+          "description": "The number of the stack that this pull request belongs to.",
           "type": "integer"
         },
-        "open": {
-          "description": "Whether the stack has any open pull request. False when all pull requests are merged or closed.",
-          "type": "boolean"
+        "position": {
+          "description": "The one-based position of this pull request within the stack, where 1 is the bottom of the stack.",
+          "type": "integer"
         },
-        "pull_requests": {
-          "items": {
-            "$ref": "#/definitions/pull-request-stack-pull-request"
-          },
-          "type": "array"
-        },
-        "url": {
-          "type": "string"
+        "size": {
+          "description": "The total number of pull requests in the stack.",
+          "type": "integer"
         }
       },
       "required": [
-        "id",
-        "number",
-        "node_id",
-        "url",
-        "base",
-        "open",
-        "created_at",
-        "pull_requests"
+        "base"
       ],
       "type": "object"
     },
@@ -6212,6 +6203,57 @@
         "subscriptions_url",
         "type",
         "url"
+      ],
+      "type": "object"
+    },
+    "stack": {
+      "properties": {
+        "base": {
+          "properties": {
+            "ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ref"
+          ],
+          "type": "object"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "id": {
+          "type": "integer"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "number": {
+          "type": "integer"
+        },
+        "open": {
+          "description": "Whether the stack has any open pull request. False when all pull requests are merged or closed.",
+          "type": "boolean"
+        },
+        "pull_requests": {
+          "items": {
+            "$ref": "#/definitions/pull-request-stack-pull-request"
+          },
+          "type": "array"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "number",
+        "node_id",
+        "url",
+        "base",
+        "open",
+        "created_at",
+        "pull_requests"
       ],
       "type": "object"
     },
