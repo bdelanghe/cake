@@ -85,9 +85,11 @@ impl ::std::convert::TryFrom<::std::string::String> for AuthorAssociation {
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct AutoMerge {
     ///Commit message for the merge commit.
-    pub commit_message: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub commit_message: ::std::option::Option<::std::string::String>,
     ///Title for the merge commit message.
-    pub commit_title: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub commit_title: ::std::option::Option<::std::string::String>,
     pub enabled_by: SimpleUser,
     ///The merge method to use.
     pub merge_method: AutoMergeMergeMethod,
