@@ -71,7 +71,8 @@ fn the_ready_run_from_the_bottom_lands_with_one_request_on_its_top() {
     .unwrap();
     assert!(l.request.is_none());
     assert_eq!(l.steps[0].why, "not pinned (still planning)");
-    // all pinned: a and b land in one request on b, with b's head as checked; c waits
+    // all pinned: a and b are the ready run; it lands one PR at a time from the bottom (each a
+    // signed squash), a first with a's head as checked; c waits
     let l = plan_land(&ws, "o/r", &prs, "main", &|_| true, &mut |s| {
         checks(&mut f, s)
     })
@@ -80,17 +81,34 @@ fn the_ready_run_from_the_bottom_lands_with_one_request_on_its_top() {
     assert_eq!(ready, [true, true, false]);
     assert_eq!(l.steps[2].why, "checks are still running");
     let req = l.request.unwrap();
-    assert_eq!(req.path, "/repos/o/r/pulls/2/merge-async");
-    assert_eq!(req.body, json!({"merge_method": "squash", "sha": sha(2)}));
+    assert_eq!(req.path, "/repos/o/r/pulls/1/merge-async");
+    assert_eq!(req.body, json!({"merge_method": "squash", "sha": sha(1)}));
     common::conforms(&common::spec(), &req).unwrap();
-    // sent to fakehub: the stack's PRs up to b merge; c stays open
-    let (st, v) = f.handle(&req.method, &req.path, req.body.clone()).unwrap();
-    assert_eq!(st, 202);
-    let uuid = v["details"]["uuid"].as_str().unwrap();
-    let (_, r) = f
-        .handle("GET", &format!("{}/{uuid}", req.path), Value::Null)
-        .unwrap();
-    assert_eq!(r["status"], "merged");
+    let send = |f: &mut Fake, req: &cake_gh::Request| {
+        let (st, v) = f.handle(&req.method, &req.path, req.body.clone()).unwrap();
+        assert_eq!(st, 202);
+        let uuid = v["details"]["uuid"].as_str().unwrap().to_string();
+        let (_, r) = f
+            .handle("GET", &format!("{}/{uuid}", req.path), Value::Null)
+            .unwrap();
+        assert_eq!(r["status"], "merged");
+    };
+    send(&mut f, &req);
+    // the next call starts above a: b, retargeted onto main
+    let open_now = open(&mut f);
+    let l = cake_gh::land::plan_land_after(
+        &ws,
+        "o/r",
+        &open_now,
+        "main",
+        &|_| true,
+        &mut |s| checks(&mut f, s),
+        &["a".into()],
+    )
+    .unwrap();
+    let req = l.request.unwrap();
+    assert_eq!(req.path, "/repos/o/r/pulls/2/merge-async");
+    send(&mut f, &req);
     let left: Vec<u64> = open(&mut f).iter().map(|p| p.number).collect();
     assert_eq!(left, [3]);
 }
