@@ -37,6 +37,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
   pin <slice> / unpin <slice>   a pinned slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unpinned (cake.pins)
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
+  deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
@@ -585,6 +586,34 @@ fn main() -> Result<()> {
             let me = std::env::current_exe()?;
             let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
             signed::serve_once(&me.to_string_lossy(), &chitin, &title, &targets, &state)?;
+        }
+        Some("deps") => {
+            // what each slice needs from a later owner, and the move that fixes it
+            let cut = load()?;
+            let base = base_of(&cut);
+            let us = tree::units(&repo, &base, &wip)?;
+            let owned = match resolve(&us, &cut) {
+                Ok(o) => o,
+                Err(p) => {
+                    for x in &p {
+                        eprintln!("{x}");
+                    }
+                    bail!("the plan does not resolve: {} problem(s)", p.len());
+                }
+            };
+            let ds = lock::dependencies(&repo, &base, &wip, &cut, &us, &owned)?;
+            if as_json {
+                show(json!({ "deps": ds }));
+            } else if ds.is_empty() {
+                println!("no slice needs anything from a later one");
+            } else {
+                for d in &ds {
+                    println!("{d}");
+                }
+            }
+            if !ds.is_empty() {
+                bail!("{} dependenc(ies) on later owners", ds.len());
+            }
         }
         Some("bake") => {
             let text = std::fs::read_to_string(&plan)?;
