@@ -1,4 +1,5 @@
 mod signed;
+mod watch;
 
 use std::path::PathBuf;
 
@@ -37,6 +38,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
   pin <slice> / unpin <slice>   a pinned slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unpinned (cake.pins)
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
+  watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF, --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
@@ -588,6 +590,31 @@ fn main() -> Result<()> {
             let me = std::env::current_exe()?;
             let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
             signed::serve_once(&me.to_string_lossy(), &chitin, &title, &targets, &state)?;
+        }
+        Some("watch") => {
+            // serve every wip that moved (watch.rs): --targets <toml> --state <dir> [--land]
+            let targets: watch::Targets =
+                toml::from_str(&std::fs::read_to_string(arg(&args, "--targets", ""))?)?;
+            let state = PathBuf::from(arg(&args, "--state", ""));
+            if state.as_os_str().is_empty() {
+                bail!("usage: cake watch --targets <toml> --state <dir> [--land]");
+            }
+            let me = std::env::current_exe()?;
+            let land = args.iter().any(|a| a == "--land");
+            let out = watch::watch_once(&me.to_string_lossy(), &targets, &state, land)?;
+            if as_json {
+                show(json!(out));
+            } else {
+                for o in &out {
+                    println!(
+                        "{} {} {}: {}",
+                        o.state,
+                        o.branch,
+                        &o.head.get(..12).unwrap_or(""),
+                        o.detail
+                    );
+                }
+            }
         }
         Some("deps") => {
             // what each slice needs from a later owner, and the move that fixes it
