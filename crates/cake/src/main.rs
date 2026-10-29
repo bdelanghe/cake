@@ -1,3 +1,4 @@
+mod accept;
 mod signed;
 mod watch;
 
@@ -40,6 +41,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
+  land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF, --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
@@ -681,6 +683,75 @@ fn main() -> Result<()> {
                 }
                 Ok(v)
             };
+            // --accept-failed ci-definition --approval <id>: accept.rs; anything else is refused
+            let accept_name = arg(&args, "--accept-failed", "");
+            let approval_id = arg(&args, "--approval", "");
+            let accepting = match (accept_name.as_str(), approval_id.as_str()) {
+                ("", "") => None,
+                (a, _) if a != accept::ACCEPTABLE => {
+                    bail!(
+                        "--accept-failed takes exactly `{}`, not {a:?}",
+                        accept::ACCEPTABLE
+                    )
+                }
+                (_, "") => bail!("--accept-failed needs --approval <chitin msg id>"),
+                (_, id) => {
+                    let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
+                    let chitin_state = std::env::var("CHITIN_STATE_DIR")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| {
+                            PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                                .join(".local/state/chitin")
+                        });
+                    let ap = accept::approval(&chitin, &chitin_state, id)?;
+                    // the plan as approved: the same plan, wip and lock, with no pins
+                    // a pins file that does not exist reads as no pins
+                    let no_pins =
+                        std::env::temp_dir().join(format!("cake-no-pins-{}", std::process::id()));
+                    let me = std::env::current_exe()?;
+                    let o = std::process::Command::new(me)
+                        .args([
+                            "serve",
+                            "pr",
+                            "--dry-run",
+                            "--json",
+                            "--github-repo",
+                            &gh_repo,
+                        ])
+                        .args([
+                            "--repo",
+                            &repo.to_string_lossy(),
+                            "--plan",
+                            &plan,
+                            "--wip",
+                            &wip,
+                            "--lock",
+                            &lock_file,
+                        ])
+                        .arg("--pins")
+                        .arg(no_pins.join("cake.pins"))
+                        .output()?;
+                    if !o.status.success() {
+                        bail!(
+                            "the approved plan's dry run failed: {}",
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        );
+                    }
+                    let v: serde_json::Value = serde_json::from_slice(&o.stdout)?;
+                    let sha = v["plan_sha256"].as_str().unwrap_or("").to_string();
+                    if sha.is_empty() || !ap.text.contains(&sha) {
+                        bail!(
+                            "approval {} does not name this plan (sha256 {sha}); its text: {:?}; nothing lands",
+                            ap.msg_id,
+                            ap.text
+                        );
+                    }
+                    Some((ap, sha))
+                }
+            };
+            let accept_check = accepting.as_ref().map(|_| accept::ACCEPTABLE);
+            let mut runs_of: std::collections::BTreeMap<String, Vec<cake_gh::land::Run>> =
+                Default::default();
             let landing = cake_gh::land::plan_land(
                 &ws,
                 &gh_repo,
@@ -688,14 +759,79 @@ fn main() -> Result<()> {
                 &trunk,
                 &|s| pins.get(s).is_some(),
                 &mut |sha| {
-                    cake_gh::land::Checks::from_github(&get(format!(
-                        "/repos/{gh_repo}/commits/{sha}/check-runs"
-                    ))?)
+                    let v = get(format!("/repos/{gh_repo}/commits/{sha}/check-runs"))?;
+                    runs_of.insert(sha.to_string(), cake_gh::land::runs(&v)?);
+                    cake_gh::land::Checks::from_github_accepting(&v, accept_check)
                 },
             )?;
             let apply = args.iter().any(|a| a == "--apply");
+            // the record of a landing past a failed check: printed, logged, commented, in the commit
+            let mut record = match (&accepting, &landing.request) {
+                (Some((ap, sha)), Some(req)) => {
+                    let top: u64 = req
+                        .path
+                        .rsplit('/')
+                        .nth(1)
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0);
+                    let slices = landing
+                        .steps
+                        .iter()
+                        .filter(|s| s.ready)
+                        .map(|s| {
+                            let head = open
+                                .iter()
+                                .find(|p| Some(p.number) == s.pr)
+                                .map(|p| p.head_sha.clone())
+                                .unwrap_or_default();
+                            accept::SliceRecord {
+                                slice: s.slice.clone(),
+                                pr: s.pr,
+                                checks: runs_of.get(&head).cloned().unwrap_or_default(),
+                                head_sha: head,
+                            }
+                        })
+                        .collect();
+                    Some(accept::Record {
+                        at: format!("unix:{ts}"),
+                        repo: gh_repo.clone(),
+                        plan_sha256: sha.clone(),
+                        accepted_failed: accept::ACCEPTABLE.into(),
+                        approval: ap.clone(),
+                        slices,
+                        landing_pr: Some(top),
+                        applied: apply,
+                        result: serde_json::Value::Null,
+                    })
+                }
+                _ => None,
+            };
+            let mut landing = landing;
+            if let (Some(r), Some(req)) = (&record, landing.request.as_mut()) {
+                req.body["commit_message"] = json!(r.commit_message());
+            }
+            if let Some(r) = &record
+                && !as_json
+            {
+                println!("{}", r.markdown());
+            }
             let mut result = serde_json::Value::Null;
             if let (true, Some(req)) = (apply, &landing.request) {
+                if let Some(r) = &record {
+                    let n = r.landing_pr.unwrap_or(0);
+                    let (st, v) = cake_gh::client::send(
+                        &url,
+                        &cake_gh::Request {
+                            method: "POST".into(),
+                            path: format!("/repos/{gh_repo}/issues/{n}/comments"),
+                            body: json!({ "body": r.markdown() }),
+                            slice: None,
+                        },
+                    )?;
+                    if st >= 300 {
+                        bail!("POST the audit comment on #{n} -> {st}: {v}; nothing landed");
+                    }
+                }
                 let (st, v) = cake_gh::client::send(&url, req)?;
                 if st >= 300 {
                     bail!("{} {} -> {st}: {v}", req.method, req.path);
@@ -711,9 +847,23 @@ fn main() -> Result<()> {
                     std::thread::sleep(std::time::Duration::from_secs(4));
                 }
             }
+            if let Some(r) = record.as_mut() {
+                r.result = result.clone();
+                if apply {
+                    let state = PathBuf::from(arg(
+                        &args,
+                        "--state",
+                        &format!(
+                            "{}/.local/state/cake",
+                            std::env::var("HOME").unwrap_or_default()
+                        ),
+                    ));
+                    accept::append_audit(&state, r)?;
+                }
+            }
             if as_json {
                 show(
-                    json!({"steps": landing.steps, "request": landing.request, "applied": apply, "result": result}),
+                    json!({"steps": landing.steps, "request": landing.request, "applied": apply, "result": result, "accepted": record}),
                 );
             } else {
                 for s in &landing.steps {
