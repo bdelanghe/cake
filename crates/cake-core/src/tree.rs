@@ -71,6 +71,60 @@ pub fn tree_of(repo: &Path, r: &str) -> Option<String> {
     .filter(|t| !t.is_empty())
 }
 
+/// After the slice below `head` landed as a squash on `onto`: `head`'s commit again, on `onto`
+/// (same tree, message, author, committer and dates), when `onto`'s tree is exactly `head`'s
+/// parent's tree. GitHub merges a retargeted PR against the pre-squash merge base, so a slice
+/// that edits the lines the one below it edited conflicts though nothing differs; re-parented, it
+/// merges as itself. `None` when `head` is a merge, already on `onto`, or `onto` differs from its
+/// parent (something else landed in between: that is the author's rebase).
+pub fn reparent_onto(repo: &Path, onto: &str, head: &str) -> Result<Option<String>> {
+    let parents = git(repo, &["rev-list", "--parents", "-n1", head], &[], None)?;
+    let ids: Vec<&str> = parents.split_whitespace().collect();
+    let [_, parent] = ids[..] else {
+        return Ok(None);
+    };
+    let onto_id = rev(repo, onto)?;
+    if parent == onto_id || tree_of(repo, parent) != tree_of(repo, &onto_id) {
+        return Ok(None);
+    }
+    let field = |f: &str| -> Result<String> {
+        Ok(git(
+            repo,
+            &["log", "-1", &format!("--format={f}"), head],
+            &[],
+            None,
+        )?
+        .trim_end_matches('\n')
+        .to_string())
+    };
+    let (an, ae, ad, cn, ce, cd) = (
+        field("%an")?,
+        field("%ae")?,
+        field("%aI")?,
+        field("%cn")?,
+        field("%ce")?,
+        field("%cI")?,
+    );
+    // the message exactly as stored (after the header's blank line)
+    let raw = git(repo, &["cat-file", "commit", head], &[], None)?;
+    let msg = raw.split_once("\n\n").map_or("", |(_, m)| m).to_string();
+    let tree = tree_of(repo, head).context("head has no tree")?;
+    let new = git(
+        repo,
+        &["commit-tree", &tree, "-p", &onto_id, "-F", "-"],
+        &[
+            ("GIT_AUTHOR_NAME", &an),
+            ("GIT_AUTHOR_EMAIL", &ae),
+            ("GIT_AUTHOR_DATE", &ad),
+            ("GIT_COMMITTER_NAME", &cn),
+            ("GIT_COMMITTER_EMAIL", &ce),
+            ("GIT_COMMITTER_DATE", &cd),
+        ],
+        Some(&msg),
+    )?;
+    Ok(Some(new.trim().to_string()))
+}
+
 /// The units of `base..wip`.
 pub fn units(repo: &Path, base: &str, wip: &str) -> Result<Vec<Unit>> {
     let d = git(
