@@ -236,6 +236,83 @@ fn approval(chitin: &str, state: &std::path::Path, id: &str) -> Result<accept::A
     Ok(ap)
 }
 
+/// After a squash landed `landed_to`: the PRs above it in the chain, each put back on the one
+/// below it (the trunk for the first) as itself (`tree::reparent_onto`), pushed with a lease to
+/// `--remote` (default origin). GitHub merges a retargeted PR against the pre-squash base, so a
+/// slice editing the lines the landed one edited conflicts though nothing differs (home #895,
+/// 2026-10-29). Stops at the first PR whose parent's tree is not the one below's: that is the
+/// author's rebase. Plan shas and approvals do not move: they never name commit ids.
+fn restack_after(
+    repo: &std::path::Path,
+    args: &[String],
+    trunk: &str,
+    open: &[cake_gh::Pr],
+    steps: &[cake_gh::land::Step],
+    landed_to: Option<u64>,
+) -> Result<()> {
+    use cake_core::tree::{reparent_onto, rev};
+    let remote = arg(args, "--remote", "origin");
+    let above: Vec<&cake_gh::Pr> = steps
+        .iter()
+        .skip_while(|s| s.pr != landed_to)
+        .skip(1)
+        .map_while(|s| open.iter().find(|p| Some(p.number) == s.pr))
+        .collect();
+    if above.is_empty() {
+        return Ok(());
+    }
+    let git = |a: &[&str]| -> Result<()> {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(a)
+            .status()?;
+        if !st.success() {
+            bail!("git {}", a.join(" "));
+        }
+        Ok(())
+    };
+    let mut refs = vec![format!("+refs/heads/{trunk}:refs/remotes/{remote}/{trunk}")];
+    refs.extend(
+        above
+            .iter()
+            .map(|p| format!("+refs/heads/{0}:refs/remotes/{remote}/{0}", p.head)),
+    );
+    let mut fetch = vec!["fetch", "-q", remote.as_str()];
+    fetch.extend(refs.iter().map(String::as_str));
+    git(&fetch)?;
+    let mut onto = rev(repo, &format!("{remote}/{trunk}"))?;
+    for p in above {
+        let Some(new) = reparent_onto(repo, &onto, &p.head_sha)? else {
+            if rev(repo, &format!("{}^", p.head_sha)).ok().as_deref() == Some(onto.as_str()) {
+                onto = p.head_sha.clone();
+                continue;
+            }
+            eprintln!(
+                "restack: #{} is not on what landed below it: the author rebases",
+                p.number
+            );
+            break;
+        };
+        git(&[
+            "push",
+            "-q",
+            &format!("--force-with-lease=refs/heads/{}:{}", p.head, p.head_sha),
+            &remote,
+            &format!("{new}:refs/heads/{}", p.head),
+        ])?;
+        println!(
+            "restacked #{} ({}): {} -> {}",
+            p.number,
+            p.head,
+            &p.head_sha[..7.min(p.head_sha.len())],
+            &new[..7]
+        );
+        onto = new;
+    }
+    Ok(())
+}
+
 /// The pins (`--pins`, default `cake.pins`).
 fn pins_now(args: &[String]) -> Result<cake_core::pins::Pins> {
     cake_core::pins::Pins::load(&arg(args, "--pins", "cake.pins"))
@@ -1048,6 +1125,9 @@ fn main() -> Result<()> {
                     .nth(1)
                     .and_then(|n| n.parse::<u64>().ok())
             });
+            if apply && result["status"] == "merged" {
+                restack_after(&repo, &args, &trunk, &open, &landing.steps, landed_to)?;
+            }
             let more = landing
                 .steps
                 .iter()
