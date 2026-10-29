@@ -219,6 +219,23 @@ fn why_sentence(prose: &str) -> Option<String> {
     Some(para.to_string())
 }
 
+/// The approval `id`, refused when it is in the void list (`CAKE_VOID_APPROVALS`, default
+/// `~/.lobby/ops/cake-home/VOID_APPROVALS`: one id prefix per line, `#` comments) before and after
+/// it resolves: an approval given by mistake or superseded lands nothing, though its signature verifies.
+fn approval(chitin: &str, state: &std::path::Path, id: &str) -> Result<accept::Approval> {
+    let path = std::env::var("CAKE_VOID_APPROVALS").unwrap_or_else(|_| {
+        format!(
+            "{}/.lobby/ops/cake-home/VOID_APPROVALS",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let void = std::fs::read_to_string(&path).unwrap_or_default();
+    accept::not_void(&void, &path, id)?;
+    let ap = accept::approval(chitin, state, id)?;
+    accept::not_void(&void, &path, &ap.msg_id)?;
+    Ok(ap)
+}
+
 /// The pins (`--pins`, default `cake.pins`).
 fn pins_now(args: &[String]) -> Result<cake_core::pins::Pins> {
     cake_core::pins::Pins::load(&arg(args, "--pins", "cake.pins"))
@@ -705,7 +722,7 @@ fn main() -> Result<()> {
                             PathBuf::from(std::env::var("HOME").unwrap_or_default())
                                 .join(".local/state/chitin")
                         });
-                    let ap = accept::approval(&chitin, &chitin_state, id)?;
+                    let ap = approval(&chitin, &chitin_state, id)?;
                     // the plan as approved: the same plan, wip and lock, with no pins
                     // a pins file that does not exist reads as no pins
                     let no_pins =
@@ -873,7 +890,7 @@ fn main() -> Result<()> {
                         PathBuf::from(std::env::var("HOME").unwrap_or_default())
                             .join(".local/state/chitin")
                     });
-                let ru = accept::approval(&chitin, &chitin_state, &ruling_id)?;
+                let ru = approval(&chitin, &chitin_state, &ruling_id)?;
                 if !(ru.text.contains("bypass_rules")
                     && ru.text.contains(&format!("on {gh_repo}"))
                     && ru.text.contains("required-signed-commits"))
@@ -914,7 +931,7 @@ fn main() -> Result<()> {
                         PathBuf::from(std::env::var("HOME").unwrap_or_default())
                             .join(".local/state/chitin")
                     });
-                let ap = accept::approval(&chitin, &chitin_state, &id)?;
+                let ap = approval(&chitin, &chitin_state, &id)?;
                 if !ap.text.contains(&want) || head.len() < 12 || !ap.text.contains(&head[..12]) {
                     bail!(
                         "approval {} does not name `{want}` with head {}; its text: {:?}; nothing was sent",
