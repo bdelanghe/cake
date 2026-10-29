@@ -696,6 +696,44 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
 }
 
 #[test]
+fn expect_plan_refuses_unless_the_requests_are_the_approved_ones() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .args([
+                "serve",
+                "pr",
+                "--wip",
+                "wip",
+                "--plan",
+                "plan.toml",
+                "--github-repo",
+                "o/r",
+                "--dry-run",
+                "--json",
+                "--only",
+                "pr/1",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let o = run(&[]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let sha = v["plan_sha256"].as_str().unwrap().to_string();
+    assert_eq!(sha.len(), 64);
+    assert!(run(&["--expect-plan", &sha]).status.success());
+    // the plan moves (a new outcome): the approved hash no longer matches, nothing is served
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing, renamed'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    let o = run(&["--expect-plan", &sha]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("the plan changed since it was approved"));
+}
+
+#[test]
 fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
     let d = repo();
     std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\nreviewers=['octo']\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\noutcome='Second thing'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
