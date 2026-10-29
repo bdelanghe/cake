@@ -126,3 +126,9 @@ merge-async, check-runs, branches — and `cargo run -p cake-gh-gen -- subset <a
 `-- generate` (typify) rebuild both. A test regenerates and fails on any difference; recorded real replies must parse
 into the generated types, and every request body cake builds must be a value of its generated request type. The
 GraphQL draft/ready mutations are checked against an extract of GitHub's published GraphQL schema.
+
+## Dependencies between slices (`cake deps`)
+`cake deps` lists what a slice needs from a later owner, read lexically from the Rust hunks:
+- a name it uses that only a later slice defines (an item new to the wip, in the same crate's `src/`);
+- a `pub` field it adds whose initializers, inside existing `S { … }` literals, sit in later slices or the fridge.
+Each dependency comes with the `cake move` that fixes it. `cake ice` refuses a plan that has any (so `ice --check` and `serve` do too).

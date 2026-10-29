@@ -52,8 +52,44 @@ pub fn ice(
     let us = tree::units(repo, base, wip).map_err(fail)?;
     match resolve(&us, cut) {
         Err(p) => Err(p.iter().map(|x| x.to_string()).collect()),
-        Ok(owned) => ice_with(repo, base, wip, plan_text, cut, &us, &owned),
+        Ok(owned) => {
+            // a slice that needs what only a later owner has does not build: not iced
+            let why: Vec<String> = dependencies(repo, base, wip, cut, &us, &owned)
+                .map_err(fail)?
+                .iter()
+                .map(|d| d.to_string())
+                .collect();
+            if !why.is_empty() {
+                return Err(why);
+            }
+            ice_with(repo, base, wip, plan_text, cut, &us, &owned)
+        }
     }
+}
+
+/// What each owner needs from a later one ([`crate::deps`]), for a resolved cake.
+pub fn dependencies(
+    repo: &Path,
+    base: &str,
+    wip: &str,
+    cut: &Cut,
+    us: &[crate::diff::Unit],
+    owned: &tree::Owned,
+) -> anyhow::Result<Vec<crate::deps::Dep>> {
+    let mut owner_of = vec![String::from("fridge"); us.len()];
+    for (o, ix) in owned {
+        for &i in ix {
+            owner_of[i] = o.clone();
+        }
+    }
+    let mut order: std::collections::BTreeMap<String, usize> = cut
+        .slices
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.clone(), i))
+        .collect();
+    order.insert("fridge".into(), cut.slices.len());
+    crate::deps::deps(repo, base, wip, us, &owner_of, &order)
 }
 
 /// `ice` for a caller that already resolved (so a verb diffs and resolves once).
