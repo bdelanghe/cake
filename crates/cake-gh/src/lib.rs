@@ -1176,6 +1176,17 @@ impl Fake {
                             .collect()
                     })
                     .unwrap_or_default();
+                // GitHub bypasses rules only for the bottom-most unmerged PR of a stack (measured
+                // 2026-10-29 on bdelanghe/home #864)
+                let open_below = below
+                    .iter()
+                    .any(|m| self.prs.iter().any(|q| q.number == *m && q.state == "open"));
+                if body["bypass_rules"] == true && open_below {
+                    return Ok((
+                        400,
+                        json!({ "status": "failed", "details": { "message": "Rules can only be bypassed when merging the bottom-most unmerged pull request in the stack." } }),
+                    ));
+                }
                 for m in below.iter().chain([n].iter()) {
                     if let Some(q) = self
                         .prs
@@ -1184,6 +1195,15 @@ impl Fake {
                     {
                         q.state = "closed".into();
                     }
+                }
+                // GitHub retargets the PR above onto the merged one's base
+                let (head, base) = (p.head.clone(), p.base.clone());
+                for q in self
+                    .prs
+                    .iter_mut()
+                    .filter(|q| q.state == "open" && q.base == head)
+                {
+                    q.base = base.clone();
                 }
                 let sha = format!("{:040x}", 0xfeed0000u64 + n);
                 self.merges.push((uuid.clone(), sha));
