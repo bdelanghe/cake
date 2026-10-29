@@ -326,3 +326,13 @@ fn real_creates_on_bdelanghe_cake_conform_and_the_stack_takes_the_next_issue_num
         assert!(fake.get(k).is_some(), "fakehub's stack reply lacks {k}");
     }
 }
+
+#[test]
+fn a_pr_in_a_native_stack_parses_with_its_short_stack_field() {
+    // recorded: home #814, the bottom of Stack #816; its `stack` is {base, id, number, position, size}
+    let v = golden("github/home/pulls-814.json");
+    assert_eq!(v["stack"]["position"], 1);
+    let pr = Pr::from_github(&v).unwrap();
+    assert_eq!(pr.number, 814);
+    assert!(pr.draft);
+}

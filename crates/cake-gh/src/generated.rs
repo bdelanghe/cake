@@ -2434,24 +2434,31 @@ pub struct PullRequestSimpleLinks {
     pub self_: Link,
     pub statuses: Link,
 }
-///`PullRequestStack`
+///The stack information associated with a pull request.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct PullRequestStack {
     pub base: PullRequestStackBase,
-    pub created_at: ::std::string::String,
-    pub id: i64,
-    pub node_id: ::std::string::String,
-    pub number: i64,
-    ///Whether the stack has any open pull request. False when all pull requests are merged or closed.
-    pub open: bool,
-    pub pull_requests: ::std::vec::Vec<PullRequestStackPullRequest>,
-    pub url: ::std::string::String,
+    ///The ID of the stack that this pull request belongs to.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub id: ::std::option::Option<i64>,
+    ///The number of the stack that this pull request belongs to.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub number: ::std::option::Option<i64>,
+    ///The one-based position of this pull request within the stack, where 1 is the bottom of the stack.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub position: ::std::option::Option<i64>,
+    ///The total number of pull requests in the stack.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub size: ::std::option::Option<i64>,
 }
 ///`PullRequestStackBase`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct PullRequestStackBase {
+    ///The base ref of the stack this pull request belongs to.
     #[serde(rename = "ref")]
     pub ref_: ::std::string::String,
+    ///The base SHA of the stack this pull request belongs to.
+    pub sha: ::std::string::String,
 }
 ///`PullRequestStackMinimal`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
@@ -10021,6 +10028,25 @@ pub struct SimpleUser {
     pub url: ::std::string::String,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub user_view_type: ::std::option::Option<::std::string::String>,
+}
+///`Stack`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct Stack {
+    pub base: StackBase,
+    pub created_at: ::std::string::String,
+    pub id: i64,
+    pub node_id: ::std::string::String,
+    pub number: i64,
+    ///Whether the stack has any open pull request. False when all pull requests are merged or closed.
+    pub open: bool,
+    pub pull_requests: ::std::vec::Vec<PullRequestStackPullRequest>,
+    pub url: ::std::string::String,
+}
+///`StackBase`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct StackBase {
+    #[serde(rename = "ref")]
+    pub ref_: ::std::string::String,
 }
 ///`StacksAddBody`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]

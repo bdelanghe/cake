@@ -62,7 +62,9 @@ pub const OPERATIONS: &[(&str, &str, &str, &str)] = &[
     (
         "post",
         "/repos/{owner}/{repo}/stacks",
-        "pull-request-stack",
+        // not `pull-request-stack`: that is the description's name for a PR's `stack` field
+        // (base, size, position), a different shape
+        "stack",
         "stacks-create-body",
     ),
     ("get", "/repos/{owner}/{repo}/stacks", "", ""),
