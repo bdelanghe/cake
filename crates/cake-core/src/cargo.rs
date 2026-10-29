@@ -5,7 +5,8 @@
 //! - `Cargo.lock` is the wip's, pruned by cargo (`cargo metadata --offline`) to what those members
 //!   use, so no version moves and the result is a function of the tree and the wip;
 //! - the workspace must then load (`cargo metadata --offline --locked`), or the slice is refused;
-//! - optionally the plan's gate (`[meta] gate`, a shell command) runs in the slice's tree.
+//! - optionally the plan's gate (`[meta] gate`, a shell command) runs in the slice's tree, with or
+//!   without a Cargo workspace (a tree with none is only gated).
 
 use std::path::Path;
 use std::process::Command;
@@ -42,6 +43,30 @@ fn run(dir: &Path, cmd: &mut Command, what: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+/// `tree` extracted into `<d>/src`.
+fn extract(repo: &Path, tree: &str, d: &Path) -> Result<std::path::PathBuf> {
+    let tar = d.join(".cake-tree.tar");
+    git(
+        repo,
+        &["archive", "--format=tar", "-o", tar.to_str().unwrap(), tree],
+        &[],
+        None,
+    )?;
+    let src = d.join("src");
+    std::fs::create_dir(&src)?;
+    run(&src, Command::new("tar").arg("-xf").arg(&tar), "tar -x")?;
+    Ok(src)
+}
+
+fn run_gate(src: &Path, g: &str) -> Result<()> {
+    run(
+        src,
+        Command::new("sh").args(["-c", g]),
+        &format!("gate `{g}`"),
+    )
+    .map(|_| ())
+}
+
 /// `toml` with the `members = [ ... ]` entries whose `<dir>/Cargo.toml` is missing under `root`
 /// taken out; the dropped entries. Only the one-entry-per-line form is edited; any other form is
 /// left as it is (and the load check decides).
@@ -72,23 +97,24 @@ pub fn prune_members(toml: &str, root: &Path) -> (String, Vec<String>) {
 
 /// Derive the workspace of `tree` (see the module doc). `None` when the tree has no root
 /// `[workspace]`. `gate`: a shell command run in the derived tree; its failure refuses the slice.
+/// A tree with no root `[workspace]` derives nothing, but the gate still runs in it.
 pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<Option<Derived>> {
     let root_toml = match git(repo, &["show", &format!("{tree}:Cargo.toml")], &[], None) {
-        Ok(t) if t.lines().any(|l| l.trim() == "[workspace]") => t,
-        _ => return Ok(None),
+        Ok(t) if t.lines().any(|l| l.trim() == "[workspace]") => Some(t),
+        _ => None,
     };
+    if root_toml.is_none() && gate.is_none() {
+        return Ok(None);
+    }
     let dir = tempfile::tempdir()?;
     let d = dir.path();
-    let tar = d.join(".cake-tree.tar");
-    git(
-        repo,
-        &["archive", "--format=tar", "-o", tar.to_str().unwrap(), tree],
-        &[],
-        None,
-    )?;
-    let src = d.join("src");
-    std::fs::create_dir(&src)?;
-    run(&src, Command::new("tar").arg("-xf").arg(&tar), "tar -x")?;
+    let src = extract(repo, tree, d)?;
+    let Some(root_toml) = root_toml else {
+        if let Some(g) = gate {
+            run_gate(&src, g)?;
+        }
+        return Ok(None);
+    };
     let (toml, dropped) = prune_members(&root_toml, &src);
     std::fs::write(src.join("Cargo.toml"), &toml)?;
     let wip_lock = git(repo, &["show", &format!("{wip}:Cargo.lock")], &[], None).ok();
@@ -134,11 +160,7 @@ pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<
         )?;
     }
     if let Some(g) = gate {
-        run(
-            &src,
-            Command::new("sh").args(["-c", g]),
-            &format!("gate `{g}`"),
-        )?;
+        run_gate(&src, g)?;
     }
     // the slice tree with the derived Cargo.toml and Cargo.lock
     let index = d.join(".cake-index");
