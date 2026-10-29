@@ -405,3 +405,63 @@ fn the_gate_runs_in_a_tree_with_no_cargo_workspace() {
     assert!(!format!("{e:#}").contains("02-b"), "{e:#}");
     assert!(gated("test -f a.rs").is_ok());
 }
+
+/// A slice can be a whole commit: ordered commits that edit the same lines again cannot be cut
+/// from the final diff by hunk, but each commit's tree is already its slice.
+#[test]
+fn slices_that_are_commits_bake_to_exactly_those_trees_in_order() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    out(p, &["init", "-q", "-b", "main"]);
+    out(p, &["config", "user.email", "me@x"]);
+    out(p, &["config", "user.name", "me"]);
+    std::fs::write(p.join("f"), "a\n").unwrap();
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-qm", "base"]);
+    out(p, &["checkout", "-qb", "wip"]);
+    let mut commits = vec![];
+    for (i, text) in ["a\nb\n", "a\nb\nc\n", "a\nB\nc\n"].iter().enumerate() {
+        std::fs::write(p.join("f"), text).unwrap();
+        out(p, &["commit", "-qam", &format!("step {i}")]);
+        commits.push(out(p, &["rev-parse", "HEAD"]));
+    }
+    let plan = format!(
+        "[meta]\nbase = 'main'\n[[slice]]\nid = 'one'\ntitle = 'one'\ncommit = '{}'\n[[slice]]\nid = 'two'\ntitle = 'two'\ncommit = '{}'\n[[slice]]\nid = 'three'\ntitle = 'three'\ncommit = '{}'\n[fridge]\ntake = []\n",
+        commits[0], commits[1], commits[2]
+    );
+    let cut = Cut::parse(&plan).unwrap();
+    let lock = ice(p, "main", "wip", &plan, &cut).unwrap();
+    let b = bake(
+        p,
+        "main",
+        "wip",
+        &cut,
+        &lock,
+        |id| id.to_string(),
+        None,
+        None,
+    )
+    .unwrap();
+    for (i, c) in commits.iter().enumerate() {
+        assert_eq!(b[i].tree, out(p, &["rev-parse", &format!("{c}^{{tree}}")]));
+    }
+    assert_eq!(b[0].parent, out(p, &["rev-parse", "main"]));
+    assert_eq!(b[1].parent, b[0].commit);
+    assert_eq!(b[2].parent, b[1].commit);
+    // out of order, or not reaching the wip: refused, named
+    let swapped = plan
+        .replace(&commits[0], "X")
+        .replace(&commits[1], &commits[0])
+        .replace("X", &commits[1]);
+    let e = ice(p, "main", "wip", &swapped, &Cut::parse(&swapped).unwrap()).unwrap_err();
+    assert!(e.iter().any(|x| x.contains("does not come after")), "{e:?}");
+    let short = format!(
+        "[meta]\nbase = 'main'\n[[slice]]\nid = 'one'\ntitle = 'one'\ncommit = '{}'\n[fridge]\ntake = []\n",
+        commits[0]
+    );
+    let e = ice(p, "main", "wip", &short, &Cut::parse(&short).unwrap()).unwrap_err();
+    assert!(
+        e.iter().any(|x| x.contains("every commit must be a slice")),
+        "{e:?}"
+    );
+}
