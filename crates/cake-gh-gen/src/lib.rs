@@ -103,11 +103,23 @@ pub const OPERATIONS: &[(&str, &str, &str, &str)] = &[
 
 /// Fields the description calls required strings but GitHub sends as `null`: (definition, path to
 /// the property schema, the reply that shows it). Each becomes `[type, null]` and leaves `required`.
-pub const DEVIATIONS: &[(&str, &[&str], &str)] = &[(
-    "pull-request-stack",
-    &["properties", "base", "properties", "sha"],
-    "a closed PR's stack base sha is null (crates/cake-gh/tests/golden/github/cake/pulls-3-stacked.json)",
-)];
+pub const DEVIATIONS: &[(&str, &[&str], &str)] = &[
+    (
+        "pull-request-stack",
+        &["properties", "base", "properties", "sha"],
+        "a closed PR's stack base sha is null (crates/cake-gh/tests/golden/github/cake/pulls-3-stacked.json)",
+    ),
+    (
+        "auto-merge",
+        &["properties", "commit_message"],
+        "measured 2026-10-29 on a private repo PR armed by an App: auto_merge.commit_message null",
+    ),
+    (
+        "auto-merge",
+        &["properties", "commit_title"],
+        "measured 2026-10-29 on a private repo PR armed by an App: auto_merge.commit_title null",
+    ),
+];
 
 /// The `required` list of the object holding the last key of `path` in definition `def`.
 fn parent_required<'a>(

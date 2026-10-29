@@ -374,3 +374,17 @@ fn a_recorded_reply_that_drifts_is_refused() {
         .is_err()
     );
 }
+
+/// A PR armed with auto-merge by an App carries `auto_merge` with a null commit_message and
+/// commit_title (measured 2026-10-29); it must still parse.
+#[test]
+fn a_pr_armed_with_auto_merge_and_no_message_parses() {
+    let mut v = golden("github/cake/pulls-3-stacked.json");
+    v["auto_merge"] = json!({
+        "enabled_by": v["user"].clone(),
+        "merge_method": "squash",
+        "commit_title": null,
+        "commit_message": null,
+    });
+    assert!(Pr::from_github(&v).is_ok());
+}
