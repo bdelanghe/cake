@@ -201,10 +201,11 @@ pub fn slice_with(
     us: &[Unit],
     owned: &Owned,
 ) -> Result<Vec<(String, String)>> {
-    let idx = tempfile::NamedTempFile::new()?;
-    let idx_path = idx.path().to_str().unwrap().to_string();
+    // a scratch index in its own directory: a temp file removed and re-used as an index could be
+    // handed to another process meanwhile, and two gits on one index collide on its .lock
+    let idx = tempfile::tempdir()?;
+    let idx_path = idx.path().join("index").to_str().unwrap().to_string();
     let env = [("GIT_INDEX_FILE", idx_path.as_str())];
-    std::fs::remove_file(idx.path()).ok();
     git(repo, &["read-tree", base], &env, None)?;
     let mut prev = git(repo, &["write-tree"], &env, None)?.trim().to_string();
     let mut made = Vec::new();
@@ -245,10 +246,11 @@ pub fn tree_of_owners(
     owned: &Owned,
     owners: &[&str],
 ) -> Result<String> {
-    let idx = tempfile::NamedTempFile::new()?;
-    let idx_path = idx.path().to_str().unwrap().to_string();
+    // a scratch index in its own directory: a temp file removed and re-used as an index could be
+    // handed to another process meanwhile, and two gits on one index collide on its .lock
+    let idx = tempfile::tempdir()?;
+    let idx_path = idx.path().join("index").to_str().unwrap().to_string();
     let env = [("GIT_INDEX_FILE", idx_path.as_str())];
-    std::fs::remove_file(idx.path()).ok();
     git(repo, &["read-tree", base], &env, None)?;
     let mut applied = Vec::new();
     for o in owners {
@@ -274,10 +276,11 @@ pub fn tree_check_with(
     us: &[Unit],
     owned: &Owned,
 ) -> Result<()> {
-    let idx = tempfile::NamedTempFile::new()?;
-    let idx_path = idx.path().to_str().unwrap().to_string();
+    // a scratch index in its own directory: a temp file removed and re-used as an index could be
+    // handed to another process meanwhile, and two gits on one index collide on its .lock
+    let idx = tempfile::tempdir()?;
+    let idx_path = idx.path().join("index").to_str().unwrap().to_string();
     let env = [("GIT_INDEX_FILE", idx_path.as_str())];
-    std::fs::remove_file(idx.path()).ok();
     git(repo, &["read-tree", base], &env, None)?;
     let order: Vec<String> = cut
         .slices
@@ -312,10 +315,11 @@ pub fn tree_without(
     owned: &Owned,
     skip: &str,
 ) -> Result<String> {
-    let idx = tempfile::NamedTempFile::new()?;
-    let idx_path = idx.path().to_str().unwrap().to_string();
+    // a scratch index in its own directory: a temp file removed and re-used as an index could be
+    // handed to another process meanwhile, and two gits on one index collide on its .lock
+    let idx = tempfile::tempdir()?;
+    let idx_path = idx.path().join("index").to_str().unwrap().to_string();
     let env = [("GIT_INDEX_FILE", idx_path.as_str())];
-    std::fs::remove_file(idx.path()).ok();
     git(repo, &["read-tree", base], &env, None)?;
     let order: Vec<String> = cut
         .slices

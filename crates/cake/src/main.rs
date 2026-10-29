@@ -41,6 +41,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
+  land ... --merge-approval <chitin msg id>   empathic/*: cake merges nothing there unless Bobby's key- or passkey-verified approval names `<repo>#<n>` and the head sha it lands
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF, --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
@@ -752,7 +753,13 @@ fn main() -> Result<()> {
             let accept_check = accepting.as_ref().map(|_| accept::ACCEPTABLE);
             let mut runs_of: std::collections::BTreeMap<String, Vec<cake_gh::land::Run>> =
                 Default::default();
-            let landing = cake_gh::land::plan_land(
+            // --landed SLICE (repeatable): this run already merged it (one PR at a time, below)
+            let landed: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--landed")
+                .map(|w| w[1].clone())
+                .collect();
+            let landing = cake_gh::land::plan_land_after(
                 &ws,
                 &gh_repo,
                 &open,
@@ -763,19 +770,31 @@ fn main() -> Result<()> {
                     runs_of.insert(sha.to_string(), cake_gh::land::runs(&v)?);
                     cake_gh::land::Checks::from_github_accepting(&v, accept_check)
                 },
+                &landed,
             )?;
             let apply = args.iter().any(|a| a == "--apply");
             // the record of a landing past a failed check: printed, logged, commented, in the commit
-            let mut record = match (&accepting, &landing.request) {
-                (Some((ap, sha)), Some(req)) => {
+            // the record of this merge call: one audit line (always), printed and commented on the
+            // PR when it lands past a failed check
+            let mut record = match &landing.request {
+                Some(req) => {
                     let top: u64 = req
                         .path
                         .rsplit('/')
                         .nth(1)
                         .and_then(|n| n.parse().ok())
                         .unwrap_or(0);
-                    let slices = landing
+                    // the slices this request lands: the ready run up to the PR it merges
+                    let upto = landing
                         .steps
+                        .iter()
+                        .position(|s| s.pr == Some(top))
+                        .unwrap_or(0);
+                    let first = landing.steps[..=upto]
+                        .iter()
+                        .rposition(|s| !s.ready)
+                        .map_or(0, |i| i + 1);
+                    let slices = landing.steps[first..=upto]
                         .iter()
                         .filter(|s| s.ready)
                         .map(|s| {
@@ -792,73 +811,151 @@ fn main() -> Result<()> {
                             }
                         })
                         .collect();
+                    let stack = get(format!("/repos/{gh_repo}/pulls/{top}"))
+                        .ok()
+                        .and_then(|v| v["stack"]["number"].as_u64());
                     Some(accept::Record {
                         at: format!("unix:{ts}"),
                         repo: gh_repo.clone(),
-                        plan_sha256: sha.clone(),
-                        accepted_failed: accept::ACCEPTABLE.into(),
-                        approval: ap.clone(),
+                        stack,
+                        merge_index: landed.len() + 1,
+                        status: None,
+                        reason: None,
+                        merged_at: None,
+                        plan_sha256: accepting.as_ref().map(|(_, sha)| sha.clone()),
+                        accepted_failed: accepting.as_ref().map(|_| accept::ACCEPTABLE.into()),
+                        approval: accepting.as_ref().map(|(ap, _)| ap.clone()),
                         slices,
                         landing_pr: Some(top),
                         applied: apply,
                         result: serde_json::Value::Null,
                     })
                 }
-                _ => None,
+                None => None,
             };
             let mut landing = landing;
-            if let (Some(r), Some(req)) = (&record, landing.request.as_mut()) {
-                req.body["commit_message"] = json!(r.commit_message());
+            if let (Some(m), Some(req)) = (
+                record.as_ref().and_then(|r| r.commit_message()),
+                landing.request.as_mut(),
+            ) {
+                req.body["commit_message"] = json!(m);
             }
             if let Some(r) = &record
                 && !as_json
+                && accepting.is_some()
             {
                 println!("{}", r.markdown());
             }
             let mut result = serde_json::Value::Null;
-            if let (true, Some(req)) = (apply, &landing.request) {
-                if let Some(r) = &record {
-                    let n = r.landing_pr.unwrap_or(0);
-                    let (st, v) = cake_gh::client::send(
-                        &url,
-                        &cake_gh::Request {
-                            method: "POST".into(),
-                            path: format!("/repos/{gh_repo}/issues/{n}/comments"),
-                            body: json!({ "body": r.markdown() }),
-                            slice: None,
-                        },
-                    )?;
-                    if st >= 300 {
-                        bail!("POST the audit comment on #{n} -> {st}: {v}; nothing landed");
-                    }
+            let state_dir = PathBuf::from(arg(
+                &args,
+                "--state",
+                &format!(
+                    "{}/.local/state/cake",
+                    std::env::var("HOME").unwrap_or_default()
+                ),
+            ));
+            // empathic/*: cake merges nothing there but on Bobby's signed word naming exactly this
+            // merge (`<repo>#<n>` and the head sha it lands), checked like --approval
+            if let (true, Some(req), true) =
+                (apply, &landing.request, gh_repo.starts_with("empathic/"))
+            {
+                let id = arg(&args, "--merge-approval", "");
+                let n = req.path.rsplit('/').nth(1).unwrap_or("");
+                let head = req.body["sha"].as_str().unwrap_or("");
+                let want = format!("{gh_repo}#{n}");
+                if id.is_empty() {
+                    bail!(
+                        "{gh_repo}: cake lands nothing here without Bobby's signed approval naming `{want}` and head {}: --merge-approval <chitin msg id>; nothing was sent",
+                        &head[..12.min(head.len())]
+                    );
                 }
+                let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
+                let chitin_state = std::env::var("CHITIN_STATE_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| {
+                        PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                            .join(".local/state/chitin")
+                    });
+                let ap = accept::approval(&chitin, &chitin_state, &id)?;
+                if !ap.text.contains(&want) || head.len() < 12 || !ap.text.contains(&head[..12]) {
+                    bail!(
+                        "approval {} does not name `{want}` with head {}; its text: {:?}; nothing was sent",
+                        ap.msg_id,
+                        &head[..12.min(head.len())],
+                        ap.text
+                    );
+                }
+                eprintln!(
+                    "{want}: merging on Bobby's approval {} (verified by {})",
+                    ap.msg_id, ap.verified
+                );
+            }
+            if let (true, Some(req)) = (apply, &landing.request) {
                 let (st, v) = cake_gh::client::send(&url, req)?;
                 if st >= 300 {
-                    bail!("{} {} -> {st}: {v}", req.method, req.path);
-                }
-                // the merge happens in the background: ask until it is merged or failed
-                let uuid = v["details"]["uuid"].as_str().unwrap_or("").to_string();
-                for _ in 0..30 {
-                    let r = get(format!("{}/{uuid}", req.path))?;
-                    if r["status"] != "pending" {
-                        result = r;
-                        break;
+                    result = json!({ "status": "refused", "reason": v, "http": st });
+                } else {
+                    // the merge happens in the background: ask until it is merged or failed
+                    let uuid = v["details"]["uuid"].as_str().unwrap_or("").to_string();
+                    for _ in 0..30 {
+                        let r = get(format!("{}/{uuid}", req.path))?;
+                        if r["status"] != "pending" {
+                            result = r;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(4));
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(4));
                 }
-            }
-            if let Some(r) = record.as_mut() {
-                r.result = result.clone();
-                if apply {
-                    let state = PathBuf::from(arg(
-                        &args,
-                        "--state",
-                        &format!(
-                            "{}/.local/state/cake",
-                            std::env::var("HOME").unwrap_or_default()
+                // the record: the audit line always; the PR comment only on a merge, so a refused
+                // or failed landing never leaves a comment that reads as landed
+                if let Some(r) = record.as_mut() {
+                    r.result = result.clone();
+                    r.status = result["status"].as_str().map(String::from);
+                    r.reason = match r.status.as_deref() {
+                        Some("merged") => None,
+                        _ => Some(
+                            result["reason"]["details"]["message"]
+                                .as_str()
+                                .or(result["details"]["message"].as_str())
+                                .map(String::from)
+                                .unwrap_or_else(|| result.to_string()),
                         ),
-                    ));
-                    accept::append_audit(&state, r)?;
+                    };
+                    if r.status.as_deref() == Some("merged") {
+                        r.merged_at = get(format!(
+                            "/repos/{gh_repo}/pulls/{}",
+                            r.landing_pr.unwrap_or(0)
+                        ))
+                        .ok()
+                        .and_then(|v| v["merged_at"].as_str().map(String::from));
+                    }
+                    accept::append_audit(&state_dir, r)?;
+                    if result["status"] == "merged" && accepting.is_some() {
+                        let n = r.landing_pr.unwrap_or(0);
+                        let (st, v) = cake_gh::client::send(
+                            &url,
+                            &cake_gh::Request {
+                                method: "POST".into(),
+                                path: format!("/repos/{gh_repo}/issues/{n}/comments"),
+                                body: json!({ "body": r.markdown() }),
+                                slice: None,
+                            },
+                        )?;
+                        if st >= 300 {
+                            eprintln!(
+                                "landed, but the audit comment on #{n} failed: {st}: {v} (the audit line is written)"
+                            );
+                        }
+                    }
+                }
+                if result["status"] == "refused" {
+                    bail!(
+                        "{} {} -> refused: {}",
+                        req.method,
+                        req.path,
+                        result["reason"]
+                    );
                 }
             }
             if as_json {
@@ -889,6 +986,37 @@ fn main() -> Result<()> {
             }
             if apply && landing.request.is_some() && result["status"] != "merged" {
                 bail!("the landing did not merge: {result}");
+            }
+            // a run landed past a failed check goes one PR at a time (land.rs): land the next one
+            let landed_to = landing.request.as_ref().and_then(|r| {
+                r.path
+                    .rsplit('/')
+                    .nth(1)
+                    .and_then(|n| n.parse::<u64>().ok())
+            });
+            let more = landing
+                .steps
+                .iter()
+                .skip_while(|s| s.pr != landed_to)
+                .skip(1)
+                .any(|s| s.ready);
+            if apply && accepting.is_some() && result["status"] == "merged" && more {
+                let now_landed: Vec<String> = landing
+                    .steps
+                    .iter()
+                    .take_while(|s| s.pr != landed_to)
+                    .chain(landing.steps.iter().filter(|s| s.pr == landed_to))
+                    .map(|s| s.slice.clone())
+                    .collect();
+                // GitHub retargets the next PR onto the trunk after the merge: give it a moment
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let st = std::process::Command::new(std::env::current_exe()?)
+                    .args(&args)
+                    .args(now_landed.iter().flat_map(|s| ["--landed", s.as_str()]))
+                    .status()?;
+                if !st.success() {
+                    bail!("landing the rest of the run failed");
+                }
             }
         }
         Some("sync") => {
