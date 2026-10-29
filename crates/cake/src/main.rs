@@ -41,6 +41,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
+  land ... --signatures-ruling <chitin msg id>   bdelanghe/home only: an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
   land ... --merge-approval <chitin msg id>   empathic/*: cake merges nothing there unless Bobby's key- or passkey-verified approval names `<repo>#<n>` and the head sha it lands
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
@@ -825,6 +826,7 @@ fn main() -> Result<()> {
                         plan_sha256: accepting.as_ref().map(|(_, sha)| sha.clone()),
                         accepted_failed: accepting.as_ref().map(|_| accept::ACCEPTABLE.into()),
                         approval: accepting.as_ref().map(|(ap, _)| ap.clone()),
+                        signatures_ruling: None,
                         slices,
                         landing_pr: Some(top),
                         applied: apply,
@@ -855,6 +857,45 @@ fn main() -> Result<()> {
                     std::env::var("HOME").unwrap_or_default()
                 ),
             ));
+            // --signatures-ruling <id>: bdelanghe/home requires signed commits and cake's slice
+            // commits are unsigned (deterministic); Bobby's standing ruling (chitin c36f10d5,
+            // 2026-10-29) lets a landing whose every check is green pass the rules for that alone
+            let ruling_id = arg(&args, "--signatures-ruling", "");
+            if let (false, Some(req)) = (ruling_id.is_empty(), landing.request.as_mut()) {
+                if gh_repo != "bdelanghe/home" {
+                    bail!("--signatures-ruling applies to bdelanghe/home only");
+                }
+                if accepting.is_some() {
+                    bail!(
+                        "--signatures-ruling is for all-green landings; with --accept-failed the approval covers it"
+                    );
+                }
+                let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
+                let chitin_state = std::env::var("CHITIN_STATE_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| {
+                        PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                            .join(".local/state/chitin")
+                    });
+                let ru = accept::approval(&chitin, &chitin_state, &ruling_id)?;
+                if !(ru.text.contains("bypass_rules")
+                    && ru.text.contains("bdelanghe/home")
+                    && ru.text.contains("required-signed-commits"))
+                {
+                    bail!(
+                        "{} is not the signed-commits ruling; its text: {:?}",
+                        ru.msg_id,
+                        ru.text
+                    );
+                }
+                // every check of every slice this request lands is green: Checks::Green, nothing
+                // accepted (land.rs already refuses anything else as not ready)
+                req.body["bypass_rules"] = json!(true);
+                if let Some(r) = record.as_mut() {
+                    r.signatures_ruling = Some(ru);
+                    r.reason = Some("bypass_rules for unsigned PR commits only (required_signatures); every check green; the squash on main is GitHub-signed".into());
+                }
+            }
             // empathic/*: cake merges nothing there but on Bobby's signed word naming exactly this
             // merge (`<repo>#<n>` and the head sha it lands), checked like --approval
             if let (true, Some(req), true) =
@@ -913,7 +954,7 @@ fn main() -> Result<()> {
                     r.result = result.clone();
                     r.status = result["status"].as_str().map(String::from);
                     r.reason = match r.status.as_deref() {
-                        Some("merged") => None,
+                        Some("merged") => r.reason.take(),
                         _ => Some(
                             result["reason"]["details"]["message"]
                                 .as_str()
