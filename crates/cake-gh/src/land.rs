@@ -1,0 +1,140 @@
+//! `cake land`: a bors-style queue over a stack. From the bottom of the plan's first chain, the
+//! longest run of slices that are ready to land: each has an open PR, is pinned (`cake pin`: done
+//! planning), is not a draft, and its head commit's checks are all green. The bottom one's PR
+//! must be on the trunk. Then ONE request lands the whole run: `PUT …/pulls/{top}/merge-async`
+//! with `merge_method = squash` (GitHub signs a squash; docs/signing.md) and `sha` = the top PR's
+//! head as checked, so a push after the check makes GitHub refuse instead of landing unchecked
+//! code. For a stacked PR GitHub merges the open PRs below it too.
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{Pr, Request, Wants, generated};
+
+/// The checks of one commit, from `GET …/commits/{sha}/check-runs`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum Checks {
+    Green,
+    /// some are still running or queued
+    Pending,
+    /// names of the runs that failed (or were cancelled, timed out, need action)
+    Failed(Vec<String>),
+    /// no check ran on it: nothing proved it
+    None,
+}
+
+impl Checks {
+    /// From a check-runs reply (parsed as the generated `check-runs-list`).
+    pub fn from_github(v: &Value) -> anyhow::Result<Checks> {
+        let l: generated::CheckRunsList = serde_json::from_value(v.clone())
+            .map_err(|e| anyhow::anyhow!("not a check-runs list ({e})"))?;
+        if l.check_runs.is_empty() {
+            return Ok(Checks::None);
+        }
+        let mut failed = vec![];
+        let mut pending = false;
+        for r in &l.check_runs {
+            let status = r.status.to_string();
+            if status != "completed" {
+                pending = true;
+                continue;
+            }
+            let c = r
+                .conclusion
+                .as_ref()
+                .map(|c| c.to_string())
+                .unwrap_or_default();
+            if !matches!(c.as_str(), "success" | "neutral" | "skipped") {
+                failed.push(format!("{} ({c})", r.name));
+            }
+        }
+        Ok(if !failed.is_empty() {
+            Checks::Failed(failed)
+        } else if pending {
+            Checks::Pending
+        } else {
+            Checks::Green
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Step {
+    pub slice: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    /// ready to land, or why not (the queue stops at the first that is not)
+    pub ready: bool,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Landing {
+    /// from the bottom; the run is the leading `ready` steps
+    pub steps: Vec<Step>,
+    /// the one request that lands the run, if any is ready
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<Request>,
+}
+
+/// The landing for `wants`' first chain. `pinned(slice)` says whether the slice is pinned;
+/// `checks(sha)` gives a head commit's checks; `trunk` is the branch a bottom PR must be on.
+pub fn plan_land(
+    wants: &Wants,
+    repo: &str,
+    open: &[Pr],
+    trunk: &str,
+    pinned: &dyn Fn(&str) -> bool,
+    checks: &mut dyn FnMut(&str) -> anyhow::Result<Checks>,
+) -> anyhow::Result<Landing> {
+    let mut steps = vec![];
+    let mut top: Option<&Pr> = None;
+    let Some(chain) = wants.chains.first() else {
+        return Ok(Landing {
+            steps,
+            request: None,
+        });
+    };
+    let mut stopped = false;
+    for (k, &i) in chain.iter().enumerate() {
+        let w = &wants.list[i];
+        let pr = open.iter().find(|p| p.head == w.head && p.state == "open");
+        let why = if stopped {
+            Some("waits for the slice below it".to_string())
+        } else {
+            match pr {
+                None => Some("no open PR".to_string()),
+                Some(p) if k == 0 && p.base != trunk => {
+                    Some(format!("its PR is on {}, not {trunk}", p.base))
+                }
+                Some(_) if !pinned(&w.slice) => Some("not pinned (still planning)".to_string()),
+                Some(p) if p.draft => Some("its PR is a draft".to_string()),
+                Some(p) => match checks(&p.head_sha)? {
+                    Checks::Green => None,
+                    Checks::Pending => Some("checks are still running".to_string()),
+                    Checks::None => Some("no checks ran on its head".to_string()),
+                    Checks::Failed(f) => Some(format!("checks failed: {}", f.join(", "))),
+                },
+            }
+        };
+        let ready = why.is_none();
+        if ready {
+            top = pr;
+        } else {
+            stopped = true;
+        }
+        steps.push(Step {
+            slice: w.slice.clone(),
+            pr: pr.map(|p| p.number),
+            ready,
+            why: why.unwrap_or_else(|| "ready: pinned, ready for review, checks green".into()),
+        });
+    }
+    let request = top.map(|p| Request {
+        method: "PUT".into(),
+        path: format!("/repos/{repo}/pulls/{}/merge-async", p.number),
+        body: json!({ "merge_method": "squash", "sha": p.head_sha }),
+        slice: None,
+    });
+    Ok(Landing { steps, request })
+}

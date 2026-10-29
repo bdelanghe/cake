@@ -38,6 +38,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   pin <slice> / unpin <slice>   a pinned slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unpinned (cake.pins)
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
+  land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
@@ -613,6 +614,103 @@ fn main() -> Result<()> {
             }
             if !ds.is_empty() {
                 bail!("{} dependenc(ies) on later owners", ds.len());
+            }
+        }
+        Some("land") => {
+            // a bors-style queue (cake-gh land.rs): the longest ready run from the bottom of the
+            // first chain lands with ONE squash merge-async on its top PR. Dry run unless --apply.
+            let cut = load()?;
+            let gh_repo = arg(&args, "--github-repo", "");
+            let url = arg(&args, "--github", "");
+            if gh_repo.is_empty() || url.is_empty() {
+                bail!(
+                    "usage: cake land --github-repo owner/name --github gh|http://127.0.0.1:PORT [--apply]"
+                );
+            }
+            let ws = cake_gh::wants(&cut)?;
+            let Some((open, _)) = github_state(&args, &url, &gh_repo, &heads_of(&cut))? else {
+                bail!("cake land reads GitHub through --github");
+            };
+            let pins = pins_now(&args)?;
+            let trunk = cut
+                .meta
+                .trunk
+                .clone()
+                .or_else(|| cut.meta.base.clone())
+                .unwrap_or_else(|| "main".into());
+            let get = |path: String| -> Result<serde_json::Value> {
+                let (st, v) = cake_gh::client::send(
+                    &url,
+                    &cake_gh::Request {
+                        method: "GET".into(),
+                        path: path.clone(),
+                        body: serde_json::Value::Null,
+                        slice: None,
+                    },
+                )?;
+                if st >= 300 {
+                    bail!("GET {path} -> {st}: {v}");
+                }
+                Ok(v)
+            };
+            let landing = cake_gh::land::plan_land(
+                &ws,
+                &gh_repo,
+                &open,
+                &trunk,
+                &|s| pins.get(s).is_some(),
+                &mut |sha| {
+                    cake_gh::land::Checks::from_github(&get(format!(
+                        "/repos/{gh_repo}/commits/{sha}/check-runs"
+                    ))?)
+                },
+            )?;
+            let apply = args.iter().any(|a| a == "--apply");
+            let mut result = serde_json::Value::Null;
+            if let (true, Some(req)) = (apply, &landing.request) {
+                let (st, v) = cake_gh::client::send(&url, req)?;
+                if st >= 300 {
+                    bail!("{} {} -> {st}: {v}", req.method, req.path);
+                }
+                // the merge happens in the background: ask until it is merged or failed
+                let uuid = v["details"]["uuid"].as_str().unwrap_or("").to_string();
+                for _ in 0..30 {
+                    let r = get(format!("{}/{uuid}", req.path))?;
+                    if r["status"] != "pending" {
+                        result = r;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                }
+            }
+            if as_json {
+                show(
+                    json!({"steps": landing.steps, "request": landing.request, "applied": apply, "result": result}),
+                );
+            } else {
+                for s in &landing.steps {
+                    println!(
+                        "{} {}{}: {}",
+                        if s.ready { "land" } else { "wait" },
+                        s.slice,
+                        s.pr.map(|n| format!(" (#{n})")).unwrap_or_default(),
+                        s.why
+                    );
+                }
+                match (&landing.request, apply) {
+                    (None, _) => println!("nothing is ready to land"),
+                    (Some(r), false) => {
+                        println!("dry run: would send {} {}\n  {}", r.method, r.path, r.body)
+                    }
+                    (Some(_), true) => println!(
+                        "{}: {}",
+                        result["status"].as_str().unwrap_or("?"),
+                        result["details"]
+                    ),
+                }
+            }
+            if apply && landing.request.is_some() && result["status"] != "merged" {
+                bail!("the landing did not merge: {result}");
             }
         }
         Some("bake") => {

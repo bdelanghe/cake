@@ -95,17 +95,44 @@ pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<
     if let Some(l) = &wip_lock {
         std::fs::write(src.join("Cargo.lock"), l)?;
     }
-    // cargo prunes the lock to what the members use; nothing is fetched or upgraded
-    run(
-        &src,
-        Command::new("cargo").args(["metadata", "--format-version", "1", "--offline"]),
-        "cargo metadata --offline (the slice's workspace does not load)",
-    )?;
-    run(
-        &src,
-        Command::new("cargo").args(["metadata", "--format-version", "1", "--offline", "--locked"]),
-        "cargo metadata --offline --locked",
-    )?;
+    if dropped.is_empty() && wip_lock.is_some() {
+        // every member is here: the wip's own lock stands; the workspace must still load
+        run(
+            &src,
+            Command::new("cargo").args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--no-deps",
+            ]),
+            "cargo metadata --offline --no-deps (the slice's workspace does not load)",
+        )?;
+    } else {
+        // cargo prunes the lock to what the members use; no version moves. Offline first; a
+        // registry index this machine never cached is read from the network (still no upgrade:
+        // the lock pins every version)
+        let offline = run(
+            &src,
+            Command::new("cargo").args(["metadata", "--format-version", "1", "--offline"]),
+            "cargo metadata --offline (the slice's workspace does not load)",
+        );
+        if let Err(e) = offline {
+            if !format!("{e:#}").contains("--offline was specified") {
+                return Err(e);
+            }
+            run(
+                &src,
+                Command::new("cargo").args(["metadata", "--format-version", "1"]),
+                "cargo metadata (the slice's workspace does not load)",
+            )?;
+        }
+        run(
+            &src,
+            Command::new("cargo").args(["metadata", "--format-version", "1", "--locked"]),
+            "cargo metadata --locked",
+        )?;
+    }
     if let Some(g) = gate {
         run(
             &src,
