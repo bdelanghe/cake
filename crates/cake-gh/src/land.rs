@@ -20,11 +20,24 @@ pub struct Run {
     pub url: String,
 }
 
-/// Every check run of a check-runs reply.
-pub fn runs(v: &Value) -> anyhow::Result<Vec<Run>> {
+/// The latest run of each check name: a re-run (or a run that superseded one cancelled by a
+/// newer push of the same workflow) is what counts, as it is for GitHub's required checks. Run
+/// ids grow, so the highest id per name is the latest.
+fn latest(v: &Value) -> anyhow::Result<Vec<generated::CheckRun>> {
     let l: generated::CheckRunsList = serde_json::from_value(v.clone())
         .map_err(|e| anyhow::anyhow!("not a check-runs list ({e})"))?;
-    Ok(l.check_runs
+    let mut by: std::collections::BTreeMap<String, generated::CheckRun> = Default::default();
+    for r in l.check_runs {
+        if by.get(&r.name).is_none_or(|x| x.id < r.id) {
+            by.insert(r.name.clone(), r);
+        }
+    }
+    Ok(by.into_values().collect())
+}
+
+/// The latest run of every check of a check-runs reply.
+pub fn runs(v: &Value) -> anyhow::Result<Vec<Run>> {
+    Ok(latest(v)?
         .iter()
         .map(|r| Run {
             name: r.name.clone(),
@@ -56,14 +69,13 @@ pub enum Checks {
 impl Checks {
     /// From a check-runs reply (parsed as the generated `check-runs-list`).
     pub fn from_github(v: &Value) -> anyhow::Result<Checks> {
-        let l: generated::CheckRunsList = serde_json::from_value(v.clone())
-            .map_err(|e| anyhow::anyhow!("not a check-runs list ({e})"))?;
-        if l.check_runs.is_empty() {
+        let rs = latest(v)?;
+        if rs.is_empty() {
             return Ok(Checks::None);
         }
         let mut failed = vec![];
         let mut pending = false;
-        for r in &l.check_runs {
+        for r in &rs {
             let status = r.status.to_string();
             if status != "completed" {
                 pending = true;
