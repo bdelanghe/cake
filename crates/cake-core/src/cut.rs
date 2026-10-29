@@ -60,7 +60,13 @@ pub struct Slice {
     /// The branch this slice's PR is on, when it must not follow `[meta] branch`: an open PR keeps
     /// its head (GitHub closes a PR whose head branch is renamed; measured, docs/naming.md).
     pub head: Option<String>,
+    #[serde(default)]
     pub take: Vec<String>,
+    /// A slice that is a whole commit of the wip's history: its tree is that commit's tree. A plan
+    /// whose slices are commits is one chain in commit order (each on the one before), and needs
+    /// no `take`: ordered commits that edit the same lines again cannot be cut from the final
+    /// diff by hunk, but each commit's tree is already the slice.
+    pub commit: Option<String>,
     /// This slice's own threshold (`3d`, `2w`); absent = the plan's.
     pub stale_after: Option<String>,
 }
@@ -83,6 +89,11 @@ pub struct Hold {
 impl Cut {
     pub fn parse(text: &str) -> anyhow::Result<Cut> {
         Ok(toml::from_str(text)?)
+    }
+
+    /// Whether the slices are whole commits ([`Slice::commit`]).
+    pub fn by_commit(&self) -> bool {
+        self.slices.iter().any(|s| s.commit.is_some())
     }
 
     /// Each slice's parent: the earlier slice it stacks on, or `None` when it stands on the base

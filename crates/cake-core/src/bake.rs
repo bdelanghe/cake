@@ -94,8 +94,13 @@ pub fn bake(
     let base_commit = rev(repo, base)?;
     let parents = cut.parents();
     let mut out: Vec<Baked> = vec![];
-    // a slice's own tree: the base plus its chain's hunks (one chain: ice's cumulative step tree)
-    let (us, owned) = crate::tree::resolved(repo, base, wip, cut)?;
+    // a slice's own tree: the base plus its chain's hunks (one chain: ice's cumulative step tree);
+    // a slice that is a commit: that commit's tree (the lock's step)
+    let (us, owned) = if cut.by_commit() {
+        (vec![], Default::default())
+    } else {
+        crate::tree::resolved(repo, base, wip, cut)?
+    };
     // --only: the slice and the slices it stands on are baked, nothing else
     let wanted: Vec<usize> = match only {
         Some(o) => cut.chain_of(cut.slices.iter().position(|s| s.id == o).unwrap()),
@@ -112,8 +117,17 @@ pub fn bake(
             .iter()
             .map(|&j| cut.slices[j].id.as_str())
             .collect();
-        let own = crate::tree::tree_of_owners(repo, base, &us, &owned, &chain)?;
-        if chain.len() == i + 1
+        let own = if cut.by_commit() {
+            lock.steps
+                .iter()
+                .find(|x| x.owner == s.id)
+                .map(|x| x.tree.clone())
+                .ok_or_else(|| anyhow::anyhow!("{}: no step in the lock (re-ice)", s.id))?
+        } else {
+            crate::tree::tree_of_owners(repo, base, &us, &owned, &chain)?
+        };
+        if !cut.by_commit()
+            && chain.len() == i + 1
             && let Some(step) = lock.steps.iter().find(|x| x.owner == s.id)
             && step.tree != own
         {

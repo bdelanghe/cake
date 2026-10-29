@@ -53,6 +53,11 @@ pub fn rev(repo: &Path, r: &str) -> Result<String> {
     )
 }
 
+/// Whether `a` is an ancestor of (or is) `b`.
+pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
+    git(repo, &["merge-base", "--is-ancestor", a, b], &[], None).is_ok()
+}
+
 /// The tree `r` names, or `None` when `r` does not resolve (a branch that is not there).
 pub fn tree_of(repo: &Path, r: &str) -> Option<String> {
     git(
