@@ -329,10 +329,11 @@ fn real_creates_on_bdelanghe_cake_conform_and_the_stack_takes_the_next_issue_num
 
 #[test]
 fn a_pr_in_a_native_stack_parses_with_its_short_stack_field() {
-    // recorded: home #814, the bottom of Stack #816; its `stack` is {base, id, number, position, size}
-    let v = golden("github/home/pulls-814.json");
-    assert_eq!(v["stack"]["position"], 1);
+    // recorded: bdelanghe/cake #3, the top of native Stack #4; its `stack` is {base, id, number,
+    // position, size}, and the base's sha may be null
+    let v = golden("github/cake/pulls-3-stacked.json");
+    assert_eq!(v["stack"]["position"], 2);
+    assert!(v["stack"]["base"]["sha"].is_null());
     let pr = Pr::from_github(&v).unwrap();
-    assert_eq!(pr.number, 814);
-    assert!(pr.draft);
+    assert_eq!(pr.number, 3);
 }

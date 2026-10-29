@@ -168,3 +168,6 @@ the one last served, it:
 6. serves with `--update`.
 With `--land`, it then lands the ready run. empathic/* is never watched. launchd or the lander starts it; it does not
 poll.
+
+## License
+MIT. See [LICENSE](LICENSE). Copyright (c) 2026 Robert DeLanghe.

@@ -214,8 +214,10 @@ fn an_accepted_failure_lands_past_exactly_that_check_with_the_rules_bypassed() {
 
 #[test]
 fn only_the_latest_run_of_each_check_counts() {
-    // recorded: #859's head had an `enable` cancelled by a newer push and an `enable` that passed
-    let v = golden("github/home/check-runs-859-42e29fd.json");
+    // recorded: bdelanghe/cake #35's head had a `test` run cancelled by the newer run of the same
+    // workflow (the PR was reopened while it ran) and a `test` run that passed
+    let v = golden("github/cake/check-runs-35-superseded.json");
+    assert_eq!(v["check_runs"].as_array().unwrap().len(), 2);
     let names: Vec<String> = cake_gh::land::runs(&v)
         .unwrap()
         .into_iter()
@@ -224,12 +226,13 @@ fn only_the_latest_run_of_each_check_counts() {
     let mut sorted = names.clone();
     sorted.dedup();
     assert_eq!(names.len(), sorted.len(), "one run per name: {names:?}");
-    let enable = cake_gh::land::runs(&v)
+    let test = cake_gh::land::runs(&v)
         .unwrap()
         .into_iter()
-        .find(|r| r.name == "enable")
+        .find(|r| r.name == "test")
         .unwrap();
-    assert_eq!(enable.conclusion, "success");
+    assert_eq!(test.conclusion, "success");
+    assert_eq!(Checks::from_github(&v).unwrap(), Checks::Green);
     // the fake: a cancelled run, then its re-run that passed: green
     let c = chain(&["a"]);
     let mut f = Fake::default();

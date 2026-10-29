@@ -101,6 +101,28 @@ pub const OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// Fields the description calls required strings but GitHub sends as `null`: (definition, path to
+/// the property schema, the reply that shows it). Each becomes `[type, null]` and leaves `required`.
+pub const DEVIATIONS: &[(&str, &[&str], &str)] = &[(
+    "pull-request-stack",
+    &["properties", "base", "properties", "sha"],
+    "a closed PR's stack base sha is null (crates/cake-gh/tests/golden/github/cake/pulls-3-stacked.json)",
+)];
+
+/// The `required` list of the object holding the last key of `path` in definition `def`.
+fn parent_required<'a>(
+    defs: &'a mut Map<String, Value>,
+    def: &str,
+    path: &[&str],
+) -> Option<&'a mut Vec<Value>> {
+    let mut at = defs.get_mut(def)?;
+    // path ends …, "properties", <name>: the object is two keys up
+    for k in &path[..path.len() - 2] {
+        at = at.get_mut(*k)?;
+    }
+    at.get_mut("required")?.as_array_mut()
+}
+
 /// OpenAPI 3.0 to JSON Schema for typify: `nullable`, `$ref` targets (a reference to a nullable
 /// definition may be null), string formats, and no `title` (typify names types by title, and
 /// GitHub gives a schema and its nullable twin the same one).
@@ -221,6 +243,24 @@ pub fn subset(spec: &Value, commit: &str) -> Result<Value> {
             .with_context(|| format!("components.schemas.{name} is missing"))?;
         refs(s, &mut todo);
         defs.insert(name, definition(s));
+    }
+    // where GitHub's replies differ from its description, measured and recorded (each with the golden
+    // that shows it): the reply wins
+    for (def, path, why) in DEVIATIONS {
+        let mut at = defs
+            .get_mut(*def)
+            .with_context(|| format!("deviation: no definition {def}"))?;
+        for k in path.iter() {
+            at = at
+                .get_mut(*k)
+                .with_context(|| format!("deviation: {def} has no {}", path.join(".")))?;
+        }
+        let t = at["type"].clone();
+        at["type"] = json!([t, "null"]);
+        at["$comment"] = json!(format!("nullable: {why}"));
+        if let Some(req) = parent_required(&mut defs, def, path) {
+            req.retain(|r| r != path.last().unwrap());
+        }
     }
     // sorted keys: the same description gives the same file
     let defs: Map<String, Value> = {

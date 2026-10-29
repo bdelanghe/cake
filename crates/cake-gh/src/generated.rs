@@ -2496,7 +2496,8 @@ pub struct PullRequestStackBase {
     #[serde(rename = "ref")]
     pub ref_: ::std::string::String,
     ///The base SHA of the stack this pull request belongs to.
-    pub sha: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub sha: ::std::option::Option<::std::string::String>,
 }
 ///`PullRequestStackMinimal`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
