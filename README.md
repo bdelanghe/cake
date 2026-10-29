@@ -139,3 +139,11 @@ chain, of slices whose PR is open, pinned (`cake pin`), not a draft, and green (
 succeeded). The bottom PR must be on the trunk. It lands that run with ONE `PUT …/pulls/{top}/merge-async`
 (`merge_method = squash`, `sha` = the top head as checked). GitHub signs the squash (docs/signing.md) and refuses it if
 the head moved after the check. Without `--apply` it is a dry run that names why each waiting slice waits.
+
+## After a landing (`cake sync`)
+`cake sync [--onto REF] [--apply]` says which slices REF (default: the plan's base) now has. The match is by content,
+not by order or PR: for every path a slice changes in cake.lock, REF holds what that slice, or one above it, left there
+(a root `Cargo.toml`/`Cargo.lock` also matches the workspace `cake bake` derived). The plan shrinks only once the author
+has rebased the wip onto REF; cake never rewrites the wip. Then `--apply` drops the landed slices and their pins,
+re-points a slice that stood on a landed one, keeps each remaining slice's branch name (the new numbering must not
+rename an open PR's branch), sets `[meta] base` to REF and re-ices. When every slice has landed, the cake is eaten.
