@@ -3900,13 +3900,16 @@
               "type": "string"
             },
             "sha": {
+              "$comment": "nullable: a closed PR's stack base sha is null (crates/cake-gh/tests/golden/github/cake/pulls-3-stacked.json)",
               "description": "The base SHA of the stack this pull request belongs to.",
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
-            "ref",
-            "sha"
+            "ref"
           ],
           "type": "object"
         },

@@ -24,7 +24,8 @@ cake's slice commits are unsigned on purpose: the same wip and plan must give th
 requires signed commits on the slice branches.
 - On 2026-10-28, `GET /repos/empathic/toolpath/rules/branches/pr/01-convo-breakdowns` returned `[]`, and so did `.../main`.
   empathic's "Restricted Main branch" ruleset targets no branch. Its rulesets belong to the work org; cake proposes no changes there.
-- bdelanghe/home's main does carry `required_signatures` (recorded in `crates/cake-gh/tests/golden/github/rules/`).
+- A branch that does carry `required_signatures` is recorded in `crates/cake-gh/tests/golden/github/rules/`: bdelanghe/cake's
+  `golden/required-signatures`, under a ruleset made for that recording.
 `cake serve pr --github gh` reads each slice branch's rules (`GET .../rules/branches/{branch}`, typed from the description) on every
 run. A dry run names any branch that requires signed commits. A send stops before anything but GETs:
 "a slice branch requires signed commits and cake's are unsigned: nothing was sent".
