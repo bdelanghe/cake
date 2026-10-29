@@ -35,9 +35,10 @@ fn recorded_pull_requests_and_stacks_deserialize_into_the_generated_types() {
     let st: Stack = serde_json::from_value(golden("github/cake/stacks-create-4.json")).unwrap();
     assert_eq!(st.number, 4);
     // a PR's own `stack` field is the description's short pull-request-stack
-    let pr: PullRequest = serde_json::from_value(golden("github/home/pulls-814.json")).unwrap();
+    let pr: PullRequest =
+        serde_json::from_value(golden("github/cake/pulls-3-stacked.json")).unwrap();
     let short: &PullRequestStack = pr.stack.as_ref().unwrap();
-    assert_eq!((short.position, short.size), (Some(1), Some(2)));
+    assert_eq!((short.position, short.size), (Some(2), Some(2)));
 }
 
 /// Every request body cake builds is a value of the generated request type for its operation.
@@ -105,9 +106,13 @@ fn every_request_body_cake_builds_is_a_generated_request_type() {
 
 #[test]
 fn a_required_signatures_rule_is_found_in_a_recorded_rules_reply() {
-    // bdelanghe/home's main requires signatures; toolpath's pr/01 branch has no rules at all
-    let home = cake_gh::signature_rules(&golden("github/rules/bdelanghe-home-main.json")).unwrap();
-    assert_eq!(home.len(), 1, "{home:?}");
+    // a branch of bdelanghe/cake that a ruleset makes require signatures; toolpath's pr/01 branch
+    // has no rules at all
+    let signed = cake_gh::signature_rules(&golden(
+        "github/rules/bdelanghe-cake-golden-required-signatures.json",
+    ))
+    .unwrap();
+    assert_eq!(signed.len(), 1, "{signed:?}");
     let tp = golden("github/rules/empathic-toolpath-pr-01-convo-breakdowns.json");
     assert!(cake_gh::signature_rules(&tp).unwrap().is_empty());
 }

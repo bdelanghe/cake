@@ -1038,9 +1038,10 @@ fn serve_pr_stops_when_a_slice_branch_requires_signed_commits() {
     let d = repo();
     let p = d.path();
     std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
-    // the rules reply is bdelanghe/home main's, recorded: it has required_signatures
-    let rules = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../cake-gh/tests/golden/github/rules/bdelanghe-home-main.json");
+    // the rules reply is recorded: a bdelanghe/cake branch whose ruleset requires signatures
+    let rules = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../cake-gh/tests/golden/github/rules/bdelanghe-cake-golden-required-signatures.json",
+    );
     let log = p.join("gh.log");
     let gh = p.join("gh");
     std::fs::write(

@@ -7,3 +7,12 @@ Recorded 2026-10-28 on bdelanghe/cake, by the requests beside each reply (`*.req
 
 They are the PRs that brought these goldens in; they cannot be re-recorded, only replaced by new ones.
     gh api repos/bdelanghe/cake/commits/74690c01725c883ac694a767833d33aa53f230d4/check-runs > check-runs-74690c0.json  (main after #24: green)
+
+Recorded 2026-10-29 (GETs):
+
+    gh api repos/bdelanghe/cake/pulls/3                 > pulls-3-stacked.json   (#3, closed, position 2 of native Stack #4: the short `stack` field, base.sha null)
+    gh api repos/bdelanghe/cake/commits/<#35 head>/check-runs > check-runs-35-superseded.json
+
+#35 was a throwaway PR (closed unmerged, branch deleted): it was closed and reopened while its `test` run was in progress,
+so the newer run of the same workflow cancelled the older one (the workflow's concurrency group). Two `test` runs on one
+head, cancelled and success: what `cake land` must read as green.
