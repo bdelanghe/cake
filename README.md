@@ -140,6 +140,14 @@ succeeded). The bottom PR must be on the trunk. It lands that run with ONE `PUT 
 (`merge_method = squash`, `sha` = the top head as checked). GitHub signs the squash (docs/signing.md) and refuses it if
 the head moved after the check. Without `--apply` it is a dry run that names why each waiting slice waits.
 
+`--accept-failed ci-definition --approval <chitin msg id>` lands past exactly one check, ci-definition, which fails by
+design on any change to `.github`. It does so only on Bobby's approval and records it as loudly as it can.
+- The approval must be from `bobby`, verified by his key or passkey in chitin's flow log.
+- It must name the sha256 of the plan as approved: the `serve pr --dry-run` plan with no pins.
+- Every slice must be pinned, and every other check green.
+- The squash then passes the rules (`bypass_rules`). The record is printed, appended to `~/.local/state/cake/land-audit.jsonl`
+  (or `--state`), posted as a comment on the PR that lands, and carried in the squash commit's message.
+
 ## After a landing (`cake sync`)
 `cake sync [--onto REF] [--apply]` says which slices REF (default: the plan's base) now has. The match is by content,
 not by order or PR: for every path a slice changes in cake.lock, REF holds what that slice, or one above it, left there

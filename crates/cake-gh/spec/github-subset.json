@@ -1476,6 +1476,102 @@
         }
       ]
     },
+    "issue-comment": {
+      "description": "Comments provide a way for people to collaborate on an issue.",
+      "properties": {
+        "author_association": {
+          "$ref": "#/definitions/author-association"
+        },
+        "body": {
+          "description": "Contents of the issue comment",
+          "type": "string"
+        },
+        "body_html": {
+          "type": "string"
+        },
+        "body_text": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "html_url": {
+          "type": "string"
+        },
+        "id": {
+          "description": "Unique identifier of the issue comment",
+          "format": "int64",
+          "type": "integer"
+        },
+        "issue_url": {
+          "type": "string"
+        },
+        "minimized": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/nullable-issue-comment-minimized"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "performed_via_github_app": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/nullable-integration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pin": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/nullable-pinned-issue-comment"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reactions": {
+          "$ref": "#/definitions/reaction-rollup"
+        },
+        "updated_at": {
+          "type": "string"
+        },
+        "url": {
+          "description": "URL for the issue comment",
+          "type": "string"
+        },
+        "user": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/nullable-simple-user"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "node_id",
+        "html_url",
+        "issue_url",
+        "user",
+        "url",
+        "created_at",
+        "updated_at"
+      ],
+      "type": "object"
+    },
     "issue-dependencies-summary": {
       "properties": {
         "blocked_by": {
@@ -1715,6 +1811,18 @@
           "type": "array"
         }
       },
+      "type": "object"
+    },
+    "issues-create-comment-body": {
+      "properties": {
+        "body": {
+          "description": "The contents of the comment.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "body"
+      ],
       "type": "object"
     },
     "issues-remove-assignees-body": {

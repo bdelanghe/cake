@@ -991,6 +991,38 @@ pub struct Issue {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub user: ::std::option::Option<NullableSimpleUser>,
 }
+///Comments provide a way for people to collaborate on an issue.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct IssueComment {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub author_association: ::std::option::Option<AuthorAssociation>,
+    ///Contents of the issue comment
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub body: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub body_html: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub body_text: ::std::option::Option<::std::string::String>,
+    pub created_at: ::std::string::String,
+    pub html_url: ::std::string::String,
+    ///Unique identifier of the issue comment
+    pub id: i64,
+    pub issue_url: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub minimized: ::std::option::Option<NullableIssueCommentMinimized>,
+    pub node_id: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub performed_via_github_app: ::std::option::Option<NullableIntegration>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub pin: ::std::option::Option<NullablePinnedIssueComment>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub reactions: ::std::option::Option<ReactionRollup>,
+    pub updated_at: ::std::string::String,
+    ///URL for the issue comment
+    pub url: ::std::string::String,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub user: ::std::option::Option<NullableSimpleUser>,
+}
 ///`IssueDependenciesSummary`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct IssueDependenciesSummary {
@@ -1428,6 +1460,12 @@ for IssuesAddAssigneesBodyAssigneesItemObjectConfidence {
     ) -> ::std::result::Result<Self, self::error::ConversionError> {
         value.parse()
     }
+}
+///`IssuesCreateCommentBody`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct IssuesCreateCommentBody {
+    ///The contents of the comment.
+    pub body: ::std::string::String,
 }
 ///`IssuesRemoveAssigneesBody`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]

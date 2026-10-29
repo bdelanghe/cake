@@ -128,3 +128,86 @@ fn a_failed_check_a_draft_or_a_push_after_the_check_does_not_land() {
     // no checks at all is not green
     assert_eq!(checks(&mut f, &"8".repeat(40)).unwrap(), Checks::None);
 }
+
+#[test]
+fn an_accepted_failure_lands_past_exactly_that_check_with_the_rules_bypassed() {
+    let c = chain(&["a", "b"]);
+    let mut f = Fake::default();
+    f.run(&plan_pr(&c, "o/r").unwrap()).unwrap();
+    let prs = open(&mut f);
+    let ws = wants(&c).unwrap();
+    let accepting = |f: &mut Fake, sha: &str| {
+        let (_, v) = f
+            .handle(
+                "GET",
+                &format!("/repos/o/r/commits/{sha}/check-runs"),
+                Value::Null,
+            )
+            .unwrap();
+        Checks::from_github_accepting(&v, Some("ci-definition"))
+    };
+    // ci-definition failed, the rest still running: wait
+    f.set_checks(
+        &prs[0].head_sha,
+        &[
+            ("ci-definition", "completed", Some("failure")),
+            ("route", "queued", None),
+        ],
+    );
+    f.set_checks(
+        &prs[1].head_sha,
+        &[
+            ("ci-definition", "completed", Some("failure")),
+            ("route", "completed", Some("success")),
+        ],
+    );
+    let l = plan_land(&ws, "o/r", &prs, "main", &|_| true, &mut |s| {
+        accepting(&mut f, s)
+    })
+    .unwrap();
+    assert_eq!(l.steps[0].why, "checks are still running");
+    assert!(l.request.is_none());
+    // another check failed too: not accepted
+    f.set_checks(
+        &prs[0].head_sha,
+        &[
+            ("ci-definition", "completed", Some("failure")),
+            ("route", "completed", Some("failure")),
+        ],
+    );
+    let l = plan_land(&ws, "o/r", &prs, "main", &|_| true, &mut |s| {
+        accepting(&mut f, s)
+    })
+    .unwrap();
+    assert_eq!(
+        l.steps[0].why,
+        "checks failed: ci-definition (failure), route (failure)"
+    );
+    // only ci-definition failed, everything else green: lands, with the rules bypassed on the record
+    f.set_checks(
+        &prs[0].head_sha,
+        &[
+            ("ci-definition", "completed", Some("failure")),
+            ("route", "completed", Some("success")),
+        ],
+    );
+    let l = plan_land(&ws, "o/r", &prs, "main", &|_| true, &mut |s| {
+        accepting(&mut f, s)
+    })
+    .unwrap();
+    assert!(l.steps.iter().all(|s| s.ready), "{:?}", l.steps);
+    assert!(
+        l.steps[0]
+            .why
+            .contains("every check green but ci-definition")
+    );
+    let req = l.request.unwrap();
+    assert_eq!(req.body["bypass_rules"], true);
+    common::conforms(&common::spec(), &req).unwrap();
+    // without accepting, the same checks do not land
+    let l = plan_land(&ws, "o/r", &prs, "main", &|_| true, &mut |s| {
+        checks(&mut f, s)
+    })
+    .unwrap();
+    assert!(l.request.is_none());
+}
