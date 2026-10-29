@@ -42,6 +42,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   plan    draft a cut file from the wip: one slice per top-level directory, iced as written
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
+  serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
   serve pr ... --only SLICE   serve just that slice of the whole plan (repeatable); it keeps its n/m place
   serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R] [--bodies]   onto what is already open: keep each slice's open PR (PATCH what differs), name every difference; --remote compares each slice's tree with R/<branch>; titles and bodies are derived from the commits and the cut
   show    the whole cake: every owner with its hunks, and whether it is iced
@@ -705,6 +706,16 @@ fn main() -> Result<()> {
                     differences.into_iter().filter(|d| mine(&d.slice)).collect(),
                 )
             };
+            // the plan's identity: sha256 of the exact requests (as the dry run prints them in
+            // --json). --expect-plan <sha> refuses, before anything is read or sent, unless the
+            // requests about to be served are byte-for-byte the ones that were approved.
+            let plan_sha256 = cake_core::pins::sha256(&serde_json::to_string(&requests)?);
+            let expect = arg(&args, "--expect-plan", "");
+            if !expect.is_empty() && expect != plan_sha256 {
+                bail!(
+                    "the plan changed since it was approved: expected {expect}, it is now {plan_sha256}; nothing was sent"
+                );
+            }
             let served_heads: Vec<String> = heads_of(&cut)
                 .into_iter()
                 .zip(cut.slices.iter())
@@ -819,7 +830,7 @@ fn main() -> Result<()> {
             }
             if as_json {
                 show(
-                    json!({"iced": true, "dry_run": true, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies}),
+                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies}),
                 );
             } else {
                 // --bodies: each slice's derived title and body first
@@ -851,6 +862,7 @@ fn main() -> Result<()> {
                 for r in &requests {
                     println!("{} {}\n  {}", r.method, r.path, r.body);
                 }
+                println!("plan sha256: {plan_sha256}");
             }
         }
         Some("plan") => {
