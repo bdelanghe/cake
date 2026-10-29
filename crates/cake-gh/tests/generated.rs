@@ -3,7 +3,7 @@
 mod common;
 
 use cake_gh::generated::{
-    PullRequest, PullRequestSimple, PullRequestStack, PullRequestStackMinimal,
+    PullRequest, PullRequestSimple, PullRequestStack, PullRequestStackMinimal, Stack,
 };
 use common::golden;
 
@@ -32,9 +32,12 @@ fn recorded_pull_requests_and_stacks_deserialize_into_the_generated_types() {
             .unwrap_or_else(|err| panic!("{f}: {err}"));
         assert!(pr.number == 2 || pr.number == 3);
     }
-    let st: PullRequestStack =
-        serde_json::from_value(golden("github/cake/stacks-create-4.json")).unwrap();
+    let st: Stack = serde_json::from_value(golden("github/cake/stacks-create-4.json")).unwrap();
     assert_eq!(st.number, 4);
+    // a PR's own `stack` field is the description's short pull-request-stack
+    let pr: PullRequest = serde_json::from_value(golden("github/home/pulls-814.json")).unwrap();
+    let short: &PullRequestStack = pr.stack.as_ref().unwrap();
+    assert_eq!((short.position, short.size), (Some(1), Some(2)));
 }
 
 /// Every request body cake builds is a value of the generated request type for its operation.
