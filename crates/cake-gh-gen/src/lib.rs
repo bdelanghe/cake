@@ -88,6 +88,12 @@ pub const OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ),
     ("get", "/repos/{owner}/{repo}/branches/{branch}", "", ""),
     (
+        "post",
+        "/repos/{owner}/{repo}/issues/{issue_number}/comments",
+        "",
+        "issues-create-comment-body",
+    ),
+    (
         "get",
         "/repos/{owner}/{repo}/rules/branches/{branch}",
         "",

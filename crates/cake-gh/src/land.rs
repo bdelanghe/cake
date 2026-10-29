@@ -11,10 +11,40 @@ use serde_json::{Value, json};
 
 use crate::{Pr, Request, Wants, generated};
 
+/// One check run, as the audit records it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Run {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub url: String,
+}
+
+/// Every check run of a check-runs reply.
+pub fn runs(v: &Value) -> anyhow::Result<Vec<Run>> {
+    let l: generated::CheckRunsList = serde_json::from_value(v.clone())
+        .map_err(|e| anyhow::anyhow!("not a check-runs list ({e})"))?;
+    Ok(l.check_runs
+        .iter()
+        .map(|r| Run {
+            name: r.name.clone(),
+            status: r.status.to_string(),
+            conclusion: r
+                .conclusion
+                .as_ref()
+                .map(|c| c.to_string())
+                .unwrap_or_default(),
+            url: r.html_url.clone().unwrap_or_default(),
+        })
+        .collect())
+}
+
 /// The checks of one commit, from `GET …/commits/{sha}/check-runs`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Checks {
     Green,
+    /// every run is green except the one check accepted as failed (by name, exactly), which failed
+    Accepted(String),
     /// some are still running or queued
     Pending,
     /// names of the runs that failed (or were cancelled, timed out, need action)
@@ -54,6 +84,33 @@ impl Checks {
             Checks::Pending
         } else {
             Checks::Green
+        })
+    }
+
+    /// [`Checks::from_github`], except that a failure of exactly the check `accept` (and nothing
+    /// else failing or still running) is [`Checks::Accepted`].
+    pub fn from_github_accepting(v: &Value, accept: Option<&str>) -> anyhow::Result<Checks> {
+        let c = Checks::from_github(v)?;
+        let Some(a) = accept else { return Ok(c) };
+        let rs = runs(v)?;
+        let others_green = rs.iter().filter(|r| r.name != a).all(|r| {
+            r.status == "completed"
+                && matches!(r.conclusion.as_str(), "success" | "neutral" | "skipped")
+        });
+        let it_failed = rs.iter().any(|r| {
+            r.name == a
+                && r.status == "completed"
+                && !matches!(r.conclusion.as_str(), "success" | "neutral" | "skipped")
+        });
+        let only_it_failed =
+            matches!(&c, Checks::Failed(f) if f.iter().all(|x| x.starts_with(&format!("{a} ("))));
+        Ok(if others_green && it_failed {
+            Checks::Accepted(a.to_string())
+        } else if only_it_failed {
+            // the accepted failure, and the others still running
+            Checks::Pending
+        } else {
+            c
         })
     }
 }
@@ -96,6 +153,7 @@ pub fn plan_land(
         });
     };
     let mut stopped = false;
+    let mut accepted: Vec<(String, String)> = vec![];
     for (k, &i) in chain.iter().enumerate() {
         let w = &wants.list[i];
         let pr = open.iter().find(|p| p.head == w.head && p.state == "open");
@@ -111,6 +169,10 @@ pub fn plan_land(
                 Some(p) if p.draft => Some("its PR is a draft".to_string()),
                 Some(p) => match checks(&p.head_sha)? {
                     Checks::Green => None,
+                    Checks::Accepted(a) => {
+                        accepted.push((w.slice.clone(), a));
+                        None
+                    }
                     Checks::Pending => Some("checks are still running".to_string()),
                     Checks::None => Some("no checks ran on its head".to_string()),
                     Checks::Failed(f) => Some(format!("checks failed: {}", f.join(", "))),
@@ -127,13 +189,23 @@ pub fn plan_land(
             slice: w.slice.clone(),
             pr: pr.map(|p| p.number),
             ready,
-            why: why.unwrap_or_else(|| "ready: pinned, ready for review, checks green".into()),
+            why: why.unwrap_or_else(|| match accepted.last() {
+                Some((sl, a)) if *sl == w.slice => {
+                    format!("ready: pinned, ready for review; every check green but {a}, which failed and is accepted")
+                }
+                _ => "ready: pinned, ready for review, checks green".into(),
+            }),
         });
     }
     let request = top.map(|p| Request {
         method: "PUT".into(),
         path: format!("/repos/{repo}/pulls/{}/merge-async", p.number),
-        body: json!({ "merge_method": "squash", "sha": p.head_sha }),
+        body: if accepted.is_empty() {
+            json!({ "merge_method": "squash", "sha": p.head_sha })
+        } else {
+            // the accepted failure is a required check: the merge passes the rules, on the record
+            json!({ "merge_method": "squash", "sha": p.head_sha, "bypass_rules": true })
+        },
         slice: None,
     });
     Ok(Landing { steps, request })
