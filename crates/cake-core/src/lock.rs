@@ -82,14 +82,7 @@ pub fn dependencies(
             owner_of[i] = o.clone();
         }
     }
-    let mut order: std::collections::BTreeMap<String, usize> = cut
-        .slices
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.id.clone(), i))
-        .collect();
-    order.insert("fridge".into(), cut.slices.len());
-    crate::deps::deps(repo, base, wip, us, &owner_of, &order)
+    crate::deps::deps(repo, base, wip, us, &owner_of, &|u, h| cut.sees(u, h))
 }
 
 /// `ice` for a caller that already resolved (so a verb diffs and resolves once).

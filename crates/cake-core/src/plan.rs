@@ -15,8 +15,14 @@ fn q(s: &str) -> String {
 }
 
 /// A cut file that claims every path of the diff: one slice per top-level directory (`dir/**`),
-/// the root files together in `pr/root`, an empty fridge. Iced as written.
+/// the root files together in `pr/root`, an empty fridge. Iced as written. Every slice stands on the
+/// base (`base = "main"`): its own PR on the trunk. `cake plan` then chains a slice onto another
+/// only where `cake deps` finds that it needs it ([`chain_by_deps`]).
 pub fn draft(units: &[Unit]) -> String {
+    draft_on(units, "main")
+}
+
+fn draft_on(units: &[Unit], trunk: &str) -> String {
     let mut dirs: Vec<String> = Vec::new();
     let mut root: Vec<String> = Vec::new();
     for u in units {
@@ -44,16 +50,18 @@ pub fn draft(units: &[Unit]) -> String {
             format!("pr/{d}")
         };
         out += &format!(
-            "\n[[slice]]\nid = {}\ntitle = {}\ntake = [{}]\n",
+            "\n[[slice]]\nid = {}\ntitle = {}\nbase = {}\ntake = [{}]\n",
             q(&id),
             q(d),
+            q(trunk),
             q(&format!("{d}/**"))
         );
     }
     if !root.is_empty() {
         let take: Vec<String> = root.iter().map(|p| q(p)).collect();
         out += &format!(
-            "\n[[slice]]\nid = \"pr/root\"\ntitle = \"root files\"\ntake = [{}]\n",
+            "\n[[slice]]\nid = \"pr/root\"\ntitle = \"root files\"\nbase = {}\ntake = [{}]\n",
+            q(trunk),
             take.join(", ")
         );
     }
@@ -157,7 +165,63 @@ fn edit_take(tbl: &mut toml::Table, selector: &str, add: bool) {
 
 /// [`draft`] with `[meta] base = "<stand>"` on top: a cake whose stand is not `main`.
 pub fn draft_with_base(units: &[Unit], base: &str) -> String {
-    format!("[meta]\nbase = {}\n\n{}", q(base), draft(units))
+    format!("[meta]\nbase = {}\n\n{}", q(base), draft_on(units, base))
+}
+
+/// Chain the slices `deps` says need one another: a slice that needs another slice's hunks stands
+/// on it (`base` = that slice), the one it needs moved before it when it came later. One
+/// dependency per slice can be expressed this way; a slice that needs two chains keeps its base
+/// and `cake deps` / `ice` name it.
+/// Returns the new plan and the edges made (slice, the slice it now stands on).
+pub fn chain_by_deps(
+    plan: &str,
+    deps: &[crate::deps::Dep],
+) -> Result<(String, Vec<(String, String)>)> {
+    let mut t: toml::Table = toml::from_str(plan)?;
+    let Some(toml::Value::Array(slices)) = t.get_mut("slice") else {
+        return Ok((plan.to_string(), vec![]));
+    };
+    let mut ids: Vec<String> = slices
+        .iter()
+        .map(|s| {
+            s.get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    let mut made: Vec<(String, String)> = vec![];
+    for d in deps {
+        let (Some(i), Some(j)) = (
+            ids.iter().position(|x| *x == d.needs),
+            ids.iter().position(|x| *x == d.has),
+        ) else {
+            continue;
+        };
+        if i == j || made.iter().any(|(n, _)| *n == d.needs) {
+            continue;
+        }
+        let mut i = i;
+        if j > i {
+            // the slice it needs comes later: move that one just before it, if nothing stands on it
+            let stands_on_it = slices
+                .iter()
+                .any(|s| s.get("base").and_then(|v| v.as_str()) == Some(d.has.as_str()));
+            if stands_on_it || made.iter().any(|(n, _)| *n == d.has) {
+                continue;
+            }
+            let moved = slices.remove(j);
+            slices.insert(i, moved);
+            let id = ids.remove(j);
+            ids.insert(i, id);
+            i += 1;
+        }
+        if let Some(tbl) = slices[i].as_table_mut() {
+            tbl.insert("base".into(), toml::Value::String(d.has.clone()));
+            made.push((d.needs.clone(), d.has.clone()));
+        }
+    }
+    Ok((toml::to_string(&t)?, made))
 }
 
 /// What a toss took out of the plan, enough to put it back: `kind` is `slice` or `fridge`.

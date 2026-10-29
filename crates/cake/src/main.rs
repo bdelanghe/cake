@@ -49,7 +49,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   crumbs  explain why a cake is not iced: the hunks no slice claims
   fridge  list the hunks held back in the fridge with the plan's reason
   list    every hunk with its id
-  plan    draft a cut file from the wip: one slice per top-level directory, iced as written
+  plan    draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
@@ -1335,11 +1335,34 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            let text = cake_core::plan::draft(&us);
+            // every slice on the base, then chained where `cake deps` finds one needs another
+            let mut text = if base == "main" {
+                cake_core::plan::draft(&us)
+            } else {
+                cake_core::plan::draft_with_base(&us, &base)
+            };
+            let mut chained: Vec<(String, String)> = vec![];
+            loop {
+                let c = Cut::parse(&text)?;
+                let owned = match resolve(&us, &c) {
+                    Ok(o) => o,
+                    Err(_) => break,
+                };
+                let ds = lock::dependencies(&repo, &base, &wip, &c, &us, &owned)?;
+                let (next, made) = cake_core::plan::chain_by_deps(&text, &ds)?;
+                if made.is_empty() {
+                    break;
+                }
+                text = next;
+                chained.extend(made);
+            }
             if as_json {
-                show(json!({ "plan": text }));
+                show(json!({ "plan": text, "chained": chained }));
             } else {
                 print!("{text}");
+                for (s, on) in &chained {
+                    eprintln!("chained: {s} stands on {on} (cake deps: it needs it)");
+                }
             }
         }
         Some("show") => {

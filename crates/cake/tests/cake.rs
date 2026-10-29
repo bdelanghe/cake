@@ -459,6 +459,17 @@ fn plan_drafts_a_plan_that_is_iced_as_written() {
     assert!(ice(d.path(), "main", "wip", &text, &c).is_ok(), "{text}");
     // root files grouped, each path named
     assert!(text.contains("a.txt") && text.contains("new.txt"));
+    // every slice its own PR on the trunk (cake plan chains only where cake deps finds a need)
+    assert!(
+        c.slices.iter().all(|s| s.base.as_deref() == Some("main")),
+        "{text}"
+    );
+    let ws = cake_gh::wants(&c).unwrap();
+    assert_eq!(
+        ws.chains.len(),
+        c.slices.len(),
+        "one chain per slice: no stack"
+    );
 }
 
 #[test]
@@ -1674,4 +1685,70 @@ fn a_later_insert_hunk_taken_alone_lands_at_its_base_line() {
         lines(&["1", "2", "3", "4", "5", "6", "7", "8", "B", "9", "10"])
     );
     tree_check(p, "main", "wip", &c).unwrap();
+}
+
+/// Do hunk ids survive edits to the wip after a plan is written? A hunk's id is a hash of its own
+/// changed lines (not its context or its position), so: editing elsewhere in the same file, even
+/// shifting the hunk down, keeps the id and the plan still cuts the wip; editing the hunk's own
+/// lines gives it a new id, and the plan's selector is then named as vanished (ice fails loudly,
+/// it never silently re-assigns the hunk).
+#[test]
+fn hunk_ids_survive_edits_elsewhere_and_a_rewritten_hunk_is_named() {
+    let d = repo();
+    let p = d.path();
+    let us = units(p, "main", "wip").unwrap();
+    let id_of = |us: &[cake_core::diff::Unit], line: &str| {
+        us.iter()
+            .find(|u| u.path == "shared.txt" && u.body.contains(line))
+            .map(|u| u.id.clone())
+            .unwrap()
+    };
+    let (s2, s18) = (id_of(&us, "S2"), id_of(&us, "S18"));
+    let c = cut(&format!(
+        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt#{s2}']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt#{s18}','new.txt']\n[fridge]\ntake=[]\n"
+    ));
+    tree_check(p, "main", "wip", &c).unwrap();
+    // the author edits the wip again: three lines inserted above S18 (which moves down), and a
+    // new hunk elsewhere in the file that the plan does not name yet
+    let s: String = (1..=20)
+        .map(|i| match i {
+            2 => "S2\n".into(),
+            10 => "s10\nX1\nX2\nX3\n".into(),
+            18 => "S18\n".into(),
+            _ => format!("s{i}\n"),
+        })
+        .collect();
+    std::fs::write(p.join("shared.txt"), s).unwrap();
+    git(p, &["commit", "-qam", "wip, edited"]);
+    let us = units(p, "main", "wip").unwrap();
+    assert_eq!(id_of(&us, "S2"), s2, "a hunk above the edit keeps its id");
+    assert_eq!(
+        id_of(&us, "S18"),
+        s18,
+        "a hunk the edit shifted keeps its id"
+    );
+    // the plan still resolves those two; only the new hunk is unclaimed
+    let probs = resolve(&us, &c).unwrap_err();
+    assert_eq!(probs.len(), 1, "{probs:?}");
+    assert!(matches!(&probs[0], Problem::Unassigned { .. }), "{probs:?}");
+    // the author rewrites S18 itself: its id changes, and the plan names the selector as vanished
+    let s: String = (1..=20)
+        .map(|i| match i {
+            2 => "S2\n".into(),
+            18 => "S18, rewritten\n".into(),
+            _ => format!("s{i}\n"),
+        })
+        .collect();
+    std::fs::write(p.join("shared.txt"), s).unwrap();
+    git(p, &["commit", "-qam", "wip, S18 rewritten"]);
+    let us = units(p, "main", "wip").unwrap();
+    assert_eq!(id_of(&us, "S2"), s2);
+    assert_ne!(id_of(&us, "S18"), s18);
+    let probs = resolve(&us, &c).unwrap_err();
+    assert!(
+        probs
+            .iter()
+            .any(|x| matches!(x, Problem::VanishedHunk { .. })),
+        "{probs:?}"
+    );
 }

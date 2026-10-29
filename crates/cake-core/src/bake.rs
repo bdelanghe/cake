@@ -1,8 +1,9 @@
 //! `cake bake`: the slice branches, generated from the one wip commit. The wip is never rewritten.
 //!
-//! Each slice becomes one commit whose tree is the slice tree `cake ice` proves (so the top slice
-//! plus the fridge is the wip's tree), stacked from the base in plan order, described by the
-//! slice's title and its `prose` from the plan. Author, committer and dates are the wip commit's,
+//! Each slice becomes one commit whose tree is the base plus its chain's hunks (the slices it stands
+//! on, then its own), on the commit of the slice it stands on, or on the base when it stands on the
+//! trunk. For a plan that is one chain that is the slice tree `cake ice` proves, so the top slice
+//! plus the fridge is the wip's tree. The message is the slice's title and its `prose`. Author, committer and dates are the wip commit's,
 //! so the same wip and plan give the same commits: a branch moves only when its slice, or a slice
 //! below it, changed.
 
@@ -49,9 +50,7 @@ pub fn message(title: &str, prose: Option<&str>, slice: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Make (in the object store only) each slice's commit; `branch_of` names its branch. Every slice
-/// stacks on the one before: a plan whose slices are not one chain is refused, since `ice`'s slice
-/// trees are cumulative in plan order.
+/// Make (in the object store only) each slice's commit; `branch_of` names its branch.
 pub fn bake(
     repo: &Path,
     base: &str,
@@ -66,21 +65,6 @@ pub fn bake(
         && !cut.slices.iter().any(|s| s.id == o)
     {
         bail!("--only {o}: not a slice of the plan");
-    }
-    let trunk = cut.meta.base.as_deref();
-    for (i, s) in cut.slices.iter().enumerate() {
-        let below = (i > 0).then(|| cut.slices[i - 1].id.as_str());
-        let ok = match s.base.as_deref() {
-            None => true,
-            Some(b) => Some(b) == below || (i == 0 && (b == "main" || Some(b) == trunk)),
-        };
-        if !ok {
-            bail!(
-                "{}: bake stacks every slice on the one before; base {} is not",
-                s.id,
-                s.base.as_deref().unwrap_or("")
-            );
-        }
     }
     // who and when: the wip commit's, so baking is a function of the wip and the plan
     let who = git(
@@ -107,21 +91,52 @@ pub fn bake(
         ("GIT_COMMITTER_EMAIL", f[4]),
         ("GIT_COMMITTER_DATE", f[5]),
     ];
-    let mut parent = rev(repo, base)?;
-    let mut out = vec![];
+    let base_commit = rev(repo, base)?;
+    let parents = cut.parents();
+    let mut out: Vec<Baked> = vec![];
+    // a slice's own tree: the base plus its chain's hunks (one chain: ice's cumulative step tree)
+    let (us, owned) = crate::tree::resolved(repo, base, wip, cut)?;
+    // --only: the slice and the slices it stands on are baked, nothing else
+    let wanted: Vec<usize> = match only {
+        Some(o) => cut.chain_of(cut.slices.iter().position(|s| s.id == o).unwrap()),
+        None => (0..cut.slices.len()).collect(),
+    };
     // every slice is checked; the ones that do not build are reported together
     let mut broken: Vec<String> = vec![];
-    for s in &cut.slices {
-        let Some(step) = lock.steps.iter().find(|x| x.owner == s.id) else {
-            bail!("{}: no slice tree in the lock", s.id);
+    for (i, s) in cut.slices.iter().enumerate() {
+        if !wanted.contains(&i) {
+            continue;
+        }
+        let chain: Vec<&str> = cut
+            .chain_of(i)
+            .iter()
+            .map(|&j| cut.slices[j].id.as_str())
+            .collect();
+        let own = crate::tree::tree_of_owners(repo, base, &us, &owned, &chain)?;
+        if chain.len() == i + 1
+            && let Some(step) = lock.steps.iter().find(|x| x.owner == s.id)
+            && step.tree != own
+        {
+            bail!(
+                "{}: its chain's tree is not the lock's step tree (re-ice)",
+                s.id
+            );
+        }
+        let parent = match parents[i] {
+            Some(p) => out
+                .iter()
+                .find(|b| b.slice == cut.slices[p].id)
+                .map(|b| b.commit.clone())
+                .ok_or_else(|| anyhow::anyhow!("{}: its parent was not baked", s.id))?,
+            None => base_commit.clone(),
         };
         // a Cargo workspace is derived for the slice and must load (and pass the gate, if given)
-        let (tree, dropped) = match crate::cargo::derive(repo, &step.tree, wip, gate) {
+        let (tree, dropped) = match crate::cargo::derive(repo, &own, wip, gate) {
             Ok(Some(d)) => (d.tree, d.dropped),
-            Ok(None) => (step.tree.clone(), vec![]),
+            Ok(None) => (own.clone(), vec![]),
             Err(e) => {
                 broken.push(format!("{}: its tree does not build: {e:#}", s.id));
-                (step.tree.clone(), vec![])
+                (own.clone(), vec![])
             }
         };
         let msg = message(&s.title, s.prose.as_deref(), &s.id);
@@ -159,17 +174,12 @@ pub fn bake(
         out.push(Baked {
             slice: s.id.clone(),
             branch,
-            commit: commit.clone(),
-            parent: parent.clone(),
+            commit,
+            parent,
             tree,
             dropped,
             was,
         });
-        parent = commit;
-        // --only: the slices below it are baked (it stacks on them), the ones above are not
-        if only == Some(s.id.as_str()) {
-            break;
-        }
     }
     if !broken.is_empty() {
         bail!(

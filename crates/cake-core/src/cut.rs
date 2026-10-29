@@ -84,4 +84,43 @@ impl Cut {
     pub fn parse(text: &str) -> anyhow::Result<Cut> {
         Ok(toml::from_str(text)?)
     }
+
+    /// Each slice's parent: the earlier slice it stacks on, or `None` when it stands on the base
+    /// (its own PR on the trunk). A `base` naming an earlier slice is that slice; any other `base`
+    /// (the trunk) is none; no `base` is the slice before (none for the first).
+    pub fn parents(&self) -> Vec<Option<usize>> {
+        self.slices
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match s.base.as_deref() {
+                Some(b) => self.slices[..i].iter().position(|x| x.id == b),
+                None => i.checked_sub(1),
+            })
+            .collect()
+    }
+
+    /// The slices slice `i` stands on, itself included, bottom first.
+    pub fn chain_of(&self, i: usize) -> Vec<usize> {
+        let ps = self.parents();
+        let mut out = vec![i];
+        let mut at = i;
+        while let Some(p) = ps[at] {
+            out.push(p);
+            at = p;
+        }
+        out.reverse();
+        out
+    }
+
+    /// Whether owner `user`'s tree holds owner `has`'s hunks: `has` is `user` or a slice `user`
+    /// stands on. The fridge holds everything; nothing but the fridge holds the fridge.
+    pub fn sees(&self, user: &str, has: &str) -> bool {
+        if user == has || user == "fridge" {
+            return true;
+        }
+        let Some(i) = self.slices.iter().position(|s| s.id == user) else {
+            return false;
+        };
+        self.chain_of(i).iter().any(|&j| self.slices[j].id == has)
+    }
 }
