@@ -1,14 +1,20 @@
 name: check
-# CI green is the merge gate. One job: the workspace tests, then the cake gate.
+# CI green is the merge gate. One job: the workspace tests, then the cake gates.
 #
-# The gate: `cake ice --check` over cake/self (cake's own history after the prototype, cut by
-# crate). It writes nothing and fails unless the slices plus the fridge rebuild the wip's tree
-# exactly and cake/self/cake.lock still matches. After a change that is meant to move a slice
-# tree, re-ice with:
-#   cake ice --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949 --now 1793232000
+# cake lands itself: every change goes on wip/bdelanghe, is cut by cake/live/pr.toml (the live
+# plan, which lives on the wip only: it is in its own fridge's `never`), and is baked, served and
+# landed by cake. Two gates:
+# - cake/self: a regression test over FIXED history (cake's history after the prototype, cut by
+#   crate, at the frozen wip 1e05949): the slices plus the fridge must rebuild that tree and
+#   cake/self/cake.lock must still match. After a change meant to move a slice tree, re-ice with:
+#     cake ice --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949 --now 1793232000
+# - cake/live: on wip/bdelanghe, the live plan must ice the wip as pushed, against origin/main:
+#   every hunk in exactly one slice or the fridge, no slice needing a later one. Its lock is
+#   written to the runner's temp dir (a lock inside the wip would name the commit that holds it).
+#   Slice branches and main carry no cake/live, so the step is skipped there.
 on:
   push:
-    branches: [ main ]
+    branches: [ main, wip/bdelanghe ]
   pull_request:
 
 concurrency:
@@ -37,3 +43,8 @@ jobs:
         run: >-
           cargo run --locked -q -p cake --
           ice --check --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949
+      - name: cake ice (cake/live, the live wip plan)
+        if: hashFiles('cake/live/pr.toml') != ''
+        run: >-
+          cargo run --locked -q -p cake --
+          ice --plan cake/live/pr.toml --lock "$RUNNER_TEMP/cake-live.lock" --base origin/main --wip HEAD
