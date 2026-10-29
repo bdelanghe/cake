@@ -72,11 +72,12 @@ pub fn tree_of(repo: &Path, r: &str) -> Option<String> {
 }
 
 /// After the slice below `head` landed as a squash on `onto`: `head`'s commit again, on `onto`
-/// (same tree, message, author, committer and dates), when `onto`'s tree is exactly `head`'s
-/// parent's tree. GitHub merges a retargeted PR against the pre-squash merge base, so a slice
-/// that edits the lines the one below it edited conflicts though nothing differs; re-parented, it
-/// merges as itself. `None` when `head` is a merge, already on `onto`, or `onto` differs from its
-/// parent (something else landed in between: that is the author's rebase).
+/// (same message, author, committer and dates). GitHub merges a retargeted PR against the
+/// pre-squash merge base, so a slice that edits the lines the one below it edited conflicts though
+/// nothing differs; re-parented, it merges as itself. Its tree: `head`'s own when `onto`'s tree is
+/// exactly its parent's, else `head`'s change since its parent replayed onto `onto` (a merge with
+/// the parent as base: other plans landed in between). `None` when `head` is a merge, already on
+/// `onto`, or that replay conflicts (the author's rebase).
 pub fn reparent_onto(repo: &Path, onto: &str, head: &str) -> Result<Option<String>> {
     let parents = git(repo, &["rev-list", "--parents", "-n1", head], &[], None)?;
     let ids: Vec<&str> = parents.split_whitespace().collect();
@@ -84,9 +85,30 @@ pub fn reparent_onto(repo: &Path, onto: &str, head: &str) -> Result<Option<Strin
         return Ok(None);
     };
     let onto_id = rev(repo, onto)?;
-    if parent == onto_id || tree_of(repo, parent) != tree_of(repo, &onto_id) {
+    if parent == onto_id {
         return Ok(None);
     }
+    let tree = if tree_of(repo, parent) == tree_of(repo, &onto_id) {
+        tree_of(repo, head).context("head has no tree")?
+    } else {
+        let base = format!("--merge-base={parent}");
+        match git(
+            repo,
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                &base,
+                &onto_id,
+                head,
+            ],
+            &[],
+            None,
+        ) {
+            Ok(o) => o.lines().next().unwrap_or("").trim().to_string(),
+            Err(_) => return Ok(None),
+        }
+    };
     let field = |f: &str| -> Result<String> {
         Ok(git(
             repo,
@@ -108,7 +130,6 @@ pub fn reparent_onto(repo: &Path, onto: &str, head: &str) -> Result<Option<Strin
     // the message exactly as stored (after the header's blank line)
     let raw = git(repo, &["cat-file", "commit", head], &[], None)?;
     let msg = raw.split_once("\n\n").map_or("", |(_, m)| m).to_string();
-    let tree = tree_of(repo, head).context("head has no tree")?;
     let new = git(
         repo,
         &["commit-tree", &tree, "-p", &onto_id, "-F", "-"],
