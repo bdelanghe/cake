@@ -10,9 +10,11 @@ anyhow.workspace = true
 cake-core = { path = "../cake-core" }
 cake-gh = { path = "../cake-gh" }
 jj-verbs = { path = "../jj-verbs" }
+serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

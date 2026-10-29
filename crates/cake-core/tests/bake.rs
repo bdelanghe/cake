@@ -49,7 +49,17 @@ const PLAN: &str = "[meta]\nbase = 'main'\nhead_prefix = 'pr/'\n\
 fn baked(p: &Path, plan: &str) -> Vec<cake_core::bake::Baked> {
     let cut = Cut::parse(plan).unwrap();
     let lock = ice(p, "main", "wip", plan, &cut).unwrap();
-    bake(p, "main", "wip", &cut, &lock, |id| format!("pr/{id}"), None).unwrap()
+    bake(
+        p,
+        "main",
+        "wip",
+        &cut,
+        &lock,
+        |id| format!("pr/{id}"),
+        None,
+        None,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -130,7 +140,17 @@ fn a_plan_that_is_not_one_chain_is_refused() {
     let plan = PLAN.replace("id = '02-b'", "id = '02-b'\nbase = 'main'");
     let cut = Cut::parse(&plan).unwrap();
     let lock = ice(p, "main", "wip", &plan, &cut).unwrap();
-    let e = bake(p, "main", "wip", &cut, &lock, |id| id.to_string(), None).unwrap_err();
+    let e = bake(
+        p,
+        "main",
+        "wip",
+        &cut,
+        &lock,
+        |id| id.to_string(),
+        None,
+        None,
+    )
+    .unwrap_err();
     assert!(
         e.to_string()
             .contains("stacks every slice on the one before"),
@@ -234,7 +254,17 @@ fn a_slice_whose_workspace_does_not_load_or_whose_gate_fails_is_refused() {
     let p = d.path();
     let cut = Cut::parse(WS_PLAN).unwrap();
     let lock = ice(p, "main", "wip", WS_PLAN, &cut).unwrap();
-    let e = bake(p, "main", "wip", &cut, &lock, |id| id.to_string(), None).unwrap_err();
+    let e = bake(
+        p,
+        "main",
+        "wip",
+        &cut,
+        &lock,
+        |id| id.to_string(),
+        None,
+        None,
+    )
+    .unwrap_err();
     assert!(
         format!("{e:#}").contains("a: its tree does not build"),
         "{e:#}"
@@ -251,6 +281,7 @@ fn a_slice_whose_workspace_does_not_load_or_whose_gate_fails_is_refused() {
         &lock,
         |id| id.to_string(),
         Some("test -d crates/b"),
+        None,
     )
     .unwrap_err();
     assert!(
@@ -265,8 +296,86 @@ fn a_slice_whose_workspace_does_not_load_or_whose_gate_fails_is_refused() {
             &cut,
             &lock,
             |id| id.to_string(),
-            Some("test -d crates/a")
+            Some("test -d crates/a"),
+            None
         )
         .is_ok()
+    );
+}
+
+#[test]
+fn only_bakes_a_slice_and_what_is_below_it_and_ignores_a_broken_slice_above() {
+    // a needs b: b comes later, so a cannot build; with --only b... first, a slice that builds alone
+    let d = workspace(false);
+    let p = d.path();
+    let cut = Cut::parse(WS_PLAN).unwrap();
+    let lock = ice(p, "main", "wip", WS_PLAN, &cut).unwrap();
+    let only_a = bake(
+        p,
+        "main",
+        "wip",
+        &cut,
+        &lock,
+        |id| id.to_string(),
+        None,
+        Some("a"),
+    )
+    .unwrap();
+    assert_eq!(only_a.len(), 1);
+    assert_eq!(
+        only_a[0].commit,
+        baked(p, WS_PLAN)[0].commit,
+        "the same commit as a full bake"
+    );
+    // the top slice's gate fails, but --only a never bakes it
+    assert!(
+        bake(
+            p,
+            "main",
+            "wip",
+            &cut,
+            &lock,
+            |id| id.to_string(),
+            Some("test ! -d crates/b"),
+            Some("a")
+        )
+        .is_ok()
+    );
+    assert!(
+        bake(
+            p,
+            "main",
+            "wip",
+            &cut,
+            &lock,
+            |id| id.to_string(),
+            None,
+            Some("nope")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn without_only_the_broken_slice_above_is_refused() {
+    let d = workspace(false);
+    let p = d.path();
+    let cut = Cut::parse(WS_PLAN).unwrap();
+    let lock = ice(p, "main", "wip", WS_PLAN, &cut).unwrap();
+    // the gate passes on a (no crates/b) and fails on b
+    let e = bake(
+        p,
+        "main",
+        "wip",
+        &cut,
+        &lock,
+        |id| id.to_string(),
+        Some("test ! -d crates/b"),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("b: its tree does not build"),
+        "{e:#}"
     );
 }

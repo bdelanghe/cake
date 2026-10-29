@@ -1,3 +1,5 @@
+mod signed;
+
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -34,7 +36,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
   pin <slice> / unpin <slice>   a pinned slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unpinned (cake.pins)
-  bake [--apply]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
+  signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
+  bake [--apply] [--only SLICE]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   fridge  list the hunks held back in the fridge with the plan's reason
@@ -570,6 +573,19 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Some("signed-serve") => {
+            // send on Bobby's signature (see signed.rs): --targets <toml> --as <chitin title>
+            let targets: signed::Targets =
+                toml::from_str(&std::fs::read_to_string(arg(&args, "--targets", ""))?)?;
+            let title = arg(&args, "--as", "cake-serve");
+            let state = PathBuf::from(arg(&args, "--state", ""));
+            if state.as_os_str().is_empty() {
+                bail!("usage: cake signed-serve --targets <toml> --state <dir> [--as cake-serve]");
+            }
+            let me = std::env::current_exe()?;
+            let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
+            signed::serve_once(&me.to_string_lossy(), &chitin, &title, &targets, &state)?;
+        }
         Some("bake") => {
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
@@ -605,6 +621,9 @@ fn main() -> Result<()> {
                 &iced,
                 |id| cake_gh::head_of(&cut, id),
                 gate.as_deref(),
+                args.windows(2)
+                    .find(|w| w[0] == "--only")
+                    .map(|w| w[1].as_str()),
             )?;
             let apply = args.iter().any(|a| a == "--apply");
             if apply {
