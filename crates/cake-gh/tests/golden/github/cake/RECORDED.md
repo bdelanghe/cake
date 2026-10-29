@@ -6,3 +6,4 @@ Recorded 2026-10-28 on bdelanghe/cake, by the requests beside each reply (`*.req
     gh api 'repos/bdelanghe/cake/stacks?pull_request=3'                             > stacks-pull_request-3.json
 
 They are the PRs that brought these goldens in; they cannot be re-recorded, only replaced by new ones.
+    gh api repos/bdelanghe/cake/commits/74690c01725c883ac694a767833d33aa53f230d4/check-runs > check-runs-74690c0.json  (main after #24: green)

@@ -132,3 +132,10 @@ GraphQL draft/ready mutations are checked against an extract of GitHub's publish
 - a name it uses that only a later slice defines (an item new to the wip, in the same crate's `src/`);
 - a `pub` field it adds whose initializers, inside existing `S { … }` literals, sit in later slices or the fridge.
 Each dependency comes with the `cake move` that fixes it. `cake ice` refuses a plan that has any (so `ice --check` and `serve` do too).
+
+## Landing (`cake land`)
+`cake land --github-repo o/r --github gh [--apply]` is a bors-style queue. It takes the longest run, from the bottom of the plan's first
+chain, of slices whose PR is open, pinned (`cake pin`), not a draft, and green (every check run of its head commit
+succeeded). The bottom PR must be on the trunk. It lands that run with ONE `PUT …/pulls/{top}/merge-async`
+(`merge_method = squash`, `sha` = the top head as checked). GitHub signs the squash (docs/signing.md) and refuses it if
+the head moved after the check. Without `--apply` it is a dry run that names why each waiting slice waits.

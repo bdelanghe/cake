@@ -16,6 +16,7 @@
 pub mod client;
 #[cfg(feature = "fake")]
 pub mod fakehub;
+pub mod land;
 // written by cake-gh-gen (prettyplease); rustfmt would make it differ from what the generator writes
 #[rustfmt::skip]
 pub mod generated;
@@ -259,6 +260,7 @@ fn state_requests(
         assignees: vec![],
         reviewers: vec![],
         labels: vec![],
+        head_sha: String::new(),
     };
     let p = have.unwrap_or(&empty);
     let mut reqs = vec![];
@@ -630,6 +632,8 @@ pub struct Pr {
     pub reviewers: Vec<String>,
     /// label names
     pub labels: Vec<String>,
+    /// the head commit (what a merge must still find there)
+    pub head_sha: String,
 }
 
 impl Pr {
@@ -650,6 +654,7 @@ impl Pr {
             assignees: p.assignees.into_iter().map(|u| u.login).collect(),
             reviewers: p.requested_reviewers.into_iter().map(|u| u.login).collect(),
             labels: p.labels.into_iter().map(|l| l.name).collect(),
+            head_sha: p.head.sha,
         })
     }
 
@@ -673,7 +678,11 @@ impl Pr {
         for (side, r) in [("head", &self.head), ("base", &self.base)] {
             v[side]["ref"] = json!(r);
             v[side]["label"] = json!(format!("{}:{r}", repo.split('/').next().unwrap_or("")));
-            v[side]["sha"] = json!("");
+            v[side]["sha"] = json!(if side == "head" {
+                self.head_sha.as_str()
+            } else {
+                ""
+            });
         }
         v["title"] = json!(self.title);
         v["body"] = if self.body.is_empty() {
@@ -726,6 +735,10 @@ pub struct Fake {
     prs: Vec<Pr>,
     stacks: Vec<Stack>,
     last_number: u64,
+    /// head sha -> its check runs (name, status, conclusion); set with [`Fake::set_checks`]
+    checks: std::collections::BTreeMap<String, Vec<(String, String, Option<String>)>>,
+    /// merge-async requests: uuid -> the merge commit sha
+    merges: Vec<(String, String)>,
 }
 
 /// A 422 the way GitHub words one: `message` and `documentation_url` are required.
@@ -744,6 +757,23 @@ fn not_found(message: impl Into<String>) -> (u16, Value) {
 }
 
 impl Fake {
+    /// The check runs GitHub reports for a head commit: (name, status, conclusion).
+    pub fn set_checks(&mut self, sha: &str, runs: &[(&str, &str, Option<&str>)]) {
+        self.checks.insert(
+            sha.to_string(),
+            runs.iter()
+                .map(|(n, s, c)| (n.to_string(), s.to_string(), c.map(str::to_string)))
+                .collect(),
+        );
+    }
+
+    /// Push a new commit to a PR's head (its checks start over: none).
+    pub fn push_head(&mut self, number: u64, sha: &str) {
+        if let Some(p) = self.prs.iter_mut().find(|p| p.number == number) {
+            p.head_sha = sha.to_string();
+        }
+    }
+
     pub fn stacks(&self) -> &[Stack] {
         &self.stacks
     }
@@ -885,6 +915,7 @@ impl Fake {
                     assignees: vec![],
                     reviewers: vec![],
                     labels: vec![],
+                    head_sha: format!("{number:040x}"),
                 };
                 let reply = pr.to_github(&repo);
                 self.prs.push(pr);
@@ -1089,6 +1120,90 @@ impl Fake {
                     return Ok(not_found(format!("no stack {n}")));
                 }
                 Ok((204, Value::Null))
+            }
+            // a commit's check runs: the check-runs-list shape
+            ("GET", ["commits", sha, "check-runs"]) => {
+                let runs: Vec<Value> = self
+                    .checks
+                    .get(*sha)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(i, (name, status, conclusion))| {
+                        json!({
+                            "id": i, "head_sha": sha, "node_id": "", "external_id": null, "url": "", "html_url": null, "details_url": null,
+                            "status": status, "conclusion": conclusion, "started_at": null, "completed_at": null,
+                            "output": { "title": null, "summary": null, "text": null, "annotations_count": 0, "annotations_url": "" },
+                            "name": name, "check_suite": null, "app": null, "pull_requests": [],
+                        })
+                    })
+                    .collect();
+                Ok((
+                    200,
+                    json!({ "total_count": runs.len(), "check_runs": runs }),
+                ))
+            }
+            // pulls/merge-async: 202 with a uuid; the merge happens (here: at once) when `sha`
+            // is still the head. A stacked PR merges with the open PRs below it, bottom up.
+            ("PUT", ["pulls", n, "merge-async"]) => {
+                let n: u64 = n.parse()?;
+                let Some(p) = self.prs.iter().find(|p| p.number == n).cloned() else {
+                    return Ok(not_found(format!("no pull request {n}")));
+                };
+                if p.state != "open" || p.draft {
+                    return Ok((
+                        400,
+                        json!({ "status": "failed", "details": { "message": "not open, or a draft" } }),
+                    ));
+                }
+                let uuid = format!("fake-merge-{}", self.merges.len() + 1);
+                if body["sha"].as_str().is_some_and(|s| s != p.head_sha) {
+                    self.merges.push((uuid.clone(), String::new()));
+                    return Ok((
+                        202,
+                        json!({ "status": "pending", "details": { "uuid": uuid } }),
+                    ));
+                }
+                let below: Vec<u64> = self
+                    .stacks
+                    .iter()
+                    .find(|s| s.pull_requests.contains(&n))
+                    .map(|s| {
+                        s.pull_requests
+                            .iter()
+                            .take_while(|&&x| x != n)
+                            .copied()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for m in below.iter().chain([n].iter()) {
+                    if let Some(q) = self
+                        .prs
+                        .iter_mut()
+                        .find(|q| q.number == *m && q.state == "open")
+                    {
+                        q.state = "closed".into();
+                    }
+                }
+                let sha = format!("{:040x}", 0xfeed0000u64 + n);
+                self.merges.push((uuid.clone(), sha));
+                Ok((
+                    202,
+                    json!({ "status": "pending", "details": { "uuid": uuid } }),
+                ))
+            }
+            ("GET", ["pulls", _n, "merge-async", uuid]) => {
+                Ok(match self.merges.iter().find(|(u, _)| u == uuid) {
+                    None => not_found(format!("no merge request {uuid}")),
+                    Some((_, sha)) if sha.is_empty() => (
+                        200,
+                        json!({ "status": "failed", "details": { "message": "the head moved since the request" } }),
+                    ),
+                    Some((_, sha)) => (
+                        200,
+                        json!({ "status": "merged", "details": { "message": "Pull request was merged.", "sha": sha } }),
+                    ),
+                })
             }
             // GET /user: changelist's dev-token login reads `login`
             ("GET", []) if route == "/user" => Ok((200, json!({ "login": "fakehub", "id": 1 }))),
