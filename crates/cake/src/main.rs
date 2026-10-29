@@ -864,11 +864,8 @@ fn main() -> Result<()> {
             if let (false, Some(req)) = (ruling_id.is_empty(), landing.request.as_mut()) {
                 // a ruling names the one repo it covers (bdelanghe/home: c36f10d5; bdelanghe/cake:
                 // 774b3a0e); it covers no other
-                if accepting.is_some() {
-                    bail!(
-                        "--signatures-ruling is for all-green landings; with --accept-failed the approval covers it"
-                    );
-                }
+                // with --accept-failed too: the approval covers a failed check, the ruling the
+                // unsigned commits of slices whose checks are all green
                 let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
                 let chitin_state = std::env::var("CHITIN_STATE_DIR")
                     .map(PathBuf::from)
