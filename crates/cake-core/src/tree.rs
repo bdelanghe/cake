@@ -127,6 +127,9 @@ pub fn reparent_onto(repo: &Path, onto: &str, head: &str) -> Result<Option<Strin
         field("%ce")?,
         field("%cI")?,
     );
+    if !conflict_markers(repo, &onto_id, &tree)?.is_empty() {
+        return Ok(None);
+    }
     // the message exactly as stored (after the header's blank line)
     let raw = git(repo, &["cat-file", "commit", head], &[], None)?;
     let msg = raw.split_once("\n\n").map_or("", |(_, m)| m).to_string();
@@ -144,6 +147,46 @@ pub fn reparent_onto(repo: &Path, onto: &str, head: &str) -> Result<Option<Strin
         Some(&msg),
     )?;
     Ok(Some(new.trim().to_string()))
+}
+
+/// The conflict-marker lines `to` adds over `from` (both tree-ish), outside Markdown: each as
+/// `path: line`. A replay or rebase that kept `<<<<<<<`/`=======`/`>>>>>>>` must never be baked
+/// or pushed (home main carried three in tests/tier0-exceptions.txt, 2026-10-29).
+pub fn conflict_markers(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let d = git(
+        repo,
+        &[
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            from,
+            to,
+            "--",
+            ".",
+            ":(exclude)*.md",
+        ],
+        &[],
+        None,
+    )?;
+    let mut path = String::new();
+    let mut hits = vec![];
+    for l in d.lines() {
+        if let Some(p) = l.strip_prefix("+++ b/") {
+            path = p.to_string();
+        } else if let Some(t) = l.strip_prefix('+')
+            && !l.starts_with("+++")
+        {
+            let m = ["<<<<<<<", "=======", ">>>>>>>"].iter().any(|k| {
+                t.strip_prefix(k)
+                    .is_some_and(|r| r.is_empty() || r.starts_with(' '))
+            });
+            if m {
+                hits.push(format!("{path}: {t}"));
+            }
+        }
+    }
+    Ok(hits)
 }
 
 /// The units of `base..wip`.

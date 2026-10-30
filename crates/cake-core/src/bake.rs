@@ -153,6 +153,14 @@ pub fn bake(
                 (own.clone(), vec![])
             }
         };
+        let markers = crate::tree::conflict_markers(repo, &base_commit, &tree)?;
+        if !markers.is_empty() {
+            broken.push(format!(
+                "{}: its tree adds conflict markers: {}",
+                s.id,
+                markers.join("; ")
+            ));
+        }
         let msg = message(&s.title, s.prose.as_deref(), &s.id);
         let commit = git(
             repo,

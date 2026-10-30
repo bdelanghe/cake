@@ -107,3 +107,25 @@ fn a_trunk_that_conflicts_is_the_authors_rebase() {
     commit(p, "sha = v9\n", "someone else edited the line");
     assert_eq!(reparent_onto(p, "main", "stack").unwrap(), None);
 }
+
+#[test]
+fn conflict_markers_are_found_outside_markdown_only() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(
+        p.join("x.txt"),
+        "a\n<<<<<<< 3a1fecb\nb\n=======\nc\n>>>>>>> dada1d8\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("notes.md"), "=======\n").unwrap();
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-qm", "a bad replay"]);
+    let hits = cake_core::tree::conflict_markers(p, "main~1", "main").unwrap();
+    assert_eq!(hits.len(), 3, "{hits:?}");
+    assert!(hits.iter().all(|h| h.starts_with("x.txt: ")));
+    assert!(
+        cake_core::tree::conflict_markers(p, "main~2", "main~1")
+            .unwrap()
+            .is_empty()
+    );
+}
