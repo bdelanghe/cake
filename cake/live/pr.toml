@@ -1,0 +1,28 @@
+# cake's own live plan: what is on wip/bdelanghe and not yet on main, cut into slices that cake
+# bakes, serves and lands. Lives on the wip only (cake/live/** is in the fridge's `never`).
+# Edit it with each change: one slice per PR, `outcome` the PR title. CI ices it on every wip push.
+# Landings: contract paths (.github, crates/cake/src/accept.rs, crates/cake-gh/src/land.rs) on
+# Bobby's per-plan signature; everything else under his bdelanghe/cake ruling (chitin 774b3a0e).
+[meta]
+base = "origin/main"
+trunk = "main"
+branch = "stack/{n}-{slug}"
+
+[[slice]]
+id = "signing-doc-generic"
+base = "main"
+title = "docs/signing: a ruleset can target no branch; trust only the branch's own rules"
+outcome = "Signing doc names no org"
+prose = """
+## Why
+Before cake goes public (Bobby, 2026-10-30: "Cake should be public"), docs/signing.md must not record a specific work org's ruleset that targets no branch: that describes a gap in someone else's protection.
+
+## What changes
+- The passage now says it generically: a ruleset can exist and still target no branch; trust only `GET /repos/{owner}/{repo}/rules/branches/{branch}`, where `[]` means no rule applies.
+"""
+take = ["docs/signing.md"]
+
+[fridge]
+take = []
+why = "the live plan itself: never served"
+never = ["cake/live/**"]
