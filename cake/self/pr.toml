@@ -1,11 +1,11 @@
-# cake's own history as a cake: everything after the prototype (64f5898), up to 1e05949, cut by
+# cake's own history as a cake: everything after the prototype (e0a22ec), up to 37d2634, cut by
 # crate. CI ices it on every run (`cake ice --check`): the slices plus the fridge must rebuild
-# 1e05949's tree exactly and cake.lock beside this file must still match, so a change to cake
+# 37d2634's tree exactly and cake.lock beside this file must still match, so a change to cake
 # that moves a hunk, a tree or the lock format fails CI before it reaches a real wip.
 # Re-ice after an intended change: see .github/workflows/check.yml for the command.
 
 [meta]
-base = "64f5898"
+base = "e0a22ec"
 
 [[slice]]
 id = "self/jj-verbs"
