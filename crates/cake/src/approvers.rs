@@ -398,8 +398,47 @@ fn flake_lock(p: &Policy, path: &str, base: &str, head: &str, clk: Clock, out: &
     }
 }
 
-/// flake.nix: every line that changes is an input `url = "...";`, and every added url is ours.
-fn flake_nix(p: &Policy, path: &str, base: &str, head: &str, out: &mut Vec<Hit>) {
+/// An own artifact's hash line, `NAME_SHA256 = "<hash>";` (or `_HASH`), whose NAME starts with
+/// an own flake.lock node this run moves (fold-core → FOLD_CORE_…): (name, hash).
+fn pin_hash_line(l: &str, moved_own: &BTreeSet<String>) -> Option<(String, String)> {
+    let (lhs, rhs) = l.trim().split_once('=')?;
+    let name = lhs.trim();
+    if !(name.ends_with("_SHA256") || name.ends_with("_HASH"))
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    let v = rhs.trim().strip_suffix(';')?.trim();
+    let v = v.strip_prefix('"')?.strip_suffix('"')?;
+    let hex = v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit());
+    let sri = v.strip_prefix("sha256-").is_some_and(|b| {
+        b.len() == 44
+            && b
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+    });
+    if !(hex || sri) {
+        return None;
+    }
+    let ours = moved_own.iter().any(|n| {
+        let p = format!("{}_", n.to_ascii_uppercase().replace('-', "_"));
+        name.starts_with(&p)
+    });
+    ours.then(|| (name.to_string(), v.to_string()))
+}
+
+/// flake.nix: every line that changes is an input `url = "...";` (every added url ours), or the
+/// hash line of an own artifact whose flake.lock node this run moves, replacing that same line.
+fn flake_nix(
+    p: &Policy,
+    path: &str,
+    base: &str,
+    head: &str,
+    moved_own: &BTreeSet<String>,
+    out: &mut Vec<Hit>,
+) {
     let url_of = |l: &str| -> Option<String> {
         let (lhs, rhs) = l.trim().split_once('=')?;
         let lhs = lhs.trim();
@@ -411,7 +450,35 @@ fn flake_nix(p: &Policy, path: &str, base: &str, head: &str, out: &mut Vec<Hit>)
     };
     let removed = added(head, base);
     let new = added(base, head);
+    // hash lines: only a replacement (the same name once on each side) counts
+    let names = |ls: &[&str]| -> Vec<String> {
+        ls.iter()
+            .filter_map(|l| pin_hash_line(l, moved_own).map(|(n, _)| n))
+            .collect()
+    };
+    let (mut rn, mut nn) = (names(&removed), names(&new));
+    rn.sort();
+    nn.sort();
+    let replaced: BTreeSet<String> = if rn == nn && rn.windows(2).all(|w| w[0] != w[1]) {
+        nn.into_iter().collect()
+    } else {
+        BTreeSet::new()
+    };
+    let is_hash = |l: &str| pin_hash_line(l, moved_own).is_some_and(|(n, _)| replaced.contains(&n));
+    for l in &new {
+        if is_hash(l) {
+            let (n, _) = pin_hash_line(l, moved_own).unwrap_or_default();
+            out.push(Hit {
+                class: Class::OwnPin,
+                path: path.into(),
+                why: format!("{n} moves with its own flake.lock node"),
+            });
+        }
+    }
     for l in removed.iter().chain(new.iter()) {
+        if is_hash(l) {
+            continue;
+        }
         if url_of(l).is_none() {
             out.push(Hit {
                 class: Class::BobbyOnly,
@@ -421,7 +488,7 @@ fn flake_nix(p: &Policy, path: &str, base: &str, head: &str, out: &mut Vec<Hit>)
             return;
         }
     }
-    for l in &new {
+    for l in new.iter().filter(|l| !is_hash(l)) {
         let u = url_of(l).unwrap_or_default();
         let ours = url_owner(&u).is_some_and(|o| p.own(&o));
         out.push(Hit {
@@ -466,8 +533,37 @@ fn pin_json(p: &Policy, path: &str, base: Option<&str>, head: &str, out: &mut Ve
     });
 }
 
-/// The classes of one changed file.
-pub fn classify(p: &Policy, c: &Change, clk: Clock) -> Vec<Hit> {
+/// The own flake.lock nodes a run moves by rev alone (what an own artifact hash line may follow).
+fn moved_own_nodes(p: &Policy, changes: &[Change]) -> BTreeSet<String> {
+    let mut s = BTreeSet::new();
+    for c in changes.iter().filter(|c| c.path == "flake.lock") {
+        let (Some(b), Some(h)) = (&c.base, &c.head) else {
+            continue;
+        };
+        let (Ok(b), Ok(h)) = (
+            serde_json::from_str::<Value>(b),
+            serde_json::from_str::<Value>(h),
+        ) else {
+            continue;
+        };
+        let (Some(bn), Some(hn)) = (b["nodes"].as_object(), h["nodes"].as_object()) else {
+            continue;
+        };
+        for (k, hv) in hn {
+            if let Some(bv) = bn.get(k)
+                && bv != hv
+                && strip_moving(bv) == strip_moving(hv)
+                && node_owner(hv).is_some_and(|o| p.own(&o))
+            {
+                s.insert(k.clone());
+            }
+        }
+    }
+    s
+}
+
+/// The classes of one changed file; `moved_own`: the own lock nodes the whole run moves.
+fn classify_in(p: &Policy, c: &Change, clk: Clock, moved_own: &BTreeSet<String>) -> Vec<Hit> {
     let mut out = vec![];
     let bobby = |out: &mut Vec<Hit>, path: &str, why: String| {
         out.push(Hit {
@@ -528,7 +624,7 @@ pub fn classify(p: &Policy, c: &Change, clk: Clock) -> Vec<Hit> {
         }
     } else if path == "flake.nix" {
         match (&c.base, &c.head) {
-            (Some(b), Some(h)) => flake_nix(p, path, b, h, &mut out),
+            (Some(b), Some(h)) => flake_nix(p, path, b, h, moved_own, &mut out),
             _ => bobby(&mut out, path, "flake.nix added or deleted".into()),
         }
     } else if path.starts_with("pins/") && path.ends_with(".json") {
@@ -542,7 +638,11 @@ pub fn classify(p: &Policy, c: &Change, clk: Clock) -> Vec<Hit> {
 
 /// The classes of a whole run (sorted, deduplicated).
 pub fn classify_all(p: &Policy, changes: &[Change], clk: Clock) -> Vec<Hit> {
-    let mut v: Vec<Hit> = changes.iter().flat_map(|c| classify(p, c, clk)).collect();
+    let moved = moved_own_nodes(p, changes);
+    let mut v: Vec<Hit> = changes
+        .iter()
+        .flat_map(|c| classify_in(p, c, clk, &moved))
+        .collect();
     v.sort();
     v.dedup();
     v
@@ -754,6 +854,41 @@ mod tests {
         assert!(!may(&p, &m("flake.nix", b, fork), CLK, BG));
         let code = "{\n  inputs.cake.url = \"github:bdelanghe/cake\";\n  outputs = x: builtins.exec x;\n}\n";
         assert!(!may(&p, &m("flake.nix", b, code), CLK, BG));
+    }
+
+    #[test]
+    fn an_own_artifact_hash_line_moves_with_its_own_lock_node_only() {
+        let p = pol(&[BG]);
+        let (h1, h2) = ("1".repeat(64), "2".repeat(64));
+        let nix = |h: &str, extra: &str| {
+            format!("{{\n  FOLD_CORE_WASM = \"x\";\n  FOLD_CORE_WASM_SHA256 = \"{h}\";\n{extra}}}\n")
+        };
+        let lk = |rev: &str, lm: u64| {
+            lock(serde_json::json!({"root": root(serde_json::json!({"fold-core": "fold-core", "nixpkgs": "nixpkgs"})), "fold-core": gh("bdelanghe", "fold-core", rev, lm), "nixpkgs": gh("NixOS", "nixpkgs", "a", 1)}))
+        };
+        let run = |nb: &str, nh: &str, moves: bool| {
+            let mut v = vec![m("flake.nix", nb, nh)];
+            if moves {
+                v.push(m("flake.lock", &lk("a", 1), &lk("b", 2)));
+            }
+            let h = classify_all(&p, &v, FRESH);
+            (p.required(&h).contains(BG), h)
+        };
+        // fold-core moves in the same run: its hash line is an own pin
+        let (ok, h) = run(&nix(&h1, ""), &nix(&h2, ""), true);
+        assert!(ok, "{h:?}");
+        assert!(h.iter().any(|x| x.path == "flake.nix" && x.class == Class::OwnPin));
+        // the same line without its node moving is Bobby's
+        assert!(!run(&nix(&h1, ""), &nix(&h2, ""), false).0);
+        // an unrelated flake.nix line beside it stays Bobby's
+        assert!(!run(&nix(&h1, "  x = 1;\n"), &nix(&h2, "  x = 2;\n"), true).0);
+        // a hash line for an input that does not move (or is not ours) is Bobby's
+        let other = |h: &str| format!("{{\n  NIXPKGS_SHA256 = \"{h}\";\n}}\n");
+        assert!(!run(&other(&h1), &other(&h2), true).0);
+        // a NEW hash line (no line it replaces) is Bobby's
+        assert!(!run("{\n}\n", &nix(&h2, ""), true).0);
+        // not a hash value
+        assert!(!run(&nix(&h1, ""), &nix("${builtins.exec 1}", ""), true).0);
     }
 
     #[test]
