@@ -17,11 +17,13 @@ own_owners = ["bdelanghe", "empathic"]
 soak_hours = 2
 
 [approvers]
+# claude-break-glass: its own chitin key (home #1107), verified by key; Bobby's risk review
+# 2026-11-10 (~/.lobby/ops/decisions/RISK-2026-11-10-what-needs-bobby.md)
 # a pin of our own repos (pins/*.json, flake.lock nodes, flake.nix input urls)
-own-pin = ["bobby"]
+own-pin = ["bobby", "claude-break-glass"]
 # a third-party flake.lock bump: same owner/repo/ref as before, after the soak
-upstream-pin = ["bobby"]
+upstream-pin = ["bobby", "claude-break-glass"]
 # an authority list that only loses entries (a grant, a key, a signer, a reviewed rev removed)
-authority-narrowing = ["bobby"]
+authority-narrowing = ["bobby", "claude-break-glass"]
 # added `op://` references (wiring a 1Password item into a service; no value in the tree)
-secret-ref = ["bobby"]
+secret-ref = ["bobby", "claude-break-glass"]

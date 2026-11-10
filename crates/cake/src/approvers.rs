@@ -666,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn the_compiled_policy_delegates_nothing_yet() {
+    fn the_compiled_policy_delegates_the_four_classes_to_break_glass_only() {
         let p = Policy::compiled().unwrap();
         assert_eq!(p.repos, vec!["bdelanghe/home"]);
         for c in [
@@ -674,10 +674,18 @@ mod tests {
             Class::UpstreamPin,
             Class::AuthorityNarrowing,
             Class::SecretRef,
-            Class::BobbyOnly,
         ] {
-            assert_eq!(p.allowed(c), BTreeSet::from([BOBBY.to_string()]), "{c:?}");
+            assert_eq!(
+                p.allowed(c),
+                BTreeSet::from([BOBBY.to_string(), BG.to_string()]),
+                "{c:?}"
+            );
         }
+        assert_eq!(
+            p.allowed(Class::BobbyOnly),
+            BTreeSet::from([BOBBY.to_string()])
+        );
+        assert_eq!(p.signers(), vec![BOBBY.to_string(), BG.to_string()]);
     }
 
     #[test]
