@@ -1,0 +1,27 @@
+# Who may approve a `cake land` that touches each delegable class of path (approvers.rs).
+# Compiled into cake (include_str!), so it changes only by a cake PR. This file is an authority
+# boundary: adding an approver widens it and is Bobby's to sign; removing one narrows it.
+#
+# `bobby` may always approve every class; the classes NOT listed here are Bobby's alone and no
+# line in this file can delegate them: widening an authority file, any change to a rule file
+# (.github, rulesets, approvals/keeper, lobby-seats, this policy), literal secret material,
+# credential code, pin code, flake.nix inputs that leave our owners, and anything unreadable.
+
+# the repos whose landings are classified; others land as before
+repos = ["bdelanghe/home"]
+
+# owners whose repos count as ours: their pins are `own-pin`
+own_owners = ["bdelanghe", "empathic"]
+
+# a third-party input bump lands only this long after its head's `eval` went green
+soak_hours = 2
+
+[approvers]
+# a pin of our own repos (pins/*.json, flake.lock nodes, flake.nix input urls)
+own-pin = ["bobby"]
+# a third-party flake.lock bump: same owner/repo/ref as before, after the soak
+upstream-pin = ["bobby"]
+# an authority list that only loses entries (a grant, a key, a signer, a reviewed rev removed)
+authority-narrowing = ["bobby"]
+# added `op://` references (wiring a 1Password item into a service; no value in the tree)
+secret-ref = ["bobby"]

@@ -1,4 +1,5 @@
 mod accept;
+mod approvers;
 mod signed;
 mod watch;
 
@@ -222,7 +223,12 @@ fn why_sentence(prose: &str) -> Option<String> {
 /// The approval `id`, refused when it is in the void list (`CAKE_VOID_APPROVALS`, default
 /// `~/.lobby/ops/cake-home/VOID_APPROVALS`: one id prefix per line, `#` comments) before and after
 /// it resolves: an approval given by mistake or superseded lands nothing, though its signature verifies.
-fn approval(chitin: &str, state: &std::path::Path, id: &str) -> Result<accept::Approval> {
+fn approval(
+    chitin: &str,
+    state: &std::path::Path,
+    id: &str,
+    signers: &[&str],
+) -> Result<accept::Approval> {
     let path = std::env::var("CAKE_VOID_APPROVALS").unwrap_or_else(|_| {
         format!(
             "{}/.lobby/ops/cake-home/VOID_APPROVALS",
@@ -231,7 +237,7 @@ fn approval(chitin: &str, state: &std::path::Path, id: &str) -> Result<accept::A
     });
     let void = std::fs::read_to_string(&path).unwrap_or_default();
     accept::not_void(&void, &path, id)?;
-    let ap = accept::approval(chitin, state, id)?;
+    let ap = accept::approval(chitin, state, id, signers)?;
     accept::not_void(&void, &path, &ap.msg_id)?;
     Ok(ap)
 }
@@ -781,12 +787,20 @@ fn main() -> Result<()> {
                 }
                 Ok(v)
             };
-            // --accept-failed ci-definition --approval <id>: accept.rs; anything else is refused
+            // --approval <id>: a signed approval naming this plan's sha256. With --accept-failed
+            // ci-definition (accept.rs) it is Bobby's only; alone, it is the approval a landing
+            // that touches an approvers.rs class needs, from a signer the policy allows
+            let policy = approvers::Policy::compiled()?;
             let accept_name = arg(&args, "--accept-failed", "");
             let approval_id = arg(&args, "--approval", "");
-            let accepting = match (accept_name.as_str(), approval_id.as_str()) {
+            let signers: Vec<String> = if accept_name.is_empty() {
+                policy.signers()
+            } else {
+                vec![approvers::BOBBY.into()]
+            };
+            let approved = match (accept_name.as_str(), approval_id.as_str()) {
                 ("", "") => None,
-                (a, _) if a != accept::ACCEPTABLE => {
+                (a, _) if !a.is_empty() && a != accept::ACCEPTABLE => {
                     bail!(
                         "--accept-failed takes exactly `{}`, not {a:?}",
                         accept::ACCEPTABLE
@@ -801,7 +815,8 @@ fn main() -> Result<()> {
                             PathBuf::from(std::env::var("HOME").unwrap_or_default())
                                 .join(".local/state/chitin")
                         });
-                    let ap = approval(&chitin, &chitin_state, id)?;
+                    let s: Vec<&str> = signers.iter().map(String::as_str).collect();
+                    let ap = approval(&chitin, &chitin_state, id, &s)?;
                     // the plan as approved: the same plan, wip and lock, with no pins
                     // a pins file that does not exist reads as no pins
                     let no_pins =
@@ -847,6 +862,7 @@ fn main() -> Result<()> {
                     Some((ap, sha))
                 }
             };
+            let accepting = approved.clone().filter(|_| !accept_name.is_empty());
             let accept_check = accepting.as_ref().map(|_| accept::ACCEPTABLE);
             let mut runs_of: std::collections::BTreeMap<String, Vec<cake_gh::land::Run>> =
                 Default::default();
@@ -923,6 +939,7 @@ fn main() -> Result<()> {
                         accepted_failed: accepting.as_ref().map(|_| accept::ACCEPTABLE.into()),
                         approval: accepting.as_ref().map(|(ap, _)| ap.clone()),
                         signatures_ruling: None,
+                        classes: vec![],
                         slices,
                         landing_pr: Some(top),
                         applied: apply,
@@ -931,6 +948,79 @@ fn main() -> Result<()> {
                 }
                 None => None,
             };
+            // approvers.rs: what the run touches (trunk merge base to the top head, read from the
+            // local --repo) and whether --approval's signer may land it; unreadable = refused
+            let mut class_refusal: Option<String> = None;
+            if let (true, Some(req), Some(r)) = (
+                policy.covers(&gh_repo),
+                landing.request.as_ref(),
+                record.as_mut(),
+            ) {
+                let head = req.body["sha"].as_str().unwrap_or("").to_string();
+                let classified = (|| -> Result<Vec<approvers::Hit>> {
+                    let cmp = get(format!("/repos/{gh_repo}/compare/{trunk}...{head}"))?;
+                    let base = cmp["merge_base_commit"]["sha"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("compare {trunk}...{head}: no merge base"))?
+                        .to_string();
+                    let evals = get(format!(
+                        "/repos/{gh_repo}/commits/{head}/check-runs?check_name=eval"
+                    ))?;
+                    let eval_green_at = evals["check_runs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|c| c["conclusion"] == "success")
+                        .filter_map(|c| c["completed_at"].as_str().and_then(approvers::unix))
+                        .max();
+                    let cs = approvers::changes(&repo, &base, &head)?;
+                    Ok(approvers::classify_all(
+                        &policy,
+                        &cs,
+                        approvers::Clock {
+                            eval_green_at,
+                            now: ts,
+                        },
+                    ))
+                })();
+                match classified {
+                    Err(e) => class_refusal = Some(format!("cannot classify the run: {e:#}")),
+                    Ok(hits) if hits.is_empty() => {}
+                    Ok(hits) => {
+                        let need = policy.required(&hits);
+                        let names: Vec<&str> = need.iter().map(String::as_str).collect();
+                        match &approved {
+                            Some((ap, sha)) if need.contains(&ap.from) => {
+                                if r.approval.is_none() {
+                                    r.approval = Some(ap.clone());
+                                    r.plan_sha256 = Some(sha.clone());
+                                }
+                            }
+                            Some((ap, _)) => {
+                                class_refusal = Some(format!(
+                                    "approval {} is from {}; this run needs {}",
+                                    ap.msg_id,
+                                    ap.from,
+                                    names.join(" or ")
+                                ))
+                            }
+                            None => {
+                                class_refusal = Some(format!(
+                                    "this run needs --approval <chitin msg id> naming its plan sha256, from {}",
+                                    names.join(" or ")
+                                ))
+                            }
+                        }
+                        r.classes = hits;
+                    }
+                }
+                if let Some(why) = &class_refusal {
+                    eprintln!("{} #{}: {why}", gh_repo, r.landing_pr.unwrap_or(0));
+                    for h in &r.classes {
+                        eprintln!("  {} {}: {}", h.class.name(), h.path, h.why);
+                    }
+                }
+            }
             let mut landing = landing;
             if let (Some(m), Some(req)) = (
                 record.as_ref().and_then(|r| r.commit_message()),
@@ -969,7 +1059,7 @@ fn main() -> Result<()> {
                         PathBuf::from(std::env::var("HOME").unwrap_or_default())
                             .join(".local/state/chitin")
                     });
-                let ru = approval(&chitin, &chitin_state, &ruling_id)?;
+                let ru = approval(&chitin, &chitin_state, &ruling_id, &[approvers::BOBBY])?;
                 if !(ru.text.contains("bypass_rules")
                     && ru.text.contains(&format!("on {gh_repo}"))
                     && ru.text.contains("required-signed-commits"))
@@ -1010,7 +1100,7 @@ fn main() -> Result<()> {
                         PathBuf::from(std::env::var("HOME").unwrap_or_default())
                             .join(".local/state/chitin")
                     });
-                let ap = approval(&chitin, &chitin_state, &id)?;
+                let ap = approval(&chitin, &chitin_state, &id, &[approvers::BOBBY])?;
                 if !ap.text.contains(&want) || head.len() < 12 || !ap.text.contains(&head[..12]) {
                     bail!(
                         "approval {} does not name `{want}` with head {}; its text: {:?}; nothing was sent",
@@ -1023,6 +1113,12 @@ fn main() -> Result<()> {
                     "{want}: merging on Bobby's approval {} (verified by {})",
                     ap.msg_id, ap.verified
                 );
+            }
+            if let (true, Some(why), Some(r)) = (apply, &class_refusal, record.as_mut()) {
+                r.status = Some("refused".into());
+                r.reason = Some(why.clone());
+                accept::append_audit(&state_dir, r)?;
+                bail!("{why}; nothing was sent");
             }
             if let (true, Some(req)) = (apply, &landing.request) {
                 let (st, v) = cake_gh::client::send(&url, req)?;
