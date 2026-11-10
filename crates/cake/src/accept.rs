@@ -31,8 +31,9 @@ pub struct Approval {
 }
 
 /// The approval `id` (a full id, or a prefix of ≥8) from chitin's inbox files under `state`,
-/// checked against chitin's flow log (`chitin flow --json`).
-pub fn approval(chitin: &str, state: &Path, id: &str) -> Result<Approval> {
+/// checked against chitin's flow log (`chitin flow --json`): received from one of `signers`,
+/// verified by that signer's key or passkey.
+pub fn approval(chitin: &str, state: &Path, id: &str, signers: &[&str]) -> Result<Approval> {
     if id.len() < 8 {
         bail!("--approval takes a chitin message id (at least 8 characters)");
     }
@@ -79,18 +80,19 @@ pub fn approval(chitin: &str, state: &Path, id: &str) -> Result<Approval> {
         .find(|r| {
             r["msg_id"] == msg_id.as_str()
                 && r["side"] == "received"
-                && r["from"] == "bobby"
+                && r["from"].as_str().is_some_and(|f| signers.contains(&f))
                 && r["outcome"] == "written"
                 && matches!(r["verified"].as_str(), Some("key" | "webauthn"))
         });
     let Some(row) = row else {
         bail!(
-            "approval {msg_id}: chitin's flow log has no receipt of it from bobby verified by his key or passkey; nothing lands"
+            "approval {msg_id}: chitin's flow log has no receipt of it from {} verified by their key or passkey; nothing lands",
+            signers.join(" or ")
         );
     };
     Ok(Approval {
         msg_id,
-        from: "bobby".into(),
+        from: row["from"].as_str().unwrap_or("").into(),
         ts,
         verified: row["verified"].as_str().unwrap_or("").into(),
         text: m["text"].as_str().unwrap_or("").into(),
@@ -142,6 +144,9 @@ pub struct Record {
     /// the standing ruling under which an all-green landing passed the rules for unsigned PR
     /// commits only (bdelanghe/home), when it did
     pub signatures_ruling: Option<Approval>,
+    /// what the landing touches by approvers.rs class, and so who had to approve it
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub classes: Vec<crate::approvers::Hit>,
     pub slices: Vec<SliceRecord>,
     pub landing_pr: Option<u64>,
     pub applied: bool,
@@ -198,6 +203,20 @@ impl Record {
 
     /// The squash commit's extra message: the same record, short.
     pub fn commit_message(&self) -> Option<String> {
+        if self.accepted_failed.is_none()
+            && let (Some(ap), Some(plan), false) =
+                (&self.approval, &self.plan_sha256, self.classes.is_empty())
+        {
+            let mut cs: Vec<&str> = self.classes.iter().map(|h| h.class.name()).collect();
+            cs.dedup();
+            return Some(format!(
+                "Landed by cake land on {}'s approval chitin {} (verified by {}) for {}, plan sha256 {plan}. Audit: <cake state>/land-audit.jsonl.",
+                ap.from,
+                ap.msg_id,
+                ap.verified,
+                cs.join(", ")
+            ));
+        }
         let (a, ap, plan) = (
             self.accepted_failed.as_ref()?,
             self.approval.as_ref()?,
@@ -228,15 +247,19 @@ mod tests {
 
     /// chitin's inbox (one message) and a stand-in `chitin flow` printing `flow` rows.
     fn world(text: &str, verified: &str) -> (tempfile::TempDir, String) {
+        world_from("bobby", text, verified)
+    }
+
+    fn world_from(from: &str, text: &str, verified: &str) -> (tempfile::TempDir, String) {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("inbox")).unwrap();
-        let m = serde_json::json!({"ts": "2026-10-29T15:45:32.342Z", "msg_id": "257512d8-2fb3-48a5-832e-f5ce751ce04c", "from": "bobby", "to": "personal-super-human", "text": text});
+        let m = serde_json::json!({"ts": "2026-10-29T15:45:32.342Z", "msg_id": "257512d8-2fb3-48a5-832e-f5ce751ce04c", "from": from, "to": "personal-super-human", "text": text});
         std::fs::write(
             d.path().join("inbox/personal-super-human.jsonl"),
             format!("{m}\n"),
         )
         .unwrap();
-        let row = serde_json::json!({"side": "received", "op": "say", "msg_id": "257512d8-2fb3-48a5-832e-f5ce751ce04c", "from": "bobby", "outcome": "written", "verified": verified});
+        let row = serde_json::json!({"side": "received", "op": "say", "msg_id": "257512d8-2fb3-48a5-832e-f5ce751ce04c", "from": from, "outcome": "written", "verified": verified});
         let chitin = d.path().join("chitin");
         std::fs::write(&chitin, format!("#!/bin/sh\necho '{row}'\n")).unwrap();
         std::fs::set_permissions(&chitin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -247,8 +270,9 @@ mod tests {
     #[test]
     fn a_key_verified_approval_is_found_by_its_prefix() {
         let (d, chitin) = world("Approved (Bobby): plan sha256 abc", "key");
-        let a = approval(&chitin, d.path(), "257512d8").unwrap();
+        let a = approval(&chitin, d.path(), "257512d8", &["bobby"]).unwrap();
         assert_eq!(a.verified, "key");
+        assert_eq!(a.from, "bobby");
         assert_eq!(a.msg_id, "257512d8-2fb3-48a5-832e-f5ce751ce04c");
         assert!(a.text.contains("abc"));
     }
@@ -256,13 +280,31 @@ mod tests {
     #[test]
     fn a_socket_tier_bobby_or_a_short_id_is_refused() {
         let (d, chitin) = world("Approved", "socket");
-        let e = approval(&chitin, d.path(), "257512d8").unwrap_err();
+        let e = approval(&chitin, d.path(), "257512d8", &["bobby"]).unwrap_err();
         assert!(
-            format!("{e:#}").contains("verified by his key or passkey"),
+            format!("{e:#}").contains("verified by their key or passkey"),
             "{e:#}"
         );
-        assert!(approval(&chitin, d.path(), "2575").is_err());
-        assert!(approval(&chitin, d.path(), "deadbeef").is_err());
+        assert!(approval(&chitin, d.path(), "2575", &["bobby"]).is_err());
+        assert!(approval(&chitin, d.path(), "deadbeef", &["bobby"]).is_err());
+    }
+
+    #[test]
+    fn another_signer_counts_only_when_allowed() {
+        let (d, chitin) = world_from("claude-break-glass", "Approved: plan sha256 abc", "key");
+        let e = approval(&chitin, d.path(), "257512d8", &["bobby"]).unwrap_err();
+        assert!(format!("{e:#}").contains("from bobby verified"), "{e:#}");
+        let a = approval(
+            &chitin,
+            d.path(),
+            "257512d8",
+            &["bobby", "claude-break-glass"],
+        )
+        .unwrap();
+        assert_eq!(a.from, "claude-break-glass");
+        // its socket tier (any local process using the name) never counts
+        let (d, chitin) = world_from("claude-break-glass", "Approved", "socket");
+        assert!(approval(&chitin, d.path(), "257512d8", &["claude-break-glass"]).is_err());
     }
 
     #[test]
