@@ -108,6 +108,8 @@ One account (`derived_wants` in `crates/cake/src/main.rs`, over `cake_gh::wants`
 - **Title.** The lead commit's subject, else the plan's `title`. With an `outcome` the title is `<n>/<m> <outcome>` and the subject moves to the first line of the body.
 - **Body.** It opens with a glance, `> **n/m · outcome · phase**` and the first sentence of `## Why` (phase: planning = draft, pinned, ready), then the stack position and base, the files with their sizes, the `#[test]` functions the slice adds, and the slice's `proves`. See naming.md.
 
+**Gap (not yet true: "the plan is the only owner").** The plan owns title and prose only where it sets `outcome` and `prose`. Without them, `serve pr` reads commit messages from `base..wip` (`crates/cake-core/src/derive.rs`, `rev-list base..wip` then `git log -1` per commit), which assumes a multi-commit wip; with a one-commit wip that touches several slices no commit "changes only this slice's files", so the body says there is no prose. Making the plan the sole owner (no commit reads) is a code change for its own PR.
+
 ## Chains
 
 A **chain** is a run of slices each standing on the one before; a slice whose `base` is the trunk starts its own.
