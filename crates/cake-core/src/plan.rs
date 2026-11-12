@@ -168,6 +168,13 @@ pub fn draft_with_base(units: &[Unit], base: &str) -> String {
     format!("[meta]\nbase = {}\n\n{}", q(base), draft_on(units, base))
 }
 
+/// `plan` (as drafted by [`draft_with_base`]) with `[meta] trunk = "<trunk>"` under its base: the
+/// branch GitHub has, when `base` is a remote-tracking ref like `origin/main`.
+pub fn set_trunk(plan: &str, base: &str, trunk: &str) -> String {
+    let at = format!("base = {}\n", q(base));
+    plan.replacen(&at, &format!("{at}trunk = {}\n", q(trunk)), 1)
+}
+
 /// Chain the slices `deps` says need one another: a slice that needs another slice's hunks stands
 /// on it (`base` = that slice), the one it needs moved before it when it came later. One
 /// dependency per slice can be expressed this way; a slice that needs two chains keeps its base
