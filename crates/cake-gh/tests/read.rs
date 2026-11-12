@@ -188,3 +188,36 @@ fn review_decision_follows_each_reviewers_latest_decisive_review() {
     // a comment decides nothing
     assert_eq!(r(json!([rev("x", "COMMENTED")]), 0), "NONE");
 }
+
+#[test]
+fn lists_longer_than_a_page_are_read_whole() {
+    let (mut f, cut) = served(&["a"]);
+    let pr = f.prs()[0].clone();
+    // 130 check runs: the required one is the last; 105 reviews: the change request is the last
+    let names: Vec<String> = (0..129).map(|i| format!("job{i:03}")).collect();
+    let mut runs: Vec<(&str, &str, Option<&str>)> = names
+        .iter()
+        .map(|n| (n.as_str(), "completed", Some("success")))
+        .collect();
+    runs.push(("test", "completed", Some("failure")));
+    f.set_checks(&pr.head_sha, &runs);
+    f.set_required("main", &["test"]);
+    let users: Vec<String> = (0..104).map(|i| format!("u{i}")).collect();
+    let mut reviews: Vec<(&str, &str)> = users.iter().map(|u| (u.as_str(), "APPROVED")).collect();
+    reviews.push(("last", "CHANGES_REQUESTED"));
+    f.set_reviews(pr.number, &reviews);
+    let slices = vec![("a".to_string(), head_of(&cut, "a"))];
+    let get = &mut getter(&mut f);
+    let (open, _) = fetch(get, "o/r", &heads(&cut)).unwrap();
+    let rows = status(get, "o/r", &slices, &open).unwrap();
+    let t = rows[0].checks.iter().find(|c| c.name == "test").unwrap();
+    assert_eq!((t.conclusion.as_str(), t.required), ("failure", true));
+    assert_eq!(rows[0].checks.len(), 130);
+    assert_eq!(rows[0].review_decision, "CHANGES_REQUESTED");
+}
+
+#[test]
+fn enc_makes_a_branch_one_path_segment() {
+    assert_eq!(cake_gh::read::enc("wip/x y#1"), "wip%2Fx%20y%231");
+    assert_eq!(cake_gh::read::enc("a-b_c.d~e"), "a-b_c.d~e");
+}

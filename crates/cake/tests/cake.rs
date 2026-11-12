@@ -1808,7 +1808,7 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
     assert!(
         calls
             .lines()
-            .all(|l| l.starts_with("api -X GET repos/o/r/pulls?head=o:")),
+            .all(|l| l.starts_with("api -X GET repos/o/r/pulls?head=o%3A")),
         "{calls}"
     );
 }

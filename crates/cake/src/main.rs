@@ -720,11 +720,14 @@ fn main() -> Result<()> {
                 &gh_repo,
                 &heads_of(&cut),
             )?;
+            // atomic: a reader (serve --update, ice --check) sees the old file or the new, never half
             let write = |path: &str, v: &[serde_json::Value]| -> Result<()> {
-                Ok(std::fs::write(
-                    path,
-                    format!("{}\n", serde_json::to_string_pretty(v)?),
-                )?)
+                let tmp = format!("{path}.tmp{}", std::process::id());
+                std::fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(v)?))?;
+                std::fs::rename(&tmp, path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })?;
+                Ok(())
             };
             let out_path = arg(&args, "--out", "");
             let stacks_path = arg(&args, "--stacks", "");
