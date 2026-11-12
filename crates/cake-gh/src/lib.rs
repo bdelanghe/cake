@@ -748,6 +748,29 @@ pub struct Fake {
     required: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+/// Percent-decode a path segment or query value.
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%')
+            .then(|| s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()))
+            .flatten();
+        match hex {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// A 422 the way GitHub words one: `message` and `documentation_url` are required.
 fn invalid(message: impl Into<String>) -> (u16, Value) {
     (
@@ -909,9 +932,22 @@ impl Fake {
                 .split('&')
                 .filter_map(|kv| kv.split_once('='))
                 .find(|(key, _)| *key == k)
-                .map(|(_, v)| v.to_string())
+                .map(|(_, v)| unescape(v))
         };
-        let segs: Vec<&str> = route.trim_matches('/').split('/').collect();
+        // `page` and `per_page` of a list route (GitHub's default page is 30)
+        let page_of = |mut list: Vec<Value>| -> Vec<Value> {
+            let per: usize = param("per_page").and_then(|v| v.parse().ok()).unwrap_or(30);
+            let page: usize = param("page").and_then(|v| v.parse().ok()).unwrap_or(1);
+            list.drain(..(page.saturating_sub(1) * per).min(list.len()));
+            list.truncate(per);
+            list
+        };
+        let decoded: Vec<String> = route
+            .trim_matches('/')
+            .split('/')
+            .map(unescape)
+            .collect();
+        let segs: Vec<&str> = decoded.iter().map(String::as_str).collect();
         let (repo, rest): (String, &[&str]) = if segs.len() >= 3 && segs[0] == "repos" {
             (format!("{}/{}", segs[1], segs[2]), &segs[3..])
         } else {
@@ -998,7 +1034,7 @@ impl Fake {
                         json!({ "id": i + 1, "user": { "login": login }, "state": state })
                     })
                     .collect();
-                Ok((200, json!(list)))
+                Ok((200, json!(page_of(list))))
             }
             // repos/get-branch-rules: the required_status_checks rule of a branch (a branch name
             // may hold slashes)
@@ -1016,7 +1052,7 @@ impl Fake {
                         "ruleset_source_type": "Repository", "ruleset_source": repo, "ruleset_id": 1,
                     })]
                 };
-                Ok((200, json!(rules)))
+                Ok((200, json!(page_of(rules))))
             }
             // title, body, state, base; no field is required
             ("PATCH", ["pulls", n]) => {
@@ -1212,9 +1248,10 @@ impl Fake {
                         })
                     })
                     .collect();
+                // total_count is all of them; check_runs is the page asked for
                 Ok((
                     200,
-                    json!({ "total_count": runs.len(), "check_runs": runs }),
+                    json!({ "total_count": runs.len(), "check_runs": page_of(runs) }),
                 ))
             }
             // pulls/merge-async: 202 with a uuid; the merge happens (here: at once) when `sha`

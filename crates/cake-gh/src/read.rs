@@ -11,6 +11,44 @@ use crate::{flatten, land};
 /// One GET: the JSON body of a 2xx, an error otherwise.
 pub type Get<'a> = &'a mut dyn FnMut(&str) -> Result<Value>;
 
+/// Percent-encode `s` for a URL path segment or query value (everything but unreserved
+/// characters), so a branch like `wip/x` is one segment.
+pub fn enc(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
+}
+
+const PAGE: usize = 100;
+
+/// Every element of a list endpoint, 100 a page until a short page: `key` is the array's name in
+/// an object reply (`check_runs`), or `None` when the reply is the array. gh's default is 30 a
+/// page, so one GET would silently drop the rest.
+pub fn get_all(get: Get, path: &str, key: Option<&str>) -> Result<Vec<Value>> {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let mut all = vec![];
+    for page in 1.. {
+        let v = get(&format!("{path}{sep}per_page={PAGE}&page={page}"))?;
+        let items = match key {
+            Some(k) => v[k].as_array(),
+            None => v.as_array(),
+        }
+        .ok_or_else(|| anyhow::anyhow!("{path}: not a list"))?;
+        let n = items.len();
+        all.extend(items.iter().cloned());
+        if n < PAGE {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 /// What is open for the branches `heads` (each looked up by head, so a repository with more open
 /// PRs than one page holds is read exactly), and the stacks those PRs are in. The PRs are the raw
 /// elements of `GET …/pulls?state=open`, the stacks of `GET …/stacks`: what `ice --check --open`
@@ -19,8 +57,8 @@ pub fn fetch(get: Get, repo: &str, heads: &[String]) -> Result<(Vec<Value>, Vec<
     let owner = repo.split('/').next().unwrap_or("");
     let mut open: Vec<Value> = vec![];
     for h in heads {
-        let found = get(&format!("/repos/{repo}/pulls?head={owner}:{h}&state=open"))?;
-        open.extend(flatten(&found).into_iter().cloned());
+        let path = format!("/repos/{repo}/pulls?head={}%3A{}&state=open", enc(owner), enc(h));
+        open.extend(get_all(get, &path, None)?);
     }
     let mut stacks: Vec<Value> = vec![];
     for p in &open {
@@ -34,8 +72,11 @@ pub fn fetch(get: Get, repo: &str, heads: &[String]) -> Result<(Vec<Value>, Vec<
         }) {
             continue;
         }
-        let found = get(&format!("/repos/{repo}/stacks?pull_request={n}"))?;
-        stacks.extend(flatten(&found).into_iter().cloned());
+        stacks.extend(get_all(
+            get,
+            &format!("/repos/{repo}/stacks?pull_request={n}"),
+            None,
+        )?);
     }
     Ok((open, stacks))
 }
@@ -147,11 +188,20 @@ pub fn status(
         // the list omits mergeable; the single PR has it
         let one = get(&format!("/repos/{repo}/pulls/{n}"))?;
         if !required_of.contains_key(&base) {
-            let rules = get(&format!("/repos/{repo}/rules/branches/{base}"))?;
-            required_of.insert(base.clone(), required_checks(&rules));
+            let rules = get_all(
+                get,
+                &format!("/repos/{repo}/rules/branches/{}", enc(&base)),
+                None,
+            )?;
+            required_of.insert(base.clone(), required_checks(&Value::Array(rules)));
         }
         let required = &required_of[&base];
-        let runs = land::runs(&get(&format!("/repos/{repo}/commits/{sha}/check-runs"))?)?;
+        let check_runs = get_all(
+            get,
+            &format!("/repos/{repo}/commits/{}/check-runs", enc(&sha)),
+            Some("check_runs"),
+        )?;
+        let runs = land::runs(&serde_json::json!({ "total_count": check_runs.len(), "check_runs": check_runs }))?;
         let mut checks: Vec<CheckStatus> = runs
             .into_iter()
             .map(|r| CheckStatus {
@@ -171,7 +221,11 @@ pub fn status(
                 });
             }
         }
-        let reviews = get(&format!("/repos/{repo}/pulls/{n}/reviews"))?;
+        let reviews = Value::Array(get_all(
+            get,
+            &format!("/repos/{repo}/pulls/{n}/reviews"),
+            None,
+        )?);
         let requested = p["requested_reviewers"].as_array().map_or(0, Vec::len);
         out.push(SliceStatus {
             slice: slice.clone(),
