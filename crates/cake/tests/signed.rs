@@ -370,3 +370,27 @@ fn an_order_is_exactly_the_one_form() {
             .contains("not an order")
     );
 }
+
+#[test]
+fn a_listed_fleet_sender_may_order_and_gets_the_reply() {
+    let w = world();
+    let sha = plan_sha(&w);
+    // `senders` is top-level TOML, so it goes before the [[target]] table
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, format!("senders = ['bobby', 'claude-break-glass']\n{t}")).unwrap();
+    inbox(
+        &w,
+        &[
+            serde_json::json!({"msg_id": "m1", "from": "someone", "text": format!("cake serve o/r pr/1 plan {sha}")}),
+            serde_json::json!({"msg_id": "m2", "from": "claude-break-glass", "text": format!("cake serve o/r pr/1 plan {sha}")}),
+        ],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert_eq!(calls.matches("gh api -X POST repos/o/r/pulls").count(), 1, "{calls}");
+    assert!(
+        calls.contains("chitin say --as cake-serve claude-break-glass pr/1: served https://github.com/o/r/pull/7"),
+        "{calls}"
+    );
+    assert!(!calls.contains("say --as cake-serve someone"), "{calls}");
+}
