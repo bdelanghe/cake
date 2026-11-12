@@ -17,6 +17,7 @@ pub mod client;
 #[cfg(feature = "fake")]
 pub mod fakehub;
 pub mod land;
+pub mod read;
 // written by cake-gh-gen (prettyplease); rustfmt would make it differ from what the generator writes
 #[rustfmt::skip]
 pub mod generated;
@@ -739,6 +740,12 @@ pub struct Fake {
     checks: std::collections::BTreeMap<String, Vec<(String, String, Option<String>)>>,
     /// merge-async requests: uuid -> the merge commit sha
     merges: Vec<(String, String)>,
+    /// PR number -> (`mergeable`, `mergeable_state`); a PR not here is mergeable and clean
+    merge_states: std::collections::BTreeMap<u64, (Option<bool>, String)>,
+    /// PR number -> its reviews (reviewer login, state)
+    reviews: std::collections::BTreeMap<u64, Vec<(String, String)>>,
+    /// branch -> the status checks its rules require
+    required: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// A 422 the way GitHub words one: `message` and `documentation_url` are required.
@@ -764,6 +771,30 @@ impl Fake {
             runs.iter()
                 .map(|(n, s, c)| (n.to_string(), s.to_string(), c.map(str::to_string)))
                 .collect(),
+        );
+    }
+
+    /// What GitHub reports of PR `n`'s mergeability.
+    pub fn set_mergeable(&mut self, n: u64, mergeable: Option<bool>, state: &str) {
+        self.merge_states.insert(n, (mergeable, state.to_string()));
+    }
+
+    /// PR `n`'s reviews: (reviewer, state: APPROVED, CHANGES_REQUESTED, COMMENTED, …).
+    pub fn set_reviews(&mut self, n: u64, reviews: &[(&str, &str)]) {
+        self.reviews.insert(
+            n,
+            reviews
+                .iter()
+                .map(|(u, s)| (u.to_string(), s.to_string()))
+                .collect(),
+        );
+    }
+
+    /// The status checks the rules of `branch` require.
+    pub fn set_required(&mut self, branch: &str, checks: &[&str]) {
+        self.required.insert(
+            branch.to_string(),
+            checks.iter().map(|c| c.to_string()).collect(),
         );
     }
 
@@ -940,9 +971,52 @@ impl Fake {
             ("GET", ["pulls", n]) => {
                 let n: u64 = n.parse()?;
                 Ok(match self.prs.iter().find(|p| p.number == n) {
-                    Some(p) => (200, p.to_github(&repo)),
+                    Some(p) => {
+                        let mut v = p.to_github(&repo);
+                        let (m, s) = self
+                            .merge_states
+                            .get(&n)
+                            .cloned()
+                            .unwrap_or((Some(true), "clean".into()));
+                        v["mergeable"] = json!(m);
+                        v["mergeable_state"] = json!(s);
+                        (200, v)
+                    }
                     None => not_found(format!("no pull request {n}")),
                 })
+            }
+            // pulls/list-reviews: the user and state are what cake reads
+            ("GET", ["pulls", n, "reviews"]) => {
+                let n: u64 = n.parse()?;
+                let list: Vec<Value> = self
+                    .reviews
+                    .get(&n)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(i, (login, state))| {
+                        json!({ "id": i + 1, "user": { "login": login }, "state": state })
+                    })
+                    .collect();
+                Ok((200, json!(list)))
+            }
+            // repos/get-branch-rules: the required_status_checks rule of a branch (a branch name
+            // may hold slashes)
+            ("GET", ["rules", "branches", b @ ..]) => {
+                let checks = self.required.get(&b.join("/")).cloned().unwrap_or_default();
+                let rules: Vec<Value> = if checks.is_empty() {
+                    vec![]
+                } else {
+                    vec![json!({
+                        "type": "required_status_checks",
+                        "parameters": {
+                            "strict_required_status_checks_policy": false,
+                            "required_status_checks": checks.iter().map(|c| json!({ "context": c })).collect::<Vec<_>>(),
+                        },
+                        "ruleset_source_type": "Repository", "ruleset_source": repo, "ruleset_id": 1,
+                    })]
+                };
+                Ok((200, json!(rules)))
             }
             // title, body, state, base; no field is required
             ("PATCH", ["pulls", n]) => {

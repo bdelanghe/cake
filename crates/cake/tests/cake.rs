@@ -1752,3 +1752,63 @@ fn hunk_ids_survive_edits_elsewhere_and_a_rewritten_hunk_is_named() {
         "{probs:?}"
     );
 }
+
+/// `cake fetch` and `cake status` read GitHub only through gh (CAKE_GH), only with GETs, and only
+/// for the plan's slice branches.
+#[test]
+fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\n",
+    )
+    .unwrap();
+    // a stand-in gh: nothing is open (every list is empty); each call is logged
+    let gh = p.join("gh-reads");
+    let log = p.join("gh-reads.log");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\ncat > /dev/null\necho \"$*\" >> {}\nprintf 'HTTP/2.0 200 OK\\n\\n[]'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cake = |a: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .env("CAKE_GH", &gh)
+            .args(a)
+            .args(["--plan", "plan.toml", "--github-repo", "o/r"])
+            .output()
+            .unwrap()
+    };
+    let o = cake(&["fetch", "--out", "pulls.json", "--stacks", "stacks.json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let pulls: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(p.join("pulls.json")).unwrap()).unwrap();
+    assert_eq!(pulls, serde_json::json!([]));
+    assert_eq!(
+        std::fs::read_to_string(p.join("stacks.json"))
+            .unwrap()
+            .trim(),
+        "[]"
+    );
+    let o = cake(&["status"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("pr/1: no open PR"));
+    let o = cake(&["status", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["slices"][0]["state"], "none");
+    // every call was a GET of a pulls list for the slice's own head branch
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls
+            .lines()
+            .all(|l| l.starts_with("api -X GET repos/o/r/pulls?head=o:")),
+        "{calls}"
+    );
+}
