@@ -301,3 +301,55 @@ fn the_pages_say_which_wip_commit_and_how_old_the_snapshot_is() {
     let age = b[at..].split(" old").next().unwrap();
     assert!(age.ends_with('s') && age[..age.len() - 1].parse::<u32>().is_ok(), "{age:?}");
 }
+
+/// The reply to `method path` as raw bytes (the images are not text).
+fn bytes(s: &Server, method: &str, path: &str) -> Vec<u8> {
+    let mut c = TcpStream::connect(&s.addr).unwrap();
+    let _ = c.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes());
+    let mut out = Vec::new();
+    let _ = c.read_to_end(&mut out);
+    out
+}
+
+#[test]
+fn the_favicon_and_status_marks_are_served_and_every_image_has_alt_text() {
+    let s = start();
+    // every page links the favicon, and every <img> on every page has non-empty alt text
+    for p in ["/", "/t/0", "/t/0/s/one", "/t/0/fridge", "/t/0/pins"] {
+        let b = get(&s, p);
+        assert!(b.contains("rel=\"icon\"") && b.contains("/assets/favicon-32.png"), "{p}");
+        for img in b.split("<img ").skip(1) {
+            let tag = img.split('>').next().unwrap();
+            let alt = tag.split("alt=\"").nth(1).and_then(|a| a.split('"').next());
+            assert!(alt.is_some_and(|a| !a.trim().is_empty()), "{p}: <img {tag}> has no alt text");
+        }
+    }
+    // the three marks: iced (check) and the fridge link (snowflake) on the target page, pinned (lock)
+    let t = get(&s, "/t/0");
+    assert!(t.contains("mark-iced.png") && t.contains("check mark icon"), "{t}");
+    assert!(t.contains("mark-fridge.png") && t.contains("snowflake icon"), "{t}");
+    assert!(t.contains("mark-pinned.png") && t.contains("lock icon"), "{t}");
+    // each image is a PNG with its length, GET and HEAD alike; /favicon.ico is the favicon
+    for path in [
+        "/assets/favicon-32.png",
+        "/assets/apple-touch-icon.png",
+        "/assets/mark-iced.png",
+        "/assets/mark-pinned.png",
+        "/assets/mark-fridge.png",
+        "/favicon.ico",
+    ] {
+        let r = bytes(&s, "GET", path);
+        let at = r.windows(4).position(|w| w == b"\r\n\r\n").expect("a header") + 4;
+        let head = String::from_utf8_lossy(&r[..at]).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200") && head.contains("content-type: image/png"), "{path}: {head}");
+        assert_eq!(&r[at..at + 8], b"\x89PNG\r\n\x1a\n", "{path}: not a PNG");
+        assert!(head.contains(&format!("content-length: {}", r.len() - at)), "{path}: {head}");
+        let h = bytes(&s, "HEAD", path);
+        assert_eq!(h.len(), at, "{path}: HEAD sends no body");
+    }
+    // anything else under /assets is a 404, and a foreign Host still reads nothing
+    let (st, _) = request(&s, "GET", "/assets/nothing.png");
+    assert_eq!(st, 404);
+    let (st, _) = raw(&s, "GET /assets/mark-iced.png HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+    assert_eq!(st, 403);
+}

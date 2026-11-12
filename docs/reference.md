@@ -1,5 +1,7 @@
 # cake reference
 
+<img src="../assets/tagline.png" alt="one commit. many PRs. nothing lost." width="300">
+
 The README has the idea and a dry-run quick start. This is the rest. Merging, approvals and the watcher are in [landing.md](landing.md).
 
 ## The pipeline, in order
@@ -80,14 +82,14 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | `plan` | draft a plan from the wip (see "Chains") | built |
 | `plan --from-pr-records <dir> [--linear] [--never SEL]` | draft it from PR records: per-PR notes `NN-<slug>.md` with `## Paths`, `## Proves`, `## Why`, `## What changes` (HOLD.md = the fridge); `--linear` stacks each on the one before | built |
 | `slice` | each slice's patch and tree into `--out` | built |
-| `ice`, `ice --check` | prove the cut lossless, write `cake.lock`; `--check` is read-only and fails unless iced and `cake.lock` matches (with `--github-repo o/r --open pulls.json [--stacks stacks.json]` also if GitHub drifted from what cake derives) | built |
-| `crumbs`, `fridge`, `list`, `show` | unclaimed hunks; the fridge and why; every hunk with its id; the whole cake | built |
-| `move <path#id> <slice\|fridge>` | send one hunk elsewhere; re-ices, leaves the plan alone if the result is not iced (comments in the plan are not kept) | built |
+| <img src="../assets/verb-ice.png" alt="cake ice: the cake mascot in sunglasses among ice crystals, with a green check mark" width="110"><br>`ice`, `ice --check` | prove the cut lossless, write `cake.lock`; `--check` is read-only and fails unless iced and `cake.lock` matches (with `--github-repo o/r --open pulls.json [--stacks stacks.json]` also if GitHub drifted from what cake derives) | built |
+| <img src="../assets/verb-show.png" alt="cake show: the cake mascot reading a map of a branching diagram" width="110"> <img src="../assets/verb-fridge.png" alt="cake fridge: the cake mascot resting beside an open fridge holding two slices" width="110"><br>`crumbs`, `fridge`, `list`, `show` | unclaimed hunks; the fridge and why; every hunk with its id; the whole cake | built |
+| <img src="../assets/verb-move.png" alt="cake move: the cake mascot pushing a purple block marked with a right arrow" width="110"><br>`move <path#id> <slice\|fridge>` | send one hunk elsewhere; re-ices, leaves the plan alone if the result is not iced (comments in the plan are not kept) | built |
 | `deps` | what a slice needs from a later one, and the `move` that fixes it | built |
 | `pin`, `unpin` | mark a slice done planning / planning again (`cake.pins`) | built |
-| `bake [--apply] [--only SLICE]` | the slice branches from the wip (see "Baking") | built |
-| `serve pr` | PRs and Stacks: `--dry-run`, `--github gh`, `--github http://127.0.0.1:PORT` (a local fakehub), `--update`, `--expect-plan SHA256`, `--only SLICE`, `--remote R`, `--bodies` | built |
-| `serve ui` | | in review (PR #56; not on main at a70912a) |
+| <img src="../assets/verb-bake.png" alt="cake bake: the cake mascot in a chef's hat holding a spatula beside an oven baking three slices" width="110"><br>`bake [--apply] [--only SLICE]` | the slice branches from the wip (see "Baking") | built |
+| <img src="../assets/verb-serve-pr.png" alt="cake serve pr: the cake mascot in headphones at a laptop beside three pull requests, two with green checks and one with a heart" width="110"><br>`serve pr` | PRs and Stacks: `--dry-run`, `--github gh`, `--github http://127.0.0.1:PORT` (a local fakehub), `--update`, `--expect-plan SHA256`, `--only SLICE`, `--remote R`, `--bodies` | built |
+| `serve ui` | a read-mostly, loopback-only HTTP view of the plans (`/`, `/t/N`, slices, fridge, pins); status marks: lock = pinned, check = iced, snowflake = fridge | built (#56) |
 | `fetch --github-repo o/r [--out F] [--stacks F]` | the plan's open PRs and stacks, exactly what `ice --check --open` and `serve pr --update --open` read | built |
 | `status --github-repo o/r` | per slice: PR, state, draft, mergeable, checks (required or not), review decision | built |
 | `land` | merge the ready run (landing.md) | built |

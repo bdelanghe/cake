@@ -87,11 +87,37 @@ const CSS: &str = ":root{--bg:#fafaf7;--fg:#1d1d1b;--muted:#666;--line:#d8d8d0;-
 html{background:var(--bg)}body{background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif;margin:0 auto;padding:12px;max-width:44rem}\
 a{color:var(--accent)}pre{background:var(--card);border:1px solid var(--line);padding:8px;overflow-x:auto;white-space:pre-wrap;word-break:break-word}\
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:8px 0}\
-.muted{color:var(--muted)}.bad{color:var(--bad)}.ok{color:var(--ok)}code{word-break:break-all}nav{margin-bottom:8px}";
+.muted{color:var(--muted)}.bad{color:var(--bad)}.ok{color:var(--ok)}code{word-break:break-all}nav{margin-bottom:8px}\
+.mark{height:1.2em;width:auto;vertical-align:-.2em}";
+
+/// The brand images the pages use (assets/, cut from the sticker sheet), served from the binary:
+/// the favicon and the status marks (lock = pinned, check = iced, snowflake = fridge).
+const ASSETS: &[(&str, &[u8])] = &[
+    ("favicon-32.png", include_bytes!("../../../assets/favicon-32.png")),
+    ("apple-touch-icon.png", include_bytes!("../../../assets/apple-touch-icon.png")),
+    ("mark-pinned.png", include_bytes!("../../../assets/mark-pinned.png")),
+    ("mark-iced.png", include_bytes!("../../../assets/mark-iced.png")),
+    ("mark-fridge.png", include_bytes!("../../../assets/mark-fridge.png")),
+];
+
+/// The bytes at `path` (`/assets/<name>`, or the `/favicon.ico` browsers ask for unprompted).
+fn asset(path: &str) -> Option<&'static [u8]> {
+    let name = match path {
+        "/favicon.ico" => "favicon-32.png",
+        p => p.strip_prefix("/assets/")?,
+    };
+    ASSETS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+}
+
+/// A status mark with its own alt text (a screen reader says what the picture is; the word beside
+/// it says what it means).
+fn mark(file: &str, alt: &str) -> String {
+    format!("<img class=\"mark\" src=\"/assets/{file}\" alt=\"{alt}\">")
+}
 
 fn page(title: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{CSS}</style></head><body><nav><a href=\"/\">cake</a></nav><h1>{}</h1>{body}</body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" type=\"image/png\" href=\"/assets/favicon-32.png\"><link rel=\"apple-touch-icon\" href=\"/assets/apple-touch-icon.png\"><title>{}</title><style>{CSS}</style></head><body><nav><a href=\"/\">cake</a></nav><h1>{}</h1>{body}</body></html>",
         esc(title),
         esc(title)
     )
@@ -302,12 +328,15 @@ impl Ui {
         let pins = self.pins(w)?;
         let shown = self.verb(w, &["show"]);
         let mut b = format!(
-            "<p class=\"muted\">{} · {}</p>{PROVENANCE}<p><a href=\"/t/{i}/fridge\">fridge</a> · <a href=\"/t/{i}/pins\">pins</a></p>",
+            "<p class=\"muted\">{} · {}</p>{PROVENANCE}<p><a href=\"/t/{i}/fridge\">{} fridge</a> · <a href=\"/t/{i}/pins\">pins</a></p>",
             esc(&w.repo),
-            esc(&w.branch)
+            esc(&w.branch),
+            mark("mark-fridge.png", "snowflake icon")
         );
         b += &match &shown {
-            Ok(v) if v["iced"] == true => "<p class=\"ok\">iced</p>".to_string(),
+            Ok(v) if v["iced"] == true => {
+                format!("<p class=\"ok\">{} iced</p>", mark("mark-iced.png", "check mark icon"))
+            }
             Ok(v) => format!(
                 "<p class=\"bad\">not iced: {}</p>",
                 esc(&v["reasons"].to_string())
@@ -326,9 +355,12 @@ impl Ui {
             for s in chain {
                 let sl = &cut.slices[s];
                 let pinned = if pins.get(&sl.id).is_some() {
-                    " <span class=\"ok\">pinned</span>"
+                    format!(
+                        " <span class=\"ok\">{} pinned</span>",
+                        mark("mark-pinned.png", "lock icon")
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
                 b += &format!(
                     "<li><a href=\"/t/{i}/s/{}\">{}/{m} {}</a>{pinned}</li>",
@@ -532,6 +564,21 @@ impl Ui {
         // DNS rebinding: a page on another name that resolves to 127.0.0.1 sends its own Host
         if !host_ok(&host, &self.allow_hosts) {
             return refuse(&mut s, "403 Forbidden");
+        }
+        // the brand images: bytes from the binary, GET and HEAD like everything else here
+        if (method == "GET" || method == "HEAD")
+            && let Some(png) = asset(path)
+        {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
+                png.len()
+            );
+            s.write_all(head.as_bytes())?;
+            if method != "HEAD" {
+                s.write_all(png)?;
+            }
+            drain(&mut s);
+            return Ok(());
         }
         let (status, body) = if method != "GET" && method != "HEAD" {
             ("405 Method Not Allowed", page("405", "<p>read-only: GET only</p>"))
