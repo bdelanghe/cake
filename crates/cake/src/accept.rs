@@ -263,6 +263,18 @@ mod tests {
         let chitin = d.path().join("chitin");
         std::fs::write(&chitin, format!("#!/bin/sh\necho '{row}'\n")).unwrap();
         std::fs::set_permissions(&chitin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Executing a script this thread just wrote fails with ETXTBSY ("Text file busy") while
+        // another test's fork, running at the same moment, still holds a copy of the write
+        // descriptor (the child has not yet exec'd and dropped it). Wait that out here, once the
+        // file has run, no later fork can carry its write descriptor, so `approval` never sees it.
+        for _ in 0..200 {
+            match Command::new(&chitin).output() {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                _ => break,
+            }
+        }
         let c = chitin.to_string_lossy().to_string();
         (d, c)
     }
