@@ -133,6 +133,11 @@ GraphQL draft/ready mutations are checked against an extract of GitHub's publish
 - a `pub` field it adds whose initializers, inside existing `S { … }` literals, sit in later slices or the fridge.
 Each dependency comes with the `cake move` that fixes it. `cake ice` refuses a plan that has any (so `ice --check` and `serve` do too).
 
+## Reading GitHub (`cake fetch`, `cake status`)
+cake is the one reader of GitHub in the workflow; both verbs go through cake-gh (`--github gh`, the default, or a fakehub), GET only, and only for the plan's slice branches.
+- `cake fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]` writes the open PRs of the plan's slices (and the stacks they are in) as the raw `GET …/pulls?state=open` / `…/stacks` arrays that `ice --check --open` and `serve pr --update --open` read (stdout without `--out`).
+- `cake status --github-repo o/r [--json]` says per slice: PR number, state, draft, `mergeable` and `mergeable_state`, every check of the head commit with its conclusion (marked `required` when the branch's rules require it; a required check that has not run is `missing`), and the review decision (APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, NONE, derived from the reviews and requested reviewers).
+
 ## Landing (`cake land`)
 `cake land --github-repo o/r --github gh [--apply]` is a bors-style queue. It takes the longest run, from the bottom of the plan's first
 chain, of slices whose PR is open, pinned (`cake pin`), not a draft, and green (every check run of its head commit

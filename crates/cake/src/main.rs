@@ -41,6 +41,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   pin <slice> / unpin <slice>   a pinned slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unpinned (cake.pins)
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
+  fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
+  status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
   land ... --merge-approval <chitin msg id>   empathic/*: cake merges nothing there unless Bobby's key- or passkey-verified approval names `<repo>#<n>` and the head sha it lands
@@ -334,6 +336,23 @@ fn heads_of(cut: &Cut) -> Vec<String> {
         .collect()
 }
 
+/// One GET through `--github` (gh, or a fakehub): the JSON body of a 2xx.
+fn gh_get(url: &str, path: &str) -> Result<serde_json::Value> {
+    let (st, v) = cake_gh::client::send(
+        url,
+        &cake_gh::Request {
+            method: "GET".into(),
+            path: path.into(),
+            body: serde_json::Value::Null,
+            slice: None,
+        },
+    )?;
+    if st >= 300 {
+        bail!("GET {path} -> {st}: {v}");
+    }
+    Ok(v)
+}
+
 /// What is open on GitHub: recorded replies (`--open`: GET .../pulls?state=open, `--stacks`: GET
 /// .../stacks) or, without them, read through `--github` (gh, or a fakehub) for the branches
 /// `heads`. `None` when neither is given.
@@ -349,53 +368,15 @@ fn github_state(
             f => Ok(Some(serde_json::from_str(&std::fs::read_to_string(f)?)?)),
         }
     };
-    let fetch = |path: String| -> Result<serde_json::Value> {
-        let (st, v) = cake_gh::client::send(
-            url,
-            &cake_gh::Request {
-                method: "GET".into(),
-                path: path.clone(),
-                body: serde_json::Value::Null,
-                slice: None,
-            },
-        )?;
-        if st >= 300 {
-            bail!("GET {path} -> {st}: {v}");
-        }
-        Ok(v)
-    };
-    // read from GitHub (gh) or a fakehub: each slice's branch looked up by head, so a repository
-    // with more open PRs than one page holds is read exactly; then the stacks those PRs are in
+    // read from GitHub (gh) or a fakehub (cake_gh::read::fetch)
     let (open, stacks) = match read_json("--open")? {
         Some(v) => (
             v,
             read_json("--stacks")?.unwrap_or_else(|| serde_json::json!([])),
         ),
         None if !url.is_empty() => {
-            let owner = gh_repo.split('/').next().unwrap_or("");
-            let mut prs = vec![];
-            for h in heads {
-                prs.push(fetch(format!(
-                    "/repos/{gh_repo}/pulls?head={owner}:{h}&state=open"
-                ))?);
-            }
-            let open = serde_json::Value::Array(prs);
-            let mut stacks: Vec<serde_json::Value> = vec![];
-            for p in cake_gh::flatten(&open) {
-                let Some(n) = p["number"].as_u64() else {
-                    continue;
-                };
-                if stacks.iter().any(|s| {
-                    s["pull_requests"]
-                        .as_array()
-                        .is_some_and(|l| l.iter().any(|x| x["number"] == n))
-                }) {
-                    continue;
-                }
-                let found = fetch(format!("/repos/{gh_repo}/stacks?pull_request={n}"))?;
-                stacks.extend(cake_gh::flatten(&found).into_iter().cloned());
-            }
-            (open, serde_json::Value::Array(stacks))
+            let (o, s) = cake_gh::read::fetch(&mut |p| gh_get(url, p), gh_repo, heads)?;
+            (serde_json::Value::Array(o), serde_json::Value::Array(s))
         }
         None => return Ok(None),
     };
@@ -720,6 +701,71 @@ fn main() -> Result<()> {
                         o.detail
                     );
                 }
+            }
+        }
+        Some("fetch") => {
+            // the one GitHub reader: the plan's slices' open PRs (and their stacks) as the raw
+            // `GET …/pulls?state=open` / `…/stacks` arrays `ice --check --open` and
+            // `serve pr --update --open` read. --out FILE (else stdout); --stacks FILE
+            let cut = load()?;
+            let gh_repo = arg(&args, "--github-repo", "");
+            if gh_repo.is_empty() {
+                bail!(
+                    "usage: cake fetch --github-repo owner/name [--github gh|http://127.0.0.1:PORT] [--out pulls.json] [--stacks stacks.json]"
+                );
+            }
+            let url = arg(&args, "--github", "gh");
+            let (open, stacks) = cake_gh::read::fetch(
+                &mut |p| gh_get(&url, p),
+                &gh_repo,
+                &heads_of(&cut),
+            )?;
+            let write = |path: &str, v: &[serde_json::Value]| -> Result<()> {
+                Ok(std::fs::write(
+                    path,
+                    format!("{}\n", serde_json::to_string_pretty(v)?),
+                )?)
+            };
+            let out_path = arg(&args, "--out", "");
+            let stacks_path = arg(&args, "--stacks", "");
+            if !stacks_path.is_empty() {
+                write(&stacks_path, &stacks)?;
+            }
+            if out_path.is_empty() {
+                println!("{}", serde_json::to_string_pretty(&open)?);
+            } else {
+                write(&out_path, &open)?;
+                if as_json {
+                    show(json!({"pulls": open.len(), "stacks": stacks.len(), "out": out_path}));
+                } else {
+                    println!("wrote {out_path}: {} open PR(s)", open.len());
+                }
+            }
+        }
+        Some("status") => {
+            // per slice: its open PR's state, draft, mergeability, checks (required or not) and
+            // review decision, read through cake-gh
+            let cut = load()?;
+            let gh_repo = arg(&args, "--github-repo", "");
+            if gh_repo.is_empty() {
+                bail!(
+                    "usage: cake status --github-repo owner/name [--github gh|http://127.0.0.1:PORT] [--json]"
+                );
+            }
+            let url = arg(&args, "--github", "gh");
+            let slices: Vec<(String, String)> = cut
+                .slices
+                .iter()
+                .map(|s| (s.id.clone(), cake_gh::head_of(&cut, &s.id)))
+                .collect();
+            let heads: Vec<String> = slices.iter().map(|(_, h)| h.clone()).collect();
+            let get = &mut |p: &str| gh_get(&url, p);
+            let (open, _) = cake_gh::read::fetch(get, &gh_repo, &heads)?;
+            let rows = cake_gh::read::status(get, &gh_repo, &slices, &open)?;
+            if as_json {
+                show(json!({"slices": rows}));
+            } else {
+                print!("{}", cake_gh::read::render(&rows));
             }
         }
         Some("deps") => {
