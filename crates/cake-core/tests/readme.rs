@@ -3,7 +3,7 @@
 use cake_core::cut::Cut;
 
 fn example() -> String {
-    let readme = include_str!("../../../README.md");
+    let readme = include_str!("../../../docs/reference.md");
     let start = readme
         .find("```toml\n")
         .expect("the README has an example plan")
