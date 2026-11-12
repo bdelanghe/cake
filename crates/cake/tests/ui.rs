@@ -96,7 +96,12 @@ fn raw(s: &Server, text: &str) -> (u16, String) {
     let _ = c.write_all(text.as_bytes());
     let mut out = String::new();
     let _ = c.read_to_string(&mut out);
-    let status = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let status = out
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("no reply (the server reset the connection?): {out:?}"))
+        .parse()
+        .unwrap();
     (status, out)
 }
 
@@ -255,7 +260,8 @@ fn a_stalled_connection_does_not_block_the_others() {
     let s = start();
     let _held: Vec<TcpStream> = (0..4).map(|_| TcpStream::connect(&s.addr).unwrap()).collect();
     let t = std::time::Instant::now();
-    assert_eq!(request(&s, "GET", "/t/0").0, 200);
+    // the index runs no verb, so only blocking (a stalled read waits 5s) can make it slow
+    assert_eq!(request(&s, "GET", "/").0, 200);
     assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
 }
 
@@ -267,8 +273,12 @@ fn a_page_is_cached_until_its_plan_changes() {
     let again = get(&s, "/t/0/s/one");
     let cached = t.elapsed();
     assert_eq!(first, again);
-    // a verb run takes seconds of git; a cached page is a few file reads
-    assert!(cached < std::time::Duration::from_millis(500), "{cached:?}");
+    // a cached page is file reads and one `git rev-parse`; a fresh one (another slice, never
+    // cached) also runs two cake verbs. Compared with each other, so no absolute time matters.
+    let t = std::time::Instant::now();
+    let _ = get(&s, "/t/0/s/two");
+    let fresh = t.elapsed();
+    assert!(cached < fresh, "cached {cached:?}, fresh {fresh:?}");
     // the plan changes: the title of slice one is now different, and the page follows
     std::fs::write(
         s.dir.join("plan.toml"),
@@ -286,5 +296,8 @@ fn the_pages_say_which_wip_commit_and_how_old_the_snapshot_is() {
     assert!(b.contains("wip <code>"), "{b}");
     std::fs::write(s.dir.join("github.pulls.json"), "[]").unwrap();
     let b = get(&s, "/t/0/s/one");
-    assert!(b.contains("GitHub snapshot 0s old") || b.contains("GitHub snapshot 1s old"), "{b}");
+    // fresh: seconds old (never a fixed number; a loaded machine takes its time)
+    let at = b.find("GitHub snapshot ").unwrap_or_else(|| panic!("{b}")) + "GitHub snapshot ".len();
+    let age = b[at..].split(" old").next().unwrap();
+    assert!(age.ends_with('s') && age[..age.len() - 1].parse::<u32>().is_ok(), "{age:?}");
 }

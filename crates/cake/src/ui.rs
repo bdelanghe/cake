@@ -519,6 +519,7 @@ impl Ui {
                 "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )?;
+            drain(s);
             Ok(())
         };
         let (line, host) = match Self::read_head(&s) {
@@ -552,6 +553,7 @@ impl Ui {
         if method != "HEAD" {
             s.write_all(body.as_bytes())?;
         }
+        drain(&mut s);
         Ok(())
     }
 
@@ -599,6 +601,24 @@ impl Ui {
             allow_hosts: allow_hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect(),
             cache: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// End a reply without losing it: closing a socket with unread request bytes in its buffer makes
+/// the kernel send a reset, and a reset discards the reply the client has not read yet (macOS and
+/// Linux differ on when). So send our FIN first, then read and drop what the client still sends
+/// (bounded in bytes and time) until it closes.
+fn drain(s: &mut TcpStream) {
+    let _ = s.flush();
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let mut left: u64 = 4 << 20;
+    let mut buf = [0u8; 8192];
+    while left > 0 {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => left = left.saturating_sub(n as u64),
         }
     }
 }
