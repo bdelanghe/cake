@@ -58,6 +58,9 @@ impl Jj {
             let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
             if p.is_absolute() { p } else { repo.join(p) }
         };
+        // jj is initialised in a temp dir, so a relative git dir (`--repo .`) would point at it
+        let git_dir = std::fs::canonicalize(&git_dir)
+            .with_context(|| format!("open {}", git_dir.display()))?;
         let dir = tempfile::tempdir()?;
         let settings = settings()?;
         let (_ws, repo_arc) = pollster::block_on(Workspace::init_external_git(

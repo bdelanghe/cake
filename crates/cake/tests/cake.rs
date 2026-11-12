@@ -1753,6 +1753,62 @@ fn hunk_ids_survive_edits_elsewhere_and_a_rewritten_hunk_is_named() {
     );
 }
 
+/// `cake list --query Q` runs the hunk query (jj-verbs) over base..wip through the real binary.
+#[test]
+fn list_query_picks_hunks_with_the_hunk_query_language() {
+    let d = repo();
+    let list = |q: &str, json: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
+        c.current_dir(d.path())
+            .args(["list", "--base", "main", "--wip", "wip", "--query", q]);
+        if json {
+            c.arg("--json");
+        }
+        c.output().unwrap()
+    };
+    // by path: a.txt has exactly one hunk (line 5 became A5)
+    let o = list("changed(path:\"a.txt\")", false);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let cols: Vec<&str> = text.trim_end().split('\t').collect();
+    assert_eq!(cols[0], "a.txt");
+    assert!(cols[1].starts_with("hunk-"), "{text}");
+    assert_eq!(cols[2], "+A5");
+    // by content: only the hunk whose changed text has S18
+    let o = list("changed(content:\"S18\")", true);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let v = v.as_array().unwrap();
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0]["path"], "shared.txt");
+    assert_eq!(v[0]["added"], "S18\n");
+    // the same hunk twice by id: the id is stable and selects it back
+    let id = v[0]["lines_id"].as_str().unwrap().to_string();
+    let o = list(&format!("lines(\"{id}\")"), true);
+    let w: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(w.as_array().unwrap().len(), 1, "{w:?}");
+    // set algebra: everything in shared.txt except the S18 hunk is the S2 hunk
+    let o = list(
+        "changed(path:\"shared.txt\") ~ changed(content:\"S18\")",
+        true,
+    );
+    let w: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let w = w.as_array().unwrap();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w[0]["added"], "S2\n");
+    // a query that does not parse is an error naming it, and the plain list is unchanged
+    let o = list("nonsense(", false);
+    assert!(!o.status.success());
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(d.path())
+        .args(["list", "--base", "main", "--wip", "wip"])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("a.txt#"));
+}
+
 /// `cake fetch` and `cake status` read GitHub only through gh (CAKE_GH), only with GETs, and only
 /// for the plan's slice branches.
 #[test]
