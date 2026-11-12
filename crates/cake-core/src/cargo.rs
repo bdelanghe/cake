@@ -95,6 +95,17 @@ pub fn prune_members(toml: &str, root: &Path) -> (String, Vec<String>) {
     (out, dropped)
 }
 
+/// True when `tree` is the tree of the wip commit itself.
+fn tree_is_wip_tree(repo: &Path, tree: &str, wip: &str) -> bool {
+    let Ok(wip_tree) = git(repo, &["rev-parse", &format!("{wip}^{{tree}}")], &[], None) else {
+        return false;
+    };
+    let Ok(t) = git(repo, &["rev-parse", tree], &[], None) else {
+        return false;
+    };
+    wip_tree.trim() == t.trim()
+}
+
 /// Derive the workspace of `tree` (see the module doc). `None` when the tree has no root
 /// `[workspace]`. `gate`: a shell command run in the derived tree; its failure refuses the slice.
 /// A tree with no root `[workspace]` derives nothing, but the gate still runs in it.
@@ -121,8 +132,11 @@ pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<
     if let Some(l) = &wip_lock {
         std::fs::write(src.join("Cargo.lock"), l)?;
     }
-    if dropped.is_empty() && wip_lock.is_some() {
-        // every member is here: the wip's own lock stands; the workspace must still load
+    if dropped.is_empty() && wip_lock.is_some() && tree_is_wip_tree(repo, tree, wip) {
+        // the slice is the whole wip: the wip's own lock stands; the workspace must still load.
+        // (A slice that has every workspace member but not every crate manifest or dependency
+        // still takes the pruning branch: the wip's lock carries packages only other slices
+        // use, and `--locked` would refuse it.)
         run(
             &src,
             Command::new("cargo").args([
