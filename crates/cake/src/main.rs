@@ -56,6 +56,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   crumbs  explain why a cake is not iced: the hunks no slice claims
   fridge  list the hunks held back in the fridge with the plan's reason
   list    every hunk with its id
+  list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, ignores the plan
   plan    draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
@@ -582,6 +583,37 @@ fn main() -> Result<()> {
             }
         }
         Some("list") => {
+            // --query Q: the hunk query language (jj-verbs, hunks/query.rs) over base..wip, read-only.
+            // The ids are jj-verbs' (`lines_id`, stable across rebases), not the `path#id` of the
+            // plan's selectors: nothing in the plan, ice or the lock reads this path yet.
+            let q = arg(&args, "--query", "");
+            if !q.is_empty() {
+                let base = tree::rev(&repo, &arg(&args, "--base", "main"))?;
+                let wip = tree::rev(&repo, &wip)?;
+                let query = jj_verbs::hunks::query::Query::parse(&q)?;
+                let found = jj_verbs::Jj::open(&repo)?.list(&base, &wip, &query)?;
+                if as_json {
+                    show(serde_json::to_value(&found)?);
+                } else {
+                    for h in &found {
+                        let first = h
+                            .hunk
+                            .added
+                            .lines()
+                            .next()
+                            .map(|l| format!("+{l}"))
+                            .or_else(|| h.hunk.removed.lines().next().map(|l| format!("-{l}")))
+                            .unwrap_or_default();
+                        println!(
+                            "{}\t{}\t{}",
+                            h.path,
+                            h.lines_id,
+                            first.chars().take(60).collect::<String>()
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let hunks: Vec<_> = tree::units(&repo, &arg(&args, "--base", "main"), &wip)?
                 .into_iter()
                 .map(|u| {
