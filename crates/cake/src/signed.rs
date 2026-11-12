@@ -10,6 +10,9 @@
 //! with `--expect-plan` (so a changed plan is refused, nothing sent) and replies to bobby with the
 //! PR link. Every message is answered once and acked; processed ids are kept in the state dir.
 //!
+//! A top-level `senders = [...]` in the targets file widens who may order (default `["bobby"]`):
+//! serving only opens a PR, which is easy to pull back, and merging still needs Bobby's approval.
+//!
 //! The inbox is chitin's (`chitin inbox serve --as <title>` keeps it; `chitin inbox --json` reads it).
 
 use std::path::{Path, PathBuf};
@@ -35,6 +38,16 @@ pub struct Target {
 pub struct Targets {
     #[serde(rename = "target", default)]
     pub targets: Vec<Target>,
+    /// the chitin seats whose order moves a slice (default: bobby alone). Bobby, 2026-11-12: "for cake I
+    /// don't want to sign everything in chitin it's easy to pull these prs back if we don't like them so we
+    /// should iterate": a served PR is only opened, never merged (merging stays on his `--merge-approval`),
+    /// so a fleet seat he names here may order one. The plan sha check is unchanged for every sender.
+    #[serde(default = "default_senders")]
+    pub senders: Vec<String>,
+}
+
+fn default_senders() -> Vec<String> {
+    vec!["bobby".to_string()]
 }
 
 /// One approval: what bobby signed.
@@ -293,8 +306,8 @@ pub fn serve_once(
         }
         let from = m["from"].as_str().unwrap_or("");
         let text = m["text"].as_str().unwrap_or("");
-        // only bobby's word moves anything; every message is still answered once
-        let (reply, to) = if from != "bobby" {
+        // only a listed sender's word moves anything (bobby by default); every message is still answered once
+        let (reply, to) = if !targets.senders.iter().any(|s| s == from) {
             (None, from.to_string())
         } else {
             let r = match parse(text) {
@@ -305,7 +318,7 @@ pub fn serve_once(
                         .unwrap_or_else(|e| format!("{}: nothing was sent: {e:#}", o.slice)),
                 },
             };
-            (Some(r), "bobby".to_string())
+            (Some(r), from.to_string())
         };
         if let Some(r) = &reply {
             let r: String = r.chars().take(780).collect();
