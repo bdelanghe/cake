@@ -1809,6 +1809,76 @@ fn list_query_picks_hunks_with_the_hunk_query_language() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("a.txt#"));
 }
 
+/// `cake serve pr` sends a branch GitHub has as the PR base (never `origin/main`), and refuses a
+/// slice that has no changes.
+#[test]
+fn serve_sends_a_branch_as_the_base_and_refuses_an_empty_slice() {
+    let d = repo();
+    let p = d.path();
+    git(p, &["update-ref", "refs/remotes/origin/main", "main"]);
+    let cake = |a: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .args(a)
+            .output()
+            .unwrap()
+    };
+    let serve = |plan: &str| {
+        cake(&[
+            "serve",
+            "pr",
+            "--github-repo",
+            "o/r",
+            "--dry-run",
+            "--json",
+            "--plan",
+            plan,
+            "--wip",
+            "wip",
+        ])
+    };
+
+    // plan --base origin/main names the branch GitHub has
+    let o = cake(&["plan", "--base", "origin/main", "--wip", "wip"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(text.contains("base = \"origin/main\"\ntrunk = \"main\"\n"), "{text}");
+    std::fs::write(p.join("plan.toml"), &text).unwrap();
+    let o = serve("plan.toml");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let posts: Vec<&serde_json::Value> = v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["method"] == "POST" && r["path"] == "/repos/o/r/pulls")
+        .collect();
+    assert!(!posts.is_empty());
+    for r in posts {
+        assert_eq!(r["body"]["base"], "main", "{r}");
+    }
+
+    // a plan that still names the remote-tracking ref as its base is refused, saying what to set
+    let bad = text.replace("trunk = \"main\"\n", "");
+    std::fs::write(p.join("bad.toml"), &bad).unwrap();
+    let o = serve("bad.toml");
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("remote-tracking ref") && err.contains("trunk = \"main\""), "{err}");
+
+    // a slice that claims nothing has no PR: refused by name, nothing printed as a request
+    let empty = format!(
+        "{text}\n[[slice]]\nid = \"pr/nothing\"\ntitle = \"nothing\"\nbase = \"origin/main\"\ntake = [\"nothing/**\"]\n"
+    )
+    .replace("[fridge]\ntake = []\n", "")
+    + "\n[fridge]\ntake = []\n";
+    std::fs::write(p.join("empty.toml"), &empty).unwrap();
+    let o = serve("empty.toml");
+    assert!(!o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("no PR for a slice with no changes") && err.contains("pr/nothing"), "{err}");
+}
+
 /// `cake fetch` and `cake status` read GitHub only through gh (CAKE_GH), only with GETs, and only
 /// for the plan's slice branches.
 #[test]

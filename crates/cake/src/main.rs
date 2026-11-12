@@ -91,6 +91,30 @@ fn append_line(path: &str, line: &str) -> Result<()> {
     Ok(())
 }
 
+/// `origin/main` -> `main`: the branch a remote-tracking ref `r` names, when `refs/remotes/<r>`
+/// exists (so `r` is a ref git has, not a branch name GitHub has).
+fn remote_branch(repo: &std::path::Path, r: &str) -> Option<String> {
+    tree::tree_of(repo, &format!("refs/remotes/{r}"))?;
+    r.split_once('/').map(|(_, b)| b.to_string())
+}
+
+/// The slices whose step tree in the lock is the one before it (the base's, for the first): they
+/// add nothing, so they have no PR to open (a slice emptied by `cake move`, say).
+fn empty_slices(repo: &std::path::Path, base: &str, iced: &lock::Lock) -> Result<Vec<String>> {
+    let mut prev = tree::tree_of(repo, base);
+    let mut out = vec![];
+    for s in &iced.steps {
+        if s.owner == "fridge" {
+            continue;
+        }
+        if prev.as_deref() == Some(s.tree.as_str()) {
+            out.push(s.owner.clone());
+        }
+        prev = Some(s.tree.clone());
+    }
+    Ok(out)
+}
+
 /// Every slice's PR with its title and body derived from the repo (the commits, the cut, the tests,
 /// the plan's `proves`): nothing is taken from a hand-kept body.
 fn derived_wants(
@@ -1555,6 +1579,23 @@ fn main() -> Result<()> {
             }
             // titles and bodies are derived from the repo, never taken from the plan
             let ws = derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?)?;
+            // a PR needs a diff and a base branch GitHub has: refuse before anything is printed or sent
+            let empty = empty_slices(&repo, &base_of(&cut), &iced)?;
+            if !empty.is_empty() {
+                bail!(
+                    "no PR for a slice with no changes: {} (move a hunk into it, or `cake toss` it); nothing was sent",
+                    empty.join(", ")
+                );
+            }
+            for w in &ws.list {
+                if let Some(branch) = remote_branch(&repo, &w.base) {
+                    bail!(
+                        "{}: the PR base `{}` is a remote-tracking ref, not a branch on GitHub; set [meta] trunk = \"{branch}\" in the plan; nothing was sent",
+                        w.slice,
+                        w.base
+                    );
+                }
+            }
             // --update: serve onto what is open (recorded replies, or the fakehub)
             let update = args.iter().any(|a| a == "--update");
             let (requests, differences) = if update {
@@ -1809,7 +1850,13 @@ fn main() -> Result<()> {
             let mut text = if base == "main" {
                 cake_core::plan::draft(&us)
             } else {
-                cake_core::plan::draft_with_base(&us, &base)
+                let t = cake_core::plan::draft_with_base(&us, &base);
+                // a remote-tracking base (`origin/main`) is a ref git has, not a branch GitHub
+                // has: PRs on the base go into the branch, so say which
+                match remote_branch(&repo, &base) {
+                    Some(branch) => cake_core::plan::set_trunk(&t, &base, &branch),
+                    None => t,
+                }
             };
             let mut chained: Vec<(String, String)> = vec![];
             loop {
