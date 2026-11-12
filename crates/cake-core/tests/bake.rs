@@ -245,6 +245,69 @@ fn each_slice_gets_a_workspace_of_the_crates_it_has_and_a_pruned_lock() {
     );
 }
 
+/// A slice that has every workspace member still gets a lock pruned to what its own manifests
+/// use: the wip's lock says `b` depends on `c`, but the slice has `b` without that dependency, so
+/// the wip's whole lock would make `cargo --locked` refuse the slice tree.
+#[test]
+fn a_slice_with_every_member_but_not_every_dependency_edge_gets_a_pruned_lock() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    out(p, &["init", "-q", "-b", "main"]);
+    out(p, &["config", "user.email", "me@x"]);
+    out(p, &["config", "user.name", "me"]);
+    std::fs::write(p.join("README"), "r\n").unwrap();
+    std::fs::write(
+        p.join("Cargo.toml"),
+        "[workspace]\nmembers = [\n    \"crates/b\",\n    \"crates/c\",\n]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for c in ["b", "c"] {
+        std::fs::create_dir_all(p.join(format!("crates/{c}/src"))).unwrap();
+        std::fs::write(
+            p.join(format!("crates/{c}/Cargo.toml")),
+            format!("[package]\nname = \"{c}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        std::fs::write(p.join(format!("crates/{c}/src/lib.rs")), "").unwrap();
+    }
+    let lock = |p: &Path| {
+        let o = Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(p)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    lock(p);
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-qm", "base"]);
+    out(p, &["checkout", "-qb", "wip"]);
+    std::fs::write(p.join("README"), "r2\n").unwrap();
+    std::fs::write(
+        p.join("crates/b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nc = { path = \"../c\" }\n",
+    )
+    .unwrap();
+    lock(p);
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-qm", "wip: b uses c"]);
+    let plan = "[meta]\nbase = 'main'\n\
+        [[slice]]\nid = 'readme'\ntitle = 'readme'\ntake = ['README']\n\
+        [fridge]\ntake = ['crates/b/Cargo.toml', 'Cargo.lock']\n";
+    let b = baked(p, plan);
+    assert!(b[0].dropped.is_empty(), "every member is in the slice");
+    let lock_text = out(p, &["show", &format!("{}:Cargo.lock", b[0].commit)]);
+    let b_section = lock_text
+        .split("[[package]]")
+        .find(|s| s.contains("name = \"b\""))
+        .unwrap();
+    assert!(
+        !b_section.contains("dependencies"),
+        "the slice's b has no dependency on c, so its lock must not say so:\n{lock_text}"
+    );
+}
+
 #[test]
 fn a_slice_whose_workspace_does_not_load_or_whose_gate_fails_is_refused() {
     // a needs b by path, but b comes in the slice above: a's workspace cannot load
