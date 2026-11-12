@@ -83,6 +83,97 @@ fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+/// The plan's base must resolve to a commit in the serving clone: a base such as `gh/main` that
+/// exists only in the clone the plan was cut in makes every `serve pr` here fail late, after
+/// someone has signed. Checked when orders are listed and again before anything is carried out.
+pub fn check_base(t: &Target) -> Result<()> {
+    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+        .with_context(|| format!("read plan {}", t.plan.display()))?;
+    let base = cut.meta.base.as_deref().unwrap_or("main");
+    let spec = format!("{base}^{{commit}}");
+    run(&t.clone, "git", &["rev-parse", "--verify", "-q", &spec]).map_err(|_| {
+        anyhow::anyhow!(
+            "the plan's base `{base}` does not resolve in the serving clone {}: fetch or create that ref there, or cut the plan on a base that exists there",
+            t.clone.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// The sha256 `signed-serve` will check for `slice` of `t`'s plan: the plan hash of the dry run
+/// `serve pr --update --github gh --only <slice>`, which differs per slice and from the whole-plan
+/// dry run. Reads GitHub (gets only), sends nothing.
+pub fn slice_plan_hash(cake: &str, t: &Target, repo: &str, slice: &str) -> Result<String> {
+    check_base(t)?;
+    let plan = t.plan.to_string_lossy().to_string();
+    let v: Value = serde_json::from_str(&run(
+        &t.clone,
+        cake,
+        &[
+            "serve",
+            "pr",
+            "--github-repo",
+            repo,
+            "--update",
+            "--github",
+            "gh",
+            "--plan",
+            &plan,
+            "--wip",
+            &t.wip,
+            "--only",
+            slice,
+            "--dry-run",
+            "--json",
+        ],
+    )?)?;
+    v["plan_sha256"]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| anyhow::anyhow!("{slice}: the dry run printed no plan sha256"))
+}
+
+/// The lines to queue for Bobby's signature, one per slice of every target (or of `only_repo`):
+/// exactly what `signed-serve` will accept, hash included. A slice that cannot be served (no
+/// changes, a plan base that does not resolve here, ...) is a `# ` comment line saying why, and
+/// the `bool` is false: do not queue what is not listed.
+pub fn orders(
+    cake: &str,
+    targets: &Targets,
+    only_repo: Option<&str>,
+    only_slice: Option<&str>,
+) -> Result<(Vec<String>, bool)> {
+    let mut lines = vec![];
+    let mut all = true;
+    for t in targets
+        .targets
+        .iter()
+        .filter(|t| only_repo.is_none_or(|r| t.repo == r))
+    {
+        let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+            .with_context(|| format!("read plan {}", t.plan.display()))?;
+        if let Err(e) = check_base(t) {
+            lines.push(format!("# {}: {e:#}", t.repo));
+            all = false;
+            continue;
+        }
+        for s in cut
+            .slices
+            .iter()
+            .filter(|s| only_slice.is_none_or(|x| s.id == x))
+        {
+            match slice_plan_hash(cake, t, &t.repo, &s.id) {
+                Ok(h) => lines.push(format!("cake serve {} {} plan {h}", t.repo, s.id)),
+                Err(e) => {
+                    lines.push(format!("# {} {}: {e:#}", t.repo, s.id));
+                    all = false;
+                }
+            }
+        }
+    }
+    Ok((lines, all))
+}
+
 /// Carry out one order; the reply text (a PR link, or why nothing was sent).
 fn carry_out(cake: &str, t: &Target, o: &Order) -> Result<String> {
     let plan = t.plan.to_string_lossy().to_string();
@@ -101,7 +192,8 @@ fn carry_out(cake: &str, t: &Target, o: &Order) -> Result<String> {
     fn args(v: &[String]) -> Vec<&str> {
         v.iter().map(String::as_str).collect()
     }
-    // 1. is it still the approved plan? (a dry run: reads GitHub, sends nothing)
+    // 1. is it still the approved plan? Compute the hash here (a dry run: reads GitHub, sends
+    // nothing) so a refusal can say which hash was computed and which was signed.
     let serve: Vec<String> = common(&[
         "serve",
         "pr",
@@ -111,9 +203,15 @@ fn carry_out(cake: &str, t: &Target, o: &Order) -> Result<String> {
         "--github",
         "gh",
     ]);
-    let mut dry = serve.clone();
-    dry.extend(["--dry-run", "--expect-plan", &o.plan_sha256].map(String::from));
-    run(&t.clone, cake, &args(&dry))?;
+    let computed = slice_plan_hash(cake, t, &o.repo, &o.slice)?;
+    if computed != o.plan_sha256 {
+        bail!(
+            "the plan changed since it was approved, or the signed hash is not this slice's: signed {}, signed-serve computed {computed} for {} {}; nothing was sent (`cake signed-orders` prints the lines to sign)",
+            o.plan_sha256,
+            o.repo,
+            o.slice
+        );
+    }
     // 2. the slice's branch, baked from the pinned wip, pushed (pr/* only)
     let baked: Value =
         serde_json::from_str(&run(&t.clone, cake, &args(&common(&["bake", "--apply"])))?)?;
@@ -155,9 +253,16 @@ fn carry_out(cake: &str, t: &Target, o: &Order) -> Result<String> {
     let mut prs = prs;
     prs.dedup();
     Ok(if prs.is_empty() {
-        format!("{}: served; GitHub already matched the plan", o.slice)
+        format!(
+            "{}: served; GitHub already matched the plan (plan sha256 {computed})",
+            o.slice
+        )
     } else {
-        format!("{}: served {}", o.slice, prs.join(" "))
+        format!(
+            "{}: served {} (plan sha256 {computed})",
+            o.slice,
+            prs.join(" ")
+        )
     })
 }
 

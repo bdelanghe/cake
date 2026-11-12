@@ -247,6 +247,113 @@ fn a_plan_that_changed_since_the_signature_sends_nothing() {
     assert!(calls.contains("x/y: not a cake-serve target"), "{calls}");
 }
 
+fn orders(w: &World, extra: &[&str]) -> std::process::Output {
+    let mut a = vec!["signed-orders", "--targets", w.targets.to_str().unwrap()];
+    a.extend(extra);
+    cake(w, &a)
+}
+
+#[test]
+fn signed_orders_prints_the_lines_to_queue_with_the_hash_signed_serve_checks() {
+    let w = world();
+    let o = orders(&w, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8(o.stdout).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    let sha1 = plan_sha(&w);
+    assert_eq!(lines[0], format!("cake serve o/r pr/1 plan {sha1}"));
+    assert!(lines[1].starts_with("cake serve o/r pr/2 plan "), "{out}");
+    // the hash is per slice: it is not the whole-plan dry run's, and the slices differ
+    assert_ne!(lines[0], lines[1].replace("pr/2", "pr/1"));
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    let field = |k: &str| {
+        t.lines()
+            .find(|l| l.starts_with(k))
+            .unwrap()
+            .split('\'')
+            .nth(1)
+            .unwrap()
+            .to_string()
+    };
+    let whole = cake(
+        &w,
+        &[
+            "serve", "pr", "--github-repo", "o/r", "--update", "--github", "gh", "--plan",
+            &field("plan"), "--wip", &field("wip"), "--dry-run", "--json",
+        ],
+    );
+    let whole: serde_json::Value = serde_json::from_slice(&whole.stdout).unwrap();
+    assert!(!out.contains(whole["plan_sha256"].as_str().unwrap()), "{out}");
+    // --slice narrows it
+    let one = orders(&w, &["--slice", "pr/1"]);
+    assert_eq!(String::from_utf8(one.stdout).unwrap().trim(), lines[0]);
+    // and a printed line is accepted as it stands, and the reply names the hash it computed
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": lines[0]})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(
+        calls.contains(&format!(
+            "chitin say --as cake-serve bobby pr/1: served https://github.com/o/r/pull/7 (plan sha256 {sha1})"
+        )),
+        "{calls}"
+    );
+}
+
+#[test]
+fn a_plan_base_that_is_not_in_the_serving_clone_is_refused_before_anyone_signs() {
+    let w = world();
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    let plan = t
+        .lines()
+        .find(|l| l.starts_with("plan"))
+        .unwrap()
+        .split('\'')
+        .nth(1)
+        .unwrap()
+        .to_string();
+    let text = std::fs::read_to_string(&plan).unwrap();
+    std::fs::write(&plan, text.replace("base='main'", "base='gh/main'")).unwrap();
+    let o = orders(&w, &[]);
+    assert!(!o.status.success());
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        out.starts_with("# o/r: the plan's base `gh/main` does not resolve in the serving clone"),
+        "{out}"
+    );
+    assert!(!out.contains("cake serve o/r"), "no line to queue: {out}");
+    // and a signed order for it sends nothing, saying why
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {}", "1".repeat(64))})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert!(calls.contains("base `gh/main` does not resolve"), "{calls}");
+}
+
+#[test]
+fn a_refusal_names_the_hash_signed_serve_computed_and_the_one_signed() {
+    let w = world();
+    let real = plan_sha(&w);
+    let stale = "0".repeat(64);
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {stale}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(
+        calls.contains(&format!("signed {stale}, signed-serve computed {real}")),
+        "{calls}"
+    );
+    assert!(!calls.contains("-X POST"), "{calls}");
+}
+
 #[test]
 fn an_order_is_exactly_the_one_form() {
     // tested through the binary's refusals above; the grammar itself:
