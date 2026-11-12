@@ -1,0 +1,290 @@
+//! `cake serve ui` against a fixture plan: every page, the Clax page contract, GET only, and drift
+//! read from a snapshot file (no GitHub calls).
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+fn git(d: &Path, a: &[&str]) {
+    let o = Command::new("git").arg("-C").arg(d).args(a).output().unwrap();
+    assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\nbranch='stack/{n}-{id}'\n[[slice]]\nid='one'\ntitle='feat: one'\noutcome='Adds A'\ntake=['a.txt']\n[[slice]]\nid='two'\ntitle='feat: two'\ntake=['b.txt']\n[fridge]\nwhy='not ready'\ntake=['c.txt']\n";
+
+struct Server {
+    child: Child,
+    addr: String,
+    _d: tempfile::TempDir,
+    /// the plan dir (plan.toml, cake.pins, and the snapshot `cake fetch` writes)
+    dir: PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start() -> Server {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().to_path_buf();
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-q", "-b", "main"]);
+    git(&work, &["config", "user.email", "t@t"]);
+    git(&work, &["config", "user.name", "t"]);
+    std::fs::write(work.join("a.txt"), "a\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "base"]);
+    git(&work, &["checkout", "-qb", "wip/x"]);
+    std::fs::write(work.join("a.txt"), "a\nA\n").unwrap();
+    std::fs::write(work.join("b.txt"), "b\n").unwrap();
+    std::fs::write(work.join("c.txt"), "c\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "wip: all"]);
+    let dir = root.join("cake-x");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plan.toml"), PLAN).unwrap();
+    std::fs::write(
+        dir.join("cake.pins"),
+        "[[pin]]\nslice = 'one'\ntree = 'abc123'\nbody_sha256 = 'def456'\n",
+    )
+    .unwrap();
+    let t = root.join("targets.toml");
+    std::fs::write(
+        &t,
+        format!(
+            "[[wip]]\nrepo = 'o/r'\nclone = '{}'\nbranch = 'wip/x'\ndir = '{}'\n",
+            work.display(),
+            dir.display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .args(["serve", "ui", "--targets"])
+        .arg(&t)
+        .args(["--listen", "127.0.0.1:0", "--allow-host", "cake.tailnet.example"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let addr = line
+        .trim()
+        .strip_prefix("listening on http://")
+        .unwrap_or_else(|| panic!("unexpected first line {line:?}"))
+        .to_string();
+    Server {
+        child,
+        addr,
+        _d: d,
+        dir,
+    }
+}
+
+fn request(s: &Server, method: &str, path: &str) -> (u16, String) {
+    raw(s, &format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+}
+
+fn raw(s: &Server, text: &str) -> (u16, String) {
+    let mut c = TcpStream::connect(&s.addr).unwrap();
+    let _ = c.write_all(text.as_bytes());
+    let mut out = String::new();
+    let _ = c.read_to_string(&mut out);
+    let status = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, out)
+}
+
+fn get(s: &Server, path: &str) -> String {
+    let (st, body) = request(s, "GET", path);
+    assert_eq!(st, 200, "{path}: {body}");
+    body
+}
+
+#[test]
+fn the_targets_page_lists_each_wip() {
+    let s = start();
+    let b = get(&s, "/");
+    assert!(b.contains("<title>cake targets</title>"));
+    assert!(b.contains("href=\"/t/0\"") && b.contains("o/r") && b.contains("wip/x"));
+}
+
+#[test]
+fn every_page_follows_the_clax_page_contract() {
+    let s = start();
+    for p in ["/", "/t/0", "/t/0/s/one", "/t/0/fridge", "/t/0/pins"] {
+        let b = get(&s, p);
+        assert!(b.contains("<title>") && b.contains("</title>"), "{p}: title");
+        assert!(b.contains(":root{--bg:"), "{p}: tokens on :root");
+        assert!(b.contains("prefers-color-scheme:dark"), "{p}: dark mode");
+        assert!(b.contains("body{background:var(--bg)"), "{p}: explicit body background");
+        assert!(b.contains("width=device-width"), "{p}: phone width");
+    }
+}
+
+#[test]
+fn the_target_page_shows_the_stack_in_order_and_whether_it_is_iced() {
+    let s = start();
+    let b = get(&s, "/t/0");
+    assert!(b.contains("iced"), "{b}");
+    let one = b.find("1/2 Adds A").expect("slice one in the stack");
+    let two = b.find("2/2 feat: two").expect("slice two in the stack");
+    assert!(one < two);
+    assert!(b.contains("href=\"/t/0/s/one\""));
+    assert!(b.contains("pinned"));
+    assert!(b.contains("no GitHub snapshot"));
+}
+
+#[test]
+fn a_slice_page_shows_its_hunks_and_its_derived_pr_body() {
+    let s = start();
+    let b = get(&s, "/t/0/s/one");
+    assert!(b.contains("a.txt#"), "hunks: {b}");
+    assert!(!b.contains("b.txt#"), "only its own hunks");
+    assert!(b.contains("<h2>derived PR</h2>"));
+    assert!(b.contains("1/2 Adds A"), "the derived title: {b}");
+    assert!(b.contains("pinned"));
+}
+
+#[test]
+fn drift_is_read_from_the_snapshot_not_from_github() {
+    let s = start();
+    // a recorded PR for slice one, with a title the plan does not derive
+    let golden = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../cake-gh/tests/golden/github/cake/pulls-create-2.json"),
+    )
+    .unwrap();
+    let mut pr: serde_json::Value = serde_json::from_str(&golden).unwrap();
+    pr["head"]["ref"] = "stack/1-one".into();
+    pr["base"]["ref"] = "main".into();
+    pr["title"] = "a stale title".into();
+    pr["number"] = 7.into();
+    std::fs::write(s.dir.join("github.pulls.json"), serde_json::json!([pr]).to_string()).unwrap();
+    let b = get(&s, "/t/0/s/one");
+    assert!(b.contains("<h2>drift</h2>"));
+    assert!(b.contains("a stale title"), "the difference names GitHub's title: {b}");
+    let t = get(&s, "/t/0");
+    assert!(t.contains("difference(s) from the GitHub snapshot"), "{t}");
+}
+
+#[test]
+fn the_fridge_and_pins_pages() {
+    let s = start();
+    let f = get(&s, "/t/0/fridge");
+    assert!(f.contains("not ready") && f.contains("c.txt"));
+    let p = get(&s, "/t/0/pins");
+    assert!(p.contains("abc123") && p.contains("def456") && p.contains("/t/0/s/one"));
+}
+
+#[test]
+fn there_are_no_write_endpoints() {
+    let s = start();
+    for m in ["POST", "PUT", "PATCH", "DELETE"] {
+        assert_eq!(request(&s, m, "/t/0/pins").0, 405, "{m}");
+    }
+    assert_eq!(request(&s, "GET", "/nope").0, 404);
+    assert_eq!(request(&s, "GET", "/t/9").0, 500);
+    assert_eq!(request(&s, "HEAD", "/").0, 200);
+}
+
+#[test]
+fn page_text_is_escaped() {
+    let s = start();
+    let (st, b) = request(&s, "GET", "/t/0/s/%3Cscript%3E");
+    assert_eq!(st, 404);
+    assert!(!b.contains("<script>"));
+    // an error page carries the text of the failure, escaped
+    let (st, b) = request(&s, "GET", "/t/<script>");
+    assert_eq!(st, 500);
+    assert!(!b.contains("<script>"));
+}
+
+#[test]
+fn a_foreign_host_header_is_refused_so_dns_rebinding_reads_nothing() {
+    let s = start();
+    for host in ["evil.example", "127.0.0.1.evil.example", "localhost.evil.example", ""] {
+        let (st, b) = raw(&s, &format!("GET /t/0 HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+        assert_eq!(st, 403, "Host {host:?}");
+        assert!(!b.contains("wip/x"), "nothing of the plan leaks to Host {host:?}");
+    }
+    // no Host at all
+    assert_eq!(raw(&s, "GET /t/0 HTTP/1.0\r\n\r\n").0, 403);
+    // what is accepted: loopback names, any .localhost, a port, and an --allow-host
+    for host in ["localhost:8791", "127.0.0.1", "[::1]:80", "cake.localhost", "CAKE.tailnet.example"] {
+        let (st, _) = raw(&s, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+        assert_eq!(st, 200, "Host {host:?}");
+    }
+}
+
+#[test]
+fn a_non_loopback_listen_address_is_refused() {
+    for addr in ["0.0.0.0:0", "192.168.1.5:0", "[::]:0"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .args(["serve", "ui", "--targets", "/nonexistent", "--listen", addr])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{addr}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("not a loopback address"),
+            "{addr}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
+#[test]
+fn an_oversized_request_is_cut_off_not_buffered() {
+    let s = start();
+    let long = "a".repeat(100_000);
+    let (st, _) = raw(&s, &format!("GET /{long} HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    assert_eq!(st, 414);
+    let (st, _) = raw(&s, &format!("GET / HTTP/1.1\r\nHost: localhost\r\nX-Pad: {long}\r\n\r\n"));
+    assert_eq!(st, 431);
+    // and the server still answers
+    assert_eq!(request(&s, "GET", "/").0, 200);
+}
+
+#[test]
+fn a_stalled_connection_does_not_block_the_others() {
+    let s = start();
+    let _held: Vec<TcpStream> = (0..4).map(|_| TcpStream::connect(&s.addr).unwrap()).collect();
+    let t = std::time::Instant::now();
+    assert_eq!(request(&s, "GET", "/t/0").0, 200);
+    assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
+}
+
+#[test]
+fn a_page_is_cached_until_its_plan_changes() {
+    let s = start();
+    let first = get(&s, "/t/0/s/one");
+    let t = std::time::Instant::now();
+    let again = get(&s, "/t/0/s/one");
+    let cached = t.elapsed();
+    assert_eq!(first, again);
+    // a verb run takes seconds of git; a cached page is a few file reads
+    assert!(cached < std::time::Duration::from_millis(500), "{cached:?}");
+    // the plan changes: the title of slice one is now different, and the page follows
+    std::fs::write(
+        s.dir.join("plan.toml"),
+        PLAN.replace("outcome='Adds A'", "outcome='Adds Alpha'"),
+    )
+    .unwrap();
+    assert!(get(&s, "/t/0/s/one").contains("1/2 Adds Alpha"));
+}
+
+#[test]
+fn the_pages_say_which_wip_commit_and_how_old_the_snapshot_is() {
+    let s = start();
+    let b = get(&s, "/t/0");
+    assert!(b.contains("no GitHub snapshot (cake fetch writes it)"), "{b}");
+    assert!(b.contains("wip <code>"), "{b}");
+    std::fs::write(s.dir.join("github.pulls.json"), "[]").unwrap();
+    let b = get(&s, "/t/0/s/one");
+    assert!(b.contains("GitHub snapshot 0s old") || b.contains("GitHub snapshot 1s old"), "{b}");
+}

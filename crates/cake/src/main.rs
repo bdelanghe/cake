@@ -1,6 +1,7 @@
 mod accept;
 mod approvers;
 mod signed;
+mod ui;
 mod watch;
 
 use std::path::PathBuf;
@@ -43,6 +44,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
+  serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
   land ... --merge-approval <chitin msg id>   empathic/*: cake merges nothing there unless Bobby's key- or passkey-verified approval names `<repo>#<n>` and the head sha it lands
@@ -767,6 +769,30 @@ fn main() -> Result<()> {
             } else {
                 print!("{}", cake_gh::read::render(&rows));
             }
+        }
+        Some("serve") if args.get(1).map(String::as_str) == Some("ui") => {
+            // read-mostly HTTP (ui.rs): GET only, no GitHub calls; loopback only, Host-checked
+            let t = arg(&args, "--targets", "");
+            if t.is_empty() {
+                bail!(
+                    "usage: cake serve ui --targets <toml> --listen 127.0.0.1:PORT [--allow-host NAME]..."
+                );
+            }
+            let listen = arg(&args, "--listen", "127.0.0.1:0");
+            ui::check_loopback(&listen)?;
+            let allow: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--allow-host")
+                .map(|w| w[1].clone())
+                .collect();
+            let l = std::net::TcpListener::bind(&listen)?;
+            let ui = std::sync::Arc::new(ui::Ui::new(
+                std::env::current_exe()?.to_string_lossy().to_string(),
+                ui::load_targets(std::path::Path::new(&t))?,
+                allow,
+            ));
+            println!("listening on http://{}", l.local_addr()?);
+            ui.serve(l)?;
         }
         Some("deps") => {
             // what each slice needs from a later owner, and the move that fixes it
