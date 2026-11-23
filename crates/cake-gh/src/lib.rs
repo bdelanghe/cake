@@ -18,6 +18,7 @@ pub mod client;
 pub mod fakehub;
 pub mod land;
 pub mod read;
+pub mod shop;
 // written by cake-gh-gen (prettyplease); rustfmt would make it differ from what the generator writes
 #[rustfmt::skip]
 pub mod generated;

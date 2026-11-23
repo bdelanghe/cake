@@ -4,6 +4,7 @@
 #   RECORD.sh openapi <path to api.github.com.json at a pinned commit of github/rest-api-description>
 #   RECORD.sh graphql <schema.docs.graphql> <fetched date>   the draft/ready mutations
 #   RECORD.sh toolpath     GETs only (empathic/toolpath is public; nothing is sent to it)
+#   RECORD.sh shop         GETs only: the replies `cake shop` reads, as extracts
 # The bdelanghe/cake responses under github/cake/ were recorded once, by hand, when the PRs and
 # the stack they describe were made (github/cake/RECORDED.md has the commands).
 set -euo pipefail
@@ -48,5 +49,19 @@ case "${1:-}" in
     gh api "repos/empathic/toolpath/stacks" > "$out/stacks.json"
     gh api "repos/empathic/toolpath/stacks?pull_request=359" > "$out/stacks-pull_request-359.json"
     ;;
-  *) echo "usage: RECORD.sh openapi <spec.json> <commit> | toolpath" >&2; exit 2;;
+  shop)
+    # what `cake shop` reads, as extracts (jq keeps the fields it reads): a user's repo list, then one
+    # branch lookup and one compare per repo (a user's own repos come from /user/repos, which has the
+    # private ones; /users/NAME/repos does not).
+    out="$here/github/shop"; mkdir -p "$out"
+    gh api 'user/repos?affiliation=owner&per_page=100' --paginate \
+      | jq -s '[.[][] | select(.name == "cake" or .name == "brand" or .name == "bdelanghe.github.io") | {name, archived, default_branch}]' > "$out/repos-bdelanghe.json"
+    gh api 'repos/bdelanghe/cake/pulls?state=open&per_page=100' | jq '[.[] | {number, draft, user: {login: .user.login}}]' > "$out/pulls-cake-open.json"
+    for r in bdelanghe/cake empathic/toolpath; do
+      n=${r#*/}
+      gh api "repos/$r/branches/wip/bdelanghe" | jq '{name, commit: {sha: .commit.sha, commit: {committer: {date: .commit.commit.committer.date}}}}' > "$out/branch-$n-wip-bdelanghe.json"
+      gh api "repos/$r/compare/main...wip/bdelanghe?per_page=1" | jq '{status, ahead_by, behind_by, total_commits}' > "$out/compare-$n-main-wip-bdelanghe.json"
+    done
+    ;;
+  *) echo "usage: RECORD.sh openapi <spec.json> <commit> | toolpath | shop" >&2; exit 2;;
 esac

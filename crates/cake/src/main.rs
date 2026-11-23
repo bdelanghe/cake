@@ -45,6 +45,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
+  shop [--owner empathic] [--branch wip/<gh user>] [--html FILE]   every non-archived repo of the owner that has the branch: ahead/behind and status against its default branch, the branch's last commit date, and your open PRs there (ready, draft); --html writes one self-contained page (a table with a caption; no script, no external asset); read-only
   serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
@@ -856,6 +857,27 @@ fn main() -> Result<()> {
                 show(json!({"slices": rows}));
             } else {
                 print!("{}", cake_gh::read::render(&rows));
+            }
+        }
+        Some("shop") => {
+            // every repo of --owner that has --branch, against its default branch: read-only
+            let url = arg(&args, "--github", "gh");
+            let get = &mut |p: &str| gh_get(&url, p);
+            let user = cake_gh::shop::login(get)?;
+            let owner = arg(&args, "--owner", "empathic");
+            let branch = arg(&args, "--branch", &format!("wip/{user}"));
+            let rows = cake_gh::shop::shop(get, &owner, &branch, &user)?;
+            let html_path = arg(&args, "--html", "");
+            if !html_path.is_empty() {
+                let page = cake_gh::shop::html(&owner, &branch, &rows, &cake_gh::shop::iso_day(ts));
+                std::fs::write(&html_path, page)?;
+            }
+            if as_json {
+                show(json!({"owner": owner, "branch": branch, "repos": rows}));
+            } else if html_path.is_empty() {
+                print!("{}", cake_gh::shop::render(&owner, &branch, &rows));
+            } else {
+                println!("wrote {html_path}: {} repo(s) of {owner} with {branch}", rows.len());
             }
         }
         Some("serve") if args.get(1).map(String::as_str) == Some("ui") => {

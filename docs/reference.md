@@ -92,6 +92,7 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | `serve ui` | a read-mostly, loopback-only HTTP view of the plans (`/`, `/t/N`, slices, fridge, pins); status marks: lock = pinned, check = iced, snowflake = fridge | built (#56) |
 | `fetch --github-repo o/r [--out F] [--stacks F]` | the plan's open PRs and stacks, exactly what `ice --check --open` and `serve pr --update --open` read | built |
 | `status --github-repo o/r` | per slice: PR, state, draft, mergeable, checks (required or not), review decision | built |
+| `shop [--owner O] [--branch B] [--html FILE]` | every repo of the owner with the branch: ahead/behind its default branch, last commit, your open PRs | built |
 | `land` | merge the ready run (landing.md) | built |
 | `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--flatten] [--resolve REF] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
 | `sync [--onto REF] [--apply]` | drop what landed from the plan | built |
@@ -139,6 +140,7 @@ A **chain** is a run of slices each standing on the one before; a slice whose `b
 cake is the one reader of GitHub in the workflow; both verbs go through cake-gh (`--github gh`, the default, or a fakehub), GET only, and only for the plan's slice branches. Lists are read 100 a page until a short page.
 - `cake fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]` writes the open PRs of the plan's slices (and the stacks they are in) as the raw `GET …/pulls?state=open` / `…/stacks` arrays that `ice --check --open` and `serve pr --update --open` read (pulls to stdout without `--out`). Files are written by temp file and rename.
 - `cake status --github-repo o/r [--json]` says per slice: PR number, state, draft, `mergeable` and `mergeable_state`, every check of the head commit with its conclusion (marked `required` when the branch's rules require it; a required check that has not run is `missing`), and the review decision (APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, NONE; derived from the reviews and requested reviewers).
+- `cake shop [--owner empathic] [--branch wip/<gh user>] [--json] [--html FILE]` is not about the plan: for every non-archived repo of the owner that has the branch it says where the branch stands against the repo's default branch (`compare/{default}...{branch}`: ahead, behind, status ahead/behind/diverged/identical), the branch tip's commit date, and your open PRs there (ready, draft). `--html` writes one self-contained page (a `<table>` with a caption and header cells, no script, no external asset). GET only, through `gh`.
 
 ## Dependencies between slices (`cake deps`)
 
