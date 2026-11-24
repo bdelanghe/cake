@@ -24,7 +24,12 @@ One file holds the cut. Its default path is `cake/slice/cut.toml` (`--plan`; `ca
 [meta]
 base = "main"                   # what the slices are cut against
 gate = "cargo test"             # `bake --gate` runs it in every slice's tree
+check = "cargo test {crates}"   # `cake fix` runs this in every slice's own tree; {crates} -> -p <name>
+check_reads = [".gitleaks.toml"]  # read from a slice's OWN tree by an external tool, not by `check`
 stale_after = "14d"             # default 7d; a slice may set its own
+
+[meta.check_provides]
+qualifier = "pr/cli"            # a tool only pr/cli's own hunk installs; hidden from PATH elsewhere
 
 [[slice]]                       # slices apply in order
 id = "pr/core"                  # stable name (Cake-Slice trailer); never renamed
@@ -41,6 +46,7 @@ base = "pr/core"                # stands on that slice; omitted = on the one bef
 take = ["crates/cli/**"]
 draft = true                    # PR state lives here: draft, assignees, reviewers, labels
 reviewers = ["octocat"]
+check = "cargo test {crates} -- --include-ignored"  # this slice's own check, not [meta] check
 
 [fridge]
 take = ["notes/**"]
@@ -55,6 +61,9 @@ Every key:
 | `[meta]` | `base` | the ref slices are cut against (default `main`) |
 | | `trunk` | the branch a PR on the base goes into, when `base` is a commit or `origin/main` |
 | | `gate` | command `bake --gate` runs in every slice's tree |
+| | `check` | command `cake fix` runs in every slice's own tree, in plan order, cached by its tree; `{crates}` becomes `-p <name>` for every crate the slice's tree has |
+| | `check_provides` | `tool = "<selector or slice id>"`: a tool the check needs that only that owner's hunk installs; hidden from `PATH` for a slice whose chain lacks it |
+| | `check_reads` | paths an external tool reads from a slice's own pushed tree (gitleaks' `.gitleaks.toml`); `fix` moves a missing one back into the slice that needs it |
 | | `stale_after` | age after which a slice is stale (`7d` default; `45s`, `90m`, `36h`, `2w` also parse) |
 | | `head_prefix` | branch name prefix (default `cake/`) |
 | | `branch` | branch name template: `{n}` place, `{id}`, `{slug}` (first three words of `outcome`) |
@@ -69,6 +78,7 @@ Every key:
 | | `head` | pin the branch name of an already-open PR |
 | | `body` | a body for the PR before derivation; `serve pr` replaces it with the derived one |
 | | `stale_after` | this slice's own threshold |
+| | `check` | this slice's own check, overriding `[meta] check`; `""` means it has none |
 | `[fridge]` | `take`, `why`, `since` | held-back hunks, the reason, the date they were put there |
 | | `never` | selectors no slice may serve (`path~text` matches hunks of `path` whose changed lines contain `text`) |
 
@@ -133,6 +143,7 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | <img src="../assets/verb-move.png" alt="cake move: the cake mascot pushing a purple block marked with a right arrow" width="110"><br>`move <path#id> <slice\|fridge>` | send one hunk elsewhere; re-ices, leaves the plan alone if the result is not iced (comments in the plan are not kept) | built |
 | `deps` | what a slice needs from a later one, and the `move` that fixes it | built |
 | `select <name>` | read-only: a named selector's spans, then each changed line inside them (`path:-N`, `path:+N`) with its text; an empty selection is shown and exits 0 (see "Named selectors") | built |
+| `fix [--apply] [--cache-dir D] [--no-cache] [--max-rounds N] [--only SLICE]` | place hunks so every slice's own `[meta] check` passes (see "Placing hunks dynamically") | built |
 | `pin`, `unpin` | mark a slice done planning / planning again (`cake.pins`) | built |
 | <img src="../assets/verb-bake.png" alt="cake bake: the cake mascot in a chef's hat holding a spatula beside an oven baking three slices" width="110"><br>`bake [--apply] [--only SLICE]` | the slice branches from the wip (see "Baking") | built |
 | <img src="../assets/verb-serve-pr.png" alt="cake serve pr: the cake mascot in headphones at a laptop beside three pull requests, two with green checks and one with a heart" width="110"><br>`serve pr` | PRs and Stacks: `--dry-run`, `--github gh`, `--github http://127.0.0.1:PORT` (a local fakehub), `--update`, `--expect-plan SHA256`, `--only SLICE`, `--remote R`, `--bodies` | built |
@@ -200,6 +211,27 @@ cake is the one reader of GitHub in the workflow; both verbs go through cake-gh 
 - a `pub` field it adds whose initializers, inside existing `S { … }` literals, sit in later slices or the fridge.
 
 Each dependency comes with the `cake move` that fixes it. `cake ice` refuses a plan that has any (so `ice --check` and `serve` do too). The check is Rust-only (Cargo workspaces).
+
+`cake deps` finds what a slice's own content needs from a later slice's content. It does not find what a slice's own CI run needs from a later slice's CI configuration (a tool only installed by a workflow file that lands later), or what a tool outside the test suite reads from the pushed tree (a secret scanner's allowlist). `cake fix` (below) covers those.
+
+## Placing hunks dynamically (`cake fix`)
+
+Moving a hunk by hand, after CI fails on it, does not scale past a few slices. `cake fix` runs each slice's own `[meta] check` (or its own `check`) against that slice's own extracted tree, in plan order, and on the first failure looks for the `cake move` that fixes it — then re-checks, stopping once every slice passes or it cannot find one.
+
+```
+$ cake fix --plan cake/slice/pr.toml --lock cake.lock
+ok   pr/core
+FAIL pr/cli
+cake move crates/cli/tests/needs_qualifier.rs#3f2a1c9d0b7e pr/118-ci
+  # crates/cli/tests/needs_qualifier.rs#3f2a1c9d0b7e needs `qualifier`, which only pr/118-ci's own hunk provides ([meta] check_provides)
+
+dry run: add --apply to move these hunks and re-ice
+```
+
+- **Caching.** Each slice's check is cached by its own tree (and its parent's, since a check can read the commit's diff), so a re-run after an unrelated move only re-checks the slices whose tree actually changed. Default cache directory: `<git-common-dir>/cake/checks`; `--cache-dir` moves it, `--no-cache` turns it off.
+- **Candidates, cheapest first:** a `[meta] check_reads` path the slice's chain lacks (moved back into it); a `[meta] check_provides` tool the slice's own hunk names (moved forward to the owner that provides it); a literal path or directory a slice's own `.rs` file names, owned outside its chain (moved to whichever owner holds the most of it); failing those, a bounded try of each of the slice's own hunks moved to the next slice.
+- **Verified, never guessed.** Every candidate is applied to a scratch copy of the plan, re-iced (so a move that breaks `cake deps` is refused the same way `cake ice` would refuse it), re-baked and re-checked before it is reported. A slice can fail for more than one reason at once; `fix` then tries the matching candidates together, dropping any that turn out not to be needed.
+- **`--apply`** writes the moves to the plan and re-ices (stamping `cake.lock` as `cake ice` would); without it, `fix` only prints the `cake move` lines. **`--only SLICE`** (repeatable) restricts which slices' checks run at all, for a targeted re-check on a large plan. `fix` never moves a hunk into, or out of, the fridge.
 
 ## After a landing (`cake sync`)
 

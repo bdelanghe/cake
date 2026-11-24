@@ -1,9 +1,11 @@
 pub mod bake;
 pub mod cargo;
+pub mod check;
 pub mod cut;
 pub mod deps;
 pub mod derive;
 pub mod diff;
+pub mod fix;
 pub mod lock;
 pub mod pins;
 pub mod plan;

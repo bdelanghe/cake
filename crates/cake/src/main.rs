@@ -66,6 +66,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
+  fix [--apply] [--cache-dir D] [--no-cache] [--max-rounds N] [--only SLICE]... [--gate | --gate-cmd CMD]   each slice's own check ([meta] check / a slice's own), in plan order, cached by its tree in D (default <git-common-dir>/cake/checks): the first failure gets a verified `cake move`, repeated up to N times; prints the move(s) a dry run, or applies them and re-ices with --apply. --only (repeatable) runs just those slices' checks, the rest reported as having none. Never moves a hunk into or out of the fridge.
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   select <name>   read-only: what the named selector cake/selectors/<name>.toml selects over base..wip: its spans, then each changed line inside them (path:+N on the wip, path:-N on the base) with its text; empty is red (shown, exit 0); reuses cake.lock's resolution when nothing it came from changed
@@ -1953,6 +1954,142 @@ fn main() -> Result<()> {
                         "dry run: nothing written; add --apply to point the local branches"
                     }
                 );
+            }
+        }
+        Some("fix") => {
+            let text = std::fs::read_to_string(&plan)?;
+            let cut = Cut::parse(&text)?;
+            let base = base_of(&cut);
+            let gate_cmd = arg(&args, "--gate-cmd", "");
+            let gate: Option<String> = if !gate_cmd.is_empty() {
+                Some(gate_cmd)
+            } else if args.iter().any(|a| a == "--gate") {
+                Some(
+                    cut.meta
+                        .gate
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("--gate: the plan has no [meta] gate"))?,
+                )
+            } else {
+                None
+            };
+            let cache_dir = if args.iter().any(|a| a == "--no-cache") {
+                None
+            } else {
+                let default_cache_dir = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["rev-parse", "--git-common-dir"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| {
+                        let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+                        // git prints this relative to the `-C` directory, not our own cwd
+                        let p = if p.is_absolute() { p } else { repo.join(p) };
+                        p.join("cake").join("checks")
+                    })
+                    // not a git repo (should not happen here): keep it out of the working tree
+                    // anyway, never where a later `git add -A` would pick it up as a stray hunk.
+                    .unwrap_or_else(|| repo.join(".cake-check-cache"));
+                Some(PathBuf::from(arg(
+                    &args,
+                    "--cache-dir",
+                    default_cache_dir.to_str().unwrap_or(".cake-check-cache"),
+                )))
+            };
+            let max_rounds: usize = arg(&args, "--max-rounds", "8").parse().unwrap_or(8);
+            let only: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--only")
+                .map(|w| w[1].clone())
+                .collect();
+            let report = cake_core::fix::fix(
+                &repo,
+                &base,
+                &wip,
+                &text,
+                gate.as_deref(),
+                cache_dir.as_deref(),
+                max_rounds,
+                &only,
+            )?;
+            let apply = args.iter().any(|a| a == "--apply");
+            if apply && !report.moves.is_empty() {
+                let was = prev_lock();
+                std::fs::write(&plan, &report.plan)?;
+                let new_cut = Cut::parse(&report.plan)?;
+                match lock::ice(&repo, &base_of(&new_cut), &wip, &report.plan, &new_cut) {
+                    Ok(mut l) => {
+                        lock::stamp(&mut l, was.as_ref(), ts);
+                        std::fs::write(&lock_file, l.to_toml())?;
+                    }
+                    Err(why) => bail!(
+                        "applied {} move(s) but the plan does not ice: {}",
+                        report.moves.len(),
+                        why.join("; ")
+                    ),
+                }
+            }
+            if as_json {
+                show(json!({
+                    "fixed": report.fixed,
+                    "applied": apply && !report.moves.is_empty(),
+                    "moves": report.moves.iter().map(|m| json!({
+                        "selector": m.selector, "to": m.to, "why": m.why,
+                    })).collect::<Vec<_>>(),
+                    "checks": report.checks.iter().map(|c| json!({
+                        "slice": c.slice, "ok": c.ok, "cached": c.cached,
+                    })).collect::<Vec<_>>(),
+                    "stuck": report.stuck,
+                    "tried": report.tried.iter().map(|(m, why)| json!({
+                        "selector": m.selector, "to": m.to, "why_not": why,
+                    })).collect::<Vec<_>>(),
+                }));
+            } else {
+                for c in &report.checks {
+                    if let Some(ok) = c.ok {
+                        println!(
+                            "{} {}{}",
+                            if ok { "ok  " } else { "FAIL" },
+                            c.slice,
+                            if c.cached { " (cached)" } else { "" }
+                        );
+                    }
+                }
+                if report.moves.is_empty() {
+                    if report.fixed {
+                        println!("every slice's check passes; nothing to move");
+                    } else if let Some(s) = &report.stuck {
+                        println!("stuck on {s}: no move verified");
+                    }
+                } else {
+                    for m in &report.moves {
+                        println!("cake move {} {}  # {}", m.selector, m.to, m.why);
+                    }
+                    println!("");
+                    if report.fixed {
+                        println!(
+                            "{}",
+                            if apply {
+                                "applied; the plan is iced and cake.lock written"
+                            } else {
+                                "dry run: add --apply to move these hunks and re-ice"
+                            }
+                        );
+                    } else if let Some(s) = &report.stuck {
+                        println!("after {} move(s), still stuck on {s}:", report.moves.len());
+                    }
+                }
+                if !report.fixed {
+                    println!("{}", report.log);
+                    for (m, why) in &report.tried {
+                        println!(
+                            "  tried: cake move {} {}  # not verified: {why}",
+                            m.selector, m.to
+                        );
+                    }
+                }
             }
         }
         Some("serve") if args.get(1).map(String::as_str) == Some("pr") => {
