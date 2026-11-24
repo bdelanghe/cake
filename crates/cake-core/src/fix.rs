@@ -68,7 +68,8 @@ pub struct Report {
     pub log: String,
     /// Every candidate move tried on the round `fix` got stuck on (single moves, then each
     /// same-destination group, then the union of all of them), with why it did not verify: "not
-    /// iced", "does not build", or "no progress: first failure <slice>". Empty when `fixed`.
+    /// iced", "does not build", "no progress: first failure <slice>", or "no progress: destination
+    /// <slice> fails its own check after the move". Empty when `fixed`.
     pub tried: Vec<(Move, String)>,
 }
 
@@ -710,7 +711,9 @@ fn minimize_batch(
 /// is PROGRESS — `failing_id` now passes and the new run's first failure, if any, sits strictly
 /// later in `cut`'s plan order (so nothing that passed before has regressed, and the next round
 /// picks up the next, independent, failure). `(None, reason)` when it does not verify: "not
-/// iced", "does not build", or "no progress: first failure <slice>".
+/// iced", "does not build", "no progress: first failure <slice>", or "no progress: destination
+/// <slice> fails its own check after the move" (that destination's own check failed, for a reason
+/// `fix` does not try to diagnose — it may be the same fault, or something else entirely).
 #[allow(clippy::too_many_arguments)]
 fn verify_batch(
     repo: &Path,
@@ -776,9 +779,14 @@ fn verify_batch(
         let h = hidden.get(to).unwrap_or(&empty);
         let outcome = check::run(repo, b, cmd, h, cache_dir)?;
         if !outcome.ok {
+            // this says only what cake knows: `to`'s own check fails now. It may be the SAME
+            // fault arriving with the hunk, or something else entirely (on the real toolpath
+            // plan, pr/118's own `qualifier.rs` fails on a missing `.qual` anchor — a documented,
+            // unrelated gap, not a placement problem) — `fix` cannot tell those apart, so it never
+            // claims to.
             return Ok((
                 None,
-                format!("no progress: fault moved with the hunk into {to}"),
+                format!("no progress: destination {to} fails its own check after the move"),
             ));
         }
     }
