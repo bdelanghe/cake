@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use cake_core::check::DEFAULT_TIMEOUT;
 use cake_core::cut::Cut;
 use cake_core::fix::fix;
 
@@ -88,7 +89,7 @@ take = [\"crates/x/data/b.txt\"]
 take = []
 ";
     Cut::parse(plan).expect("plan parses");
-    let report = fix(p, "main", "wip", plan, None, None, 10, &[]).expect("fix runs");
+    let report = fix(p, "main", "wip", plan, None, None, 10, &[], DEFAULT_TIMEOUT).expect("fix runs");
     assert!(
         report.fixed,
         "stuck on {:?}, log: {}",
@@ -136,7 +137,7 @@ take = [\"crates/x/data_a/2.txt\", \"crates/x/data_b/2.txt\"]
 take = []
 ";
     Cut::parse(plan).expect("plan parses");
-    let report = fix(p, "main", "wip", plan, None, None, 10, &[]).expect("fix runs");
+    let report = fix(p, "main", "wip", plan, None, None, 10, &[], DEFAULT_TIMEOUT).expect("fix runs");
     assert!(
         report.fixed,
         "stuck on {:?}, log: {}, tried: {:?}",
@@ -187,7 +188,7 @@ take = [\"crates/x/data_a/2.txt\", \"crates/x/data_b/2.txt\"]
 take = []
 ";
     Cut::parse(plan).expect("plan parses");
-    let report = fix(p, "main", "wip", plan, None, None, 10, &[]).expect("fix runs");
+    let report = fix(p, "main", "wip", plan, None, None, 10, &[], DEFAULT_TIMEOUT).expect("fix runs");
     assert!(
         report.fixed,
         "stuck on {:?}, log: {}, tried: {:?}",
@@ -242,7 +243,7 @@ take = [\".fakeleaks.toml\"]
 take = []
 ";
     Cut::parse(plan).expect("plan parses");
-    let report = fix(p, "main", "wip", plan, None, None, 10, &[]).expect("fix runs");
+    let report = fix(p, "main", "wip", plan, None, None, 10, &[], DEFAULT_TIMEOUT).expect("fix runs");
     assert!(
         report.fixed,
         "stuck on {:?}, log: {}",
@@ -270,7 +271,7 @@ take = [\"a.txt\"]
 [fridge]
 take = []
 ";
-    let report = fix(p, "main", "wip", plan, None, None, 5, &[]).unwrap();
+    let report = fix(p, "main", "wip", plan, None, None, 5, &[], DEFAULT_TIMEOUT).unwrap();
     assert!(report.fixed);
     assert!(report.moves.is_empty());
     assert_eq!(
@@ -304,7 +305,7 @@ take = [\"reader.rs\", \"data/a.txt\"]
 take = [\"data/b.txt\"]
 why = \"not ready\"
 ";
-    let report = fix(p, "main", "wip", plan, None, None, 5, &[]).unwrap();
+    let report = fix(p, "main", "wip", plan, None, None, 5, &[], DEFAULT_TIMEOUT).unwrap();
     assert!(!report.fixed);
     assert_eq!(report.stuck, Some("only".to_string()));
     assert!(report.moves.is_empty(), "moves: {:?}", report.moves);
@@ -338,7 +339,7 @@ take = [\"other.txt\"]
 [fridge]
 take = []
 ";
-    let report = fix(p, "main", "wip", plan, None, None, 5, &[]).unwrap();
+    let report = fix(p, "main", "wip", plan, None, None, 5, &[], DEFAULT_TIMEOUT).unwrap();
     assert!(!report.fixed, "moves: {:?}", report.moves);
     assert_eq!(report.stuck, Some("s1".to_string()));
     assert!(report.moves.is_empty(), "moves: {:?}", report.moves);

@@ -5,7 +5,10 @@
 //!
 //! `{crates}` in the command becomes `-p <name>` for every crate the slice's own derived
 //! workspace has (read back from its already-pruned `Cargo.toml`; see [`crate::cargo::derive`]),
-//! so `CI=true cargo test {crates}` only tests what the slice's tree actually builds.
+//! so `CI=true cargo test {crates}` only tests what the slice's tree actually builds. Unless the
+//! caller's own environment already sets `CARGO_TARGET_DIR`, every check shares one build cache
+//! under the repo's own `.git` (`<git-common-dir>/cake/target`), so a cargo-based check across
+//! many slices and rounds is not a cold build every time.
 //!
 //! A tool a check needs that only a later slice's own hunk provides (an installed binary, a
 //! vendored script) is named in `[meta] check_provides`. The caller resolves each entry to an
@@ -13,10 +16,20 @@
 //! `hidden`: the command then runs with a `PATH` built fresh from the real one, that name left
 //! out, so a check that fails closed without the tool fails here the same way it would under the
 //! CI that only the later slice's workflow sets up.
+//!
+//! A check is given `timeout` to finish; past it, the whole process group it started (so a
+//! `cargo test` that forked a hung test binary does not survive as an orphan) is killed and the
+//! run counts as a failure. Only a PASS is cached: a FAIL always runs again, since a transient or
+//! environment-dependent failure (a tool not installed on this machine, a flaky test) should
+//! never stick around poisoning a later, better-informed run the way a cached PASS safely can
+//! (the tree, and so the content, is unchanged either way).
 
 use std::collections::BTreeSet;
-use std::path::Path;
-use std::process::Command;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -28,14 +41,21 @@ use crate::tree::{self, git};
 /// runner's own failure lines, not its setup chatter).
 const CHECK_LOG_LINES: usize = 40;
 
+/// The sane default for `run`'s `timeout`: generous enough for a cold `cargo test` of a mid-size
+/// crate (observed: just under 3 minutes for toolpath-goldens and its dependency tree, without a
+/// shared target dir), short enough that a hung check does not stall a round forever.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub slice: String,
     pub tree: String,
     pub ok: bool,
-    /// true when this came from the cache (the tree, parent, command and hidden tools all
-    /// matched a previous run): the check did not run again.
+    /// true when this came from the cache: only a PASS is ever cached (see the module doc), so
+    /// this is never true alongside `ok: false`.
     pub cached: bool,
+    /// true when `ok: false` because `timeout` ran out, not because the command itself failed.
+    pub timed_out: bool,
     /// the last lines of the command's output; empty on a cached pass.
     pub log: String,
 }
@@ -62,22 +82,21 @@ fn cache_key(tree: &str, parent_tree: &str, cmd: &str, hidden: &[String]) -> Str
     hex(h.finalize())
 }
 
-fn cache_path(dir: &Path, key: &str) -> std::path::PathBuf {
+fn cache_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.check"))
 }
 
-fn load_cache(dir: &Path, key: &str) -> Option<(bool, String)> {
+/// A cached PASS, or `None` (a miss, or — since a FAIL is never written — any run that failed).
+fn load_cache(dir: &Path, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(cache_path(dir, key)).ok()?;
     let (status, log) = text.split_once('\n').unwrap_or((text.as_str(), ""));
-    Some((status == "ok", log.to_string()))
+    (status == "ok").then(|| log.to_string())
 }
 
-fn save_cache(dir: &Path, key: &str, ok: bool, log: &str) -> Result<()> {
+/// Only a PASS is written; see the module doc for why a FAIL is never cached.
+fn save_pass(dir: &Path, key: &str, log: &str) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(
-        cache_path(dir, key),
-        format!("{}\n{log}", if ok { "ok" } else { "fail" }),
-    )?;
+    std::fs::write(cache_path(dir, key), format!("ok\n{log}"))?;
     Ok(())
 }
 
@@ -155,14 +174,11 @@ fn masked_path(hide: &[String], base_path: &str) -> Result<(String, tempfile::Te
     Ok((farm.path().to_string_lossy().into_owned(), farm))
 }
 
-fn exec(dir: &Path, cmd: &mut Command) -> Result<(bool, String)> {
-    let o = cmd.current_dir(dir).output().context("run the check")?;
-    let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&o.stderr));
+fn tail(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let n = lines.len();
     let shown = &lines[n.saturating_sub(CHECK_LOG_LINES)..];
-    let log = if n > shown.len() {
+    if n > shown.len() {
         format!(
             "… ({} earlier lines not shown)\n{}",
             n - shown.len(),
@@ -170,9 +186,78 @@ fn exec(dir: &Path, cmd: &mut Command) -> Result<(bool, String)> {
         )
     } else {
         shown.join("\n")
-    };
-    Ok((o.status.success(), log))
+    }
 }
+
+/// Run `cmd` to completion or `timeout`, in its own process group so a timeout, or any kill, takes
+/// every process it started with it (a `cargo test` that forked a hung test binary, say) — not
+/// just the shell cake spawned. stdout and stderr are read concurrently on their own threads so a
+/// chatty command cannot deadlock the wait by filling a pipe nobody is draining.
+fn exec(dir: &Path, cmd: &mut Command, timeout: Duration) -> Result<(bool, String, bool)> {
+    cmd.current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0); // its own group, pgid == its own pid
+    }
+    let mut child = cmd.spawn().context("spawn the check")?;
+    let pid = child.id();
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let (ob, eb) = (out_buf.clone(), err_buf.clone());
+    let t_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stdout.read_to_end(&mut b);
+        *ob.lock().unwrap() = b;
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stderr.read_to_end(&mut b);
+        *eb.lock().unwrap() = b;
+    });
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait().context("wait for the check")? {
+            Some(s) => break s,
+            None => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    kill_group(pid);
+                    break child.wait().context("reap the killed check")?;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    let _ = t_out.join();
+    let _ = t_err.join();
+
+    let mut text = String::from_utf8_lossy(&out_buf.lock().unwrap()).into_owned();
+    text.push_str(&String::from_utf8_lossy(&err_buf.lock().unwrap()));
+    let mut log = tail(&text);
+    if timed_out {
+        log = format!("{log}\n[cake: killed after it ran past the {}s timeout]", timeout.as_secs());
+    }
+    Ok((!timed_out && status.success(), log, timed_out))
+}
+
+/// Kill the whole process group `pid` leads (`pid` is both the leading process's id and, since
+/// [`exec`] put it in a fresh group of its own, the group id): `kill -KILL -<pid>`, a plain `kill`
+/// call rather than a new dependency, since std has no "signal a process group" of its own.
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", &format!("-{pid}")])
+        .status();
+}
+#[cfg(not(unix))]
+fn kill_group(_pid: u32) {}
 
 /// `tree` extracted whole into `dir` (a plain `tar -x`, no `src/` subdirectory: the check runs
 /// as if it were the slice's own checkout).
@@ -184,7 +269,7 @@ fn extract(repo: &Path, tree: &str, dir: &Path) -> Result<()> {
         &[],
         None,
     )?;
-    let (ok, log) = exec(dir, Command::new("tar").arg("-xf").arg(&tar))?;
+    let (ok, log, _timed_out) = exec(dir, Command::new("tar").arg("-xf").arg(&tar), DEFAULT_TIMEOUT)?;
     std::fs::remove_file(&tar).ok();
     if !ok {
         anyhow::bail!("tar -x {tree}: {log}");
@@ -197,27 +282,32 @@ fn extract(repo: &Path, tree: &str, dir: &Path) -> Result<()> {
 /// tree already determines what `{crates}` would expand to, so the raw command is as unique a
 /// key as the expanded one, and a cache hit then costs nothing — no archive, no tar, no process);
 /// only a miss extracts and runs. Cached by the tree, the parent's tree, the raw command and
-/// `hidden`. `cache_dir`: `None` never reads or writes a cache. `baked.parent` (a commit, not a
-/// tree) is exported as `CAKE_PARENT`, alongside `CAKE_REPO`, `CAKE_COMMIT` and `CAKE_SLICE`, so a
-/// check that needs the real repo's history (a secret scan over the commit's own diff, the way
-/// the pre-push hook runs it) can read it: the extracted tree has none of its own.
+/// `hidden` — PASS only, see the module doc. `cache_dir`: `None` never reads or writes a cache.
+/// `baked.parent` (a commit, not a tree) is exported as `CAKE_PARENT`, alongside `CAKE_REPO`,
+/// `CAKE_COMMIT` and `CAKE_SLICE`, so a check that needs the real repo's history (a secret scan
+/// over the commit's own diff, the way the pre-push hook runs it) can read it: the extracted tree
+/// has none of its own. `timeout`: past it the check's whole process group is killed and it counts
+/// as a failure (never cached, like any other failure).
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     repo: &Path,
     baked: &Baked,
     cmd: &str,
     hidden: &[String],
     cache_dir: Option<&Path>,
+    timeout: Duration,
 ) -> Result<Outcome> {
     let parent_tree = tree::tree_of(repo, &baked.parent).unwrap_or_default();
     let key = cache_key(&baked.tree, &parent_tree, cmd, hidden);
     if let Some(dir) = cache_dir
-        && let Some((ok, log)) = load_cache(dir, &key)
+        && let Some(log) = load_cache(dir, &key)
     {
         return Ok(Outcome {
             slice: baked.slice.clone(),
             tree: baked.tree.clone(),
-            ok,
+            ok: true,
             cached: true,
+            timed_out: false,
             log,
         });
     }
@@ -234,6 +324,14 @@ pub fn run(
         .env("CAKE_COMMIT", &baked.commit)
         .env("CAKE_PARENT", &baked.parent)
         .env("CAKE_SLICE", &baked.slice);
+    // one build cache across every slice and round, unless the caller already set one: without
+    // this a cargo-based check's target dir defaults to <extracted tmpdir>/target, a cold build
+    // every single time (a fresh tmpdir every call), measured at ~3 minutes for a mid-size crate.
+    if std::env::var_os("CARGO_TARGET_DIR").is_none()
+        && let Ok(common) = tree::git_common_dir(repo)
+    {
+        sh.env("CARGO_TARGET_DIR", common.join("cake").join("target"));
+    }
     let real_path = std::env::var("PATH").unwrap_or_default();
     let _farm = if !hidden.is_empty() {
         let (path, farm) = masked_path(hidden, &real_path)?;
@@ -242,15 +340,16 @@ pub fn run(
     } else {
         None
     };
-    let (ok, log) = exec(work.path(), &mut sh)?;
-    if let Some(dir) = cache_dir {
-        save_cache(dir, &key, ok, &log)?;
+    let (ok, log, timed_out) = exec(work.path(), &mut sh, timeout)?;
+    if ok && let Some(dir) = cache_dir {
+        save_pass(dir, &key, &log)?;
     }
     Ok(Outcome {
         slice: baked.slice.clone(),
         tree: baked.tree.clone(),
         ok,
         cached: false,
+        timed_out,
         log,
     })
 }
@@ -270,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_round_trips_and_keys_on_parent_and_hidden_too() {
+    fn only_a_pass_is_cached() {
         let dir = tempfile::tempdir().unwrap();
         let k1 = cache_key("t", "p1", "cmd", &[]);
         let k2 = cache_key("t", "p2", "cmd", &[]);
@@ -278,16 +377,12 @@ mod tests {
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
         assert!(load_cache(dir.path(), &k1).is_none());
-        save_cache(dir.path(), &k1, true, "all good").unwrap();
-        assert_eq!(
-            load_cache(dir.path(), &k1),
-            Some((true, "all good".to_string()))
-        );
-        save_cache(dir.path(), &k1, false, "boom").unwrap();
-        assert_eq!(
-            load_cache(dir.path(), &k1),
-            Some((false, "boom".to_string()))
-        );
+        save_pass(dir.path(), &k1, "all good").unwrap();
+        assert_eq!(load_cache(dir.path(), &k1), Some("all good".to_string()));
+        // nothing writes a FAIL; a stray "fail" line on disk (an old format, or hand-edited) is
+        // never trusted as a pass either.
+        std::fs::write(cache_path(dir.path(), &k2), "fail\nboom").unwrap();
+        assert!(load_cache(dir.path(), &k2).is_none());
     }
 
     #[test]
@@ -310,5 +405,35 @@ mod tests {
         let farm_dir = std::path::Path::new(&path);
         assert!(farm_dir.join("keep-me").exists());
         assert!(!farm_dir.join("hide-me").exists());
+    }
+
+    #[test]
+    fn a_hung_command_is_killed_at_the_timeout_group_and_all() {
+        // the child forks a grandchild that sleeps far longer than the timeout; if only the
+        // direct child were killed, the grandchild would survive as an orphan and this test's own
+        // process would still be waiting on it when the harness tears the test down.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 30 & wait");
+        let started = Instant::now();
+        let (ok, log, timed_out) = exec(dir.path(), &mut cmd, Duration::from_millis(300)).unwrap();
+        assert!(!ok);
+        assert!(timed_out);
+        assert!(log.contains("timeout"));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the kill should land well before the sleep would have finished on its own"
+        );
+    }
+
+    #[test]
+    fn a_command_that_finishes_well_inside_the_timeout_passes_with_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("echo hello; exit 0");
+        let (ok, log, timed_out) = exec(dir.path(), &mut cmd, Duration::from_secs(5)).unwrap();
+        assert!(ok);
+        assert!(!timed_out);
+        assert!(log.contains("hello"));
     }
 }

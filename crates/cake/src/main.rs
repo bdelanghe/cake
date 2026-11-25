@@ -66,7 +66,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
-  fix [--apply] [--cache-dir D] [--no-cache] [--max-rounds N] [--only SLICE]... [--gate | --gate-cmd CMD]   each slice's own check ([meta] check / a slice's own), in plan order, cached by its tree in D (default <git-common-dir>/cake/checks): the first failure gets a verified `cake move`, repeated up to N times; prints the move(s) a dry run, or applies them and re-ices with --apply. --only (repeatable) runs just those slices' checks, the rest reported as having none. Never moves a hunk into or out of the fridge.
+  fix [--apply] [--cache-dir D] [--no-cache] [--max-rounds N] [--only SLICE]... [--check-timeout SECS] [--gate | --gate-cmd CMD]   each slice's own check ([meta] check / a slice's own), in plan order, cached (PASS only) by its tree in D (default <git-common-dir>/cake/checks): the first failure gets a verified `cake move`, repeated up to N times; prints the move(s) a dry run, or applies them and re-ices with --apply (only when fixed: a stuck or partial run writes nothing). --only (repeatable) narrows which slice fix searches a fix for; a move's destination always gets its own check regardless. --check-timeout (default 600s) kills a check's whole process group past the deadline. Exits non-zero unless fixed. Never moves a hunk into or out of the fridge.
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   select <name>   read-only: what the named selector cake/selectors/<name>.toml selects over base..wip: its spans, then each changed line inside them (path:+N on the wip, path:-N on the base) with its text; empty is red (shown, exit 0); reuses cake.lock's resolution when nothing it came from changed
@@ -1973,25 +1973,15 @@ fn main() -> Result<()> {
             } else {
                 None
             };
+            // `git_common_dir`'s own default: a check's cache (and, inside cake-core, its shared
+            // `CARGO_TARGET_DIR`) lives under the repo's own `.git`, never the working tree, so a
+            // later `git add -A` never picks either up as a stray hunk.
             let cache_dir = if args.iter().any(|a| a == "--no-cache") {
                 None
             } else {
-                let default_cache_dir = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&repo)
-                    .args(["rev-parse", "--git-common-dir"])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| {
-                        let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-                        // git prints this relative to the `-C` directory, not our own cwd
-                        let p = if p.is_absolute() { p } else { repo.join(p) };
-                        p.join("cake").join("checks")
-                    })
-                    // not a git repo (should not happen here): keep it out of the working tree
-                    // anyway, never where a later `git add -A` would pick it up as a stray hunk.
-                    .unwrap_or_else(|| repo.join(".cake-check-cache"));
+                let default_cache_dir = tree::git_common_dir(&repo)
+                    .map(|p| p.join("cake").join("checks"))
+                    .unwrap_or_else(|_| repo.join(".cake-check-cache"));
                 Some(PathBuf::from(arg(
                     &args,
                     "--cache-dir",
@@ -2004,6 +1994,10 @@ fn main() -> Result<()> {
                 .filter(|w| w[0] == "--only")
                 .map(|w| w[1].clone())
                 .collect();
+            let timeout_secs: u64 = arg(&args, "--check-timeout", "")
+                .parse()
+                .unwrap_or(cake_core::check::DEFAULT_TIMEOUT.as_secs());
+            let timeout = std::time::Duration::from_secs(timeout_secs);
             let report = cake_core::fix::fix(
                 &repo,
                 &base,
@@ -2013,8 +2007,12 @@ fn main() -> Result<()> {
                 cache_dir.as_deref(),
                 max_rounds,
                 &only,
+                timeout,
             )?;
-            let apply = args.iter().any(|a| a == "--apply");
+            // write nothing unless `fixed`: a stuck or partial run is reported, never applied, so
+            // `--apply` never leaves the plan in a half-moved state a person has to notice and
+            // undo by hand.
+            let apply = args.iter().any(|a| a == "--apply") && report.fixed;
             if apply && !report.moves.is_empty() {
                 let was = prev_lock();
                 std::fs::write(&plan, &report.plan)?;
@@ -2042,6 +2040,7 @@ fn main() -> Result<()> {
                         "slice": c.slice, "ok": c.ok, "cached": c.cached,
                     })).collect::<Vec<_>>(),
                     "stuck": report.stuck,
+                    "ran_no_checks": report.ran_no_checks,
                     "tried": report.tried.iter().map(|(m, why)| json!({
                         "selector": m.selector, "to": m.to, "why_not": why,
                     })).collect::<Vec<_>>(),
@@ -2057,7 +2056,11 @@ fn main() -> Result<()> {
                         );
                     }
                 }
-                if report.moves.is_empty() {
+                if report.ran_no_checks {
+                    println!(
+                        "nothing to check: the plan has no [meta] check or slice check, or --only matched none that do"
+                    );
+                } else if report.moves.is_empty() {
                     if report.fixed {
                         println!("every slice's check passes; nothing to move");
                     } else if let Some(s) = &report.stuck {
@@ -2081,7 +2084,7 @@ fn main() -> Result<()> {
                         println!("after {} move(s), still stuck on {s}:", report.moves.len());
                     }
                 }
-                if !report.fixed {
+                if !report.fixed && !report.ran_no_checks {
                     println!("{}", report.log);
                     for (m, why) in &report.tried {
                         println!(
@@ -2090,6 +2093,26 @@ fn main() -> Result<()> {
                         );
                     }
                 }
+            }
+            // non-zero whenever `fixed` is false: stuck (a move was needed and none verified) and
+            // "nothing was checked" (no [meta]/slice check, or --only matched none) both mean this
+            // run settled nothing, and a caller (CI, a script) must be able to tell that from the
+            // exit code alone, not by parsing "every slice's check passes" out of stdout.
+            if !report.fixed {
+                if report.ran_no_checks {
+                    bail!(
+                        "cake fix: nothing was checked (no [meta] check or slice check in the plan, or --only matched none that do)"
+                    );
+                }
+                bail!(
+                    "cake fix: stuck after {} move(s){}",
+                    report.moves.len(),
+                    report
+                        .stuck
+                        .as_deref()
+                        .map(|s| format!(" on {s}"))
+                        .unwrap_or_default()
+                );
             }
         }
         Some("serve") if args.get(1).map(String::as_str) == Some("pr") => {

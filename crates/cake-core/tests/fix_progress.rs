@@ -99,7 +99,18 @@ take = [\"install.txt\", \".fakeleaks.toml\"]
 take = []
 ";
     Cut::parse(plan).expect("plan parses");
-    let report = fix(p, "main", "wip", plan, None, None, 10, &[]).expect("fix runs");
+    let report = fix(
+        p,
+        "main",
+        "wip",
+        plan,
+        None,
+        None,
+        10,
+        &[],
+        cake_core::check::DEFAULT_TIMEOUT,
+    )
+    .expect("fix runs");
     assert!(
         report.fixed,
         "stuck on {:?}, log: {}",

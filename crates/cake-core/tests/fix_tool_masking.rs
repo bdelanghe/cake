@@ -92,7 +92,18 @@ take = [\"install.txt\"]
 take = []
 ";
     Cut::parse(plan).expect("plan parses");
-    let report = fix(p, "main", "wip", plan, None, None, 10, &[]).expect("fix runs");
+    let report = fix(
+        p,
+        "main",
+        "wip",
+        plan,
+        None,
+        None,
+        10,
+        &[],
+        cake_core::check::DEFAULT_TIMEOUT,
+    )
+    .expect("fix runs");
     assert!(
         report.fixed,
         "expected every slice to pass after fix; stuck on {:?}, log: {}",
@@ -103,7 +114,18 @@ take = []
     assert_eq!(report.moves[0].to, "s2");
 
     // the fixed plan: tests/check.rs now owned by s2, and both slices pass for real
-    let final_report = fix(p, "main", "wip", &report.plan, None, None, 1, &[]).unwrap();
+    let final_report = fix(
+        p,
+        "main",
+        "wip",
+        &report.plan,
+        None,
+        None,
+        1,
+        &[],
+        cake_core::check::DEFAULT_TIMEOUT,
+    )
+    .unwrap();
     assert!(final_report.fixed);
     assert_eq!(
         final_report.moves.len(),

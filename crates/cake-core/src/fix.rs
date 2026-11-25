@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -71,6 +72,11 @@ pub struct Report {
     /// iced", "does not build", "no progress: first failure <slice>", or "no progress: destination
     /// <slice> fails its own check after the move". Empty when `fixed`.
     pub tried: Vec<(Move, String)>,
+    /// true when the round this report comes from ran no check at all: the plan declares no
+    /// `[meta] check` and no slice overrides one, or `--only` matched no slice that has one.
+    /// `fixed` is never true alongside this — there is nothing it could mean for every check to
+    /// pass when none ran.
+    pub ran_no_checks: bool,
 }
 
 /// `fix` never pushes or points a branch; its baked commits only need a name to exist.
@@ -365,6 +371,7 @@ type Failure = Option<(String, String)>;
 /// rest are reported as `ok: None`, exactly like a slice with no check) — for a plan with many
 /// slices, so a targeted run only pays for the ones in question. Stops at (and returns) the first
 /// failure; `None` when every slice checked passed.
+#[allow(clippy::too_many_arguments)]
 fn run_all(
     repo: &Path,
     cut: &Cut,
@@ -372,6 +379,7 @@ fn run_all(
     hidden: &BTreeMap<String, Vec<String>>,
     cache_dir: Option<&Path>,
     only: &[String],
+    timeout: Duration,
 ) -> Result<(Vec<SliceCheck>, Failure)> {
     let mut checks = vec![];
     let mut failing = None;
@@ -397,7 +405,7 @@ fn run_all(
         };
         let empty = vec![];
         let hidden = hidden.get(&s.id).unwrap_or(&empty);
-        let outcome = check::run(repo, b, cmd, hidden, cache_dir)?;
+        let outcome = check::run(repo, b, cmd, hidden, cache_dir, timeout)?;
         checks.push(SliceCheck {
             slice: s.id.clone(),
             ok: Some(outcome.ok),
@@ -431,9 +439,17 @@ pub fn fix(
     cache_dir: Option<&Path>,
     max_rounds: usize,
     only: &[String],
+    timeout: Duration,
 ) -> Result<Report> {
     let mut plan_text = plan_text.to_string();
     let mut cut = Cut::parse(&plan_text)?;
+    // fail closed, up front, rather than silently running nothing: a typo'd `--only` id would
+    // otherwise check zero slices and (before this existed) still report "fixed".
+    for id in only {
+        if !cut.slices.iter().any(|s| &s.id == id) {
+            anyhow::bail!("--only names a slice that is not in the plan: {id}");
+        }
+    }
     let mut moves: Vec<Move> = vec![];
     let mut last_checks = vec![];
     let mut last_fail: Option<(String, String)> = None;
@@ -456,7 +472,8 @@ pub fn fix(
         let owner_of = owner_of_vec(&units, &owned);
         let hidden = hidden_map(&cut, &units, &owner_of);
 
-        let (checks, failing) = run_all(repo, &cut, &baked, &hidden, cache_dir, only)?;
+        let (checks, failing) = run_all(repo, &cut, &baked, &hidden, cache_dir, only, timeout)?;
+        let any_checked = checks.iter().any(|c| c.ok.is_some());
         last_checks = checks;
         last_fail = failing.clone();
         let Some((failing_id, log)) = failing else {
@@ -464,10 +481,17 @@ pub fn fix(
                 plan: plan_text,
                 moves,
                 checks: last_checks,
-                fixed: true,
+                // nothing failed, but "fixed" claims every check passed — a claim that needs at
+                // least one check to have actually run; see `ran_no_checks`'s doc.
+                fixed: any_checked,
                 stuck: None,
-                log: String::new(),
+                log: if any_checked {
+                    String::new()
+                } else {
+                    "nothing to check: the plan has no [meta] check or slice check, or --only matched none that do".to_string()
+                },
                 tried: vec![],
+                ran_no_checks: !any_checked,
             });
         };
         if cut.by_commit() {
@@ -479,6 +503,7 @@ pub fn fix(
                 stuck: Some(failing_id),
                 log,
                 tried: vec![],
+                ran_no_checks: false,
             });
         }
 
@@ -530,6 +555,7 @@ pub fn fix(
                 &cut,
                 &failing_id,
                 only,
+                timeout,
                 std::slice::from_ref(cand),
             ) {
                 Ok((Some(new_plan), _)) => {
@@ -563,6 +589,7 @@ pub fn fix(
                     &cut,
                     &failing_id,
                     only,
+                    timeout,
                     group,
                 ) {
                     Ok((Some(new_plan), _)) => {
@@ -576,6 +603,7 @@ pub fn fix(
                             &cut,
                             &failing_id,
                             only,
+                            timeout,
                             group,
                             new_plan,
                         )?);
@@ -605,6 +633,7 @@ pub fn fix(
                 &cut,
                 &failing_id,
                 only,
+                timeout,
                 &candidates,
             ) {
                 Ok((Some(new_plan), _)) => {
@@ -618,6 +647,7 @@ pub fn fix(
                         &cut,
                         &failing_id,
                         only,
+                        timeout,
                         &candidates,
                         new_plan,
                     )?);
@@ -641,6 +671,7 @@ pub fn fix(
                 stuck: Some(failing_id),
                 log,
                 tried,
+                ran_no_checks: false,
             });
         };
         plan_text = new_plan;
@@ -656,6 +687,7 @@ pub fn fix(
         stuck: last_fail.as_ref().map(|(s, _)| s.clone()),
         log: last_fail.map(|(_, l)| l).unwrap_or_default(),
         tried: vec![],
+        ran_no_checks: false,
     })
 }
 
@@ -683,6 +715,7 @@ fn minimize_batch(
     cut: &Cut,
     failing_id: &str,
     only: &[String],
+    timeout: Duration,
     batch: &[Move],
     verified_plan: String,
 ) -> Result<(String, Vec<Move>)> {
@@ -693,7 +726,7 @@ fn minimize_batch(
         let mut without = current.clone();
         without.remove(i);
         match verify_batch(
-            repo, base, wip, plan_text, gate, cache_dir, cut, failing_id, only, &without,
+            repo, base, wip, plan_text, gate, cache_dir, cut, failing_id, only, timeout, &without,
         )? {
             (Some(new_plan), _) => {
                 current = without;
@@ -725,6 +758,7 @@ fn verify_batch(
     cut: &Cut,
     failing_id: &str,
     only: &[String],
+    timeout: Duration,
     batch: &[Move],
 ) -> Result<(Option<String>, String)> {
     let mut new_plan = plan_text.to_string();
@@ -743,7 +777,7 @@ fn verify_batch(
     let (units, owned) = resolve_units(repo, base, wip, &new_cut)?;
     let owner_of = owner_of_vec(&units, &owned);
     let hidden = hidden_map(&new_cut, &units, &owner_of);
-    let (_checks, failing) = run_all(repo, &new_cut, &baked, &hidden, cache_dir, only)?;
+    let (_checks, failing) = run_all(repo, &new_cut, &baked, &hidden, cache_dir, only, timeout)?;
     let failing_pos = cut.slices.iter().position(|s| s.id == failing_id);
     let progress = match &failing {
         None => true,
@@ -765,9 +799,11 @@ fn verify_batch(
     // slice alike (a genuinely broken test, not a placement problem) can look like "progress"
     // forever, one slice at a time: moving the hunk never fixes it, it just arrives WITH it. Each
     // destination's own check (cached, so this is free when `run_all` already reached it) must
-    // pass on its own, not merely sit later than where the search started.
-    let mut destinations: BTreeSet<&str> = batch.iter().map(|m| m.to.as_str()).collect();
-    destinations.retain(|to| only.is_empty() || only.contains(&to.to_string()));
+    // pass on its own, not merely sit later than where the search started. This runs regardless
+    // of `--only`: `--only` narrows which slice `fix` is searching a fix FOR, never which
+    // destination's check a verified move is allowed to skip — a move this blind to its own
+    // destination could be reported as "fixed" while silently landing broken code there.
+    let destinations: BTreeSet<&str> = batch.iter().map(|m| m.to.as_str()).collect();
     for to in destinations {
         let Some(b) = baked.iter().find(|b| b.slice == to) else {
             continue;
@@ -777,7 +813,7 @@ fn verify_batch(
         };
         let empty = vec![];
         let h = hidden.get(to).unwrap_or(&empty);
-        let outcome = check::run(repo, b, cmd, h, cache_dir)?;
+        let outcome = check::run(repo, b, cmd, h, cache_dir, timeout)?;
         if !outcome.ok {
             // this says only what cake knows: `to`'s own check fails now. It may be the SAME
             // fault arriving with the hunk, or something else entirely (on the real toolpath
