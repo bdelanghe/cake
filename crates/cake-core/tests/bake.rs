@@ -528,3 +528,87 @@ fn slices_that_are_commits_bake_to_exactly_those_trees_in_order() {
         "{e:?}"
     );
 }
+
+/// The members array of empathic/clax's root Cargo.toml (2026-11-24), comments and all.
+const CLAX_ROOT: &str = "[workspace]
+members = [
+    \"crates/clax-bot\",
+    # Patched copies of third-party crates, under names of their own
+    # (docs/bazel.md, section Patched third-party crates).
+    \"third_party/clax-rquickjs-sys\",
+    \"third_party/clax-rquickjs-core\",
+    \"crates/clax-embed\",
+    \"crates/clax-fleet\",
+    # The Cloudflare Worker and its SQLite VFS. The Worker ships only for
+    # wasm32-unknown-unknown; natively it builds for its tests and clippy.
+    \"crates/clax-worker\",
+    \"crates/clax-worker/vfs\",
+]
+resolver = \"2\"
+";
+
+const CLAX_MEMBERS: [&str; 7] = [
+    "crates/clax-bot",
+    "third_party/clax-rquickjs-sys",
+    "third_party/clax-rquickjs-core",
+    "crates/clax-embed",
+    "crates/clax-fleet",
+    "crates/clax-worker",
+    "crates/clax-worker/vfs",
+];
+
+fn tree_with(members: &[&str]) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    for m in members {
+        let dir = d.path().join(m);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "").unwrap();
+    }
+    d
+}
+
+#[test]
+fn comment_lines_in_the_members_array_are_never_dropped_when_every_member_is_present() {
+    let d = tree_with(&CLAX_MEMBERS);
+    let (toml, dropped) = cake_core::cargo::prune_members(CLAX_ROOT, d.path());
+    assert!(dropped.is_empty(), "{dropped:?}");
+    assert_eq!(toml, CLAX_ROOT, "the file is byte-identical");
+}
+
+#[test]
+fn only_the_missing_member_goes_and_every_comment_stays() {
+    let present: Vec<&str> = CLAX_MEMBERS
+        .iter()
+        .copied()
+        .filter(|m| *m != "crates/clax-worker/vfs")
+        .collect();
+    let d = tree_with(&present);
+    let (toml, dropped) = cake_core::cargo::prune_members(CLAX_ROOT, d.path());
+    assert_eq!(dropped, ["crates/clax-worker/vfs"]);
+    assert_eq!(toml, CLAX_ROOT.replace("    \"crates/clax-worker/vfs\",\n", ""));
+    assert!(toml.parse::<toml::Table>().is_ok(), "{toml}");
+}
+
+#[test]
+fn a_member_with_a_trailing_comment_is_kept_when_present_and_dropped_by_name_when_not() {
+    let src = "[workspace]\nmembers = [\n    \"crates/a\", # why a\n    \"crates/b\", # why b\n    \"crates/c\"\n]\n";
+    let d = tree_with(&["crates/a", "crates/c"]);
+    let (toml, dropped) = cake_core::cargo::prune_members(src, d.path());
+    assert_eq!(dropped, ["crates/b"]);
+    assert_eq!(
+        toml,
+        "[workspace]\nmembers = [\n    \"crates/a\", # why a\n    \"crates/c\"\n]\n"
+    );
+}
+
+#[test]
+fn blank_lines_and_glob_members_are_kept() {
+    let src = "[workspace]\nmembers = [\n    \"crates/*\",\n\n    # note\n    \"crates/gone\",\n]\n";
+    let d = tree_with(&["crates/a"]);
+    let (toml, dropped) = cake_core::cargo::prune_members(src, d.path());
+    assert_eq!(dropped, ["crates/gone"]);
+    assert_eq!(
+        toml,
+        "[workspace]\nmembers = [\n    \"crates/*\",\n\n    # note\n]\n"
+    );
+}

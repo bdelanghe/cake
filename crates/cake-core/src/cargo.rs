@@ -69,7 +69,8 @@ fn run_gate(src: &Path, g: &str) -> Result<()> {
 
 /// `toml` with the `members = [ ... ]` entries whose `<dir>/Cargo.toml` is missing under `root`
 /// taken out; the dropped entries. Only the one-entry-per-line form is edited; any other form is
-/// left as it is (and the load check decides).
+/// left as it is (and the load check decides). Comment and blank lines always stay, including a
+/// comment above a dropped entry; a dropped entry's own trailing `# comment` goes with it.
 pub fn prune_members(toml: &str, root: &Path) -> (String, Vec<String>) {
     let mut out = String::new();
     let mut dropped = vec![];
@@ -81,7 +82,9 @@ pub fn prune_members(toml: &str, root: &Path) -> (String, Vec<String>) {
         } else if inside && t.starts_with(']') {
             inside = false;
         } else if inside {
-            let entry = t.trim_end_matches(',').trim().trim_matches('"');
+            // a comment or blank line is not a member; a trailing `# why` is not part of one
+            let entry = t.split('#').next().unwrap_or("");
+            let entry = entry.trim().trim_end_matches(',').trim().trim_matches('"');
             if !entry.is_empty()
                 && !entry.contains('*')
                 && !root.join(entry).join("Cargo.toml").is_file()
