@@ -262,6 +262,11 @@ fn url_owner(u: &str) -> Option<String> {
                 Some((_, r)) => r.split_once('/')?,
                 None => u.split_once(':')?,
             };
+            // `?`, `#` or `\` before the first `/` ends the authority for a real URL parser
+            // (`https://evil.example?@github.com/...` is host evil.example), so refuse it
+            if host.contains(['?', '#', '\\']) {
+                return None;
+            }
             let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
             if host != "github.com" {
                 return None;
@@ -1020,6 +1025,9 @@ mod tests {
             ("https://github.com.evil.example/empathic/clax", None),
             ("https://notgithub.com/empathic/clax", None),
             ("git@evil.example:github.com:empathic/clax", None),
+            // the authority ends at `?` or `#`: userinfo after it is not a host
+            ("https://evil.example?@github.com/empathic/clax", None),
+            ("https://evil.example#@github.com/empathic/clax", None),
             ("https://github.com/empathic", None),
         ] {
             assert_eq!(url_owner(u).as_deref(), want, "{u}");
