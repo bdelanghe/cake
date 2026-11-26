@@ -225,7 +225,9 @@ fn carry_out(cake: &str, t: &Target, o: &Order) -> Result<String> {
             o.slice
         );
     }
-    // 2. the slice's branch, baked from the pinned wip, pushed (pr/* only)
+    // 2. the slice's branch, baked from the pinned wip, pushed (pr/* only), with a lease on what
+    // the branch was before the bake
+    let leases = crate::watch::slice_heads(&t.clone)?;
     let baked: Value =
         serde_json::from_str(&run(&t.clone, cake, &args(&common(&["bake", "--apply"])))?)?;
     let b = baked["branches"]
@@ -236,12 +238,7 @@ fn carry_out(cake: &str, t: &Target, o: &Order) -> Result<String> {
     if !branch.starts_with("pr/") && !branch.starts_with("stack/") && !branch.starts_with("cake/") {
         bail!("{branch}: not a slice branch (pr/*, stack/*, cake/*); not pushed");
     }
-    let there = run(
-        &t.clone,
-        "git",
-        &["ls-remote", "origin", &format!("refs/heads/{branch}")],
-    )?;
-    let lease = there.split_whitespace().next().unwrap_or("");
+    let lease = leases.get(branch).map(String::as_str).unwrap_or("");
     run(
         &t.clone,
         "git",
