@@ -99,6 +99,25 @@ pub fn approval(chitin: &str, state: &Path, id: &str, signers: &[&str]) -> Resul
     })
 }
 
+/// The void list at `path`. The list is what takes an approval back, so one that cannot be read
+/// voids nothing it should: it is an error (no approval is taken), never an empty list. That is a
+/// file that is there but unreadable (permissions, a directory, not UTF-8), and a missing file
+/// when the path was `named` (`CAKE_VOID_APPROVALS`: a mistyped path must not pass for "nothing
+/// is void"). Only the default path may be absent: no list was ever written.
+pub fn void_list(path: &str, named: bool) -> Result<String> {
+    match std::fs::read(path) {
+        Ok(b) => String::from_utf8(b).map_err(|_| {
+            anyhow::anyhow!(
+                "the void list {path} is not UTF-8, so it cannot be checked; no approval is taken until it reads"
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !named => Ok(String::new()),
+        Err(e) => bail!(
+            "the void list {path} cannot be read ({e}), so it cannot be checked; no approval is taken until it reads"
+        ),
+    }
+}
+
 /// Refuse `id` when a line of the void list `void` (read from `path`; one id prefix of ≥8 per
 /// line, `#` comments) names it, either way round: a prefix given on the command line or a full id.
 pub fn not_void(void: &str, path: &str, id: &str) -> Result<()> {
@@ -317,6 +336,24 @@ mod tests {
         // its socket tier (any local process using the name) never counts
         let (d, chitin) = world_from("claude-break-glass", "Approved", "socket");
         assert!(approval(&chitin, d.path(), "257512d8", &["claude-break-glass"]).is_err());
+    }
+
+    #[test]
+    fn a_void_list_that_cannot_be_read_is_an_error_never_an_empty_list() {
+        let d = tempfile::tempdir().unwrap();
+        let p = |n: &str| d.path().join(n).to_string_lossy().to_string();
+        // only the default path may be absent
+        assert_eq!(void_list(&p("absent"), false).unwrap(), "");
+        assert!(void_list(&p("absent"), true).is_err());
+        std::fs::write(p("list"), "dbf8e721  # by mistake\n").unwrap();
+        assert!(void_list(&p("list"), true).unwrap().contains("dbf8e721"));
+        // one byte that is not UTF-8 (a pasted Latin-1 character) must not empty the list
+        std::fs::write(p("latin1"), b"dbf8e721  # approuv\xe9 par erreur\n").unwrap();
+        for named in [true, false] {
+            let e = void_list(&p("latin1"), named).unwrap_err();
+            assert!(format!("{e:#}").contains("not UTF-8"), "{e:#}");
+            assert!(void_list(&d.path().to_string_lossy(), named).is_err(), "a directory");
+        }
     }
 
     #[test]

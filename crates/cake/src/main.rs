@@ -253,19 +253,21 @@ fn why_sentence(prose: &str) -> Option<String> {
 /// The approval `id`, refused when it is in the void list (`CAKE_VOID_APPROVALS`, default
 /// `~/.lobby/ops/cake-home/VOID_APPROVALS`: one id prefix per line, `#` comments) before and after
 /// it resolves: an approval given by mistake or superseded lands nothing, though its signature verifies.
+/// A list that cannot be read refuses every approval (`accept::void_list`).
 fn approval(
     chitin: &str,
     state: &std::path::Path,
     id: &str,
     signers: &[&str],
 ) -> Result<accept::Approval> {
-    let path = std::env::var("CAKE_VOID_APPROVALS").unwrap_or_else(|_| {
+    let named = std::env::var("CAKE_VOID_APPROVALS").ok();
+    let path = named.clone().unwrap_or_else(|| {
         format!(
             "{}/.lobby/ops/cake-home/VOID_APPROVALS",
             std::env::var("HOME").unwrap_or_default()
         )
     });
-    let void = std::fs::read_to_string(&path).unwrap_or_default();
+    let void = accept::void_list(&path, named.is_some())?;
     accept::not_void(&void, &path, id)?;
     let ap = accept::approval(chitin, state, id, signers)?;
     accept::not_void(&void, &path, &ap.msg_id)?;
