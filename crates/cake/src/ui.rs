@@ -1,8 +1,9 @@
 //! `cake serve ui`: a read-mostly HTTP server so a plan can be read, and commented on with the
 //! Clax extension, in a browser (tailnet, Caddy). GET only: there are no write endpoints, writes
 //! stay cake verbs behind signing. It makes no GitHub calls: drift is computed against the last
-//! snapshot of what GitHub holds, `<state>/<repo with / as _>.pulls.json` (GET .../pulls?state=open)
-//! and `.stacks.json` (GET .../stacks), exactly the files `serve pr --update --open/--stacks` reads.
+//! snapshot of what GitHub holds, `github.pulls.json` (GET .../pulls?state=open) and
+//! `github.stacks.json` (GET .../stacks) beside each plan, as `cake fetch --out --stacks` writes
+//! them: exactly the files `serve pr --update --open/--stacks` reads.
 //!
 //! Pages: `/` targets; `/t/N` its stacks and slices; `/t/N/s/ID` one slice (hunks, the derived PR
 //! body as `serve pr` would send it, drift); `/t/N/fridge`; `/t/N/pins`.

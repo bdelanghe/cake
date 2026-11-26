@@ -4,10 +4,11 @@
 //!
 //!     cake serve <owner/repo> <slice> plan <sha256>
 //!
-//! naming one slice and the sha256 of the dry-run plan he approved (`cake serve pr --dry-run`
-//! prints it). For that slice only, and only for a repo in the targets file, it bakes the slice's
-//! branch from the pinned wip, pushes it (`pr/*`, through the repo's pre-push hook), serves it
-//! with `--expect-plan` (so a changed plan is refused, nothing sent) and replies to bobby with the
+//! naming one slice and that slice's plan sha256 (the dry run `serve pr --update --github gh
+//! --only <slice>` prints it; `cake signed-orders` lists the lines). For that slice only, and only
+//! for a repo in the targets file, it bakes the slice's branch from the pinned wip, pushes it
+//! (`pr/*`, `stack/*` or `cake/*`, through the repo's pre-push hook), serves it
+//! with `--expect-plan` (so a changed plan is refused, nothing sent) and replies to the sender with the
 //! PR link. Every message is answered once and acked; processed ids are kept in the state dir.
 //!
 //! A top-level `senders = [...]` in the targets file widens who may order (default `["bobby"]`):
