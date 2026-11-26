@@ -77,6 +77,38 @@ fn a_diff_is_split_into_hunks_with_ids() {
     assert!(parse("").is_empty());
 }
 
+/// The units (paths, ids, hunks, order) are the same whatever the user's diff config says: a
+/// laptop with diff.noprefix or diff.orderFile and CI cut the same cake.
+#[test]
+fn units_do_not_depend_on_the_users_diff_config() {
+    let d = repo();
+    let p = d.path();
+    // a rename too, so rename detection shows
+    git(p, &["mv", "a.txt", "moved.txt"]);
+    git(p, &["commit", "-qm", "rename"]);
+    let key = |us: Vec<cake_core::diff::Unit>| -> Vec<(String, String, String, bool)> {
+        us.into_iter()
+            .map(|u| (u.path, u.id, u.body, u.whole_file))
+            .collect()
+    };
+    let plain = key(units(p, "main", "wip").unwrap());
+    assert!(plain.iter().all(|(path, ..)| !path.is_empty()), "{plain:?}");
+    std::fs::write(p.join(".order"), "shared.txt\nnew.txt\n").unwrap();
+    for (k, v) in [
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.algorithm", "patience"),
+        ("diff.renames", "false"),
+        ("diff.orderFile", ".order"),
+        ("diff.indentHeuristic", "false"),
+        ("diff.interHunkContext", "10"),
+        ("diff.relative", "true"),
+    ] {
+        git(p, &["config", k, v]);
+    }
+    assert_eq!(key(units(p, "main", "wip").unwrap()), plain);
+}
+
 #[test]
 fn globs() {
     assert!(glob("crates/*/src/lib.rs", "crates/x/src/lib.rs"));
