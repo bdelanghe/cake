@@ -26,6 +26,83 @@ pub fn hunk_id(changed_lines: &[&str]) -> String {
     hex[..12].to_string()
 }
 
+/// The path in a `diff --git a/P b/P` line (after `diff --git `). Git C-quotes a name with a
+/// special byte (`"a/caf\303\251"`), and an unquoted name may hold ` b/` itself (`a b/c.txt`),
+/// so the line is not split at the last ` b/`: without a rename both names are the same path,
+/// and the line is cut where its two halves agree.
+fn header_path(rest: &str) -> String {
+    if rest.starts_with('"') {
+        let Some((_, r)) = unquote(rest) else {
+            return String::new();
+        };
+        let b = r.strip_prefix(' ').unwrap_or(r);
+        let b = unquote(b).map(|(b, _)| b).unwrap_or_else(|| b.to_string());
+        return b.strip_prefix("b/").map(String::from).unwrap_or(b);
+    }
+    // a/P b/P: P is (len - 5) / 2 bytes
+    if rest.len() >= 5 && (rest.len() - 5).is_multiple_of(2) {
+        let n = (rest.len() - 5) / 2;
+        if let (Some("a/"), Some(a), Some(" b/"), Some(b)) = (
+            rest.get(..2),
+            rest.get(2..2 + n),
+            rest.get(2 + n..5 + n),
+            rest.get(5 + n..),
+        ) && a == b
+        {
+            return a.to_string();
+        }
+    }
+    // a rename (the names differ): a guess here; `rename to` in the header then has the new name
+    rest.rsplit_once(" b/")
+        .map(|(_, p)| p.to_string())
+        .unwrap_or_default()
+}
+
+/// A C-quoted name at the start of `s` (`"..."`, with `\\`, `\"`, `\t`, `\n`, ... and octal
+/// bytes), decoded, and the rest of `s`; `None` when `s` does not start with a quote.
+fn unquote(s: &str) -> Option<(String, &str)> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out: Vec<u8> = vec![];
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'"' => return Some((String::from_utf8_lossy(&out).into_owned(), &s[i + 1..])),
+            b'\\' if i + 1 < b.len() => {
+                let c = b[i + 1];
+                i += 2;
+                match c {
+                    b'0'..=b'7' => {
+                        let mut v = u32::from(c - b'0');
+                        for _ in 0..2 {
+                            if let Some(d @ b'0'..=b'7') = b.get(i) {
+                                v = v * 8 + u32::from(d - b'0');
+                                i += 1;
+                            }
+                        }
+                        out.push(v as u8);
+                    }
+                    b'a' => out.push(7),
+                    b'b' => out.push(8),
+                    b't' => out.push(b'\t'),
+                    b'n' => out.push(b'\n'),
+                    b'v' => out.push(11),
+                    b'f' => out.push(12),
+                    b'r' => out.push(b'\r'),
+                    other => out.push(other),
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
 /// Parse `git diff -U0` output into units, in file order.
 pub fn parse(diff: &str) -> Vec<Unit> {
     let mut units: Vec<Unit> = Vec::new();
@@ -90,10 +167,7 @@ pub fn parse(diff: &str) -> Vec<Unit> {
             flush_hunk(&mut cur, &mut file_units, &header, &path);
             flush_file(&mut units, &mut file_units, &header, &path);
             header = format!("{line}\n");
-            path = rest
-                .rsplit_once(" b/")
-                .map(|(_, p)| p.to_string())
-                .unwrap_or_default();
+            path = header_path(rest);
             in_header = true;
             file_units = Vec::new();
         } else if line.starts_with("@@") {
@@ -101,6 +175,10 @@ pub fn parse(diff: &str) -> Vec<Unit> {
             in_header = false;
             cur = Some((line.to_string(), Vec::new()));
         } else if in_header {
+            // a rename's new name is the path (its `diff --git` line has two different names)
+            if let Some(p) = line.strip_prefix("rename to ") {
+                path = unquote(p).map(|(p, _)| p).unwrap_or_else(|| p.to_string());
+            }
             header.push_str(line);
             header.push('\n');
         } else if let Some((_, lines)) = cur.as_mut() {
