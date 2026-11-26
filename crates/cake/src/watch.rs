@@ -7,12 +7,14 @@
 //!    to draft) until it is pinned again;
 //! 4. `cake bake --apply`, gated by the plan's `[meta] gate` when it has one: a slice that does
 //!    not build is reported, nothing is sent;
-//! 5. each slice branch (stack/*, pr/*, cake/* only) is pushed with a lease on what was there;
+//! 5. each slice branch (stack/*, pr/*, cake/* only) is pushed with a lease on what was there
+//!    when the pass began (read before the bake, so a push made while it builds is not overwritten);
 //! 6. `cake serve pr --update` through gh; the head is recorded as served.
 //!
 //! With `--land` it then runs `cake land --apply`, which lands only pinned, ready, green slices.
 //! Never for empathic/*. A run is one pass: launchd (or the lander) starts it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -62,6 +64,29 @@ fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// The slice branches (stack/*, pr/*, cake/*) on `origin` and their heads, read once before the
+/// pass bakes: the lease each push holds. Read at push time, a lease covers nothing.
+pub(crate) fn slice_heads(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let out = run(
+        dir,
+        "git",
+        &[
+            "ls-remote",
+            "origin",
+            "refs/heads/stack/*",
+            "refs/heads/pr/*",
+            "refs/heads/cake/*",
+        ],
+    )?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let (sha, r) = l.split_once('\t')?;
+            Some((r.strip_prefix("refs/heads/")?.to_string(), sha.to_string()))
+        })
+        .collect())
 }
 
 fn served_file(state: &Path, w: &Wip) -> PathBuf {
@@ -147,6 +172,8 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         let a: Vec<&str> = v.iter().map(String::as_str).collect();
         run(c, cake, &a)
     };
+    // the lease for step 5: what the slice branches are before anything is baked
+    let leases = slice_heads(c)?;
     // 1. what landed leaves the plan (only once the wip is rebased)
     if std::path::Path::new(&lock).is_file() {
         call(with(&[
@@ -186,7 +213,7 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         Ok(j) => serde_json::from_str(&j)?,
         Err(e) => return Ok(outcome(&head, "not-built", format!("{e:#}"))),
     };
-    // 5. push each slice branch, with a lease on what is there
+    // 5. push each slice branch, with a lease on what was there when the pass began
     for b in baked["branches"].as_array().into_iter().flatten() {
         let branch = b["branch"].as_str().unwrap_or("");
         if !["stack/", "pr/", "cake/"]
@@ -195,12 +222,8 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         {
             bail!("{branch}: not a slice branch (stack/*, pr/*, cake/*); nothing pushed");
         }
-        let there = run(
-            c,
-            "git",
-            &["ls-remote", "origin", &format!("refs/heads/{branch}")],
-        )?;
-        let lease = there.split_whitespace().next().unwrap_or("");
+        // absent then: the push must not find one now
+        let lease = leases.get(branch).map(String::as_str).unwrap_or("");
         run(
             c,
             "git",

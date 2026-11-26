@@ -182,3 +182,29 @@ fn no_plan_and_empathic_are_reported_and_send_nothing() {
     assert!(git(&w.origin, &["for-each-ref", "refs/heads/stack"]).is_empty());
     assert!(!calls(&w).contains("-X POST"));
 }
+
+#[test]
+fn a_push_to_a_slice_branch_while_the_pass_bakes_is_not_overwritten() {
+    let w = world();
+    // someone pushes stack/1-one while the pass is building: the gate stands in for that window
+    let theirs = git(&w.origin, &["rev-parse", "main"]);
+    let t = targets(&w, "o/r", true);
+    let plan = w.root.join("cake-x/plan.toml");
+    let gate = format!(
+        "gate = \"git --git-dir='{}' update-ref refs/heads/stack/1-one {theirs}\"\n",
+        w.origin.display()
+    );
+    std::fs::write(
+        &plan,
+        PLAN.replacen("[meta]\n", &format!("[meta]\n{gate}"), 1),
+    )
+    .unwrap();
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["state"], "failed", "the lease refuses the push: {v}");
+    assert_eq!(
+        git(&w.origin, &["rev-parse", "stack/1-one"]),
+        theirs,
+        "their push is still there"
+    );
+    assert!(!calls(&w).contains("-X POST"), "{}", calls(&w));
+}
