@@ -21,6 +21,23 @@ use serde_json::Value;
 
 pub const ACCEPTABLE: &str = "ci-definition";
 
+/// Whether a ruling's text is the signed-commits ruling for `repo` (`owner/name`). The text must
+/// say `on <repo>` with the name ending there: a ruling `on bdelanghe/cake-shop` (or `.shop`,
+/// `_x`) does not cover `bdelanghe/cake`. A `.` that ends a sentence still ends the name.
+pub fn ruling_covers(text: &str, repo: &str) -> bool {
+    let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let needle = format!("on {repo}");
+    let names_repo = text.match_indices(&needle).any(|(i, _)| {
+        let mut after = text[i + needle.len()..].chars();
+        match after.next() {
+            None => true,
+            Some('.') => !after.next().is_some_and(|c| name_char(c) || c == '.'),
+            Some(c) => !name_char(c),
+        }
+    });
+    text.contains("bypass_rules") && names_repo && text.contains("required-signed-commits")
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Approval {
     pub msg_id: String,
@@ -326,5 +343,30 @@ mod tests {
         assert!(not_void(void, "V", "dbf8e721").is_err());
         assert!(not_void(void, "V", "2c0e49dd4d17").is_ok());
         assert!(not_void("", "V", "dbf8e721").is_ok());
+    }
+
+    #[test]
+    fn a_ruling_covers_only_the_repo_it_names() {
+        let t = |repo: &str| {
+            format!("ruling: bypass_rules on {repo} for required-signed-commits only")
+        };
+        assert!(ruling_covers(&t("bdelanghe/cake"), "bdelanghe/cake"));
+        assert!(ruling_covers(
+            "bypass_rules for required-signed-commits on bdelanghe/cake.",
+            "bdelanghe/cake"
+        ));
+        assert!(ruling_covers(
+            "bypass_rules for required-signed-commits on bdelanghe/cake, all green",
+            "bdelanghe/cake"
+        ));
+        // a ruling for a repo whose name starts with this one's covers nothing here
+        assert!(!ruling_covers(&t("bdelanghe/cake-shop"), "bdelanghe/cake"));
+        assert!(!ruling_covers(&t("bdelanghe/cake.shop"), "bdelanghe/cake"));
+        assert!(!ruling_covers(&t("bdelanghe/cake_x"), "bdelanghe/cake"));
+        // nor one missing a phrase
+        assert!(!ruling_covers(
+            "on bdelanghe/cake: required-signed-commits",
+            "bdelanghe/cake"
+        ));
     }
 }
