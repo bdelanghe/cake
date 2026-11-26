@@ -920,6 +920,9 @@ fn main() -> Result<()> {
                     "usage: cake land --github-repo owner/name --github gh|http://127.0.0.1:PORT [--apply]"
                 );
             }
+            // the gates below are on the repository GitHub will act on, which it names without
+            // regard to case: the owner is read once, here, and compared that way
+            let gh_owner = cake_gh::repo_owner(&gh_repo)?.to_string();
             let ws = cake_gh::wants(&cut)?;
             let Some((open, _)) = github_state(&args, &url, &gh_repo, &heads_of(&cut))? else {
                 bail!("cake land reads GitHub through --github");
@@ -1239,9 +1242,11 @@ fn main() -> Result<()> {
             }
             // empathic/*: cake merges nothing there but on Bobby's signed word naming exactly this
             // merge (`<repo>#<n>` and the head sha it lands), checked like --approval
-            if let (true, Some(req), true) =
-                (apply, &landing.request, gh_repo.starts_with("empathic/"))
-            {
+            if let (true, Some(req), true) = (
+                apply,
+                &landing.request,
+                gh_owner.eq_ignore_ascii_case("empathic"),
+            ) {
                 let id = arg(&args, "--merge-approval", "");
                 let n = req.path.rsplit('/').nth(1).unwrap_or("");
                 let head = req.body["sha"].as_str().unwrap_or("");

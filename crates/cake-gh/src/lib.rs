@@ -39,6 +39,23 @@ pub struct Request {
     pub slice: Option<String>,
 }
 
+/// The owner of `repo`, which must be exactly `owner/name` in the characters GitHub allows. GitHub
+/// matches an owner and a name without regard to case (`Empathic/Toolpath` is `empathic/toolpath`),
+/// so a gate on the owner compares the result with `eq_ignore_ascii_case`, never the string as given.
+pub fn repo_owner(repo: &str) -> Result<&str> {
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    match repo.split_once('/') {
+        Some((owner, name)) if ok(owner) && ok(name) && !name.ends_with(".git") => Ok(owner),
+        _ => bail!("{repo:?} is not a GitHub repository (`owner/name`)"),
+    }
+}
+
 /// The branch a slice's PR is opened from: the plan's `head_prefix` (default `cake/`), then its id.
 pub fn head_of(cut: &Cut, slice_id: &str) -> String {
     let Some((i, s)) = cut
