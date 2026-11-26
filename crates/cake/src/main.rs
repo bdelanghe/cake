@@ -1435,7 +1435,15 @@ fn main() -> Result<()> {
             let eaten = landed.len() == cut.slices.len();
             if !landed.is_empty() && rebased && !eaten {
                 // keep every remaining slice's branch: the new numbering must not rename it
-                let first = cake_core::sync::shrink(&text, &landed, &onto, &Default::default())?;
+                // a remote-tracking onto (`origin/main`): PRs on it go into the branch
+                let branch = remote_branch(&repo, &onto);
+                let first = cake_core::sync::shrink(
+                    &text,
+                    &landed,
+                    &onto,
+                    branch.as_deref(),
+                    &Default::default(),
+                )?;
                 let after = Cut::parse(&first)?;
                 let heads = cut
                     .slices
@@ -1444,7 +1452,13 @@ fn main() -> Result<()> {
                     .map(|s| (s.id.clone(), cake_gh::head_of(&cut, &s.id)))
                     .filter(|(id, h)| cake_gh::head_of(&after, id) != *h)
                     .collect();
-                new_plan = Some(cake_core::sync::shrink(&text, &landed, &onto, &heads)?);
+                new_plan = Some(cake_core::sync::shrink(
+                    &text,
+                    &landed,
+                    &onto,
+                    branch.as_deref(),
+                    &heads,
+                )?);
             }
             let apply = args.iter().any(|a| a == "--apply");
             let mut written = false;
