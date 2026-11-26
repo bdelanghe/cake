@@ -26,7 +26,10 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Self-hosted (2026-11-25: GitHub refuses hosted jobs on this account): the declared pool's PR runner
+    # (bdelanghe/home hosts/bd-ci-eval/runners.tsv, exe-cake-pr). It holds nothing, and this job needs nothing
+    # (contents: read, no secret), so PR and push runs share it.
+    runs-on: [ self-hosted, linux-x64, pr-untrusted ]
     timeout-minutes: 30
     steps:
       # actions/checkout v7.0.1; the whole history: the gate's base and wip are past commits
@@ -34,6 +37,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # The hosted image carried rustup; the runner's user gets its own (in its home, no sudo) on first use
+      - name: rustup
+        run: |
+          command -v rustup >/dev/null || [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ] || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       # Swatinem/rust-cache v2.9.3
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
