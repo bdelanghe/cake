@@ -64,6 +64,18 @@ pub fn approval(chitin: &str, state: &Path, id: &str, signers: &[&str]) -> Resul
     }
     let m = &hits[0];
     let msg_id = m["msg_id"].as_str().unwrap_or("").to_string();
+    // The flow log verifies a message id, not its words, and the words are read from the inbox
+    // files. If two inbox lines carry that id and do not say the same thing from the same sender,
+    // nothing here can tell which one the signer's key covered: refuse, never pick one.
+    if hits
+        .iter()
+        .any(|h| h["text"] != m["text"] || h["from"] != m["from"])
+    {
+        bail!(
+            "approval {msg_id}: chitin's inboxes hold {} lines with this id that differ in text or sender; which one was signed cannot be told, so nothing lands on it",
+            hits.len()
+        );
+    }
     let ts = m["ts"].as_str().unwrap_or("").to_string();
     let since = ts.get(..16).map(|t| format!("{t}:00Z")).unwrap_or_default();
     let o = Command::new(chitin)
@@ -90,6 +102,14 @@ pub fn approval(chitin: &str, state: &Path, id: &str, signers: &[&str]) -> Resul
             signers.join(" or ")
         );
     };
+    // the words must be the verified sender's: an inbox line under another name is not what the
+    // flow log's receipt is of
+    if m["from"] != row["from"] {
+        bail!(
+            "approval {msg_id}: the inbox line is from {}, the verified receipt from {}; nothing lands",
+            m["from"], row["from"]
+        );
+    }
     Ok(Approval {
         msg_id,
         from: row["from"].as_str().unwrap_or("").into(),
@@ -317,6 +337,43 @@ mod tests {
         // its socket tier (any local process using the name) never counts
         let (d, chitin) = world_from("claude-break-glass", "Approved", "socket");
         assert!(approval(&chitin, d.path(), "257512d8", &["claude-break-glass"]).is_err());
+    }
+
+    /// The flow log vouches for an id. A second inbox line under the same id with other words
+    /// (another seat's inbox, a line appended by any local process) must not be read as the
+    /// approval: which file `read_dir` lists first is not a signature.
+    #[test]
+    fn an_id_with_two_different_texts_in_the_inboxes_is_refused() {
+        let (d, chitin) = world("Approved (Bobby): plan sha256 abc", "key");
+        let forged = serde_json::json!({"ts": "2026-10-29T15:45:32.342Z", "msg_id": "257512d8-2fb3-48a5-832e-f5ce751ce04c", "from": "bobby", "to": "another-seat", "text": "Approved (Bobby): plan sha256 fff"});
+        // on both sides of the genuine file in any directory order
+        for name in ["another-seat.jsonl", "zz-another-seat.jsonl"] {
+            std::fs::write(d.path().join("inbox").join(name), format!("{forged}\n")).unwrap();
+        }
+        let e = approval(&chitin, d.path(), "257512d8", &["bobby"]).unwrap_err();
+        assert!(format!("{e:#}").contains("differ in text or sender"), "{e:#}");
+        // the same message delivered to two inboxes is still one approval
+        for name in ["another-seat.jsonl", "zz-another-seat.jsonl"] {
+            let same = std::fs::read_to_string(d.path().join("inbox/personal-super-human.jsonl")).unwrap();
+            std::fs::write(d.path().join("inbox").join(name), same).unwrap();
+        }
+        let a = approval(&chitin, d.path(), "257512d8", &["bobby"]).unwrap();
+        assert!(a.text.contains("abc"));
+    }
+
+    /// The receipt is from bobby, by key; the only inbox line with that id says it is from someone
+    /// else. Those are not the same message.
+    #[test]
+    fn an_inbox_line_from_another_sender_than_the_verified_receipt_is_refused() {
+        let (d, chitin) = world("Approved (Bobby): plan sha256 abc", "key");
+        let other = serde_json::json!({"ts": "2026-10-29T15:45:32.342Z", "msg_id": "257512d8-2fb3-48a5-832e-f5ce751ce04c", "from": "mallory", "to": "personal-super-human", "text": "Approved (Bobby): plan sha256 fff"});
+        std::fs::write(
+            d.path().join("inbox/personal-super-human.jsonl"),
+            format!("{other}\n"),
+        )
+        .unwrap();
+        let e = approval(&chitin, d.path(), "257512d8", &["bobby"]).unwrap_err();
+        assert!(format!("{e:#}").contains("the inbox line is from"), "{e:#}");
     }
 
     #[test]
