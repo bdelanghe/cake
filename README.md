@@ -23,7 +23,7 @@ cake ice                           # prove the cut lossless; writes cake.lock
 cake serve pr --github-repo you/repo --dry-run   # print the PRs it would open; sends nothing
 ```
 
-Real output, from running those on a two-slice plan of cake's own README change (flags `--plan`, `--lock`, `--base origin/main` added because it ran inside cake's checkout; hunk ids are specific to that diff):
+Real output, from running those on a two-slice plan of cake's own README change (flags `--plan`, `--lock`, `--base origin/main` added because it ran inside cake's checkout; hunk ids are specific to that diff). A PR goes into a branch, not `origin/main`: `cake plan --base origin/main` writes `trunk = "main"` beside it, and `serve pr` refuses a plan whose PR base is a remote-tracking ref:
 
 ```
 $ cake show
@@ -43,10 +43,10 @@ iced: 3 steps (slices + fridge); tree identical to HEAD; .demo/cake.lock matches
 
 $ cake serve pr --github-repo you/repo --dry-run
 POST /repos/you/repo/pulls
-  {"base":"origin/main", ... "head":"cake/pr/crates","title":"crates"}
+  {"base":"main", ... "head":"cake/pr/crates","title":"crates"}
 POST /repos/you/repo/pulls
-  {"base":"origin/main", ... "head":"cake/pr/root", ...}
-plan sha256: 0b2635a0b96b4310fe4227957f0c7ed7f162ba7b378239196c6689a5c657cab9
+  {"base":"main", ... "head":"cake/pr/root", ...}
+plan sha256: <64 hex digits: the sha256 of these requests>
 ```
 
 Break the cut and the gate says where. Drop the `README.md` slice from the plan and run `cake ice --check`:
