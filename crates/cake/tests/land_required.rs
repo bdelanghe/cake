@@ -78,6 +78,17 @@ fn world(required: &[&str]) -> World {
     )
     .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Running a script this thread just wrote fails with ETXTBSY while another test's fork still
+    // holds a copy of the write descriptor (it has not exec'd yet): wait that out, as accept.rs does
+    for _ in 0..200 {
+        match Command::new(&gh).output() {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => break,
+        }
+    }
+    let _ = std::fs::remove_file(&log);
     World {
         _d: d,
         dir,
