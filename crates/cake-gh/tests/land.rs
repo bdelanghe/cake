@@ -264,6 +264,78 @@ fn an_accepted_failure_lands_past_exactly_that_check_with_the_rules_bypassed() {
     assert!(l.request.is_none());
 }
 
+/// A head whose CI was turned off (a path filter, an `if:`) reports only skipped or neutral runs.
+/// Those do not fail it, and they do not prove it: it waits like a head with no runs at all.
+#[test]
+fn skipped_and_neutral_runs_alone_do_not_make_a_head_green() {
+    let c = chain(&["a"]);
+    let mut f = Fake::default();
+    f.run(&plan_pr(&c, "o/r").unwrap()).unwrap();
+    let prs = open(&mut f);
+    let sha = prs[0].head_sha.clone();
+    let ws = wants(&c).unwrap();
+    for runs in [
+        vec![("Proof", "completed", Some("skipped"))],
+        vec![
+            ("Proof", "completed", Some("skipped")),
+            ("lint", "completed", Some("neutral")),
+        ],
+    ] {
+        f.set_checks(&sha, &runs);
+        assert_eq!(checks(&mut f, &sha).unwrap(), Checks::None, "{runs:?}");
+        let l = plan_land(&ws, "o/r", &prs, "main", &|_| true, &mut |s| {
+            checks(&mut f, s)
+        })
+        .unwrap();
+        assert!(!l.steps[0].ready, "{:?}", l.steps);
+        assert!(l.steps[0].why.contains("no check succeeded"), "{:?}", l.steps);
+        assert!(l.request.is_none(), "{runs:?} must not land");
+    }
+    // one success beside them: green, as before
+    f.set_checks(
+        &sha,
+        &[
+            ("Proof", "completed", Some("skipped")),
+            ("test", "completed", Some("success")),
+        ],
+    );
+    assert_eq!(checks(&mut f, &sha).unwrap(), Checks::Green);
+}
+
+/// `--accept-failed` lands past one failed check when everything else is green. With nothing
+/// else, or everything else skipped, nothing proved the head: the bypass is not earned.
+#[test]
+fn an_accepted_failure_needs_another_check_that_succeeded() {
+    let c = chain(&["a"]);
+    let mut f = Fake::default();
+    f.run(&plan_pr(&c, "o/r").unwrap()).unwrap();
+    let prs = open(&mut f);
+    let sha = prs[0].head_sha.clone();
+    let ws = wants(&c).unwrap();
+    for runs in [
+        vec![("ci-definition", "completed", Some("failure"))],
+        vec![
+            ("ci-definition", "completed", Some("failure")),
+            ("route", "completed", Some("skipped")),
+        ],
+    ] {
+        f.set_checks(&sha, &runs);
+        let l = plan_land(&ws, "o/r", &prs, "main", &|_| true, &mut |s| {
+            let (_, v) = f
+                .handle(
+                    "GET",
+                    &format!("/repos/o/r/commits/{s}/check-runs"),
+                    Value::Null,
+                )
+                .unwrap();
+            Checks::from_github_accepting(&v, Some("ci-definition"))
+        })
+        .unwrap();
+        assert!(!l.steps[0].ready, "{runs:?}: {:?}", l.steps);
+        assert!(l.request.is_none(), "{runs:?} must not land with the rules bypassed");
+    }
+}
+
 #[test]
 fn only_the_latest_run_of_each_check_counts() {
     // recorded: bdelanghe/cake #35's head had a `test` run cancelled by the newer run of the same

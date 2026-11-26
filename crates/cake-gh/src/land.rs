@@ -65,7 +65,8 @@ pub enum Checks {
     Pending,
     /// names of the runs that failed (or were cancelled, timed out, need action)
     Failed(Vec<String>),
-    /// no check ran on it: nothing proved it
+    /// nothing proved it: no check ran on it, or none succeeded (every run was skipped or
+    /// neutral, as when a path filter or an `if:` turned the whole CI off for this head)
     None,
 }
 
@@ -78,6 +79,7 @@ impl Checks {
         }
         let mut failed = vec![];
         let mut pending = false;
+        let mut succeeded = false;
         for r in &rs {
             let status = r.status.to_string();
             if status != "completed" {
@@ -92,18 +94,23 @@ impl Checks {
             if !matches!(c.as_str(), "success" | "neutral" | "skipped") {
                 failed.push(format!("{} ({c})", r.name));
             }
+            succeeded |= c == "success";
         }
         Ok(if !failed.is_empty() {
             Checks::Failed(failed)
         } else if pending {
             Checks::Pending
+        } else if !succeeded {
+            // skipped and neutral runs do not fail a head, but they do not prove it either
+            Checks::None
         } else {
             Checks::Green
         })
     }
 
     /// [`Checks::from_github`], except that a failure of exactly the check `accept` (and nothing
-    /// else failing or still running) is [`Checks::Accepted`].
+    /// else failing or still running, and at least one other check that succeeded) is
+    /// [`Checks::Accepted`].
     pub fn from_github_accepting(v: &Value, accept: Option<&str>) -> anyhow::Result<Checks> {
         let c = Checks::from_github(v)?;
         let Some(a) = accept else { return Ok(c) };
@@ -119,7 +126,13 @@ impl Checks {
         });
         let only_it_failed =
             matches!(&c, Checks::Failed(f) if f.iter().all(|x| x.starts_with(&format!("{a} ("))));
-        Ok(if others_green && it_failed {
+        // the accepted failure proves nothing: another check must have succeeded
+        let proved = rs
+            .iter()
+            .any(|r| r.name != a && r.status == "completed" && r.conclusion == "success");
+        Ok(if others_green && it_failed && !proved {
+            Checks::None
+        } else if others_green && it_failed {
             Checks::Accepted(a.to_string())
         } else if only_it_failed {
             // the accepted failure, and the others still running
@@ -230,7 +243,7 @@ fn land_chain(
                         None
                     }
                     Checks::Pending => Some("checks are still running".to_string()),
-                    Checks::None => Some("no checks ran on its head".to_string()),
+                    Checks::None => Some("no check succeeded on its head (none ran, or every run was skipped or neutral)".to_string()),
                     Checks::Failed(f) => Some(format!("checks failed: {}", f.join(", "))),
                 },
             }
