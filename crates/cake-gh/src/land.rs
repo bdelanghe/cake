@@ -23,6 +23,33 @@ pub struct Run {
     pub url: String,
 }
 
+/// Every check run a `…/commits/{sha}/check-runs[?…]` path lists, every page, as one check-runs
+/// list (`total_count`, `check_runs`). One GET reads only the first page (30), so a failure past it
+/// would read as green; a read shorter than GitHub's `total_count` is an error (fails closed).
+pub fn check_runs(get: crate::read::Get, path: &str) -> anyhow::Result<Value> {
+    let mut total: Option<u64> = None;
+    let all = crate::read::get_all(
+        &mut |p: &str| {
+            let v = get(p)?;
+            if total.is_none() {
+                total = v["total_count"].as_u64();
+            }
+            Ok(v)
+        },
+        path,
+        Some("check_runs"),
+    )?;
+    if let Some(t) = total
+        && t != all.len() as u64
+    {
+        anyhow::bail!(
+            "{path}: read {} check runs, GitHub counts {t}; not deciding on a partial list",
+            all.len()
+        );
+    }
+    Ok(json!({ "total_count": all.len(), "check_runs": all }))
+}
+
 /// The latest run of each check name: a re-run (or a run that superseded one cancelled by a
 /// newer push of the same workflow) is what counts, as it is for GitHub's required checks. Run
 /// ids grow, so the highest id per name is the latest.
