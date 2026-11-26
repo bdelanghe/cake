@@ -311,3 +311,44 @@ fn only_the_latest_run_of_each_check_counts() {
         Checks::Failed(vec!["enable (failure)".into()])
     );
 }
+
+/// A head with more check runs than one page holds: the failing run on page 2 is read, so the
+/// head is not green.
+#[test]
+fn a_failure_past_the_first_page_of_check_runs_is_not_green() {
+    let c = chain(&["a"]);
+    let mut f = Fake::default();
+    f.run(&plan_pr(&c, "o/r").unwrap()).unwrap();
+    let sha = open(&mut f)[0].head_sha.clone();
+    let names: Vec<String> = (0..120).map(|i| format!("check-{i:03}")).collect();
+    let mut runs: Vec<(&str, &str, Option<&str>)> = names
+        .iter()
+        .map(|n| (n.as_str(), "completed", Some("success")))
+        .collect();
+    runs.push(("zz-last", "completed", Some("failure")));
+    f.set_checks(&sha, &runs);
+    let v = cake_gh::land::check_runs(
+        &mut |p: &str| f.handle("GET", p, Value::Null).map(|(_, v)| v),
+        &format!("/repos/o/r/commits/{sha}/check-runs"),
+    )
+    .unwrap();
+    assert_eq!(v["check_runs"].as_array().unwrap().len(), 121);
+    assert_eq!(
+        Checks::from_github(&v).unwrap(),
+        Checks::Failed(vec!["zz-last (failure)".into()])
+    );
+}
+
+/// A read that comes back shorter than GitHub's total_count fails closed.
+#[test]
+fn a_short_check_runs_read_is_an_error() {
+    let one = json!({"id": 1, "head_sha": "s", "node_id": "", "external_id": null, "url": "", "html_url": null, "details_url": null,
+        "status": "completed", "conclusion": "success", "started_at": null, "completed_at": null,
+        "output": { "title": null, "summary": null, "text": null, "annotations_count": 0, "annotations_url": "" },
+        "name": "test", "check_suite": null, "app": null, "pull_requests": []});
+    let r = cake_gh::land::check_runs(
+        &mut |_: &str| Ok(json!({"total_count": 2, "check_runs": [one.clone()]})),
+        "/repos/o/r/commits/s/check-runs",
+    );
+    assert!(r.is_err(), "{r:?}");
+}

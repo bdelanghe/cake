@@ -1038,7 +1038,10 @@ fn main() -> Result<()> {
                 &trunk,
                 &|s| pins.get(s).is_some(),
                 &mut |sha| {
-                    let v = get(format!("/repos/{gh_repo}/commits/{sha}/check-runs"))?;
+                    let v = cake_gh::land::check_runs(
+                        &mut |p: &str| get(p.to_string()),
+                        &format!("/repos/{gh_repo}/commits/{sha}/check-runs"),
+                    )?;
                     runs_of.insert(sha.to_string(), cake_gh::land::runs(&v)?);
                     cake_gh::land::Checks::from_github_accepting(&v, accept_check)
                 },
@@ -1122,9 +1125,10 @@ fn main() -> Result<()> {
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("compare {trunk}...{head}: no merge base"))?
                         .to_string();
-                    let evals = get(format!(
-                        "/repos/{gh_repo}/commits/{head}/check-runs?check_name=eval"
-                    ))?;
+                    let evals = cake_gh::land::check_runs(
+                        &mut |p: &str| get(p.to_string()),
+                        &format!("/repos/{gh_repo}/commits/{head}/check-runs?check_name=eval"),
+                    )?;
                     let eval_green_at = evals["check_runs"]
                         .as_array()
                         .into_iter()
@@ -1705,19 +1709,27 @@ fn main() -> Result<()> {
             if url == "gh" {
                 let mut signed = vec![];
                 for h in served_heads.clone() {
-                    let (st, v) = cake_gh::client::send(
-                        &url,
-                        &cake_gh::Request {
-                            method: "GET".into(),
-                            path: format!("/repos/{gh_repo}/rules/branches/{h}"),
-                            body: serde_json::Value::Null,
-                            slice: None,
+                    // every page: a required_signatures rule past the first 30 still counts
+                    let rules = cake_gh::read::get_all(
+                        &mut |p: &str| {
+                            let (st, v) = cake_gh::client::send(
+                                &url,
+                                &cake_gh::Request {
+                                    method: "GET".into(),
+                                    path: p.to_string(),
+                                    body: serde_json::Value::Null,
+                                    slice: None,
+                                },
+                            )?;
+                            if st != 200 {
+                                bail!("GET rules for {h} -> {st}: {v}");
+                            }
+                            Ok(v)
                         },
+                        &format!("/repos/{gh_repo}/rules/branches/{h}"),
+                        None,
                     )?;
-                    if st != 200 {
-                        bail!("GET rules for {h} -> {st}: {v}");
-                    }
-                    for r in cake_gh::signature_rules(&v)? {
+                    for r in cake_gh::signature_rules(&serde_json::Value::Array(rules))? {
                         signed.push(format!("{h}: {r} requires signed commits"));
                     }
                 }
