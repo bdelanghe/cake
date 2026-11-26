@@ -56,6 +56,7 @@ fn world() -> World {
              *'-X PUT'*merge-async*) printf 'HTTP/2.0 202 Accepted\\n\\n{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\"}}}}' ;;\n\
              *merge-async/u1*) ok; printf '{{\"status\":\"merged\",\"details\":{{\"message\":\"merged\"}}}}' ;;\n\
              *check-runs*) ok; cat '{d}/checks.json' ;;\n\
+             *rules/branches/*) ok; printf '[]' ;;\n\
              *stacks*) ok; printf '[]' ;;\n\
              *'pulls?head='*) ok; cat '{d}/pulls.json' ;;\n\
              *pulls/2*) ok; cat '{d}/pr.json' ;;\n\
