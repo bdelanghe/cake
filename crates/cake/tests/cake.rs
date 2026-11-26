@@ -744,6 +744,41 @@ fn expect_plan_refuses_unless_the_requests_are_the_approved_ones() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("the plan changed since it was approved"));
 }
 
+/// `--expect-plan "$SHA"` with SHA unset is `--expect-plan ""`, and unquoted it is a bare
+/// `--expect-plan`: neither may read as "no gate", and a bare `--only` may not read as "every slice".
+#[test]
+fn a_gate_flag_given_without_a_value_refuses_instead_of_opening_the_gate() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    let run = |verb: &[&str], extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .args(verb)
+            .args(["--wip", "wip", "--plan", "plan.toml", "--json"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let serve = ["serve", "pr", "--github-repo", "o/r", "--dry-run"];
+    assert!(run(&serve, &[]).status.success(), "the plan serves");
+    for extra in [
+        &["--expect-plan", ""][..],
+        &["--expect-plan"][..],
+        &["--only", "pr/1", "--expect-plan"][..],
+        &["--only"][..],
+    ] {
+        let o = run(&serve, extra);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{extra:?} was served: {}", String::from_utf8_lossy(&o.stdout));
+        assert!(err.contains("is given without a value"), "{extra:?}: {err}");
+    }
+    // bake --only with no slice named must not bake (and with --apply, re-point) every branch
+    let o = run(&["bake"], &["--only"]);
+    assert!(!o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--only is given without a value"));
+}
+
 #[test]
 fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
     let d = repo();
