@@ -37,12 +37,17 @@ struct World {
 const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\nbranch='stack/{n}-{id}'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\n";
 
 fn world() -> World {
+    world_on("main")
+}
+
+/// The world with its trunk branch called `trunk`.
+fn world_on(trunk: &str) -> World {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().to_path_buf();
     let work = root.join("work");
     let origin = root.join("origin.git");
     std::fs::create_dir_all(&work).unwrap();
-    git(&work, &["init", "-q", "-b", "main"]);
+    git(&work, &["init", "-q", "-b", trunk]);
     git(&work, &["config", "user.email", "t@t"]);
     git(&work, &["config", "user.name", "t"]);
     std::fs::write(work.join("a.txt"), "a\n").unwrap();
@@ -58,7 +63,7 @@ fn world() -> World {
         &work,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
-    git(&work, &["push", "-q", "origin", "main", "wip/x"]);
+    git(&work, &["push", "-q", "origin", trunk, "wip/x"]);
     let log = root.join("calls.log");
     // gh: branches answer from origin (404 when absent); rules/pulls/stacks lists are empty;
     // a POST answers PR #7
@@ -88,10 +93,14 @@ fn world() -> World {
 }
 
 fn targets(w: &World, repo: &str, with_plan: bool) -> PathBuf {
+    targets_with(w, repo, with_plan.then_some(PLAN))
+}
+
+fn targets_with(w: &World, repo: &str, plan: Option<&str>) -> PathBuf {
     let dir = w.root.join("cake-x");
     std::fs::create_dir_all(&dir).unwrap();
-    if with_plan {
-        std::fs::write(dir.join("plan.toml"), PLAN).unwrap();
+    if let Some(plan) = plan {
+        std::fs::write(dir.join("plan.toml"), plan).unwrap();
     }
     let t = w.root.join("targets.toml");
     std::fs::write(
@@ -181,4 +190,20 @@ fn no_plan_and_empathic_are_reported_and_send_nothing() {
     );
     assert!(git(&w.origin, &["for-each-ref", "refs/heads/stack"]).is_empty());
     assert!(!calls(&w).contains("-X POST"));
+}
+
+#[test]
+fn a_plan_on_a_trunk_other_than_main_is_watched_on_that_trunk() {
+    // no main anywhere: the plan stands on develop and names no `[meta] trunk`, so its trunk is
+    // its base (as serve and land read it), not main
+    let w = world_on("develop");
+    let plan = PLAN.replace("base='main'\ntrunk='main'\n", "base='develop'\n");
+    let t = targets_with(&w, "o/r", Some(&plan));
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["state"], "served", "{v}");
+    assert!(
+        calls(&w).contains("-X POST repos/o/r/pulls"),
+        "{}",
+        calls(&w)
+    );
 }

@@ -123,7 +123,7 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
     }
     let text = std::fs::read_to_string(&plan)?;
     let cut = cake_core::cut::Cut::parse(&text)?;
-    let trunk = cut.meta.trunk.clone().unwrap_or_else(|| "main".into());
+    let trunk = cut.trunk().to_string();
     run(c, "git", &["fetch", "-q", "origin", &trunk])?;
     let s = |p: &Path| p.to_string_lossy().to_string();
     let (lock, pins) = (s(&w.dir.join("cake.lock")), s(&w.dir.join("cake.pins")));
