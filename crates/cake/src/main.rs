@@ -40,7 +40,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
   pin <slice> / unpin <slice>   a pinned slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unpinned (cake.pins)
-  signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
+  signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link
   signed-orders --targets T [--repo o/r] [--slice ID]   print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
@@ -50,7 +50,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
   land ... --merge-approval <chitin msg id>   empathic/*: cake merges nothing there unless Bobby's key- or passkey-verified approval names `<repo>#<n>` and the head sha it lands
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
-  land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
+  land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) one PR at a time from the bottom, each with one squash merge-async (expected head sha); a dry run unless --apply
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF, --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
@@ -71,7 +71,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   undo    put back the last toss
   new --from-pop <dir> [--wip REV] [--out plan.toml]   a pop's work becomes its own cake: a plan drafted on the pop's stand; refused if it edited a stick file
   (clock: --now <unix seconds> for reproducible output)
-every verb takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
+every verb but unpin, signed-serve and serve ui takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
 
 fn arg(args: &[String], flag: &str, default: &str) -> String {
     args.iter()
@@ -911,7 +911,7 @@ fn main() -> Result<()> {
         }
         Some("land") => {
             // a bors-style queue (cake-gh land.rs): the longest ready run from the bottom of the
-            // first chain lands with ONE squash merge-async on its top PR. Dry run unless --apply.
+            // first ready chain lands one PR at a time from the bottom. Dry run unless --apply.
             let cut = load()?;
             let gh_repo = arg(&args, "--github-repo", "");
             let url = arg(&args, "--github", "");

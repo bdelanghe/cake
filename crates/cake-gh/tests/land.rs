@@ -1,4 +1,5 @@
-//! `cake land`: the longest ready run from the bottom lands with one squash merge-async.
+//! `cake land`: the longest ready run from the bottom lands one PR at a time from the bottom, each
+//! with one squash merge-async.
 
 mod common;
 

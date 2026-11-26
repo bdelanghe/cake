@@ -1,4 +1,4 @@
-//! The cut file (`pr/cut.toml`).
+//! The cut file: the plan (`--plan`, default `cake/slice/pr.toml`).
 
 use serde::Deserialize;
 
