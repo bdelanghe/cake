@@ -1547,6 +1547,24 @@ fn toss_refuses_an_unknown_slice_and_a_slice_others_are_based_on_and_never_the_f
     assert_eq!(v["hunks"].as_array().unwrap().len(), 1);
 }
 
+#[test]
+fn toss_refuses_a_slice_the_next_one_stands_on_without_naming_it() {
+    // pr/2 has no `base`: it stands on pr/1 (the slice before it), as if it said base = 'pr/1'
+    let d = repo();
+    std::fs::write(d.path().join("plan.toml"), TOSS_PLAN).unwrap();
+    let (ok, err, _) = cake_at(d.path(), &["toss", "pr/1", "--apply"], 1);
+    assert!(
+        !ok && err.contains("pr/2") && err.contains("based on"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("plan.toml")).unwrap(),
+        TOSS_PLAN,
+        "refused: unchanged"
+    );
+    assert!(!d.path().join("cake.oplog").exists());
+}
+
 fn pop_repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
