@@ -242,7 +242,7 @@ pub struct Tossed {
     pub toml: String,
 }
 
-/// Take slice `id` (or, named, `fridge`) out of the plan. Refuses an unknown id and a slice another
+/// Take slice `id` (or, named, `fridge`: its `take`, keeping `never`) out of the plan. Refuses an unknown id and a slice another
 /// slice names as its `base`. Returns the new plan and what was taken. Comments are not kept.
 pub fn toss_slice(plan: &str, id: &str) -> Result<(String, Tossed)> {
     let mut t: toml::Table = toml::from_str(plan)?;
@@ -254,6 +254,10 @@ pub fn toss_slice(plan: &str, id: &str) -> Result<(String, Tossed)> {
         let old = t.remove(key).expect("found above");
         let mut empty = toml::Table::new();
         empty.insert("take".into(), toml::Value::Array(vec![]));
+        // `never` is what no slice may serve, a protection rather than fridge contents: it stays
+        if let Some(never) = old.get("never") {
+            empty.insert("never".into(), never.clone());
+        }
         t.insert("fridge".into(), toml::Value::Table(empty));
         let taken = Tossed {
             kind: "fridge".into(),
