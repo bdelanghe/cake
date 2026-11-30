@@ -937,7 +937,7 @@ fn on_side(w: &W, msg: &str, f: impl FnOnce(&Path)) {
     );
     f(&dir);
     git(&dir, &["add", "-A"]);
-    git(&dir, &["commit", "-q", "-m", msg]);
+    git(&dir, &["commit", "-q", "--allow-empty", "-m", msg]);
     git(
         &w.work,
         &["worktree", "remove", "--force", dir.to_str().unwrap()],
@@ -1312,93 +1312,220 @@ fn a_plan_that_cuts_by_commit_refuses_flatten() {
 
 // ---- third review of cake#111
 
-/// f.txt (five lines) is on main and merged into the wip; then: local edits line 2, the remote wip
-/// edits line 2 differently, and the stand edits `stand_line` (2 or 5).
-fn tri(stand_line: usize) -> W {
+/// `file` (five lines) is on main and merged into the wip; then: local edits line 2, the remote
+/// wip edits line 2 differently, and the stand does `stand` to it.
+fn tri_with(file: &str, stand: impl FnOnce(&Path)) -> W {
     let w = world();
     git(&w.seed, &["checkout", "-q", "main"]);
-    commit(&w.seed, "f.txt", "a\nb\nc\nd\ne\n", "main adds f");
+    if let Some((d, _)) = file.rsplit_once('/') {
+        std::fs::create_dir_all(w.seed.join(d)).unwrap();
+    }
+    commit(&w.seed, file, "a\nb\nc\nd\ne\n", "main adds it");
     git(&w.seed, &["push", "-q", "origin", "main"]);
     git(&w.seed, &["checkout", "-q", "wip/bob"]);
     git(&w.seed, &["merge", "-q", "--no-edit", "origin/main"]);
     git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
     git(&w.work, &["pull", "-q", "--ff-only"]);
-    commit(&w.work, "f.txt", "a\nLOCAL\nc\nd\ne\n", "local edit");
-    diverge_remote(&w, "f.txt", "a\nREMOTE\nc\nd\ne\n", "remote edit");
+    commit(&w.work, file, "a\nLOCAL\nc\nd\ne\n", "local edit");
+    diverge_remote(&w, file, "a\nREMOTE\nc\nd\ne\n", "remote edit");
     git(&w.seed, &["checkout", "-q", "main"]);
-    let t = if stand_line == 5 {
-        "a\nb\nc\nd\nSTAND-E\n"
-    } else {
-        "a\nSTAND\nc\nd\ne\n"
-    };
-    commit(&w.seed, "f.txt", t, "main edits f");
+    stand(&w.seed);
+    git(&w.seed, &["add", "-A"]);
+    git(&w.seed, &["commit", "-q", "-m", "main moves it"]);
     git(&w.seed, &["push", "-q", "origin", "main"]);
     w.fetch();
     w
 }
 
-#[test]
-fn a_local_claim_keeps_the_stands_change_to_the_same_file() {
-    let w = tri(5);
-    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
-    assert!(!ok);
-    let s = &j["rebase"]["conflicts"][0]["sides"][0];
-    assert_eq!(s["kind"], "wip-vs-wip");
-    assert_eq!(s["stand_touched"], true);
-    let want = s["local_with_stand"]
-        .as_str()
-        .expect("the clean merge is offered");
-    let local = git(&w.work, &["show", "wip/bob:f.txt"]);
-    // taking the local file as it is would silently revert STAND-E: refused
-    on_side(&w, "x\n\nCake-Resolved: f.txt = local", |d| {
-        write(d, "f.txt", &format!("{local}\n"))
-    });
-    let before = heads(&w);
-    let (ok, j) = resolve(&w);
-    assert!(!ok);
-    assert!(
-        j["refusals"]
-            .to_string()
-            .contains("WITH the stand's change"),
-        "{j}"
-    );
-    assert_eq!(heads(&w), before);
-    // the file with the stand's change on top is what `local` means
-    let body = git(&w.work, &["cat-file", "blob", want]);
-    assert!(body.contains("LOCAL") && body.contains("STAND-E"), "{body}");
-    on_side(&w, "y\n\nCake-Resolved: f.txt = local", |d| {
-        write(d, "f.txt", &format!("{body}\n"))
-    });
-    let (ok, j) = resolve(&w);
-    assert!(ok, "{j}");
-    assert_eq!(git(&w.work, &["show", "wip/bob:f.txt"]), body);
+fn tri(stand_line: usize) -> W {
+    tri_with("f.txt", |d| {
+        let t = if stand_line == 5 {
+            "a\nb\nc\nd\nSTAND-E\n"
+        } else {
+            "a\nSTAND\nc\nd\ne\n"
+        };
+        write(d, "f.txt", t)
+    })
 }
 
 #[test]
-fn when_all_three_disagree_a_local_claim_needs_a_merged_file() {
+fn the_two_wips_are_decided_first_and_a_local_claim_keeps_the_stands_change() {
+    let w = tri(5);
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    assert_eq!(
+        j["rebase"]["flatten"]["stage"], 1,
+        "the report says which stage: {j}"
+    );
+    let s = &j["rebase"]["conflicts"][0]["sides"][0];
+    assert_eq!(s["kind"], "wip-vs-wip");
+    // the side ref holds only the merge of the two wips: the stand's line 5 is not in it yet
+    assert!(!git(&w.work, &["show", &format!("{SIDE}:f.txt")]).contains("STAND-E"));
+    // markers left behind a `merged` claim are refused
+    on_side(&w, "x\n\nCake-Resolved: f.txt = merged", |_| {});
+    let before = heads(&w);
+    let (ok, j) = resolve(&w);
+    assert!(!ok);
+    assert!(j["refusals"].to_string().contains("f.txt"), "{j}");
+    assert_eq!(heads(&w), before);
+    // the local file, as it is: stage 1 is decided, and the merge with the stand follows
+    let local = git(&w.work, &["show", "wip/bob:f.txt"]);
+    on_side(&w, "y\n\nCake-Resolved: f.txt = local", |d| {
+        write(d, "f.txt", &format!("{local}\n"))
+    });
+    let (ok, j) = resolve(&w);
+    assert!(ok, "{j}");
+    let body = git(&w.work, &["show", "wip/bob:f.txt"]);
+    assert!(body.contains("LOCAL") && body.contains("STAND-E"), "{body}");
+    assert_eq!(
+        git(&w.work, &["rev-list", "--count", "origin/main..wip/bob"]),
+        "1"
+    );
+}
+
+#[test]
+fn when_all_three_disagree_stage_two_asks_about_the_stand() {
     let w = tri(2);
     let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
     assert!(!ok);
-    let s = &j["rebase"]["conflicts"][0]["sides"][0];
-    assert_eq!(s["stand_touched"], true);
-    assert!(s["local_with_stand"].is_null());
+    assert_eq!(j["rebase"]["flatten"]["stage"], 1);
     let local = git(&w.work, &["show", "wip/bob:f.txt"]);
     on_side(&w, "x\n\nCake-Resolved: f.txt = local", |d| {
         write(d, "f.txt", &format!("{local}\n"))
     });
     let (ok, j) = resolve(&w);
-    assert!(!ok);
-    assert!(
-        j["refusals"]
-            .to_string()
-            .contains("silently revert the stand's change"),
-        "{j}"
-    );
+    assert!(!ok, "the merge with the stand conflicts: {j}");
+    assert_eq!(j["rebase"]["flatten"]["stage"], 2);
+    assert_eq!(j["side_ref"], SIDE);
+    assert_eq!(j["rebase"]["conflicts"][0]["sides"][0]["kind"], "content");
+    assert!(git(&w.work, &["branch", "--list", "stand/*stage1*"]).contains("stage1"));
     on_side(&w, "y\n\nCake-Resolved: f.txt = merged", |d| {
-        write(d, "f.txt", "a\nLOCAL+REMOTE+STAND\nc\nd\ne\n")
+        write(d, "f.txt", "a\nLOCAL+STAND\nc\nd\ne\n")
     });
     let (ok, j) = resolve(&w);
     assert!(ok, "{j}");
+    assert_eq!(
+        git(&w.work, &["show", "wip/bob:f.txt"]),
+        "a\nLOCAL+STAND\nc\nd\ne"
+    );
+}
+
+fn no_markers_and_no_old_path(w: &W, old: &str, new: &str) {
+    let tree = git(&w.work, &["ls-tree", "-r", "--name-only", "wip/bob"]);
+    assert!(tree.lines().any(|l| l == new), "{new} in {tree}");
+    assert!(tree.lines().all(|l| l != old), "{old} is gone: {tree}");
+    let body = git(&w.work, &["show", &format!("wip/bob:{new}")]);
+    assert!(
+        !body.contains("<<<<<<<") && !body.contains(">>>>>>>"),
+        "{body}"
+    );
+    assert!(body.contains("LOCAL") && body.contains("STAND-E"), "{body}");
+}
+
+#[test]
+fn a_file_the_stand_renamed_is_decided_where_the_wips_disagree_and_lands_at_its_new_path() {
+    let w = tri_with("f.txt", |d| {
+        git(d, &["mv", "f.txt", "g.txt"]);
+        write(d, "g.txt", "a\nb\nc\nd\nSTAND-E\n");
+    });
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    assert_eq!(j["rebase"]["conflicts"][0]["sides"][0]["path"], "f.txt");
+    let local = git(&w.work, &["show", "wip/bob:f.txt"]);
+    on_side(&w, "x\n\nCake-Resolved: f.txt = local", |d| {
+        write(d, "f.txt", &format!("{local}\n"))
+    });
+    let (ok, j) = resolve(&w);
+    assert!(ok, "{j}");
+    no_markers_and_no_old_path(&w, "f.txt", "g.txt");
+}
+
+#[test]
+fn a_directory_the_stand_renamed_is_followed_too() {
+    let w = tri_with("d/x.txt", |d| {
+        git(d, &["mv", "d", "e"]);
+        write(d, "e/x.txt", "a\nb\nc\nd\nSTAND-E\n");
+    });
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    assert_eq!(j["rebase"]["conflicts"][0]["sides"][0]["path"], "d/x.txt");
+    let local = git(&w.work, &["show", "wip/bob:d/x.txt"]);
+    on_side(&w, "x\n\nCake-Resolved: d/x.txt = local", |d| {
+        write(d, "d/x.txt", &format!("{local}\n"))
+    });
+    let (ok, j) = resolve(&w);
+    assert!(ok, "{j}");
+    no_markers_and_no_old_path(&w, "d/x.txt", "e/x.txt");
+}
+
+#[test]
+fn the_backstop_refuses_a_result_that_adds_conflict_markers() {
+    let w = world();
+    commit(
+        &w.work,
+        "t.txt",
+        "<<<<<<< x\nA\n=======\nB\n>>>>>>> y\n",
+        "wip with markers",
+    );
+    w.main_moves(false);
+    let before = w.refs();
+    for a in [vec!["--flatten", "--apply"], vec!["--apply"]] {
+        let o = cake(&w.work, &a);
+        assert!(!o.status.success(), "{a:?}");
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(
+            text.contains("conflict markers that the stand does not have")
+                && text.contains("t.txt"),
+            "{a:?}: {text}"
+        );
+    }
+    assert_eq!(w.refs(), before);
+}
+
+#[test]
+fn a_second_apply_at_the_same_tip_reuses_the_backup() {
+    let w = world();
+    w.main_moves(false);
+    let old = git(&w.work, &["rev-parse", "wip/bob"]);
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    // put the old tip back (a lost race, or a retry) and apply again
+    git(&w.work, &["reset", "-q", "--hard", &old]);
+    let (ok, _) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok);
+    let at_old = git(
+        &w.work,
+        &[
+            "for-each-ref",
+            "--points-at",
+            &old,
+            "--format=%(refname)",
+            "refs/heads/backup/",
+        ],
+    );
+    assert_eq!(at_old.lines().count(), 1, "{at_old}");
+}
+
+#[test]
+fn restack_with_nothing_moved_adds_no_superseded_ref() {
+    let w = world();
+    real_conflict(&w);
+    let (ok, _) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    on_side(&w, "x\n\nCake-Resolved: a.txt = merged", |d| {
+        write(d, "a.txt", "a\nBOTH\n")
+    });
+    let before = w.refs();
+    let (_, j) = json(
+        &w.work,
+        &["--flatten", "--resolve", SIDE, "--restack", "--apply"],
+    );
+    assert_eq!(j["restacked"]["carried"], serde_json::json!([]));
+    assert_eq!(
+        git(&w.work, &["branch", "--list", "stand/*superseded*"]),
+        ""
+    );
+    assert_eq!(w.refs(), before);
 }
 
 #[test]
