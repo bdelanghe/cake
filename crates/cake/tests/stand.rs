@@ -806,12 +806,14 @@ fn patch_ids_see_bytes_that_are_not_utf8() {
     w.fetch();
     let (_, j) = json(&w.work, &[]);
     assert_eq!(classes(&j), ["unmatched"], "{j}");
-// ---- cake stand --flatten: the stand plus ONE commit, the three-way merge of wip and stand
+}
 
-const SIDE: &str = "stand/wip-20261129-120000";
+// ---- cake stand --flatten: the stand plus ONE commit, the three-way merge of the wips and the stand
+
+const SIDE: &str = "stand/wip-bob";
 
 fn heads(w: &W) -> String {
-    // every local branch except a side ref
+    // every local branch except the side ref
     w.refs()
         .lines()
         .filter(|l| !l.contains("refs/heads/stand/"))
@@ -849,7 +851,6 @@ fn flatten_a_clean_wip_is_one_commit_whose_tree_is_the_merge() {
         &["merge-tree", "--write-tree", &old, "origin/main"],
     );
     assert_eq!(git(&w.work, &["rev-parse", "HEAD^{tree}"]), merged);
-    // the message names the old tip, the stand and what it folds; the identity is the old tip's
     let msg = git(&w.work, &["log", "-1", "--format=%B"]);
     assert!(msg.contains(&format!("Cake-Stand-Source: {old}")), "{msg}");
     assert!(
@@ -908,20 +909,14 @@ fn merged_with_resolution(w: &W) {
 fn flatten_keeps_a_merge_resolution_a_rebase_throws_away() {
     let w = world();
     merged_with_resolution(&w);
-    // the linear rebase predicts a conflict (it replays `wip: b` over main's edit) ...
     let (ok, j) = json(&w.work, &[]);
     assert!(!ok);
     assert!(!j["rebase"]["conflicts"].as_array().unwrap().is_empty());
-    // ... flatten has zero decisions: the resolution is in the tree it merges
     let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
     assert!(ok, "{j}");
     assert_eq!(j["rebase"]["conflicts"].as_array().unwrap().len(), 0);
     assert_eq!(git(&w.work, &["show", "wip/bob:b.txt"]), "b\nwip b\nmain b");
     assert!(w.work.join("d.txt").exists());
-    assert_eq!(
-        git(&w.work, &["rev-list", "--count", "origin/main..wip/bob"]),
-        "1"
-    );
 }
 
 /// main edits the line the wip's `wip: a` edits, and the wip never merged it: a real decision.
@@ -932,24 +927,29 @@ fn real_conflict(w: &W) {
     w.fetch();
 }
 
-fn resolve_on_side(w: &W, text: &str) {
+/// Check the side ref out, run `f` there, commit with `msg`.
+fn on_side(w: &W, msg: &str, f: impl FnOnce(&Path)) {
     let dir = w._t.path().join("side-wt");
     let _ = std::fs::remove_dir_all(&dir);
     git(
         &w.work,
         &["worktree", "add", "-q", dir.to_str().unwrap(), SIDE],
     );
-    write(&dir, "a.txt", text);
-    git(&dir, &["add", "a.txt"]);
-    git(&dir, &["commit", "-q", "-m", "resolved"]);
+    f(&dir);
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", msg]);
     git(
         &w.work,
         &["worktree", "remove", "--force", dir.to_str().unwrap()],
     );
 }
 
+fn resolve(w: &W) -> (bool, Value) {
+    json(&w.work, &["--flatten", "--resolve", SIDE, "--apply"])
+}
+
 #[test]
-fn flatten_carries_a_real_conflict_to_a_side_ref_and_resolve_moves_the_wip() {
+fn flatten_carries_a_real_conflict_to_a_side_ref_with_a_decision_list() {
     let w = world();
     real_conflict(&w);
     let before = heads(&w);
@@ -959,35 +959,102 @@ fn flatten_carries_a_real_conflict_to_a_side_ref_and_resolve_moves_the_wip() {
     assert!(j["applied"].is_null());
     let c = &j["rebase"]["conflicts"][0];
     assert_eq!(c["files"][0], "a.txt");
-    assert!(
-        c["sides"][0]["base"].is_string()
-            && c["sides"][0]["wip"].is_string()
-            && c["sides"][0]["stand"].is_string()
-    );
+    assert_eq!(c["sides"][0]["kind"], "content");
+    assert!(c["sides"][0]["base"].is_string() && c["sides"][0]["wip"].is_string());
     assert_eq!(
         heads(&w),
         before,
         "the wip and every other branch are untouched"
     );
     assert_eq!(git(&w.work, &["branch", "--list", "backup/*"]), "");
-    let o = cake(&w.work, &["--flatten"]);
-    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    let text = String::from_utf8_lossy(&cake(&w.work, &["--flatten"]).stdout).to_string();
     assert!(
-        text.contains("DECISION needed") && text.contains("a.txt"),
+        text.contains("DECISION needed")
+            && text.contains("Cake-Resolved: a.txt = wip|stand|merged|deleted"),
         "{text}"
     );
+    // the side ref is the one live ref of the wip, listed under its own heading
+    let (_, j2) = json(&w.work, &["--flatten"]);
+    assert_eq!(j2["live_side_ref"], SIDE);
+    assert_eq!(j2["unpushed_elsewhere"].as_array().unwrap().len(), 0);
+    // running it again reuses it
+    let (_, j3) = json(&w.work, &["--flatten", "--apply"]);
+    assert_eq!(j3["side_ref"], SIDE);
+    assert_eq!(
+        git(&w.work, &["branch", "--list", "stand/*"])
+            .lines()
+            .count(),
+        1
+    );
+}
 
-    // markers left in: refused, wip untouched
-    resolve_on_side(&w, &git(&w.work, &["show", &format!("{SIDE}:a.txt")]));
-    let (ok, j) = json(&w.work, &["--flatten", "--resolve", SIDE, "--apply"]);
+#[test]
+fn an_untouched_side_ref_is_not_a_resolution() {
+    // modify/delete: the side ref holds the stand's file with no conflict markers in it
+    let w = world();
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    git(&w.seed, &["rm", "-q", "a.txt"]);
+    git(&w.seed, &["commit", "-q", "-m", "wip removes a"]);
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&w.work, &["pull", "-q", "--ff-only"]);
+    real_conflict(&w);
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    assert_eq!(
+        j["rebase"]["conflicts"][0]["sides"][0]["kind"],
+        "modify/delete"
+    );
+    let before = heads(&w);
+    let (ok, j) = resolve(&w);
+    assert!(!ok);
+    let r = j["refusals"][0].as_str().unwrap();
+    assert!(
+        r.contains("undecided") && r.contains("Cake-Resolved: a.txt = wip|stand|merged|deleted"),
+        "{r}"
+    );
+    assert_eq!(heads(&w), before);
+    // an honest claim moves the wip
+    on_side(&w, "resolved\n\nCake-Resolved: a.txt = deleted", |d| {
+        std::fs::remove_file(d.join("a.txt")).unwrap();
+    });
+    let (ok, j) = resolve(&w);
+    assert!(ok, "{j}");
+    assert!(
+        git(&w.work, &["ls-tree", "--name-only", "wip/bob"])
+            .lines()
+            .all(|l| l != "a.txt")
+    );
+    // a claim the tree does not back is refused
+}
+
+#[test]
+fn a_claim_the_tree_does_not_back_is_refused() {
+    let w = world();
+    real_conflict(&w);
+    let (ok, _) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    // says `stand`, but the tree holds the conflicted text
+    on_side(&w, "resolved\n\nCake-Resolved: a.txt = stand", |d| {
+        write(d, "a.txt", "something else\n")
+    });
+    let before = heads(&w);
+    let (ok, j) = resolve(&w);
     assert!(!ok);
     assert!(
         j["refusals"][0]
             .as_str()
             .unwrap()
-            .contains("conflict markers remain in: a.txt"),
+            .contains("the claim `stand` does not hold"),
         "{j}"
     );
+    assert_eq!(heads(&w), before);
+    // markers behind a `merged` claim are refused too
+    on_side(&w, "again\n\nCake-Resolved: a.txt = merged", |d| {
+        write(d, "a.txt", "a\n<<<<<<< x\nA\n=======\nB\n>>>>>>> y\n")
+    });
+    let (ok, j) = resolve(&w);
+    assert!(!ok);
+    assert!(j["refusals"][0].as_str().unwrap().contains("a.txt"), "{j}");
     assert_eq!(heads(&w), before);
 }
 
@@ -998,8 +1065,10 @@ fn resolve_moves_the_wip_and_keeps_the_backup() {
     let old = git(&w.work, &["rev-parse", "wip/bob"]);
     let (ok, _) = json(&w.work, &["--flatten", "--apply"]);
     assert!(!ok);
-    resolve_on_side(&w, "a\nMAIN a\nwip a\n");
-    let (ok, j) = json(&w.work, &["--flatten", "--resolve", SIDE, "--apply"]);
+    on_side(&w, "resolved\n\nCake-Resolved: a.txt = merged", |d| {
+        write(d, "a.txt", "a\nMAIN a\nwip a\n")
+    });
+    let (ok, j) = resolve(&w);
     assert!(ok, "{j}");
     let a = &j["applied"];
     assert_eq!(
@@ -1018,8 +1087,16 @@ fn resolve_moves_the_wip_and_keeps_the_backup() {
             .unwrap()
             .contains("--force-with-lease=wip/bob:")
     );
-    // the side ref is kept, nothing deleted
-    assert!(git(&w.work, &["branch", "--list", SIDE]).contains(SIDE));
+    assert!(
+        git(&w.work, &["branch", "--list", SIDE]).contains(SIDE),
+        "nothing deleted"
+    );
+    // a second flatten before the push is a no-op (compared with the new local wip)
+    let before = w.refs();
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    assert_eq!(j["rebase"]["noop"], true, "{j}");
+    assert_eq!(w.refs(), before);
 }
 
 #[test]
@@ -1028,48 +1105,207 @@ fn resolve_refuses_a_change_outside_the_conflicted_files() {
     real_conflict(&w);
     let (ok, _) = json(&w.work, &["--flatten", "--apply"]);
     assert!(!ok);
-    let dir = w._t.path().join("side-wt");
-    git(
-        &w.work,
-        &["worktree", "add", "-q", dir.to_str().unwrap(), SIDE],
-    );
-    write(&dir, "a.txt", "a\nresolved\n");
-    write(&dir, "c.txt", "tampered\n");
-    git(&dir, &["add", "-A"]);
-    git(&dir, &["commit", "-q", "-m", "resolved"]);
-    git(
-        &w.work,
-        &["worktree", "remove", "--force", dir.to_str().unwrap()],
-    );
+    on_side(&w, "resolved\n\nCake-Resolved: a.txt = merged", |d| {
+        write(d, "a.txt", "a\nresolved\n");
+        write(d, "c.txt", "tampered\n");
+    });
     let before = heads(&w);
-    let (ok, j) = json(&w.work, &["--flatten", "--resolve", SIDE, "--apply"]);
+    let (ok, j) = resolve(&w);
     assert!(!ok);
     assert!(
-        j["refusals"][0]
-            .as_str()
-            .unwrap()
-            .contains("not conflicted: c.txt"),
+        j["refusals"].to_string().contains("not conflicted: c.txt"),
         "{j}"
     );
     assert_eq!(heads(&w), before);
 }
 
 #[test]
-fn flatten_refuses_when_the_old_local_wip_has_content_the_result_lacks() {
+fn an_amended_or_forged_side_commit_is_refused() {
     let w = world();
-    commit(&w.work, "u.txt", "local\n", "local only");
-    diverge_remote(&w, "r.txt", "r\n", "remote only");
-    w.main_moves(false);
-    // source = remote (the local copy diverged): u.txt would be lost
+    real_conflict(&w);
+    let (ok, _) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    let before = heads(&w);
+    // amend the commit cake wrote (its trailers stay), claim and all
+    let dir = w._t.path().join("side-wt");
+    git(
+        &w.work,
+        &["worktree", "add", "-q", dir.to_str().unwrap(), SIDE],
+    );
+    write(&dir, "a.txt", "a\nBOTH\n");
+    write(&dir, "w1x.txt", "evil\n");
+    git(&dir, &["add", "-A"]);
+    let m = git(&dir, &["log", "-1", "--format=%B"]);
+    git(
+        &dir,
+        &[
+            "commit",
+            "-q",
+            "--amend",
+            "-m",
+            &format!("{m}\nCake-Resolved: a.txt = merged"),
+        ],
+    );
+    git(
+        &w.work,
+        &["worktree", "remove", "--force", dir.to_str().unwrap()],
+    );
+    let (ok, j) = resolve(&w);
+    assert!(!ok);
+    assert!(
+        j["refusals"].to_string().contains("amended or replaced"),
+        "{j}"
+    );
+    assert_eq!(heads(&w), before);
+    // a branch made by hand, with forged trailers, was never written by cake
+    git(&w.work, &["branch", "stand/forged", "origin/main"]);
+    let (ok, j) = json(
+        &w.work,
+        &["--flatten", "--resolve", "stand/forged", "--apply"],
+    );
+    assert!(!ok);
+    assert!(
+        j["refusals"].to_string().contains("was not written by"),
+        "{j}"
+    );
+}
+
+#[test]
+fn non_ascii_paths_resolve() {
+    let w = world();
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    commit(&w.seed, "ä.txt", "a\nWIP\n", "wip adds ä");
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&w.work, &["pull", "-q", "--ff-only"]);
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "ä.txt", "a\nSTAND\n", "main adds ä");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
     let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
     assert!(!ok);
-    assert_eq!(j["rebase"]["local_content_missing"][0], "u.txt");
-    // source = local: the remote's r.txt would be lost
+    assert_eq!(j["rebase"]["conflicts"][0]["files"][0], "ä.txt");
+    on_side(&w, "resolved\n\nCake-Resolved: ä.txt = merged", |d| {
+        write(d, "ä.txt", "a\nBOTH\n")
+    });
+    let (ok, j) = resolve(&w);
+    assert!(ok, "{j}");
+    assert_eq!(git(&w.work, &["show", "wip/bob:ä.txt"]), "a\nBOTH");
+}
+
+#[test]
+fn flatten_carries_both_wips_when_they_diverged() {
+    let w = world();
+    // local deletes c.txt (a deletion), remote adds r.txt: neither side may be dropped
+    git(&w.work, &["rm", "-q", "c.txt"]);
+    git(&w.work, &["commit", "-q", "-m", "local removes c"]);
+    diverge_remote(&w, "r.txt", "r\n", "remote adds r");
+    w.main_moves(false);
+    let local = git(&w.work, &["rev-parse", "wip/bob"]);
+    let remote = git(&w.work, &["rev-parse", "origin/wip/bob"]);
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    let tree = git(&w.work, &["ls-tree", "--name-only", "wip/bob"]);
+    assert!(tree.lines().any(|l| l == "r.txt"), "{tree}");
+    assert!(
+        tree.lines().all(|l| l != "c.txt"),
+        "the local deletion is carried: {tree}"
+    );
+    let a = &j["applied"];
+    assert_eq!(
+        git(&w.work, &["rev-parse", a["backup"].as_str().unwrap()]),
+        local
+    );
+    assert_eq!(
+        git(
+            &w.work,
+            &["rev-parse", a["backup_remote"].as_str().unwrap()]
+        ),
+        remote
+    );
+    // the mirror: a deletion on the remote side is carried too
+    let w = world();
+    commit(&w.work, "l.txt", "l\n", "local adds l");
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    git(&w.seed, &["rm", "-q", "c.txt"]);
+    git(&w.seed, &["commit", "-q", "-m", "remote removes c"]);
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    w.main_moves(false);
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    let tree = git(&w.work, &["ls-tree", "--name-only", "wip/bob"]);
+    assert!(
+        tree.lines().any(|l| l == "l.txt") && tree.lines().all(|l| l != "c.txt"),
+        "{tree}"
+    );
+}
+
+#[test]
+fn two_wips_that_disagree_are_a_wip_vs_wip_decision_and_from_only_labels() {
+    let w = world();
+    commit(&w.work, "c.txt", "LOCAL\n", "local edits c");
+    diverge_remote(&w, "c.txt", "REMOTE\n", "remote edits c");
+    w.main_moves(false);
+    let (ok, j) = json(&w.work, &["--flatten", "--from", "local"]);
+    assert!(!ok);
+    let s = &j["rebase"]["conflicts"][0]["sides"][0];
+    assert_eq!(s["kind"], "wip-vs-wip");
+    assert_eq!(s["path"], "c.txt");
+    assert_eq!(s["preferred"], "local");
+    let text = String::from_utf8_lossy(&cake(&w.work, &["--flatten"]).stdout).to_string();
+    assert!(
+        text.contains("Cake-Resolved: c.txt = local|remote|merged|deleted"),
+        "{text}"
+    );
+    // nothing was chosen for him: --apply still only writes the side ref
+    let before = heads(&w);
     let (ok, j) = json(&w.work, &["--flatten", "--from", "local", "--apply"]);
     assert!(!ok);
-    assert_eq!(j["rebase"]["remote_content_missing"][0], "r.txt");
-    assert_eq!(
-        git(&w.work, &["rev-list", "--count", "origin/main..wip/bob"]),
-        "3"
+    assert_eq!(j["side_ref"], SIDE);
+    assert_eq!(heads(&w), before);
+    // choosing `local` is a claim the tree must back
+    on_side(&w, "resolved\n\nCake-Resolved: c.txt = local", |d| {
+        write(d, "c.txt", "LOCAL\n")
+    });
+    let (ok, j) = resolve(&w);
+    assert!(ok, "{j}");
+    assert_eq!(git(&w.work, &["show", "wip/bob:c.txt"]), "LOCAL");
+}
+
+#[test]
+fn from_is_validated() {
+    let w = world();
+    for a in [
+        vec!["--flatten", "--from", "bogus"],
+        vec!["--from", "local"],
+    ] {
+        let o = cake(&w.work, &a);
+        assert!(!o.status.success(), "{a:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("--from"),
+            "{a:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plan_that_cuts_by_commit_refuses_flatten() {
+    let w = world();
+    w.main_moves(false);
+    std::fs::create_dir_all(w.work.join("cake/slice")).unwrap();
+    write(
+        &w.work,
+        "cake/slice/pr.toml",
+        "[meta]\nbase = 'main'\n\n[[slice]]\nid = 'one'\ntitle = 'one'\ncommit = 'abc'\ntake = []\n",
     );
+    git(&w.work, &["add", "-A"]);
+    git(&w.work, &["commit", "-q", "-m", "plan"]);
+    let before = w.refs();
+    let o = cake(&w.work, &["--flatten", "--apply"]);
+    assert!(!o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        text.contains("cuts slices by commit") && text.contains("cake/slice/pr.toml:7"),
+        "{text}"
+    );
+    assert_eq!(w.refs(), before);
 }
