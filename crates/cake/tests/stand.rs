@@ -1309,3 +1309,268 @@ fn a_plan_that_cuts_by_commit_refuses_flatten() {
     );
     assert_eq!(w.refs(), before);
 }
+
+// ---- third review of cake#111
+
+/// f.txt (five lines) is on main and merged into the wip; then: local edits line 2, the remote wip
+/// edits line 2 differently, and the stand edits `stand_line` (2 or 5).
+fn tri(stand_line: usize) -> W {
+    let w = world();
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "f.txt", "a\nb\nc\nd\ne\n", "main adds f");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    git(&w.seed, &["merge", "-q", "--no-edit", "origin/main"]);
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&w.work, &["pull", "-q", "--ff-only"]);
+    commit(&w.work, "f.txt", "a\nLOCAL\nc\nd\ne\n", "local edit");
+    diverge_remote(&w, "f.txt", "a\nREMOTE\nc\nd\ne\n", "remote edit");
+    git(&w.seed, &["checkout", "-q", "main"]);
+    let t = if stand_line == 5 {
+        "a\nb\nc\nd\nSTAND-E\n"
+    } else {
+        "a\nSTAND\nc\nd\ne\n"
+    };
+    commit(&w.seed, "f.txt", t, "main edits f");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+    w
+}
+
+#[test]
+fn a_local_claim_keeps_the_stands_change_to_the_same_file() {
+    let w = tri(5);
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    let s = &j["rebase"]["conflicts"][0]["sides"][0];
+    assert_eq!(s["kind"], "wip-vs-wip");
+    assert_eq!(s["stand_touched"], true);
+    let want = s["local_with_stand"]
+        .as_str()
+        .expect("the clean merge is offered");
+    let local = git(&w.work, &["show", "wip/bob:f.txt"]);
+    // taking the local file as it is would silently revert STAND-E: refused
+    on_side(&w, "x\n\nCake-Resolved: f.txt = local", |d| {
+        write(d, "f.txt", &format!("{local}\n"))
+    });
+    let before = heads(&w);
+    let (ok, j) = resolve(&w);
+    assert!(!ok);
+    assert!(
+        j["refusals"]
+            .to_string()
+            .contains("WITH the stand's change"),
+        "{j}"
+    );
+    assert_eq!(heads(&w), before);
+    // the file with the stand's change on top is what `local` means
+    let body = git(&w.work, &["cat-file", "blob", want]);
+    assert!(body.contains("LOCAL") && body.contains("STAND-E"), "{body}");
+    on_side(&w, "y\n\nCake-Resolved: f.txt = local", |d| {
+        write(d, "f.txt", &format!("{body}\n"))
+    });
+    let (ok, j) = resolve(&w);
+    assert!(ok, "{j}");
+    assert_eq!(git(&w.work, &["show", "wip/bob:f.txt"]), body);
+}
+
+#[test]
+fn when_all_three_disagree_a_local_claim_needs_a_merged_file() {
+    let w = tri(2);
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    let s = &j["rebase"]["conflicts"][0]["sides"][0];
+    assert_eq!(s["stand_touched"], true);
+    assert!(s["local_with_stand"].is_null());
+    let local = git(&w.work, &["show", "wip/bob:f.txt"]);
+    on_side(&w, "x\n\nCake-Resolved: f.txt = local", |d| {
+        write(d, "f.txt", &format!("{local}\n"))
+    });
+    let (ok, j) = resolve(&w);
+    assert!(!ok);
+    assert!(
+        j["refusals"]
+            .to_string()
+            .contains("silently revert the stand's change"),
+        "{j}"
+    );
+    on_side(&w, "y\n\nCake-Resolved: f.txt = merged", |d| {
+        write(d, "f.txt", "a\nLOCAL+REMOTE+STAND\nc\nd\ne\n")
+    });
+    let (ok, j) = resolve(&w);
+    assert!(ok, "{j}");
+}
+
+#[test]
+fn a_forged_source_trailer_does_not_make_a_wip_look_carried() {
+    let w = world();
+    diverge_remote(&w, "r.txt", "r\n", "remote adds r");
+    let remote = git(&w.work, &["rev-parse", "origin/wip/bob"]);
+    // the local commit CLAIMS to be a flatten of the remote tip; it holds none of its content
+    write(&w.work, "l.txt", "l\n");
+    git(&w.work, &["add", "-A"]);
+    git(
+        &w.work,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "local",
+            "-m",
+            &format!("Cake-Stand-Source: {remote}"),
+        ],
+    );
+    w.main_moves(false);
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    let tree = git(&w.work, &["ls-tree", "--name-only", "wip/bob"]);
+    assert!(
+        tree.lines().any(|l| l == "r.txt"),
+        "the remote's file is carried: {tree}"
+    );
+    assert!(tree.lines().any(|l| l == "l.txt"));
+}
+
+#[test]
+fn a_symlink_claim_must_match_the_mode_not_only_the_content() {
+    let w = world();
+    git(&w.seed, &["checkout", "-q", "main"]);
+    git(&w.seed, &["checkout", "-q", "main"]);
+    std::os::unix::fs::symlink("a.txt", w.seed.join("lnk")).unwrap();
+    git(&w.seed, &["add", "lnk"]);
+    git(&w.seed, &["commit", "-q", "-m", "main adds lnk"]);
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    git(&w.seed, &["merge", "-q", "--no-edit", "origin/main"]);
+    std::fs::remove_file(w.seed.join("lnk")).unwrap();
+    std::os::unix::fs::symlink("b.txt", w.seed.join("lnk")).unwrap();
+    git(&w.seed, &["commit", "-q", "-am", "wip retargets lnk"]);
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&w.work, &["pull", "-q", "--ff-only"]);
+    git(&w.seed, &["checkout", "-q", "main"]);
+    std::fs::remove_file(w.seed.join("lnk")).unwrap();
+    std::os::unix::fs::symlink("c.txt", w.seed.join("lnk")).unwrap();
+    git(&w.seed, &["commit", "-q", "-am", "main retargets lnk"]);
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    assert_eq!(j["rebase"]["conflicts"][0]["sides"][0]["kind"], "symlink");
+    // a regular file holding the same text has the same blob but not the same type
+    on_side(&w, "x\n\nCake-Resolved: lnk = wip", |d| {
+        let _ = std::fs::remove_file(d.join("lnk"));
+        std::fs::write(d.join("lnk"), "b.txt").unwrap();
+    });
+    let (ok, j) = resolve(&w);
+    assert!(!ok);
+    assert!(j["refusals"].to_string().contains("lnk"), "{j}");
+    on_side(&w, "y\n\nCake-Resolved: lnk = wip", |d| {
+        std::fs::remove_file(d.join("lnk")).unwrap();
+        std::os::unix::fs::symlink("b.txt", d.join("lnk")).unwrap();
+    });
+    let (ok, j) = resolve(&w);
+    assert!(ok, "{j}");
+    assert_eq!(
+        git(&w.work, &["ls-tree", "wip/bob", "lnk"])
+            .split(' ')
+            .next()
+            .unwrap(),
+        "120000"
+    );
+}
+
+#[test]
+fn restack_carries_the_decisions_whose_blobs_did_not_change() {
+    let w = world();
+    // f.txt and g.txt are both on main and merged into the wip; the wip edits both
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "f.txt", "a\nb\nc\n", "main adds f");
+    commit(&w.seed, "g.txt", "a\nb\nc\n", "main adds g");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    git(&w.seed, &["merge", "-q", "--no-edit", "origin/main"]);
+    write(&w.seed, "f.txt", "a\nWIP\nc\n");
+    write(&w.seed, "g.txt", "a\nWIP\nc\n");
+    git(&w.seed, &["commit", "-q", "-am", "wip edits f and g"]);
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&w.work, &["pull", "-q", "--ff-only"]);
+    // the stand edits f.txt: one decision
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "f.txt", "a\nSTAND\nc\n", "main edits f");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok, "{j}");
+    assert_eq!(
+        j["rebase"]["conflicts"][0]["files"],
+        serde_json::json!(["f.txt"])
+    );
+    on_side(&w, "x\n\nCake-Resolved: f.txt = merged", |d| {
+        write(d, "f.txt", "a\nBOTH\nc\n")
+    });
+    // the stand moves: it now also edits g.txt
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "g.txt", "a\nSTAND\nc\n", "main edits g");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+    // without --restack the side ref (which holds work) is not overwritten
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    assert!(
+        j["error"].to_string().contains("older merge")
+            || j["refusals"].to_string().contains("older"),
+        "{j}"
+    );
+    let (ok, j) = resolve(&w);
+    assert!(!ok, "stale: {j}");
+    // with it, the f.txt decision is carried and only g.txt is new
+    let (ok, j) = json(
+        &w.work,
+        &["--flatten", "--resolve", SIDE, "--restack", "--apply"],
+    );
+    assert!(!ok);
+    assert_eq!(
+        j["restacked"]["carried"],
+        serde_json::json!(["f.txt = merged"]),
+        "{j}"
+    );
+    assert_eq!(
+        j["restacked"]["undecided"],
+        serde_json::json!(["g.txt"]),
+        "{j}"
+    );
+    assert_eq!(
+        git(&w.work, &["show", &format!("{SIDE}:f.txt")]),
+        "a\nBOTH\nc"
+    );
+    assert!(git(&w.work, &["branch", "--list", "stand/*superseded*"]).contains("superseded"));
+    on_side(&w, "y\n\nCake-Resolved: g.txt = merged", |d| {
+        write(d, "g.txt", "a\nBOTH-G\nc\n")
+    });
+    let (ok, j) = resolve(&w);
+    assert!(ok, "{j}");
+    assert_eq!(git(&w.work, &["show", "wip/bob:f.txt"]), "a\nBOTH\nc");
+    assert_eq!(git(&w.work, &["show", "wip/bob:g.txt"]), "a\nBOTH-G\nc");
+}
+
+#[test]
+fn a_conflicted_path_with_a_newline_is_refused_plainly() {
+    let w = world();
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    commit(&w.seed, "nl\nx.txt", "WIP\n", "wip adds nl");
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&w.work, &["pull", "-q", "--ff-only"]);
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "nl\nx.txt", "STAND\n", "main adds nl");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+    let before = w.refs();
+    let o = cake(&w.work, &["--flatten", "--apply"]);
+    assert!(!o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        text.contains("contains a newline") && text.contains("rename that file"),
+        "{text}"
+    );
+    assert_eq!(w.refs(), before, "no side ref was written");
+}

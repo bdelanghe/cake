@@ -1446,6 +1446,7 @@ fn main() -> Result<()> {
                 flatten: args.iter().any(|a| a == "--flatten"),
                 from: args.iter().any(|a| a == "--from").then(|| arg(&args, "--from", "")),
                 resolve: args.iter().any(|a| a == "--resolve").then(|| arg(&args, "--resolve", "")),
+                restack: args.iter().any(|a| a == "--restack"),
                 now: ts,
             };
             let mut rep = cake_core::stand::report(&opts)?;
