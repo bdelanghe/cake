@@ -2140,7 +2140,10 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
         }
         let mut name = format!("backup/wip-{}{suffix}", utc(o.now));
         let mut n = 1;
-        while rev_opt(repo, &format!("refs/heads/{name}")).is_some() {
+        while let Some(there) = rev_opt(repo, &format!("refs/heads/{name}")) {
+            if there == at {
+                return Ok(name); // the other run of a race made this very backup
+            }
             n += 1;
             name = format!("backup/wip-{}-{n}{suffix}", utc(o.now));
         }
