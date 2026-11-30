@@ -93,7 +93,7 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | `fetch --github-repo o/r [--out F] [--stacks F]` | the plan's open PRs and stacks, exactly what `ice --check --open` and `serve pr --update --open` read | built |
 | `status --github-repo o/r` | per slice: PR, state, draft, mergeable, checks (required or not), review decision | built |
 | `land` | merge the ready run (landing.md) | built |
-| `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
+| `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--flatten] [--resolve REF] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
 | `sync [--onto REF] [--apply]` | drop what landed from the plan | built |
 | `watch --targets T --state D [--land]` | one pass over every wip that moved (landing.md) | built |
 | `signed-serve --targets T --state D` | serve one slice on a Bobby-signed chitin message (landing.md) | built |
@@ -166,6 +166,20 @@ The **stand** is the branch the cake sits on (`[meta] base`, default the remote'
 The rebase **source** is the local wip when it contains the remote wip (unpushed commits are carried, so none can be lost), else the remote wip (the local copy is a stale one and is replaced, so every local-only commit must be patch-equal or `--apply` refuses). The dry run exits nonzero unless every local-only commit is patch-equal and there is nothing uncommitted, no predicted conflict and no tree mismatch.
 
 `--apply` refuses, changing nothing, and names each reason; otherwise it creates `backup/wip-<UTC date-time>` at the old local tip, points the wip at the result, leaves the checkout on it, and prints what it did **not** do: the push (`git push --force-with-lease=<wip>:<old remote tip> <remote> <wip>`) and `cake sync --onto <REF> --apply` / re-ice. It never pushes and never deletes. Run again, it finds nothing to do.
+
+### `--flatten`: the derived series of changes is what matters
+
+`cake bake` and `cake ice` read the wip's tree and derive the series of changes (the slices) from it, so the wip's own commit history is not something cake needs to preserve. `cake stand --flatten [--from local|remote] [--apply]` makes the new wip the stand plus **one** commit:
+
+- its tree is the three-way merge of the wip and the stand (`git merge-tree --write-tree`, base = their merge-base). Conflicts can only come from what the stand gained since the wip last merged it, and any hand-made resolution in the wip's own "merge main into wip" commits is already in the tree that is merged, so it survives (a linear rebase replays those commits and throws the resolutions away);
+- the commit message lists the old tip, the stand, how many commits it folds and their subjects (at most 40); the author, committer and dates are the old tip's, as `bake` does for slice commits; the old history stays reachable from the old tip (kept on `backup/wip-<UTC>`);
+- `--from` picks the source wip; the default is the rule above (the local wip when it contains the remote wip, else the remote wip). Whichever side is not the source must be an ancestor of it, or its content must already be in the result (merging it into the result changes nothing), else `--apply` refuses and names the paths. In flatten mode that content check replaces the per-commit UNMATCHED refusal (what matters is whether the content is carried; the UNMATCHED list is still printed);
+- if the merge is clean, `--apply` moves the wip (same refusals as a rebase: uncommitted, mid-rebase, ignored files that would be overwritten, compare-and-swap on the old tip) and prints the push it did not do; running it again is a no-op;
+- if the merge conflicts, `--apply` writes the conflicted result (markers in the files) to a side ref `stand/wip-<UTC>` and changes nothing else; the output is the **decision list**: each conflicted file with the blob on the base, the wip and the stand, and the exit is nonzero. A person or agent resolves the files on that ref (commit there), then `cake stand --flatten --resolve stand/wip-<UTC> --apply` verifies it: the ref was made from this very wip and stand, no conflict markers remain in the conflicted files, and **nothing outside the conflicted files differs from the three-way merge**; then it makes the one commit from the resolved tree and moves the wip like a clean flatten. The side ref is kept.
+
+The invariant stated and checked is: the new wip's tree equals the merge tree (or, after `--resolve`, equals it outside the conflicted files). The derived series of changes is therefore unchanged apart from what the stand now contains; `cake sync --onto REF` in dry-run shows which slices that is. The history shape afterwards is one commit on the stand, with no merge commits.
+
+Exit status: 0 when nothing needs a human; 1 otherwise (UNMATCHED or uncommitted work, a refusal, decisions remaining). Scripts should read `--json`, which stays on stdout: `refusals`, `side_ref`, `error`, `clean`, `mode`.
 
 ## Shelf life
 
