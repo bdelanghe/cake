@@ -697,3 +697,113 @@ fn the_json_says_the_mode_and_stays_on_stdout() {
     assert!(ok);
     assert_eq!(j["mode"], "apply");
 }
+
+// ---- second review of cake#110
+
+fn main_adds(w: &W, f: impl FnOnce(&Path)) {
+    git(&w.seed, &["checkout", "-q", "main"]);
+    f(&w.seed);
+    git(&w.seed, &["add", "-A"]);
+    git(&w.seed, &["commit", "-q", "-m", "main adds"]);
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+}
+
+fn exclude(w: &W, line: &str) {
+    let p = w.work.join(".git/info/exclude");
+    let old = std::fs::read_to_string(&p).unwrap_or_default();
+    std::fs::write(p, format!("{old}{line}\n")).unwrap();
+}
+
+fn refused_and_intact(w: &W, what: &str, path: &str, keep: &str) {
+    let before = w.refs();
+    let o = cake(&w.work, &["--apply"]);
+    assert!(!o.status.success(), "{what}");
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        text.contains(path) && text.contains("overwrite"),
+        "{what}: {text}"
+    );
+    assert_eq!(w.refs(), before, "{what}");
+    assert_eq!(
+        std::fs::read_to_string(w.work.join(path)).unwrap_or_default(),
+        keep,
+        "{what}"
+    );
+}
+
+#[test]
+fn a_non_ascii_ignored_file_the_result_would_overwrite_is_refused() {
+    let w = world();
+    exclude(&w, "ö.env");
+    write(&w.work, "ö.env", "LOCAL\n");
+    main_adds(&w, |d| write(d, "ö.env", "STAND\n"));
+    refused_and_intact(&w, "non-ascii", "ö.env", "LOCAL\n");
+}
+
+#[test]
+fn an_ignored_file_is_not_destroyed_when_the_result_needs_a_directory_there() {
+    let w = world();
+    exclude(&w, "a");
+    write(&w.work, "a", "PRECIOUS\n");
+    main_adds(&w, |d| {
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        write(d, "a/b.txt", "STAND\n");
+    });
+    refused_and_intact(&w, "file vs dir", "a", "PRECIOUS\n");
+}
+
+#[test]
+fn an_ignored_directory_is_not_destroyed_when_the_result_needs_a_file_there() {
+    let w = world();
+    exclude(&w, "a/");
+    std::fs::create_dir_all(w.work.join("a")).unwrap();
+    write(&w.work, "a/x.txt", "PRECIOUS\n");
+    main_adds(&w, |d| write(d, "a", "STAND\n"));
+    refused_and_intact(&w, "dir vs file", "a/x.txt", "PRECIOUS\n");
+}
+
+#[test]
+fn a_reverted_commit_is_not_labelled_proven() {
+    let w = world();
+    commit(&w.work, "feat.txt", "feature\n", "feat");
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "feat.txt", "feature\n", "feat landed");
+    git(&w.seed, &["revert", "--no-edit", "HEAD"]);
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    diverge_remote(&w, "r.txt", "r\n", "remote only");
+    let (_, j) = json(&w.work, &[]);
+    assert_eq!(j["proven"], false, "{j}");
+    let text = String::from_utf8_lossy(&cake(&w.work, &[]).stdout).to_string();
+    assert!(!text.contains("proven: every"), "{text}");
+}
+
+#[test]
+fn a_branch_named_backup_gives_a_clean_refusal() {
+    let w = world();
+    w.main_moves(false);
+    git(&w.work, &["branch", "backup", "origin/main"]);
+    let before = w.refs();
+    let o = cake(&w.work, &["--apply"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("blocks the backup branch"));
+    assert_eq!(w.refs(), before);
+}
+
+#[test]
+fn patch_ids_see_bytes_that_are_not_utf8() {
+    let w = world();
+    std::fs::write(w.seed.join("l1.txt"), b"caf\n").unwrap();
+    git(&w.seed, &["add", "l1.txt"]);
+    git(&w.seed, &["commit", "-q", "-m", "l1"]);
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&w.work, &["pull", "-q", "--ff-only"]);
+    std::fs::write(w.work.join("l1.txt"), b"caf\xe9 LOCAL\n").unwrap();
+    git(&w.work, &["commit", "-q", "-am", "accent"]);
+    std::fs::write(w.seed.join("l1.txt"), b"caf\xe8 LOCAL\n").unwrap();
+    git(&w.seed, &["commit", "-q", "-am", "other accent"]);
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    w.fetch();
+    let (_, j) = json(&w.work, &[]);
+    assert_eq!(classes(&j), ["unmatched"], "{j}");
+}

@@ -156,6 +156,7 @@ pub struct Report {
 
 struct Out {
     ok: bool,
+    raw: Vec<u8>,
     out: String,
     err: String,
 }
@@ -189,6 +190,7 @@ fn run_env(repo: &Path, args: &[&str], envs: &[(&str, &str)], stdin: Option<&[u8
     }
     Ok(Out {
         ok: o.status.success(),
+        raw: o.stdout.clone(),
         out: String::from_utf8_lossy(&o.stdout).into_owned(),
         err: String::from_utf8_lossy(&o.stderr).into_owned(),
     })
@@ -219,6 +221,14 @@ fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
     run(repo, &["merge-base", "--is-ancestor", a, b])
         .map(|o| o.ok)
         .unwrap_or(false)
+}
+
+/// NUL-separated names (`-z`): no quoting, any byte but NUL in a path.
+fn nul(s: &str) -> Vec<String> {
+    s.split('\0')
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 fn lines(s: &str) -> Vec<String> {
@@ -280,12 +290,7 @@ fn patch_ids(repo: &Path, range: &str) -> Result<Vec<(String, Option<String>)>> 
     if !log.ok {
         bail!("git log {range}: {}", log.err.trim());
     }
-    let ids = run_env(
-        repo,
-        &["patch-id", "--verbatim"],
-        &[],
-        Some(log.out.as_bytes()),
-    )?;
+    let ids = run_env(repo, &["patch-id", "--verbatim"], &[], Some(&log.raw))?;
     let mut by: BTreeMap<String, String> = BTreeMap::new();
     for l in ids.out.lines() {
         if let Some((p, c)) = l.split_once(' ') {
@@ -436,10 +441,10 @@ struct Wt {
 }
 
 fn worktrees(repo: &Path) -> Result<Vec<Wt>> {
-    let o = git(repo, &["worktree", "list", "--porcelain"])?;
+    let o = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
     let mut out = vec![];
     let mut cur: Option<Wt> = None;
-    for l in o.lines() {
+    for l in o.split('\0') {
         if let Some(p) = l.strip_prefix("worktree ") {
             if let Some(w) = cur.take() {
                 out.push(w);
@@ -658,13 +663,14 @@ fn merge_tree(repo: &Path, source: &str, stand: &str) -> Result<(String, Vec<Str
         &[
             "merge-tree",
             "--write-tree",
+            "-z",
             "--name-only",
             "--no-messages",
             source,
             stand,
         ],
     )?;
-    let mut ls = o.out.lines();
+    let mut ls = o.out.split('\0');
     let tree = ls.next().unwrap_or("").trim().to_string();
     if o.ok {
         return Ok((tree, vec![]));
@@ -781,7 +787,7 @@ fn rebase_plan(
                 .ok()
                 .filter(|x| x.ok)
                 .map(|x| x.out.trim().to_string());
-            let files = lines(&run(&sc.path, &["diff", "--name-only", "--diff-filter=U"])?.out);
+            let files = nul(&run(&sc.path, &["diff", "-z", "--name-only", "--diff-filter=U"])?.out);
             r.conflicts.push(Conflict {
                 kind: "rebase".into(),
                 commit: stopped,
@@ -904,7 +910,7 @@ pub fn report(o: &Opts) -> Result<Report> {
             }
         }
     }
-    let proven = proof.iter().all(|p| p.class == "patch-equal");
+    let mut proven = proof.iter().all(|p| p.class == "patch-equal");
 
     // uncommitted work: the checkout, and the worktree that holds the wip
     let wts = worktrees(repo)?;
@@ -947,6 +953,10 @@ pub fn report(o: &Opts) -> Result<Report> {
     // a later revert on the stand; this cannot)
     if let (true, Some(l), Some(res)) = (src == "remote", &local, &rebase.predicted_tip) {
         rebase.local_content_missing = content_missing(repo, res, l)?;
+        // a patch the stand landed and later reverted proves nothing: the content is what counts
+        if !rebase.local_content_missing.is_empty() {
+            proven = false;
+        }
     }
 
     let mut refusals = vec![];
@@ -958,6 +968,11 @@ pub fn report(o: &Opts) -> Result<Report> {
             ));
         }
     }
+    if !rebase.noop && rebase.predicted_tip.is_some() {
+        if let Some(b) = ref_blocker(repo, "backup/wip-x") {
+            refusals.push(format!("a branch named {b} blocks the backup branch backup/wip-<UTC>: rename or remove it first"));
+        }
+    }
     if !rebase.local_content_missing.is_empty() {
         refusals.push(format!(
             "the old local wip has content the result lacks (merging it into the result would change {}): replacing the local wip would lose it",
@@ -965,20 +980,7 @@ pub fn report(o: &Opts) -> Result<Report> {
         ));
     }
     if let (Some(h), Some(l), Some(res)) = (&holder, &local, &rebase.predicted_tip) {
-        let clash: Vec<String> = lines(&git(
-            repo,
-            &[
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "--diff-filter=AT",
-                l,
-                res,
-            ],
-        )?)
-        .into_iter()
-        .filter(|p| Path::new(h).join(p).symlink_metadata().is_ok())
-        .collect();
+        let clash = overwrite_clashes(repo, h, l, res)?;
         if !clash.is_empty() {
             refusals.push(format!(
                 "the result adds paths that exist on disk, untracked or ignored, in {h}: {} (resetting would overwrite them)",
@@ -1085,10 +1087,11 @@ fn content_missing(repo: &Path, result: &str, old: &str) -> Result<Vec<String>> 
     if t == rt.trim() {
         return Ok(vec![]);
     }
-    Ok(lines(&git(
+    Ok(nul(&git(
         repo,
         &[
             "diff-tree",
+            "-z",
             "-r",
             "--name-only",
             "--no-renames",
@@ -1440,4 +1443,84 @@ mod tests {
         assert_eq!(utc(1709164799), "20240228-235959");
         assert_eq!(utc(1709251200), "20240301-000000"); // after the leap day
     }
+}
+
+/// Paths a `reset --hard` of `holder` (now at `old`) to `new` would overwrite or destroy because
+/// they exist on disk but are not tracked at `old`: an added path that exists (untracked or
+/// ignored), a file where the result needs a directory (any parent of an added path), a directory
+/// with untracked or ignored content where the result needs a file.
+fn overwrite_clashes(repo: &Path, holder: &str, old: &str, new: &str) -> Result<Vec<String>> {
+    let root = Path::new(holder);
+    let added = nul(&git(
+        repo,
+        &[
+            "diff",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=AT",
+            old,
+            new,
+        ],
+    )?);
+    let tracked = |p: &str| {
+        run(repo, &["cat-file", "-e", &format!("{old}:{p}")])
+            .map(|o| o.ok)
+            .unwrap_or(false)
+    };
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for p in &added {
+        let full = root.join(p);
+        // the path itself
+        if let Ok(m) = full.symlink_metadata() {
+            if m.is_dir() {
+                // a directory where the result needs a file: anything in it the old tip does not track
+                let under = nul(&git(
+                    repo,
+                    &["ls-tree", "-r", "-z", "--name-only", old, "--", p],
+                )?);
+                let known: BTreeSet<&String> = under.iter().collect();
+                let mut stack = vec![full.clone()];
+                while let Some(d) = stack.pop() {
+                    for e in std::fs::read_dir(&d)? {
+                        let e = e?;
+                        let path = e.path();
+                        let rel = path
+                            .strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .to_string();
+                        if e.file_type()?.is_dir() {
+                            stack.push(path);
+                        } else if !known.contains(&rel) {
+                            out.insert(rel);
+                        }
+                    }
+                }
+            } else if !tracked(p) {
+                out.insert(p.clone());
+            }
+        }
+        // a file (or symlink) where the result needs a directory
+        let parts: Vec<&str> = p.split('/').collect();
+        for i in 1..parts.len() {
+            let prefix = parts[..i].join("/");
+            if let Ok(m) = root.join(&prefix).symlink_metadata()
+                && !m.is_dir()
+                && !tracked(&prefix)
+            {
+                out.insert(prefix);
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// An existing branch that would block creating `name` (`backup/wip-x` is blocked by a branch
+/// called `backup`, or `backup/wip`): `name`'s leading path prefixes exist as branches.
+fn ref_blocker(repo: &Path, name: &str) -> Option<String> {
+    let parts: Vec<&str> = name.split('/').collect();
+    (1..parts.len())
+        .map(|i| parts[..i].join("/"))
+        .find(|p| rev_opt(repo, &format!("refs/heads/{p}")).is_some())
 }

@@ -159,7 +159,7 @@ The **stand** is the branch the cake sits on (`[meta] base`, default the remote'
 `cake stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--apply] [--json]` (`--wip` default: the branch checked out; `--onto` default: the plan's `[meta] base` at the remote, else the remote's default branch; `--fetch` runs `git fetch <remote>` first, since the proof is only as fresh as the remote-tracking refs). A dry run by default; it reports:
 
 - the remote and local wip tips, and ahead/behind of each against the stand;
-- a **proof** for every commit on the local wip and not on the remote wip or the stand: (a) patch-equal (`git patch-id --stable`) to a commit on the remote wip or the stand, (b) same subject and touched paths but a different patch (named; not proof), (c) UNMATCHED (exists nowhere remote; a merge commit has no patch-id and is unmatched);
+- a **proof** for every commit on the local wip and not on the remote wip or the stand: (a) patch-equal (`git patch-id --verbatim`) to a commit on the remote wip or the stand, (b) same subject and touched paths but a different patch (named; not proof), (c) UNMATCHED (exists nowhere remote; a merge commit has no patch-id and is unmatched);
 - uncommitted changes (tracked and untracked, in the checkout and in the worktree that holds the wip), and other local branches and worktrees holding commits reachable from no remote ref (count and tip; informational);
 - the plan: the wip commits the stand already has by patch-id (dropped), the commits replayed, and the rebase itself run in a temporary detached worktree (the checkout is never touched), any conflict named. The result's tree must equal `git merge-tree --write-tree <old wip> <stand>`; if it does not, that is a refusal.
 
