@@ -157,12 +157,17 @@ struct Out {
 fn run_env(repo: &Path, args: &[&str], envs: &[(&str, &str)], stdin: Option<&[u8]>) -> Result<Out> {
     let mut c = Command::new("git");
     c.arg("-C").arg(repo).args(args);
-    c.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0");
+    c.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
     for (k, v) in envs {
         c.env(k, v);
     }
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
-    c.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    c.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     let mut child = c.spawn().context("run git")?;
     let writer = stdin.map(|b| {
         let mut i = child.stdin.take().unwrap();
@@ -196,16 +201,25 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn rev_opt(repo: &Path, r: &str) -> Option<String> {
-    let o = run(repo, &["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")]).ok()?;
+    let o = run(
+        repo,
+        &["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")],
+    )
+    .ok()?;
     o.ok.then(|| o.out.trim().to_string())
 }
 
 fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
-    run(repo, &["merge-base", "--is-ancestor", a, b]).map(|o| o.ok).unwrap_or(false)
+    run(repo, &["merge-base", "--is-ancestor", a, b])
+        .map(|o| o.ok)
+        .unwrap_or(false)
 }
 
 fn lines(s: &str) -> Vec<String> {
-    s.lines().filter(|l| !l.is_empty()).map(String::from).collect()
+    s.lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 fn count(repo: &Path, args: &[&str]) -> Result<usize> {
@@ -216,7 +230,10 @@ fn count(repo: &Path, args: &[&str]) -> Result<usize> {
 
 /// `x` against `s`: how many commits `x` has that `s` lacks, and the reverse.
 fn pair(repo: &Path, x: &str, s: &str) -> Result<Pair> {
-    let o = git(repo, &["rev-list", "--left-right", "--count", &format!("{x}...{s}")])?;
+    let o = git(
+        repo,
+        &["rev-list", "--left-right", "--count", &format!("{x}...{s}")],
+    )?;
     let mut it = o.split_whitespace();
     let ahead = it.next().unwrap_or("0").parse()?;
     let behind = it.next().unwrap_or("0").parse()?;
@@ -229,7 +246,10 @@ fn short(s: &str) -> &str {
 
 /// `base` then the whitespace-separated revision arguments of `range` (`"A ^B ^C"`).
 fn with<'a>(base: &[&'a str], range: &'a str) -> Vec<&'a str> {
-    base.iter().copied().chain(range.split_whitespace()).collect()
+    base.iter()
+        .copied()
+        .chain(range.split_whitespace())
+        .collect()
 }
 
 /// (commit, patch-id) for every non-merge commit of `range`; `None` when the commit has no patch.
@@ -238,14 +258,27 @@ fn patch_ids(repo: &Path, range: &str) -> Result<Vec<(String, Option<String>)>> 
     let log = run(
         repo,
         &with(
-            &["log", "-p", "--no-merges", "--no-ext-diff", "--no-textconv", "--no-color", "--format=%H"],
+            &[
+                "log",
+                "-p",
+                "--no-merges",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--format=%H",
+            ],
             range,
         ),
     )?;
     if !log.ok {
         bail!("git log {range}: {}", log.err.trim());
     }
-    let ids = run_env(repo, &["patch-id", "--stable"], &[], Some(log.out.as_bytes()))?;
+    let ids = run_env(
+        repo,
+        &["patch-id", "--stable"],
+        &[],
+        Some(log.out.as_bytes()),
+    )?;
     let mut by: BTreeMap<String, String> = BTreeMap::new();
     for l in ids.out.lines() {
         if let Some((p, c)) = l.split_once(' ') {
@@ -271,7 +304,15 @@ fn metas(repo: &Path, range: &str) -> Result<Vec<Meta>> {
     let o = git(
         repo,
         &with(
-            &["-c", "core.quotepath=false", "log", "--no-merges", "--name-only", "--no-renames", "--format=%x01%H%x02%s"],
+            &[
+                "-c",
+                "core.quotepath=false",
+                "log",
+                "--no-merges",
+                "--name-only",
+                "--no-renames",
+                "--format=%x01%H%x02%s",
+            ],
             range,
         ),
     )?;
@@ -283,13 +324,19 @@ fn metas(repo: &Path, range: &str) -> Result<Vec<Meta>> {
         };
         let mut paths: Vec<String> = ls.filter(|l| !l.is_empty()).map(String::from).collect();
         paths.sort();
-        out.push(Meta { sha: sha.to_string(), subject: subject.to_string(), paths });
+        out.push(Meta {
+            sha: sha.to_string(),
+            subject: subject.to_string(),
+            paths,
+        });
     }
     Ok(out)
 }
 
 fn subject_of(repo: &Path, c: &str) -> String {
-    git(repo, &["log", "-1", "--format=%s", c]).map(|s| s.trim().to_string()).unwrap_or_default()
+    git(repo, &["log", "-1", "--format=%s", c])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------- the proof
@@ -301,10 +348,18 @@ struct Cands {
 
 /// Classify every commit of `only` (the local-only range), against the candidate ranges.
 fn classify(repo: &Path, only: &str, cands: &[Cands]) -> Result<Vec<Proof>> {
-    let all = lines(&git(repo, &with(&["rev-list", "--reverse", "--topo-order"], only))?);
-    let merges: BTreeSet<String> = lines(&git(repo, &with(&["rev-list", "--merges"], only))?).into_iter().collect();
+    let all = lines(&git(
+        repo,
+        &with(&["rev-list", "--reverse", "--topo-order"], only),
+    )?);
+    let merges: BTreeSet<String> = lines(&git(repo, &with(&["rev-list", "--merges"], only))?)
+        .into_iter()
+        .collect();
     let mine: BTreeMap<String, Option<String>> = patch_ids(repo, only)?.into_iter().collect();
-    let my_meta: BTreeMap<String, Meta> = metas(repo, only)?.into_iter().map(|m| (m.sha.clone(), m)).collect();
+    let my_meta: BTreeMap<String, Meta> = metas(repo, only)?
+        .into_iter()
+        .map(|m| (m.sha.clone(), m))
+        .collect();
     // candidate indexes
     let mut by_pid: Vec<(String, BTreeMap<String, String>)> = vec![];
     let mut by_key: Vec<(String, BTreeMap<(String, Vec<String>), String>)> = vec![];
@@ -328,21 +383,32 @@ fn classify(repo: &Path, only: &str, cands: &[Cands]) -> Result<Vec<Proof>> {
             .get(&c)
             .map(|m| m.subject.clone())
             .unwrap_or_else(|| subject_of(repo, &c));
-        let mut p = Proof { commit: c.clone(), subject, class: "unmatched".into(), counterpart: None, note: None };
+        let mut p = Proof {
+            commit: c.clone(),
+            subject,
+            class: "unmatched".into(),
+            counterpart: None,
+            note: None,
+        };
         if merges.contains(&c) {
             p.note = Some("merge commit: has no patch-id, a rebase flattens it".into());
             out.push(p);
             continue;
         }
         let hit = mine.get(&c).cloned().flatten().and_then(|pid| {
-            by_pid.iter().find_map(|(on, m)| m.get(&pid).map(|s| (on.clone(), s.clone())))
+            by_pid
+                .iter()
+                .find_map(|(on, m)| m.get(&pid).map(|s| (on.clone(), s.clone())))
         });
         if let Some((on, sha)) = hit {
             p.class = "patch-equal".into();
             p.counterpart = Some(Counterpart { commit: sha, on });
         } else if let Some(m) = my_meta.get(&c) {
             let key = (m.subject.clone(), m.paths.clone());
-            if let Some((on, sha)) = by_key.iter().find_map(|(on, k)| k.get(&key).map(|s| (on.clone(), s.clone()))) {
+            if let Some((on, sha)) = by_key
+                .iter()
+                .find_map(|(on, k)| k.get(&key).map(|s| (on.clone(), s.clone())))
+            {
                 p.class = "same-subject-paths".into();
                 p.counterpart = Some(Counterpart { commit: sha, on });
                 p.note = Some("same subject and touched paths, different patch: not proof".into());
@@ -371,7 +437,12 @@ fn worktrees(repo: &Path) -> Result<Vec<Wt>> {
             if let Some(w) = cur.take() {
                 out.push(w);
             }
-            cur = Some(Wt { path: p.to_string(), head: String::new(), branch: None, prunable: false });
+            cur = Some(Wt {
+                path: p.to_string(),
+                head: String::new(),
+                branch: None,
+                prunable: false,
+            });
         } else if let Some(w) = cur.as_mut() {
             if let Some(h) = l.strip_prefix("HEAD ") {
                 w.head = h.to_string();
@@ -388,7 +459,10 @@ fn worktrees(repo: &Path) -> Result<Vec<Wt>> {
 
 fn dirty(path: &str) -> Result<Option<Dirty>> {
     let p = Path::new(path);
-    let o = git(p, &["status", "--porcelain=v1", "-z", "--untracked-files=normal"])?;
+    let o = git(
+        p,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+    )?;
     let (mut tracked, mut untracked) = (0, 0);
     let mut files = vec![];
     let mut it = o.split('\0').filter(|e| !e.is_empty());
@@ -406,29 +480,56 @@ fn dirty(path: &str) -> Result<Option<Dirty>> {
         }
         files.push(e.to_string());
     }
-    Ok((tracked + untracked > 0).then(|| Dirty { worktree: path.to_string(), tracked, untracked, files }))
+    Ok((tracked + untracked > 0).then(|| Dirty {
+        worktree: path.to_string(),
+        tracked,
+        untracked,
+        files,
+    }))
 }
 
 fn strays(repo: &Path, wip: &str, wts: &[Wt]) -> Result<Vec<Stray>> {
     let mut out = vec![];
-    let refs = git(repo, &["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"])?;
+    let refs = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short) %(objectname)",
+            "refs/heads",
+        ],
+    )?;
     for l in refs.lines() {
-        let Some((name, tip)) = l.split_once(' ') else { continue };
+        let Some((name, tip)) = l.split_once(' ') else {
+            continue;
+        };
         if name == wip {
             continue;
         }
         let n = count(repo, &[tip, "--not", "--remotes"])?;
         if n > 0 {
-            out.push(Stray { kind: "branch".into(), name: name.into(), tip: tip.into(), commits: n });
+            out.push(Stray {
+                kind: "branch".into(),
+                name: name.into(),
+                tip: tip.into(),
+                commits: n,
+            });
         }
     }
-    for w in wts.iter().filter(|w| w.branch.is_none() && !w.prunable && !w.head.is_empty()) {
+    for w in wts
+        .iter()
+        .filter(|w| w.branch.is_none() && !w.prunable && !w.head.is_empty())
+    {
         if w.head.chars().all(|c| c == '0') {
             continue; // a bare repo's entry
         }
         let n = count(repo, &[&w.head, "--not", "--remotes"])?;
         if n > 0 {
-            out.push(Stray { kind: "worktree".into(), name: w.path.clone(), tip: w.head.clone(), commits: n });
+            out.push(Stray {
+                kind: "worktree".into(),
+                name: w.path.clone(),
+                tip: w.head.clone(),
+                commits: n,
+            });
         }
     }
     Ok(out)
@@ -437,11 +538,16 @@ fn strays(repo: &Path, wip: &str, wts: &[Wt]) -> Result<Vec<Stray>> {
 // ---------------------------------------------------------------- the stand
 
 fn plan_base(o: &Opts, wip: &str) -> Option<String> {
-    let text = std::fs::read_to_string(o.repo.join(&o.plan)).ok().or_else(|| {
-        [format!("refs/remotes/{}/{wip}", o.remote), format!("refs/heads/{wip}")]
+    let text = std::fs::read_to_string(o.repo.join(&o.plan))
+        .ok()
+        .or_else(|| {
+            [
+                format!("refs/remotes/{}/{wip}", o.remote),
+                format!("refs/heads/{wip}"),
+            ]
             .iter()
             .find_map(|r| git(&o.repo, &["show", &format!("{r}:{}", o.plan)]).ok())
-    })?;
+        })?;
     let t: toml::Table = toml::from_str(&text).ok()?;
     t.get("meta")?.get("base")?.as_str().map(String::from)
 }
@@ -458,7 +564,11 @@ fn resolve_stand(o: &Opts, wip: &str) -> Result<(String, String)> {
     }
     if let Some(b) = plan_base(o, wip) {
         let pre = format!("{}/", o.remote);
-        let cands = if b.starts_with(&pre) { vec![b.clone()] } else { vec![format!("{pre}{b}"), b.clone()] };
+        let cands = if b.starts_with(&pre) {
+            vec![b.clone()]
+        } else {
+            vec![format!("{pre}{b}"), b.clone()]
+        };
         for c in cands {
             if let Some(t) = rev_opt(&o.repo, &c) {
                 return Ok((c, t));
@@ -466,7 +576,15 @@ fn resolve_stand(o: &Opts, wip: &str) -> Result<(String, String)> {
         }
         bail!("the plan's base {b} does not resolve (try --onto)");
     }
-    let head = run(&o.repo, &["symbolic-ref", "-q", "--short", &format!("refs/remotes/{}/HEAD", o.remote)])?;
+    let head = run(
+        &o.repo,
+        &[
+            "symbolic-ref",
+            "-q",
+            "--short",
+            &format!("refs/remotes/{}/HEAD", o.remote),
+        ],
+    )?;
     let mut cands = vec![];
     if head.ok {
         cands.push(head.out.trim().to_string());
@@ -478,7 +596,10 @@ fn resolve_stand(o: &Opts, wip: &str) -> Result<(String, String)> {
             return Ok((c, t));
         }
     }
-    bail!("no default branch for remote {}: fetch it, or pass --onto", o.remote)
+    bail!(
+        "no default branch for remote {}: fetch it, or pass --onto",
+        o.remote
+    )
 }
 
 // ---------------------------------------------------------------- the rebase, off to the side
@@ -494,8 +615,24 @@ impl Scratch {
         let dir = tempfile::Builder::new().prefix("cake-stand-").tempdir()?;
         let path = dir.path().join("wt");
         let p = path.to_string_lossy().to_string();
-        git(repo, &["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--quiet", &p, at])?;
-        Ok(Scratch { repo: repo.to_path_buf(), dir, path })
+        git(
+            repo,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "--detach",
+                "--quiet",
+                &p,
+                at,
+            ],
+        )?;
+        Ok(Scratch {
+            repo: repo.to_path_buf(),
+            dir,
+            path,
+        })
     }
 }
 
@@ -510,7 +647,17 @@ impl Drop for Scratch {
 
 /// `git merge-tree --write-tree source stand`: the tree, and the conflicted paths if any.
 fn merge_tree(repo: &Path, source: &str, stand: &str) -> Result<(String, Vec<String>)> {
-    let o = run(repo, &["merge-tree", "--write-tree", "--name-only", "--no-messages", source, stand])?;
+    let o = run(
+        repo,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            source,
+            stand,
+        ],
+    )?;
     let mut ls = o.out.lines();
     let tree = ls.next().unwrap_or("").trim().to_string();
     if o.ok {
@@ -554,9 +701,22 @@ fn rebase_plan(
         .into_iter()
         .filter_map(|(c, p)| p.map(|p| (p, c)))
         .collect();
-    let in_order: Vec<String> = lines(&git(repo, &["rev-list", "--reverse", "--topo-order", &format!("{stand}..{source_tip}")])?);
+    let in_order: Vec<String> = lines(&git(
+        repo,
+        &[
+            "rev-list",
+            "--reverse",
+            "--topo-order",
+            &format!("{stand}..{source_tip}"),
+        ],
+    )?);
     let pid: BTreeMap<String, Option<String>> = mine.into_iter().collect();
-    let merges: BTreeSet<String> = lines(&git(repo, &["rev-list", "--merges", &format!("{stand}..{source_tip}")])?).into_iter().collect();
+    let merges: BTreeSet<String> = lines(&git(
+        repo,
+        &["rev-list", "--merges", &format!("{stand}..{source_tip}")],
+    )?)
+    .into_iter()
+    .collect();
     for c in in_order {
         if merges.contains(&c) {
             r.merges_flattened += 1;
@@ -580,34 +740,60 @@ fn rebase_plan(
     } else {
         let sc = Scratch::new(repo, source_tip)?;
         let ident = run(repo, &["var", "GIT_COMMITTER_IDENT"])?.ok;
-        let envs: Vec<(&str, &str)> = [
-            ("GIT_EDITOR", "true"),
-            ("GIT_SEQUENCE_EDITOR", "true"),
-        ]
-        .into_iter()
-        .chain(if ident { vec![] } else { vec![("GIT_COMMITTER_NAME", "cake stand"), ("GIT_COMMITTER_EMAIL", "cake@localhost")] })
-        .collect();
+        let envs: Vec<(&str, &str)> = [("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")]
+            .into_iter()
+            .chain(if ident {
+                vec![]
+            } else {
+                vec![
+                    ("GIT_COMMITTER_NAME", "cake stand"),
+                    ("GIT_COMMITTER_EMAIL", "cake@localhost"),
+                ]
+            })
+            .collect();
         let rb = run_env(
             &sc.path,
             &[
-                "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
-                "-c", "rebase.autoSquash=false", "-c", "rebase.updateRefs=false",
-                "rebase", "--no-autosquash", stand,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "rebase.autoSquash=false",
+                "-c",
+                "rebase.updateRefs=false",
+                "rebase",
+                "--no-autosquash",
+                stand,
             ],
             &envs,
             None,
         )?;
         if !rb.ok {
-            let stopped = run(&sc.path, &["rev-parse", "-q", "--verify", "REBASE_HEAD"]).ok().filter(|x| x.ok).map(|x| x.out.trim().to_string());
+            let stopped = run(&sc.path, &["rev-parse", "-q", "--verify", "REBASE_HEAD"])
+                .ok()
+                .filter(|x| x.ok)
+                .map(|x| x.out.trim().to_string());
             let files = lines(&run(&sc.path, &["diff", "--name-only", "--diff-filter=U"])?.out);
-            r.conflicts.push(Conflict { kind: "rebase".into(), commit: stopped, files });
+            r.conflicts.push(Conflict {
+                kind: "rebase".into(),
+                commit: stopped,
+                files,
+            });
             let _ = run(&sc.path, &["rebase", "--abort"]);
             if r.conflicts[0].files.is_empty() {
-                r.conflicts[0].files = vec![format!("(rebase failed: {})", rb.err.trim().lines().last().unwrap_or(""))];
+                r.conflicts[0].files = vec![format!(
+                    "(rebase failed: {})",
+                    rb.err.trim().lines().last().unwrap_or("")
+                )];
             }
             let (mt, mf) = merge_tree(repo, source_tip, stand).unwrap_or_default();
             if !mf.is_empty() {
-                r.conflicts.push(Conflict { kind: "merge".into(), commit: None, files: mf });
+                r.conflicts.push(Conflict {
+                    kind: "merge".into(),
+                    commit: None,
+                    files: mf,
+                });
             }
             if !mt.is_empty() {
                 r.merge_tree = Some(mt);
@@ -616,10 +802,16 @@ fn rebase_plan(
         }
         target = git(&sc.path, &["rev-parse", "HEAD"])?.trim().to_string();
     }
-    let tree = git(repo, &["rev-parse", &format!("{target}^{{tree}}")])?.trim().to_string();
+    let tree = git(repo, &["rev-parse", &format!("{target}^{{tree}}")])?
+        .trim()
+        .to_string();
     let (mt, mf) = merge_tree(repo, source_tip, stand)?;
     if !mf.is_empty() {
-        r.conflicts.push(Conflict { kind: "merge".into(), commit: None, files: mf });
+        r.conflicts.push(Conflict {
+            kind: "merge".into(),
+            commit: None,
+            files: mf,
+        });
     }
     r.tree_matches = Some(mt == tree);
     r.merge_tree = Some(mt);
@@ -649,8 +841,14 @@ pub fn report(o: &Opts) -> Result<Report> {
     if local.is_none() && remote.is_none() {
         bail!("no wip branch {wip}, locally or at {}", o.remote);
     }
-    let remote_vs_stand = remote.as_deref().map(|r| pair(repo, r, &stand_tip)).transpose()?;
-    let local_vs_stand = local.as_deref().map(|l| pair(repo, l, &stand_tip)).transpose()?;
+    let remote_vs_stand = remote
+        .as_deref()
+        .map(|r| pair(repo, r, &stand_tip))
+        .transpose()?;
+    let local_vs_stand = local
+        .as_deref()
+        .map(|l| pair(repo, l, &stand_tip))
+        .transpose()?;
     let local_vs_remote = match (&local, &remote) {
         (Some(l), Some(r)) => Some(pair(repo, l, r)?),
         _ => None,
@@ -665,8 +863,14 @@ pub fn report(o: &Opts) -> Result<Report> {
                     repo,
                     &format!("{l} ^{r} ^{stand_tip}"),
                     &[
-                        Cands { on: "remote-wip", range: format!("{l}..{r}") },
-                        Cands { on: "stand", range: format!("{l}..{stand_tip}") },
+                        Cands {
+                            on: "remote-wip",
+                            range: format!("{l}..{r}"),
+                        },
+                        Cands {
+                            on: "stand",
+                            range: format!("{l}..{stand_tip}"),
+                        },
                     ],
                 )?;
             }
@@ -674,7 +878,10 @@ pub fn report(o: &Opts) -> Result<Report> {
                 proof = classify(
                     repo,
                     &format!("{l} ^{stand_tip}"),
-                    &[Cands { on: "stand", range: format!("{l}..{stand_tip}") }],
+                    &[Cands {
+                        on: "stand",
+                        range: format!("{l}..{stand_tip}"),
+                    }],
                 )?;
             }
         }
@@ -685,8 +892,13 @@ pub fn report(o: &Opts) -> Result<Report> {
     let wts = worktrees(repo)?;
     let mut uncommitted = vec![];
     let mut seen = BTreeSet::new();
-    let here = git(repo, &["rev-parse", "--show-toplevel"]).map(|s| s.trim().to_string()).ok();
-    let holder = wts.iter().find(|w| w.branch.as_deref() == Some(&wip)).map(|w| w.path.clone());
+    let here = git(repo, &["rev-parse", "--show-toplevel"])
+        .map(|s| s.trim().to_string())
+        .ok();
+    let holder = wts
+        .iter()
+        .find(|w| w.branch.as_deref() == Some(&wip))
+        .map(|w| w.path.clone());
     for p in here.iter().chain(holder.iter()) {
         if seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p))) {
             uncommitted.extend(dirty(p)?);
@@ -704,7 +916,10 @@ pub fn report(o: &Opts) -> Result<Report> {
     let noop = match &local {
         Some(l) if is_ancestor(repo, &stand_tip, l) => match &remote {
             None => true,
-            Some(r) => run(repo, &["cherry", l, r])?.out.lines().all(|x| !x.starts_with('+')),
+            Some(r) => run(repo, &["cherry", l, r])?
+                .out
+                .lines()
+                .all(|x| !x.starts_with('+')),
         },
         _ => false,
     };
@@ -719,7 +934,11 @@ pub fn report(o: &Opts) -> Result<Report> {
     }
     if src == "remote" && local.is_some() {
         for p in proof.iter().filter(|p| p.class != "patch-equal") {
-            let what = if p.class == "unmatched" { "UNMATCHED" } else { "only similar to a remote commit" };
+            let what = if p.class == "unmatched" {
+                "UNMATCHED"
+            } else {
+                "only similar to a remote commit"
+            };
             refusals.push(format!(
                 "local commit {} {:?} is {what}: replacing the local wip with the remote wip would lose it",
                 short(&p.commit),
@@ -731,7 +950,10 @@ pub fn report(o: &Opts) -> Result<Report> {
         refusals.push(format!(
             "predicted {} conflict{} in {}",
             c.kind,
-            c.commit.as_deref().map(|x| format!(" at {}", short(x))).unwrap_or_default(),
+            c.commit
+                .as_deref()
+                .map(|x| format!(" at {}", short(x)))
+                .unwrap_or_default(),
             c.files.join(", ")
         ));
     }
@@ -742,7 +964,10 @@ pub fn report(o: &Opts) -> Result<Report> {
             rebase.merge_tree.as_deref().unwrap_or("?")
         ));
     }
-    let clean = proven && uncommitted.is_empty() && rebase.conflicts.is_empty() && rebase.tree_matches != Some(false);
+    let clean = proven
+        && uncommitted.is_empty()
+        && rebase.conflicts.is_empty()
+        && rebase.tree_matches != Some(false);
     Ok(Report {
         repo: repo.display().to_string(),
         wip,
@@ -779,22 +1004,28 @@ fn utc(ts: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + (m <= 2) as i64;
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", secs / 3600, secs % 3600 / 60, secs % 60)
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
 }
 
 /// Do what `r` predicted. Refuses (changing nothing) when `r.refusals` is not empty.
 pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
     if !r.refusals.is_empty() {
-        bail!(
-            "refused, nothing changed:\n  {}",
-            r.refusals.join("\n  ")
-        );
+        bail!("refused, nothing changed:\n  {}", r.refusals.join("\n  "));
     }
     if r.rebase.noop {
         return Ok(());
     }
     let repo = &o.repo;
-    let new = r.rebase.predicted_tip.clone().ok_or_else(|| anyhow!("no predicted result"))?;
+    let new = r
+        .rebase
+        .predicted_tip
+        .clone()
+        .ok_or_else(|| anyhow!("no predicted result"))?;
     let tree = r.rebase.predicted_tree.clone().unwrap_or_default();
     if r.rebase.tree_matches != Some(true) {
         bail!("refused, nothing changed: the result is not verified against the three-way merge");
@@ -818,14 +1049,26 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
         checkout = format!("{} is on {wip}", h.path);
     } else {
         let old = old_local.clone().unwrap_or_else(|| "0".repeat(40));
-        git(repo, &["update-ref", "-m", "cake stand", &format!("refs/heads/{wip}"), &new, &old])?;
+        git(
+            repo,
+            &[
+                "update-ref",
+                "-m",
+                "cake stand",
+                &format!("refs/heads/{wip}"),
+                &new,
+                &old,
+            ],
+        )?;
         // clean (checked), so switching loses nothing
         git(repo, &["switch", "--quiet", &wip])?;
         checkout = format!("{} is on {wip}", repo.display());
     }
     // verify what is on disk
     let now = rev_opt(repo, &format!("refs/heads/{wip}")).unwrap_or_default();
-    let now_tree = git(repo, &["rev-parse", &format!("{wip}^{{tree}}")])?.trim().to_string();
+    let now_tree = git(repo, &["rev-parse", &format!("{wip}^{{tree}}")])?
+        .trim()
+        .to_string();
     if now != new || now_tree != tree {
         bail!("the wip is {now}, expected {new}: the backup {backup} holds the old tip");
     }
@@ -841,7 +1084,8 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
         "cake sync --onto {} --apply   (the plan: drop what landed, re-base on the stand, re-ice)",
         r.stand
     ));
-    not_done.push("cake ice   (re-ice the cake on the new wip if the plan's base did not move)".into());
+    not_done
+        .push("cake ice   (re-ice the cake on the new wip if the plan's base did not move)".into());
     r.applied = Some(Applied {
         backup,
         old_tip: backup_at,
@@ -863,10 +1107,31 @@ impl Report {
             Some(x) => format!("ahead {}, behind {}", x.ahead, x.behind),
             None => "-".into(),
         };
-        let t = |x: &Option<String>| x.as_deref().map(|x| short(x).to_string()).unwrap_or("(none)".into());
-        let _ = writeln!(s, "wip {} on {}; stand {} ({})", self.wip, self.remote, self.stand, short(&self.stand_tip));
-        let _ = writeln!(s, "  remote wip {}: {} of the stand", t(&self.remote_tip), p(&self.remote_vs_stand));
-        let _ = writeln!(s, "  local wip  {}: {} of the stand", t(&self.local_tip), p(&self.local_vs_stand));
+        let t = |x: &Option<String>| {
+            x.as_deref()
+                .map(|x| short(x).to_string())
+                .unwrap_or("(none)".into())
+        };
+        let _ = writeln!(
+            s,
+            "wip {} on {}; stand {} ({})",
+            self.wip,
+            self.remote,
+            self.stand,
+            short(&self.stand_tip)
+        );
+        let _ = writeln!(
+            s,
+            "  remote wip {}: {} of the stand",
+            t(&self.remote_tip),
+            p(&self.remote_vs_stand)
+        );
+        let _ = writeln!(
+            s,
+            "  local wip  {}: {} of the stand",
+            t(&self.local_tip),
+            p(&self.local_vs_stand)
+        );
         if self.local_vs_remote.is_some() {
             let _ = writeln!(s, "  local vs remote wip: {}", p(&self.local_vs_remote));
         }
@@ -876,7 +1141,11 @@ impl Report {
                 Some(c) => format!(" = {} on {}", short(&c.commit), c.on),
                 None => String::new(),
             };
-            let n = x.note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default();
+            let n = x
+                .note
+                .as_deref()
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
             let class = match x.class.as_str() {
                 "patch-equal" => "(a) patch-equal",
                 "same-subject-paths" => "(b) similar",
@@ -884,12 +1153,26 @@ impl Report {
             };
             let _ = writeln!(s, "  {} {class}  {}{c}{n}", short(&x.commit), x.subject);
         }
-        let _ = writeln!(s, "  {}", if self.proof.is_empty() { "nothing is local-only: the local wip has nothing the remote lacks" } else if self.proven { "proven: every local-only commit is patch-equal to a remote one" } else { "NOT proven: the local wip holds commits that are not patch-equal to a remote one" });
+        let _ = writeln!(
+            s,
+            "  {}",
+            if self.proof.is_empty() {
+                "nothing is local-only: the local wip has nothing the remote lacks"
+            } else if self.proven {
+                "proven: every local-only commit is patch-equal to a remote one"
+            } else {
+                "NOT proven: the local wip holds commits that are not patch-equal to a remote one"
+            }
+        );
         if self.uncommitted.is_empty() {
             let _ = writeln!(s, "uncommitted: none");
         }
         for d in &self.uncommitted {
-            let _ = writeln!(s, "uncommitted in {}: {} tracked, {} untracked", d.worktree, d.tracked, d.untracked);
+            let _ = writeln!(
+                s,
+                "uncommitted in {}: {} tracked, {} untracked",
+                d.worktree, d.tracked, d.untracked
+            );
             for f in d.files.iter().take(20) {
                 let _ = writeln!(s, "    {f}");
             }
@@ -898,37 +1181,112 @@ impl Report {
             }
         }
         if self.unpushed_elsewhere.is_empty() {
-            let _ = writeln!(s, "other local branches and worktrees with unpushed commits: none");
+            let _ = writeln!(
+                s,
+                "other local branches and worktrees with unpushed commits: none"
+            );
         } else {
-            let _ = writeln!(s, "other local work reachable from no remote ref: {}", self.unpushed_elsewhere.len());
+            let _ = writeln!(
+                s,
+                "other local work reachable from no remote ref: {}",
+                self.unpushed_elsewhere.len()
+            );
             for x in &self.unpushed_elsewhere {
-                let _ = writeln!(s, "  {} {} tip {} ({} commits)", x.kind, x.name, short(&x.tip), x.commits);
+                let _ = writeln!(
+                    s,
+                    "  {} {} tip {} ({} commits)",
+                    x.kind,
+                    x.name,
+                    short(&x.tip),
+                    x.commits
+                );
             }
         }
         let r = &self.rebase;
-        let _ = writeln!(s, "plan: rebase the {} wip ({}) onto {}", r.source, short(&r.source_tip), self.stand);
+        let _ = writeln!(
+            s,
+            "plan: rebase the {} wip ({}) onto {}",
+            r.source,
+            short(&r.source_tip),
+            self.stand
+        );
         if r.noop {
-            let _ = writeln!(s, "  nothing to do: the local wip already has the stand and everything the remote wip has");
+            let _ = writeln!(
+                s,
+                "  nothing to do: the local wip already has the stand and everything the remote wip has"
+            );
         } else {
-            let _ = writeln!(s, "  replay {} commit(s), drop {} already on the stand by patch-id{}", r.replay.len(), r.dropped.len(),
-                if r.merges_flattened > 0 { format!(", flatten {} merge commit(s)", r.merges_flattened) } else { String::new() });
+            let _ = writeln!(
+                s,
+                "  replay {} commit(s), drop {} already on the stand by patch-id{}",
+                r.replay.len(),
+                r.dropped.len(),
+                if r.merges_flattened > 0 {
+                    format!(", flatten {} merge commit(s)", r.merges_flattened)
+                } else {
+                    String::new()
+                }
+            );
             for d in &r.dropped {
-                let _ = writeln!(s, "  drop {} {}  (= {} on the stand)", short(&d.commit), d.subject, d.on_stand.as_deref().map(short).unwrap_or("?"));
+                let _ = writeln!(
+                    s,
+                    "  drop {} {}  (= {} on the stand)",
+                    short(&d.commit),
+                    d.subject,
+                    d.on_stand.as_deref().map(short).unwrap_or("?")
+                );
             }
             if let (Some(n), Some(tip)) = (r.predicted_commits, &r.predicted_tip) {
                 let _ = writeln!(s, "  result: {} on top of the stand, tip {}", n, short(tip));
             }
             match r.tree_matches {
-                Some(true) => { let _ = writeln!(s, "  tree check: the result's tree equals the three-way merge of the old wip and the stand ({})", short(r.merge_tree.as_deref().unwrap_or(""))); }
-                Some(false) => { let _ = writeln!(s, "  tree check FAILED: result {} vs merge {}", r.predicted_tree.as_deref().unwrap_or("?"), r.merge_tree.as_deref().unwrap_or("?")); }
+                Some(true) => {
+                    let _ = writeln!(
+                        s,
+                        "  tree check: the result's tree equals the three-way merge of the old wip and the stand ({})",
+                        short(r.merge_tree.as_deref().unwrap_or(""))
+                    );
+                }
+                Some(false) => {
+                    let _ = writeln!(
+                        s,
+                        "  tree check FAILED: result {} vs merge {}",
+                        r.predicted_tree.as_deref().unwrap_or("?"),
+                        r.merge_tree.as_deref().unwrap_or("?")
+                    );
+                }
                 None => {}
             }
             for c in &r.conflicts {
-                let _ = writeln!(s, "  predicted {} conflict{}: {}", c.kind, c.commit.as_deref().map(|x| format!(" at {}", short(x))).unwrap_or_default(), c.files.join(", "));
+                let _ = writeln!(
+                    s,
+                    "  predicted {} conflict{}: {}",
+                    c.kind,
+                    c.commit
+                        .as_deref()
+                        .map(|x| format!(" at {}", short(x)))
+                        .unwrap_or_default(),
+                    c.files.join(", ")
+                );
+            }
+            if !r.conflicts.is_empty() && r.merges_flattened > 0 {
+                let _ = writeln!(
+                    s,
+                    "  note: the wip carries {} merge commit(s); a linear rebase drops their conflict resolutions, which is the likely cause",
+                    r.merges_flattened
+                );
             }
         }
         if let Some(a) = &self.applied {
-            let _ = writeln!(s, "applied: the wip is now {} (tree {}); the old tip {} is on {}; {}", short(&a.new_tip), short(&a.tree), short(&a.old_tip), a.backup, a.checkout);
+            let _ = writeln!(
+                s,
+                "applied: the wip is now {} (tree {}); the old tip {} is on {}; {}",
+                short(&a.new_tip),
+                short(&a.tree),
+                short(&a.old_tip),
+                a.backup,
+                a.checkout
+            );
             let _ = writeln!(s, "not done (yours to run):");
             for x in &a.not_done {
                 let _ = writeln!(s, "  {x}");
@@ -939,7 +1297,11 @@ impl Report {
                 let _ = writeln!(s, "  {x}");
             }
         } else if !self.rebase.noop {
-            let _ = writeln!(s, "dry run: --apply would move {} to the result (backup/wip-<UTC> keeps the old tip); nothing is pushed", self.wip);
+            let _ = writeln!(
+                s,
+                "dry run: --apply would move {} to the result (backup/wip-<UTC> keeps the old tip); nothing is pushed",
+                self.wip
+            );
         }
         s
     }
