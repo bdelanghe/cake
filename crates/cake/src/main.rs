@@ -53,7 +53,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
-  bake [--apply] [--only SLICE]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
+  bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   fridge  list the hunks held back in the fridge with the plan's reason
@@ -1430,7 +1430,7 @@ fn main() -> Result<()> {
                 let st = std::process::Command::new("git")
                     .arg("-C")
                     .arg(&repo)
-                    .args(["fetch", "--quiet", &remote])
+                    .args(["fetch", "--quiet", "--", &remote])
                     .status()?;
                 if !st.success() {
                     bail!("git fetch {remote} failed: the remote tips would be stale");
@@ -1447,7 +1447,11 @@ fn main() -> Result<()> {
             };
             let mut rep = cake_core::stand::report(&opts)?;
             let refused = if apply {
-                cake_core::stand::apply(&opts, &mut rep).err()
+                let e = cake_core::stand::apply(&opts, &mut rep).err();
+                if let (Some(e), true) = (&e, rep.refusals.is_empty()) {
+                    rep.error = Some(e.to_string());
+                }
+                e
             } else {
                 None
             };
@@ -1540,7 +1544,7 @@ fn main() -> Result<()> {
                         "every slice has landed on {onto}: the cake is eaten (nothing left to plan)"
                     ),
                     (false, false, _) => println!(
-                        "the plan waits: the wip is not rebased onto {onto} yet (cake never rewrites it)"
+                        "the plan waits: the wip is not rebased onto {onto} yet (only `cake stand --apply` rewrites it)"
                     ),
                     (false, true, false) => {
                         println!(

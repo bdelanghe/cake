@@ -109,6 +109,8 @@ pub struct Rebase {
     pub merge_tree: Option<String>,
     pub tree_matches: Option<bool>,
     pub conflicts: Vec<Conflict>,
+    /// paths where the old LOCAL tip has content the result lacks (checked when the remote wip is the source)
+    pub local_content_missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +146,10 @@ pub struct Report {
     /// the dry run's exit: nothing needs a human
     pub clean: bool,
     pub applied: Option<Applied>,
+    /// "dry-run" or "apply"
+    pub mode: String,
+    /// set when `--apply` failed after the report; the backup, if any, is named in it
+    pub error: Option<String>,
 }
 
 // ---------------------------------------------------------------- git plumbing
@@ -265,6 +271,7 @@ fn patch_ids(repo: &Path, range: &str) -> Result<Vec<(String, Option<String>)>> 
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
+                "--binary",
                 "--format=%H",
             ],
             range,
@@ -275,7 +282,7 @@ fn patch_ids(repo: &Path, range: &str) -> Result<Vec<(String, Option<String>)>> 
     }
     let ids = run_env(
         repo,
-        &["patch-id", "--stable"],
+        &["patch-id", "--verbatim"],
         &[],
         Some(log.out.as_bytes()),
     )?;
@@ -640,7 +647,6 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let p = self.path.to_string_lossy().to_string();
         let _ = run(&self.repo, &["worktree", "remove", "--force", &p]);
-        let _ = run(&self.repo, &["worktree", "prune"]);
         let _ = &self.dir;
     }
 }
@@ -691,6 +697,7 @@ fn rebase_plan(
         merge_tree: None,
         tree_matches: None,
         conflicts: vec![],
+        local_content_missing: vec![],
     };
     if noop {
         return Ok(r);
@@ -826,7 +833,18 @@ fn rebase_plan(
 pub fn report(o: &Opts) -> Result<Report> {
     let repo = &o.repo;
     let wip = match &o.wip {
-        Some(w) => w.strip_prefix("refs/heads/").unwrap_or(w).to_string(),
+        Some(w) => {
+            let w = w.strip_prefix("refs/heads/").unwrap_or(w).to_string();
+            let ok = !w.starts_with('-')
+                && w != "HEAD"
+                && run(repo, &["check-ref-format", "--branch", &w])
+                    .map(|c| c.ok && c.out.trim() == w)
+                    .unwrap_or(false);
+            if !ok {
+                bail!("--wip {w}: not a branch name");
+            }
+            w
+        }
         None => {
             let b = run(repo, &["symbolic-ref", "-q", "--short", "HEAD"])?;
             if !b.ok {
@@ -923,9 +941,51 @@ pub fn report(o: &Opts) -> Result<Report> {
         },
         _ => false,
     };
-    let rebase = rebase_plan(o, &stand_tip, src, &src_tip, noop)?;
+    let mut rebase = rebase_plan(o, &stand_tip, src, &src_tip, noop)?;
+    // when the remote wip replaces the local one, the result must already hold everything the old
+    // local tip has: merging that tip into the result changes nothing (patch-ids can be fooled by
+    // a later revert on the stand; this cannot)
+    if let (true, Some(l), Some(res)) = (src == "remote", &local, &rebase.predicted_tip) {
+        rebase.local_content_missing = content_missing(repo, res, l)?;
+    }
 
     let mut refusals = vec![];
+    for w in &wts {
+        if rebasing_branch(&w.path).as_deref() == Some(&format!("refs/heads/{wip}")) {
+            refusals.push(format!(
+                "{} is in the middle of a rebase of {wip}: finish or abort it first",
+                w.path
+            ));
+        }
+    }
+    if !rebase.local_content_missing.is_empty() {
+        refusals.push(format!(
+            "the old local wip has content the result lacks (merging it into the result would change {}): replacing the local wip would lose it",
+            rebase.local_content_missing.join(", ")
+        ));
+    }
+    if let (Some(h), Some(l), Some(res)) = (&holder, &local, &rebase.predicted_tip) {
+        let clash: Vec<String> = lines(&git(
+            repo,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=AT",
+                l,
+                res,
+            ],
+        )?)
+        .into_iter()
+        .filter(|p| Path::new(h).join(p).symlink_metadata().is_ok())
+        .collect();
+        if !clash.is_empty() {
+            refusals.push(format!(
+                "the result adds paths that exist on disk, untracked or ignored, in {h}: {} (resetting would overwrite them)",
+                clash.join(", ")
+            ));
+        }
+    }
     for d in &uncommitted {
         refusals.push(format!(
             "uncommitted changes in {}: {} tracked, {} untracked",
@@ -965,6 +1025,7 @@ pub fn report(o: &Opts) -> Result<Report> {
         ));
     }
     let clean = proven
+        && refusals.is_empty()
         && uncommitted.is_empty()
         && rebase.conflicts.is_empty()
         && rebase.tree_matches != Some(false);
@@ -987,7 +1048,54 @@ pub fn report(o: &Opts) -> Result<Report> {
         refusals,
         clean,
         applied: None,
+        mode: if o.apply { "apply" } else { "dry-run" }.into(),
+        error: None,
     })
+}
+
+/// The branch ref a worktree is in the middle of rebasing, if any.
+fn rebasing_branch(worktree: &str) -> Option<String> {
+    for d in ["rebase-merge", "rebase-apply"] {
+        let o = run(
+            Path::new(worktree),
+            &["rev-parse", "--git-path", &format!("{d}/head-name")],
+        )
+        .ok()?;
+        let p = PathBuf::from(o.out.trim());
+        let p = if p.is_absolute() {
+            p
+        } else {
+            Path::new(worktree).join(p)
+        };
+        if let Ok(t) = std::fs::read_to_string(p) {
+            return Some(t.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Paths where `old` has content that `result` lacks: the conflicts, or what changes when `old`
+/// is merged into `result`.
+fn content_missing(repo: &Path, result: &str, old: &str) -> Result<Vec<String>> {
+    let (t, conflicts) = merge_tree(repo, result, old)?;
+    if !conflicts.is_empty() {
+        return Ok(conflicts);
+    }
+    let rt = git(repo, &["rev-parse", &format!("{result}^{{tree}}")])?;
+    if t == rt.trim() {
+        return Ok(vec![]);
+    }
+    Ok(lines(&git(
+        repo,
+        &[
+            "diff-tree",
+            "-r",
+            "--name-only",
+            "--no-renames",
+            rt.trim(),
+            &t,
+        ],
+    )?))
 }
 
 // ---------------------------------------------------------------- apply
@@ -1041,36 +1149,38 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
         backup = format!("backup/wip-{}-{n}", utc(o.now));
     }
     git(repo, &["branch", "--no-track", &backup, &backup_at])?;
+    // from here on, any failure names the backup
+    let fail = |e: anyhow::Error| anyhow!("{e}; the old tip is kept on {backup}");
     let wts = worktrees(repo)?;
     let holder = wts.iter().find(|w| w.branch.as_deref() == Some(&wip));
+    let old = old_local.clone().unwrap_or_else(|| "0".repeat(40));
+    let refname = format!("refs/heads/{wip}");
+    // compare-and-swap: a commit made since the report is never lost
+    git(
+        repo,
+        &["update-ref", "-m", "cake stand", &refname, &new, &old],
+    )
+    .map_err(fail)?;
     let checkout;
     if let Some(h) = holder {
-        git(Path::new(&h.path), &["reset", "--hard", "--quiet", &new])?;
-        checkout = format!("{} is on {wip}", h.path);
+        // only a worktree that already has the wip checked out is reset; the report refused the
+        // uncommitted, untracked and ignored paths the result would overwrite
+        if let Err(e) = git(Path::new(&h.path), &["reset", "--hard", "--quiet", &new]) {
+            let _ = run(repo, &["update-ref", &refname, &old, &new]);
+            return Err(fail(e));
+        }
+        checkout = format!("{} is on {wip} and was reset to the result", h.path);
     } else {
-        let old = old_local.clone().unwrap_or_else(|| "0".repeat(40));
-        git(
-            repo,
-            &[
-                "update-ref",
-                "-m",
-                "cake stand",
-                &format!("refs/heads/{wip}"),
-                &new,
-                &old,
-            ],
-        )?;
-        // clean (checked), so switching loses nothing
-        git(repo, &["switch", "--quiet", &wip])?;
-        checkout = format!("{} is on {wip}", repo.display());
+        checkout = format!("no checkout has {wip}: every checkout was left as it was");
     }
     // verify what is on disk
-    let now = rev_opt(repo, &format!("refs/heads/{wip}")).unwrap_or_default();
-    let now_tree = git(repo, &["rev-parse", &format!("{wip}^{{tree}}")])?
+    let now = rev_opt(repo, &refname).unwrap_or_default();
+    let now_tree = git(repo, &["rev-parse", &format!("{refname}^{{tree}}")])
+        .map_err(fail)?
         .trim()
         .to_string();
     if now != new || now_tree != tree {
-        bail!("the wip is {now}, expected {new}: the backup {backup} holds the old tip");
+        bail!("the wip is {now}, expected {new}: the old tip is kept on {backup}");
     }
     let mut not_done = vec![];
     match &r.remote_tip {
@@ -1291,11 +1401,23 @@ impl Report {
             for x in &a.not_done {
                 let _ = writeln!(s, "  {x}");
             }
+        } else if let Some(e) = &self.error {
+            let _ = writeln!(s, "apply failed: {e}");
         } else if !self.refusals.is_empty() {
-            let _ = writeln!(s, "--apply would refuse:");
+            let _ = writeln!(
+                s,
+                "{}",
+                if self.mode == "apply" {
+                    "refused, nothing changed:"
+                } else {
+                    "--apply would refuse:"
+                }
+            );
             for x in &self.refusals {
                 let _ = writeln!(s, "  {x}");
             }
+        } else if self.mode == "apply" {
+            let _ = writeln!(s, "nothing to do: the wip is already on the stand");
         } else if !self.rebase.noop {
             let _ = writeln!(
                 s,

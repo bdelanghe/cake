@@ -454,3 +454,246 @@ fn a_wip_with_no_remote_copy_is_proven_against_the_stand_only() {
     assert_eq!(classes(&j), ["patch-equal", "unmatched"]);
     assert_eq!(j["proof"][0]["counterpart"]["on"], "stand");
 }
+
+// ---- the consultant's data-safety blockers on PR #110 (each of these failed before the fix)
+
+/// A diverged pair: the remote wip got `r.txt`; the local wip got `local.txt`-style work given by
+/// the caller. Both start from `world()`.
+fn diverge_remote(w: &W, file: &str, text: &str, msg: &str) {
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    commit(&w.seed, file, text, msg);
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    w.fetch();
+}
+
+#[test]
+fn indentation_only_difference_is_not_patch_equal() {
+    let w = world();
+    // both sides start from the same python file, then indent the new line differently
+    commit(
+        &w.seed,
+        "p.py",
+        "def f():\n    if x:\n        a()\n",
+        "add p.py",
+    );
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&w.work, &["pull", "-q", "--ff-only"]);
+    commit(
+        &w.work,
+        "p.py",
+        "def f():\n    if x:\n        a()\n        FIX()\n",
+        "fix inside the if",
+    );
+    w.main_moves(false);
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    commit(
+        &w.seed,
+        "p.py",
+        "def f():\n    if x:\n        a()\nFIX()\n",
+        "other",
+    );
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    w.fetch();
+    let (ok, j) = json(&w.work, &[]);
+    assert!(!ok);
+    assert_eq!(
+        classes(&j),
+        ["unmatched"],
+        "whitespace is not equality: {j}"
+    );
+    let before = w.refs();
+    let o = cake(&w.work, &["--apply"]);
+    assert!(!o.status.success());
+    assert_eq!(w.refs(), before);
+}
+
+#[test]
+fn different_binary_content_is_not_patch_equal() {
+    let w = world();
+    std::fs::write(w.seed.join("bin.dat"), b"\x00\x01base").unwrap();
+    git(&w.seed, &["add", "bin.dat"]);
+    git(&w.seed, &["commit", "-q", "-m", "add bin"]);
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&w.work, &["pull", "-q", "--ff-only"]);
+    std::fs::write(w.work.join("bin.dat"), b"\x00\x01LOCAL-PRECIOUS").unwrap();
+    git(&w.work, &["commit", "-q", "-am", "change bin"]);
+    std::fs::write(w.seed.join("bin.dat"), b"\x00\x01remote-other").unwrap();
+    git(&w.seed, &["commit", "-q", "-am", "other bin"]);
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    w.fetch();
+    let (ok, j) = json(&w.work, &[]);
+    assert!(!ok);
+    assert_eq!(classes(&j), ["unmatched"], "{j}");
+    assert!(!j["refusals"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_commit_the_stand_landed_and_then_reverted_is_not_lost() {
+    let w = world();
+    commit(&w.work, "feat.txt", "feature\n", "feat");
+    // the stand lands the same patch, then reverts it
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "feat.txt", "feature\n", "feat landed");
+    git(&w.seed, &["revert", "--no-edit", "HEAD"]);
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    diverge_remote(&w, "r.txt", "r\n", "remote only");
+    let (ok, j) = json(&w.work, &[]);
+    assert!(!ok, "{j}");
+    assert_eq!(
+        classes(&j),
+        ["patch-equal"],
+        "the patch-id alone is fooled: {j}"
+    );
+    assert_eq!(j["rebase"]["local_content_missing"][0], "feat.txt");
+    let before = w.refs();
+    let o = cake(&w.work, &["--apply"]);
+    assert!(!o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        text.contains("feat.txt") && text.contains("refused"),
+        "{text}"
+    );
+    assert!(!text.contains("dry run"));
+    assert_eq!(w.refs(), before);
+}
+
+#[test]
+fn a_bare_repo_moves_the_ref_and_reports_it() {
+    let w = world();
+    w.main_moves(false);
+    let bare = w._t.path().join("bare.git");
+    git(
+        w._t.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            w._t.path().join("origin.git").to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        &bare,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    git(&bare, &["fetch", "-q", "origin"]);
+    let (ok, j) = json(&bare, &["--wip", "wip/bob", "--apply"]);
+    assert!(ok, "{j}");
+    assert!(j["applied"].is_object(), "{j}");
+    assert_eq!(
+        git(&bare, &["rev-parse", "wip/bob"]),
+        j["applied"]["new_tip"].as_str().unwrap()
+    );
+    assert!(
+        j["applied"]["checkout"]
+            .as_str()
+            .unwrap()
+            .contains("left as it was")
+    );
+}
+
+#[test]
+fn a_wip_worktree_in_the_middle_of_a_rebase_is_refused() {
+    let w = world();
+    w.main_moves(false);
+    // stop the checkout in the middle of an interactive rebase of wip/bob
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(&w.work)
+        .args(["rebase", "-q", "-i", "HEAD~1"])
+        .env("GIT_SEQUENCE_EDITOR", "perl -pi -e 's/^pick/edit/'")
+        .envs(ENV)
+        .output()
+        .unwrap();
+    assert!(
+        git(&w.work, &["status"]).contains("rebase in progress"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let before = w.refs();
+    let o = cake(&w.work, &["--wip", "wip/bob", "--apply"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("middle of a rebase"));
+    assert_eq!(w.refs(), before);
+}
+
+#[test]
+fn a_detached_checkout_with_unpushed_work_is_never_switched() {
+    let w = world();
+    w.main_moves(false);
+    git(&w.work, &["checkout", "-q", "--detach", "origin/main"]);
+    let precious = commit(&w.work, "precious.txt", "p\n", "precious, detached");
+    let old = git(&w.work, &["rev-parse", "wip/bob"]);
+    let (ok, j) = json(&w.work, &["--wip", "wip/bob", "--apply"]);
+    assert!(ok, "{j}");
+    assert_ne!(
+        git(&w.work, &["rev-parse", "wip/bob"]),
+        old,
+        "the ref moved"
+    );
+    assert_eq!(
+        git(&w.work, &["rev-parse", "HEAD"]),
+        precious,
+        "the checkout did not"
+    );
+    assert_eq!(git(&w.work, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+}
+
+#[test]
+fn an_ignored_file_the_result_would_overwrite_is_refused() {
+    let w = world();
+    std::fs::write(w.work.join(".git/info/exclude"), "secret.env\n").unwrap();
+    write(&w.work, "secret.env", "LOCAL-SECRET\n");
+    // the stand starts tracking that path
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(
+        &w.seed,
+        "secret.env",
+        "from main\n",
+        "main tracks secret.env",
+    );
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+    let before = w.refs();
+    let o = cake(&w.work, &["--apply"]);
+    assert!(!o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        text.contains("secret.env") && text.contains("overwrite"),
+        "{text}"
+    );
+    assert_eq!(w.refs(), before);
+    assert_eq!(
+        std::fs::read_to_string(w.work.join("secret.env")).unwrap(),
+        "LOCAL-SECRET\n"
+    );
+}
+
+#[test]
+fn wip_must_be_a_branch_name() {
+    let w = world();
+    for bad in ["HEAD~1", "HEAD", "-x"] {
+        let o = cake(&w.work, &["--wip", bad]);
+        assert!(!o.status.success(), "{bad}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("not a branch name"),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn the_json_says_the_mode_and_stays_on_stdout() {
+    let w = world();
+    w.main_moves(false);
+    let (_, j) = json(&w.work, &[]);
+    assert_eq!(j["mode"], "dry-run");
+    assert!(j["error"].is_null());
+    let (ok, j) = json(&w.work, &["--apply"]);
+    assert!(ok);
+    assert_eq!(j["mode"], "apply");
+}

@@ -7,7 +7,7 @@ cake is a function of two trees and a plan: the base tree, your working commit's
 The stack is build output. You do not maintain it: change the commit or the plan and re-run, and only the slices that changed move.
 
 - **It cannot lose or duplicate code.** `cake ice` refuses a cut where any hunk is unclaimed or claimed twice, or where the slices applied in order do not give your commit's tree. `cake ice --check` is the same test, read-only, for CI.
-- **Your commit is never rewritten**, and **cake never holds a GitHub token** (GitHub is reached only through the `gh` CLI, which reads its own token).
+- **Your commit is never rewritten by the slicing verbs** (only `cake stand --apply`, run by hand, rebases it onto a newer base, and keeps a backup branch), and **cake never holds a GitHub token** (GitHub is reached only through the `gh` CLI, which reads its own token).
 - **Everything below sends nothing to GitHub.**
 
 ## Try it (nothing leaves your machine)
@@ -60,7 +60,7 @@ Error: not iced: 12 problem(s) (see `cake crumbs`)
 
 `cake crumbs` lists the same hunks. `cake bake` (add `--apply` to create the local slice branches) would make `cake/pr/crates` and `cake/pr/root`.
 
-**Undo.** Nothing to undo in your work: cake never rewrites your commit, so `HEAD` is unchanged after `bake --apply` (checked), and `git branch -D cake/<slice> ...` removes the local slice branches it made (checked); on GitHub, close the PRs. Everything else is derived files (the plan, `cake.lock`). `cake undo` only puts back the last `cake toss` of a slice.
+**Undo.** Nothing to undo in your work: the slicing verbs never rewrite your commit, so `HEAD` is unchanged after `bake --apply` (checked), and `git branch -D cake/<slice> ...` removes the local slice branches it made (checked); on GitHub, close the PRs. Everything else is derived files (the plan, `cake.lock`). `cake undo` only puts back the last `cake toss` of a slice.
 
 **Who writes a PR's title and prose?** Today, the plan *can*: a slice's `outcome` sets the title (`<n>/<m> <outcome>`) and its `prose` is the prose. When those are absent, cake still falls back to the messages of the commits in `base..wip` that touch only that slice's files (it also read the wip commit's subject for a title in the run above). So the plan is not yet the only owner; making it so is a code change, tracked separately (see docs/reference.md, "Where a PR's title and body come from").
 

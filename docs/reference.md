@@ -150,11 +150,11 @@ Each dependency comes with the `cake move` that fixes it. `cake ice` refuses a p
 
 ## After a landing (`cake sync`)
 
-`cake sync [--onto REF] [--apply]` says which slices REF (default: the plan's base) now has. The match is by content, not by order or PR: for every path a slice changes in cake.lock, REF holds what that slice, or one above it, left there (a root `Cargo.toml`/`Cargo.lock` also matches the workspace `cake bake` derived). The plan shrinks only once the author has rebased the wip onto REF; cake never rewrites the wip. Then `--apply` drops the landed slices and their pins, re-points a slice that stood on a landed one, keeps each remaining slice's branch name (the new numbering must not rename an open PR's branch), sets `[meta] base` to REF and re-ices.
+`cake sync [--onto REF] [--apply]` says which slices REF (default: the plan's base) now has. The match is by content, not by order or PR: for every path a slice changes in cake.lock, REF holds what that slice, or one above it, left there (a root `Cargo.toml`/`Cargo.lock` also matches the workspace `cake bake` derived). The plan shrinks only once the author has rebased the wip onto REF; only `cake stand --apply` rewrites the wip, by hand, with a backup. Then `--apply` drops the landed slices and their pins, re-points a slice that stood on a landed one, keeps each remaining slice's branch name (the new numbering must not rename an open PR's branch), sets `[meta] base` to REF and re-ices.
 
 ## Moving the wip onto its stand (`cake stand`)
 
-The **stand** is the branch the cake sits on (`[meta] base`, default the remote's default branch). `cake sync` waits for the author to rebase the wip onto it and never rewrites the wip; `cake stand` is the verb that does that rebase, run by hand (never by `watch` or `sync`). It is the one place cake rewrites the wip, and it keeps the wip a **series of commits** (a rebase, not a squash): `bake` and `ice` read the wip's tree, so new commit ids change nothing for them, and the plan is re-iced afterwards.
+The **stand** is the branch the cake sits on (`[meta] base`, default the remote's default branch). `cake sync` waits for the author to rebase the wip onto it and does not rewrite the wip itself; `cake stand` is the verb that does that rebase, run by hand (never by `watch` or `sync`). It is the one place cake rewrites the wip, and it keeps the wip a **series of commits** (a rebase, not a squash): `bake` and `ice` read the wip's tree, so new commit ids change nothing for them, and the plan is re-iced afterwards.
 
 `cake stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--apply] [--json]` (`--wip` default: the branch checked out; `--onto` default: the plan's `[meta] base` at the remote, else the remote's default branch; `--fetch` runs `git fetch <remote>` first, since the proof is only as fresh as the remote-tracking refs). A dry run by default; it reports:
 
@@ -169,7 +169,7 @@ The rebase **source** is the local wip when it contains the remote wip (unpushed
 
 ## Shelf life
 
-A slice is fresh until it is `stale_after` old, then stale: the default is 7 days (`[meta] stale_after`, or per slice; `14d` in the example above is an override). `cake ice` stamps each slice's `baked` time into cake.lock and re-icing keeps it. `show --foryou` lists the stale slices oldest first with land / fridge / toss. The fridge stops the clock (`[fridge] since = "YYYY-MM-DD"`). `toss` takes a slice out of the plan and logs it in `cake.oplog`; `undo` puts the last toss back; the wip is not rewritten.
+A slice is fresh until it is `stale_after` old, then stale: the default is 7 days (`[meta] stale_after`, or per slice; `14d` in the example above is an override). `cake ice` stamps each slice's `baked` time into cake.lock and re-icing keeps it. `show --foryou` lists the stale slices oldest first with land / fridge / toss. The fridge stops the clock (`[fridge] since = "YYYY-MM-DD"`). `toss` takes a slice out of the plan and logs it in `cake.oplog`; `undo` puts the last toss back; `toss` does not rewrite the wip (only `cake stand --apply` does).
 
 ## Naming
 

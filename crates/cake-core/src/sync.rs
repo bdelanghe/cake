@@ -9,7 +9,7 @@
 //!   ([`crate::cargo`]), so those two also match a derived step tree.
 //! - The plan shrinks only once the author has rebased the wip onto the trunk (the trunk is an
 //!   ancestor of the wip): before that the wip still carries the landed hunks and the old plan is
-//!   the one that ices it. cake never rewrites the wip.
+//!   the one that ices it. `sync` never rewrites the wip; only `cake stand --apply` does.
 //! - Shrinking drops the landed slices, re-points a slice based on a landed one at what that one
 //!   stood on, keeps every open PR's branch name (`head` set where the new numbering would rename
 //!   it: GitHub closes a PR whose head branch is renamed) and sets `[meta] base` to the trunk.
