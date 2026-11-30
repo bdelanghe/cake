@@ -51,7 +51,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   land ... --merge-approval <chitin msg id>   empathic/*: cake merges nothing there unless Bobby's key- or passkey-verified approval names `<repo>#<n>` and the head sha it lands
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
-  sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF, --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
+  stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes
+  sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
@@ -1411,6 +1412,57 @@ fn main() -> Result<()> {
                 if !st.success() {
                     bail!("landing the rest of the run failed");
                 }
+            }
+        }
+        Some("stand") => {
+            // the one verb that rebases the wip (cake-core stand.rs): a dry run unless --apply
+            let apply = args.iter().any(|a| a == "--apply");
+            let remote = arg(&args, "--remote", "origin");
+            let wip_arg = args
+                .iter()
+                .any(|a| a == "--wip")
+                .then(|| arg(&args, "--wip", ""));
+            let onto = args
+                .iter()
+                .any(|a| a == "--onto")
+                .then(|| arg(&args, "--onto", ""));
+            if args.iter().any(|a| a == "--fetch") {
+                let st = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["fetch", "--quiet", &remote])
+                    .status()?;
+                if !st.success() {
+                    bail!("git fetch {remote} failed: the remote tips would be stale");
+                }
+            }
+            let opts = cake_core::stand::Opts {
+                repo: repo.clone(),
+                wip: wip_arg,
+                onto,
+                remote,
+                plan: plan.clone(),
+                apply,
+                now: ts,
+            };
+            let mut rep = cake_core::stand::report(&opts)?;
+            let refused = if apply {
+                cake_core::stand::apply(&opts, &mut rep).err()
+            } else {
+                None
+            };
+            if as_json {
+                show(serde_json::to_value(&rep)?);
+            } else {
+                print!("{}", rep.text());
+            }
+            if let Some(e) = refused {
+                bail!("{e}");
+            }
+            if !apply && !rep.clean {
+                bail!(
+                    "not clean: the local wip is not proven stale or equal, or something needs a human (see above)"
+                );
             }
         }
         Some("sync") => {

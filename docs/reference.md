@@ -93,6 +93,7 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | `fetch --github-repo o/r [--out F] [--stacks F]` | the plan's open PRs and stacks, exactly what `ice --check --open` and `serve pr --update --open` read | built |
 | `status --github-repo o/r` | per slice: PR, state, draft, mergeable, checks (required or not), review decision | built |
 | `land` | merge the ready run (landing.md) | built |
+| `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
 | `sync [--onto REF] [--apply]` | drop what landed from the plan | built |
 | `watch --targets T --state D [--land]` | one pass over every wip that moved (landing.md) | built |
 | `signed-serve --targets T --state D` | serve one slice on a Bobby-signed chitin message (landing.md) | built |
@@ -150,6 +151,21 @@ Each dependency comes with the `cake move` that fixes it. `cake ice` refuses a p
 ## After a landing (`cake sync`)
 
 `cake sync [--onto REF] [--apply]` says which slices REF (default: the plan's base) now has. The match is by content, not by order or PR: for every path a slice changes in cake.lock, REF holds what that slice, or one above it, left there (a root `Cargo.toml`/`Cargo.lock` also matches the workspace `cake bake` derived). The plan shrinks only once the author has rebased the wip onto REF; cake never rewrites the wip. Then `--apply` drops the landed slices and their pins, re-points a slice that stood on a landed one, keeps each remaining slice's branch name (the new numbering must not rename an open PR's branch), sets `[meta] base` to REF and re-ices.
+
+## Moving the wip onto its stand (`cake stand`)
+
+The **stand** is the branch the cake sits on (`[meta] base`, default the remote's default branch). `cake sync` waits for the author to rebase the wip onto it and never rewrites the wip; `cake stand` is the verb that does that rebase, run by hand (never by `watch` or `sync`). It is the one place cake rewrites the wip, and it keeps the wip a **series of commits** (a rebase, not a squash): `bake` and `ice` read the wip's tree, so new commit ids change nothing for them, and the plan is re-iced afterwards.
+
+`cake stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--apply] [--json]` (`--wip` default: the branch checked out; `--onto` default: the plan's `[meta] base` at the remote, else the remote's default branch; `--fetch` runs `git fetch <remote>` first, since the proof is only as fresh as the remote-tracking refs). A dry run by default; it reports:
+
+- the remote and local wip tips, and ahead/behind of each against the stand;
+- a **proof** for every commit on the local wip and not on the remote wip or the stand: (a) patch-equal (`git patch-id --stable`) to a commit on the remote wip or the stand, (b) same subject and touched paths but a different patch (named; not proof), (c) UNMATCHED (exists nowhere remote; a merge commit has no patch-id and is unmatched);
+- uncommitted changes (tracked and untracked, in the checkout and in the worktree that holds the wip), and other local branches and worktrees holding commits reachable from no remote ref (count and tip; informational);
+- the plan: the wip commits the stand already has by patch-id (dropped), the commits replayed, and the rebase itself run in a temporary detached worktree (the checkout is never touched), any conflict named. The result's tree must equal `git merge-tree --write-tree <old wip> <stand>`; if it does not, that is a refusal.
+
+The rebase **source** is the local wip when it contains the remote wip (unpushed commits are carried, so none can be lost), else the remote wip (the local copy is a stale one and is replaced, so every local-only commit must be patch-equal or `--apply` refuses). The dry run exits nonzero unless every local-only commit is patch-equal and there is nothing uncommitted, no predicted conflict and no tree mismatch.
+
+`--apply` refuses, changing nothing, and names each reason; otherwise it creates `backup/wip-<UTC date-time>` at the old local tip, points the wip at the result, leaves the checkout on it, and prints what it did **not** do: the push (`git push --force-with-lease=<wip>:<old remote tip> <remote> <wip>`) and `cake sync --onto <REF> --apply` / re-ice. It never pushes and never deletes. Run again, it finds nothing to do.
 
 ## Shelf life
 
