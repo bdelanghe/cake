@@ -1443,6 +1443,9 @@ fn main() -> Result<()> {
                 remote,
                 plan: plan.clone(),
                 apply,
+                flatten: args.iter().any(|a| a == "--flatten"),
+                from: args.iter().any(|a| a == "--from").then(|| arg(&args, "--from", "")),
+                resolve: args.iter().any(|a| a == "--resolve").then(|| arg(&args, "--resolve", "")),
                 now: ts,
             };
             let mut rep = cake_core::stand::report(&opts)?;
@@ -1462,6 +1465,9 @@ fn main() -> Result<()> {
             }
             if let Some(e) = refused {
                 bail!("{e}");
+            }
+            if rep.side_ref.is_some() {
+                bail!("decisions remain (see above): the wip was not moved");
             }
             if !apply && !rep.clean {
                 bail!(

@@ -30,6 +30,12 @@ pub struct Opts {
     /// where the plan is looked for (a file under the repo, else a blob of the wip)
     pub plan: String,
     pub apply: bool,
+    /// `--flatten`: the new wip is the stand plus ONE commit, the three-way merge of the wip and the stand
+    pub flatten: bool,
+    /// `--from local|remote`: which wip is the source of a flatten (default: by the rule in the docs)
+    pub from: Option<String>,
+    /// `--resolve REF`: a side ref a person or agent has resolved; verify it and move the wip
+    pub resolve: Option<String>,
     /// unix seconds (names the backup branch)
     pub now: u64,
 }
@@ -90,6 +96,29 @@ pub struct Conflict {
     pub kind: String,
     pub commit: Option<String>,
     pub files: Vec<String>,
+    /// for a merge conflict: each file with the blob on each side
+    pub sides: Vec<Side>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Side {
+    pub path: String,
+    /// the blob at the merge base (none if the file is new on both sides)
+    pub base: Option<String>,
+    /// the blob on the wip being moved
+    pub wip: Option<String>,
+    /// the blob on the stand
+    pub stand: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Flat {
+    /// commits of the old wip folded into the one (not on the stand)
+    pub folded: usize,
+    /// their subjects, newest first, at most 40
+    pub subjects: Vec<String>,
+    /// the new wip commit (clean), or the commit holding the conflicted tree (side ref)
+    pub commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +140,9 @@ pub struct Rebase {
     pub conflicts: Vec<Conflict>,
     /// paths where the old LOCAL tip has content the result lacks (checked when the remote wip is the source)
     pub local_content_missing: Vec<String>,
+    /// paths where the remote wip has content the result lacks (checked when the local wip is the source of a flatten)
+    pub remote_content_missing: Vec<String>,
+    pub flatten: Option<Flat>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,6 +182,8 @@ pub struct Report {
     pub mode: String,
     /// set when `--apply` failed after the report; the backup, if any, is named in it
     pub error: Option<String>,
+    /// where a conflicted flatten was written (the wip is untouched)
+    pub side_ref: Option<String>,
 }
 
 // ---------------------------------------------------------------- git plumbing
@@ -656,15 +690,15 @@ impl Drop for Scratch {
     }
 }
 
-/// `git merge-tree --write-tree source stand`: the tree, and the conflicted paths if any.
-fn merge_tree(repo: &Path, source: &str, stand: &str) -> Result<(String, Vec<String>)> {
+/// `git merge-tree --write-tree source stand`: the tree (with conflict markers where it conflicts),
+/// and each conflicted file with the blob on each side.
+fn merge_tree_sides(repo: &Path, source: &str, stand: &str) -> Result<(String, Vec<Side>)> {
     let o = run(
         repo,
         &[
             "merge-tree",
             "--write-tree",
             "-z",
-            "--name-only",
             "--no-messages",
             source,
             stand,
@@ -675,11 +709,43 @@ fn merge_tree(repo: &Path, source: &str, stand: &str) -> Result<(String, Vec<Str
     if o.ok {
         return Ok((tree, vec![]));
     }
-    let files: Vec<String> = ls.take_while(|l| !l.is_empty()).map(String::from).collect();
     if tree.len() < 40 {
         bail!("git merge-tree: {}", o.err.trim());
     }
-    Ok((tree, files))
+    let mut sides: Vec<Side> = vec![];
+    for l in ls.take_while(|l| !l.is_empty()) {
+        // `<mode> <oid> <stage>\t<path>`
+        let Some((meta, path)) = l.split_once('\t') else {
+            continue;
+        };
+        let m: Vec<&str> = meta.split(' ').collect();
+        if m.len() < 3 {
+            continue;
+        }
+        if !sides.iter().any(|s| s.path == path) {
+            sides.push(Side {
+                path: path.to_string(),
+                base: None,
+                wip: None,
+                stand: None,
+            });
+        }
+        let s = sides.iter_mut().find(|s| s.path == path).unwrap();
+        let oid = Some(m[1].to_string());
+        match m[2] {
+            "1" => s.base = oid,
+            "2" => s.wip = oid,
+            "3" => s.stand = oid,
+            _ => {}
+        }
+    }
+    Ok((tree, sides))
+}
+
+/// [`merge_tree_sides`] with only the conflicted paths.
+fn merge_tree(repo: &Path, source: &str, stand: &str) -> Result<(String, Vec<String>)> {
+    let (t, s) = merge_tree_sides(repo, source, stand)?;
+    Ok((t, s.into_iter().map(|x| x.path).collect()))
 }
 
 fn rebase_plan(
@@ -704,6 +770,8 @@ fn rebase_plan(
         tree_matches: None,
         conflicts: vec![],
         local_content_missing: vec![],
+        remote_content_missing: vec![],
+        flatten: None,
     };
     if noop {
         return Ok(r);
@@ -792,6 +860,7 @@ fn rebase_plan(
                 kind: "rebase".into(),
                 commit: stopped,
                 files,
+                sides: vec![],
             });
             let _ = run(&sc.path, &["rebase", "--abort"]);
             if r.conflicts[0].files.is_empty() {
@@ -806,6 +875,7 @@ fn rebase_plan(
                     kind: "merge".into(),
                     commit: None,
                     files: mf,
+                    sides: vec![],
                 });
             }
             if !mt.is_empty() {
@@ -824,6 +894,7 @@ fn rebase_plan(
             kind: "merge".into(),
             commit: None,
             files: mf,
+            sides: vec![],
         });
     }
     r.tree_matches = Some(mt == tree);
@@ -835,6 +906,319 @@ fn rebase_plan(
 }
 
 // ---------------------------------------------------------------- the report
+
+// ---------------------------------------------------------------- flatten
+
+fn tree_of(repo: &Path, c: &str) -> Result<String> {
+    Ok(git(repo, &["rev-parse", &format!("{c}^{{tree}}")])?
+        .trim()
+        .to_string())
+}
+
+/// The message of the one commit: what it folds, the old tip and the stand (the trailers are
+/// what `--resolve` reads back). `conflicts`: the number of conflicted files, for a side ref.
+fn flat_message(
+    wip: &str,
+    stand: &str,
+    stand_tip: &str,
+    source_tip: &str,
+    folded: usize,
+    subjects: &[String],
+    conflicts: usize,
+) -> String {
+    let mut m = if conflicts > 0 {
+        format!("CONFLICTED ({conflicts} files) {wip} flattened onto {stand}\n\n")
+    } else {
+        format!("{wip}, flattened onto {stand}\n\n")
+    };
+    m.push_str(&format!(
+        "One commit: the three-way merge of the old wip {} and the stand {} ({}); {folded} commit(s) of the old wip are folded into it and stay reachable from the old tip.\n\n",
+        short(source_tip),
+        stand,
+        short(stand_tip)
+    ));
+    for s in subjects {
+        m.push_str(&format!("- {s}\n"));
+    }
+    if folded > subjects.len() {
+        m.push_str(&format!("- ... and {} more\n", folded - subjects.len()));
+    }
+    m.push_str(&format!(
+        "\nCake-Stand-Source: {source_tip}\nCake-Stand-Onto: {stand_tip}\n"
+    ));
+    if conflicts > 0 {
+        m.push_str(&format!("Cake-Stand-Conflicts: {conflicts}\n"));
+    }
+    m
+}
+
+/// A commit of `tree` on `stand_tip`, with the author, committer and dates of the old tip (what
+/// `cake bake` does for slice commits).
+fn commit_flat(
+    repo: &Path,
+    tree: &str,
+    stand_tip: &str,
+    source_tip: &str,
+    msg: &str,
+) -> Result<String> {
+    let id = git(
+        repo,
+        &[
+            "log",
+            "-1",
+            "--format=%an%n%ae%n%aI%n%cn%n%ce%n%cI",
+            source_tip,
+        ],
+    )?;
+    let v: Vec<&str> = id.lines().collect();
+    if v.len() < 6 {
+        bail!("cannot read the identity of {source_tip}");
+    }
+    let envs = [
+        ("GIT_AUTHOR_NAME", v[0]),
+        ("GIT_AUTHOR_EMAIL", v[1]),
+        ("GIT_AUTHOR_DATE", v[2]),
+        ("GIT_COMMITTER_NAME", v[3]),
+        ("GIT_COMMITTER_EMAIL", v[4]),
+        ("GIT_COMMITTER_DATE", v[5]),
+    ];
+    let o = run_env(
+        repo,
+        &["commit-tree", tree, "-p", stand_tip, "-F", "-"],
+        &envs,
+        Some(msg.as_bytes()),
+    )?;
+    if !o.ok {
+        bail!("git commit-tree: {}", o.err.trim());
+    }
+    Ok(o.out.trim().to_string())
+}
+
+/// `--flatten`: the new wip is the stand plus one commit whose tree is the three-way merge of the
+/// source wip and the stand. No rebase, so history shape cannot conflict: only what the stand
+/// gained since the wip last merged it can.
+fn flatten_plan(
+    o: &Opts,
+    wip: &str,
+    stand: &str,
+    stand_tip: &str,
+    src: &str,
+    src_tip: &str,
+    local: Option<&str>,
+) -> Result<Rebase> {
+    let repo = &o.repo;
+    let (mt, sides) = merge_tree_sides(repo, src_tip, stand_tip)?;
+    let range = [src_tip, "--not", stand_tip];
+    let folded = count(repo, &range)?;
+    let subjects: Vec<String> = lines(&git(
+        repo,
+        &[
+            "log",
+            "-n",
+            "40",
+            "--format=%s",
+            src_tip,
+            "--not",
+            stand_tip,
+        ],
+    )?);
+    let merges = count(repo, &["--merges", src_tip, "--not", stand_tip])?;
+    let mut r = Rebase {
+        noop: false,
+        source: src.into(),
+        source_tip: src_tip.into(),
+        replay: vec![],
+        dropped: vec![],
+        merges_flattened: merges,
+        predicted_tip: None,
+        predicted_commits: None,
+        predicted_tree: None,
+        merge_tree: Some(mt.clone()),
+        tree_matches: None,
+        conflicts: vec![],
+        local_content_missing: vec![],
+        remote_content_missing: vec![],
+        flatten: Some(Flat {
+            folded,
+            subjects: subjects.clone(),
+            commit: None,
+        }),
+    };
+    // already flattened: the local wip is the stand plus at most one commit with this very tree
+    if let Some(l) = local
+        && sides.is_empty()
+        && is_ancestor(repo, stand_tip, l)
+        && tree_of(repo, l)? == mt
+        && count(repo, &[l, "--not", stand_tip])? <= 1
+    {
+        r.noop = true;
+        return Ok(r);
+    }
+    let n = sides.len();
+    let msg = flat_message(wip, stand, stand_tip, src_tip, folded, &subjects, n);
+    if n > 0 {
+        let commit = commit_flat(repo, &mt, stand_tip, src_tip, &msg)?;
+        r.conflicts.push(Conflict {
+            kind: "merge".into(),
+            commit: None,
+            files: sides.iter().map(|s| s.path.clone()).collect(),
+            sides,
+        });
+        if let Some(f) = r.flatten.as_mut() {
+            f.commit = Some(commit);
+        }
+        return Ok(r);
+    }
+    let (tip, commits) = if tree_of(repo, stand_tip)? == mt {
+        // the stand already has everything the wip has
+        (stand_tip.to_string(), 0)
+    } else {
+        (commit_flat(repo, &mt, stand_tip, src_tip, &msg)?, 1)
+    };
+    r.tree_matches = Some(tree_of(repo, &tip)? == mt);
+    if let Some(f) = r.flatten.as_mut() {
+        f.commit = Some(tip.clone());
+    }
+    r.predicted_commits = Some(commits);
+    r.predicted_tree = Some(mt);
+    r.predicted_tip = Some(tip);
+    Ok(r)
+}
+
+fn trailer(msg: &str, key: &str) -> Option<String> {
+    msg.lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}: ")))
+        .map(|s| s.trim().to_string())
+}
+
+/// `--resolve REF`: what a person or agent made of the conflicted side ref, checked. Returns the
+/// reasons to refuse; on none, `r` carries the one commit to move the wip to.
+fn resolve_side(
+    o: &Opts,
+    wip: &str,
+    stand: &str,
+    stand_tip: &str,
+    side: &str,
+    r: &mut Rebase,
+) -> Result<Vec<String>> {
+    let repo = &o.repo;
+    let mut why = vec![];
+    let Some(tip) = rev_opt(repo, side) else {
+        return Ok(vec![format!("{side} is not a ref")]);
+    };
+    let mine = lines(&git(
+        repo,
+        &[
+            "rev-list",
+            "--reverse",
+            "--topo-order",
+            &tip,
+            "--not",
+            stand_tip,
+        ],
+    )?);
+    let orig = mine.iter().find(|c| {
+        git(repo, &["log", "-1", "--format=%B", c])
+            .map(|m| m.contains("Cake-Stand-Conflicts:"))
+            .unwrap_or(false)
+    });
+    let Some(orig) = orig else {
+        return Ok(vec![format!(
+            "{side} does not descend from a `cake stand --flatten` conflicted commit on {stand} ({})",
+            short(stand_tip)
+        )]);
+    };
+    let msg = git(repo, &["log", "-1", "--format=%B", orig])?;
+    if trailer(&msg, "Cake-Stand-Source").as_deref() != Some(&r.source_tip) {
+        why.push(format!(
+            "{side} was made from {}, but the wip to move is now {}: run --flatten --apply again",
+            trailer(&msg, "Cake-Stand-Source").unwrap_or_default(),
+            r.source_tip
+        ));
+    }
+    if trailer(&msg, "Cake-Stand-Onto").as_deref() != Some(stand_tip) {
+        why.push(format!(
+            "{side} was made on a different stand than {stand} ({}): run --flatten --apply again",
+            short(stand_tip)
+        ));
+    }
+    let conflicted: BTreeSet<String> = r
+        .conflicts
+        .iter()
+        .flat_map(|c| c.files.iter().cloned())
+        .collect();
+    if conflicted.is_empty() {
+        why.push("nothing conflicts any more: use --flatten --apply".into());
+    }
+    // the invariant: outside the conflicted files the tree is the three-way merge, unchanged
+    let (otree, ttree) = (tree_of(repo, orig)?, tree_of(repo, &tip)?);
+    let changed = lines(&git(
+        repo,
+        &[
+            "diff-tree",
+            "-r",
+            "--name-only",
+            "--no-renames",
+            &otree,
+            &ttree,
+        ],
+    )?);
+    let outside: Vec<&String> = changed
+        .iter()
+        .filter(|p| !conflicted.contains(*p))
+        .collect();
+    if !outside.is_empty() {
+        why.push(format!(
+            "the resolution changed files that were not conflicted: {}",
+            outside
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    // no conflict markers left in them
+    if !conflicted.is_empty() {
+        let mut a = vec![
+            "grep".to_string(),
+            "-l".into(),
+            "-E".into(),
+            "^(<<<<<<<|>>>>>>>) ".into(),
+            tip.clone(),
+            "--".into(),
+        ];
+        a.extend(conflicted.iter().cloned());
+        let args: Vec<&str> = a.iter().map(String::as_str).collect();
+        let g = run(repo, &args)?;
+        if g.ok {
+            let left: Vec<String> = g
+                .out
+                .lines()
+                .map(|l| l.split_once(':').map(|x| x.1).unwrap_or(l).to_string())
+                .collect();
+            why.push(format!("conflict markers remain in: {}", left.join(", ")));
+        }
+    }
+    if !why.is_empty() {
+        return Ok(why);
+    }
+    let (folded, subjects) = match &r.flatten {
+        Some(f) => (f.folded, f.subjects.clone()),
+        None => (0, vec![]),
+    };
+    let m = flat_message(wip, stand, stand_tip, &r.source_tip, folded, &subjects, 0);
+    let commit = commit_flat(repo, &ttree, stand_tip, &r.source_tip, &m)?;
+    r.conflicts.clear();
+    r.predicted_tip = Some(commit.clone());
+    r.predicted_tree = Some(ttree);
+    r.predicted_commits = Some(1);
+    // verified above: differs from the three-way merge only at the conflicted files, and no markers
+    r.tree_matches = Some(true);
+    if let Some(f) = r.flatten.as_mut() {
+        f.commit = Some(commit);
+    }
+    Ok(vec![])
+}
 
 pub fn report(o: &Opts) -> Result<Report> {
     let repo = &o.repo;
@@ -931,7 +1315,10 @@ pub fn report(o: &Opts) -> Result<Report> {
     let unpushed_elsewhere = strays(repo, &wip, &wts)?;
 
     // what --apply would do
+    let flat = o.flatten || o.resolve.is_some();
     let (src, src_tip) = match (&local, &remote) {
+        (Some(l), _) if flat && o.from.as_deref() == Some("local") => ("local", l.clone()),
+        (_, Some(r)) if flat && o.from.as_deref() == Some("remote") => ("remote", r.clone()),
         (Some(l), Some(r)) if l == r || is_ancestor(repo, r, l) => ("local", l.clone()),
         (_, Some(r)) => ("remote", r.clone()),
         (Some(l), None) => ("local", l.clone()),
@@ -947,19 +1334,41 @@ pub fn report(o: &Opts) -> Result<Report> {
         },
         _ => false,
     };
-    let mut rebase = rebase_plan(o, &stand_tip, src, &src_tip, noop)?;
+    let mut rebase = if flat {
+        flatten_plan(o, &wip, &stand, &stand_tip, src, &src_tip, local.as_deref())?
+    } else {
+        rebase_plan(o, &stand_tip, src, &src_tip, noop)?
+    };
+    let mut resolve_problems = vec![];
+    if let Some(side) = &o.resolve {
+        resolve_problems = resolve_side(o, &wip, &stand, &stand_tip, side, &mut rebase)?;
+    }
     // when the remote wip replaces the local one, the result must already hold everything the old
     // local tip has: merging that tip into the result changes nothing (patch-ids can be fooled by
     // a later revert on the stand; this cannot)
-    if let (true, Some(l), Some(res)) = (src == "remote", &local, &rebase.predicted_tip) {
+    // (a side that is an ancestor of the source is part of it: nothing to check)
+    if let (true, Some(l), Some(res)) = (src == "remote", &local, &rebase.predicted_tip)
+        && !is_ancestor(repo, l, &src_tip)
+    {
         rebase.local_content_missing = content_missing(repo, res, l)?;
         // a patch the stand landed and later reverted proves nothing: the content is what counts
         if !rebase.local_content_missing.is_empty() {
             proven = false;
         }
     }
+    if let (true, true, Some(r), Some(res)) = (flat, src == "local", &remote, &rebase.predicted_tip)
+        && !is_ancestor(repo, r, &src_tip)
+    {
+        rebase.remote_content_missing = content_missing(repo, res, r)?;
+    }
 
-    let mut refusals = vec![];
+    let mut refusals = resolve_problems;
+    if !rebase.remote_content_missing.is_empty() {
+        refusals.push(format!(
+            "the remote wip has content the result lacks (merging it into the result would change {}): flattening would drop it",
+            rebase.remote_content_missing.join(", ")
+        ));
+    }
     for w in &wts {
         if rebasing_branch(&w.path).as_deref() == Some(&format!("refs/heads/{wip}")) {
             refusals.push(format!(
@@ -994,7 +1403,7 @@ pub fn report(o: &Opts) -> Result<Report> {
             d.worktree, d.tracked, d.untracked
         ));
     }
-    if src == "remote" && local.is_some() {
+    if src == "remote" && local.is_some() && !flat {
         for p in proof.iter().filter(|p| p.class != "patch-equal") {
             let what = if p.class == "unmatched" {
                 "UNMATCHED"
@@ -1008,7 +1417,8 @@ pub fn report(o: &Opts) -> Result<Report> {
             ));
         }
     }
-    for c in &rebase.conflicts {
+    // a flatten carries its conflicts to a side ref as decisions; a rebase refuses on them
+    for c in rebase.conflicts.iter().filter(|_| !flat) {
         refusals.push(format!(
             "predicted {} conflict{} in {}",
             c.kind,
@@ -1026,7 +1436,7 @@ pub fn report(o: &Opts) -> Result<Report> {
             rebase.merge_tree.as_deref().unwrap_or("?")
         ));
     }
-    let clean = proven
+    let clean = (proven || flat)
         && refusals.is_empty()
         && uncommitted.is_empty()
         && rebase.conflicts.is_empty()
@@ -1052,6 +1462,7 @@ pub fn report(o: &Opts) -> Result<Report> {
         applied: None,
         mode: if o.apply { "apply" } else { "dry-run" }.into(),
         error: None,
+        side_ref: None,
     })
 }
 
@@ -1132,6 +1543,32 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
         return Ok(());
     }
     let repo = &o.repo;
+    if let (false, Some(f)) = (r.rebase.conflicts.is_empty(), r.rebase.flatten.as_ref()) {
+        // decisions remain: the conflicted result goes to a side ref, the wip and every checkout stay
+        let c = f
+            .commit
+            .clone()
+            .ok_or_else(|| anyhow!("no conflicted result"))?;
+        let mut name = format!("stand/wip-{}", utc(o.now));
+        let mut n = 1;
+        while rev_opt(repo, &format!("refs/heads/{name}")).is_some() {
+            n += 1;
+            name = format!("stand/wip-{}-{n}", utc(o.now));
+        }
+        git(
+            repo,
+            &[
+                "update-ref",
+                "-m",
+                "cake stand",
+                &format!("refs/heads/{name}"),
+                &c,
+                &"0".repeat(40),
+            ],
+        )?;
+        r.side_ref = Some(name);
+        return Ok(());
+    }
     let new = r
         .rebase
         .predicted_tip
@@ -1318,7 +1755,12 @@ impl Report {
         let r = &self.rebase;
         let _ = writeln!(
             s,
-            "plan: rebase the {} wip ({}) onto {}",
+            "plan: {} the {} wip ({}) onto {}",
+            if r.flatten.is_some() {
+                "flatten"
+            } else {
+                "rebase"
+            },
             r.source,
             short(&r.source_tip),
             self.stand
@@ -1329,25 +1771,34 @@ impl Report {
                 "  nothing to do: the local wip already has the stand and everything the remote wip has"
             );
         } else {
-            let _ = writeln!(
-                s,
-                "  replay {} commit(s), drop {} already on the stand by patch-id{}",
-                r.replay.len(),
-                r.dropped.len(),
-                if r.merges_flattened > 0 {
-                    format!(", flatten {} merge commit(s)", r.merges_flattened)
-                } else {
-                    String::new()
-                }
-            );
-            for d in &r.dropped {
+            if let Some(fl) = &r.flatten {
                 let _ = writeln!(
                     s,
-                    "  drop {} {}  (= {} on the stand)",
-                    short(&d.commit),
-                    d.subject,
-                    d.on_stand.as_deref().map(short).unwrap_or("?")
+                    "  one commit on the stand, the three-way merge of the wip and the stand; folds {} commit(s) ({} merge commit(s) among them) that stay reachable from the old tip",
+                    fl.folded, r.merges_flattened
                 );
+            }
+            if r.flatten.is_none() {
+                let _ = writeln!(
+                    s,
+                    "  replay {} commit(s), drop {} already on the stand by patch-id{}",
+                    r.replay.len(),
+                    r.dropped.len(),
+                    if r.merges_flattened > 0 {
+                        format!(", flatten {} merge commit(s)", r.merges_flattened)
+                    } else {
+                        String::new()
+                    }
+                );
+                for d in &r.dropped {
+                    let _ = writeln!(
+                        s,
+                        "  drop {} {}  (= {} on the stand)",
+                        short(&d.commit),
+                        d.subject,
+                        d.on_stand.as_deref().map(short).unwrap_or("?")
+                    );
+                }
             }
             if let (Some(n), Some(tip)) = (r.predicted_commits, &r.predicted_tip) {
                 let _ = writeln!(s, "  result: {} on top of the stand, tip {}", n, short(tip));
@@ -1373,16 +1824,36 @@ impl Report {
             for c in &r.conflicts {
                 let _ = writeln!(
                     s,
-                    "  predicted {} conflict{}: {}",
-                    c.kind,
+                    "  {}{}: {} file(s)",
+                    if r.flatten.is_some() {
+                        "DECISION needed, merge conflict"
+                    } else {
+                        "predicted conflict"
+                    },
                     c.commit
                         .as_deref()
                         .map(|x| format!(" at {}", short(x)))
                         .unwrap_or_default(),
-                    c.files.join(", ")
+                    c.files.len()
                 );
+                if c.sides.is_empty() {
+                    let _ = writeln!(s, "    {}", c.files.join(", "));
+                }
+                for d in &c.sides {
+                    let b = |x: &Option<String>| {
+                        x.as_deref().map(short).unwrap_or("(absent)").to_string()
+                    };
+                    let _ = writeln!(
+                        s,
+                        "    {}  base {}  wip {}  stand {}   (git show <blob> shows a side)",
+                        d.path,
+                        b(&d.base),
+                        b(&d.wip),
+                        b(&d.stand)
+                    );
+                }
             }
-            if !r.conflicts.is_empty() && r.merges_flattened > 0 {
+            if r.flatten.is_none() && !r.conflicts.is_empty() && r.merges_flattened > 0 {
                 let _ = writeln!(
                     s,
                     "  note: the wip carries {} merge commit(s); a linear rebase drops their conflict resolutions, which is the likely cause",
@@ -1404,6 +1875,12 @@ impl Report {
             for x in &a.not_done {
                 let _ = writeln!(s, "  {x}");
             }
+        } else if let Some(side) = &self.side_ref {
+            let _ = writeln!(
+                s,
+                "decisions remain: the conflicted result is on {side}; the wip {} and every checkout are untouched.\nResolve the files above on {side} (for example `git worktree add <dir> {side}`, edit, commit there), then run:\n  cake stand --repo {} --wip {} --flatten --resolve {side} --apply",
+                self.wip, self.repo, self.wip
+            );
         } else if let Some(e) = &self.error {
             let _ = writeln!(s, "apply failed: {e}");
         } else if !self.refusals.is_empty() {
@@ -1421,6 +1898,11 @@ impl Report {
             }
         } else if self.mode == "apply" {
             let _ = writeln!(s, "nothing to do: the wip is already on the stand");
+        } else if !self.rebase.conflicts.is_empty() {
+            let _ = writeln!(
+                s,
+                "dry run: --apply would write the conflicted result to stand/wip-<UTC> and leave the wip alone; the decisions above are yours"
+            );
         } else if !self.rebase.noop {
             let _ = writeln!(
                 s,

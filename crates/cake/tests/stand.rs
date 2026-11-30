@@ -806,4 +806,270 @@ fn patch_ids_see_bytes_that_are_not_utf8() {
     w.fetch();
     let (_, j) = json(&w.work, &[]);
     assert_eq!(classes(&j), ["unmatched"], "{j}");
+// ---- cake stand --flatten: the stand plus ONE commit, the three-way merge of wip and stand
+
+const SIDE: &str = "stand/wip-20261129-120000";
+
+fn heads(w: &W) -> String {
+    // every local branch except a side ref
+    w.refs()
+        .lines()
+        .filter(|l| !l.contains("refs/heads/stand/"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn flatten_a_clean_wip_is_one_commit_whose_tree_is_the_merge() {
+    let w = world();
+    w.main_moves(false);
+    let old = git(&w.work, &["rev-parse", "HEAD"]);
+    let (ok, j) = json(&w.work, &["--flatten"]);
+    assert!(ok, "{j}");
+    assert_eq!(j["rebase"]["flatten"]["folded"], 2);
+    assert_eq!(j["rebase"]["tree_matches"], true);
+    assert_eq!(
+        git(&w.work, &["rev-parse", "HEAD"]),
+        old,
+        "a dry run moves nothing"
+    );
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    let a = &j["applied"];
+    assert_eq!(
+        git(&w.work, &["rev-list", "--count", "origin/main..wip/bob"]),
+        "1"
+    );
+    assert_eq!(
+        git(&w.work, &["rev-parse", a["backup"].as_str().unwrap()]),
+        old
+    );
+    let merged = git(
+        &w.work,
+        &["merge-tree", "--write-tree", &old, "origin/main"],
+    );
+    assert_eq!(git(&w.work, &["rev-parse", "HEAD^{tree}"]), merged);
+    // the message names the old tip, the stand and what it folds; the identity is the old tip's
+    let msg = git(&w.work, &["log", "-1", "--format=%B"]);
+    assert!(msg.contains(&format!("Cake-Stand-Source: {old}")), "{msg}");
+    assert!(
+        msg.contains("- wip: a") && msg.contains("- wip: b"),
+        "{msg}"
+    );
+    assert_eq!(
+        git(&w.work, &["log", "-1", "--format=%an %aI"]),
+        git(&w.work, &["log", "-1", "--format=%an %aI", &old])
+    );
+    assert_eq!(git(&w.work, &["status", "--porcelain"]), "");
+    assert!(
+        a["not_done"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("git push --force-with-lease=wip/bob:")
+    );
+}
+
+#[test]
+fn flatten_twice_is_a_no_op() {
+    let w = world();
+    w.main_moves(false);
+    let (ok, _) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok);
+    let before = w.refs();
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    assert_eq!(j["rebase"]["noop"], true);
+    assert_eq!(w.refs(), before);
+}
+
+/// main edits b.txt; the wip merges main with a hand-made resolution; then main moves again.
+fn merged_with_resolution(w: &W) {
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "b.txt", "b\nmain b\n", "main: b");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    let m = Command::new("git")
+        .arg("-C")
+        .arg(&w.seed)
+        .args(["merge", "--no-edit", "origin/main"])
+        .envs(ENV)
+        .output()
+        .unwrap();
+    assert!(!m.status.success(), "the merge must conflict");
+    write(&w.seed, "b.txt", "b\nwip b\nmain b\n");
+    git(&w.seed, &["add", "b.txt"]);
+    git(&w.seed, &["commit", "-q", "--no-edit"]);
+    git(&w.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&w.work, &["pull", "-q", "--ff-only"]);
+    w.main_moves(false);
+}
+
+#[test]
+fn flatten_keeps_a_merge_resolution_a_rebase_throws_away() {
+    let w = world();
+    merged_with_resolution(&w);
+    // the linear rebase predicts a conflict (it replays `wip: b` over main's edit) ...
+    let (ok, j) = json(&w.work, &[]);
+    assert!(!ok);
+    assert!(!j["rebase"]["conflicts"].as_array().unwrap().is_empty());
+    // ... flatten has zero decisions: the resolution is in the tree it merges
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    assert_eq!(j["rebase"]["conflicts"].as_array().unwrap().len(), 0);
+    assert_eq!(git(&w.work, &["show", "wip/bob:b.txt"]), "b\nwip b\nmain b");
+    assert!(w.work.join("d.txt").exists());
+    assert_eq!(
+        git(&w.work, &["rev-list", "--count", "origin/main..wip/bob"]),
+        "1"
+    );
+}
+
+/// main edits the line the wip's `wip: a` edits, and the wip never merged it: a real decision.
+fn real_conflict(w: &W) {
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "a.txt", "a\nMAIN a\n", "main: a");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+}
+
+fn resolve_on_side(w: &W, text: &str) {
+    let dir = w._t.path().join("side-wt");
+    let _ = std::fs::remove_dir_all(&dir);
+    git(
+        &w.work,
+        &["worktree", "add", "-q", dir.to_str().unwrap(), SIDE],
+    );
+    write(&dir, "a.txt", text);
+    git(&dir, &["add", "a.txt"]);
+    git(&dir, &["commit", "-q", "-m", "resolved"]);
+    git(
+        &w.work,
+        &["worktree", "remove", "--force", dir.to_str().unwrap()],
+    );
+}
+
+#[test]
+fn flatten_carries_a_real_conflict_to_a_side_ref_and_resolve_moves_the_wip() {
+    let w = world();
+    real_conflict(&w);
+    let before = heads(&w);
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok, "decisions remain: nonzero");
+    assert_eq!(j["side_ref"], SIDE);
+    assert!(j["applied"].is_null());
+    let c = &j["rebase"]["conflicts"][0];
+    assert_eq!(c["files"][0], "a.txt");
+    assert!(
+        c["sides"][0]["base"].is_string()
+            && c["sides"][0]["wip"].is_string()
+            && c["sides"][0]["stand"].is_string()
+    );
+    assert_eq!(
+        heads(&w),
+        before,
+        "the wip and every other branch are untouched"
+    );
+    assert_eq!(git(&w.work, &["branch", "--list", "backup/*"]), "");
+    let o = cake(&w.work, &["--flatten"]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        text.contains("DECISION needed") && text.contains("a.txt"),
+        "{text}"
+    );
+
+    // markers left in: refused, wip untouched
+    resolve_on_side(&w, &git(&w.work, &["show", &format!("{SIDE}:a.txt")]));
+    let (ok, j) = json(&w.work, &["--flatten", "--resolve", SIDE, "--apply"]);
+    assert!(!ok);
+    assert!(
+        j["refusals"][0]
+            .as_str()
+            .unwrap()
+            .contains("conflict markers remain in: a.txt"),
+        "{j}"
+    );
+    assert_eq!(heads(&w), before);
+}
+
+#[test]
+fn resolve_moves_the_wip_and_keeps_the_backup() {
+    let w = world();
+    real_conflict(&w);
+    let old = git(&w.work, &["rev-parse", "wip/bob"]);
+    let (ok, _) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    resolve_on_side(&w, "a\nMAIN a\nwip a\n");
+    let (ok, j) = json(&w.work, &["--flatten", "--resolve", SIDE, "--apply"]);
+    assert!(ok, "{j}");
+    let a = &j["applied"];
+    assert_eq!(
+        git(&w.work, &["rev-parse", a["backup"].as_str().unwrap()]),
+        old
+    );
+    assert_eq!(
+        git(&w.work, &["rev-list", "--count", "origin/main..wip/bob"]),
+        "1"
+    );
+    assert_eq!(git(&w.work, &["show", "wip/bob:a.txt"]), "a\nMAIN a\nwip a");
+    assert_eq!(git(&w.work, &["show", "wip/bob:b.txt"]), "b\nwip b");
+    assert!(
+        a["not_done"][0]
+            .as_str()
+            .unwrap()
+            .contains("--force-with-lease=wip/bob:")
+    );
+    // the side ref is kept, nothing deleted
+    assert!(git(&w.work, &["branch", "--list", SIDE]).contains(SIDE));
+}
+
+#[test]
+fn resolve_refuses_a_change_outside_the_conflicted_files() {
+    let w = world();
+    real_conflict(&w);
+    let (ok, _) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    let dir = w._t.path().join("side-wt");
+    git(
+        &w.work,
+        &["worktree", "add", "-q", dir.to_str().unwrap(), SIDE],
+    );
+    write(&dir, "a.txt", "a\nresolved\n");
+    write(&dir, "c.txt", "tampered\n");
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "resolved"]);
+    git(
+        &w.work,
+        &["worktree", "remove", "--force", dir.to_str().unwrap()],
+    );
+    let before = heads(&w);
+    let (ok, j) = json(&w.work, &["--flatten", "--resolve", SIDE, "--apply"]);
+    assert!(!ok);
+    assert!(
+        j["refusals"][0]
+            .as_str()
+            .unwrap()
+            .contains("not conflicted: c.txt"),
+        "{j}"
+    );
+    assert_eq!(heads(&w), before);
+}
+
+#[test]
+fn flatten_refuses_when_the_old_local_wip_has_content_the_result_lacks() {
+    let w = world();
+    commit(&w.work, "u.txt", "local\n", "local only");
+    diverge_remote(&w, "r.txt", "r\n", "remote only");
+    w.main_moves(false);
+    // source = remote (the local copy diverged): u.txt would be lost
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok);
+    assert_eq!(j["rebase"]["local_content_missing"][0], "u.txt");
+    // source = local: the remote's r.txt would be lost
+    let (ok, j) = json(&w.work, &["--flatten", "--from", "local", "--apply"]);
+    assert!(!ok);
+    assert_eq!(j["rebase"]["remote_content_missing"][0], "r.txt");
+    assert_eq!(
+        git(&w.work, &["rev-list", "--count", "origin/main..wip/bob"]),
+        "3"
+    );
 }
