@@ -1,4 +1,4 @@
-//! `cake bake`: the slice branches, generated from the one wip commit. The wip is never rewritten.
+//! `cake bake`: the slice branches, generated from the one wip commit. `bake` never rewrites the wip (only `cake stand --apply` does).
 //!
 //! Each slice becomes one commit whose tree is the base plus its chain's hunks (the slices it stands
 //! on, then its own), on the commit of the slice it stands on, or on the base when it stands on the

@@ -1,7 +1,7 @@
 //! `cake watch`: serve every wip branch that moved, so nobody has to ask. For each wip in the
 //! targets file it fetches the branch and, when its head is not the one last served:
 //! 1. `cake sync --apply` onto the trunk: slices the trunk already has leave the plan (once the
-//!    author has rebased the wip; cake never rewrites it);
+//!    author has rebased the wip; `watch` never rewrites it; only `cake stand --apply` does);
 //! 2. `cake ice` on the new head: a plan that no longer cuts the wip is reported, nothing is sent;
 //! 3. a pinned slice whose tree moved is unpinned: changed content goes back to planning (its PR
 //!    to draft) until it is pinned again;
