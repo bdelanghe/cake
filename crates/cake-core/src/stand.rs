@@ -2018,11 +2018,15 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
     let old = old_local.clone().unwrap_or_else(|| "0".repeat(40));
     let refname = format!("refs/heads/{wip}");
     // compare-and-swap: a commit made since the report is never lost
-    git(
+    let mv = run(
         repo,
         &["update-ref", "-m", "cake stand", &refname, &new, &old],
-    )
-    .map_err(fail)?;
+    )?;
+    if !mv.ok {
+        bail!(
+            "refused: {wip} changed since the report (a commit, or another cake stand run); the wip was not moved. The old tip is kept on {backup}; run again"
+        );
+    }
     let checkout;
     if let Some(h) = holder {
         // only a worktree that already has the wip checked out is reset; the report refused the

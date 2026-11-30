@@ -1574,3 +1574,36 @@ fn a_conflicted_path_with_a_newline_is_refused_plainly() {
     );
     assert_eq!(w.refs(), before, "no side ref was written");
 }
+
+#[test]
+fn a_wip_that_moves_between_report_and_apply_is_a_plain_refusal_and_loses_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world();
+    w.main_moves(false);
+    let old = git(&w.work, &["rev-parse", "wip/bob"]);
+    let hook = w.work.join(".git/hooks/reference-transaction");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\n[ -n \"$IN_HOOK\" ] && exit 0\nif grep -q refs/heads/backup/; then\n  IN_HOOK=1 git update-ref refs/heads/wip/bob $(IN_HOOK=1 git commit-tree -p refs/heads/wip/bob -m sneaky \"refs/heads/wip/bob^{tree}\")\nfi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = cake(&w.work, &["--apply"]);
+    assert!(!o.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(text.contains("changed since the report"), "{text}");
+    assert!(text.contains("backup/wip-"), "{text}");
+    assert_eq!(
+        git(&w.work, &["log", "-1", "--format=%s", "wip/bob"]),
+        "sneaky"
+    );
+    assert_eq!(
+        git(&w.work, &["rev-parse", "wip/bob~1"]),
+        old,
+        "the late commit is kept"
+    );
+}
