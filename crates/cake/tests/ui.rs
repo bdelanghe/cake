@@ -212,6 +212,22 @@ fn the_shop_page_is_titled_cake_shop_and_lists_each_wip() {
 }
 
 #[test]
+fn a_target_that_cannot_be_read_says_so_in_a_sentence_not_in_command_output() {
+    let s = start();
+    // the plan's base becomes a ref the clone does not have, so `cake show` fails with a git error
+    std::fs::write(
+        s.dir.join("plan.toml"),
+        PLAN.replace("base='main'", "base='no-such-ref'"),
+    )
+    .unwrap();
+    let b = get(&s, "/t/0");
+    assert!(b.contains("The slices cannot be shown right now"), "{b}");
+    for raw in ["fatal:", "Error:", "unknown revision", "bad object", "no-such-ref^"] {
+        assert!(!b.contains(raw), "raw command output {raw:?} on the page: {b}");
+    }
+}
+
+#[test]
 fn the_shop_page_explains_how_cake_works_with_no_commerce_words() {
     let s = start();
     let b = get(&s, "/");

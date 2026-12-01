@@ -92,6 +92,27 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// What a page says when a cake command fails for a target: one plain sentence naming the part that is
+/// missing and, where the cause is one a person can act on, that cause. The command's own output (a git
+/// error, a path, a stack of contexts) is never put on the page: it goes to this server's stderr, the
+/// service's log, for whoever keeps it.
+fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
+    let text = format!("{e:#}");
+    eprintln!("{what}: {text}");
+    let why = if text.contains("bad object") || text.contains("unknown revision") {
+        // a commit the clone has not fetched, or a base the plan misnames: both read the same from here
+        "the plan names a commit or branch this target's clone does not have"
+    } else if text.contains("No such file or directory") {
+        "a file, directory or program this target needs is not where it is expected"
+    } else {
+        "cake could not read this target"
+    };
+    format!(
+        "<p class=\"bad\">{} cannot be shown right now: {why}.</p>",
+        esc(what)
+    )
+}
+
 /// Where Changeling serves GitHub's paths (`github.com/o/r/...` is `<this>/o/r/...`).
 const CHANGELING_GH: &str = "https://changeling.tail556f5b.ts.net/gh";
 
@@ -653,7 +674,7 @@ impl Ui {
                 format!("<p class=\"ok\">{} iced: every hunk has a home.</p>", mark("mark-iced.png", "check mark icon"))
             }
             Ok(v) => format!("<p class=\"bad\">not iced: {}</p>", esc(&v["reasons"].to_string())),
-            Err(e) => format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
+            Err(e) => plain_error("The slices", &e),
         };
         // stacks: each chain bottom first; a slice that stands on the trunk starts one. The
         // heading names what the chain stands on instead of repeating the bare word "stack".
@@ -706,7 +727,7 @@ impl Ui {
                 }
             }
             Ok((_, false)) => b += "<p class=\"muted\">no GitHub snapshot: drift unknown</p>",
-            Err(e) => b += &format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
+            Err(e) => b += &plain_error("The differences from GitHub", &e),
         }
         b += &format!(
             "<h2>Fridge</h2><p>{} Hunks held back on purpose, nothing lost. <a href=\"/t/{i}/fridge\">See what is in the fridge</a>.</p>",
@@ -756,7 +777,7 @@ impl Ui {
                 }
                 b += "</div>";
             }
-            Err(e) => b += &format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
+            Err(e) => b += &plain_error("This slice's hunks", &e),
         }
         // derived body and drift
         match self.served(w) {
@@ -793,7 +814,7 @@ impl Ui {
                     }
                 }
             }
-            Err(e) => b += &format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
+            Err(e) => b += &plain_error("This slice's pull request text", &e),
         }
         Ok(Some(page(&format!("{id}: {}", sl.title), &sl.title, &b)))
     }
@@ -912,7 +933,7 @@ impl Ui {
                 Ok(None) => ("404 Not Found", page("404", "404", "<p>not found</p>")),
                 Err(e) => (
                     "500 Internal Server Error",
-                    page("error", "error", &format!("<pre>{}</pre>", esc(&format!("{e:#}")))),
+                    page("error", "error", &plain_error("This page", &e)),
                 ),
             }
         };
