@@ -436,9 +436,12 @@ impl Ui {
                 let i = self.idx(n)?;
                 self.cached(i, "", || Ok(Some(self.target(i)?)))?
             }
-            ["t", n, "s", id] => {
+            // a slice id may hold slashes (`pr/02-goldens-core`, as every plan served to GitHub has):
+            // everything after `s/` is the id. Matching one segment only made each such link a 404.
+            ["t", n, "s", id @ ..] if !id.is_empty() => {
                 let i = self.idx(n)?;
-                self.cached(i, &format!("s/{id}"), || self.slice(i, id))?
+                let id = id.join("/");
+                self.cached(i, &format!("s/{id}"), || self.slice(i, &id))?
             }
             ["t", n, "fridge"] => Some(self.fridge(self.idx(n)?)?),
             ["t", n, "pins"] => Some(self.pins_page(self.idx(n)?)?),
