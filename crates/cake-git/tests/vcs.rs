@@ -507,7 +507,7 @@ fn file_diffs_carry_hunks_and_lines() {
     let b = f.commit(&[a], &[("t", "1\ntwo\n3\n4\n"), ("nonl", "y")], "b", A + 1);
     f.branch("a", a);
     f.branch("b", b);
-    let d = f.vcs.file_diffs("a", "b", 0).unwrap();
+    let d = f.vcs.file_diffs("a", "b", 0, false).unwrap();
     let t = d.iter().find(|x| x.path == "t").unwrap();
     assert_eq!(t.kind, ChangeKind::Modified);
     assert!(!t.binary);
@@ -523,8 +523,56 @@ fn file_diffs_carry_hunks_and_lines() {
     );
     let n = d.iter().find(|x| x.path == "nonl").unwrap();
     assert!(n.hunks[0].lines.iter().any(|l| l.kind == LineKind::NoNewline));
-    let with_context = f.vcs.file_diffs("a", "b", 3).unwrap();
+    let with_context = f.vcs.file_diffs("a", "b", 3, false).unwrap();
     assert!(with_context[1].hunks[0].lines.iter().any(|l| l.kind == LineKind::Context));
+}
+
+#[test]
+fn a_rename_shows_only_what_changed_when_renames_are_on() {
+    let f = Fx::new();
+    let body = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n";
+    let a = f.commit(&[], &[("old.txt", body)], "a", A);
+    let b = f.commit(&[a], &[("new.txt", &body.replace("l5", "L5"))], "b", A + 1);
+    f.branch("a", a);
+    f.branch("b", b);
+    let added = |d: &[FileDiff]| -> usize {
+        d.iter().flat_map(|x| &x.hunks).flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Added).count()
+    };
+    let with = f.vcs.file_diffs("a", "b", 0, true).unwrap();
+    assert_eq!(with.len(), 1);
+    assert_eq!(with[0].kind, ChangeKind::Renamed);
+    assert_eq!(with[0].path, "new.txt");
+    assert_eq!(added(&with), 1);
+    let without = f.vcs.file_diffs("a", "b", 0, false).unwrap();
+    assert_eq!(added(&without), 8, "no renames: the whole file is new");
+}
+
+#[test]
+fn words_are_found_whole_across_every_file() {
+    let f = Fx::new();
+    let c = f.commit(
+        &[],
+        &[("a.rs", "fn alpha() {}\nlet beta_2 = 1;\n"), ("d/b.txt", "gamma-delta\nepsilonX\n"), ("bin", "\0zeta\0")],
+        "c",
+        A,
+    );
+    f.branch("main", c);
+    let w = |ws: &[&str]| -> Vec<String> {
+        f.vcs.words_in("main", &ws.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap().into_iter().collect()
+    };
+    // the binary says the same: `git grep -q -w -F -e <word> main`
+    for word in ["alpha", "beta_2", "beta", "gamma", "delta", "epsilon", "epsilonX", "zeta", "nothing"] {
+        let hit = Command::new("git")
+            .arg("-C")
+            .arg(f.path())
+            .args(["grep", "-q", "-w", "-F", "-e", word, "main"])
+            .status()
+            .unwrap()
+            .success();
+        assert_eq!(w(&[word]).len() == 1, hit, "{word}");
+    }
+    assert_eq!(w(&["alpha", "nothing", "gamma"]), vec!["alpha", "gamma"]);
+    assert!(f.vcs.words_in("nope", &["x".to_string()]).is_err());
 }
 
 /// The patch the old code asked for: `git diff -U0 --no-color --no-ext-diff --binary base wip`.
@@ -665,6 +713,131 @@ fn refs_listing() {
     assert_eq!(f.vcs.symbolic_target("refs/heads/alpha").unwrap(), None, "not a symbolic ref");
     assert!(f.vcs.top_level().unwrap().canonicalize().unwrap() == f.path().canonicalize().unwrap());
     assert!(f.vcs.common_dir().unwrap().ends_with(".git") || f.vcs.common_dir().unwrap().ends_with(".git/"));
+}
+
+#[test]
+fn branch_names_are_judged_as_check_ref_format_judges_them() {
+    let f = Fx::new();
+    let c = f.commit(&[], &[("a", "1")], "a", A);
+    f.branch("main", c);
+    f.repo.set_head("refs/heads/main").unwrap();
+    for name in [
+        "main", "wip/bob", "a-b", "a.b", "feat/x/y", "wip/bob.lock", "a..b", "a b", "a~b", "a^b", "a:b", "a?b", "a*b",
+        "a[b", "a\\b", "-x", "@{-1}", "@", "a@{b", "/a", "a/", "a//b", ".a", "a.", "a/.b", "a\tb", "a\u{7f}b", "HEAD", "é",
+    ] {
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(f.path())
+            .args(["check-ref-format", "--branch", name])
+            .output()
+            .unwrap();
+        let git_says = git.status.success() && String::from_utf8_lossy(&git.stdout).trim() == name;
+        // cake's own rule on top of the check: not `-x`, not HEAD
+        let ours = f.vcs.is_branch_name(name) && !name.starts_with('-') && name != "HEAD";
+        let theirs = git_says && !name.starts_with('-') && name != "HEAD";
+        assert_eq!(ours, theirs, "{name:?}");
+    }
+    assert_eq!(f.vcs.current_branch().unwrap().as_deref(), Some("main"));
+    f.repo.set_head_detached(c).unwrap();
+    assert_eq!(f.vcs.current_branch().unwrap(), None);
+}
+
+#[test]
+fn a_rebase_in_progress_names_its_branch() {
+    let f = Fx::new();
+    let c = f.commit(&[], &[("a", "1")], "a", A);
+    f.branch("main", c);
+    assert_eq!(f.vcs.rebasing_branch(f.path()).unwrap(), None);
+    let gitdir = f.repo.path().to_path_buf();
+    std::fs::create_dir_all(gitdir.join("rebase-merge")).unwrap();
+    std::fs::write(gitdir.join("rebase-merge/head-name"), "refs/heads/wip/x\n").unwrap();
+    assert_eq!(f.vcs.rebasing_branch(f.path()).unwrap().as_deref(), Some("refs/heads/wip/x"));
+    // the modes of what sits at a path
+    let c2 = f.commit_modes(
+        &[c],
+        &[("a", b"1", 0o100644), ("run", b"x", 0o100755), ("l", b"a", 0o120000), ("d/f", b"f", 0o100644)],
+        "m",
+        A + 1,
+    );
+    f.branch("m", c2);
+    for (p, want) in [("a", "100644"), ("run", "100755"), ("l", "120000"), ("d", "040000")] {
+        let ls = f.git(&["ls-tree", "m", "--", p]);
+        assert_eq!(ls.split(' ').next().unwrap(), want);
+        assert_eq!(f.vcs.mode_at("m", p).unwrap().as_deref(), Some(want), "{p}");
+    }
+    assert_eq!(f.vcs.mode_at("m", "none").unwrap(), None);
+}
+
+#[test]
+fn refs_are_deleted_only_as_expected() {
+    let f = Fx::new();
+    let c1 = f.commit(&[], &[("a", "1")], "1", A);
+    let c2 = f.commit(&[c1], &[("a", "2")], "2", A + 1);
+    f.branch("x", c1);
+    let v = &f.vcs;
+    assert!(matches!(v.delete_ref("refs/heads/x", &Expect::At(CommitId::new(c2.to_string()))), Err(VcsError::RefMoved(_))));
+    assert!(matches!(v.delete_ref("refs/heads/x", &Expect::Missing), Err(VcsError::RefMoved(_))));
+    assert!(matches!(v.delete_ref("refs/heads/none", &Expect::Any), Err(VcsError::RefMoved(_))));
+    assert!(f.repo.find_reference("refs/heads/x").is_ok());
+    v.delete_ref("refs/heads/x", &Expect::At(CommitId::new(c1.to_string()))).unwrap();
+    assert!(f.repo.find_reference("refs/heads/x").is_err());
+    f.branch("y", c1);
+    v.delete_ref("refs/heads/y", &Expect::Any).unwrap();
+    assert!(f.repo.find_reference("refs/heads/y").is_err());
+}
+
+#[test]
+fn a_tree_is_edited_by_mode_and_by_removal() {
+    let f = Fx::new();
+    let a = f.commit(&[], &[("keep", "k\n"), ("gone", "g\n"), ("d/x", "x\n")], "a", A);
+    f.branch("a", a);
+    let blob = f.vcs.write_blob(b"#!/bin/sh\n").unwrap();
+    let t = f
+        .vcs
+        .edit_tree(
+            "a",
+            &[
+                TreeEdit::Set { path: "run.sh".into(), mode: "100755".into(), id: ObjectId::new(blob.to_string()) },
+                TreeEdit::Set { path: "link".into(), mode: "120000".into(), id: ObjectId::new(f.vcs.write_blob(b"keep").unwrap().to_string()) },
+                TreeEdit::Remove("gone".into()),
+                TreeEdit::Remove("never-there".into()),
+                TreeEdit::Remove("d/x".into()),
+            ],
+        )
+        .unwrap();
+    let listing = f.git(&["ls-tree", "-r", &t]);
+    assert!(listing.contains("100755 blob") && listing.contains("run.sh"));
+    assert!(listing.contains("120000 blob") && listing.contains("link"));
+    assert!(!listing.contains("gone") && !listing.contains("d/x"));
+    assert!(listing.contains("keep"));
+    f.git(&["fsck", "--strict", "--no-dangling"]);
+    assert!(f.vcs.edit_tree("nope", &[]).is_err());
+    assert!(matches!(
+        f.vcs.edit_tree("a", &[TreeEdit::Set { path: "p".into(), mode: "zz".into(), id: ObjectId::new(blob.to_string()) }]),
+        Err(VcsError::Invalid(_))
+    ));
+}
+
+#[test]
+fn cherry_marks_what_upstream_already_has() {
+    let d = tempfile::tempdir().unwrap();
+    init_with_binary(d.path());
+    write_commit(d.path(), "f", "1\n2\n3\n", "base");
+    git_in(d.path(), &["branch", "up"]);
+    write_commit(d.path(), "g", "g\n", "in head only");
+    git_in(d.path(), &["checkout", "-q", "up"]);
+    write_commit(d.path(), "h", "h\n", "up only");
+    git_in(d.path(), &["checkout", "-q", "main"]);
+    let v = LibgitVcs::open(d.path()).unwrap();
+    let got = v.cherry("up", "main").unwrap();
+    assert_eq!(got.len(), 1);
+    assert!(!got[0].1, "'in head only' is nowhere upstream");
+    // the same change made on the other side is recognised
+    git_in(d.path(), &["checkout", "-q", "up"]);
+    write_commit(d.path(), "g", "g\n", "in head only, again");
+    let got = v.cherry("up", "main").unwrap();
+    assert_eq!(got.len(), 1);
+    assert!(got[0].1, "up has the same change");
 }
 
 // ---------------------------------------------------------------- (b) writes

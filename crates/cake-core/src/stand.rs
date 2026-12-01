@@ -15,12 +15,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
+use cake_git::{
+    ChangeKind, CommitId, Expect, Merges, ObjectId, Order, Range, Replay, TreeEdit, Vcs, Walk,
+    Worktree,
+};
 use serde::Serialize;
 
-pub struct Opts {
+pub struct Opts<'a> {
+    /// the repository, as cake's version-control interface
+    pub vcs: &'a dyn Vcs,
+    /// where it is on disk (the plan file is read from here; messages name it)
     pub repo: PathBuf,
     /// the wip branch; `None` = the branch the checkout is on
     pub wip: Option<String>,
@@ -218,107 +224,28 @@ pub struct Report {
     pub restacked: Option<Restack>,
 }
 
-// ---------------------------------------------------------------- git plumbing
+// ---------------------------------------------------------------- repository access
 
-struct Out {
-    ok: bool,
-    raw: Vec<u8>,
-    out: String,
-    err: String,
+fn rev_opt(repo: &dyn Vcs, r: &str) -> Option<String> {
+    repo.resolve_commit(r).ok().map(String::from)
 }
 
-fn run_env(repo: &Path, args: &[&str], envs: &[(&str, &str)], stdin: Option<&[u8]>) -> Result<Out> {
-    let mut c = Command::new("git");
-    c.arg("-C").arg(repo).args(args);
-    c.env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    for (k, v) in envs {
-        c.env(k, v);
-    }
-    c.stdout(Stdio::piped()).stderr(Stdio::piped());
-    c.stdin(if stdin.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
-    let mut child = c.spawn().context("run git")?;
-    let writer = stdin.map(|b| {
-        let mut i = child.stdin.take().unwrap();
-        let b = b.to_vec();
-        std::thread::spawn(move || {
-            use std::io::Write;
-            let _ = i.write_all(&b);
-        })
-    });
-    let o = child.wait_with_output()?;
-    if let Some(w) = writer {
-        let _ = w.join();
-    }
-    Ok(Out {
-        ok: o.status.success(),
-        raw: o.stdout.clone(),
-        out: String::from_utf8_lossy(&o.stdout).into_owned(),
-        err: String::from_utf8_lossy(&o.stderr).into_owned(),
-    })
+fn is_ancestor(repo: &dyn Vcs, a: &str, b: &str) -> bool {
+    repo.is_ancestor(a, b)
 }
 
-fn run(repo: &Path, args: &[&str]) -> Result<Out> {
-    run_env(repo, args, &[], None)
+/// The commits of a walk, as ids.
+fn ids(repo: &dyn Vcs, w: &Walk) -> Result<Vec<String>> {
+    Ok(repo.walk(w)?.into_iter().map(String::from).collect())
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let o = run(repo, args)?;
-    if !o.ok {
-        bail!("git {}: {}", args.join(" "), o.err.trim());
-    }
-    Ok(o.out)
-}
-
-fn rev_opt(repo: &Path, r: &str) -> Option<String> {
-    let o = run(
-        repo,
-        &["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")],
-    )
-    .ok()?;
-    o.ok.then(|| o.out.trim().to_string())
-}
-
-fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
-    run(repo, &["merge-base", "--is-ancestor", a, b])
-        .map(|o| o.ok)
-        .unwrap_or(false)
-}
-
-/// NUL-separated names (`-z`): no quoting, any byte but NUL in a path.
-fn nul(s: &str) -> Vec<String> {
-    s.split('\0')
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect()
-}
-
-fn lines(s: &str) -> Vec<String> {
-    s.lines()
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect()
-}
-
-fn count(repo: &Path, args: &[&str]) -> Result<usize> {
-    let mut a = vec!["rev-list", "--count"];
-    a.extend_from_slice(args);
-    Ok(git(repo, &a)?.trim().parse()?)
+fn count(repo: &dyn Vcs, w: &Walk) -> Result<usize> {
+    Ok(repo.count(w)?)
 }
 
 /// `x` against `s`: how many commits `x` has that `s` lacks, and the reverse.
-fn pair(repo: &Path, x: &str, s: &str) -> Result<Pair> {
-    let o = git(
-        repo,
-        &["rev-list", "--left-right", "--count", &format!("{x}...{s}")],
-    )?;
-    let mut it = o.split_whitespace();
-    let ahead = it.next().unwrap_or("0").parse()?;
-    let behind = it.next().unwrap_or("0").parse()?;
+fn pair(repo: &dyn Vcs, x: &str, s: &str) -> Result<Pair> {
+    let (ahead, behind) = repo.ahead_behind(x, s)?;
     Ok(Pair { ahead, behind })
 }
 
@@ -326,49 +253,21 @@ fn short(s: &str) -> &str {
     &s[..s.len().min(8)]
 }
 
-/// `base` then the whitespace-separated revision arguments of `range` (`"A ^B ^C"`).
-fn with<'a>(base: &[&'a str], range: &'a str) -> Vec<&'a str> {
-    base.iter()
-        .copied()
-        .chain(range.split_whitespace())
-        .collect()
+/// What `a ^b ^c` means: the commits of `a` that neither `b` nor `c` has.
+fn but_not(a: &str, not: &[&str]) -> Range {
+    Range {
+        include: vec![a.to_string()],
+        exclude: not.iter().map(|s| s.to_string()).collect(),
+        exclude_remote_refs: false,
+    }
 }
 
 /// (commit, patch-id) for every non-merge commit of `range`; `None` when the commit has no patch.
-fn patch_ids(repo: &Path, range: &str) -> Result<Vec<(String, Option<String>)>> {
-    let commits = lines(&git(repo, &with(&["rev-list", "--no-merges"], range))?);
-    let log = run(
-        repo,
-        &with(
-            &[
-                "log",
-                "-p",
-                "--no-merges",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--binary",
-                "--format=%H",
-            ],
-            range,
-        ),
-    )?;
-    if !log.ok {
-        bail!("git log {range}: {}", log.err.trim());
-    }
-    let ids = run_env(repo, &["patch-id", "--verbatim"], &[], Some(&log.raw))?;
-    let mut by: BTreeMap<String, String> = BTreeMap::new();
-    for l in ids.out.lines() {
-        if let Some((p, c)) = l.split_once(' ') {
-            by.insert(c.trim().to_string(), p.to_string());
-        }
-    }
-    Ok(commits
+fn patch_ids(repo: &dyn Vcs, range: &Range) -> Result<Vec<(String, Option<String>)>> {
+    Ok(repo
+        .patch_ids(range)?
         .into_iter()
-        .map(|c| {
-            let p = by.get(&c).cloned();
-            (c, p)
-        })
+        .map(|(c, p)| (c.into(), p.map(String::from)))
         .collect())
 }
 
@@ -378,42 +277,48 @@ struct Meta {
     paths: Vec<String>,
 }
 
-fn metas(repo: &Path, range: &str) -> Result<Vec<Meta>> {
-    let o = git(
-        repo,
-        &with(
-            &[
-                "-c",
-                "core.quotepath=false",
-                "log",
-                "--no-merges",
-                "--name-only",
-                "--no-renames",
-                "--format=%x01%H%x02%s",
-            ],
-            range,
-        ),
-    )?;
+fn metas(repo: &dyn Vcs, range: &Range) -> Result<Vec<Meta>> {
     let mut out = vec![];
-    for chunk in o.split('\u{1}').filter(|c| !c.trim().is_empty()) {
-        let mut ls = chunk.lines();
-        let Some((sha, subject)) = ls.next().and_then(|h| h.split_once('\u{2}')) else {
-            continue;
-        };
-        let mut paths: Vec<String> = ls.filter(|l| !l.is_empty()).map(String::from).collect();
+    for id in repo.walk(&Walk::new(range.clone()).merges(Merges::Exclude))? {
+        let mut paths = repo.changed_paths(&id)?;
         paths.sort();
         out.push(Meta {
-            sha: sha.to_string(),
-            subject: subject.to_string(),
+            sha: id.to_string(),
+            subject: repo.change(&id)?.subject(),
             paths,
         });
     }
     Ok(out)
 }
 
-fn subject_of(repo: &Path, c: &str) -> String {
-    git(repo, &["log", "-1", "--format=%s", c])
-        .map(|s| s.trim().to_string())
+/// Move a ref, provided it is as `expect` says.
+fn set_ref(repo: &dyn Vcs, name: &str, to: &str, expect: Expect, log: Option<&str>) -> Result<()> {
+    repo.update_ref(name, to, &expect, log)?;
+    Ok(())
+}
+
+/// The ref must be at this commit.
+fn at(commit: &str) -> Expect {
+    Expect::At(CommitId::new(commit))
+}
+
+/// The message of a commit, as text.
+fn message_of(repo: &dyn Vcs, c: &str) -> Result<String> {
+    Ok(repo.change(c)?.message_text())
+}
+
+/// The paths that differ between two trees, in path order.
+fn names_between(repo: &dyn Vcs, a: &str, b: &str) -> Result<Vec<String>> {
+    Ok(repo
+        .path_changes(a, b, false)?
+        .into_iter()
+        .map(|c| c.path)
+        .collect())
+}
+
+fn subject_of(repo: &dyn Vcs, c: &str) -> String {
+    repo.change(c)
+        .map(|c| c.subject().trim().to_string())
         .unwrap_or_default()
 }
 
@@ -421,16 +326,16 @@ fn subject_of(repo: &Path, c: &str) -> String {
 
 struct Cands {
     on: &'static str,
-    range: String,
+    range: Range,
 }
 
 /// Classify every commit of `only` (the local-only range), against the candidate ranges.
-fn classify(repo: &Path, only: &str, cands: &[Cands]) -> Result<Vec<Proof>> {
-    let all = lines(&git(
+fn classify(repo: &dyn Vcs, only: &Range, cands: &[Cands]) -> Result<Vec<Proof>> {
+    let all = ids(
         repo,
-        &with(&["rev-list", "--reverse", "--topo-order"], only),
-    )?);
-    let merges: BTreeSet<String> = lines(&git(repo, &with(&["rev-list", "--merges"], only))?)
+        &Walk::new(only.clone()).order(Order::TopologicalOldest),
+    )?;
+    let merges: BTreeSet<String> = ids(repo, &Walk::new(only.clone()).merges(Merges::Only))?
         .into_iter()
         .collect();
     let mine: BTreeMap<String, Option<String>> = patch_ids(repo, only)?.into_iter().collect();
@@ -499,65 +404,20 @@ fn classify(repo: &Path, only: &str, cands: &[Cands]) -> Result<Vec<Proof>> {
 
 // ---------------------------------------------------------------- worktrees, status, strays
 
-struct Wt {
-    path: String,
-    head: String,
-    branch: Option<String>,
-    prunable: bool,
+type Wt = Worktree;
+
+fn worktrees(repo: &dyn Vcs) -> Result<Vec<Wt>> {
+    Ok(repo.worktrees()?)
 }
 
-fn worktrees(repo: &Path) -> Result<Vec<Wt>> {
-    let o = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
-    let mut out = vec![];
-    let mut cur: Option<Wt> = None;
-    for l in o.split('\0') {
-        if let Some(p) = l.strip_prefix("worktree ") {
-            if let Some(w) = cur.take() {
-                out.push(w);
-            }
-            cur = Some(Wt {
-                path: p.to_string(),
-                head: String::new(),
-                branch: None,
-                prunable: false,
-            });
-        } else if let Some(w) = cur.as_mut() {
-            if let Some(h) = l.strip_prefix("HEAD ") {
-                w.head = h.to_string();
-            } else if let Some(b) = l.strip_prefix("branch ") {
-                w.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
-            } else if l.starts_with("prunable") {
-                w.prunable = true;
-            }
-        }
-    }
-    out.extend(cur);
-    Ok(out)
-}
-
-fn dirty(path: &str) -> Result<Option<Dirty>> {
-    let p = Path::new(path);
-    let o = git(
-        p,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
-    )?;
-    let (mut tracked, mut untracked) = (0, 0);
-    let mut files = vec![];
-    let mut it = o.split('\0').filter(|e| !e.is_empty());
-    while let Some(e) = it.next() {
-        if e.len() < 3 {
-            continue;
-        }
-        if e.starts_with("??") {
-            untracked += 1;
-        } else {
-            tracked += 1;
-            if e.starts_with('R') || e.starts_with('C') {
-                it.next(); // the old path of a rename
-            }
-        }
-        files.push(e.to_string());
-    }
+fn dirty(repo: &dyn Vcs, path: &str) -> Result<Option<Dirty>> {
+    let entries = repo.dirty(Path::new(path))?;
+    let untracked = entries.iter().filter(|e| e.untracked()).count();
+    let tracked = entries.len() - untracked;
+    let files = entries
+        .iter()
+        .map(|e| format!("{}{} {}", e.index, e.worktree, e.path))
+        .collect();
     Ok((tracked + untracked > 0).then(|| Dirty {
         worktree: path.to_string(),
         tracked,
@@ -566,28 +426,17 @@ fn dirty(path: &str) -> Result<Option<Dirty>> {
     }))
 }
 
-fn strays(repo: &Path, wip: &str, wts: &[Wt]) -> Result<Vec<Stray>> {
+fn strays(repo: &dyn Vcs, wip: &str, wts: &[Wt]) -> Result<Vec<Stray>> {
     let mut out = vec![];
-    let refs = git(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname:short) %(objectname)",
-            "refs/heads",
-        ],
-    )?;
-    for l in refs.lines() {
-        let Some((name, tip)) = l.split_once(' ') else {
-            continue;
-        };
+    for (name, tip) in repo.branches()? {
         if name == wip || name.starts_with("stand/") {
             continue;
         }
-        let n = count(repo, &[tip, "--not", "--remotes"])?;
+        let n = count(repo, &Walk::new(Range::local_only(&tip)))?;
         if n > 0 {
             out.push(Stray {
                 kind: "branch".into(),
-                name: name.into(),
+                name,
                 tip: tip.into(),
                 commits: n,
             });
@@ -600,7 +449,7 @@ fn strays(repo: &Path, wip: &str, wts: &[Wt]) -> Result<Vec<Stray>> {
         if w.head.chars().all(|c| c == '0') {
             continue; // a bare repo's entry
         }
-        let n = count(repo, &[&w.head, "--not", "--remotes"])?;
+        let n = count(repo, &Walk::new(Range::local_only(&w.head)))?;
         if n > 0 {
             out.push(Stray {
                 kind: "worktree".into(),
@@ -626,7 +475,8 @@ fn plan_text(o: &Opts, wip: &str) -> Option<(String, String)> {
     ]
     .iter()
     .find_map(|r| {
-        git(&o.repo, &["show", &format!("{r}:{}", o.plan)])
+        o.vcs
+            .read_text_at(r, &o.plan)
             .ok()
             .map(|t| (t, format!("{r}:{}", o.plan)))
     })
@@ -642,7 +492,7 @@ fn plan_base(o: &Opts, wip: &str) -> Option<String> {
 fn resolve_stand(o: &Opts, wip: &str) -> Result<(String, String)> {
     if let Some(r) = &o.onto {
         for c in [r.clone(), format!("{}/{r}", o.remote)] {
-            if let Some(t) = rev_opt(&o.repo, &c) {
+            if let Some(t) = rev_opt(o.vcs, &c) {
                 return Ok((c, t));
             }
         }
@@ -656,29 +506,20 @@ fn resolve_stand(o: &Opts, wip: &str) -> Result<(String, String)> {
             vec![format!("{pre}{b}"), b.clone()]
         };
         for c in cands {
-            if let Some(t) = rev_opt(&o.repo, &c) {
+            if let Some(t) = rev_opt(o.vcs, &c) {
                 return Ok((c, t));
             }
         }
         bail!("the plan's base {b} does not resolve (try --onto)");
     }
-    let head = run(
-        &o.repo,
-        &[
-            "symbolic-ref",
-            "-q",
-            "--short",
-            &format!("refs/remotes/{}/HEAD", o.remote),
-        ],
-    )?;
     let mut cands = vec![];
-    if head.ok {
-        cands.push(head.out.trim().to_string());
+    if let Ok(Some(head)) = o.vcs.symbolic_target(&format!("refs/remotes/{}/HEAD", o.remote)) {
+        cands.push(head);
     }
     cands.push(format!("{}/main", o.remote));
     cands.push(format!("{}/master", o.remote));
     for c in cands {
-        if let Some(t) = rev_opt(&o.repo, &c) {
+        if let Some(t) = rev_opt(o.vcs, &c) {
             return Ok((c, t));
         }
     }
@@ -690,139 +531,74 @@ fn resolve_stand(o: &Opts, wip: &str) -> Result<(String, String)> {
 
 // ---------------------------------------------------------------- the rebase, off to the side
 
-struct Scratch {
-    repo: PathBuf,
+struct Scratch<'a> {
+    repo: &'a dyn Vcs,
     dir: tempfile::TempDir,
     path: PathBuf,
 }
 
-impl Scratch {
-    fn new(repo: &Path, at: &str) -> Result<Scratch> {
+impl<'a> Scratch<'a> {
+    fn new(repo: &'a dyn Vcs, at: &str) -> Result<Scratch<'a>> {
         let dir = tempfile::Builder::new().prefix("cake-stand-").tempdir()?;
         let path = dir.path().join("wt");
-        let p = path.to_string_lossy().to_string();
-        git(
-            repo,
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "worktree",
-                "add",
-                "--detach",
-                "--quiet",
-                &p,
-                at,
-            ],
-        )?;
-        Ok(Scratch {
-            repo: repo.to_path_buf(),
-            dir,
-            path,
-        })
+        repo.worktree_add(&path, at)?;
+        Ok(Scratch { repo, dir, path })
     }
 }
 
-impl Drop for Scratch {
+impl Drop for Scratch<'_> {
     fn drop(&mut self) {
-        let p = self.path.to_string_lossy().to_string();
-        let _ = run(&self.repo, &["worktree", "remove", "--force", &p]);
+        let _ = self.repo.worktree_remove(&self.path);
         let _ = &self.dir;
     }
 }
 
-/// `git merge-tree --write-tree source stand`: the tree (with conflict markers where it conflicts),
-/// and each conflicted file with the blob on each side.
-fn merge_tree_sides(repo: &Path, source: &str, stand: &str) -> Result<(String, Vec<Side>)> {
-    let o = run(
-        repo,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "-z",
-            "--no-messages",
-            source,
-            stand,
-        ],
-    )?;
-    let mut ls = o.out.split('\0');
-    let tree = ls.next().unwrap_or("").trim().to_string();
-    if o.ok {
-        return Ok((tree, vec![]));
-    }
-    if tree.len() < 40 {
-        bail!("git merge-tree: {}", o.err.trim());
-    }
-    let mut sides: Vec<Side> = vec![];
-    let mut modes: BTreeMap<String, [Option<String>; 3]> = BTreeMap::new();
-    for l in ls.take_while(|l| !l.is_empty()) {
-        // `<mode> <oid> <stage>\t<path>`
-        let Some((meta, path)) = l.split_once('\t') else {
-            continue;
-        };
-        let m: Vec<&str> = meta.split(' ').collect();
-        if m.len() < 3 {
-            continue;
-        }
-        if !sides.iter().any(|s| s.path == path) {
-            sides.push(Side {
-                path: path.to_string(),
-                ..Default::default()
-            });
-        }
-        let s = sides.iter_mut().find(|s| s.path == path).unwrap();
-        let oid = Some(m[1].to_string());
-        let md = modes.entry(path.to_string()).or_default();
-        match m[2] {
-            "1" => {
-                s.base = oid;
-                md[0] = Some(m[0].into());
-            }
-            "2" => {
-                s.wip = oid;
-                md[1] = Some(m[0].into());
-                s.wip_mode = Some(m[0].into());
-            }
-            "3" => {
-                s.stand = oid;
-                md[2] = Some(m[0].into());
-                s.stand_mode = Some(m[0].into());
-            }
-            _ => {}
-        }
-    }
-    for s in sides.iter_mut() {
-        let md = &modes[&s.path];
-        let any = |v: &str| md.iter().flatten().any(|m| m == v);
-        s.kind = if any("160000") {
+/// The merge of `source` and `stand`: the tree (with conflict markers where it conflicts), and each
+/// conflicted file with the blob on each side.
+fn merge_tree_sides(repo: &dyn Vcs, source: &str, stand: &str) -> Result<(String, Vec<Side>)> {
+    let m = repo.merge(source, stand)?;
+    let mut sides = vec![];
+    for c in m.conflicts {
+        let sides_present = [&c.base, &c.ours, &c.theirs];
+        let modes: Vec<&str> = sides_present
+            .iter()
+            .filter_map(|e| e.as_ref())
+            .map(|e| e.mode.as_str())
+            .collect();
+        let any = |v: &str| modes.contains(&v);
+        let kind = if any("160000") {
             "gitlink"
         } else if any("120000") {
             "symlink"
-        } else if s.base.is_some() && (s.wip.is_none() || s.stand.is_none()) {
+        } else if c.base.is_some() && (c.ours.is_none() || c.theirs.is_none()) {
             "modify/delete"
-        } else if [&s.base, &s.wip, &s.stand]
+        } else if sides_present
             .iter()
-            .filter_map(|x| x.as_deref())
-            .any(|oid| is_binary_blob(repo, oid))
+            .filter_map(|e| e.as_ref())
+            .any(|e| repo.is_binary(&e.id))
         {
             "binary"
-        } else if s.base.is_none() {
+        } else if c.base.is_none() {
             "add/add"
         } else {
             "content"
-        }
-        .into();
+        };
+        sides.push(Side {
+            path: c.path.clone(),
+            kind: kind.into(),
+            base: c.base.as_ref().map(|e| e.id.to_string()),
+            wip: c.ours.as_ref().map(|e| e.id.to_string()),
+            stand: c.theirs.as_ref().map(|e| e.id.to_string()),
+            wip_mode: c.ours.as_ref().map(|e| e.mode.clone()),
+            stand_mode: c.theirs.as_ref().map(|e| e.mode.clone()),
+            ..Default::default()
+        });
     }
-    Ok((tree, sides))
-}
-
-fn is_binary_blob(repo: &Path, oid: &str) -> bool {
-    run_env(repo, &["cat-file", "blob", oid], &[], None)
-        .map(|o| o.raw.iter().take(8000).any(|b| *b == 0))
-        .unwrap_or(false)
+    Ok((m.tree.into(), sides))
 }
 
 /// [`merge_tree_sides`] with only the conflicted paths.
-fn merge_tree(repo: &Path, source: &str, stand: &str) -> Result<(String, Vec<String>)> {
+fn merge_tree(repo: &dyn Vcs, source: &str, stand: &str) -> Result<(String, Vec<String>)> {
     let (t, s) = merge_tree_sides(repo, source, stand)?;
     Ok((t, s.into_iter().map(|x| x.path).collect()))
 }
@@ -834,7 +610,7 @@ fn rebase_plan(
     source_tip: &str,
     noop: bool,
 ) -> Result<Rebase> {
-    let repo = &o.repo;
+    let repo = o.vcs;
     let mut r = Rebase {
         noop,
         source: source.into(),
@@ -856,25 +632,20 @@ fn rebase_plan(
         return Ok(r);
     }
     // which commits of the source the stand already has, by patch-id; the rest replay
-    let mine = patch_ids(repo, &format!("{stand}..{source_tip}"))?;
-    let theirs: BTreeMap<String, String> = patch_ids(repo, &format!("{source_tip}..{stand}"))?
+    let mine = patch_ids(repo, &Range::between(stand, source_tip))?;
+    let theirs: BTreeMap<String, String> = patch_ids(repo, &Range::between(source_tip, stand))?
         .into_iter()
         .filter_map(|(c, p)| p.map(|p| (p, c)))
         .collect();
-    let in_order: Vec<String> = lines(&git(
+    let in_order: Vec<String> = ids(
         repo,
-        &[
-            "rev-list",
-            "--reverse",
-            "--topo-order",
-            &format!("{stand}..{source_tip}"),
-        ],
-    )?);
+        &Walk::new(Range::between(stand, source_tip)).order(Order::TopologicalOldest),
+    )?;
     let pid: BTreeMap<String, Option<String>> = mine.into_iter().collect();
-    let merges: BTreeSet<String> = lines(&git(
+    let merges: BTreeSet<String> = ids(
         repo,
-        &["rev-list", "--merges", &format!("{stand}..{source_tip}")],
-    )?)
+        &Walk::new(Range::between(stand, source_tip)).merges(Merges::Only),
+    )?
     .into_iter()
     .collect();
     for c in in_order {
@@ -899,74 +670,39 @@ fn rebase_plan(
         target = stand.to_string();
     } else {
         let sc = Scratch::new(repo, source_tip)?;
-        let ident = run(repo, &["var", "GIT_COMMITTER_IDENT"])?.ok;
-        let envs: Vec<(&str, &str)> = [("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")]
-            .into_iter()
-            .chain(if ident {
-                vec![]
-            } else {
-                vec![
-                    ("GIT_COMMITTER_NAME", "cake stand"),
-                    ("GIT_COMMITTER_EMAIL", "cake@localhost"),
-                ]
-            })
-            .collect();
-        let rb = run_env(
-            &sc.path,
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "rebase.autoSquash=false",
-                "-c",
-                "rebase.updateRefs=false",
-                "rebase",
-                "--no-autosquash",
-                stand,
-            ],
-            &envs,
-            None,
-        )?;
-        if !rb.ok {
-            let stopped = run(&sc.path, &["rev-parse", "-q", "--verify", "REBASE_HEAD"])
-                .ok()
-                .filter(|x| x.ok)
-                .map(|x| x.out.trim().to_string());
-            let files = nul(&run(&sc.path, &["diff", "-z", "--name-only", "--diff-filter=U"])?.out);
-            r.conflicts.push(Conflict {
-                kind: "rebase".into(),
-                commit: stopped,
-                files,
-                sides: vec![],
-            });
-            let _ = run(&sc.path, &["rebase", "--abort"]);
-            if r.conflicts[0].files.is_empty() {
-                r.conflicts[0].files = vec![format!(
-                    "(rebase failed: {})",
-                    rb.err.trim().lines().last().unwrap_or("")
-                )];
-            }
-            let (mt, mf) = merge_tree(repo, source_tip, stand).unwrap_or_default();
-            if !mf.is_empty() {
+        match repo.replay(&sc.path, stand)? {
+            Replay::Done(tip) => target = tip.into(),
+            Replay::Conflicted {
+                stopped_at,
+                paths,
+                detail,
+            } => {
                 r.conflicts.push(Conflict {
-                    kind: "merge".into(),
-                    commit: None,
-                    files: mf,
+                    kind: "rebase".into(),
+                    commit: stopped_at.map(String::from),
+                    files: paths,
                     sides: vec![],
                 });
+                if r.conflicts[0].files.is_empty() {
+                    r.conflicts[0].files = vec![format!("(rebase failed: {detail})")];
+                }
+                let (mt, mf) = merge_tree(repo, source_tip, stand).unwrap_or_default();
+                if !mf.is_empty() {
+                    r.conflicts.push(Conflict {
+                        kind: "merge".into(),
+                        commit: None,
+                        files: mf,
+                        sides: vec![],
+                    });
+                }
+                if !mt.is_empty() {
+                    r.merge_tree = Some(mt);
+                }
+                return Ok(r);
             }
-            if !mt.is_empty() {
-                r.merge_tree = Some(mt);
-            }
-            return Ok(r);
         }
-        target = git(&sc.path, &["rev-parse", "HEAD"])?.trim().to_string();
     }
-    let tree = git(repo, &["rev-parse", &format!("{target}^{{tree}}")])?
-        .trim()
-        .to_string();
+    let tree: String = repo.resolve_tree(&target)?.into();
     let (mt, mf) = merge_tree(repo, source_tip, stand)?;
     if !mf.is_empty() {
         r.conflicts.push(Conflict {
@@ -978,7 +714,7 @@ fn rebase_plan(
     }
     r.tree_matches = Some(mt == tree);
     r.merge_tree = Some(mt);
-    r.predicted_commits = Some(count(repo, &[&format!("{stand}..{target}")])?);
+    r.predicted_commits = Some(count(repo, &Walk::new(Range::between(stand, &target)))?);
     r.predicted_tree = Some(tree);
     r.predicted_tip = Some(target);
     Ok(r)
@@ -988,10 +724,8 @@ fn rebase_plan(
 
 // ---------------------------------------------------------------- flatten
 
-fn tree_of(repo: &Path, c: &str) -> Result<String> {
-    Ok(git(repo, &["rev-parse", &format!("{c}^{{tree}}")])?
-        .trim()
-        .to_string())
+fn tree_of(repo: &dyn Vcs, c: &str) -> Result<String> {
+    Ok(repo.resolve_tree(c)?.into())
 }
 
 /// The one live side ref of a wip: `stand/wip-bob` for `wip/bob`.
@@ -1077,44 +811,17 @@ fn flat_message(
 /// A commit of `tree` on `parents`, with the author, committer and dates of `ident_from` (what
 /// `cake bake` does for slice commits). The same inputs give the same commit.
 fn commit_with(
-    repo: &Path,
+    repo: &dyn Vcs,
     tree: &str,
     parents: &[&str],
     ident_from: &str,
     msg: &str,
 ) -> Result<String> {
-    let id = git(
-        repo,
-        &[
-            "log",
-            "-1",
-            "--format=%an%n%ae%n%aI%n%cn%n%ce%n%cI",
-            ident_from,
-        ],
-    )?;
-    let v: Vec<&str> = id.lines().collect();
-    if v.len() < 6 {
-        bail!("cannot read the identity of {ident_from}");
-    }
-    let envs = [
-        ("GIT_AUTHOR_NAME", v[0]),
-        ("GIT_AUTHOR_EMAIL", v[1]),
-        ("GIT_AUTHOR_DATE", v[2]),
-        ("GIT_COMMITTER_NAME", v[3]),
-        ("GIT_COMMITTER_EMAIL", v[4]),
-        ("GIT_COMMITTER_DATE", v[5]),
-    ];
-    let mut a = vec!["commit-tree", tree];
-    for p in parents {
-        a.push("-p");
-        a.push(p);
-    }
-    a.extend(["-F", "-"]);
-    let o = run_env(repo, &a, &envs, Some(msg.as_bytes()))?;
-    if !o.ok {
-        bail!("git commit-tree: {}", o.err.trim());
-    }
-    Ok(o.out.trim().to_string())
+    let id = repo.change(ident_from)?;
+    let parents: Vec<String> = parents.iter().map(|p| p.to_string()).collect();
+    Ok(repo
+        .commit_tree(tree, &parents, &id.author, &id.committer, msg.as_bytes())?
+        .into())
 }
 
 /// The lines of the plan that name a slice cut by commit (`commit = ...`), if the plan has any.
@@ -1172,11 +879,10 @@ fn flatten_plan(
     remote: Option<&str>,
     merged: Option<&str>,
 ) -> Result<Rebase> {
-    let repo = &o.repo;
+    let repo = o.vcs;
     let recorded = |l: &str, r: &str| -> Option<String> {
         let m = rev_opt(repo, &format!("refs/cake/merged/{}", side_name(wip)))?;
-        let p = lines(&git(repo, &["rev-list", "--parents", "-n", "1", &m]).ok()?);
-        let ps: Vec<&str> = p.first()?.split(' ').skip(1).collect();
+        let ps = repo.change(&m).ok()?.parents;
         (ps == [l, r]).then_some(m)
     };
     let (label, src_tip, merged_wips): (&str, String, Option<(String, String)>) = match (
@@ -1251,20 +957,14 @@ fn flatten_plan(
     };
     let (mt, mut sides) = merge_tree_sides(repo, &src_tip, stand_tip)?;
     sides.sort_by(|a, b| a.path.cmp(&b.path));
-    let folded = count(repo, &[&src_tip, "--not", stand_tip])?;
-    let subjects: Vec<String> = lines(&git(
-        repo,
-        &[
-            "log",
-            "-n",
-            "40",
-            "--format=%s",
-            &src_tip,
-            "--not",
-            stand_tip,
-        ],
-    )?);
-    let merges = count(repo, &["--merges", &src_tip, "--not", stand_tip])?;
+    let ahead = Range::between(stand_tip, &src_tip);
+    let folded = count(repo, &Walk::new(ahead.clone()))?;
+    let mut subjects: Vec<String> = vec![];
+    for c in repo.walk(&Walk::new(ahead.clone()).limit(40))? {
+        subjects.push(repo.change(&c)?.subject());
+    }
+    subjects.retain(|s| !s.is_empty());
+    let merges = count(repo, &Walk::new(ahead).merges(Merges::Only))?;
     let mut r = Rebase {
         noop: false,
         source: label.into(),
@@ -1294,7 +994,7 @@ fn flatten_plan(
         && sides.is_empty()
         && is_ancestor(repo, stand_tip, l)
         && tree_of(repo, l)? == mt
-        && count(repo, &[l, "--not", stand_tip])? <= 1
+        && count(repo, &Walk::new(Range::between(stand_tip, l)))? <= 1
     {
         r.noop = true;
         return Ok(r);
@@ -1331,11 +1031,11 @@ fn flatten_plan(
 /// Whether `tip`'s own commits (above the stand) include a flatten that cake made from `other` or
 /// from something that contains it. cake records that under `refs/cake/flat/<commit>` when it
 /// applies a flatten; a commit message cannot say it (anyone can write a trailer).
-fn carried_by(repo: &Path, stand_tip: &str, tip: &str, other: &str) -> bool {
-    let Ok(l) = git(repo, &["rev-list", "-n", "20", tip, "--not", stand_tip]) else {
+fn carried_by(repo: &dyn Vcs, stand_tip: &str, tip: &str, other: &str) -> bool {
+    let Ok(l) = ids(repo, &Walk::new(Range::between(stand_tip, tip)).limit(20)) else {
         return false;
     };
-    l.lines().any(|c| {
+    l.iter().any(|c| {
         rev_opt(repo, &format!("refs/cake/flat/{c}"))
             .is_some_and(|src| is_ancestor(repo, other, &src))
     })
@@ -1348,21 +1048,16 @@ fn trailer(msg: &str, key: &str) -> Option<String> {
 }
 
 /// The blob (or gitlink) a tree holds at `path`, if any.
-fn entry_at(repo: &Path, tree_ish: &str, path: &str) -> Option<String> {
-    rev_opt_any(repo, &format!("{tree_ish}:{path}"))
-}
-
-fn rev_opt_any(repo: &Path, spec: &str) -> Option<String> {
-    let o = run(repo, &["rev-parse", "--verify", "-q", spec]).ok()?;
-    o.ok.then(|| o.out.trim().to_string())
+fn entry_at(repo: &dyn Vcs, tree_ish: &str, path: &str) -> Option<String> {
+    repo.id_at(tree_ish, path).ok().flatten().map(String::from)
 }
 
 /// A text file with leftover conflict markers.
-fn has_markers(repo: &Path, oid: &str) -> bool {
-    let Ok(o) = run_env(repo, &["cat-file", "blob", oid], &[], None) else {
+fn has_markers(repo: &dyn Vcs, oid: &str) -> bool {
+    let Ok(raw) = repo.read_blob(&ObjectId::new(oid)) else {
         return false;
     };
-    o.raw.split(|b| *b == b'\n').any(|l| {
+    raw.split(|b| *b == b'\n').any(|l| {
         let l = l.strip_suffix(b"\r").unwrap_or(l);
         l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> ") || l == b"======="
     })
@@ -1382,7 +1077,7 @@ fn verify_side(
     r: &Rebase,
     stage: u8,
 ) -> Result<(Vec<String>, Option<String>)> {
-    let repo = &o.repo;
+    let repo = o.vcs;
     let side = side.strip_prefix("refs/heads/").unwrap_or(side);
     let mut why = vec![];
     let Some(tip) = rev_opt(repo, &format!("refs/heads/{side}")) else {
@@ -1397,17 +1092,12 @@ fn verify_side(
             None,
         ));
     };
-    let chain = lines(&git(
+    let chain = ids(
         repo,
-        &[
-            "rev-list",
-            "--first-parent",
-            "--reverse",
-            &tip,
-            "--not",
-            &format!("{s0}^"),
-        ],
-    )?);
+        &Walk::new(but_not(&tip, &[&format!("{s0}^")]))
+            .first_parent()
+            .order(Order::Oldest),
+    )?;
     if chain.first().map(String::as_str) != Some(s0.as_str()) {
         return Ok((
             vec![format!(
@@ -1417,7 +1107,7 @@ fn verify_side(
             None,
         ));
     }
-    let msg = git(repo, &["log", "-1", "--format=%B", &s0])?;
+    let msg = message_of(repo, &s0)?;
     let its_stage: u8 = if trailer(&msg, "Cake-Stand-Stage").as_deref() == Some("1") {
         1
     } else {
@@ -1463,7 +1153,7 @@ fn verify_side(
     // the claims: Cake-Resolved trailers on the commits above the one cake wrote
     let mut claims: BTreeMap<String, String> = BTreeMap::new();
     for c in chain.iter().skip(1) {
-        let m = git(repo, &["log", "-1", "--format=%B", c])?;
+        let m = message_of(repo, c)?;
         for l in m.lines() {
             if let Some(v) = l.strip_prefix("Cake-Resolved: ")
                 && let Some((p, w)) = v.rsplit_once(" = ")
@@ -1541,18 +1231,7 @@ fn verify_side(
         }
     }
     // the invariant: outside the conflicted files the tree is the recomputed merge, unchanged
-    let changed = nul(&git(
-        repo,
-        &[
-            "diff-tree",
-            "-z",
-            "-r",
-            "--name-only",
-            "--no-renames",
-            &merge_tree,
-            &tip_tree,
-        ],
-    )?);
+    let changed = names_between(repo, &merge_tree, &tip_tree)?;
     let outside: Vec<&String> = changed
         .iter()
         .filter(|p| !known.contains(p.as_str()))
@@ -1583,7 +1262,7 @@ fn resolve_side(
     side: &str,
     r: &mut Rebase,
 ) -> Result<Vec<String>> {
-    let repo = &o.repo;
+    let repo = o.vcs;
     let (why, tree) = verify_side(o, stand, stand_tip, side, r, 2)?;
     let Some(tip_tree) = tree else {
         return Ok(why);
@@ -1607,7 +1286,7 @@ fn resolve_side(
 }
 
 pub fn report(o: &Opts) -> Result<Report> {
-    let repo = &o.repo;
+    let repo = o.vcs;
     if o.restack && o.resolve.is_none() {
         bail!("--restack goes with --resolve <side ref>");
     }
@@ -1624,23 +1303,16 @@ pub fn report(o: &Opts) -> Result<Report> {
     let wip = match &o.wip {
         Some(w) => {
             let w = w.strip_prefix("refs/heads/").unwrap_or(w).to_string();
-            let ok = !w.starts_with('-')
-                && w != "HEAD"
-                && run(repo, &["check-ref-format", "--branch", &w])
-                    .map(|c| c.ok && c.out.trim() == w)
-                    .unwrap_or(false);
+            let ok = !w.starts_with('-') && w != "HEAD" && repo.is_branch_name(&w);
             if !ok {
                 bail!("--wip {w}: not a branch name");
             }
             w
         }
-        None => {
-            let b = run(repo, &["symbolic-ref", "-q", "--short", "HEAD"])?;
-            if !b.ok {
-                bail!("the checkout is not on a branch: pass --wip");
-            }
-            b.out.trim().to_string()
-        }
+        None => match repo.current_branch()? {
+            Some(b) => b,
+            None => bail!("the checkout is not on a branch: pass --wip"),
+        },
     };
     let (stand, stand_tip) = resolve_stand(o, &wip)?;
     let local = rev_opt(repo, &format!("refs/heads/{wip}"));
@@ -1668,15 +1340,15 @@ pub fn report(o: &Opts) -> Result<Report> {
             Some(r) => {
                 proof = classify(
                     repo,
-                    &format!("{l} ^{r} ^{stand_tip}"),
+                    &but_not(l, &[r, &stand_tip]),
                     &[
                         Cands {
                             on: "remote-wip",
-                            range: format!("{l}..{r}"),
+                            range: Range::between(l, r),
                         },
                         Cands {
                             on: "stand",
-                            range: format!("{l}..{stand_tip}"),
+                            range: Range::between(l, &stand_tip),
                         },
                     ],
                 )?;
@@ -1684,10 +1356,10 @@ pub fn report(o: &Opts) -> Result<Report> {
             None => {
                 proof = classify(
                     repo,
-                    &format!("{l} ^{stand_tip}"),
+                    &but_not(l, &[&stand_tip]),
                     &[Cands {
                         on: "stand",
-                        range: format!("{l}..{stand_tip}"),
+                        range: Range::between(l, &stand_tip),
                     }],
                 )?;
             }
@@ -1699,16 +1371,17 @@ pub fn report(o: &Opts) -> Result<Report> {
     let wts = worktrees(repo)?;
     let mut uncommitted = vec![];
     let mut seen = BTreeSet::new();
-    let here = git(repo, &["rev-parse", "--show-toplevel"])
-        .map(|s| s.trim().to_string())
-        .ok();
+    let here = repo
+        .top_level()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
     let holder = wts
         .iter()
         .find(|w| w.branch.as_deref() == Some(&wip))
         .map(|w| w.path.clone());
     for p in here.iter().chain(holder.iter()) {
         if seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p))) {
-            uncommitted.extend(dirty(p)?);
+            uncommitted.extend(dirty(repo, p)?);
         }
     }
     let unpushed_elsewhere = strays(repo, &wip, &wts)?;
@@ -1724,10 +1397,7 @@ pub fn report(o: &Opts) -> Result<Report> {
     let noop = match &local {
         Some(l) if is_ancestor(repo, &stand_tip, l) => match &remote {
             None => true,
-            Some(r) => run(repo, &["cherry", l, r])?
-                .out
-                .lines()
-                .all(|x| !x.starts_with('+')),
+            Some(r) => repo.cherry(l, r)?.iter().all(|(_, equivalent)| *equivalent),
         },
         _ => false,
     };
@@ -1842,7 +1512,7 @@ pub fn report(o: &Opts) -> Result<Report> {
         ));
     }
     for w in &wts {
-        if rebasing_branch(&w.path).as_deref() == Some(&format!("refs/heads/{wip}")) {
+        if rebasing_branch(repo, &w.path).as_deref() == Some(&format!("refs/heads/{wip}")) {
             refusals.push(format!(
                 "{} is in the middle of a rebase of {wip}: finish or abort it first",
                 w.path
@@ -1916,7 +1586,7 @@ pub fn report(o: &Opts) -> Result<Report> {
     let live_side =
         rev_opt(repo, &format!("refs/heads/{}", side_name(&wip))).map(|_| side_name(&wip));
     Ok(Report {
-        repo: repo.display().to_string(),
+        repo: o.repo.display().to_string(),
         wip,
         remote: o.remote.clone(),
         stand,
@@ -1943,49 +1613,22 @@ pub fn report(o: &Opts) -> Result<Report> {
 }
 
 /// The branch ref a worktree is in the middle of rebasing, if any.
-fn rebasing_branch(worktree: &str) -> Option<String> {
-    for d in ["rebase-merge", "rebase-apply"] {
-        let o = run(
-            Path::new(worktree),
-            &["rev-parse", "--git-path", &format!("{d}/head-name")],
-        )
-        .ok()?;
-        let p = PathBuf::from(o.out.trim());
-        let p = if p.is_absolute() {
-            p
-        } else {
-            Path::new(worktree).join(p)
-        };
-        if let Ok(t) = std::fs::read_to_string(p) {
-            return Some(t.trim().to_string());
-        }
-    }
-    None
+fn rebasing_branch(repo: &dyn Vcs, worktree: &str) -> Option<String> {
+    repo.rebasing_branch(Path::new(worktree)).ok().flatten()
 }
 
 /// Paths where `old` has content that `result` lacks: the conflicts, or what changes when `old`
 /// is merged into `result`.
-fn content_missing(repo: &Path, result: &str, old: &str) -> Result<Vec<String>> {
+fn content_missing(repo: &dyn Vcs, result: &str, old: &str) -> Result<Vec<String>> {
     let (t, conflicts) = merge_tree(repo, result, old)?;
     if !conflicts.is_empty() {
         return Ok(conflicts);
     }
-    let rt = git(repo, &["rev-parse", &format!("{result}^{{tree}}")])?;
-    if t == rt.trim() {
+    let rt = repo.resolve_tree(result)?;
+    if rt == t {
         return Ok(vec![]);
     }
-    Ok(nul(&git(
-        repo,
-        &[
-            "diff-tree",
-            "-z",
-            "-r",
-            "--name-only",
-            "--no-renames",
-            rt.trim(),
-            &t,
-        ],
-    )?))
+    names_between(repo, &rt, &t)
 }
 
 // ---------------------------------------------------------------- apply
@@ -2018,7 +1661,7 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
     if r.rebase.noop {
         return Ok(());
     }
-    let repo = &o.repo;
+    let repo = o.vcs;
     if o.restack && !r.rebase.conflicts.is_empty() {
         return restack(o, r);
     }
@@ -2034,21 +1677,19 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
         let (existing, s0) = (rev_opt(repo, &head), rev_opt(repo, &cref));
         if r.rebase.source == "merged" && f.stage == 2 {
             // the stage-1 decisions are final: remember the merge of the two wips
-            git(
+            set_ref(
                 repo,
-                &[
-                    "update-ref",
-                    &format!("refs/cake/merged/{name}"),
-                    &r.rebase.source_tip,
-                ],
+                &format!("refs/cake/merged/{name}"),
+                &r.rebase.source_tip,
+                Expect::Any,
+                None,
             )?;
         }
-        let zero = "0".repeat(40);
         match (&existing, &s0) {
             (Some(_), Some(s)) if *s == c => {}
             (Some(e), Some(s)) if e == s => {
-                git(repo, &["update-ref", "-m", "cake stand", &head, &c, e])?;
-                git(repo, &["update-ref", &cref, &c, s])?;
+                set_ref(repo, &head, &c, at(e), Some("cake stand"))?;
+                set_ref(repo, &cref, &c, at(s), None)?;
             }
             (Some(e), _)
                 if o.resolve
@@ -2063,16 +1704,16 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
                     n += 1;
                     keep = format!("{name}-stage1-{n}");
                 }
-                git(repo, &["update-ref", &format!("refs/heads/{keep}"), e])?;
-                git(repo, &["update-ref", "-m", "cake stand", &head, &c, e])?;
-                git(repo, &["update-ref", &cref, &c])?;
+                set_ref(repo, &format!("refs/heads/{keep}"), e, Expect::Any, None)?;
+                set_ref(repo, &head, &c, at(e), Some("cake stand"))?;
+                set_ref(repo, &cref, &c, Expect::Any, None)?;
             }
             (Some(_), _) => bail!(
                 "refused, nothing changed: {name} already holds work made on an older merge: finish it with --resolve {name}, or rename the branch"
             ),
             (None, _) => {
-                git(repo, &["update-ref", "-m", "cake stand", &head, &c, &zero])?;
-                git(repo, &["update-ref", &cref, &c])?;
+                set_ref(repo, &head, &c, Expect::Missing, Some("cake stand"))?;
+                set_ref(repo, &cref, &c, Expect::Any, None)?;
             }
         }
         r.side_ref = Some(name);
@@ -2094,45 +1735,24 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
     // the old tip is kept: reuse a backup that already points at it (a second run, or the other
     // side of a race), else create one, create-only
     let backup_for = |at: &str| -> Option<String> {
-        run(
-            repo,
-            &[
-                "for-each-ref",
-                "--points-at",
-                at,
-                "--format=%(refname:short)",
-                "refs/heads/backup/",
-            ],
-        )
-        .ok()
-        .and_then(|o| {
-            o.out
-                .lines()
-                .filter(|l| l.starts_with("backup/wip-"))
-                .map(String::from)
-                .next()
-        })
+        repo.branches()
+            .ok()?
+            .into_iter()
+            .find(|(n, tip)| n.starts_with("backup/wip-") && tip.as_str() == at)
+            .map(|(n, _)| n)
     };
     let create = |name: &str, at: &str| -> Result<()> {
-        let o = run(
-            repo,
-            &[
-                "update-ref",
-                "-m",
-                "cake stand backup",
-                &format!("refs/heads/{name}"),
-                at,
-                &"0".repeat(40),
-            ],
-        )?;
-        if o.ok {
-            Ok(())
-        } else {
-            bail!(
-                "refused, nothing changed: could not create {name} (another cake stand run is probably moving this wip right now): {}",
-                o.err.trim()
+        repo.update_ref(
+            &format!("refs/heads/{name}"),
+            at,
+            &Expect::Missing,
+            Some("cake stand backup"),
+        )
+        .map_err(|e| {
+            anyhow!(
+                "refused, nothing changed: could not create {name} (another cake stand run is probably moving this wip right now): {e}"
             )
-        }
+        })
     };
     let make_backup = |at: &str, suffix: &str| -> Result<String> {
         if let Some(b) = backup_for(at) {
@@ -2163,14 +1783,16 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
     let fail = |e: anyhow::Error| anyhow!("{e}; the old tip is kept on {backup}");
     let wts = worktrees(repo)?;
     let holder = wts.iter().find(|w| w.branch.as_deref() == Some(&wip));
-    let old = old_local.clone().unwrap_or_else(|| "0".repeat(40));
     let refname = format!("refs/heads/{wip}");
     // compare-and-swap: a commit made since the report is never lost
-    let mv = run(
-        repo,
-        &["update-ref", "-m", "cake stand", &refname, &new, &old],
-    )?;
-    if !mv.ok {
+    let expect = match &old_local {
+        Some(o) => Expect::At(CommitId::new(o.as_str())),
+        None => Expect::Missing,
+    };
+    if repo
+        .update_ref(&refname, &new, &expect, Some("cake stand"))
+        .is_err()
+    {
         bail!(
             "refused: {wip} changed since the report (a commit, or another cake stand run); the wip was not moved. The old tip is kept on {backup}; run again"
         );
@@ -2179,9 +1801,14 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
     if let Some(h) = holder {
         // only a worktree that already has the wip checked out is reset; the report refused the
         // uncommitted, untracked and ignored paths the result would overwrite
-        if let Err(e) = git(Path::new(&h.path), &["reset", "--hard", "--quiet", &new]) {
-            let _ = run(repo, &["update-ref", &refname, &old, &new]);
-            return Err(fail(e));
+        if let Err(e) = repo.reset_hard(Path::new(&h.path), &new) {
+            // put the ref back as it was (a ref that did not exist is removed again)
+            let back = CommitId::new(new.as_str());
+            let _ = match &old_local {
+                Some(o) => repo.update_ref(&refname, o, &Expect::At(back), None),
+                None => repo.delete_ref(&refname, &Expect::At(back)),
+            };
+            return Err(fail(e.into()));
         }
         checkout = format!("{} is on {wip} and was reset to the result", h.path);
     } else {
@@ -2189,22 +1816,20 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
     }
     // verify what is on disk
     let now = rev_opt(repo, &refname).unwrap_or_default();
-    let now_tree = git(repo, &["rev-parse", &format!("{refname}^{{tree}}")])
-        .map_err(fail)?
-        .trim()
-        .to_string();
+    let now_tree: String = repo
+        .resolve_tree(&refname)
+        .map_err(|e| fail(e.into()))?
+        .into();
     if now != new || now_tree != tree {
         bail!("the wip is {now}, expected {new}: the old tip is kept on {backup}");
     }
     if r.rebase.flatten.is_some() && new != r.stand_tip {
         // recorded by cake itself: "this wip is a flatten of that source"
-        let _ = git(
-            repo,
-            &[
-                "update-ref",
-                &format!("refs/cake/flat/{new}"),
-                &r.rebase.source_tip,
-            ],
+        let _ = repo.update_ref(
+            &format!("refs/cake/flat/{new}"),
+            &r.rebase.source_tip,
+            &Expect::Any,
+            None,
         );
     }
     let mut not_done = vec![];
@@ -2581,25 +2206,15 @@ mod tests {
 /// they exist on disk but are not tracked at `old`: an added path that exists (untracked or
 /// ignored), a file where the result needs a directory (any parent of an added path), a directory
 /// with untracked or ignored content where the result needs a file.
-fn overwrite_clashes(repo: &Path, holder: &str, old: &str, new: &str) -> Result<Vec<String>> {
+fn overwrite_clashes(repo: &dyn Vcs, holder: &str, old: &str, new: &str) -> Result<Vec<String>> {
     let root = Path::new(holder);
-    let added = nul(&git(
-        repo,
-        &[
-            "diff",
-            "-z",
-            "--name-only",
-            "--no-renames",
-            "--diff-filter=AT",
-            old,
-            new,
-        ],
-    )?);
-    let tracked = |p: &str| {
-        run(repo, &["cat-file", "-e", &format!("{old}:{p}")])
-            .map(|o| o.ok)
-            .unwrap_or(false)
-    };
+    let added: Vec<String> = repo
+        .path_changes(old, new, false)?
+        .into_iter()
+        .filter(|c| matches!(c.kind, ChangeKind::Added | ChangeKind::TypeChanged))
+        .map(|c| c.path)
+        .collect();
+    let tracked = |p: &str| repo.exists_at(old, p);
     let mut out: BTreeSet<String> = BTreeSet::new();
     for p in &added {
         let full = root.join(p);
@@ -2607,10 +2222,7 @@ fn overwrite_clashes(repo: &Path, holder: &str, old: &str, new: &str) -> Result<
         if let Ok(m) = full.symlink_metadata() {
             if m.is_dir() {
                 // a directory where the result needs a file: anything in it the old tip does not track
-                let under = nul(&git(
-                    repo,
-                    &["ls-tree", "-r", "-z", "--name-only", old, "--", p],
-                )?);
+                let under = repo.files_under(old, p)?;
                 let known: BTreeSet<&String> = under.iter().collect();
                 let mut stack = vec![full.clone()];
                 while let Some(d) = stack.pop() {
@@ -2650,7 +2262,7 @@ fn overwrite_clashes(repo: &Path, holder: &str, old: &str, new: &str) -> Result<
 
 /// An existing branch that would block creating `name` (`backup/wip-x` is blocked by a branch
 /// called `backup`, or `backup/wip`): `name`'s leading path prefixes exist as branches.
-fn ref_blocker(repo: &Path, name: &str) -> Option<String> {
+fn ref_blocker(repo: &dyn Vcs, name: &str) -> Option<String> {
     let parts: Vec<&str> = name.split('/').collect();
     (1..parts.len())
         .map(|i| parts[..i].join("/"))
@@ -2658,11 +2270,8 @@ fn ref_blocker(repo: &Path, name: &str) -> Option<String> {
 }
 
 /// The mode (`100644`, `120000`, `160000`, ...) a tree holds at `path`, if any.
-fn mode_at(repo: &Path, tree_ish: &str, path: &str) -> Option<String> {
-    let o = run(repo, &["ls-tree", "-z", tree_ish, "--", path]).ok()?;
-    let e = o.out.split('\0').next()?;
-    let (meta, p) = e.split_once('\t')?;
-    (p == path).then(|| meta.split(' ').next().unwrap_or("").to_string())
+fn mode_at(repo: &dyn Vcs, tree_ish: &str, path: &str) -> Option<String> {
+    repo.mode_at(tree_ish, path).ok().flatten()
 }
 
 /// `--resolve <side ref> --restack`: the stand moved under a side ref that holds decisions.
@@ -2671,7 +2280,7 @@ fn mode_at(repo: &Path, tree_ish: &str, path: &str) -> Option<String> {
 /// list only the new ones. The old side commit stays reachable from the reflog only if nothing
 /// else points at it: nothing else is deleted, and the old tip is kept on `<side>-superseded`.
 fn restack(o: &Opts, r: &mut Report) -> Result<()> {
-    let repo = &o.repo;
+    let repo = o.vcs;
     let name = side_name(&r.wip);
     let given = o.resolve.as_deref().unwrap_or("");
     let given = given.strip_prefix("refs/heads/").unwrap_or(given);
@@ -2682,17 +2291,12 @@ fn restack(o: &Opts, r: &mut Report) -> Result<()> {
     let (Some(tip), Some(s0)) = (rev_opt(repo, &head), rev_opt(repo, &cref)) else {
         bail!("refused, nothing changed: {name} was not written by `cake stand --flatten`");
     };
-    let chain = lines(&git(
+    let chain = ids(
         repo,
-        &[
-            "rev-list",
-            "--first-parent",
-            "--reverse",
-            &tip,
-            "--not",
-            &format!("{s0}^"),
-        ],
-    )?);
+        &Walk::new(but_not(&tip, &[&format!("{s0}^")]))
+            .first_parent()
+            .order(Order::Oldest),
+    )?;
     if chain.first().map(String::as_str) != Some(s0.as_str()) {
         bail!(
             "refused, nothing changed: {name} does not descend from the commit cake wrote: it was amended or replaced"
@@ -2714,7 +2318,7 @@ fn restack(o: &Opts, r: &mut Report) -> Result<()> {
         return Ok(());
     }
     // what was decided, and on which blobs
-    let msg = git(repo, &["log", "-1", "--format=%B", &s0])?;
+    let msg = message_of(repo, &s0)?;
     let mut old: BTreeMap<String, String> = BTreeMap::new();
     for l in msg.lines() {
         if let Some(v) = l.strip_prefix("Cake-Conflict: ") {
@@ -2726,7 +2330,7 @@ fn restack(o: &Opts, r: &mut Report) -> Result<()> {
     }
     let mut claims: BTreeMap<String, String> = BTreeMap::new();
     for c in chain.iter().skip(1) {
-        for l in git(repo, &["log", "-1", "--format=%B", c])?.lines() {
+        for l in message_of(repo, c)?.lines() {
             if let Some(v) = l.strip_prefix("Cake-Resolved: ")
                 && let Some((p, w)) = v.rsplit_once(" = ")
             {
@@ -2742,21 +2346,7 @@ fn restack(o: &Opts, r: &mut Report) -> Result<()> {
         .iter()
         .flat_map(|c| c.sides.clone())
         .collect();
-    let dir = tempfile::tempdir()?;
-    let idx = dir.path().join("index");
-    let idx_s = idx.to_string_lossy().to_string();
-    let envs = [("GIT_INDEX_FILE", idx_s.as_str())];
-    let ok = |o: Out, what: &str| -> Result<()> {
-        if o.ok {
-            Ok(())
-        } else {
-            bail!("{what}: {}", o.err.trim())
-        }
-    };
-    ok(
-        run_env(repo, &["read-tree", &new_c], &envs, None)?,
-        "read-tree",
-    )?;
+    let mut edits: Vec<TreeEdit> = vec![];
     for s in &sides {
         let key = format!(
             "{} {} {} {} {}",
@@ -2769,29 +2359,12 @@ fn restack(o: &Opts, r: &mut Report) -> Result<()> {
         match (old.get(&s.path), claims.get(&s.path)) {
             (Some(k), Some(w)) if *k == key => {
                 match (mode_at(repo, &tip, &s.path), entry_at(repo, &tip, &s.path)) {
-                    (Some(m), Some(oid)) => ok(
-                        run_env(
-                            repo,
-                            &[
-                                "update-index",
-                                "--add",
-                                "--cacheinfo",
-                                &format!("{m},{oid},{}", s.path),
-                            ],
-                            &envs,
-                            None,
-                        )?,
-                        "update-index",
-                    )?,
-                    _ => ok(
-                        run_env(
-                            repo,
-                            &["update-index", "--force-remove", "--", &s.path],
-                            &envs,
-                            None,
-                        )?,
-                        "update-index",
-                    )?,
+                    (Some(mode), Some(oid)) => edits.push(TreeEdit::Set {
+                        path: s.path.clone(),
+                        mode,
+                        id: ObjectId::new(oid),
+                    }),
+                    _ => edits.push(TreeEdit::Remove(s.path.clone())),
                 }
                 carried.push(format!("{} = {w}", s.path));
             }
@@ -2801,21 +2374,12 @@ fn restack(o: &Opts, r: &mut Report) -> Result<()> {
     let replay = if carried.is_empty() {
         new_c.clone()
     } else {
-        let t = run_env(repo, &["write-tree"], &envs, None)?;
-        ok(
-            Out {
-                ok: t.ok,
-                raw: vec![],
-                out: String::new(),
-                err: t.err.clone(),
-            },
-            "write-tree",
-        )?;
+        let t = repo.edit_tree(&new_c, &edits)?;
         let mut m = String::from("decisions carried over a moved stand\n\n");
         for c in &carried {
             m.push_str(&format!("Cake-Resolved: {c}\n"));
         }
-        commit_with(repo, t.out.trim(), &[&new_c], &new_c, &m)?
+        commit_with(repo, &t, &[&new_c], &new_c, &m)?
     };
     // keep the old tip, then move the side ref (compare-and-swap)
     let mut sup = format!("{name}-superseded");
@@ -2824,19 +2388,9 @@ fn restack(o: &Opts, r: &mut Report) -> Result<()> {
         n += 1;
         sup = format!("{name}-superseded-{n}");
     }
-    git(repo, &["update-ref", &format!("refs/heads/{sup}"), &tip])?;
-    git(repo, &["update-ref", &cref, &new_c, &s0])?;
-    git(
-        repo,
-        &[
-            "update-ref",
-            "-m",
-            "cake stand restack",
-            &head,
-            &replay,
-            &tip,
-        ],
-    )?;
+    set_ref(repo, &format!("refs/heads/{sup}"), &tip, Expect::Any, None)?;
+    set_ref(repo, &cref, &new_c, at(&s0), None)?;
+    set_ref(repo, &head, &replay, at(&tip), Some("cake stand restack"))?;
     r.side_ref = Some(name);
     r.restacked = Some(Restack { carried, undecided });
     Ok(())

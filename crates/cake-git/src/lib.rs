@@ -67,8 +67,12 @@ pub trait Vcs {
     fn path_changes(&self, from: &str, to: &str, renames: bool) -> Result<Vec<PathChange>>;
     /// Per-file line counts between two trees (no rename detection), in path order.
     fn file_stats(&self, from: &str, to: &str) -> Result<Vec<FileStat>>;
-    /// The files and hunks between two trees (no rename detection), in path order.
-    fn file_diffs(&self, from: &str, to: &str, context: u32) -> Result<Vec<FileDiff>>;
+    /// The files and hunks between two trees, in path order. A file that changed type is a delete
+    /// and an add. `renames` folds a delete and an add of similar content into one renamed file.
+    fn file_diffs(&self, from: &str, to: &str, context: u32, renames: bool) -> Result<Vec<FileDiff>>;
+    /// Which of `words` occur as whole words (runs of letters, digits and `_`) in any file of
+    /// `rev`'s tree.
+    fn words_in(&self, rev: &str, words: &[String]) -> Result<std::collections::BTreeSet<String>>;
     /// A unified patch between two trees.
     fn patch(&self, from: &str, to: &str, opts: &DiffOptions) -> Result<Patch>;
     /// A unified patch between two trees, limited to `paths` (no rename detection, binary carried).
@@ -80,8 +84,22 @@ pub trait Vcs {
     /// Where the symbolic ref `name` (such as `refs/remotes/origin/HEAD`) points, as the short
     /// name (`origin/main`); `None` when it is not a symbolic ref or does not exist.
     fn symbolic_target(&self, name: &str) -> Result<Option<String>>;
+    /// The content of the file with this id.
+    fn read_blob(&self, id: &ObjectId) -> Result<Vec<u8>>;
     /// Whether the file with this id looks binary (a NUL in its first 8000 bytes).
-    fn is_binary(&self, id: &ObjectId) -> bool;
+    fn is_binary(&self, id: &ObjectId) -> bool {
+        self.read_blob(id)
+            .map(|b| b.iter().take(8000).any(|b| *b == 0))
+            .unwrap_or(false)
+    }
+    /// Whether `name` is acceptable as a branch name.
+    fn is_branch_name(&self, name: &str) -> bool;
+    /// The branch the checkout is on (short name); `None` when HEAD is detached.
+    fn current_branch(&self) -> Result<Option<String>>;
+    /// The branch (full ref name) the worktree at `path` is in the middle of rebasing; `None` when it is not rebasing.
+    fn rebasing_branch(&self, path: &Path) -> Result<Option<String>>;
+    /// The file mode (such as `100644`) of what sits at `path` in `rev`'s tree; `None` when nothing does.
+    fn mode_at(&self, rev: &str, path: &str) -> Result<Option<String>>;
 
     // ---- (b) writes of objects and refs
 
@@ -99,8 +117,22 @@ pub trait Vcs {
     /// Point `name` (a full ref name) at `to`, provided the ref is as `expect` says; `RefMoved`
     /// when it is not. `log` is the reflog line.
     fn update_ref(&self, name: &str, to: &str, expect: &Expect, log: Option<&str>) -> Result<()>;
+    /// Remove the ref `name`, provided it is as `expect` says (`Missing` removes nothing and is refused).
+    fn delete_ref(&self, name: &str, expect: &Expect) -> Result<()>;
     /// `tree` with the files at `files` (path, content) added or replaced (mode 100644); the new tree.
-    fn tree_with_files(&self, tree: &str, files: &[(String, Vec<u8>)]) -> Result<TreeId>;
+    fn tree_with_files(&self, tree: &str, files: &[(String, Vec<u8>)]) -> Result<TreeId> {
+        let mut edits = vec![];
+        for (path, content) in files {
+            edits.push(TreeEdit::Set {
+                path: path.clone(),
+                mode: "100644".into(),
+                id: ObjectId::new(self.write_blob(content)?.to_string()),
+            });
+        }
+        self.edit_tree(tree, &edits)
+    }
+    /// `tree` with the given paths set to a mode and content, or removed; the new tree.
+    fn edit_tree(&self, tree: &str, edits: &[TreeEdit]) -> Result<TreeId>;
     /// A scratch index holding `tree`.
     fn scratch_index(&self, tree: &str) -> Result<ScratchIndex>;
     /// The tree a scratch index holds now.
@@ -131,6 +163,9 @@ pub trait Vcs {
     /// Replay the commits the worktree at `path` has over `onto`, in order, keeping each commit's
     /// message and author. On a conflict the replay is abandoned and the worktree put back.
     fn replay(&self, path: &Path, onto: &str) -> Result<Replay>;
+    /// For each commit `head` has that `upstream` lacks (merges aside), whether `upstream` has a
+    /// commit that makes the same change (whitespace differences ignored): `(commit, true)` if so.
+    fn cherry(&self, upstream: &str, head: &str) -> Result<Vec<(CommitId, bool)>>;
     /// The three-way merge of two commits' trees, without touching any checkout.
     fn merge(&self, ours: &str, theirs: &str) -> Result<Merge>;
     /// The merge of two commits over a named base; `None` when it conflicts.

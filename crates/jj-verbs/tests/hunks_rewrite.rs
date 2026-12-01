@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use cake_git::LibgitVcs;
 use jj_verbs::Jj;
 use jj_verbs::hunks::query::Query;
 
@@ -62,7 +63,7 @@ fn q(s: &str) -> Query {
 #[test]
 fn split_makes_a_first_commit_of_the_picked_hunks_and_leaves_the_rest_in_the_second() {
     let (d, base, wip) = fixture();
-    let jj = Jj::open(d.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(d.path())).unwrap();
     let r = jj
         .split(
             &wip,
@@ -106,7 +107,7 @@ fn split_makes_a_first_commit_of_the_picked_hunks_and_leaves_the_rest_in_the_sec
 #[test]
 fn split_refuses_a_query_that_picks_nothing_or_everything() {
     let (d, _, wip) = fixture();
-    let jj = Jj::open(d.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(d.path())).unwrap();
     let e = jj.split(&wip, &q("none()"), "x").unwrap_err().to_string();
     assert!(e.contains("nothing"), "{e}");
     let e = jj.split(&wip, &q("all()"), "x").unwrap_err().to_string();
@@ -116,7 +117,7 @@ fn split_refuses_a_query_that_picks_nothing_or_everything() {
 #[test]
 fn splitting_twice_walks_the_layers_up_and_the_last_commit_is_still_wip() {
     let (d, _, wip) = fixture();
-    let jj = Jj::open(d.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(d.path())).unwrap();
     let one = jj
         .split(
             &wip,
@@ -158,7 +159,7 @@ fn splitting_twice_walks_the_layers_up_and_the_last_commit_is_still_wip() {
 #[test]
 fn squash_into_the_parent_moves_the_picked_hunks_down_and_keeps_the_childs_tree() {
     let (d, _, wip) = fixture();
-    let jj = Jj::open(d.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(d.path())).unwrap();
     let s = jj
         .split(
             &wip,
@@ -197,7 +198,7 @@ fn squash_into_the_parent_moves_the_picked_hunks_down_and_keeps_the_childs_tree(
 #[test]
 fn squash_into_something_that_is_not_the_parent_is_refused() {
     let (d, base, wip) = fixture();
-    let jj = Jj::open(d.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(d.path())).unwrap();
     let s = jj
         .split(
             &wip,

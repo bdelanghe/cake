@@ -340,6 +340,15 @@ pub enum Expect {
     At(CommitId),
 }
 
+/// One change to a tree.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TreeEdit {
+    /// Put the content `id` at `path` with the file mode `mode` (such as `100644`).
+    Set { path: String, mode: String, id: ObjectId },
+    /// Take `path` out.
+    Remove(String),
+}
+
 /// A worktree of a repository.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Worktree {

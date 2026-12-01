@@ -12,8 +12,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-
-use crate::tree::git;
+use cake_git::Vcs;
 
 /// What happened to one slice tree.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,17 +43,9 @@ fn run(dir: &Path, cmd: &mut Command, what: &str) -> Result<String> {
 }
 
 /// `tree` extracted into `<d>/src`.
-fn extract(repo: &Path, tree: &str, d: &Path) -> Result<std::path::PathBuf> {
-    let tar = d.join(".cake-tree.tar");
-    git(
-        repo,
-        &["archive", "--format=tar", "-o", tar.to_str().unwrap(), tree],
-        &[],
-        None,
-    )?;
+fn extract(repo: &dyn Vcs, tree: &str, d: &Path) -> Result<std::path::PathBuf> {
     let src = d.join("src");
-    std::fs::create_dir(&src)?;
-    run(&src, Command::new("tar").arg("-xf").arg(&tar), "tar -x")?;
+    repo.export_tree(tree, &src)?;
     Ok(src)
 }
 
@@ -99,21 +90,23 @@ pub fn prune_members(toml: &str, root: &Path) -> (String, Vec<String>) {
 }
 
 /// True when `tree` is the tree of the wip commit itself.
-fn tree_is_wip_tree(repo: &Path, tree: &str, wip: &str) -> bool {
-    let Ok(wip_tree) = git(repo, &["rev-parse", &format!("{wip}^{{tree}}")], &[], None) else {
+fn tree_is_wip_tree(repo: &dyn Vcs, tree: &str, wip: &str) -> bool {
+    let (Ok(wip_tree), Ok(t)) = (repo.resolve_tree(wip), repo.resolve_tree(tree)) else {
         return false;
     };
-    let Ok(t) = git(repo, &["rev-parse", tree], &[], None) else {
-        return false;
-    };
-    wip_tree.trim() == t.trim()
+    wip_tree == t
 }
 
 /// Derive the workspace of `tree` (see the module doc). `None` when the tree has no root
 /// `[workspace]`. `gate`: a shell command run in the derived tree; its failure refuses the slice.
 /// A tree with no root `[workspace]` derives nothing, but the gate still runs in it.
-pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<Option<Derived>> {
-    let root_toml = match git(repo, &["show", &format!("{tree}:Cargo.toml")], &[], None) {
+pub fn derive(
+    repo: &dyn Vcs,
+    tree: &str,
+    wip: &str,
+    gate: Option<&str>,
+) -> Result<Option<Derived>> {
+    let root_toml = match repo.read_text_at(tree, "Cargo.toml") {
         Ok(t) if t.lines().any(|l| l.trim() == "[workspace]") => Some(t),
         _ => None,
     };
@@ -131,7 +124,7 @@ pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<
     };
     let (toml, dropped) = prune_members(&root_toml, &src);
     std::fs::write(src.join("Cargo.toml"), &toml)?;
-    let wip_lock = git(repo, &["show", &format!("{wip}:Cargo.lock")], &[], None).ok();
+    let wip_lock = repo.read_text_at(wip, "Cargo.lock").ok();
     if let Some(l) = &wip_lock {
         std::fs::write(src.join("Cargo.lock"), l)?;
     }
@@ -180,33 +173,19 @@ pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<
         run_gate(&src, g)?;
     }
     // the slice tree with the derived Cargo.toml and Cargo.lock
-    let index = d.join(".cake-index");
-    let idx = index.to_str().unwrap();
-    let env = [("GIT_INDEX_FILE", idx)];
-    git(repo, &["read-tree", tree], &env, None)?;
     let mut lock_pruned = false;
+    let mut files = vec![];
     for f in ["Cargo.toml", "Cargo.lock"] {
         let p = src.join(f);
         if !p.is_file() {
             continue;
         }
-        let blob = git(repo, &["hash-object", "-w", p.to_str().unwrap()], &[], None)?;
         if f == "Cargo.lock" {
             lock_pruned = wip_lock.as_deref() != Some(&std::fs::read_to_string(&p)?);
         }
-        git(
-            repo,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                &format!("100644,{},{f}", blob.trim()),
-            ],
-            &env,
-            None,
-        )?;
+        files.push((f.to_string(), std::fs::read(&p)?));
     }
-    let tree = git(repo, &["write-tree"], &env, None)?.trim().to_string();
+    let tree = repo.tree_with_files(tree, &files)?.to_string();
     Ok(Some(Derived {
         tree,
         dropped,

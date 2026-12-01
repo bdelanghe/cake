@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use cake_git::{Lease, LibgitVcs, Vcs};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -105,10 +106,8 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         detail,
     };
     let c = &w.clone;
-    run(c, "git", &["fetch", "-q", "origin", &w.branch])?;
-    let head = run(c, "git", &["rev-parse", "FETCH_HEAD"])?
-        .trim()
-        .to_string();
+    let vcs = LibgitVcs::at(c);
+    let head = vcs.fetch_branch("origin", &w.branch)?.to_string();
     let served = served_file(state, w);
     if std::fs::read_to_string(&served).unwrap_or_default().trim() == head {
         return Ok(outcome(&head, "unchanged", "already served".into()));
@@ -124,7 +123,7 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
     let text = std::fs::read_to_string(&plan)?;
     let cut = cake_core::cut::Cut::parse(&text)?;
     let trunk = cut.meta.trunk.clone().unwrap_or_else(|| "main".into());
-    run(c, "git", &["fetch", "-q", "origin", &trunk])?;
+    vcs.fetch_branch("origin", &trunk)?;
     let s = |p: &Path| p.to_string_lossy().to_string();
     let (lock, pins) = (s(&w.dir.join("cake.lock")), s(&w.dir.join("cake.pins")));
     let common = [
@@ -195,23 +194,12 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         {
             bail!("{branch}: not a slice branch (stack/*, pr/*, cake/*); nothing pushed");
         }
-        let there = run(
-            c,
-            "git",
-            &["ls-remote", "origin", &format!("refs/heads/{branch}")],
-        )?;
-        let lease = there.split_whitespace().next().unwrap_or("");
-        run(
-            c,
-            "git",
-            &[
-                "push",
-                "-q",
-                &format!("--force-with-lease={branch}:{lease}"),
-                "origin",
-                &format!("refs/heads/{branch}:refs/heads/{branch}"),
-            ],
-        )?;
+        let r = format!("refs/heads/{branch}");
+        let lease = match vcs.remote_ref("origin", &r)? {
+            Some(there) => Lease::At(there),
+            None => Lease::Absent,
+        };
+        vcs.push_leased("origin", &r, &r, &lease)?;
     }
     // 6. serve; then, asked to, land what is ready
     call(with(&[

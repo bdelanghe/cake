@@ -279,6 +279,17 @@ pub(crate) fn replay(repo: &Path, path: &Path, onto: &str) -> Result<Replay> {
     })
 }
 
+pub(crate) fn cherry(repo: &Path, upstream: &str, head: &str) -> Result<Vec<(CommitId, bool)>> {
+    let o = must(repo, &["cherry", upstream, head], &[], None, false)?;
+    Ok(o.text()
+        .lines()
+        .filter_map(|l| {
+            let (mark, id) = l.split_once(' ')?;
+            Some((CommitId::new(id.trim()), mark == "-"))
+        })
+        .collect())
+}
+
 pub(crate) fn merge(repo: &Path, ours: &str, theirs: &str) -> Result<Merge> {
     let o = legacy_git(
         repo,

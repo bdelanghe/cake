@@ -7,12 +7,12 @@
 //! claims the plan owns (`proves`). A squashed wip (one commit across every slice) gives no prose:
 //! the body says so instead of inventing it.
 
-use std::path::Path;
+use cake_git::{LineKind, Order, Range, Vcs, Walk};
 
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::tree::git;
+
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Commit {
@@ -54,97 +54,70 @@ pub struct Place {
     pub above: Option<String>,
 }
 
-fn numstat(repo: &Path, from: &str, to: &str) -> Result<Vec<FileStat>> {
-    let out = git(
-        repo,
-        &["diff", "--no-renames", "--numstat", from, to],
-        &[],
-        None,
-    )?;
-    Ok(out
-        .lines()
-        .filter_map(|l| {
-            let mut it = l.splitn(3, '\t');
-            let (a, d, p) = (it.next()?, it.next()?, it.next()?);
-            Some(FileStat {
-                path: p.to_string(),
-                added: a.parse().ok(),
-                deleted: d.parse().ok(),
-            })
+fn numstat(repo: &dyn Vcs, from: &str, to: &str) -> Result<Vec<FileStat>> {
+    Ok(repo
+        .file_stats(from, to)?
+        .into_iter()
+        .map(|s| FileStat {
+            path: s.path,
+            added: s.added,
+            deleted: s.deleted,
         })
         .collect())
 }
 
 /// The Rust test functions on added lines of `from..to`.
-fn added_tests(repo: &Path, from: &str, to: &str) -> Result<Vec<Test>> {
-    let out = git(repo, &["diff", "--no-renames", "-U0", from, to], &[], None)?;
+fn added_tests(repo: &dyn Vcs, from: &str, to: &str) -> Result<Vec<Test>> {
     let mut tests = vec![];
-    let mut file = String::new();
-    let mut pending = false;
-    for l in out.lines() {
-        if let Some(p) = l.strip_prefix("+++ ") {
-            file = p.strip_prefix("b/").unwrap_or(p).to_string();
-            pending = false;
-            continue;
-        }
-        let Some(added) = l.strip_prefix('+') else {
-            pending = false;
-            continue;
-        };
-        let t = added.trim();
-        if t.starts_with("#[test]") || t.starts_with("#[tokio::test") {
-            pending = true;
-        } else if pending && let Some(rest) = t.split_once("fn ").map(|(_, r)| r) {
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if !name.is_empty() {
-                tests.push(Test {
-                    name,
-                    file: file.clone(),
-                });
+    for f in repo.file_diffs(from, to, 0, false)? {
+        for h in &f.hunks {
+            // a new hunk starts with nothing pending
+            let mut pending = false;
+            for l in &h.lines {
+                if l.kind != LineKind::Added {
+                    pending = false;
+                    continue;
+                }
+                let added = String::from_utf8_lossy(&l.text);
+                let t = added.trim();
+                if t.starts_with("#[test]") || t.starts_with("#[tokio::test") {
+                    pending = true;
+                } else if pending && let Some(rest) = t.split_once("fn ").map(|(_, r)| r) {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        tests.push(Test {
+                            name,
+                            file: f.path.clone(),
+                        });
+                    }
+                    pending = false;
+                } else if !t.starts_with("#[") {
+                    pending = false;
+                }
             }
-            pending = false;
-        } else if !t.starts_with("#[") {
-            pending = false;
         }
     }
     Ok(tests)
 }
 
 /// The commits of `base..wip`, oldest first.
-fn commits(repo: &Path, base: &str, wip: &str) -> Result<Vec<(Commit, Vec<String>)>> {
-    let ids = git(
-        repo,
-        &["rev-list", "--reverse", &format!("{base}..{wip}")],
-        &[],
-        None,
-    )?;
+fn commits(repo: &dyn Vcs, base: &str, wip: &str) -> Result<Vec<(Commit, Vec<String>)>> {
+    let ids = repo.walk(&Walk::new(Range::between(base, wip)).order(Order::Oldest))?;
     let mut out = vec![];
-    for id in ids.lines().filter(|l| !l.is_empty()) {
-        let msg = git(repo, &["log", "-1", "--format=%B", id], &[], None)?;
+    for id in ids {
+        let msg = repo.change(&id)?.message_text();
         let (subject, body) = msg.split_once('\n').unwrap_or((&msg, ""));
-        let files = git(
-            repo,
-            &[
-                "diff-tree",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                "--root",
-                id,
-            ],
-            &[],
-            None,
-        )?;
+        let files = repo.changed_paths(&id)?;
         out.push((
             Commit {
                 id: id.to_string(),
                 subject: subject.trim().to_string(),
                 body: body.trim().to_string(),
             },
-            files.lines().map(str::to_string).collect(),
+            files,
         ));
     }
     Ok(out)
@@ -152,8 +125,13 @@ fn commits(repo: &Path, base: &str, wip: &str) -> Result<Vec<(Commit, Vec<String
 
 /// The facts of every slice. `steps` are `cake ice`'s (owner, tree) in order; the fridge is skipped.
 /// A commit belongs to the first slice whose files hold all of its files outside the fridge.
-pub fn facts(repo: &Path, base: &str, wip: &str, steps: &[(String, String)]) -> Result<Vec<Facts>> {
-    let mut prev = format!("{}^{{tree}}", crate::tree::rev(repo, base)?);
+pub fn facts(
+    repo: &dyn Vcs,
+    base: &str,
+    wip: &str,
+    steps: &[(String, String)],
+) -> Result<Vec<Facts>> {
+    let mut prev = repo.resolve_tree(&crate::tree::rev(repo, base)?)?.to_string();
     let mut out: Vec<Facts> = vec![];
     let mut fridge: Vec<String> = vec![];
     for (owner, tree) in steps {

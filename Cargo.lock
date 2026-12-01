@@ -213,6 +213,7 @@ dependencies = [
  "cake-forge",
  "cake-forges",
  "cake-gh",
+ "cake-git",
  "jj-verbs",
  "serde",
  "serde_json",
@@ -225,6 +226,7 @@ name = "cake-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cake-git",
  "serde",
  "sha2 0.10.9",
  "tempfile",
@@ -2029,6 +2031,7 @@ name = "jj-verbs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cake-git",
  "futures",
  "jj-lib",
  "pollster 0.4.0",

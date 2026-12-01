@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
+use cake_git::Vcs;
 use futures::StreamExt;
 use jj_lib::backend::CommitId;
 use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
@@ -43,21 +44,10 @@ fn settings() -> Result<UserSettings> {
 }
 
 impl Jj {
-    /// Open the git repo at `repo` (a worktree root or a .git dir) as a jj repo, read-only in effect.
-    pub fn open(repo: &Path) -> Result<Jj> {
-        let git_dir = if repo.join(".git").is_dir() {
-            repo.join(".git")
-        } else {
-            // a linked worktree has a .git file; ask the common dir
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(["rev-parse", "--git-common-dir"])
-                .output()
-                .context("locate the git dir")?;
-            let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-            if p.is_absolute() { p } else { repo.join(p) }
-        };
+    /// Open the git repo behind `repo` as a jj repo, read-only in effect.
+    pub fn open(repo: &dyn Vcs) -> Result<Jj> {
+        // the directory every worktree of the repo shares (a linked worktree's own `.git` is a file)
+        let git_dir = repo.common_dir().context("locate the git dir")?;
         // jj is initialised in a temp dir, so a relative git dir (`--repo .`) would point at it
         let git_dir = std::fs::canonicalize(&git_dir)
             .with_context(|| format!("open {}", git_dir.display()))?;

@@ -294,7 +294,11 @@ impl Vcs for LibgitVcs {
     fn top_level(&self) -> Result<PathBuf> {
         self.with(|r| {
             r.workdir()
-                .map(|p| p.to_path_buf())
+                .map(|p| {
+                    // without the trailing separator libgit2 adds
+                    let s = p.to_string_lossy();
+                    PathBuf::from(if s.len() > 1 { s.trim_end_matches('/') } else { &s })
+                })
                 .ok_or_else(|| VcsError::NotFound("this repository has no working tree".into()))
         })
     }
@@ -458,11 +462,15 @@ impl Vcs for LibgitVcs {
         })
     }
 
-    fn file_diffs(&self, from: &str, to: &str, context: u32) -> Result<Vec<FileDiff>> {
+    fn file_diffs(&self, from: &str, to: &str, context: u32, renames: bool) -> Result<Vec<FileDiff>> {
         self.with(|r| {
-            let d = diff_of(r, from, to, |o| {
-                o.include_typechange(true).context_lines(context);
+            // a file that changed type is a delete and an add, as in a patch
+            let mut d = diff_of(r, from, to, |o| {
+                o.context_lines(context);
             })?;
+            if renames {
+                find_renames(&mut d)?;
+            }
             let mut out = vec![];
             for i in 0..d.deltas().len() {
                 let Some(delta) = d.get_delta(i) else { continue };
@@ -562,6 +570,36 @@ impl Vcs for LibgitVcs {
         })
     }
 
+    fn words_in(&self, rev: &str, words: &[String]) -> Result<std::collections::BTreeSet<String>> {
+        use std::collections::{BTreeSet, HashSet};
+        self.with(|r| {
+            let t = tree_of(r, rev)?;
+            let want: HashSet<&[u8]> = words.iter().map(|w| w.as_bytes()).collect();
+            let mut found: BTreeSet<String> = BTreeSet::new();
+            let mut blobs = vec![];
+            t.walk(git2::TreeWalkMode::PreOrder, |_, e| {
+                if e.kind() == Some(ObjectType::Blob) {
+                    blobs.push(e.id());
+                }
+                0
+            })
+            .map_err(fail)?;
+            let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+            for b in blobs {
+                if found.len() == want.len() {
+                    break;
+                }
+                let blob = r.find_blob(b).map_err(fail)?;
+                for tok in blob.content().split(|b| !word(b)).filter(|t| !t.is_empty()) {
+                    if want.contains(tok) {
+                        found.insert(lossy(tok));
+                    }
+                }
+            }
+            Ok(found)
+        })
+    }
+
     fn branches(&self) -> Result<Vec<(String, CommitId)>> {
         self.with(|r| {
             let mut out = vec![];
@@ -590,12 +628,49 @@ impl Vcs for LibgitVcs {
         })
     }
 
-    fn is_binary(&self, id: &ObjectId) -> bool {
+    fn read_blob(&self, id: &ObjectId) -> Result<Vec<u8>> {
         self.with(|r| {
-            let b = r.find_blob(oid(id)?).map_err(fail)?;
-            Ok(b.content().iter().take(8000).any(|b| *b == 0))
+            let b = r
+                .find_blob(oid(id)?)
+                .map_err(|_| VcsError::NotFound(format!("{id} is not a file")))?;
+            Ok(b.content().to_vec())
         })
-        .unwrap_or(false)
+    }
+
+    fn is_branch_name(&self, name: &str) -> bool {
+        git2::Branch::name_is_valid(name).unwrap_or(false)
+    }
+
+    fn current_branch(&self) -> Result<Option<String>> {
+        self.with(|r| match r.find_reference("HEAD") {
+            Ok(h) => Ok(h
+                .symbolic_target()
+                .and_then(|t| t.strip_prefix("refs/heads/"))
+                .map(String::from)),
+            Err(e) => Err(fail(e)),
+        })
+    }
+
+    fn rebasing_branch(&self, path: &Path) -> Result<Option<String>> {
+        // the worktree's own git directory (a linked worktree keeps its rebase state apart)
+        let r = Repository::discover(path).map_err(fail)?;
+        for d in ["rebase-merge", "rebase-apply"] {
+            if let Ok(t) = std::fs::read_to_string(r.path().join(d).join("head-name")) {
+                return Ok(Some(t.trim().to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn mode_at(&self, rev: &str, path: &str) -> Result<Option<String>> {
+        self.with(|r| {
+            let t = tree_of(r, rev)?;
+            match t.get_path(Path::new(path)) {
+                Ok(e) => Ok(Some(format!("{:06o}", e.filemode()))),
+                Err(e) if e.code() == ErrorCode::NotFound => Ok(None),
+                Err(e) => Err(fail(e)),
+            }
+        })
     }
 
     fn write_blob(&self, content: &[u8]) -> Result<BlobId> {
@@ -648,27 +723,56 @@ impl Vcs for LibgitVcs {
         })
     }
 
-    fn tree_with_files(&self, tree: &str, files: &[(String, Vec<u8>)]) -> Result<TreeId> {
+    fn delete_ref(&self, name: &str, expect: &Expect) -> Result<()> {
+        self.with(|r| {
+            let rf = r
+                .find_reference(name)
+                .map_err(|e| VcsError::RefMoved(format!("{name}: {}", e.message())))?;
+            match expect {
+                Expect::Any => {}
+                Expect::Missing => return Err(VcsError::RefMoved(format!("{name} exists"))),
+                Expect::At(old) => {
+                    if rf.target().map(id).as_deref() != Some(old.as_str()) {
+                        return Err(VcsError::RefMoved(format!("{name} is not at {old}")));
+                    }
+                }
+            }
+            // libgit2 refuses when the ref moved after it was read, so the check above is atomic
+            let mut rf = rf;
+            rf.delete().map_err(|e| VcsError::RefMoved(format!("{name}: {}", e.message())))
+        })
+    }
+
+    fn edit_tree(&self, tree: &str, edits: &[TreeEdit]) -> Result<TreeId> {
         self.with(|r| {
             let mut idx = git2::Index::new().map_err(fail)?;
             idx.read_tree(&tree_of(r, tree)?).map_err(fail)?;
-            for (path, content) in files {
-                let blob = r.blob(content).map_err(fail)?;
-                idx.add(&git2::IndexEntry {
-                    ctime: git2::IndexTime::new(0, 0),
-                    mtime: git2::IndexTime::new(0, 0),
-                    dev: 0,
-                    ino: 0,
-                    mode: 0o100644,
-                    uid: 0,
-                    gid: 0,
-                    file_size: content.len() as u32,
-                    id: blob,
-                    flags: 0,
-                    flags_extended: 0,
-                    path: path.clone().into_bytes(),
-                })
-                .map_err(fail)?;
+            for e in edits {
+                match e {
+                    TreeEdit::Set { path, mode, id: obj } => {
+                        let mode = u32::from_str_radix(mode, 8)
+                            .map_err(|_| VcsError::Invalid(format!("{mode} is not a file mode")))?;
+                        idx.add(&git2::IndexEntry {
+                            ctime: git2::IndexTime::new(0, 0),
+                            mtime: git2::IndexTime::new(0, 0),
+                            dev: 0,
+                            ino: 0,
+                            mode,
+                            uid: 0,
+                            gid: 0,
+                            file_size: 0,
+                            id: oid(obj)?,
+                            flags: 0,
+                            flags_extended: 0,
+                            path: path.clone().into_bytes(),
+                        })
+                        .map_err(fail)?;
+                    }
+                    // removing what is not there is not an error
+                    TreeEdit::Remove(path) => {
+                        let _ = idx.remove_path(Path::new(path));
+                    }
+                }
             }
             Ok(TreeId::new(id(idx.write_tree_to(r).map_err(fail)?)))
         })
@@ -720,6 +824,9 @@ impl Vcs for LibgitVcs {
     }
     fn replay(&self, path: &Path, onto: &str) -> Result<Replay> {
         legacy::replay(self.dir(), path, onto)
+    }
+    fn cherry(&self, upstream: &str, head: &str) -> Result<Vec<(CommitId, bool)>> {
+        legacy::cherry(self.dir(), upstream, head)
     }
     fn merge(&self, ours: &str, theirs: &str) -> Result<Merge> {
         legacy::merge(self.dir(), ours, theirs)

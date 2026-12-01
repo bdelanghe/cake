@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use cake_git::LibgitVcs;
 use cake_core::bake::{apply, bake};
 use cake_core::cut::Cut;
 use cake_core::lock::ice;
@@ -48,9 +49,9 @@ const PLAN: &str = "[meta]\nbase = 'main'\nhead_prefix = 'pr/'\n\
 
 fn baked(p: &Path, plan: &str) -> Vec<cake_core::bake::Baked> {
     let cut = Cut::parse(plan).unwrap();
-    let lock = ice(p, "main", "wip", plan, &cut).unwrap();
+    let lock = ice(&LibgitVcs::at(p), "main", "wip", plan, &cut).unwrap();
     bake(
-        p,
+        &LibgitVcs::at(p),
         "main",
         "wip",
         &cut,
@@ -104,7 +105,7 @@ fn each_slice_is_one_described_commit_stacked_from_main_and_the_wip_is_untouched
     // a dry run writes no branch; apply writes local branches only; the wip never moves
     assert!(b.iter().all(|x| x.state() == "new"));
     assert!(out(p, &["branch", "--list", "pr/*"]).is_empty());
-    apply(p, &b).unwrap();
+    apply(&LibgitVcs::at(p), &b).unwrap();
     assert_eq!(out(p, &["rev-parse", "pr/02-b"]), b[1].commit);
     assert_eq!(out(p, &["rev-parse", "wip"]), wip);
 }
@@ -114,7 +115,7 @@ fn baking_again_is_the_same_commits_and_a_branch_moves_only_when_its_slice_or_on
     let d = repo();
     let p = d.path();
     let first = baked(p, PLAN);
-    apply(p, &first).unwrap();
+    apply(&LibgitVcs::at(p), &first).unwrap();
     let again = baked(p, PLAN);
     assert_eq!(
         again.iter().map(|b| &b.commit).collect::<Vec<_>>(),
@@ -314,9 +315,9 @@ fn a_slice_whose_workspace_does_not_load_or_whose_gate_fails_is_refused() {
     let d = workspace(true);
     let p = d.path();
     let cut = Cut::parse(WS_PLAN).unwrap();
-    let lock = ice(p, "main", "wip", WS_PLAN, &cut).unwrap();
+    let lock = ice(&LibgitVcs::at(p), "main", "wip", WS_PLAN, &cut).unwrap();
     let e = bake(
-        p,
+        &LibgitVcs::at(p),
         "main",
         "wip",
         &cut,
@@ -333,9 +334,9 @@ fn a_slice_whose_workspace_does_not_load_or_whose_gate_fails_is_refused() {
     // a gate runs in each slice's tree
     let d = workspace(false);
     let p = d.path();
-    let lock = ice(p, "main", "wip", WS_PLAN, &cut).unwrap();
+    let lock = ice(&LibgitVcs::at(p), "main", "wip", WS_PLAN, &cut).unwrap();
     let e = bake(
-        p,
+        &LibgitVcs::at(p),
         "main",
         "wip",
         &cut,
@@ -351,7 +352,7 @@ fn a_slice_whose_workspace_does_not_load_or_whose_gate_fails_is_refused() {
     );
     assert!(
         bake(
-            p,
+            &LibgitVcs::at(p),
             "main",
             "wip",
             &cut,
@@ -370,9 +371,9 @@ fn only_bakes_a_slice_and_what_is_below_it_and_ignores_a_broken_slice_above() {
     let d = workspace(false);
     let p = d.path();
     let cut = Cut::parse(WS_PLAN).unwrap();
-    let lock = ice(p, "main", "wip", WS_PLAN, &cut).unwrap();
+    let lock = ice(&LibgitVcs::at(p), "main", "wip", WS_PLAN, &cut).unwrap();
     let only_a = bake(
-        p,
+        &LibgitVcs::at(p),
         "main",
         "wip",
         &cut,
@@ -391,7 +392,7 @@ fn only_bakes_a_slice_and_what_is_below_it_and_ignores_a_broken_slice_above() {
     // the top slice's gate fails, but --only a never bakes it
     assert!(
         bake(
-            p,
+            &LibgitVcs::at(p),
             "main",
             "wip",
             &cut,
@@ -404,7 +405,7 @@ fn only_bakes_a_slice_and_what_is_below_it_and_ignores_a_broken_slice_above() {
     );
     assert!(
         bake(
-            p,
+            &LibgitVcs::at(p),
             "main",
             "wip",
             &cut,
@@ -422,10 +423,10 @@ fn without_only_the_broken_slice_above_is_refused() {
     let d = workspace(false);
     let p = d.path();
     let cut = Cut::parse(WS_PLAN).unwrap();
-    let lock = ice(p, "main", "wip", WS_PLAN, &cut).unwrap();
+    let lock = ice(&LibgitVcs::at(p), "main", "wip", WS_PLAN, &cut).unwrap();
     // the gate passes on a (no crates/b) and fails on b
     let e = bake(
-        p,
+        &LibgitVcs::at(p),
         "main",
         "wip",
         &cut,
@@ -447,10 +448,10 @@ fn the_gate_runs_in_a_tree_with_no_cargo_workspace() {
     let d = repo();
     let p = d.path();
     let cut = Cut::parse(PLAN).unwrap();
-    let lock = ice(p, "main", "wip", PLAN, &cut).unwrap();
+    let lock = ice(&LibgitVcs::at(p), "main", "wip", PLAN, &cut).unwrap();
     let gated = |g: &str| {
         bake(
-            p,
+            &LibgitVcs::at(p),
             "main",
             "wip",
             &cut,
@@ -493,9 +494,9 @@ fn slices_that_are_commits_bake_to_exactly_those_trees_in_order() {
         commits[0], commits[1], commits[2]
     );
     let cut = Cut::parse(&plan).unwrap();
-    let lock = ice(p, "main", "wip", &plan, &cut).unwrap();
+    let lock = ice(&LibgitVcs::at(p), "main", "wip", &plan, &cut).unwrap();
     let b = bake(
-        p,
+        &LibgitVcs::at(p),
         "main",
         "wip",
         &cut,
@@ -516,13 +517,13 @@ fn slices_that_are_commits_bake_to_exactly_those_trees_in_order() {
         .replace(&commits[0], "X")
         .replace(&commits[1], &commits[0])
         .replace("X", &commits[1]);
-    let e = ice(p, "main", "wip", &swapped, &Cut::parse(&swapped).unwrap()).unwrap_err();
+    let e = ice(&LibgitVcs::at(p), "main", "wip", &swapped, &Cut::parse(&swapped).unwrap()).unwrap_err();
     assert!(e.iter().any(|x| x.contains("does not come after")), "{e:?}");
     let short = format!(
         "[meta]\nbase = 'main'\n[[slice]]\nid = 'one'\ntitle = 'one'\ncommit = '{}'\n[fridge]\ntake = []\n",
         commits[0]
     );
-    let e = ice(p, "main", "wip", &short, &Cut::parse(&short).unwrap()).unwrap_err();
+    let e = ice(&LibgitVcs::at(p), "main", "wip", &short, &Cut::parse(&short).unwrap()).unwrap_err();
     assert!(
         e.iter().any(|x| x.contains("every commit must be a slice")),
         "{e:?}"

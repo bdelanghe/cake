@@ -10,6 +10,7 @@ anyhow.workspace = true
 cake-core = { path = "../cake-core" }
 cake-forge = { path = "../cake-forge" }
 cake-forges = { path = "../cake-forges" }
+cake-git = { path = "../cake-git" }
 jj-verbs = { path = "../jj-verbs" }
 serde.workspace = true
 serde_json.workspace = true

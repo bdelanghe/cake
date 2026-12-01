@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use cake_git::LibgitVcs;
 use cake_core::cut::Cut;
 use cake_core::lock::{dependencies, ice};
 use cake_core::resolve::resolve;
@@ -57,9 +58,9 @@ fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
 
 fn deps_of(p: &Path, plan: &str) -> Vec<String> {
     let cut = Cut::parse(plan).unwrap();
-    let us = units(p, "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(p), "main", "wip").unwrap();
     let owned = resolve(&us, &cut).unwrap();
-    dependencies(p, "main", "wip", &cut, &us, &owned)
+    dependencies(&LibgitVcs::at(p), "main", "wip", &cut, &us, &owned)
         .unwrap()
         .iter()
         .map(|d| d.to_string())
@@ -89,12 +90,12 @@ fn a_field_added_before_its_initializers_is_a_dependency_with_its_move() {
         ds[0]
     );
     // ice refuses it, and the named move fixes it
-    assert!(ice(d.path(), "main", "wip", plan, &Cut::parse(plan).unwrap()).is_err());
+    assert!(ice(&LibgitVcs::at(d.path()), "main", "wip", plan, &Cut::parse(plan).unwrap()).is_err());
     let together = "[meta]\nbase='main'\n[[slice]]\nid='s1'\ntitle='field'\ntake=['c/src/lib.rs','c/src/make.rs']\n[fridge]\ntake=[]\n";
     assert!(deps_of(d.path(), together).is_empty());
     assert!(
         ice(
-            d.path(),
+            &LibgitVcs::at(d.path()),
             "main",
             "wip",
             together,
@@ -186,9 +187,9 @@ fn a_slice_on_the_trunk_needs_what_another_chain_defines_and_plan_chains_it() {
     // what `cake plan` does with it: make stands on lib (lib moved first when it came later)
     let later = "[[slice]]\nid='make'\ntitle='make'\nbase='main'\ntake=['c/src/make.rs']\n[[slice]]\nid='lib'\ntitle='lib'\nbase='main'\ntake=['c/src/lib.rs']\n[fridge]\ntake=[]\n";
     let cut = Cut::parse(later).unwrap();
-    let us = units(p, "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(p), "main", "wip").unwrap();
     let owned = resolve(&us, &cut).unwrap();
-    let found = dependencies(p, "main", "wip", &cut, &us, &owned).unwrap();
+    let found = dependencies(&LibgitVcs::at(p), "main", "wip", &cut, &us, &owned).unwrap();
     let (plan, made) = cake_core::plan::chain_by_deps(later, &found).unwrap();
     assert_eq!(made, [("make".to_string(), "lib".to_string())]);
     let c = Cut::parse(&plan).unwrap();

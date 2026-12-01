@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use cake_git::{Lease, LibgitVcs, Vcs};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -103,8 +104,7 @@ pub fn check_base(t: &Target) -> Result<()> {
     let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     let base = cut.meta.base.as_deref().unwrap_or("main");
-    let spec = format!("{base}^{{commit}}");
-    run(&t.clone, "git", &["rev-parse", "--verify", "-q", &spec]).map_err(|_| {
+    LibgitVcs::at(&t.clone).resolve_commit(base).map_err(|_| {
         anyhow::anyhow!(
             "the plan's base `{base}` does not resolve in the serving clone {}: fetch or create that ref there, or cut the plan on a base that exists there",
             t.clone.display()
@@ -236,22 +236,13 @@ fn carry_out(cake: &str, t: &Target, o: &Order) -> Result<String> {
     if !branch.starts_with("pr/") && !branch.starts_with("stack/") && !branch.starts_with("cake/") {
         bail!("{branch}: not a slice branch (pr/*, stack/*, cake/*); not pushed");
     }
-    let there = run(
-        &t.clone,
-        "git",
-        &["ls-remote", "origin", &format!("refs/heads/{branch}")],
-    )?;
-    let lease = there.split_whitespace().next().unwrap_or("");
-    run(
-        &t.clone,
-        "git",
-        &[
-            "push",
-            &format!("--force-with-lease={branch}:{lease}"),
-            "origin",
-            &format!("refs/heads/{branch}:refs/heads/{branch}"),
-        ],
-    )?;
+    let vcs = LibgitVcs::at(&t.clone);
+    let r = format!("refs/heads/{branch}");
+    let lease = match vcs.remote_ref("origin", &r)? {
+        Some(there) => Lease::At(there),
+        None => Lease::Absent,
+    };
+    vcs.push_leased("origin", &r, &r, &lease)?;
     // 3. serve exactly the approved plan
     let mut send = serve;
     send.extend(["--expect-plan", &o.plan_sha256].map(String::from));
