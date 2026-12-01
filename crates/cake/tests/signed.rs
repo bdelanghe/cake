@@ -119,7 +119,7 @@ fn world() -> World {
 fn cake(w: &World, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.work)
-        .env("CAKE_GH", &w.gh)
+        .env("CAKE_GITHUB_API", common::bridge(&w.gh))
         .env("CAKE_CHITIN", &w.chitin)
         .args(args)
         .output()
@@ -394,3 +394,5 @@ fn a_listed_fleet_sender_may_order_and_gets_the_reply() {
     );
     assert!(!calls.contains("say --as cake-serve someone"), "{calls}");
 }
+
+mod common;

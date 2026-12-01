@@ -109,7 +109,7 @@ fn targets(w: &World, repo: &str, with_plan: bool) -> PathBuf {
 fn watch(w: &World, t: &Path) -> serde_json::Value {
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.work)
-        .env("CAKE_GH", &w.gh)
+        .env("CAKE_GITHUB_API", common::bridge(&w.gh))
         .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
         .arg(w.root.join("state"))
         .arg("--json")
@@ -182,3 +182,5 @@ fn no_plan_and_empathic_are_reported_and_send_nothing() {
     assert!(git(&w.origin, &["for-each-ref", "refs/heads/stack"]).is_empty());
     assert!(!calls(&w).contains("-X POST"));
 }
+
+mod common;

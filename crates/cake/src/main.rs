@@ -50,7 +50,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
   land ... --merge-approval <chitin msg id>   empathic/*: cake merges nothing there unless Bobby's key- or passkey-verified approval names `<repo>#<n>` and the head sha it lands
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
-  land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
+  land --github-repo o/r --github api [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
@@ -61,7 +61,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, ignores the plan
   plan    draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
-  serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
+  serve pr --github-repo o/r --dry-run | --github api | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; api sends to GitHub over HTTPS, no gh process (token from GH_TOKEN, then GITHUB_TOKEN in the environment only; never read from disk, never printed; gh is the older spelling of api); push the slice branches first
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
   serve pr ... --only SLICE   serve just that slice of the whole plan (repeatable); it keeps its n/m place
   serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R] [--bodies]   onto what is already open: keep each slice's open PR (PATCH what differs), name every difference; --remote compares each slice's tree with R/<branch>; titles and bodies are derived from the commits and the cut
@@ -365,7 +365,7 @@ fn heads_of(cut: &Cut) -> Vec<String> {
         .collect()
 }
 
-/// One GET through `--github` (gh, or a fakehub): the JSON body of a 2xx.
+/// One GET through `--github` (api, or a fakehub): the JSON body of a 2xx.
 fn gh_get(url: &str, path: &str) -> Result<serde_json::Value> {
     let (st, v) = cake_gh::client::send(
         url,
@@ -383,7 +383,7 @@ fn gh_get(url: &str, path: &str) -> Result<serde_json::Value> {
 }
 
 /// What is open on GitHub: recorded replies (`--open`: GET .../pulls?state=open, `--stacks`: GET
-/// .../stacks) or, without them, read through `--github` (gh, or a fakehub) for the branches
+/// .../stacks) or, without them, read through `--github` (api, or a fakehub) for the branches
 /// `heads`. `None` when neither is given.
 fn github_state(
     args: &[String],
@@ -798,10 +798,10 @@ fn main() -> Result<()> {
             let gh_repo = arg(&args, "--github-repo", "");
             if gh_repo.is_empty() {
                 bail!(
-                    "usage: cake fetch --github-repo owner/name [--github gh|http://127.0.0.1:PORT] [--out pulls.json] [--stacks stacks.json]"
+                    "usage: cake fetch --github-repo owner/name [--github api|http://127.0.0.1:PORT] [--out pulls.json] [--stacks stacks.json]"
                 );
             }
-            let url = arg(&args, "--github", "gh");
+            let url = arg(&args, "--github", "api");
             let (open, stacks) = cake_gh::read::fetch(
                 &mut |p| gh_get(&url, p),
                 &gh_repo,
@@ -839,10 +839,10 @@ fn main() -> Result<()> {
             let gh_repo = arg(&args, "--github-repo", "");
             if gh_repo.is_empty() {
                 bail!(
-                    "usage: cake status --github-repo owner/name [--github gh|http://127.0.0.1:PORT] [--json]"
+                    "usage: cake status --github-repo owner/name [--github api|http://127.0.0.1:PORT] [--json]"
                 );
             }
-            let url = arg(&args, "--github", "gh");
+            let url = arg(&args, "--github", "api");
             let slices: Vec<(String, String)> = cut
                 .slices
                 .iter()
@@ -918,7 +918,7 @@ fn main() -> Result<()> {
             let url = arg(&args, "--github", "");
             if gh_repo.is_empty() || url.is_empty() {
                 bail!(
-                    "usage: cake land --github-repo owner/name --github gh|http://127.0.0.1:PORT [--apply]"
+                    "usage: cake land --github-repo owner/name --github api|http://127.0.0.1:PORT [--apply]"
                 );
             }
             let ws = cake_gh::wants(&cut)?;
@@ -1665,7 +1665,7 @@ fn main() -> Result<()> {
             let url = arg(&args, "--github", "");
             if !dry && url.is_empty() {
                 bail!(
-                    "serve pr needs --dry-run (print the requests), --github gh (send them to GitHub through the GitHub CLI) or --github http://127.0.0.1:PORT (a local fakehub)"
+                    "serve pr needs --dry-run (print the requests), --github api (send them to GitHub over HTTPS) or --github http://127.0.0.1:PORT (a local fakehub)"
                 );
             }
             // titles and bodies are derived from the repo, never taken from the plan
@@ -1765,7 +1765,7 @@ fn main() -> Result<()> {
             };
             // cake's slice commits are unsigned (docs/signing.md): a branch whose rules require
             // signatures cannot take them. Checked on every gh run; a dry run warns, a send stops.
-            if url == "gh" {
+            if cake_gh::client::is_api(&url) {
                 let mut signed = vec![];
                 for h in served_heads.clone() {
                     let (st, v) = cake_gh::client::send(
@@ -1793,7 +1793,7 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            if !dry && url == "gh" {
+            if !dry && cake_gh::client::is_api(&url) {
                 // before anything is sent: every slice's branch is on GitHub, and where a local
                 // branch of that name exists (`cake bake --apply`), GitHub has that same commit
                 let mut wrong = vec![];

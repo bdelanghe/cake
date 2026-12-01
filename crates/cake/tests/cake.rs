@@ -1011,7 +1011,7 @@ fn a_branch_github_rewrote_with_the_same_tree_is_reconciled_and_a_different_tree
     let cake = |a: &[&str], gh: &Path| {
         Command::new(env!("CARGO_BIN_EXE_cake"))
             .current_dir(p)
-            .env("CAKE_GH", gh)
+            .env("CAKE_GITHUB_API", common::bridge(gh))
             .args(a)
             .args(["--wip", "wip", "--plan", "plan.toml"])
             .output()
@@ -1069,7 +1069,7 @@ fn serve_pr_stops_when_a_slice_branch_requires_signed_commits() {
     let run = |extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_cake"))
             .current_dir(p)
-            .env("CAKE_GH", &gh)
+            .env("CAKE_GITHUB_API", common::bridge(&gh))
             .args([
                 "serve",
                 "pr",
@@ -1122,7 +1122,7 @@ fn serve_pr_to_github_sends_nothing_until_every_slice_branch_is_pushed() {
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(p)
-        .env("CAKE_GH", &gh)
+        .env("CAKE_GITHUB_API", common::bridge(&gh))
         .args([
             "serve",
             "pr",
@@ -1879,7 +1879,7 @@ fn serve_sends_a_branch_as_the_base_and_refuses_an_empty_slice() {
     assert!(err.contains("no PR for a slice with no changes") && err.contains("pr/nothing"), "{err}");
 }
 
-/// `cake fetch` and `cake status` read GitHub only through gh (CAKE_GH), only with GETs, and only
+/// `cake fetch` and `cake status` read GitHub only through the GitHub API (CAKE_GITHUB_API), only with GETs, and only
 /// for the plan's slice branches.
 #[test]
 fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
@@ -1906,7 +1906,7 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
     let cake = |a: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_cake"))
             .current_dir(p)
-            .env("CAKE_GH", &gh)
+            .env("CAKE_GITHUB_API", common::bridge(&gh))
             .args(a)
             .args(["--plan", "plan.toml", "--github-repo", "o/r"])
             .output()
@@ -1938,3 +1938,5 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
         "{calls}"
     );
 }
+
+mod common;
