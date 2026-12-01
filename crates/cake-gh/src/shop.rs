@@ -1,6 +1,8 @@
 //! `cake shop`: every repo of an owner that has a given branch (`wip/<user>`), and where that
 //! branch stands against the repo's default branch. Reads only, through the same caller-supplied
-//! `get` as `cake fetch` and `cake status`.
+//! `get` as `cake fetch` and `cake status`. With each row come two facts the shop page words: how
+//! many slices the plan committed on the branch holds (`cake/live/pr.toml`), and the repo's other
+//! `wip/` branches.
 
 use anyhow::Result;
 use serde::Serialize;
@@ -28,7 +30,21 @@ pub struct ShopRow {
     pub language: Option<String>,
     /// when the repo was last pushed to, any branch (ISO 8601); from the repo listing
     pub pushed_at: String,
+    /// The `[[slice]]` tables in `cake/live/pr.toml` at the branch; `None` when the branch has no
+    /// such file. A reader of an older snapshot, which has no such field, treats it as unknown.
+    pub plan_slices: Option<u64>,
+    /// The repo's other branches named `wip/...` (never `branch` itself), in GitHub's order, at
+    /// most [`OTHER_WIPS_MAX`] of them.
+    pub other_wips: Vec<String>,
+    /// There are more other wip branches than `other_wips` names.
+    pub other_wips_more: bool,
 }
+
+/// Where a repo keeps its committed plan.
+pub const PLAN_PATH: &str = "cake/live/pr.toml";
+
+/// How many other wip branches a row names before it only says there are more.
+pub const OTHER_WIPS_MAX: usize = 20;
 
 /// `compare/{base}...{head}`: branch names keep their `/`, which GitHub reads as part of the name.
 fn compare_path(repo: &str, base: &str, head: &str) -> String {
@@ -65,6 +81,74 @@ pub fn repos(get: Get, owner: &str, user: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+/// Standard base64 (what the contents API sends, broken into lines): `None` for a byte outside
+/// the alphabet. Padding and whitespace are skipped.
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let mut out = vec![];
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// The `[[slice]]` table headers in a plan's text, counted by line (a header may carry spaces and
+/// a trailing comment). Not a TOML parse: a plan that does not parse still has its slices counted.
+pub fn count_slices(plan: &str) -> u64 {
+    plan.lines()
+        .filter(|l| {
+            let head: String = l.split('#').next().unwrap_or("").split_whitespace().collect();
+            head == "[[slice]]"
+        })
+        .count() as u64
+}
+
+/// The slices of the plan committed at `branch` of `repo` ([`PLAN_PATH`], read through the
+/// contents API); `None` when the branch has no such file (a 404).
+pub fn plan_slices(get: Get, repo: &str, branch: &str) -> Result<Option<u64>> {
+    let path = format!("/repos/{repo}/contents/{PLAN_PATH}?ref={}", enc(branch));
+    let v = match get(&path) {
+        Ok(v) => v,
+        Err(e) if is_not_found(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let bytes = v["content"]
+        .as_str()
+        .and_then(base64)
+        .ok_or_else(|| anyhow::anyhow!("GET {path}: no base64 file content"))?;
+    Ok(Some(count_slices(&String::from_utf8_lossy(&bytes))))
+}
+
+/// The other branches of `repo` named `wip/...` (not `branch`), at most [`OTHER_WIPS_MAX`] names,
+/// and whether there are more.
+pub fn other_wips(get: Get, repo: &str, branch: &str) -> Result<(Vec<String>, bool)> {
+    let list = get_all(get, &format!("/repos/{repo}/branches"), None)?;
+    let mut names: Vec<String> = list
+        .iter()
+        .filter_map(|b| b["name"].as_str())
+        .filter(|n| n.starts_with("wip/") && *n != branch)
+        .map(str::to_string)
+        .collect();
+    let more = names.len() > OTHER_WIPS_MAX;
+    names.truncate(OTHER_WIPS_MAX);
+    Ok((names, more))
+}
+
 /// (ready, draft): the open PRs of `repo` whose author is `user`.
 pub fn open_prs(get: Get, repo: &str, user: &str) -> Result<(u64, u64)> {
     let (mut ready, mut draft) = (0, 0);
@@ -96,6 +180,8 @@ pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopR
         };
         let cmp = get(&compare_path(&repo, &default, branch))?;
         let (prs_ready, prs_draft) = open_prs(get, &repo, user)?;
+        let slices = plan_slices(get, &repo, branch)?;
+        let (wips, wips_more) = other_wips(get, &repo, branch)?;
         rows.push(ShopRow {
             repo: name,
             default_branch: default,
@@ -112,6 +198,9 @@ pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopR
             description: r["description"].as_str().map(str::to_string),
             language: r["language"].as_str().map(str::to_string),
             pushed_at: r["pushed_at"].as_str().unwrap_or("").into(),
+            plan_slices: slices,
+            other_wips: wips,
+            other_wips_more: wips_more,
         });
     }
     Ok(rows)
@@ -122,12 +211,29 @@ fn day(iso: &str) -> &str {
     iso.get(..10).unwrap_or(iso)
 }
 
+/// The plan fact in words: how many slices, or that the branch has no plan file.
+fn plan_words(r: &ShopRow) -> String {
+    match r.plan_slices {
+        Some(n) => format!("{n} slice(s) planned"),
+        None => format!("no plan at {PLAN_PATH}"),
+    }
+}
+
+/// The other wip branches in words: their names, `and more` past the cap, `none` when alone.
+fn other_wips_words(r: &ShopRow) -> String {
+    if r.other_wips.is_empty() {
+        return "none".into();
+    }
+    let more = if r.other_wips_more { " and more" } else { "" };
+    format!("{}{more}", r.other_wips.join(", "))
+}
+
 /// The text form: one plain sentence-like line per repo (no columns, nothing to realign).
 pub fn render(owner: &str, branch: &str, rows: &[ShopRow]) -> String {
     let mut s = format!("{owner}: {} repo(s) with {branch}\n", rows.len());
     for r in rows {
         s.push_str(&format!(
-            "{}: {}, {} ahead, {} behind {}, last commit {}, open PRs: {} ready, {} draft\n",
+            "{}: {}, {} ahead, {} behind {}, last commit {}, open PRs: {} ready, {} draft, {}, other wip branches: {}\n",
             r.repo,
             r.status,
             r.ahead_by,
@@ -135,7 +241,9 @@ pub fn render(owner: &str, branch: &str, rows: &[ShopRow]) -> String {
             r.default_branch,
             day(&r.last_commit),
             r.prs_ready,
-            r.prs_draft
+            r.prs_draft,
+            plan_words(r),
+            other_wips_words(r)
         ));
     }
     s
@@ -168,14 +276,14 @@ pub fn html(owner: &str, branch: &str, rows: &[ShopRow], generated: &str) -> Str
         esc(generated)
     ));
     s.push_str(&format!(
-        "<table>\n<caption>{} repo(s) of {} with {}</caption>\n<thead>\n<tr><th scope=\"col\">Repo</th><th scope=\"col\">Status</th><th scope=\"col\">Ahead</th><th scope=\"col\">Behind</th><th scope=\"col\">Against</th><th scope=\"col\">Last commit</th><th scope=\"col\">Ready PRs</th><th scope=\"col\">Draft PRs</th></tr>\n</thead>\n<tbody>\n",
+        "<table>\n<caption>{} repo(s) of {} with {}</caption>\n<thead>\n<tr><th scope=\"col\">Repo</th><th scope=\"col\">Status</th><th scope=\"col\">Ahead</th><th scope=\"col\">Behind</th><th scope=\"col\">Against</th><th scope=\"col\">Last commit</th><th scope=\"col\">Ready PRs</th><th scope=\"col\">Draft PRs</th><th scope=\"col\">Plan</th><th scope=\"col\">Other wip branches</th></tr>\n</thead>\n<tbody>\n",
         rows.len(),
         esc(owner),
         esc(branch)
     ));
     for r in rows {
         s.push_str(&format!(
-            "<tr><th scope=\"row\">{}</th><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>\n",
+            "<tr><th scope=\"row\">{}</th><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td>{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td>{}</td><td>{}</td></tr>\n",
             esc(&r.repo),
             esc(&r.status),
             r.ahead_by,
@@ -183,7 +291,9 @@ pub fn html(owner: &str, branch: &str, rows: &[ShopRow], generated: &str) -> Str
             esc(&r.default_branch),
             esc(day(&r.last_commit)),
             r.prs_ready,
-            r.prs_draft
+            r.prs_draft,
+            esc(&plan_words(r)),
+            esc(&other_wips_words(r))
         ));
     }
     s.push_str("</tbody>\n</table>\n</main>\n</body>\n</html>\n");
