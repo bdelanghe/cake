@@ -600,12 +600,14 @@ fn a_bare_repo_moves_the_ref_and_reports_it() {
 fn a_wip_worktree_in_the_middle_of_a_rebase_is_refused() {
     let w = world();
     w.main_moves(false);
-    // stop the checkout in the middle of an interactive rebase of wip/bob
+    // stop the checkout in the middle of a rebase of wip/bob. No editor and no helper program:
+    // `--exec` runs after the one replayed commit, and a failing exec stops the rebase there
+    // (git's own shell runs `exit 1`). This test once used a perl one-liner as the sequence
+    // editor, which the nix build's sandbox does not have.
     let o = Command::new("git")
         .arg("-C")
         .arg(&w.work)
-        .args(["rebase", "-q", "-i", "HEAD~1"])
-        .env("GIT_SEQUENCE_EDITOR", "perl -pi -e 's/^pick/edit/'")
+        .args(["rebase", "-q", "--exec", "exit 1", "HEAD~1"])
         .envs(ENV)
         .output()
         .unwrap();
