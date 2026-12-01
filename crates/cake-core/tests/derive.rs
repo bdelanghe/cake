@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use cake_git::LibgitVcs;
 use cake_core::cut::Cut;
 use cake_core::derive::{Place, body, facts, title};
 use cake_core::lock::ice;
@@ -61,13 +62,13 @@ fn repo(split: bool) -> tempfile::TempDir {
 
 fn derived(d: &Path) -> Vec<(String, String)> {
     let cut = Cut::parse(PLAN).unwrap();
-    let lock = ice(d, "main", "wip", PLAN, &cut).unwrap();
+    let lock = ice(&LibgitVcs::at(d), "main", "wip", PLAN, &cut).unwrap();
     let steps: Vec<(String, String)> = lock
         .steps
         .iter()
         .map(|s| (s.owner.clone(), s.tree.clone()))
         .collect();
-    let fs = facts(d, "main", "wip", &steps).unwrap();
+    let fs = facts(&LibgitVcs::at(d), "main", "wip", &steps).unwrap();
     assert_eq!(fs.len(), 2, "the fridge has no PR");
     let places = [
         Place {
@@ -159,13 +160,13 @@ fn a_wip_commit_is_never_prose_and_fridge_files_do_not_decide_ownership() {
     commit(p, &[("b.rs", "b\nb2\n")], "wip: b, squashed");
     let plan = PLAN.replace("[fridge]\ntake = []", "[fridge]\ntake = ['notes.md']");
     let cut = Cut::parse(&plan).unwrap();
-    let lock = ice(p, "main", "wip", &plan, &cut).unwrap();
+    let lock = ice(&LibgitVcs::at(p), "main", "wip", &plan, &cut).unwrap();
     let steps: Vec<(String, String)> = lock
         .steps
         .iter()
         .map(|s| (s.owner.clone(), s.tree.clone()))
         .collect();
-    let fs = facts(p, "main", "wip", &steps).unwrap();
+    let fs = facts(&LibgitVcs::at(p), "main", "wip", &steps).unwrap();
     assert_eq!(fs[0].commits.len(), 1);
     assert_eq!(fs[0].commits[0].subject, "feat(a): a is one");
     assert!(fs[1].commits.is_empty(), "{:?}", fs[1].commits);

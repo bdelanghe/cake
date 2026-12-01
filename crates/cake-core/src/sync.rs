@@ -15,13 +15,13 @@
 //!   it: GitHub closes a PR whose head branch is renamed) and sets `[meta] base` to the trunk.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 
+use cake_git::Vcs;
+
 use crate::lock::Lock;
-use crate::tree::git;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Mark {
@@ -31,28 +31,15 @@ pub struct Mark {
     pub why: String,
 }
 
-fn blob(repo: &Path, tree: &str, path: &str) -> Option<String> {
-    git(
-        repo,
-        &["rev-parse", "--verify", "-q", &format!("{tree}:{path}")],
-        &[],
-        None,
-    )
-    .ok()
-    .map(|s| s.trim().to_string())
+fn blob(repo: &dyn Vcs, tree: &str, path: &str) -> Option<String> {
+    repo.id_at(tree, path).ok().flatten().map(String::from)
 }
 
-fn changed(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
-    let out = git(
-        repo,
-        &["diff", "--name-only", "-z", "--no-renames", from, to],
-        &[],
-        None,
-    )?;
-    Ok(out
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(String::from)
+fn changed(repo: &dyn Vcs, from: &str, to: &str) -> Result<Vec<String>> {
+    Ok(repo
+        .path_changes(from, to, false)?
+        .into_iter()
+        .map(|c| c.path)
         .collect())
 }
 
@@ -60,7 +47,7 @@ fn changed(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
 /// step tree (its Cargo workspace), `None` when it derives none; asked only for a root
 /// `Cargo.toml` or `Cargo.lock` that matches no step tree as iced.
 pub fn marks(
-    repo: &Path,
+    repo: &dyn Vcs,
     lock: &Lock,
     onto: &str,
     derive: &mut dyn FnMut(&str) -> Result<Option<String>>,
@@ -117,26 +104,15 @@ pub fn marks(
 }
 
 /// Whether the patch `from`..`to` for `paths` reverse-applies cleanly to the tree `onto`.
-fn reverses(repo: &Path, from: &str, to: &str, paths: &[String], onto: &str) -> Result<bool> {
-    let mut args = vec!["diff", "--binary", "--no-renames", from, to, "--"];
-    args.extend(paths.iter().map(String::as_str));
-    let patch = git(repo, &args, &[], None)?;
-    let dir = tempfile::tempdir()?;
-    let index = dir.path().join("index");
-    let env = [("GIT_INDEX_FILE", index.to_str().unwrap())];
-    git(repo, &["read-tree", onto], &env, None)?;
-    Ok(git(
-        repo,
-        &["apply", "--cached", "--check", "-R"],
-        &env,
-        Some(&patch),
-    )
-    .is_ok())
+fn reverses(repo: &dyn Vcs, from: &str, to: &str, paths: &[String], onto: &str) -> Result<bool> {
+    let patch = repo.patch_for(from, to, paths)?;
+    let idx = repo.scratch_index(onto)?;
+    Ok(repo.index_unapplies(&idx, &patch))
 }
 
 /// Whether the author has rebased `wip` onto `onto` (`onto` is an ancestor of it).
-pub fn rebased(repo: &Path, onto: &str, wip: &str) -> bool {
-    git(repo, &["merge-base", "--is-ancestor", onto, wip], &[], None).is_ok()
+pub fn rebased(repo: &dyn Vcs, onto: &str, wip: &str) -> bool {
+    repo.is_ancestor(onto, wip)
 }
 
 /// `plan` without the `landed` slices, on `onto` (its `[meta] base`). `heads`: the branch to keep

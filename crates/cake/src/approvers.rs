@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
+use cake_git::Vcs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -648,49 +649,29 @@ pub fn classify_all(p: &Policy, changes: &[Change], clk: Clock) -> Vec<Hit> {
     v
 }
 
-/// The run's changes, read from the local repo: `git diff -M --name-status base head`, and each
-/// file's text at both ends.
-pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Change>> {
-    let git = |a: &[&str]| -> Result<std::process::Output> {
-        Ok(std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(a)
-            .output()?)
-    };
+/// The run's changes, read from the local repo: what differs between `base` and `head` (renames
+/// followed), and each file's text at both ends.
+pub fn changes(repo: &dyn Vcs, base: &str, head: &str) -> Result<Vec<Change>> {
     for s in [base, head] {
-        if !git(&["cat-file", "-e", &format!("{s}^{{commit}}")])?.status.success() {
-            bail!("{s} is not in {} (fetch it); nothing lands unclassified", repo.display());
+        if repo.resolve_commit(s).is_err() {
+            let at = repo
+                .top_level()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            bail!("{s} is not in {at} (fetch it); nothing lands unclassified");
         }
     }
-    let o = git(&["diff", "-M", "--name-status", "-z", base, head])?;
-    if !o.status.success() {
-        bail!("git diff {base} {head}: {}", String::from_utf8_lossy(&o.stderr));
-    }
-    let show = |sha: &str, p: &str| -> Option<String> {
-        let o = git(&["show", &format!("{sha}:{p}")]).ok()?;
-        o.status
-            .success()
-            .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
-    };
-    let raw = String::from_utf8_lossy(&o.stdout).into_owned();
-    let mut f = raw.split('\0').filter(|s| !s.is_empty());
+    let show = |sha: &str, p: &str| -> Option<String> { repo.read_text_at(sha, p).ok() };
     let mut out = vec![];
-    while let Some(st) = f.next() {
-        let status = st.chars().next().unwrap_or('?');
-        let (old, path) = if matches!(status, 'R' | 'C') {
-            let o = f.next().unwrap_or("").to_string();
-            (Some(o), f.next().unwrap_or("").to_string())
-        } else {
-            (None, f.next().unwrap_or("").to_string())
-        };
-        let base_path = old.clone().unwrap_or_else(|| path.clone());
+    for c in repo.path_changes(base, head, true)? {
+        let status = c.kind.letter();
+        let base_path = c.old_path.clone().unwrap_or_else(|| c.path.clone());
         out.push(Change {
             status,
             base: if status == 'A' { None } else { show(base, &base_path) },
-            head: if status == 'D' { None } else { show(head, &path) },
-            old_path: old,
-            path,
+            head: if status == 'D' { None } else { show(head, &c.path) },
+            old_path: c.old_path,
+            path: c.path,
         });
     }
     Ok(out)

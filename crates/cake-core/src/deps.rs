@@ -13,13 +13,12 @@
 //! names the move that fixes it.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use anyhow::Result;
+use cake_git::Vcs;
 use serde::Serialize;
 
 use crate::diff::Unit;
-use crate::tree::git;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Dep {
@@ -193,7 +192,7 @@ fn enclosing(text: &[&str], at: usize) -> Option<(String, usize)> {
 /// whether `has`'s hunks are in `user`'s tree ([`crate::cut::Cut::sees`]: the owner itself, the
 /// slices it stands on; the fridge sees everything).
 pub fn deps(
-    repo: &Path,
+    repo: &dyn Vcs,
     base: &str,
     wip: &str,
     units: &[Unit],
@@ -215,18 +214,15 @@ pub fn deps(
             }
         }
     }
-    let mut in_base: BTreeMap<String, bool> = BTreeMap::new();
-    let mut known = |name: &str| -> bool {
-        *in_base.entry(name.to_string()).or_insert_with(|| {
-            git(
-                repo,
-                &["grep", "-q", "-w", "-F", "-e", name, base],
-                &[],
-                None,
-            )
-            .is_ok()
-        })
+    // the defined names the base tree already mentions as whole words (a base that does not
+    // resolve mentions nothing)
+    let names: Vec<String> = defs.keys().map(|n| n.to_string()).collect();
+    let in_base = if names.is_empty() {
+        Default::default()
+    } else {
+        repo.words_in(base, &names).unwrap_or_default()
     };
+    let known = |name: &str| -> bool { in_base.contains(name) };
     for (i, u) in units.iter().enumerate() {
         if owner_of[i] == "fridge" || !u.path.ends_with(".rs") {
             continue;
@@ -274,7 +270,7 @@ pub fn deps(
         files
             .entry(p.to_string())
             .or_insert_with(|| {
-                git(repo, &["show", &format!("{wip}:{p}")], &[], None)
+                repo.read_text_at(wip, p)
                     .map(|t| t.lines().map(str::to_string).collect())
                     .unwrap_or_default()
             })
@@ -288,8 +284,7 @@ pub fn deps(
         let Some(start) = new_start(u) else { continue };
         let text = wip_lines(&u.path);
         let lines: Vec<&str> = text.iter().map(String::as_str).collect();
-        let base_file =
-            git(repo, &["show", &format!("{base}:{}", u.path)], &[], None).unwrap_or_default();
+        let base_file = repo.read_text_at(base, &u.path).unwrap_or_default();
         for (k, l) in added(u).enumerate() {
             let Some(f) = pub_field(l) else { continue };
             if base_file.contains(&format!("pub {f}:")) {

@@ -1702,26 +1702,125 @@ fn a_conflicted_path_with_a_newline_is_refused_plainly() {
     assert_eq!(w.refs(), before, "no side ref was written");
 }
 
+/// A repository that behaves as `LibgitVcs` does, except that once cake has made its backup
+/// branch (a `refs/heads/backup/` ref created) somebody else commits on the wip: the race the
+/// compare-and-swap exists for. (This was a `reference-transaction` hook under the git binary,
+/// which ran it on every ref update; libgit2 runs no hooks, and the abstraction makes the race
+/// something a test can say directly.)
+struct Racy<'a> {
+    inner: &'a cake_git::LibgitVcs,
+    wip: String,
+    fired: std::cell::Cell<bool>,
+}
+
+macro_rules! delegate {
+    ($($name:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => {
+        $(fn $name(&self, $($a: $t),*) -> $r { self.inner.$name($($a),*) })*
+    };
+}
+
+impl cake_git::Vcs for Racy<'_> {
+    delegate! {
+        top_level() -> cake_git::Result<PathBuf>;
+        common_dir() -> cake_git::Result<PathBuf>;
+        resolve_commit(rev: &str) -> cake_git::Result<cake_git::CommitId>;
+        resolve_tree(rev: &str) -> cake_git::Result<cake_git::TreeId>;
+        id_at(rev: &str, path: &str) -> cake_git::Result<Option<cake_git::ObjectId>>;
+        exists_at(rev: &str, path: &str) -> bool;
+        read_at(rev: &str, path: &str) -> cake_git::Result<Vec<u8>>;
+        is_ancestor(a: &str, b: &str) -> bool;
+        change(rev: &str) -> cake_git::Result<cake_git::Change>;
+        walk(w: &cake_git::Walk) -> cake_git::Result<Vec<cake_git::CommitId>>;
+        ahead_behind(x: &str, s: &str) -> cake_git::Result<(usize, usize)>;
+        patch_ids(range: &cake_git::Range) -> cake_git::Result<Vec<(cake_git::CommitId, Option<cake_git::PatchId>)>>;
+        changed_paths(commit: &str) -> cake_git::Result<Vec<String>>;
+        path_changes(from: &str, to: &str, renames: bool) -> cake_git::Result<Vec<cake_git::PathChange>>;
+        file_stats(from: &str, to: &str) -> cake_git::Result<Vec<cake_git::FileStat>>;
+        file_diffs(from: &str, to: &str, context: u32, renames: bool) -> cake_git::Result<Vec<cake_git::FileDiff>>;
+        words_in(rev: &str, words: &[String]) -> cake_git::Result<std::collections::BTreeSet<String>>;
+        patch(from: &str, to: &str, opts: &cake_git::DiffOptions) -> cake_git::Result<cake_git::Patch>;
+        patch_for(from: &str, to: &str, paths: &[String]) -> cake_git::Result<cake_git::Patch>;
+        files_under(rev: &str, path: &str) -> cake_git::Result<Vec<String>>;
+        branches() -> cake_git::Result<Vec<(String, cake_git::CommitId)>>;
+        symbolic_target(name: &str) -> cake_git::Result<Option<String>>;
+        read_blob(id: &cake_git::ObjectId) -> cake_git::Result<Vec<u8>>;
+        is_branch_name(name: &str) -> bool;
+        current_branch() -> cake_git::Result<Option<String>>;
+        rebasing_branch(path: &Path) -> cake_git::Result<Option<String>>;
+        mode_at(rev: &str, path: &str) -> cake_git::Result<Option<String>>;
+        write_blob(content: &[u8]) -> cake_git::Result<cake_git::BlobId>;
+        commit_tree(tree: &str, parents: &[String], author: &cake_git::Signature, committer: &cake_git::Signature, message: &[u8]) -> cake_git::Result<cake_git::CommitId>;
+        delete_ref(name: &str, expect: &cake_git::Expect) -> cake_git::Result<()>;
+        edit_tree(tree: &str, edits: &[cake_git::TreeEdit]) -> cake_git::Result<cake_git::TreeId>;
+        scratch_index(tree: &str) -> cake_git::Result<cake_git::ScratchIndex>;
+        scratch_tree(idx: &cake_git::ScratchIndex) -> cake_git::Result<cake_git::TreeId>;
+        export_tree(rev: &str, dir: &Path) -> cake_git::Result<()>;
+        index_apply(idx: &cake_git::ScratchIndex, patch: &cake_git::Patch) -> cake_git::Result<()>;
+        index_unapplies(idx: &cake_git::ScratchIndex, patch: &cake_git::Patch) -> bool;
+        remote_url(name: &str) -> cake_git::Result<Option<String>>;
+        worktrees() -> cake_git::Result<Vec<cake_git::Worktree>>;
+        dirty(path: &Path) -> cake_git::Result<Vec<cake_git::StatusEntry>>;
+        worktree_add(path: &Path, at: &str) -> cake_git::Result<()>;
+        worktree_remove(path: &Path) -> cake_git::Result<()>;
+        reset_hard(path: &Path, to: &str) -> cake_git::Result<()>;
+        replay(path: &Path, onto: &str) -> cake_git::Result<cake_git::Replay>;
+        cherry(upstream: &str, head: &str) -> cake_git::Result<Vec<(cake_git::CommitId, bool)>>;
+        merge(ours: &str, theirs: &str) -> cake_git::Result<cake_git::Merge>;
+        merge_over(base: &str, ours: &str, theirs: &str) -> cake_git::Result<Option<cake_git::TreeId>>;
+        fetch(remote: &str, specs: &[cake_git::RefSpec]) -> cake_git::Result<()>;
+        fetch_all(remote: &str) -> cake_git::Result<()>;
+        fetch_branch(remote: &str, branch: &str) -> cake_git::Result<cake_git::CommitId>;
+        remote_ref(remote: &str, name: &str) -> cake_git::Result<Option<cake_git::CommitId>>;
+        push_leased(remote: &str, src: &str, dst: &str, lease: &cake_git::Lease) -> cake_git::Result<()>;
+    }
+
+    fn update_ref(
+        &self,
+        name: &str,
+        to: &str,
+        expect: &cake_git::Expect,
+        log: Option<&str>,
+    ) -> cake_git::Result<()> {
+        self.inner.update_ref(name, to, expect, log)?;
+        if name.starts_with("refs/heads/backup/") && !self.fired.replace(true) {
+            // the late commit, on top of the wip as it is now
+            let tip = self.inner.change(&self.wip)?;
+            let late = self
+                .inner
+                .commit_tree(&tip.tree, &[tip.id.to_string()], &tip.author, &tip.committer, b"sneaky")?;
+            self.inner.update_ref(&format!("refs/heads/{}", self.wip), &late, &cake_git::Expect::Any, None)?;
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn a_wip_that_moves_between_report_and_apply_is_a_plain_refusal_and_loses_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let w = world();
     w.main_moves(false);
     let old = git(&w.work, &["rev-parse", "wip/bob"]);
-    let hook = w.work.join(".git/hooks/reference-transaction");
-    std::fs::write(
-        &hook,
-        "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\n[ -n \"$IN_HOOK\" ] && exit 0\nif grep -q refs/heads/backup/; then\n  IN_HOOK=1 git update-ref refs/heads/wip/bob $(IN_HOOK=1 git commit-tree -p refs/heads/wip/bob -m sneaky \"refs/heads/wip/bob^{tree}\")\nfi\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let o = cake(&w.work, &["--apply"]);
-    assert!(!o.status.success());
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
+    let inner = cake_git::LibgitVcs::at(&w.work);
+    let racy = Racy {
+        inner: &inner,
+        wip: "wip/bob".into(),
+        fired: Default::default(),
+    };
+    let opts = cake_core::stand::Opts {
+        vcs: &racy,
+        repo: w.work.clone(),
+        wip: None,
+        onto: None,
+        remote: "origin".into(),
+        plan: "cake/slice/pr.toml".into(),
+        apply: true,
+        flatten: false,
+        from: None,
+        resolve: None,
+        restack: false,
+        now: 1795953600,
+    };
+    let mut rep = cake_core::stand::report(&opts).unwrap();
+    let text = cake_core::stand::apply(&opts, &mut rep).unwrap_err().to_string();
     assert!(text.contains("changed since the report"), "{text}");
     assert!(text.contains("backup/wip-"), "{text}");
     assert_eq!(

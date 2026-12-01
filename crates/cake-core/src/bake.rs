@@ -7,14 +7,13 @@
 //! so the same wip and plan give the same commits: a branch moves only when its slice, or a slice
 //! below it, changed.
 
-use std::path::Path;
-
 use anyhow::{Result, bail};
+use cake_git::{Expect, Vcs};
 use serde::Serialize;
 
 use crate::cut::Cut;
 use crate::lock::Lock;
-use crate::tree::{git, rev};
+use crate::tree::rev;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Baked {
@@ -52,7 +51,7 @@ pub fn message(title: &str, prose: Option<&str>, slice: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 /// Make (in the object store only) each slice's commit; `branch_of` names its branch.
 pub fn bake(
-    repo: &Path,
+    repo: &dyn Vcs,
     base: &str,
     wip: &str,
     cut: &Cut,
@@ -67,30 +66,8 @@ pub fn bake(
         bail!("--only {o}: not a slice of the plan");
     }
     // who and when: the wip commit's, so baking is a function of the wip and the plan
-    let who = git(
-        repo,
-        &[
-            "log",
-            "-1",
-            "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd",
-            "--date=raw",
-            wip,
-        ],
-        &[],
-        None,
-    )?;
-    let f: Vec<&str> = who.trim_end().split('\0').collect();
-    if f.len() != 6 {
-        bail!("cannot read the author and committer of {wip}");
-    }
-    let env = [
-        ("GIT_AUTHOR_NAME", f[0]),
-        ("GIT_AUTHOR_EMAIL", f[1]),
-        ("GIT_AUTHOR_DATE", f[2]),
-        ("GIT_COMMITTER_NAME", f[3]),
-        ("GIT_COMMITTER_EMAIL", f[4]),
-        ("GIT_COMMITTER_DATE", f[5]),
-    ];
+    let wip_change = repo.change(wip)?;
+    let (author, committer) = (&wip_change.author, &wip_change.committer);
     let base_commit = rev(repo, base)?;
     let parents = cut.parents();
     let mut out: Vec<Baked> = vec![];
@@ -162,37 +139,14 @@ pub fn bake(
             ));
         }
         let msg = message(&s.title, s.prose.as_deref(), &s.id);
-        let commit = git(
-            repo,
-            &[
-                "commit-tree",
-                "--no-gpg-sign",
-                &tree,
-                "-p",
-                &parent,
-                "-F",
-                "-",
-            ],
-            &env,
-            Some(&msg),
-        )?
-        .trim()
-        .to_string();
+        let commit = repo
+            .commit_tree(&tree, &[parent.clone()], author, committer, msg.as_bytes())?
+            .to_string();
         let branch = branch_of(&s.id);
-        let was = git(
-            repo,
-            &[
-                "rev-parse",
-                "--verify",
-                "-q",
-                &format!("refs/heads/{branch}"),
-            ],
-            &[],
-            None,
-        )
-        .ok()
-        .map(|x| x.trim().to_string())
-        .filter(|x| !x.is_empty());
+        let was = repo
+            .resolve_commit(&format!("refs/heads/{branch}"))
+            .ok()
+            .map(String::from);
         out.push(Baked {
             slice: s.id.clone(),
             branch,
@@ -215,12 +169,12 @@ pub fn bake(
 }
 
 /// Point each branch at its baked commit (local refs only; nothing is pushed).
-pub fn apply(repo: &Path, baked: &[Baked]) -> Result<()> {
+pub fn apply(repo: &dyn Vcs, baked: &[Baked]) -> Result<()> {
     for b in baked.iter().filter(|b| b.state() != "same") {
-        git(
-            repo,
-            &["update-ref", &format!("refs/heads/{}", b.branch), &b.commit],
-            &[],
+        repo.update_ref(
+            &format!("refs/heads/{}", b.branch),
+            &b.commit,
+            &Expect::Any,
             None,
         )?;
     }

@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use cake_git::LibgitVcs;
 use cake_core::cut::Cut;
 use cake_core::diff::{hunk_id, parse};
 use cake_core::resolve::{Problem, glob, resolve};
@@ -69,7 +70,7 @@ fn hunk_id_ignores_context_and_position() {
 #[test]
 fn a_diff_is_split_into_hunks_with_ids() {
     let d = repo();
-    let us = units(d.path(), "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(d.path()), "main", "wip").unwrap();
     let shared: Vec<_> = us.iter().filter(|u| u.path == "shared.txt").collect();
     assert_eq!(shared.len(), 2, "two far-apart changes are two hunks");
     assert_ne!(shared[0].id, shared[1].id);
@@ -91,7 +92,7 @@ fn cut(text: &str) -> Cut {
 #[test]
 fn every_unit_in_exactly_one_owner_and_a_hunk_selector_splits_a_shared_file() {
     let d = repo();
-    let us = units(d.path(), "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(d.path()), "main", "wip").unwrap();
     let first = us
         .iter()
         .find(|u| u.path == "shared.txt")
@@ -119,13 +120,13 @@ take = []
         2,
         "the other shared hunk (path) and new.txt"
     );
-    tree_check(d.path(), "main", "wip", &c).unwrap();
+    tree_check(&LibgitVcs::at(d.path()), "main", "wip", &c).unwrap();
 }
 
 #[test]
 fn an_unclaimed_unit_is_unassigned_and_fails() {
     let d = repo();
-    let us = units(d.path(), "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(d.path()), "main", "wip").unwrap();
     let c = cut("[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt']\n[hold]\ntake=['new.txt']\n");
     let p = resolve(&us, &c).unwrap_err();
     assert_eq!(
@@ -139,7 +140,7 @@ fn an_unclaimed_unit_is_unassigned_and_fails() {
 #[test]
 fn equal_strength_claims_are_contested_not_tie_broken() {
     let d = repo();
-    let us = units(d.path(), "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(d.path()), "main", "wip").unwrap();
     let c = cut(
         "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt','shared.txt','new.txt']\n[[slice]]\nid='pr/2'\ntitle='t'\ntake=['a.txt']\n[hold]\ntake=[]\n",
     );
@@ -153,7 +154,7 @@ fn equal_strength_claims_are_contested_not_tie_broken() {
 #[test]
 fn a_vanished_hunk_selector_and_a_bad_base_are_named() {
     let d = repo();
-    let us = units(d.path(), "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(d.path()), "main", "wip").unwrap();
     let c = cut(
         "[[slice]]\nid='pr/1'\ntitle='t'\nbase='pr/9'\ntake=['a.txt','shared.txt','new.txt','a.txt#deadbeef0000']\n[hold]\ntake=[]\n",
     );
@@ -165,14 +166,14 @@ fn a_vanished_hunk_selector_and_a_bad_base_are_named() {
 #[test]
 fn a_glob_loses_to_an_exact_path() {
     let d = repo();
-    let us = units(d.path(), "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(d.path()), "main", "wip").unwrap();
     let c = cut(
         "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['*.txt']\n[[slice]]\nid='pr/2'\ntitle='t'\ntake=['new.txt']\n[hold]\ntake=[]\n",
     );
     let owned = resolve(&us, &c).unwrap();
     assert_eq!(owned["pr/2"].len(), 1);
     assert_eq!(owned["pr/1"].len(), 3);
-    tree_check(d.path(), "main", "wip", &c).unwrap();
+    tree_check(&LibgitVcs::at(d.path()), "main", "wip", &c).unwrap();
 }
 
 #[test]
@@ -183,7 +184,7 @@ fn slice_writes_a_patch_and_tree_per_slice_and_the_stack_ends_at_wips_tree() {
         "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt']\n[box]\ntake=['new.txt']\nwhy='held'\n",
     );
     let out = tempfile::tempdir().unwrap();
-    let made = slice(d.path(), "main", "wip", &c, out.path()).unwrap();
+    let made = slice(&LibgitVcs::at(d.path()), "main", "wip", &c, out.path()).unwrap();
     assert_eq!(made.len(), 3, "two slices and the fridge");
     let p1 = std::fs::read_to_string(out.path().join("pr_1/patch")).unwrap();
     assert!(p1.contains("a.txt") && !p1.contains("shared.txt"));
@@ -214,7 +215,7 @@ fn crlf_lines_survive_the_cut() {
     let c = cut(
         "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['crlf.txt']\n[box]\ntake=['a.txt','shared.txt','new.txt']\n",
     );
-    tree_check(p, "main", "wip", &c).unwrap();
+    tree_check(&LibgitVcs::at(p), "main", "wip", &c).unwrap();
 }
 
 #[test]
@@ -231,7 +232,7 @@ fn jj_lib_ices_files_by_fileset_on_tree_ids() {
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     };
     let (base, wip) = (sha("main"), sha("wip"));
-    let jj = Jj::open(d.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(d.path())).unwrap();
     let ok = jj
         .ice_files(
             &base,
@@ -293,7 +294,7 @@ fn the_fridge_table_is_named_fridge_and_the_old_box_and_hold_names_still_parse()
 fn ice_computes_a_lock_that_pins_plan_commits_and_every_step_tree() {
     use cake_core::lock::ice;
     let d = repo();
-    let lock = ice(d.path(), "main", "wip", PLAN, &cut(PLAN)).unwrap();
+    let lock = ice(&LibgitVcs::at(d.path()), "main", "wip", PLAN, &cut(PLAN)).unwrap();
     assert_eq!(lock.steps.len(), 2, "pr/1 then the fridge");
     assert_eq!(lock.steps[0].owner, "pr/1");
     assert_eq!(lock.steps[1].owner, "fridge");
@@ -315,7 +316,7 @@ fn a_cake_with_an_unclaimed_hunk_is_not_iced_and_names_the_crumbs() {
     use cake_core::lock::ice;
     let d = repo();
     let p = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt']\n[box]\ntake=['new.txt']\n";
-    let why = ice(d.path(), "main", "wip", p, &cut(p)).unwrap_err();
+    let why = ice(&LibgitVcs::at(d.path()), "main", "wip", p, &cut(p)).unwrap_err();
     assert!(!why.is_empty());
     assert!(why.iter().any(|w| w.contains("shared.txt")), "{why:?}");
 }
@@ -324,16 +325,16 @@ fn a_cake_with_an_unclaimed_hunk_is_not_iced_and_names_the_crumbs() {
 fn a_stale_lock_is_not_iced_with_the_reason() {
     use cake_core::lock::{ice, stale};
     let d = repo();
-    let lock = ice(d.path(), "main", "wip", PLAN, &cut(PLAN)).unwrap();
+    let lock = ice(&LibgitVcs::at(d.path()), "main", "wip", PLAN, &cut(PLAN)).unwrap();
     assert!(stale(&lock, &lock).is_empty());
     // the plan changed
     let p2 = format!("{PLAN}# edited\n");
-    let l2 = ice(d.path(), "main", "wip", &p2, &cut(&p2)).unwrap();
+    let l2 = ice(&LibgitVcs::at(d.path()), "main", "wip", &p2, &cut(&p2)).unwrap();
     let why = stale(&lock, &l2);
     assert!(why.iter().any(|w| w.contains("plan")), "{why:?}");
     // wip moved
     git(d.path(), &["commit", "-q", "--allow-empty", "-m", "more"]);
-    let l3 = ice(d.path(), "main", "wip", PLAN, &cut(PLAN)).unwrap();
+    let l3 = ice(&LibgitVcs::at(d.path()), "main", "wip", PLAN, &cut(PLAN)).unwrap();
     let why = stale(&lock, &l3);
     assert!(why.iter().any(|w| w.contains("wip")), "{why:?}");
 }
@@ -452,11 +453,11 @@ fn a_cake_that_is_not_iced_says_so_in_json_and_exits_nonzero() {
 fn plan_drafts_a_plan_that_is_iced_as_written() {
     use cake_core::{lock::ice, plan::draft};
     let d = repo();
-    let us = units(d.path(), "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(d.path()), "main", "wip").unwrap();
     let text = draft(&us);
     let c = cut(&text);
     assert!(c.fridge.take.is_empty());
-    assert!(ice(d.path(), "main", "wip", &text, &c).is_ok(), "{text}");
+    assert!(ice(&LibgitVcs::at(d.path()), "main", "wip", &text, &c).is_ok(), "{text}");
     // root files grouped, each path named
     assert!(text.contains("a.txt") && text.contains("new.txt"));
     // every slice its own PR on the trunk (cake plan chains only where cake deps finds a need)
@@ -476,14 +477,14 @@ fn plan_drafts_a_plan_that_is_iced_as_written() {
 fn move_sends_one_hunk_to_another_owner_and_the_cake_stays_iced() {
     use cake_core::{lock::ice, plan::move_hunk};
     let d = repo();
-    let us = units(d.path(), "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(d.path()), "main", "wip").unwrap();
     let hunk = us.iter().find(|u| u.path == "shared.txt").unwrap();
     let sel = format!("shared.txt#{}", hunk.id);
     let plan = "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['new.txt']\n[fridge]\ntake=[]\n";
     let moved = move_hunk(plan, &sel, "pr/2").unwrap();
     let c = cut(&moved);
     assert!(c.slices[1].take.contains(&sel), "{moved}");
-    assert!(ice(d.path(), "main", "wip", &moved, &c).is_ok(), "{moved}");
+    assert!(ice(&LibgitVcs::at(d.path()), "main", "wip", &moved, &c).is_ok(), "{moved}");
     // moving it again removes it from where it was
     let back = move_hunk(&moved, &sel, "pr/1").unwrap();
     let c = cut(&back);
@@ -500,7 +501,7 @@ fn move_sends_one_hunk_to_another_owner_and_the_cake_stays_iced() {
 fn show_lists_every_owner_with_its_hunks() {
     use cake_core::plan::show;
     let d = repo();
-    let us = units(d.path(), "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(d.path()), "main", "wip").unwrap();
     let c = cut(PLAN);
     let owners = show(&us, &c).unwrap();
     assert_eq!(owners.len(), 2);
@@ -513,7 +514,7 @@ fn show_lists_every_owner_with_its_hunks() {
 #[test]
 fn the_cli_has_plan_show_and_move() {
     let d = repo();
-    let us = units(d.path(), "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(d.path()), "main", "wip").unwrap();
     let sel = format!(
         "a.txt#{}",
         us.iter().find(|u| u.path == "a.txt").unwrap().id
@@ -1236,7 +1237,7 @@ fn a_slice_based_on_the_trunk_is_valid_and_independent() {
     use cake_core::lock::ice;
     let d = repo();
     let p = "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='solo'\nbase='main'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n";
-    assert!(ice(d.path(), "main", "wip", p, &cut(p)).is_ok());
+    assert!(ice(&LibgitVcs::at(d.path()), "main", "wip", p, &cut(p)).is_ok());
 }
 
 /// End to end on loopback: this test spawns the `fakehub` binary (built beside `cake`:
@@ -1666,14 +1667,14 @@ fn a_later_insert_hunk_taken_alone_lands_at_its_base_line() {
     ];
     std::fs::write(p.join("f"), lines(&wip)).unwrap();
     git(p, &["commit", "-qam", "wip"]);
-    let us = units(p, "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(p), "main", "wip").unwrap();
     assert_eq!(us.len(), 2);
     let c = cut(&format!(
         "[[slice]]\nid = \"pr/b\"\ntitle = \"b\"\ntake = [\"f#{}\"]\n[fridge]\ntake = [\"f\"]\n",
         us[1].id
     ));
     let out = tempfile::tempdir().unwrap();
-    let made = slice(p, "main", "wip", &c, out.path()).unwrap();
+    let made = slice(&LibgitVcs::at(p), "main", "wip", &c, out.path()).unwrap();
     let shown = Command::new("git")
         .arg("-C")
         .arg(p)
@@ -1684,7 +1685,7 @@ fn a_later_insert_hunk_taken_alone_lands_at_its_base_line() {
         String::from_utf8_lossy(&shown.stdout),
         lines(&["1", "2", "3", "4", "5", "6", "7", "8", "B", "9", "10"])
     );
-    tree_check(p, "main", "wip", &c).unwrap();
+    tree_check(&LibgitVcs::at(p), "main", "wip", &c).unwrap();
 }
 
 /// Do hunk ids survive edits to the wip after a plan is written? A hunk's id is a hash of its own
@@ -1696,7 +1697,7 @@ fn a_later_insert_hunk_taken_alone_lands_at_its_base_line() {
 fn hunk_ids_survive_edits_elsewhere_and_a_rewritten_hunk_is_named() {
     let d = repo();
     let p = d.path();
-    let us = units(p, "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(p), "main", "wip").unwrap();
     let id_of = |us: &[cake_core::diff::Unit], line: &str| {
         us.iter()
             .find(|u| u.path == "shared.txt" && u.body.contains(line))
@@ -1707,7 +1708,7 @@ fn hunk_ids_survive_edits_elsewhere_and_a_rewritten_hunk_is_named() {
     let c = cut(&format!(
         "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt#{s2}']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt#{s18}','new.txt']\n[fridge]\ntake=[]\n"
     ));
-    tree_check(p, "main", "wip", &c).unwrap();
+    tree_check(&LibgitVcs::at(p), "main", "wip", &c).unwrap();
     // the author edits the wip again: three lines inserted above S18 (which moves down), and a
     // new hunk elsewhere in the file that the plan does not name yet
     let s: String = (1..=20)
@@ -1720,7 +1721,7 @@ fn hunk_ids_survive_edits_elsewhere_and_a_rewritten_hunk_is_named() {
         .collect();
     std::fs::write(p.join("shared.txt"), s).unwrap();
     git(p, &["commit", "-qam", "wip, edited"]);
-    let us = units(p, "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(p), "main", "wip").unwrap();
     assert_eq!(id_of(&us, "S2"), s2, "a hunk above the edit keeps its id");
     assert_eq!(
         id_of(&us, "S18"),
@@ -1741,7 +1742,7 @@ fn hunk_ids_survive_edits_elsewhere_and_a_rewritten_hunk_is_named() {
         .collect();
     std::fs::write(p.join("shared.txt"), s).unwrap();
     git(p, &["commit", "-qam", "wip, S18 rewritten"]);
-    let us = units(p, "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(p), "main", "wip").unwrap();
     assert_eq!(id_of(&us, "S2"), s2);
     assert_ne!(id_of(&us, "S18"), s18);
     let probs = resolve(&us, &c).unwrap_err();

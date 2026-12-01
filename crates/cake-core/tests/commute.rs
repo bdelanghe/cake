@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
+use cake_git::LibgitVcs;
 use cake_core::tree::{tree_of_owners, units};
 
 fn git(d: &Path, a: &[&str]) -> String {
@@ -70,7 +71,7 @@ fn blob(p: &Path, tree: &str) -> String {
 fn any_subset_of_one_files_hunks_applies_in_any_order() {
     let d = repo();
     let p = d.path();
-    let us = units(p, "main", "wip").unwrap();
+    let us = units(&LibgitVcs::at(p), "main", "wip").unwrap();
     assert_eq!(
         us.len(),
         5,
@@ -86,7 +87,7 @@ fn any_subset_of_one_files_hunks_applies_in_any_order() {
         .collect();
     let tree = |order: &[usize]| {
         let os: Vec<&str> = order.iter().map(|&i| names[i].as_str()).collect();
-        tree_of_owners(p, "main", &us, &owned, &os).unwrap()
+        tree_of_owners(&LibgitVcs::at(p), "main", &us, &owned, &os).unwrap()
     };
     // every hunk, in every order of a few permutations: the wip's tree
     let wip_tree = git(p, &["rev-parse", "wip^{tree}"]);

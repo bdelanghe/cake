@@ -23,6 +23,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use cake_core::{cut::Cut, pins::Pins};
+use cake_git::{LibgitVcs, Vcs};
 use serde_json::Value;
 
 use crate::watch::{Targets, Wip};
@@ -153,13 +154,10 @@ impl Ui {
     /// the plan in `dir`, a working tree, was cut against), else origin/<branch>. Never `HEAD`:
     /// as the sha of the commit, so the pages and the cache say exactly which one.
     fn rev(&self, w: &Wip) -> Result<String> {
+        let vcs = LibgitVcs::at(&w.clone);
         for cand in [w.branch.clone(), format!("origin/{}", w.branch)] {
-            let o = Command::new("git")
-                .current_dir(&w.clone)
-                .args(["rev-parse", "-q", "--verify", &format!("{cand}^{{commit}}")])
-                .output()?;
-            if o.status.success() {
-                return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string());
+            if let Ok(c) = vcs.resolve_commit(&cand) {
+                return Ok(c.into());
             }
         }
         bail!("{}: neither {0} nor origin/{0} exists in {}", w.branch, w.clone.display())

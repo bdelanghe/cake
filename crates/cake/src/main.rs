@@ -13,6 +13,7 @@ use cake_core::{
     resolve::{Problem, resolve},
     tree,
 };
+use cake_git::{Lease, LibgitVcs, RefSpec, Vcs};
 use serde_json::json;
 
 /// Write to stdout; a closed pipe (`cake list | head`) ends the verb quietly, as other tools do.
@@ -96,14 +97,14 @@ fn append_line(path: &str, line: &str) -> Result<()> {
 
 /// `origin/main` -> `main`: the branch a remote-tracking ref `r` names, when `refs/remotes/<r>`
 /// exists (so `r` is a ref git has, not a branch name GitHub has).
-fn remote_branch(repo: &std::path::Path, r: &str) -> Option<String> {
+fn remote_branch(repo: &dyn Vcs, r: &str) -> Option<String> {
     tree::tree_of(repo, &format!("refs/remotes/{r}"))?;
     r.split_once('/').map(|(_, b)| b.to_string())
 }
 
 /// The slices whose step tree in the lock is the one before it (the base's, for the first): they
 /// add nothing, so they have no PR to open (a slice emptied by `cake move`, say).
-fn empty_slices(repo: &std::path::Path, base: &str, iced: &lock::Lock) -> Result<Vec<String>> {
+fn empty_slices(repo: &dyn Vcs, base: &str, iced: &lock::Lock) -> Result<Vec<String>> {
     let mut prev = tree::tree_of(repo, base);
     let mut out = vec![];
     for s in &iced.steps {
@@ -121,7 +122,7 @@ fn empty_slices(repo: &std::path::Path, base: &str, iced: &lock::Lock) -> Result
 /// Every slice's PR with its title and body derived from the repo (the commits, the cut, the tests,
 /// the plan's `proves`): nothing is taken from a hand-kept body.
 fn derived_wants(
-    repo: &std::path::Path,
+    repo: &dyn Vcs,
     base: &str,
     wip: &str,
     cut: &Cut,
@@ -281,7 +282,7 @@ fn approval(
 /// 2026-10-29). Stops at the first PR whose parent's tree is not the one below's: that is the
 /// author's rebase. Plan shas and approvals do not move: they never name commit ids.
 fn restack_after(
-    repo: &std::path::Path,
+    repo: &dyn Vcs,
     args: &[String],
     trunk: &str,
     open: &[cake_forge::ChangeRequest],
@@ -299,26 +300,14 @@ fn restack_after(
     if above.is_empty() {
         return Ok(0);
     }
-    let git = |a: &[&str]| -> Result<()> {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(a)
-            .status()?;
-        if !st.success() {
-            bail!("git {}", a.join(" "));
-        }
-        Ok(())
+    let tracking = |b: &str| RefSpec {
+        src: format!("refs/heads/{b}"),
+        dst: format!("refs/remotes/{remote}/{b}"),
+        force: true,
     };
-    let mut refs = vec![format!("+refs/heads/{trunk}:refs/remotes/{remote}/{trunk}")];
-    refs.extend(
-        above
-            .iter()
-            .map(|p| format!("+refs/heads/{0}:refs/remotes/{remote}/{0}", p.head)),
-    );
-    let mut fetch = vec!["fetch", "-q", remote.as_str()];
-    fetch.extend(refs.iter().map(String::as_str));
-    git(&fetch)?;
+    let mut specs = vec![tracking(trunk)];
+    specs.extend(above.iter().map(|p| tracking(&p.head)));
+    repo.fetch(&remote, &specs)?;
     let mut onto = rev(repo, &format!("{remote}/{trunk}"))?;
     let mut moved = 0;
     for p in above {
@@ -333,13 +322,12 @@ fn restack_after(
             );
             break;
         };
-        git(&[
-            "push",
-            "-q",
-            &format!("--force-with-lease=refs/heads/{}:{}", p.head, p.head_sha),
+        repo.push_leased(
             &remote,
-            &format!("{new}:refs/heads/{}", p.head),
-        ])?;
+            &new,
+            &format!("refs/heads/{}", p.head),
+            &Lease::At(cake_git::CommitId::new(p.head_sha.as_str())),
+        )?;
         println!(
             "restacked #{} ({}): {} -> {}",
             p.number,
@@ -383,14 +371,10 @@ fn forge_of(args: &[String], default_spec: &str) -> Result<Box<dyn cake_forge::F
     let forge = flag("--forge");
     // the remote's URL names the forge when nothing else does
     let remote_url = if forge.is_none() && std::env::var("CAKE_FORGE").is_err() {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(arg(args, "--repo", "."))
-            .args(["remote", "get-url", &arg(args, "--remote", "origin")])
-            .output()
+        LibgitVcs::at(arg(args, "--repo", "."))
+            .remote_url(&arg(args, "--remote", "origin"))
             .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .flatten()
     } else {
         None
     };
@@ -433,6 +417,8 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let as_json = args.iter().any(|a| a == "--json");
     let repo = PathBuf::from(arg(&args, "--repo", "."));
+    // the repository, opened on first use: a verb that never reads it never needs one
+    let vcs = LibgitVcs::at(&repo);
     let wip = arg(&args, "--wip", "HEAD");
     let plan = arg(&args, "--plan", "cake/slice/pr.toml");
     let load = || -> Result<Cut> { Cut::parse(&std::fs::read_to_string(&plan)?) };
@@ -461,7 +447,7 @@ fn main() -> Result<()> {
             let base = base_of(&cut);
             let check = args.iter().any(|a| a == "--check");
             let lock_path = arg(&args, "--lock", "cake.lock");
-            let now = match lock::ice(&repo, &base, &wip, &text, &cut) {
+            let now = match lock::ice(&vcs, &base, &wip, &text, &cut) {
                 Ok(l) => l,
                 Err(why) => {
                     if as_json {
@@ -495,7 +481,7 @@ fn main() -> Result<()> {
                 // pinned slices hold still: same tree, same PR body, until unpinned
                 let pins = pins_now(&args)?;
                 if !pins.pins.is_empty() {
-                    let ws = derived_wants(&repo, &base, &wip, &cut, &now, &pins)?;
+                    let ws = derived_wants(&vcs, &base, &wip, &cut, &now, &pins)?;
                     let held: Vec<(String, String, String)> = ws
                         .list
                         .iter()
@@ -526,7 +512,7 @@ fn main() -> Result<()> {
                     && let Some(snap) =
                         open_state(&args, &*forge, &url, &repo_name, &heads_of(&cut))?
                 {
-                    let ws = derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?)?;
+                    let ws = derived_wants(&vcs, &base, &wip, &cut, &now, &pins_now(&args)?)?;
                     let drift = cake_forge::plan_update(
                         &ws,
                         &snap.changes,
@@ -572,7 +558,7 @@ fn main() -> Result<()> {
         }
         Some("crumbs") => {
             let cut = load()?;
-            let us = tree::units(&repo, &base_of(&cut), &wip)?;
+            let us = tree::units(&vcs, &base_of(&cut), &wip)?;
             let probs = resolve(&us, &cut).err().unwrap_or_default();
             let crumbs: Vec<String> = probs
                 .iter()
@@ -610,7 +596,7 @@ fn main() -> Result<()> {
         Some("slice") => {
             let cut = load()?;
             let out = PathBuf::from(arg(&args, "--out", "cake-out"));
-            let made = tree::slice(&repo, &base_of(&cut), &wip, &cut, &out)?;
+            let made = tree::slice(&vcs, &base_of(&cut), &wip, &cut, &out)?;
             if as_json {
                 show(json!(
                     made.iter()
@@ -629,10 +615,10 @@ fn main() -> Result<()> {
             // plan's selectors: nothing in the plan, ice or the lock reads this path yet.
             let q = arg(&args, "--query", "");
             if !q.is_empty() {
-                let base = tree::rev(&repo, &arg(&args, "--base", "main"))?;
-                let wip = tree::rev(&repo, &wip)?;
+                let base = tree::rev(&vcs, &arg(&args, "--base", "main"))?;
+                let wip = tree::rev(&vcs, &wip)?;
                 let query = jj_verbs::hunks::query::Query::parse(&q)?;
-                let found = jj_verbs::Jj::open(&repo)?.list(&base, &wip, &query)?;
+                let found = jj_verbs::Jj::open(&vcs)?.list(&base, &wip, &query)?;
                 if as_json {
                     show(serde_json::to_value(&found)?);
                 } else {
@@ -655,7 +641,7 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            let hunks: Vec<_> = tree::units(&repo, &arg(&args, "--base", "main"), &wip)?
+            let hunks: Vec<_> = tree::units(&vcs, &arg(&args, "--base", "main"), &wip)?
                 .into_iter()
                 .map(|u| {
                     let first = u
@@ -704,7 +690,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             let base = base_of(&cut);
-            let iced = match lock::ice(&repo, &base, &wip, &text, &cut) {
+            let iced = match lock::ice(&vcs, &base, &wip, &text, &cut) {
                 Ok(l) => l,
                 Err(why) => {
                     for x in &why {
@@ -721,7 +707,7 @@ fn main() -> Result<()> {
                 .unwrap_or_default();
             // the body is derived as pinned (its glance says so), then recorded
             pins.pin(&slice, &tree, "");
-            let ws = derived_wants(&repo, &base, &wip, &cut, &iced, &pins)?;
+            let ws = derived_wants(&vcs, &base, &wip, &cut, &iced, &pins)?;
             let body = ws
                 .list
                 .iter()
@@ -897,7 +883,7 @@ fn main() -> Result<()> {
             // what each slice needs from a later owner, and the move that fixes it
             let cut = load()?;
             let base = base_of(&cut);
-            let us = tree::units(&repo, &base, &wip)?;
+            let us = tree::units(&vcs, &base, &wip)?;
             let owned = match resolve(&us, &cut) {
                 Ok(o) => o,
                 Err(p) => {
@@ -907,7 +893,7 @@ fn main() -> Result<()> {
                     bail!("the plan does not resolve: {} problem(s)", p.len());
                 }
             };
-            let ds = lock::dependencies(&repo, &base, &wip, &cut, &us, &owned)?;
+            let ds = lock::dependencies(&vcs, &base, &wip, &cut, &us, &owned)?;
             if as_json {
                 show(json!({ "deps": ds }));
             } else if ds.is_empty() {
@@ -1114,7 +1100,7 @@ fn main() -> Result<()> {
                         .iter()
                         .filter_map(|t| approvers::unix(t))
                         .max();
-                    let cs = approvers::changes(&repo, &base, &head)?;
+                    let cs = approvers::changes(&vcs, &base, &head)?;
                     Ok(approvers::classify_all(
                         &policy,
                         &cs,
@@ -1340,7 +1326,7 @@ fn main() -> Result<()> {
             // for them (a later `cake land`), never the old head's green
             let mut restacked = 0;
             if apply && result["status"] == "merged" {
-                restacked = restack_after(&repo, &args, &trunk, &open, &landing.steps, landed_to)?;
+                restacked = restack_after(&vcs, &args, &trunk, &open, &landing.steps, landed_to)?;
             }
             let more = landing
                 .steps
@@ -1380,16 +1366,12 @@ fn main() -> Result<()> {
                 .any(|a| a == "--onto")
                 .then(|| arg(&args, "--onto", ""));
             if args.iter().any(|a| a == "--fetch") {
-                let st = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&repo)
-                    .args(["fetch", "--quiet", "--", &remote])
-                    .status()?;
-                if !st.success() {
-                    bail!("git fetch {remote} failed: the remote tips would be stale");
+                if let Err(e) = vcs.fetch_all(&remote) {
+                    bail!("git fetch {remote} failed: the remote tips would be stale ({e})");
                 }
             }
             let opts = cake_core::stand::Opts {
+                vcs: &vcs,
                 repo: repo.clone(),
                 wip: wip_arg,
                 onto,
@@ -1438,15 +1420,15 @@ fn main() -> Result<()> {
             let Some(was) = prev_lock() else {
                 bail!("cake sync reads {lock_file}: the cake as iced before the landing");
             };
-            let marks = cake_core::sync::marks(&repo, &was, &onto, &mut |t| {
-                Ok(cake_core::cargo::derive(&repo, t, &was.wip, None)?.map(|d| d.tree))
+            let marks = cake_core::sync::marks(&vcs, &was, &onto, &mut |t| {
+                Ok(cake_core::cargo::derive(&vcs, t, &was.wip, None)?.map(|d| d.tree))
             })?;
             let landed: Vec<String> = marks
                 .iter()
                 .filter(|m| m.landed)
                 .map(|m| m.slice.clone())
                 .collect();
-            let rebased = cake_core::sync::rebased(&repo, &onto, &wip);
+            let rebased = cake_core::sync::rebased(&vcs, &onto, &wip);
             let mut new_plan: Option<String> = None;
             let eaten = landed.len() == cut.slices.len();
             if !landed.is_empty() && rebased && !eaten {
@@ -1466,7 +1448,7 @@ fn main() -> Result<()> {
             let mut written = false;
             if let (true, Some(p)) = (apply, &new_plan) {
                 let c = Cut::parse(p)?;
-                let now = lock::ice(&repo, &onto, &wip, p, &c).map_err(|why| {
+                let now = lock::ice(&vcs, &onto, &wip, p, &c).map_err(|why| {
                     anyhow::anyhow!(
                         "not iced after the sync, plan left unchanged: {}",
                         why.join("; ")
@@ -1523,7 +1505,7 @@ fn main() -> Result<()> {
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
-            let iced = match lock::ice(&repo, &base, &wip, &text, &cut) {
+            let iced = match lock::ice(&vcs, &base, &wip, &text, &cut) {
                 Ok(l) => l,
                 Err(why) => {
                     for x in &why {
@@ -1547,7 +1529,7 @@ fn main() -> Result<()> {
                 None
             };
             let baked = cake_core::bake::bake(
-                &repo,
+                &vcs,
                 &base,
                 &wip,
                 &cut,
@@ -1560,7 +1542,7 @@ fn main() -> Result<()> {
             )?;
             let apply = args.iter().any(|a| a == "--apply");
             if apply {
-                cake_core::bake::apply(&repo, &baked)?;
+                cake_core::bake::apply(&vcs, &baked)?;
             }
             if as_json {
                 show(json!({"iced": true, "applied": apply, "branches": baked
@@ -1605,7 +1587,7 @@ fn main() -> Result<()> {
                 bail!("usage: cake serve pr --github-repo owner/name --dry-run");
             }
             // only an iced cake is served
-            let iced = match lock::ice(&repo, &base_of(&cut), &wip, &text, &cut) {
+            let iced = match lock::ice(&vcs, &base_of(&cut), &wip, &text, &cut) {
                 Ok(l) => l,
                 Err(why) => {
                     for x in &why {
@@ -1622,9 +1604,9 @@ fn main() -> Result<()> {
                 );
             }
             // titles and bodies are derived from the repo, never taken from the plan
-            let ws = derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?)?;
+            let ws = derived_wants(&vcs, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?)?;
             // a PR needs a diff and a base branch GitHub has: refuse before anything is printed or sent
-            let empty = empty_slices(&repo, &base_of(&cut), &iced)?;
+            let empty = empty_slices(&vcs, &base_of(&cut), &iced)?;
             if !empty.is_empty() {
                 bail!(
                     "no PR for a slice with no changes: {} (move a hunk into it, or `cake toss` it); nothing was sent",
@@ -1632,7 +1614,7 @@ fn main() -> Result<()> {
                 );
             }
             for w in &ws.list {
-                if let Some(branch) = remote_branch(&repo, &w.base) {
+                if let Some(branch) = remote_branch(&vcs, &w.base) {
                     bail!(
                         "{}: the PR base `{}` is a remote-tracking ref, not a branch on GitHub; set [meta] trunk = \"{branch}\" in the plan; nothing was sent",
                         w.slice,
@@ -1713,7 +1695,7 @@ fn main() -> Result<()> {
                     .filter(|s| s.owner != "fridge")
                     .map(|s| {
                         let head = cake_forge::head_of(&cut, &s.owner);
-                        let there = tree::tree_of(&repo, &format!("refs/remotes/{remote}/{head}"));
+                        let there = tree::tree_of(&vcs, &format!("refs/remotes/{remote}/{head}"));
                         let state = match &there {
                             None => "missing",
                             Some(t) if *t == s.tree => "same",
@@ -1755,7 +1737,7 @@ fn main() -> Result<()> {
                 // branch of that name exists (`cake bake --apply`), the forge has that same commit
                 let mut wrong = vec![];
                 for h in served_heads.clone() {
-                    let local = tree::tree_of(&repo, &format!("refs/heads/{h}"));
+                    let local = tree::tree_of(&vcs, &format!("refs/heads/{h}"));
                     // the TREE decides: a commit the forge rewrote (a server-side rebase, a signed
                     // copy) whose tree is still the slice's is reconciled, not drift
                     match forge.branch_tip(&repo_name, &h)? {
@@ -1774,7 +1756,7 @@ fn main() -> Result<()> {
                             }
                             // a forge that does not say a branch's tree: the commit decides
                             None => {
-                                let mine = tree::rev(&repo, &format!("refs/heads/{h}")).ok();
+                                let mine = tree::rev(&vcs, &format!("refs/heads/{h}")).ok();
                                 if let Some(l) = mine.filter(|l| *l != tip.commit) {
                                     wrong.push(format!(
                                         "{h}: {}'s tip is {}, the baked branch is {l}",
@@ -1849,7 +1831,7 @@ fn main() -> Result<()> {
         }
         Some("plan") => {
             let base = arg(&args, "--base", "main");
-            let us = tree::units(&repo, &base, &wip)?;
+            let us = tree::units(&vcs, &base, &wip)?;
             if let Some(i) = args.iter().position(|a| a == "--from-pr-records") {
                 let dir = args
                     .get(i + 1)
@@ -1910,7 +1892,7 @@ fn main() -> Result<()> {
                 let t = cake_core::plan::draft_with_base(&us, &base);
                 // a remote-tracking base (`origin/main`) is a ref git has, not a branch GitHub
                 // has: PRs on the base go into the branch, so say which
-                match remote_branch(&repo, &base) {
+                match remote_branch(&vcs, &base) {
                     Some(branch) => cake_core::plan::set_trunk(&t, &base, &branch),
                     None => t,
                 }
@@ -1922,7 +1904,7 @@ fn main() -> Result<()> {
                     Ok(o) => o,
                     Err(_) => break,
                 };
-                let ds = lock::dependencies(&repo, &base, &wip, &c, &us, &owned)?;
+                let ds = lock::dependencies(&vcs, &base, &wip, &c, &us, &owned)?;
                 let (next, made) = cake_core::plan::chain_by_deps(&text, &ds)?;
                 if made.is_empty() {
                     break;
@@ -1984,12 +1966,12 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             // one diff and one resolve for the owners and for the iced check
-            let us = tree::units(&repo, &base_of(&cut), &wip)?;
+            let us = tree::units(&vcs, &base_of(&cut), &wip)?;
             let resolved = resolve(&us, &cut);
             let (shown, iced) = match &resolved {
                 Ok(owned) => (
                     Ok(cake_core::plan::owners_of(&us, owned, &cut)),
-                    lock::ice_with(&repo, &base_of(&cut), &wip, &text, &cut, &us, owned).err(),
+                    lock::ice_with(&vcs, &base_of(&cut), &wip, &text, &cut, &us, owned).err(),
                 ),
                 Err(p) => (
                     Err(p.iter().map(|x| x.to_string()).collect::<Vec<_>>()),
@@ -2032,7 +2014,7 @@ fn main() -> Result<()> {
             let text = std::fs::read_to_string(&plan)?;
             let moved = cake_core::plan::move_hunk(&text, sel, owner)?;
             let cut = Cut::parse(&moved)?;
-            let now = lock::ice(&repo, &base_of(&cut), &wip, &moved, &cut).map_err(|why| {
+            let now = lock::ice(&vcs, &base_of(&cut), &wip, &moved, &cut).map_err(|why| {
                 anyhow::anyhow!(
                     "not iced after the move, plan left unchanged: {}",
                     why.join("; ")
@@ -2059,7 +2041,7 @@ fn main() -> Result<()> {
             // refuses an unknown slice and one another slice is based on, before any work
             let (new_plan, taken) = cake_core::plan::toss_slice(&text, &id)?;
             let base = base_of(&cut);
-            let (us, owned) = tree::resolved(&repo, &base, &wip, &cut)?;
+            let (us, owned) = tree::resolved(&vcs, &base, &wip, &cut)?;
             let hunks: Vec<String> = owned
                 .get(&id)
                 .map(|ix| {
@@ -2068,7 +2050,7 @@ fn main() -> Result<()> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let without = tree::tree_without(&repo, &base, &cut, &us, &owned, &id)?;
+            let without = tree::tree_without(&vcs, &base, &cut, &us, &owned, &id)?;
             if apply {
                 std::fs::write(&plan, &new_plan)?;
                 let mut rec = serde_json::to_value(&taken)?;
@@ -2158,7 +2140,7 @@ fn main() -> Result<()> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let us = tree::units(&pop, &stand, &wip)?;
+            let us = tree::units(&LibgitVcs::at(&pop), &stand, &wip)?;
             let mut touched: Vec<&str> = us
                 .iter()
                 .filter(|u| {

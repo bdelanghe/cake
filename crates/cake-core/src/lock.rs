@@ -1,7 +1,7 @@
 //! `cake.lock`: what `cake ice` pins. A cake is iced when its plan resolves (every hunk in exactly
 //! one slice or the fridge), the slices then the fridge rebuild wip's tree, and the lock on disk matches.
 
-use std::path::Path;
+use cake_git::Vcs;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ impl Lock {
 
 /// Ice the cake: `Ok(lock)` when iced; `Err(reasons)` (the crumbs and problems) when not.
 pub fn ice(
-    repo: &Path,
+    repo: &dyn Vcs,
     base: &str,
     wip: &str,
     plan_text: &str,
@@ -75,7 +75,7 @@ pub fn ice(
 /// before, the first of the base), and the last one's tree is the wip's. Each step is its commit's
 /// tree; there is no fridge to cut (an empty step closes the lock as for any cake).
 fn ice_by_commit(
-    repo: &Path,
+    repo: &dyn Vcs,
     base: &str,
     wip: &str,
     plan_text: &str,
@@ -151,7 +151,7 @@ fn ice_by_commit(
 
 /// What each owner needs from a later one ([`crate::deps`]), for a resolved cake.
 pub fn dependencies(
-    repo: &Path,
+    repo: &dyn Vcs,
     base: &str,
     wip: &str,
     cut: &Cut,
@@ -169,7 +169,7 @@ pub fn dependencies(
 
 /// `ice` for a caller that already resolved (so a verb diffs and resolves once).
 pub fn ice_with(
-    repo: &Path,
+    repo: &dyn Vcs,
     base: &str,
     wip: &str,
     plan_text: &str,

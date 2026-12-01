@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use cake_git::LibgitVcs;
 use jj_verbs::Jj;
 use jj_verbs::hunks::query::{Filesets, Picked, Query};
 
@@ -74,7 +75,7 @@ fn fixture() -> Fixture {
 }
 
 fn changes(f: &Fixture) -> Vec<jj_verbs::hunks::query::FileChange> {
-    Jj::open(f.dir.path())
+    Jj::open(&LibgitVcs::at(f.dir.path()))
         .unwrap()
         .file_changes(&f.base, &f.wip)
         .unwrap()
@@ -126,7 +127,7 @@ fn file_changes_tell_text_edits_adds_renames_modes_and_binaries_apart() {
 #[test]
 fn the_lib_rs_split_picks_one_layers_hunk_at_a_time() {
     let f = fixture();
-    let jj = Jj::open(f.dir.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(f.dir.path())).unwrap();
     let pick = |q: &str| -> Vec<(String, Vec<usize>)> {
         jj.select(&f.base, &f.wip, &Query::parse(q).unwrap())
             .unwrap()
@@ -172,7 +173,7 @@ fn the_lib_rs_split_picks_one_layers_hunk_at_a_time() {
 #[test]
 fn file_level_predicates_and_filesets_work_on_real_trees() {
     let f = fixture();
-    let jj = Jj::open(f.dir.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(f.dir.path())).unwrap();
     let files = |q: &str| -> Vec<String> {
         jj.select(&f.base, &f.wip, &Query::parse(q).unwrap())
             .unwrap()
@@ -223,7 +224,7 @@ fn union(
 #[test]
 fn a_tree_with_one_hunk_applied_has_exactly_that_hunk() {
     let f = fixture();
-    let jj = Jj::open(f.dir.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(f.dir.path())).unwrap();
     let t = jj
         .tree_with(
             &f.base,
@@ -249,7 +250,7 @@ fn a_tree_with_one_hunk_applied_has_exactly_that_hunk() {
 fn the_layers_in_order_end_at_exactly_the_wip_tree() {
     // the cake invariant at hunk level: layers cumulatively applied rebuild wip, tree id for tree id
     let f = fixture();
-    let jj = Jj::open(f.dir.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(f.dir.path())).unwrap();
     let steps = [
         r#"added(content:"pub mod sponge") | changed(path:src/sponge.rs)"#,
         r#"added(content:"pub mod frosting")"#,
@@ -282,7 +283,7 @@ fn the_layers_in_order_end_at_exactly_the_wip_tree() {
 #[test]
 fn file_level_picks_carry_renames_modes_and_binaries() {
     let f = fixture();
-    let jj = Jj::open(f.dir.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(f.dir.path())).unwrap();
     let t = jj
         .tree_with(
             &f.base,
@@ -309,7 +310,7 @@ fn file_level_picks_carry_renames_modes_and_binaries() {
 #[test]
 fn list_gives_serializable_hunk_infos_with_both_ids() {
     let f = fixture();
-    let jj = Jj::open(f.dir.path()).unwrap();
+    let jj = Jj::open(&LibgitVcs::at(f.dir.path())).unwrap();
     let list = jj
         .list(
             &f.base,

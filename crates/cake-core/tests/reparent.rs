@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use cake_git::LibgitVcs;
 use cake_core::tree::reparent_onto;
 
 fn out(d: &Path, a: &[&str]) -> String {
@@ -59,7 +60,7 @@ fn the_next_slice_is_put_on_the_squash_as_itself() {
             .code()
             == Some(1)
     );
-    let new = reparent_onto(p, "main", "stack")
+    let new = reparent_onto(&LibgitVcs::at(p), "main", "stack")
         .unwrap()
         .expect("re-parented");
     assert_eq!(
@@ -79,7 +80,7 @@ fn the_next_slice_is_put_on_the_squash_as_itself() {
     }
     // already there: nothing to do
     out(p, &["branch", "-f", "moved", &new]);
-    assert_eq!(reparent_onto(p, "main", "moved").unwrap(), None);
+    assert_eq!(reparent_onto(&LibgitVcs::at(p), "main", "moved").unwrap(), None);
 }
 
 #[test]
@@ -89,7 +90,7 @@ fn a_trunk_that_moved_on_elsewhere_gets_the_change_replayed() {
     std::fs::write(p.join("other"), "x\n").unwrap();
     out(p, &["add", "-A"]);
     out(p, &["commit", "-qm", "another plan landed"]);
-    let new = reparent_onto(p, "main", "stack")
+    let new = reparent_onto(&LibgitVcs::at(p), "main", "stack")
         .unwrap()
         .expect("replayed");
     assert_eq!(
@@ -105,7 +106,7 @@ fn a_trunk_that_conflicts_is_the_authors_rebase() {
     let d = repo();
     let p = d.path();
     commit(p, "sha = v9\n", "someone else edited the line");
-    assert_eq!(reparent_onto(p, "main", "stack").unwrap(), None);
+    assert_eq!(reparent_onto(&LibgitVcs::at(p), "main", "stack").unwrap(), None);
 }
 
 #[test]
@@ -120,11 +121,11 @@ fn conflict_markers_are_found_outside_markdown_only() {
     std::fs::write(p.join("notes.md"), "=======\n").unwrap();
     out(p, &["add", "-A"]);
     out(p, &["commit", "-qm", "a bad replay"]);
-    let hits = cake_core::tree::conflict_markers(p, "main~1", "main").unwrap();
+    let hits = cake_core::tree::conflict_markers(&LibgitVcs::at(p), "main~1", "main").unwrap();
     assert_eq!(hits.len(), 3, "{hits:?}");
     assert!(hits.iter().all(|h| h.starts_with("x.txt: ")));
     assert!(
-        cake_core::tree::conflict_markers(p, "main~2", "main~1")
+        cake_core::tree::conflict_markers(&LibgitVcs::at(p), "main~2", "main~1")
             .unwrap()
             .is_empty()
     );
