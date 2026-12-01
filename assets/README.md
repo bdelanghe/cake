@@ -4,7 +4,7 @@ Cut from the sticker sheet `cake-stickers-2026-11-12.png` (1536x1024, the calm s
 
 | file | alt text | used in |
 |---|---|---|
-| `wordmark.png` | cake: a slice of rainbow layer cake with sprinkles beside the word cake | README header |
+| `wordmark.svg`, `wordmark-dark.svg` | cake: a slice of rainbow layer cake with sprinkles beside the word cake | README header (light and dark; the dark file differs only in the word's colour). Drawn, not cropped: the slice is `mark.svg` unchanged, placed by one transform; added are the word (Nunito Black, SIL OFL, set on an arc and converted to outlines, so no font is needed to show it), the rainbow underline and three rays. Fitted to the sticker's wordmark with a pixel diff (RMSE 0.186). |
 | `tagline.png` | one commit. many PRs. nothing lost. | docs/reference.md |
 | `mascot.png` | the cake mascot, a smiling slice of rainbow layer cake with its arms up | not used yet |
 | `verb-show.png` | cake show: the cake mascot reading a map of a branching diagram | docs/reference.md |

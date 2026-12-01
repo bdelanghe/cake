@@ -1,4 +1,4 @@
-<h1 align="center"><img src="assets/wordmark.png" alt="cake: a slice of rainbow layer cake with sprinkles beside the word cake" width="360"></h1>
+<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg"><img src="assets/wordmark.svg" alt="cake: a slice of rainbow layer cake with sprinkles beside the word cake" width="360"></picture></h1>
 
 **I work in one commit, always, and the stack is generated.**
 
