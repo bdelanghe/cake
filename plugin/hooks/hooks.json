@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cake hook pre-tool-use",
+            "command": "cake hook pre-tool-use 2>/dev/null || true",
             "timeout": 5
           }
         ]

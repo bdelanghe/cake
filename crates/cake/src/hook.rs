@@ -223,8 +223,10 @@ fn gh_write(rest: &[String]) -> Option<Write> {
             i += 1;
         }
         return match method.as_deref() {
-            Some("GET") => None,
-            Some(m) => Some(w("gh", &format!("api {m}"))),
+            Some("GET" | "HEAD") => None,
+            Some(m @ ("POST" | "PUT" | "PATCH" | "DELETE")) => Some(w("gh", &format!("api {m}"))),
+            // not an HTTP method cake knows: the word itself stays out of the log
+            Some(_) => Some(w("gh", "api other")),
             None if body => Some(w("gh", "api POST")),
             None => None,
         };
@@ -287,9 +289,15 @@ fn jj_write(rest: &[String]) -> Option<Write> {
         "log" | "show" | "diff" | "status" | "st" | "evolog" | "interdiff" | "root" | "help"
         | "version" | "util" | "config" => None,
         // groups: the listing and showing forms are reads
+        // only a known verb word is logged; any other word (it may be an argument) is `other`
         "bookmark" | "branch" | "tag" | "op" | "operation" | "workspace" | "file" => match next {
             None | Some("list" | "log" | "show" | "root" | "diff" | "annotate" | "search") => None,
-            Some(n) => Some(w("jj", &format!("{sub} {n}"))),
+            Some(
+                n @ ("abandon" | "add" | "chmod" | "create" | "delete" | "forget" | "move"
+                | "rename" | "restore" | "revert" | "set" | "track" | "undo" | "untrack"
+                | "update-stale"),
+            ) => Some(w("jj", &format!("{sub} {n}"))),
+            Some(_) => Some(w("jj", &format!("{sub} other"))),
         },
         "git" => match next {
             Some(n @ ("push" | "clone" | "init" | "import" | "export" | "colocation")) => {
@@ -303,13 +311,22 @@ fn jj_write(rest: &[String]) -> Option<Write> {
                     .collect();
                 match after.get(1) {
                     None | Some(&"list") => None,
-                    Some(n) => Some(w("jj", &format!("git remote {n}"))),
+                    Some(&(n @ ("add" | "remove" | "rename" | "set-url"))) => {
+                        Some(w("jj", &format!("git remote {n}")))
+                    }
+                    Some(_) => Some(w("jj", "git remote other")),
                 }
             }
             _ => None,
         },
-        // everything else changes the repository (new, commit, describe, squash, rebase, abandon, edit, ...)
-        _ => Some(w("jj", sub)),
+        // the verbs that change the repository, by name
+        "abandon" | "absorb" | "backout" | "bisect" | "commit" | "describe" | "desc"
+        | "duplicate" | "edit" | "fix" | "init" | "new" | "next" | "parallelize" | "prev"
+        | "rebase" | "resolve" | "restore" | "revert" | "sign" | "simplify-parents" | "split"
+        | "squash" | "undo" | "redo" | "unsign" | "unsquash" => Some(w("jj", sub)),
+        // anything else is taken for a write, but the word itself (it may be the value of an option
+        // this does not know) stays out of the log
+        _ => Some(w("jj", "other")),
     }
 }
 
@@ -522,6 +539,10 @@ mod tests {
         assert_eq!(verbs("jj bookmark set b -r @"), ["jj bookmark set"]);
         assert_eq!(verbs("jj op restore abc"), ["jj op restore"]);
         assert_eq!(verbs("jj git remote add o u"), ["jj git remote add"]);
+        // a word this does not know is never copied into the log
+        assert_eq!(verbs("jj --config-toml k=SECRET log"), ["jj other"]);
+        assert_eq!(verbs("jj file -r SECRET show x"), ["jj file other"]);
+        assert_eq!(verbs("gh api -X SECRET repos/o/r"), ["gh api other"]);
         for read in [
             "jj log -r @",
             "jj st",
