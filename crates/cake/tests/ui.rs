@@ -180,6 +180,16 @@ fn the_shop_window_reads_its_github_snapshot_file_never_the_network() {
         "the configured target o/r is not in the snapshot and still gets its link: {b}"
     );
     assert!(b.contains("GitHub data observed 2026-11-22."), "the snapshot's age is shown: {b}");
+    // each wip links to its diff in Changeling, in Changeling's own address shape
+    // (empathic/changeling docs/remote-relay.md: `<host>/gh/o/r/compare/base...head`, slashes kept)
+    assert!(
+        b.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/other/compare/main...wip/x\">o/other wip/x diff in Changeling</a>"),
+        "a snapshot repo's wip against its default branch: {b}"
+    );
+    assert!(
+        b.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/r/compare/wip/x\">o/r wip/x diff in Changeling</a>"),
+        "a target the snapshot does not list: base left out, so Changeling uses the default branch: {b}"
+    );
     assert!(b.contains(".chip a{color:inherit}"), "a link in a coloured chip takes the chip's text colour");
 }
 
@@ -207,6 +217,11 @@ fn the_target_page_has_its_sections_and_no_raw_json_dump() {
     assert!(!b.contains("<pre"), "no raw dump on the target page: {b}");
     // the stack heading names what it stands on, not the bare word "stack"
     assert!(b.contains("On main, starting with"), "{b}");
+    // the wip's diff against the plan's trunk, in Changeling
+    assert!(
+        b.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/r/compare/main...wip/x\">o/r wip/x diff in Changeling</a>"),
+        "{b}"
+    );
 }
 
 #[test]
