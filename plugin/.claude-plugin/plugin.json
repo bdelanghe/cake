@@ -1,0 +1,5 @@
+{
+  "name": "cake",
+  "description": "Log-only: records which git, gh and jj write verbs a session runs by hand (tool and verb, never arguments), so the places where cake is not yet the interface can be counted. It warns nobody and blocks nothing.",
+  "version": "0.1.0"
+}
