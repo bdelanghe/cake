@@ -42,7 +42,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
   pin <slice> / unpin <slice>   a pinned slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unpinned (cake.pins)
-  signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
+  signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the whole-plan dry run's); refused, nothing sent, unless both match and every slice can be served; then each slice in plan order by the same steps, stopping at the first that fails; the reply lists the links and what was not sent
+  signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: each slice's branch (new, unchanged, or force-pushed with a lease, judged from origin as last fetched) and the totals; nothing is closed or merged; a plan with a slice that cannot be served gets a `#` line and no order, and the exit is nonzero
   signed-orders --targets T [--repo o/r] [--slice ID]   print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
@@ -742,27 +743,52 @@ fn main() -> Result<()> {
             signed::serve_once(&me.to_string_lossy(), &chitin, &title, &targets, &state)?;
         }
         Some("signed-orders") => {
-            // the exact lines to queue for Bobby's signature (signed.rs): --targets <toml> [--repo o/r] [--slice S]
+            // the exact lines to queue for Bobby's signature (signed.rs): --targets <toml> [--repo o/r] [--slice S | --plan-order]
             let t = arg(&args, "--targets", "");
             if t.is_empty() {
-                bail!("usage: cake signed-orders --targets <toml> [--repo owner/name] [--slice ID]");
+                bail!(
+                    "usage: cake signed-orders --targets <toml> [--repo owner/name] [--slice ID | --plan-order]"
+                );
             }
             let targets: signed::Targets = toml::from_str(&std::fs::read_to_string(&t)?)?;
             let (repo, slice) = (arg(&args, "--repo", ""), arg(&args, "--slice", ""));
             let me = std::env::current_exe()?;
-            let (lines, all) = signed::orders(
-                &me.to_string_lossy(),
-                &targets,
-                Some(repo.as_str()).filter(|s| !s.is_empty()),
-                Some(slice.as_str()).filter(|s| !s.is_empty()),
-            )?;
+            // --plan-order: one order per target that covers its whole plan, after `#` lines
+            // listing what that one signature causes
+            let plan_order = args.iter().any(|a| a == "--plan-order");
+            if plan_order && !slice.is_empty() {
+                bail!(
+                    "signed-orders: --plan-order covers every slice of a plan; it does not take --slice"
+                );
+            }
+            let (lines, all) = if plan_order {
+                signed::plan_orders(
+                    &me.to_string_lossy(),
+                    &targets,
+                    Some(repo.as_str()).filter(|s| !s.is_empty()),
+                )?
+            } else {
+                signed::orders(
+                    &me.to_string_lossy(),
+                    &targets,
+                    Some(repo.as_str()).filter(|s| !s.is_empty()),
+                    Some(slice.as_str()).filter(|s| !s.is_empty()),
+                )?
+            };
             if as_json {
+                // with --plan-order the `#` lines are also the list of what a signature causes
+                let comments = if plan_order { "comments" } else { "refused" };
                 show(json!({"orders": lines.iter().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(),
-                            "refused": lines.iter().filter(|l| l.starts_with('#')).collect::<Vec<_>>(), "all": all}));
+                            comments: lines.iter().filter(|l| l.starts_with('#')).collect::<Vec<_>>(), "all": all}));
             } else {
                 for l in &lines {
                     println!("{l}");
                 }
+            }
+            if !all && plan_order {
+                bail!(
+                    "a plan cannot be served whole (its `#` line says why); queue only the lines without `#`"
+                );
             }
             if !all {
                 bail!("some slices cannot be served (the `#` lines say why); queue only the lines without `#`");

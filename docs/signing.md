@@ -41,3 +41,34 @@ The sha256 is the one that `cake serve pr --only <slice> --dry-run` printed, for
 4. replies to bobby with the PR link, acks the message, and records its id, so a message is never acted on twice.
 Any other text, sender or repo is answered (or, from anyone but bobby, only acked) and nothing is sent.
 The fleet only queues the request (`chitin say --as bobby --queue cake-serve "cake serve …"`). His approval on /approve is the "y".
+
+## One signature for a whole plan
+A plan of thirteen slices would need thirteen signatures. One order can cover the plan instead. Its text is exactly
+`cake serve <owner/repo> all <N> slices plan <sha256>`, where `<N>` is the plan's slice count (decimal, at least 1, no leading zero)
+and `<sha256>` is the one `cake serve pr --dry-run` prints with no `--only`: the hash over every request the whole plan would send.
+`cake signed-orders --targets T --plan-order` prints that line for each target. Above it are `#` lines, which are never an order:
+one per slice with its branch and whether pushing it is new, unchanged or a force-push with a lease, then the totals.
+
+What a plan-wide signature authorises, and nothing more:
+- **Which repo:** the one repo named in the order, and only if it is in the targets file. Branches go to `origin` of that target's clone.
+- **Which plan:** the one whose whole-plan hash is `<sha256>`, recomputed by signed-serve before anything is sent.
+- **How many branches:** exactly `<N>`, one per slice, each named `pr/*`, `stack/*` or `cake/*`. signed-serve counts the plan's slices
+  itself; a different count is refused. A plan with any slice that cannot be served alone gets no plan order, and one is refused.
+- **Force-pushes:** each branch is baked from the pinned wip and pushed with `--force-with-lease`. A branch already on origin with
+  another commit is replaced. The lease is the value read from origin just before that push, so it guards against a push racing
+  this one, not against replacing what was there. `signed-orders --plan-order` says which branches that is, as of the clone's last fetch.
+- **Pull requests:** one opened or updated per slice, by the same request the per-slice order sends. Nothing is closed, merged,
+  deleted or retargeted beyond what a per-slice order already does. The plan's stack requests are in the hash but are not sent,
+  as with per-slice orders.
+- **What voids it:** a change to the plan, a wip that moved in the targets file, or a change on GitHub that alters any request
+  (a pull request opened, closed or edited) changes the hash; the order is then refused with both hashes and nothing is sent.
+
+Carrying it out: the count and the whole-plan hash are checked first. Then each slice, in plan order, goes through the per-slice
+steps above with its own freshly computed hash. The first slice that fails stops the rest. The reply names every slice served, with
+its link, the slice that failed and why, and the slices not sent. Who may order is unchanged: the `senders` list covers both forms.
+
+A per-slice order and a plan order for the same plan may both be queued. Each message is still answered once. Whichever is carried
+out second is checked against GitHub as it then is. Serving a slice opens its pull request, which changes that slice's requests and
+so both its own hash and the whole plan's: the second order no longer matches and is refused with both hashes, nothing sent. So a
+per-slice order carried out first voids a queued plan order for the same plan, and the other way round. Only when the first sent
+nothing (it was refused, or failed before a pull request was opened) is the second carried out as signed.
