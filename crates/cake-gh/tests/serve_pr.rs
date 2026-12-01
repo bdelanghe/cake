@@ -90,7 +90,7 @@ fn running_the_plan_against_fakehub_gives_stack_4_of_prs_1_2_3() {
         4,
         "a stack is numbered from the issue and PR sequence"
     );
-    assert_eq!(fake.stacks()[0].pull_requests, [1, 2, 3]);
+    assert_eq!(fake.stacks()[0].changes, [1, 2, 3]);
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn fakehub_refuses_what_github_refuses_and_names_unknown_routes() {
         )
         .unwrap();
     assert_eq!(st, 200);
-    assert_eq!(f.stacks()[0].pull_requests, [a, b, d]);
+    assert_eq!(f.stacks()[0].changes, [a, b, d]);
     let (st, _) = f
         .handle("POST", "/repos/o/r/stacks/4/unstack", json!(null))
         .unwrap();

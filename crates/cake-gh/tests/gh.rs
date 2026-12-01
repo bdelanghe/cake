@@ -1,12 +1,12 @@
-//! `--github api`: real GitHub over HTTPS, from Rust, no `gh` process. These run against a local
-//! loopback server that answers as the GitHub API does; nothing reaches GitHub.
+//! The GitHub-shaped client: unauthenticated requests to a proxy (here a loopback server that
+//! answers as the GitHub API does); nothing reaches GitHub and cake sends no credential.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 use cake_gh::Request;
-use cake_gh::client::{send_with_token, token_from};
+use cake_gh::client::{graphql_url, root_for, send_to};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -101,10 +101,23 @@ fn req(method: &str, path: &str, body: Value) -> Request {
     }
 }
 
-const TOKEN: &str = "ghp_secret_token_value";
+/// Nothing credential-like leaves cake: no `Authorization`, no token-ish header.
+fn assert_unauthenticated(s: &Seen) {
+    for (k, _) in &s.headers {
+        let k = k.to_ascii_lowercase();
+        assert!(
+            !(k == "authorization" || k == "proxy-authorization" || k.contains("token") || k.contains("api-key") || k == "cookie"),
+            "a credential-like header left cake: {k}"
+        );
+    }
+}
+
+fn send(url: &str, r: &Request) -> anyhow::Result<(u16, Value)> {
+    send_to(url, r)
+}
 
 #[test]
-fn a_rest_post_carries_its_json_body_the_token_and_the_api_headers_and_a_201_is_returned() {
+fn a_rest_post_carries_its_json_body_and_the_api_headers_and_no_credential() {
     let (url, log) = server(|_| {
         (
             "201 Created",
@@ -112,39 +125,38 @@ fn a_rest_post_carries_its_json_body_the_token_and_the_api_headers_and_a_201_is_
             r#"{"number":7}"#.into(),
         )
     });
-    let (st, v) = send_with_token(
+    let (st, v) = send(
         &url,
-        TOKEN,
         &req("POST", "/repos/o/r/pulls", json!({"head": "h", "base": "main"})),
     )
     .unwrap();
     assert_eq!((st, &v["number"]), (201, &json!(7)));
     let s = log.lock().unwrap()[0].clone();
     assert_eq!((s.method.as_str(), s.path.as_str()), ("POST", "/repos/o/r/pulls"));
-    assert_eq!(s.header("authorization"), Some(&*format!("Bearer {TOKEN}")));
     assert_eq!(s.header("accept"), Some("application/vnd.github+json"));
     assert_eq!(s.header("x-github-api-version"), Some("2022-11-28"));
     assert_eq!(s.header("content-type"), Some("application/json"));
     assert_eq!(serde_json::from_str::<Value>(&s.body).unwrap()["head"], "h");
+    assert_unauthenticated(&s);
 }
 
 #[test]
 fn a_get_has_no_body_and_keeps_its_query_and_graphql_posts_to_the_graphql_root() {
     let (url, log) = server(|_| ("200 OK", vec![], r#"{"data":{}}"#.into()));
-    send_with_token(&url, TOKEN, &req("GET", "/repos/o/r/stacks?pull_request=1", Value::Null))
-        .unwrap();
-    send_with_token(&url, TOKEN, &req("POST", "/graphql", json!({"query": "q"}))).unwrap();
+    send(&url, &req("GET", "/repos/o/r/stacks?pull_request=1", Value::Null)).unwrap();
+    send(&url, &req("POST", "/graphql", json!({"query": "q"}))).unwrap();
     let l = log.lock().unwrap();
     assert_eq!(l[0].path, "/repos/o/r/stacks?pull_request=1");
     assert!(l[0].body.is_empty() && l[0].header("content-type").is_none());
     assert_eq!((l[1].method.as_str(), l[1].path.as_str()), ("POST", "/graphql"));
     assert_eq!(l[1].body, r#"{"query":"q"}"#);
+    l.iter().for_each(assert_unauthenticated);
 }
 
 #[test]
 fn a_204_with_no_body_is_null() {
     let (url, _) = server(|_| ("204 No Content", vec![], String::new()));
-    let (st, v) = send_with_token(&url, TOKEN, &req("DELETE", "/repos/o/r/x", Value::Null)).unwrap();
+    let (st, v) = send(&url, &req("DELETE", "/repos/o/r/x", Value::Null)).unwrap();
     assert_eq!((st, v), (204, Value::Null));
 }
 
@@ -161,13 +173,9 @@ fn a_404_and_a_422_are_answers_with_their_bodies_not_errors() {
             )
         }
     });
-    let (st, v) =
-        send_with_token(&url, TOKEN, &req("GET", "/repos/o/r/branches/missing", Value::Null))
-            .unwrap();
+    let (st, v) = send(&url, &req("GET", "/repos/o/r/branches/missing", Value::Null)).unwrap();
     assert_eq!((st, v["message"].as_str()), (404, Some("Branch not found")));
-    let (st, v) =
-        send_with_token(&url, TOKEN, &req("POST", "/repos/o/r/pulls", json!({"head": "x"})))
-            .unwrap();
+    let (st, v) = send(&url, &req("POST", "/repos/o/r/pulls", json!({"head": "x"}))).unwrap();
     assert_eq!((st, v["message"].as_str()), (422, Some("Validation Failed")));
     assert_eq!(v["errors"][0]["field"], "head");
 }
@@ -175,7 +183,7 @@ fn a_404_and_a_422_are_answers_with_their_bodies_not_errors() {
 #[test]
 fn a_non_json_body_is_null_with_its_status() {
     let (url, _) = server(|_| ("502 Bad Gateway", vec![], "<html>bad</html>".into()));
-    let (st, v) = send_with_token(&url, TOKEN, &req("GET", "/user", Value::Null)).unwrap();
+    let (st, v) = send(&url, &req("GET", "/user", Value::Null)).unwrap();
     assert_eq!((st, v), (502, Value::Null));
 }
 
@@ -188,7 +196,7 @@ fn a_redirect_is_followed() {
             ("200 OK", vec![], r#"{"ok":true}"#.into())
         }
     });
-    let (st, v) = send_with_token(&url, TOKEN, &req("GET", "/old", Value::Null)).unwrap();
+    let (st, v) = send(&url, &req("GET", "/old", Value::Null)).unwrap();
     assert_eq!((st, &v["ok"]), (200, &json!(true)));
     assert_eq!(log.lock().unwrap().len(), 2);
 }
@@ -196,7 +204,7 @@ fn a_redirect_is_followed() {
 #[test]
 fn callers_page_by_hand_so_page_parameters_pass_through_untouched() {
     let (url, log) = server(|_| ("200 OK", vec![], "[]".into()));
-    send_with_token(&url, TOKEN, &req("GET", "/repos/o/r/pulls?state=open&per_page=100&page=2", Value::Null))
+    send(&url, &req("GET", "/repos/o/r/pulls?state=open&per_page=100&page=2", Value::Null))
         .unwrap();
     assert_eq!(
         log.lock().unwrap()[0].path,
@@ -205,26 +213,46 @@ fn callers_page_by_hand_so_page_parameters_pass_through_untouched() {
 }
 
 #[test]
-fn a_transport_error_never_contains_the_token() {
-    // nothing listens on this port: the connect fails
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    drop(l);
-    let e = send_with_token(&url, TOKEN, &req("GET", &format!("/x/{TOKEN}"), Value::Null))
-        .unwrap_err();
-    let msg = format!("{e:?} {e}");
-    assert!(!msg.contains(TOKEN), "{msg}");
-    assert!(msg.contains("***"), "{msg}");
-}
-
-#[test]
-fn the_token_is_gh_token_then_github_token_from_the_environment_only() {
+fn the_proxy_is_the_flag_then_the_environment_and_there_is_no_default() {
     let env = |pairs: &'static [(&'static str, &'static str)]| {
         move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
     };
-    assert_eq!(token_from(env(&[("GH_TOKEN", "a"), ("GITHUB_TOKEN", "b")])).unwrap(), "a");
-    assert_eq!(token_from(env(&[("GITHUB_TOKEN", "b")])).unwrap(), "b");
-    assert_eq!(token_from(env(&[("GH_TOKEN", "  "), ("GITHUB_TOKEN", "b")])).unwrap(), "b");
-    let e = token_from(env(&[])).unwrap_err().to_string();
-    assert!(e.contains("GH_TOKEN") && e.contains("GITHUB_TOKEN"), "{e}");
+    // a URL spelling is used as given (trailing slash trimmed)
+    assert_eq!(root_for("http://127.0.0.1:9/", None, env(&[])).unwrap(), "http://127.0.0.1:9");
+    assert_eq!(root_for("https://proxy.example/api/v3", None, env(&[])).unwrap(), "https://proxy.example/api/v3");
+    // api / gh / nothing: the flag, then CAKE_GITHUB_API
+    let pairs = &[("CAKE_GITHUB_API", "https://env.example")];
+    assert_eq!(root_for("api", Some("https://flag.example"), env(pairs)).unwrap(), "https://flag.example");
+    assert_eq!(root_for("gh", None, env(pairs)).unwrap(), "https://env.example");
+    assert_eq!(root_for("", None, env(pairs)).unwrap(), "https://env.example");
+    // neither: an error naming the variable, never github.com
+    let e = root_for("api", None, env(&[])).unwrap_err().to_string();
+    assert!(e.contains("CAKE_GITHUB_API") && !e.contains("api.github.com"), "{e}");
+    // plain http is for loopback only
+    for bad in ["http://example.com:80", "ftp://127.0.0.1:1", "http://10.0.0.1:80"] {
+        assert!(root_for(bad, None, env(&[])).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn an_enterprise_root_keeps_rest_under_api_v3_and_graphql_at_api_graphql() {
+    assert_eq!(graphql_url("https://ghe.example/api/v3"), "https://ghe.example/api/graphql");
+    assert_eq!(graphql_url("https://ghe.example/api/v3/"), "https://ghe.example/api/graphql");
+    assert_eq!(graphql_url("https://proxy.example"), "https://proxy.example/graphql");
+    // REST joins under the root: /api/v3 stays in front of the path
+    let (url, log) = server(|_| ("200 OK", vec![], "{}".into()));
+    send(&format!("{url}/api/v3"), &req("GET", "/repos/o/r", Value::Null)).unwrap();
+    send(&format!("{url}/api/v3"), &req("POST", "/graphql", json!({}))).unwrap();
+    let l = log.lock().unwrap();
+    assert_eq!(l[0].path, "/api/v3/repos/o/r");
+    assert_eq!(l[1].path, "/api/graphql");
+}
+
+#[test]
+fn a_transport_error_names_the_request_and_nothing_else() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    drop(l);
+    let e = send(&url, &req("GET", "/x", Value::Null)).unwrap_err().to_string();
+    assert!(e.starts_with("GET /x:"), "{e}");
 }

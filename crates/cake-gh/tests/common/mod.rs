@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use cake_gh::FromGithub as _;
 use cake_gh::{Pr, Request};
 use serde_json::{Value, json};
 

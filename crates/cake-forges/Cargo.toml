@@ -1,0 +1,11 @@
+[package]
+name = "cake-forges"
+description = "Which forge cake talks to: the one place that names them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cake-forge = { path = "../cake-forge" }
+cake-gh = { path = "../cake-gh" }

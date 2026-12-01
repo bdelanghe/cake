@@ -61,7 +61,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, ignores the plan
   plan    draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
-  serve pr --github-repo o/r --dry-run | --github api | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; api sends to GitHub over HTTPS, no gh process (token from GH_TOKEN, then GITHUB_TOKEN in the environment only; never read from disk, never printed; gh is the older spelling of api); push the slice branches first
+  serve pr --github-repo o/r --dry-run | --github api | --github http://127.0.0.1:PORT   one change request per slice, one native stack per chain where the forge has them; push the slice branches first
+  forges   cake holds no credential and never authenticates: it sends unauthenticated requests, in the forge's own API shape, to a proxy that holds the credential. --github api (gh is the older spelling) reaches the proxy at --github-api URL or $CAKE_GITHUB_API (an https:// URL, or http:// on loopback); with neither it fails naming the variable (there is no default that reaches the forge directly). --github https://HOST or http://127.0.0.1:PORT names the proxy directly. --forge github (or $CAKE_FORGE) picks the forge; no gh process is run
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
   serve pr ... --only SLICE   serve just that slice of the whole plan (repeatable); it keeps its n/m place
   serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R] [--bodies]   onto what is already open: keep each slice's open PR (PATCH what differs), name every difference; --remote compares each slice's tree with R/<branch>; titles and bodies are derived from the commits and the cut
@@ -126,9 +127,9 @@ fn derived_wants(
     cut: &Cut,
     iced: &lock::Lock,
     pins: &cake_core::pins::Pins,
-) -> Result<cake_gh::Wants> {
+) -> Result<cake_forge::Wants> {
     use cake_core::derive;
-    let mut ws = cake_gh::wants(cut)?;
+    let mut ws = cake_forge::wants(cut)?;
     let steps: Vec<(String, String)> = iced
         .steps
         .iter()
@@ -161,7 +162,7 @@ fn derived_wants(
         // in the body
         let lead = match &s.outcome {
             Some(o) => {
-                w.title = cake_gh::reader_title(w.n, w.m, o);
+                w.title = cake_forge::reader_title(w.n, w.m, o);
                 format!("`{subject}`\n\n")
             }
             None => {
@@ -283,13 +284,13 @@ fn restack_after(
     repo: &std::path::Path,
     args: &[String],
     trunk: &str,
-    open: &[cake_gh::Pr],
-    steps: &[cake_gh::land::Step],
+    open: &[cake_forge::ChangeRequest],
+    steps: &[cake_forge::Step],
     landed_to: Option<u64>,
 ) -> Result<usize> {
     use cake_core::tree::{reparent_onto, rev};
     let remote = arg(args, "--remote", "origin");
-    let above: Vec<&cake_gh::Pr> = steps
+    let above: Vec<&cake_forge::ChangeRequest> = steps
         .iter()
         .skip_while(|s| s.pr != landed_to)
         .skip(1)
@@ -361,63 +362,46 @@ fn pins_now(args: &[String]) -> Result<cake_core::pins::Pins> {
 fn heads_of(cut: &Cut) -> Vec<String> {
     cut.slices
         .iter()
-        .map(|s| cake_gh::head_of(cut, &s.id))
+        .map(|s| cake_forge::head_of(cut, &s.id))
         .collect()
 }
 
-/// One GET through `--github` (api, or a fakehub): the JSON body of a 2xx.
-fn gh_get(url: &str, path: &str) -> Result<serde_json::Value> {
-    let (st, v) = cake_gh::client::send(
-        url,
-        &cake_gh::Request {
-            method: "GET".into(),
-            path: path.into(),
-            body: serde_json::Value::Null,
-            slice: None,
-        },
-    )?;
-    if st >= 300 {
-        bail!("GET {path} -> {st}: {v}");
-    }
-    Ok(v)
+/// The forge a verb talks to: `--forge` (default: the one the remote's host names, else github)
+/// reached as `--github` says (`default_spec` when absent), with `--github-api` naming the proxy.
+/// cake holds no credential: the proxy does.
+fn forge_of(args: &[String], default_spec: &str) -> Result<Box<dyn cake_forge::Forge>> {
+    let flag = |name: &str| args.iter().any(|a| a == name).then(|| arg(args, name, ""));
+    cake_forges::select(
+        flag("--forge").as_deref(),
+        &arg(args, "--github", default_spec),
+        flag("--github-api").as_deref(),
+    )
 }
 
-/// What is open on GitHub: recorded replies (`--open`: GET .../pulls?state=open, `--stacks`: GET
-/// .../stacks) or, without them, read through `--github` (api, or a fakehub) for the branches
-/// `heads`. `None` when neither is given.
-fn github_state(
+/// What is open: recorded replies (`--open`: the open change requests, `--stacks`: the stacks) or,
+/// without them, read through the forge (`url`: `--github`) for the branches `heads`. `None` when
+/// neither is given.
+fn open_state(
     args: &[String],
+    forge: &dyn cake_forge::Forge,
     url: &str,
-    gh_repo: &str,
+    repo_name: &str,
     heads: &[String],
-) -> Result<Option<(Vec<cake_gh::Pr>, Vec<cake_gh::Stack>)>> {
+) -> Result<Option<cake_forge::Snapshot>> {
     let read_json = |flag: &str| -> Result<Option<serde_json::Value>> {
         match arg(args, flag, "").as_str() {
             "" => Ok(None),
             f => Ok(Some(serde_json::from_str(&std::fs::read_to_string(f)?)?)),
         }
     };
-    // read from GitHub (gh) or a fakehub (cake_gh::read::fetch)
-    let (open, stacks) = match read_json("--open")? {
-        Some(v) => (
-            v,
-            read_json("--stacks")?.unwrap_or_else(|| serde_json::json!([])),
-        ),
-        None if !url.is_empty() => {
-            let (o, s) = cake_gh::read::fetch(&mut |p| gh_get(url, p), gh_repo, heads)?;
-            (serde_json::Value::Array(o), serde_json::Value::Array(s))
-        }
-        None => return Ok(None),
-    };
-    let open = cake_gh::flatten(&open)
-        .into_iter()
-        .map(cake_gh::Pr::from_github)
-        .collect::<Result<Vec<_>>>()?;
-    let stacks = cake_gh::flatten(&stacks)
-        .into_iter()
-        .map(cake_gh::Stack::from_github)
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some((open, stacks)))
+    match read_json("--open")? {
+        Some(v) => Ok(Some(forge.parse(&cake_forge::Records {
+            changes: vec![v],
+            stacks: vec![read_json("--stacks")?.unwrap_or_else(|| serde_json::json!([]))],
+        })?)),
+        None if !url.is_empty() => Ok(Some(forge.read(repo_name, heads)?.0)),
+        None => Ok(None),
+    }
 }
 
 fn main() -> Result<()> {
@@ -510,15 +494,21 @@ fn main() -> Result<()> {
                 }
                 // --github-repo with --open (or --github): the served PRs must be what the plan and
                 // the repo derive (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
-                let gh_repo = arg(&args, "--github-repo", "");
+                let repo_name = arg(&args, "--github-repo", "");
                 let url = arg(&args, "--github", "");
-                if !gh_repo.is_empty()
-                    && let Some((open, stacks)) =
-                        github_state(&args, &url, &gh_repo, &heads_of(&cut))?
+                let forge = forge_of(&args, "")?;
+                if !repo_name.is_empty()
+                    && let Some(snap) =
+                        open_state(&args, &*forge, &url, &repo_name, &heads_of(&cut))?
                 {
                     let ws = derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?)?;
-                    let drift =
-                        cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?.differences;
+                    let drift = cake_forge::plan_update(
+                        &ws,
+                        &snap.changes,
+                        &snap.stacks,
+                        forge.capabilities(),
+                    )?
+                    .1;
                     if !drift.is_empty() {
                         if as_json {
                             show(json!({"iced": true, "drift": drift, "written": false}));
@@ -795,18 +785,15 @@ fn main() -> Result<()> {
             // `GET …/pulls?state=open` / `…/stacks` arrays `ice --check --open` and
             // `serve pr --update --open` read. --out FILE (else stdout); --stacks FILE
             let cut = load()?;
-            let gh_repo = arg(&args, "--github-repo", "");
-            if gh_repo.is_empty() {
+            let repo_name = arg(&args, "--github-repo", "");
+            if repo_name.is_empty() {
                 bail!(
                     "usage: cake fetch --github-repo owner/name [--github api|http://127.0.0.1:PORT] [--out pulls.json] [--stacks stacks.json]"
                 );
             }
-            let url = arg(&args, "--github", "api");
-            let (open, stacks) = cake_gh::read::fetch(
-                &mut |p| gh_get(&url, p),
-                &gh_repo,
-                &heads_of(&cut),
-            )?;
+            let forge = forge_of(&args, "api")?;
+            let (_, records) = forge.read(&repo_name, &heads_of(&cut))?;
+            let (open, stacks) = (records.changes, records.stacks);
             // atomic: a reader (serve --update, ice --check) sees the old file or the new, never half
             let write = |path: &str, v: &[serde_json::Value]| -> Result<()> {
                 let tmp = format!("{path}.tmp{}", std::process::id());
@@ -836,26 +823,25 @@ fn main() -> Result<()> {
             // per slice: its open PR's state, draft, mergeability, checks (required or not) and
             // review decision, read through cake-gh
             let cut = load()?;
-            let gh_repo = arg(&args, "--github-repo", "");
-            if gh_repo.is_empty() {
+            let repo_name = arg(&args, "--github-repo", "");
+            if repo_name.is_empty() {
                 bail!(
                     "usage: cake status --github-repo owner/name [--github api|http://127.0.0.1:PORT] [--json]"
                 );
             }
-            let url = arg(&args, "--github", "api");
+            let forge = forge_of(&args, "api")?;
             let slices: Vec<(String, String)> = cut
                 .slices
                 .iter()
-                .map(|s| (s.id.clone(), cake_gh::head_of(&cut, &s.id)))
+                .map(|s| (s.id.clone(), cake_forge::head_of(&cut, &s.id)))
                 .collect();
             let heads: Vec<String> = slices.iter().map(|(_, h)| h.clone()).collect();
-            let get = &mut |p: &str| gh_get(&url, p);
-            let (open, _) = cake_gh::read::fetch(get, &gh_repo, &heads)?;
-            let rows = cake_gh::read::status(get, &gh_repo, &slices, &open)?;
+            let (snap, _) = forge.read(&repo_name, &heads)?;
+            let rows = forge.status(&repo_name, &slices, &snap.changes)?;
             if as_json {
                 show(json!({"slices": rows}));
             } else {
-                print!("{}", cake_gh::read::render(&rows));
+                print!("{}", cake_forge::render(&rows));
             }
         }
         Some("serve") if args.get(1).map(String::as_str) == Some("ui") => {
@@ -914,17 +900,19 @@ fn main() -> Result<()> {
             // a bors-style queue (cake-gh land.rs): the longest ready run from the bottom of the
             // first chain lands with ONE squash merge-async on its top PR. Dry run unless --apply.
             let cut = load()?;
-            let gh_repo = arg(&args, "--github-repo", "");
+            let repo_name = arg(&args, "--github-repo", "");
             let url = arg(&args, "--github", "");
-            if gh_repo.is_empty() || url.is_empty() {
+            if repo_name.is_empty() || url.is_empty() {
                 bail!(
                     "usage: cake land --github-repo owner/name --github api|http://127.0.0.1:PORT [--apply]"
                 );
             }
-            let ws = cake_gh::wants(&cut)?;
-            let Some((open, _)) = github_state(&args, &url, &gh_repo, &heads_of(&cut))? else {
-                bail!("cake land reads GitHub through --github");
+            let ws = cake_forge::wants(&cut)?;
+            let forge = forge_of(&args, "")?;
+            let Some(snap) = open_state(&args, &*forge, &url, &repo_name, &heads_of(&cut))? else {
+                bail!("cake land reads {} through --github", forge.name());
             };
+            let open = snap.changes;
             let pins = pins_now(&args)?;
             let trunk = cut
                 .meta
@@ -932,21 +920,6 @@ fn main() -> Result<()> {
                 .clone()
                 .or_else(|| cut.meta.base.clone())
                 .unwrap_or_else(|| "main".into());
-            let get = |path: String| -> Result<serde_json::Value> {
-                let (st, v) = cake_gh::client::send(
-                    &url,
-                    &cake_gh::Request {
-                        method: "GET".into(),
-                        path: path.clone(),
-                        body: serde_json::Value::Null,
-                        slice: None,
-                    },
-                )?;
-                if st >= 300 {
-                    bail!("GET {path} -> {st}: {v}");
-                }
-                Ok(v)
-            };
             // --approval <id>: a signed approval naming this plan's sha256. With --accept-failed
             // ci-definition (accept.rs) it is Bobby's only; alone, it is the approval a landing
             // that touches an approvers.rs class needs, from a signer the policy allows
@@ -989,7 +962,7 @@ fn main() -> Result<()> {
                             "--dry-run",
                             "--json",
                             "--github-repo",
-                            &gh_repo,
+                            &repo_name,
                         ])
                         .args([
                             "--repo",
@@ -1024,7 +997,7 @@ fn main() -> Result<()> {
             };
             let accepting = approved.clone().filter(|_| !accept_name.is_empty());
             let accept_check = accepting.as_ref().map(|_| accept::ACCEPTABLE);
-            let mut runs_of: std::collections::BTreeMap<String, Vec<cake_gh::land::Run>> =
+            let mut runs_of: std::collections::BTreeMap<String, Vec<cake_forge::CheckRun>> =
                 Default::default();
             // --landed SLICE (repeatable): this run already merged it (one PR at a time, below)
             let landed: Vec<String> = args
@@ -1032,16 +1005,15 @@ fn main() -> Result<()> {
                 .filter(|w| w[0] == "--landed")
                 .map(|w| w[1].clone())
                 .collect();
-            let landing = cake_gh::land::plan_land_after(
+            let landing = cake_forge::plan_land_after(
                 &ws,
-                &gh_repo,
                 &open,
                 &trunk,
                 &|s| pins.get(s).is_some(),
                 &mut |sha| {
-                    let v = get(format!("/repos/{gh_repo}/commits/{sha}/check-runs"))?;
-                    runs_of.insert(sha.to_string(), cake_gh::land::runs(&v)?);
-                    cake_gh::land::Checks::from_github_accepting(&v, accept_check)
+                    let (runs, verdict) = forge.checks(&repo_name, sha, accept_check)?;
+                    runs_of.insert(sha.to_string(), runs);
+                    Ok(verdict)
                 },
                 &landed,
             )?;
@@ -1049,14 +1021,9 @@ fn main() -> Result<()> {
             // the record of a landing past a failed check: printed, logged, commented, in the commit
             // the record of this merge call: one audit line (always), printed and commented on the
             // PR when it lands past a failed check
-            let mut record = match &landing.request {
-                Some(req) => {
-                    let top: u64 = req
-                        .path
-                        .rsplit('/')
-                        .nth(1)
-                        .and_then(|n| n.parse().ok())
-                        .unwrap_or(0);
+            let mut record = match &landing.merge {
+                Some(merge) => {
+                    let top: u64 = merge.number;
                     // the slices this request lands: the ready run up to the PR it merges
                     let upto = landing
                         .steps
@@ -1084,12 +1051,10 @@ fn main() -> Result<()> {
                             }
                         })
                         .collect();
-                    let stack = get(format!("/repos/{gh_repo}/pulls/{top}"))
-                        .ok()
-                        .and_then(|v| v["stack"]["number"].as_u64());
+                    let stack = forge.stack_of(&repo_name, top).ok().flatten();
                     Some(accept::Record {
                         at: format!("unix:{ts}"),
-                        repo: gh_repo.clone(),
+                        repo: repo_name.clone(),
                         stack,
                         merge_index: landed.len() + 1,
                         status: None,
@@ -1111,27 +1076,18 @@ fn main() -> Result<()> {
             // approvers.rs: what the run touches (trunk merge base to the top head, read from the
             // local --repo) and whether --approval's signer may land it; unreadable = refused
             let mut class_refusal: Option<String> = None;
-            if let (true, Some(req), Some(r)) = (
-                policy.covers(&gh_repo),
-                landing.request.as_ref(),
+            if let (true, Some(merge), Some(r)) = (
+                policy.covers(&repo_name),
+                landing.merge.as_ref(),
                 record.as_mut(),
             ) {
-                let head = req.body["sha"].as_str().unwrap_or("").to_string();
+                let head = merge.head_sha.clone();
                 let classified = (|| -> Result<Vec<approvers::Hit>> {
-                    let cmp = get(format!("/repos/{gh_repo}/compare/{trunk}...{head}"))?;
-                    let base = cmp["merge_base_commit"]["sha"]
-                        .as_str()
-                        .ok_or_else(|| anyhow::anyhow!("compare {trunk}...{head}: no merge base"))?
-                        .to_string();
-                    let evals = get(format!(
-                        "/repos/{gh_repo}/commits/{head}/check-runs?check_name=eval"
-                    ))?;
-                    let eval_green_at = evals["check_runs"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|c| c["conclusion"] == "success")
-                        .filter_map(|c| c["completed_at"].as_str().and_then(approvers::unix))
+                    let base = forge.merge_base(&repo_name, &trunk, &head)?;
+                    let eval_green_at = forge
+                        .green_check_times(&repo_name, &head, "eval")?
+                        .iter()
+                        .filter_map(|t| approvers::unix(t))
                         .max();
                     let cs = approvers::changes(&repo, &base, &head)?;
                     Ok(approvers::classify_all(
@@ -1175,18 +1131,18 @@ fn main() -> Result<()> {
                     }
                 }
                 if let Some(why) = &class_refusal {
-                    eprintln!("{} #{}: {why}", gh_repo, r.landing_pr.unwrap_or(0));
+                    eprintln!("{} #{}: {why}", repo_name, r.landing_pr.unwrap_or(0));
                     for h in &r.classes {
                         eprintln!("  {} {}: {}", h.class.name(), h.path, h.why);
                     }
                 }
             }
             let mut landing = landing;
-            if let (Some(m), Some(req)) = (
+            if let (Some(m), Some(merge)) = (
                 record.as_ref().and_then(|r| r.commit_message()),
-                landing.request.as_mut(),
+                landing.merge.as_mut(),
             ) {
-                req.body["commit_message"] = json!(m);
+                merge.commit_message = Some(m);
             }
             if let Some(r) = &record
                 && !as_json
@@ -1195,6 +1151,7 @@ fn main() -> Result<()> {
                 println!("{}", r.markdown());
             }
             let mut result = serde_json::Value::Null;
+            let mut summary = String::new();
             let state_dir = PathBuf::from(arg(
                 &args,
                 "--state",
@@ -1207,7 +1164,7 @@ fn main() -> Result<()> {
             // (deterministic) slice commits; Bobby's standing ruling for that repo lets a landing
             // whose every check is green pass the rules for that alone
             let ruling_id = arg(&args, "--signatures-ruling", "");
-            if let (false, Some(req)) = (ruling_id.is_empty(), landing.request.as_mut()) {
+            if let (false, Some(merge)) = (ruling_id.is_empty(), landing.merge.as_mut()) {
                 // a ruling names the one repo it covers (bdelanghe/home: c36f10d5; bdelanghe/cake:
                 // 774b3a0e); it covers no other
                 // with --accept-failed too: the approval covers a failed check, the ruling the
@@ -1221,18 +1178,18 @@ fn main() -> Result<()> {
                     });
                 let ru = approval(&chitin, &chitin_state, &ruling_id, &[approvers::BOBBY])?;
                 if !(ru.text.contains("bypass_rules")
-                    && ru.text.contains(&format!("on {gh_repo}"))
+                    && ru.text.contains(&format!("on {repo_name}"))
                     && ru.text.contains("required-signed-commits"))
                 {
                     bail!(
-                        "{} is not the signed-commits ruling for {gh_repo}; its text: {:?}",
+                        "{} is not the signed-commits ruling for {repo_name}; its text: {:?}",
                         ru.msg_id,
                         ru.text
                     );
                 }
                 // every check of every slice this request lands is green: Checks::Green, nothing
                 // accepted (land.rs already refuses anything else as not ready)
-                req.body["bypass_rules"] = json!(true);
+                merge.bypass_rules = true;
                 if let Some(r) = record.as_mut() {
                     r.signatures_ruling = Some(ru);
                     r.reason = Some("bypass_rules for unsigned PR commits only (required_signatures); every check green; the squash on main is GitHub-signed".into());
@@ -1240,16 +1197,16 @@ fn main() -> Result<()> {
             }
             // empathic/*: cake merges nothing there but on Bobby's signed word naming exactly this
             // merge (`<repo>#<n>` and the head sha it lands), checked like --approval
-            if let (true, Some(req), true) =
-                (apply, &landing.request, gh_repo.starts_with("empathic/"))
+            if let (true, Some(merge), true) =
+                (apply, &landing.merge, repo_name.starts_with("empathic/"))
             {
                 let id = arg(&args, "--merge-approval", "");
-                let n = req.path.rsplit('/').nth(1).unwrap_or("");
-                let head = req.body["sha"].as_str().unwrap_or("");
-                let want = format!("{gh_repo}#{n}");
+                let n = merge.number.to_string();
+                let head = merge.head_sha.as_str();
+                let want = format!("{repo_name}#{n}");
                 if id.is_empty() {
                     bail!(
-                        "{gh_repo}: cake lands nothing here without Bobby's signed approval naming `{want}` and head {}: --merge-approval <chitin msg id>; nothing was sent",
+                        "{repo_name}: cake lands nothing here without Bobby's signed approval naming `{want}` and head {}: --merge-approval <chitin msg id>; nothing was sent",
                         &head[..12.min(head.len())]
                     );
                 }
@@ -1280,22 +1237,11 @@ fn main() -> Result<()> {
                 accept::append_audit(&state_dir, r)?;
                 bail!("{why}; nothing was sent");
             }
-            if let (true, Some(req)) = (apply, &landing.request) {
-                let (st, v) = cake_gh::client::send(&url, req)?;
-                if st >= 300 {
-                    result = json!({ "status": "refused", "reason": v, "http": st });
-                } else {
-                    // the merge happens in the background: ask until it is merged or failed
-                    let uuid = v["details"]["uuid"].as_str().unwrap_or("").to_string();
-                    for _ in 0..30 {
-                        let r = get(format!("{}/{uuid}", req.path))?;
-                        if r["status"] != "pending" {
-                            result = r;
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_secs(4));
-                    }
-                }
+            if let (true, Some(merge)) = (apply, &landing.merge) {
+                // the forge lands it and waits for the outcome
+                let outcome = forge.merge(&repo_name, merge)?;
+                summary = outcome.summary.clone();
+                result = json!({ "status": outcome.status, "reason": outcome.reason, "detail": outcome.detail });
                 // the record: the audit line always; the PR comment only on a merge, so a refused
                 // or failed landing never leaves a comment that reads as landed
                 if let Some(r) = record.as_mut() {
@@ -1304,52 +1250,39 @@ fn main() -> Result<()> {
                     r.reason = match r.status.as_deref() {
                         Some("merged") => r.reason.take(),
                         _ => Some(
-                            result["reason"]["details"]["message"]
+                            result["reason"]
                                 .as_str()
-                                .or(result["details"]["message"].as_str())
                                 .map(String::from)
                                 .unwrap_or_else(|| result.to_string()),
                         ),
                     };
                     if r.status.as_deref() == Some("merged") {
-                        r.merged_at = get(format!(
-                            "/repos/{gh_repo}/pulls/{}",
-                            r.landing_pr.unwrap_or(0)
-                        ))
-                        .ok()
-                        .and_then(|v| v["merged_at"].as_str().map(String::from));
+                        r.merged_at = forge
+                            .merged_at(&repo_name, r.landing_pr.unwrap_or(0))
+                            .ok()
+                            .flatten();
                     }
                     accept::append_audit(&state_dir, r)?;
                     if result["status"] == "merged" && accepting.is_some() {
                         let n = r.landing_pr.unwrap_or(0);
-                        let (st, v) = cake_gh::client::send(
-                            &url,
-                            &cake_gh::Request {
-                                method: "POST".into(),
-                                path: format!("/repos/{gh_repo}/issues/{n}/comments"),
-                                body: json!({ "body": r.markdown() }),
-                                slice: None,
-                            },
-                        )?;
-                        if st >= 300 {
+                        if let Err(e) = forge.comment(&repo_name, n, &r.markdown()) {
                             eprintln!(
-                                "landed, but the audit comment on #{n} failed: {st}: {v} (the audit line is written)"
+                                "landed, but the audit comment on #{n} failed: {e:#} (the audit line is written)"
                             );
                         }
                     }
                 }
                 if result["status"] == "refused" {
                     bail!(
-                        "{} {} -> refused: {}",
-                        req.method,
-                        req.path,
+                        "{} -> refused: {}",
+                        forge.describe_merge(&repo_name, merge).headline,
                         result["reason"]
                     );
                 }
             }
             if as_json {
                 show(
-                    json!({"steps": landing.steps, "request": landing.request, "applied": apply, "result": result, "accepted": record}),
+                    json!({"steps": landing.steps, "request": landing.merge.as_ref().map(|m| forge.describe_merge(&repo_name, m).detail), "applied": apply, "result": result, "accepted": record}),
                 );
             } else {
                 for s in &landing.steps {
@@ -1361,28 +1294,23 @@ fn main() -> Result<()> {
                         s.why
                     );
                 }
-                match (&landing.request, apply) {
+                match (&landing.merge, apply) {
                     (None, _) => println!("nothing is ready to land"),
-                    (Some(r), false) => {
-                        println!("dry run: would send {} {}\n  {}", r.method, r.path, r.body)
+                    (Some(m), false) => {
+                        let v = forge.describe_merge(&repo_name, m);
+                        println!("dry run: would send {}\n  {}", v.headline, v.body)
                     }
                     (Some(_), true) => println!(
-                        "{}: {}",
-                        result["status"].as_str().unwrap_or("?"),
-                        result["details"]
+                        "{}: {summary}",
+                        result["status"].as_str().unwrap_or("?")
                     ),
                 }
             }
-            if apply && landing.request.is_some() && result["status"] != "merged" {
+            if apply && landing.merge.is_some() && result["status"] != "merged" {
                 bail!("the landing did not merge: {result}");
             }
             // a run landed past a failed check goes one PR at a time (land.rs): land the next one
-            let landed_to = landing.request.as_ref().and_then(|r| {
-                r.path
-                    .rsplit('/')
-                    .nth(1)
-                    .and_then(|n| n.parse::<u64>().ok())
-            });
+            let landed_to = landing.merge.as_ref().map(|m| m.number);
             // a restacked PR has a new head whose checks have not run yet: the next landing waits
             // for them (a later `cake land`), never the old head's green
             let mut restacked = 0;
@@ -1504,8 +1432,8 @@ fn main() -> Result<()> {
                     .slices
                     .iter()
                     .filter(|s| !landed.contains(&s.id))
-                    .map(|s| (s.id.clone(), cake_gh::head_of(&cut, &s.id)))
-                    .filter(|(id, h)| cake_gh::head_of(&after, id) != *h)
+                    .map(|s| (s.id.clone(), cake_forge::head_of(&cut, &s.id)))
+                    .filter(|(id, h)| cake_forge::head_of(&after, id) != *h)
                     .collect();
                 new_plan = Some(cake_core::sync::shrink(&text, &landed, &onto, &heads)?);
             }
@@ -1599,7 +1527,7 @@ fn main() -> Result<()> {
                 &wip,
                 &cut,
                 &iced,
-                |id| cake_gh::head_of(&cut, id),
+                |id| cake_forge::head_of(&cut, id),
                 gate.as_deref(),
                 args.windows(2)
                     .find(|w| w[0] == "--only")
@@ -1647,8 +1575,8 @@ fn main() -> Result<()> {
         Some("serve") if args.get(1).map(String::as_str) == Some("pr") => {
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
-            let gh_repo = arg(&args, "--github-repo", "");
-            if gh_repo.is_empty() {
+            let repo_name = arg(&args, "--github-repo", "");
+            if repo_name.is_empty() {
                 bail!("usage: cake serve pr --github-repo owner/name --dry-run");
             }
             // only an iced cake is served
@@ -1689,18 +1617,25 @@ fn main() -> Result<()> {
             }
             // --update: serve onto what is open (recorded replies, or the fakehub)
             let update = args.iter().any(|a| a == "--update");
-            let (requests, differences) = if update {
-                let Some((open, stacks)) = github_state(&args, &url, &gh_repo, &heads_of(&cut))?
+            let forge = forge_of(&args, "")?;
+            let (ops, differences) = if update {
+                let Some(snap) = open_state(&args, &*forge, &url, &repo_name, &heads_of(&cut))?
                 else {
                     bail!(
-                        "serve pr --update --dry-run needs --open <file> (a recorded GET .../pulls?state=open)"
+                        "serve pr --update --dry-run needs --open <file> (the recorded open change requests)"
                     );
                 };
-                let u = cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?;
-                (u.requests, u.differences)
+                cake_forge::plan_update(&ws, &snap.changes, &snap.stacks, forge.capabilities())?
             } else {
-                (cake_gh::plan_pr_with(&ws, &gh_repo)?, vec![])
+                (cake_forge::plan_create(&ws, forge.capabilities()), vec![])
             };
+            if !forge.capabilities().stacks && ws.chains.iter().any(|c| c.len() >= 2) {
+                eprintln!(
+                    "{} keeps no native stacks: each chain is kept by its change requests' bases",
+                    forge.name()
+                );
+            }
+            let requests = forge.translate(&repo_name, &ops)?;
             // --only <slice> (repeatable): serve just those slices of the whole plan, so their titles
             // and bodies keep their place in it (`1/15 …`); stack requests wait for the rest
             let only: Vec<String> = args
@@ -1718,7 +1653,7 @@ fn main() -> Result<()> {
             } else {
                 let mine = |s: &Option<String>| s.as_ref().is_some_and(|s| only.contains(s));
                 (
-                    requests.into_iter().filter(|r| mine(&r.slice)).collect(),
+                    requests.into_iter().filter(|r| mine(&r.slice)).collect::<Vec<_>>(),
                     differences.into_iter().filter(|d| mine(&d.slice)).collect(),
                 )
             };
@@ -1752,7 +1687,7 @@ fn main() -> Result<()> {
                     .iter()
                     .filter(|s| s.owner != "fridge")
                     .map(|s| {
-                        let head = cake_gh::head_of(&cut, &s.owner);
+                        let head = cake_forge::head_of(&cut, &s.owner);
                         let there = tree::tree_of(&repo, &format!("refs/remotes/{remote}/{head}"));
                         let state = match &there {
                             None => "missing",
@@ -1765,22 +1700,10 @@ fn main() -> Result<()> {
             };
             // cake's slice commits are unsigned (docs/signing.md): a branch whose rules require
             // signatures cannot take them. Checked on every gh run; a dry run warns, a send stops.
-            if cake_gh::client::is_api(&url) {
+            if forge.is_live() {
                 let mut signed = vec![];
                 for h in served_heads.clone() {
-                    let (st, v) = cake_gh::client::send(
-                        &url,
-                        &cake_gh::Request {
-                            method: "GET".into(),
-                            path: format!("/repos/{gh_repo}/rules/branches/{h}"),
-                            body: serde_json::Value::Null,
-                            slice: None,
-                        },
-                    )?;
-                    if st != 200 {
-                        bail!("GET rules for {h} -> {st}: {v}");
-                    }
-                    for r in cake_gh::signature_rules(&v)? {
+                    for r in forge.unsigned_commit_blockers(&repo_name, &h)? {
                         signed.push(format!("{h}: {r} requires signed commits"));
                     }
                 }
@@ -1793,31 +1716,28 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            if !dry && cake_gh::client::is_api(&url) {
-                // before anything is sent: every slice's branch is on GitHub, and where a local
-                // branch of that name exists (`cake bake --apply`), GitHub has that same commit
+            if !dry && forge.is_live() {
+                // before anything is sent: every slice's branch is on the forge, and where a local
+                // branch of that name exists (`cake bake --apply`), the forge has that same commit
                 let mut wrong = vec![];
                 for h in served_heads.clone() {
-                    let (st, v) = cake_gh::client::send(
-                        &url,
-                        &cake_gh::Request {
-                            method: "GET".into(),
-                            path: format!("/repos/{gh_repo}/branches/{h}"),
-                            body: serde_json::Value::Null,
-                            slice: None,
-                        },
-                    )?;
-                    // the TREE decides: a commit GitHub rewrote (a server-side rebase, a signed
-                    // copy) whose tree is still the slice's is reconciled, not drift
-                    let there = v["commit"]["sha"].as_str().unwrap_or("");
-                    let there_tree = v["commit"]["commit"]["tree"]["sha"].as_str().unwrap_or("");
                     let local = tree::tree_of(&repo, &format!("refs/heads/{h}"));
-                    if st != 200 {
-                        wrong.push(format!("{h}: not on GitHub ({st})"));
-                    } else if let Some(l) = local.filter(|l| l != there_tree) {
-                        wrong.push(format!(
-                            "{h}: GitHub's {there} has tree {there_tree}, the baked branch's tree is {l}"
-                        ));
+                    // the TREE decides: a commit the forge rewrote (a server-side rebase, a signed
+                    // copy) whose tree is still the slice's is reconciled, not drift
+                    match forge.branch_tip(&repo_name, &h)? {
+                        cake_forge::BranchLookup::Missing { why } => {
+                            wrong.push(format!("{h}: not on {} ({why})", forge.name()))
+                        }
+                        cake_forge::BranchLookup::Found(tip) => {
+                            if let Some(l) = local.filter(|l| *l != tip.tree) {
+                                wrong.push(format!(
+                                    "{h}: {}'s {} has tree {}, the baked branch's tree is {l}",
+                                    forge.name(),
+                                    tip.commit,
+                                    tip.tree
+                                ));
+                            }
+                        }
                     }
                 }
                 if !wrong.is_empty() {
@@ -1828,12 +1748,12 @@ fn main() -> Result<()> {
                 }
             }
             if !dry {
-                let made = cake_gh::client::run_plan(&url, &requests)?;
+                let made = forge.apply(&repo_name, &requests)?;
                 if as_json {
                     show(json!({"iced": true, "served": made
                         .iter()
                         .map(|(s, n)| json!({"slice": s, "pr": n}))
-                        .collect::<Vec<_>>(), "differences": differences, "github": url}));
+                        .collect::<Vec<_>>(), "differences": differences, "forge": url}));
                 } else {
                     for d in &differences {
                         println!("differs: {d}");
@@ -1876,7 +1796,7 @@ fn main() -> Result<()> {
                     println!("GitHub already serves this cake: nothing to send");
                 }
                 for r in &requests {
-                    println!("{} {}\n  {}", r.method, r.path, r.body);
+                    println!("{}", forge.show(r));
                 }
                 println!("plan sha256: {plan_sha256}");
             }

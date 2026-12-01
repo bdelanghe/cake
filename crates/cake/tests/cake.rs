@@ -970,7 +970,7 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         .iter()
         .map(|d| d["field"].as_str().unwrap())
         .collect();
-    assert_eq!(fields, ["body", "pr", "stack"]);
+    assert_eq!(fields, ["body", "change", "stack"]);
     let states: Vec<&str> = v["branches"]
         .as_array()
         .unwrap()

@@ -2,6 +2,7 @@
 
 mod common;
 
+use cake_gh::FromGithub as _;
 use cake_gh::generated::{
     PullRequest, PullRequestSimple, PullRequestStack, PullRequestStackMinimal, Stack,
 };

@@ -1,6 +1,7 @@
 //! `cake fetch` and `cake status`: the reads, against a fakehub's shapes.
 
 use cake_core::cut::Cut;
+use cake_gh::FromGithub as _;
 use cake_gh::read::{fetch, render, review_decision, status};
 use cake_gh::{Fake, Pr, Stack, head_of, plan_pr, wants};
 use serde_json::{Value, json};
@@ -51,7 +52,7 @@ fn fetch_reads_exactly_the_plans_prs_and_their_stack_as_the_files_ice_and_serve_
     );
     // the stack once, though three of its PRs were asked about
     assert_eq!(stacks.len(), 1);
-    assert_eq!(Stack::from_github(&stacks[0]).unwrap().pull_requests.len(), 3);
+    assert_eq!(Stack::from_github(&stacks[0]).unwrap().changes.len(), 3);
     // what `serve pr --update --open` makes of it: the served plan is unchanged
     let u = cake_gh::plan_update_with(&wants(&cut).unwrap(), "o/r", &prs, &[]).unwrap();
     assert!(
@@ -99,6 +100,7 @@ fn status_names_state_mergeability_checks_and_reviews_per_slice() {
         .collect();
     let get = &mut getter(&mut f);
     let (open, _) = fetch(get, "o/r", &heads(&cut)).unwrap();
+    let open: Vec<Pr> = open.iter().map(|p| Pr::from_github(p).unwrap()).collect();
     let rows = status(get, "o/r", &slices, &open).unwrap();
 
     assert_eq!(rows.len(), 3);
@@ -153,6 +155,7 @@ fn a_required_check_that_never_ran_is_missing_and_a_slice_without_a_pr_says_so()
         .collect();
     let get = &mut getter(&mut f);
     let (open, _) = fetch(get, "o/r", &heads(&cut)).unwrap();
+    let open: Vec<Pr> = open.iter().map(|p| Pr::from_github(p).unwrap()).collect();
     let rows = status(get, "o/r", &slices, &open).unwrap();
     let a = &rows[0];
     let got: Vec<(&str, &str, bool)> = a
@@ -209,6 +212,7 @@ fn lists_longer_than_a_page_are_read_whole() {
     let slices = vec![("a".to_string(), head_of(&cut, "a"))];
     let get = &mut getter(&mut f);
     let (open, _) = fetch(get, "o/r", &heads(&cut)).unwrap();
+    let open: Vec<Pr> = open.iter().map(|p| Pr::from_github(p).unwrap()).collect();
     let rows = status(get, "o/r", &slices, &open).unwrap();
     let t = rows[0].checks.iter().find(|c| c.name == "test").unwrap();
     assert_eq!((t.conclusion.as_str(), t.required), ("failure", true));

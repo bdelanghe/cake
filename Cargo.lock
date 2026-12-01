@@ -210,6 +210,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cake-core",
+ "cake-forge",
+ "cake-forges",
  "cake-gh",
  "jj-verbs",
  "serde",
@@ -230,12 +232,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cake-forge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cake-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cake-forges"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cake-forge",
+ "cake-gh",
+]
+
+[[package]]
 name = "cake-gh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
  "cake-core",
+ "cake-forge",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/jj-verbs", "crates/cake-core", "crates/cake-gh", "crates/cake-gh-gen", "crates/cake"]
+members = ["crates/jj-verbs", "crates/cake-core", "crates/cake-forge", "crates/cake-forges", "crates/cake-gh", "crates/cake-gh-gen", "crates/cake"]
 resolver = "2"
 
 [workspace.package]

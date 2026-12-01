@@ -1,5 +1,7 @@
 //! GitHub for cake. What `cake serve pr` sends (typed requests, built offline so `--dry-run` can
-//! print them) and fakehub's state machine (what a GitHub that speaks only these routes does).
+//! print them) and fakehub's state machine (what a GitHub that speaks only these routes does). This
+//! crate is GitHub's side of `cake_forge::Forge`: cake plans in its own vocabulary (`cake-forge`)
+//! and `translate` turns that into the requests below.
 //!
 //! GitHub facts this encodes, checked against GitHub's published OpenAPI description
 //! (github/rest-api-description c66e298, extract in `tests/golden/openapi/pulls-and-stacks.json`)
@@ -16,6 +18,7 @@
 pub mod client;
 #[cfg(feature = "fake")]
 pub mod fakehub;
+pub mod forge;
 pub mod land;
 pub mod read;
 // written by cake-gh-gen (prettyplease); rustfmt would make it differ from what the generator writes
@@ -24,159 +27,28 @@ pub mod generated;
 
 use anyhow::{Result, bail};
 use cake_core::cut::Cut;
-use serde::Serialize;
+pub use cake_forge::ChangeRequest as Pr;
+pub use cake_forge::{
+    Capabilities, Difference, Op, Ref, Stack, Want, Wants, app_footer, head_of, reader_title, slug,
+    wants,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// One HTTP request to the GitHub REST API.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Request {
     pub method: String,
     pub path: String,
     pub body: Value,
     /// The slice id a create-PR request is for; the stack requests refer to it as `{"$pr": id}`
     /// until the PR numbers exist.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<String>,
 }
 
-/// The branch a slice's PR is opened from: the plan's `head_prefix` (default `cake/`), then its id.
-pub fn head_of(cut: &Cut, slice_id: &str) -> String {
-    let Some((i, s)) = cut
-        .slices
-        .iter()
-        .enumerate()
-        .find(|(_, s)| s.id == slice_id)
-    else {
-        return format!(
-            "{}{slice_id}",
-            cut.meta.head_prefix.as_deref().unwrap_or("cake/")
-        );
-    };
-    if let Some(h) = &s.head {
-        return h.clone();
-    }
-    match &cut.meta.branch {
-        Some(t) => t
-            .replace("{n}", &(i + 1).to_string())
-            .replace("{id}", slice_id)
-            .replace("{slug}", &slug(s.outcome.as_deref().unwrap_or(slice_id))),
-        None => format!(
-            "{}{slice_id}",
-            cut.meta.head_prefix.as_deref().unwrap_or("cake/")
-        ),
-    }
-}
-
-/// The first three words of `text`, lowercased, letters and digits only, joined by `-`.
-pub fn slug(text: &str) -> String {
-    text.split_whitespace()
-        .map(|w| {
-            w.chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect::<String>()
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .take(3)
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
-/// The title people read: `<n>/<m> <outcome>` when the slice has an outcome.
-pub fn reader_title(n: usize, m: usize, outcome: &str) -> String {
-    format!("{n}/{m} {}", outcome.trim())
-}
-
-/// The PR one slice wants. The plan holds all of it; GitHub is its projection.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Want {
-    pub slice: String,
-    pub head: String,
-    pub base: String,
-    pub title: String,
-    pub body: String,
-    pub draft: bool,
-    /// `None`: not managed (left as GitHub has it)
-    pub assignees: Option<Vec<String>>,
-    pub reviewers: Option<Vec<String>>,
-    pub labels: Option<Vec<String>>,
-    /// Position in its chain: `n` of `m`, and the branch of the slice above it.
-    pub n: usize,
-    pub m: usize,
-    pub above: Option<String>,
-}
-
-/// Every slice's PR in order, and the chains (indexes into `list`, bottom to top).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Wants {
-    pub list: Vec<Want>,
-    pub chains: Vec<Vec<usize>>,
-}
-
-/// What every slice wants: each slice is based on the PR below it (or the base branch); a slice
-/// whose `base` is the base branch starts its own chain. The fridge is never a PR. Titles and
-/// bodies are the plan's; `cake serve pr` replaces them with the derived ones.
-pub fn wants(cut: &Cut) -> Result<Wants> {
-    let trunk = cut.meta.base.clone().unwrap_or_else(|| "main".to_string());
-    // the branch a PR on the base goes into: `[meta] trunk`, else the base itself
-    let branch = cut.meta.trunk.clone().unwrap_or_else(|| trunk.clone());
-    let mut out = Vec::new();
-    let mut chains: Vec<Vec<usize>> = Vec::new();
-    for (i, s) in cut.slices.iter().enumerate() {
-        let parent: Option<&str> = match s.base.as_deref() {
-            Some(b) if b == trunk || b == branch || b == "main" => None,
-            Some(b) => Some(b),
-            None if i > 0 => Some(cut.slices[i - 1].id.as_str()),
-            None => None,
-        };
-        let base = match parent {
-            Some(p) => {
-                if !cut.slices[..i].iter().any(|x| x.id == p) {
-                    bail!("{}: base {p} is not an earlier slice", s.id);
-                }
-                head_of(cut, p)
-            }
-            None => branch.clone(),
-        };
-        match parent {
-            None => chains.push(vec![i]),
-            Some(p) => {
-                let Some(chain) = chains
-                    .iter_mut()
-                    .find(|c| c.last().is_some_and(|&j| cut.slices[j].id == p))
-                else {
-                    bail!(
-                        "{}: stacks are linear; {p} already has a slice on top of it",
-                        s.id
-                    );
-                };
-                chain.push(i);
-            }
-        }
-        out.push(Want {
-            slice: s.id.clone(),
-            head: head_of(cut, &s.id),
-            base,
-            title: s.title.clone(),
-            body: s.body.clone().unwrap_or_default(),
-            draft: s.draft.unwrap_or(false),
-            assignees: s.assignees.clone(),
-            reviewers: s.reviewers.clone(),
-            labels: s.labels.clone(),
-            n: 1,
-            m: 1,
-            above: None,
-        });
-    }
-    for c in &chains {
-        for (k, &i) in c.iter().enumerate() {
-            out[i].n = k + 1;
-            out[i].m = c.len();
-            out[i].above = c.get(k + 1).map(|&j| head_of(cut, &cut.slices[j].id));
-        }
-    }
-    Ok(Wants { list: out, chains })
-}
+/// GitHub has native stacks.
+pub const CAPABILITIES: Capabilities = Capabilities { stacks: true };
 
 fn create_pr(repo: &str, w: &Want) -> Request {
     Request {
@@ -202,6 +74,131 @@ fn create_stack(repo: &str, items: Vec<Value>) -> Request {
     }
 }
 
+/// `{pr:<slice>}` in a path stands for that slice's PR number until it exists.
+fn pr_ref(r: &Ref) -> String {
+    match r {
+        Ref::Number(n) => n.to_string(),
+        Ref::Slice(s) => format!("{{pr:{s}}}"),
+    }
+}
+
+fn item(r: &Ref) -> Value {
+    match r {
+        Ref::Number(n) => json!(n),
+        Ref::Slice(s) => json!({ "$pr": s }),
+    }
+}
+
+/// GitHub's requests for neutral operations, in order. `repo` is `owner/name`.
+pub fn translate(repo: &str, ops: &[Op]) -> Vec<Request> {
+    let mut reqs = Vec::new();
+    for op in ops {
+        let req = |slice: &str, method: &str, path: String, body: Value| Request {
+            method: method.into(),
+            path,
+            body,
+            // the slice it serves (a `--only` serve keeps it); its reply is the PR, or GraphQL data
+            slice: Some(slice.to_string()),
+        };
+        match op {
+            Op::Open(w) => reqs.push(create_pr(repo, w)),
+            Op::Edit {
+                slice,
+                number,
+                base,
+                title,
+                body,
+            } => {
+                let mut patch = serde_json::Map::new();
+                for (k, v) in [("base", base), ("title", title), ("body", body)] {
+                    if let Some(v) = v {
+                        patch.insert(k.into(), json!(v));
+                    }
+                }
+                reqs.push(req(
+                    slice,
+                    "PATCH",
+                    format!("/repos/{repo}/pulls/{number}"),
+                    Value::Object(patch),
+                ));
+            }
+            // draft <-> ready has no REST field: GitHub's GraphQL mutations, by the PR's node id
+            Op::Draft {
+                slice,
+                handle,
+                draft,
+                ..
+            } => {
+                let m = if *draft {
+                    "convertPullRequestToDraft"
+                } else {
+                    "markPullRequestReadyForReview"
+                };
+                reqs.push(req(
+                    slice,
+                    "POST",
+                    "/graphql".into(),
+                    json!({
+                        "query": format!("mutation($id: ID!) {{ {m}(input: {{pullRequestId: $id}}) {{ pullRequest {{ isDraft }} }} }}"),
+                        "variables": { "id": handle },
+                    }),
+                ));
+            }
+            Op::Assignees {
+                slice,
+                target,
+                add,
+                remove,
+            } => {
+                let path = format!("/repos/{repo}/issues/{}/assignees", pr_ref(target));
+                if !add.is_empty() {
+                    reqs.push(req(slice, "POST", path.clone(), json!({ "assignees": add })));
+                }
+                if !remove.is_empty() {
+                    reqs.push(req(slice, "DELETE", path, json!({ "assignees": remove })));
+                }
+            }
+            Op::Reviewers {
+                slice,
+                target,
+                add,
+                remove,
+            } => {
+                let path = format!("/repos/{repo}/pulls/{}/requested_reviewers", pr_ref(target));
+                if !add.is_empty() {
+                    reqs.push(req(slice, "POST", path.clone(), json!({ "reviewers": add })));
+                }
+                if !remove.is_empty() {
+                    reqs.push(req(slice, "DELETE", path, json!({ "reviewers": remove })));
+                }
+            }
+            // set replaces them all; none left is a delete (set takes at least one)
+            Op::Labels { slice, target, set } => {
+                let path = format!("/repos/{repo}/issues/{}/labels", pr_ref(target));
+                reqs.push(if set.is_empty() {
+                    req(slice, "DELETE", path, Value::Null)
+                } else {
+                    req(slice, "PUT", path, json!({ "labels": set }))
+                });
+            }
+            Op::Stack(items) => reqs.push(create_stack(repo, items.iter().map(item).collect())),
+            Op::StackAdd { stack, items } => reqs.push(Request {
+                method: "POST".into(),
+                path: format!("/repos/{repo}/stacks/{stack}/add"),
+                body: json!({ "pull_requests": items.iter().map(item).collect::<Vec<_>>() }),
+                slice: None,
+            }),
+            Op::Unstack { stack } => reqs.push(Request {
+                method: "POST".into(),
+                path: format!("/repos/{repo}/stacks/{stack}/unstack"),
+                body: Value::Null,
+                slice: None,
+            }),
+        }
+    }
+    reqs
+}
+
 /// The requests that serve the cake's slices as new PRs on `repo` (`owner/name`): one PR per slice
 /// in order (with its assignees, reviewers and labels), then one native Stack per chain of two or
 /// more.
@@ -210,200 +207,7 @@ pub fn plan_pr(cut: &Cut, repo: &str) -> Result<Vec<Request>> {
 }
 
 pub fn plan_pr_with(ws: &Wants, repo: &str) -> Result<Vec<Request>> {
-    let mut reqs = Vec::new();
-    for w in &ws.list {
-        reqs.push(create_pr(repo, w));
-        reqs.extend(state_requests(repo, w, None, &mut vec![]));
-    }
-    for chain in ws.chains.iter().filter(|c| c.len() >= 2) {
-        let items = chain
-            .iter()
-            .map(|&i| json!({ "$pr": ws.list[i].slice }))
-            .collect();
-        reqs.push(create_stack(repo, items));
-    }
-    Ok(reqs)
-}
-
-/// `{pr:<slice>}` in a path stands for that slice's PR number until it exists.
-fn pr_ref(w: &Want, have: Option<&Pr>) -> String {
-    match have {
-        Some(p) => p.number.to_string(),
-        None => format!("{{pr:{}}}", w.slice),
-    }
-}
-
-fn sorted(v: &[String]) -> Vec<String> {
-    let mut v = v.to_vec();
-    v.sort();
-    v.dedup();
-    v
-}
-
-/// The requests that make `have` (the open PR, or `None` for one about to be created) hold `w`'s
-/// draft state, assignees, reviewers and labels; each difference is pushed to `diffs`.
-fn state_requests(
-    repo: &str,
-    w: &Want,
-    have: Option<&Pr>,
-    diffs: &mut Vec<Difference>,
-) -> Vec<Request> {
-    let n = pr_ref(w, have);
-    let empty = Pr {
-        number: 0,
-        head: w.head.clone(),
-        base: w.base.clone(),
-        title: w.title.clone(),
-        body: w.body.clone(),
-        draft: w.draft,
-        state: "open".into(),
-        node_id: String::new(),
-        assignees: vec![],
-        reviewers: vec![],
-        labels: vec![],
-        head_sha: String::new(),
-    };
-    let p = have.unwrap_or(&empty);
-    let mut reqs = vec![];
-    let mut differ = |field: &str, github: Value, cake: Value| {
-        if have.is_some() {
-            diffs.push(Difference {
-                slice: Some(w.slice.clone()),
-                pr: Some(p.number),
-                field: field.into(),
-                github,
-                cake,
-            });
-        }
-    };
-    let req = |method: &str, path: String, body: Value| Request {
-        method: method.into(),
-        path,
-        body,
-        // the slice it serves (a `--only` serve keeps it); its reply is the PR, or GraphQL data
-        slice: Some(w.slice.clone()),
-    };
-    // draft <-> ready has no REST field: GitHub's GraphQL mutations, by the PR's node id
-    if p.draft != w.draft {
-        differ("draft", json!(p.draft), json!(w.draft));
-        let m = if w.draft {
-            "convertPullRequestToDraft"
-        } else {
-            "markPullRequestReadyForReview"
-        };
-        reqs.push(req(
-            "POST",
-            "/graphql".into(),
-            json!({
-                "query": format!("mutation($id: ID!) {{ {m}(input: {{pullRequestId: $id}}) {{ pullRequest {{ isDraft }} }} }}"),
-                "variables": { "id": p.node_id },
-            }),
-        ));
-    }
-    if let Some(want) = &w.assignees {
-        let (want, got) = (sorted(want), sorted(&p.assignees));
-        if want != got {
-            differ("assignees", json!(got), json!(want));
-            let add: Vec<&String> = want.iter().filter(|a| !got.contains(a)).collect();
-            let del: Vec<&String> = got.iter().filter(|a| !want.contains(a)).collect();
-            if !add.is_empty() {
-                reqs.push(req(
-                    "POST",
-                    format!("/repos/{repo}/issues/{n}/assignees"),
-                    json!({ "assignees": add }),
-                ));
-            }
-            if !del.is_empty() {
-                reqs.push(req(
-                    "DELETE",
-                    format!("/repos/{repo}/issues/{n}/assignees"),
-                    json!({ "assignees": del }),
-                ));
-            }
-        }
-    }
-    if let Some(want) = &w.reviewers {
-        let (want, got) = (sorted(want), sorted(&p.reviewers));
-        if want != got {
-            differ("reviewers", json!(got), json!(want));
-            let add: Vec<&String> = want.iter().filter(|a| !got.contains(a)).collect();
-            let del: Vec<&String> = got.iter().filter(|a| !want.contains(a)).collect();
-            if !add.is_empty() {
-                reqs.push(req(
-                    "POST",
-                    format!("/repos/{repo}/pulls/{n}/requested_reviewers"),
-                    json!({ "reviewers": add }),
-                ));
-            }
-            if !del.is_empty() {
-                reqs.push(req(
-                    "DELETE",
-                    format!("/repos/{repo}/pulls/{n}/requested_reviewers"),
-                    json!({ "reviewers": del }),
-                ));
-            }
-        }
-    }
-    if let Some(want) = &w.labels {
-        let (want, got) = (sorted(want), sorted(&p.labels));
-        if want != got {
-            differ("labels", json!(got), json!(want));
-            // set replaces them all; none left is a delete (set takes at least one)
-            reqs.push(if want.is_empty() {
-                req(
-                    "DELETE",
-                    format!("/repos/{repo}/issues/{n}/labels"),
-                    Value::Null,
-                )
-            } else {
-                req(
-                    "PUT",
-                    format!("/repos/{repo}/issues/{n}/labels"),
-                    json!({ "labels": want }),
-                )
-            });
-        }
-    }
-    reqs
-}
-
-/// One way GitHub differs from what the cake serves.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct Difference {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slice: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pr: Option<u64>,
-    /// `pr` (no open PR), `base`, `title`, `body`, `draft`, `stack`, `unserved` (an open PR on a
-    /// slice's branch that no slice serves)
-    pub field: String,
-    pub github: Value,
-    pub cake: Value,
-}
-
-impl std::fmt::Display for Difference {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let who = match (&self.pr, &self.slice) {
-            (Some(n), Some(s)) => format!("#{n} {s}"),
-            (None, Some(s)) => s.clone(),
-            (Some(n), None) => format!("#{n}"),
-            (None, None) => "stack".into(),
-        };
-        let show = |v: &Value| match v {
-            Value::String(s) if s.len() > 60 || s.contains('\n') => {
-                format!("({} chars)", s.chars().count())
-            }
-            Value::String(s) => s.clone(),
-            v => v.to_string(),
-        };
-        write!(
-            f,
-            "{who}: {}: github {} -> cake {}",
-            self.field,
-            show(&self.github),
-            show(&self.cake)
-        )
-    }
+    Ok(translate(repo, &cake_forge::plan_create(ws, CAPABILITIES)))
 }
 
 /// What serving onto an existing GitHub state takes: the requests, in order, and every difference
@@ -429,147 +233,11 @@ pub fn plan_update_with(
     open: &[Pr],
     stacks: &[Stack],
 ) -> Result<Update> {
-    let (ws, chains) = (&wants.list, &wants.chains);
-    let mut reqs = Vec::new();
-    let mut diffs = Vec::new();
-    // slice -> its PR's number, when one is open
-    let mut number: Vec<Option<u64>> = Vec::new();
-    for w in ws {
-        let Some(p) = open.iter().find(|p| p.head == w.head && p.state == "open") else {
-            diffs.push(Difference {
-                slice: Some(w.slice.clone()),
-                pr: None,
-                field: "pr".into(),
-                github: Value::Null,
-                cake: json!(format!("{} into {}", w.head, w.base)),
-            });
-            reqs.push(create_pr(repo, w));
-            reqs.extend(state_requests(repo, w, None, &mut diffs));
-            number.push(None);
-            continue;
-        };
-        let mut patch = serde_json::Map::new();
-        // a footer an app appended to the body is GitHub's, not the cake's: compared without it,
-        // and kept when the body is patched
-        let (gh_body, footer) = app_footer(&p.body);
-        for (field, github, cake) in [
-            ("base", p.base.as_str(), w.base.as_str()),
-            ("title", &p.title, &w.title),
-            ("body", gh_body, &w.body),
-        ] {
-            if github.trim_end() != cake.trim_end() {
-                let sent = if field == "body" && !footer.is_empty() {
-                    format!("{}\n\n{footer}", cake.trim_end())
-                } else {
-                    cake.to_string()
-                };
-                patch.insert(field.into(), json!(sent));
-                diffs.push(Difference {
-                    slice: Some(w.slice.clone()),
-                    pr: Some(p.number),
-                    field: field.into(),
-                    github: json!(github),
-                    cake: json!(cake),
-                });
-            }
-        }
-        if !patch.is_empty() {
-            reqs.push(Request {
-                method: "PATCH".into(),
-                path: format!("/repos/{repo}/pulls/{}", p.number),
-                body: Value::Object(patch),
-                slice: Some(w.slice.clone()),
-            });
-        }
-        reqs.extend(state_requests(repo, w, Some(p), &mut diffs));
-        number.push(Some(p.number));
-    }
-    // an open PR stacked on a slice's branch that no slice serves (a slice dropped from the cake):
-    // named, never closed
-    for p in open.iter().filter(|p| p.state == "open") {
-        if !ws.iter().any(|w| w.head == p.head) && ws.iter().any(|w| w.head == p.base) {
-            diffs.push(Difference {
-                slice: None,
-                pr: Some(p.number),
-                field: "unserved".into(),
-                github: json!(format!("{} on {}", p.head, p.base)),
-                cake: Value::Null,
-            });
-        }
-    }
-    let item = |i: usize| match number[i] {
-        Some(n) => json!(n),
-        None => json!({ "$pr": ws[i].slice }),
-    };
-    for chain in chains.iter().filter(|c| c.len() >= 2) {
-        let want: Vec<Value> = chain.iter().map(|&i| item(i)).collect();
-        let known: Vec<u64> = chain.iter().filter_map(|&i| number[i]).collect();
-        let held = stacks
-            .iter()
-            .find(|s| s.pull_requests.iter().any(|n| known.contains(n)));
-        let Some(s) = held else {
-            diffs.push(Difference {
-                slice: None,
-                pr: None,
-                field: "stack".into(),
-                github: Value::Null,
-                cake: json!(want),
-            });
-            reqs.push(create_stack(repo, want));
-            continue;
-        };
-        let have: Vec<Value> = s.pull_requests.iter().map(|n| json!(n)).collect();
-        if have == want {
-            continue;
-        }
-        diffs.push(Difference {
-            slice: None,
-            pr: Some(s.number),
-            field: "stack".into(),
-            github: json!(have),
-            cake: json!(want),
-        });
-        if want.starts_with(&have) {
-            reqs.push(Request {
-                method: "POST".into(),
-                path: format!("/repos/{repo}/stacks/{}/add", s.number),
-                body: json!({ "pull_requests": want[have.len()..] }),
-                slice: None,
-            });
-        } else {
-            reqs.push(Request {
-                method: "POST".into(),
-                path: format!("/repos/{repo}/stacks/{}/unstack", s.number),
-                body: Value::Null,
-                slice: None,
-            });
-            reqs.push(create_stack(repo, want));
-        }
-    }
+    let (ops, differences) = cake_forge::plan_update(wants, open, stacks, CAPABILITIES)?;
     Ok(Update {
-        requests: reqs,
-        differences: diffs,
+        requests: translate(repo, &ops),
+        differences,
     })
-}
-
-/// `body` split before a footer an app appended: the last `<!-- NAME:footer -->` whose
-/// `<!-- /NAME:footer -->` closes the body (on toolpath, codesmith's; golden
-/// `github/toolpath/pulls-head-pr-01-convo-breakdowns.json`). No footer: (`body`, "").
-pub fn app_footer(body: &str) -> (&str, &str) {
-    let end = body.trim_end();
-    let Some(close) = end.rfind("<!-- /") else {
-        return (body, "");
-    };
-    let Some(name) = end[close + 6..]
-        .strip_suffix(":footer -->")
-        .filter(|n| !n.is_empty() && !n.contains(char::is_whitespace))
-    else {
-        return (body, "");
-    };
-    match end.rfind(&format!("<!-- {name}:footer -->")) {
-        Some(open) => (&body[..open], &body[open..]),
-        None => (body, ""),
-    }
 }
 
 /// A JSON array of GitHub objects, or an array of such arrays (one recorded reply per lookup,
@@ -614,33 +282,15 @@ pub fn substitute_path(path: &str, made: &[(String, u64)]) -> Result<String> {
     Ok(out)
 }
 
-/// A pull request, as much of it as cake reads.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Pr {
-    pub number: u64,
-    pub head: String,
-    pub base: String,
-    pub title: String,
-    pub body: String,
-    pub draft: bool,
-    /// `open` or `closed`
-    pub state: String,
-    /// for the GraphQL draft/ready mutations
-    pub node_id: String,
-    /// logins
-    pub assignees: Vec<String>,
-    /// requested reviewers' logins (a reviewer who has already reviewed is no longer requested)
-    pub reviewers: Vec<String>,
-    /// label names
-    pub labels: Vec<String>,
-    /// the head commit (what a merge must still find there)
-    pub head_sha: String,
+/// Parsing a GitHub reply into cake's own types.
+pub trait FromGithub: Sized {
+    fn from_github(v: &Value) -> Result<Self>;
 }
 
-impl Pr {
+impl FromGithub for Pr {
     /// One element of `GET /repos/{o}/{r}/pulls`, or the reply to a create, get or update: parsed
     /// as the generated `pull-request-simple` (every reply that carries a PR is a superset of it).
-    pub fn from_github(v: &Value) -> Result<Pr> {
+    fn from_github(v: &Value) -> Result<Pr> {
         let p: generated::PullRequestSimple = serde_json::from_value(v.clone())
             .map_err(|e| anyhow::anyhow!("not a pull request ({e}): {v}"))?;
         Ok(Pr {
@@ -651,17 +301,31 @@ impl Pr {
             body: p.body.unwrap_or_default(),
             draft: p.draft.unwrap_or(false),
             state: p.state,
-            node_id: p.node_id,
+            handle: p.node_id,
             assignees: p.assignees.into_iter().map(|u| u.login).collect(),
             reviewers: p.requested_reviewers.into_iter().map(|u| u.login).collect(),
             labels: p.labels.into_iter().map(|l| l.name).collect(),
             head_sha: p.head.sha,
         })
     }
+}
 
-    /// The reply fakehub gives: a real recorded reply (`tests/golden/github/cake/pulls-create-2.json`,
-    /// a `pull-request`) with this PR's fields in place, so it parses as GitHub's does.
-    fn to_github(&self, repo: &str) -> Value {
+impl FromGithub for Stack {
+    /// One element of `GET /repos/{o}/{r}/stacks` or a stack reply: parsed as the generated
+    /// `pull-request-stack-minimal`.
+    fn from_github(v: &Value) -> Result<Stack> {
+        let s: generated::PullRequestStackMinimal = serde_json::from_value(v.clone())
+            .map_err(|e| anyhow::anyhow!("not a stack ({e}): {v}"))?;
+        Ok(Stack {
+            number: s.number as u64,
+            changes: s.pull_requests.iter().map(|p| p.number as u64).collect(),
+        })
+    }
+}
+
+/// The reply fakehub gives: a real recorded reply (`tests/golden/github/cake/pulls-create-2.json`,
+/// a `pull-request`) with this PR's fields in place, so it parses as GitHub's does.
+fn pr_to_github(pr: &Pr, repo: &str) -> Value {
         static TEMPLATE: &str = include_str!("../tests/golden/github/cake/pulls-create-2.json");
         let mut v: Value = serde_json::from_str(TEMPLATE).expect("the recorded reply is JSON");
         let user = v["user"].clone();
@@ -670,60 +334,39 @@ impl Pr {
             u["login"] = json!(l);
             u
         };
-        let n = self.number;
+        let n = pr.number;
         v["id"] = json!(n);
         v["number"] = json!(n);
-        v["node_id"] = json!(self.node_id);
+        v["node_id"] = json!(pr.handle);
         v["url"] = json!(format!("https://api.github.com/repos/{repo}/pulls/{n}"));
         v["html_url"] = json!(format!("https://github.com/{repo}/pull/{n}"));
-        for (side, r) in [("head", &self.head), ("base", &self.base)] {
+        for (side, r) in [("head", &pr.head), ("base", &pr.base)] {
             v[side]["ref"] = json!(r);
             v[side]["label"] = json!(format!("{}:{r}", repo.split('/').next().unwrap_or("")));
             v[side]["sha"] = json!(if side == "head" {
-                self.head_sha.as_str()
+                pr.head_sha.as_str()
             } else {
                 ""
             });
         }
-        v["title"] = json!(self.title);
-        v["body"] = if self.body.is_empty() {
+        v["title"] = json!(pr.title);
+        v["body"] = if pr.body.is_empty() {
             Value::Null
         } else {
-            json!(self.body)
+            json!(pr.body)
         };
-        v["draft"] = json!(self.draft);
-        v["state"] = json!(self.state);
-        v["assignees"] = json!(self.assignees.iter().map(|l| login(l)).collect::<Vec<_>>());
+        v["draft"] = json!(pr.draft);
+        v["state"] = json!(pr.state);
+        v["assignees"] = json!(pr.assignees.iter().map(|l| login(l)).collect::<Vec<_>>());
         v["requested_reviewers"] =
-            json!(self.reviewers.iter().map(|l| login(l)).collect::<Vec<_>>());
+            json!(pr.reviewers.iter().map(|l| login(l)).collect::<Vec<_>>());
         v["labels"] = json!(
-            self.labels
+            pr.labels
                 .iter()
                 .map(|l| json!({ "id": 1, "node_id": "", "url": "", "name": l, "description": "", "color": "ededed", "default": false, "archived_at": null, "archived_by": null }))
                 .collect::<Vec<_>>()
         );
-        v
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Stack {
-    pub number: u64,
-    /// Bottom to top.
-    pub pull_requests: Vec<u64>,
-}
-
-impl Stack {
-    /// One element of `GET /repos/{o}/{r}/stacks` or a stack reply: parsed as the generated
-    /// `pull-request-stack-minimal`.
-    pub fn from_github(v: &Value) -> Result<Stack> {
-        let s: generated::PullRequestStackMinimal = serde_json::from_value(v.clone())
-            .map_err(|e| anyhow::anyhow!("not a stack ({e}): {v}"))?;
-        Ok(Stack {
-            number: s.number as u64,
-            pull_requests: s.pull_requests.iter().map(|p| p.number as u64).collect(),
-        })
-    }
+    v
 }
 
 /// fakehub's state: PRs and Stacks, changed only by the routes `cake serve pr` uses.
@@ -867,7 +510,7 @@ impl Fake {
         } else {
             l.retain(|x| !names.contains(x));
         }
-        Ok((status, p.to_github(repo)))
+        Ok((status, pr_to_github(&p, repo)))
     }
 
     fn next_number(&mut self) -> u64 {
@@ -899,7 +542,7 @@ impl Fake {
     fn stack_json(&self, repo: &str, s: &Stack) -> Value {
         let pr = |n: u64| self.prs.iter().find(|p| p.number == n);
         let base = s
-            .pull_requests
+            .changes
             .first()
             .and_then(|&n| pr(n))
             .map(|p| p.base.clone())
@@ -910,9 +553,9 @@ impl Fake {
             "node_id": format!("fakehub-stack-{}", s.number),
             "url": format!("https://api.github.com/repos/{repo}/stacks/{}", s.number),
             "base": { "ref": base },
-            "open": s.pull_requests.iter().any(|&n| pr(n).is_some_and(|p| p.state == "open")),
+            "open": s.changes.iter().any(|&n| pr(n).is_some_and(|p| p.state == "open")),
             "created_at": "1970-01-01T00:00:00Z",
-            "pull_requests": s.pull_requests.iter().filter_map(|&n| pr(n)).map(|p| json!({
+            "pull_requests": s.changes.iter().filter_map(|&n| pr(n)).map(|p| json!({
                 "number": p.number,
                 "state": p.state,
                 "draft": p.draft,
@@ -978,13 +621,13 @@ impl Fake {
                     body: str_of("body").unwrap_or_default(),
                     draft: body["draft"].as_bool().unwrap_or(false),
                     state: "open".into(),
-                    node_id: format!("PR_fakehub_{number}"),
+                    handle: format!("PR_fakehub_{number}"),
                     assignees: vec![],
                     reviewers: vec![],
                     labels: vec![],
                     head_sha: format!("{number:040x}"),
                 };
-                let reply = pr.to_github(&repo);
+                let reply = pr_to_github(&pr, &repo);
                 self.prs.push(pr);
                 Ok((201, reply))
             }
@@ -1000,7 +643,7 @@ impl Fake {
                     .filter(|p| state == "all" || p.state == state)
                     .filter(|p| head.as_ref().is_none_or(|h| &p.head == h))
                     .filter(|p| base.as_ref().is_none_or(|b| &p.base == b))
-                    .map(|p| p.to_github(&repo))
+                    .map(|p| pr_to_github(p, &repo))
                     .collect();
                 Ok((200, json!(list)))
             }
@@ -1008,7 +651,7 @@ impl Fake {
                 let n: u64 = n.parse()?;
                 Ok(match self.prs.iter().find(|p| p.number == n) {
                     Some(p) => {
-                        let mut v = p.to_github(&repo);
+                        let mut v = pr_to_github(&p, &repo);
                         let (m, s) = self
                             .merge_states
                             .get(&n)
@@ -1077,7 +720,7 @@ impl Fake {
                         *field = v.to_string();
                     }
                 }
-                Ok((200, self.prs[ix].to_github(&repo)))
+                Ok((200, pr_to_github(&self.prs[ix], &repo)))
             }
             // issues/add-assignees (201) and issues/remove-assignees (200): `assignees`, logins
             (m @ ("POST" | "DELETE"), ["issues", n, "assignees"]) => {
@@ -1146,7 +789,7 @@ impl Fake {
                         json!({ "errors": [{ "message": format!("fakehub: GraphQL operation {op} is not implemented") }] }),
                     ));
                 };
-                let Some(p) = self.prs.iter_mut().find(|p| p.node_id == id) else {
+                let Some(p) = self.prs.iter_mut().find(|p| p.handle == id) else {
                     return Ok((
                         200,
                         json!({ "errors": [{ "message": format!("Could not resolve to a node with the global id of '{id}'") }] }),
@@ -1177,7 +820,7 @@ impl Fake {
                 }
                 let s = Stack {
                     number: self.next_number(),
-                    pull_requests: nums,
+                    changes: nums,
                 };
                 let reply = self.stack_json(&repo, &s);
                 self.stacks.push(s);
@@ -1189,7 +832,7 @@ impl Fake {
                 let list: Vec<Value> = self
                     .stacks
                     .iter()
-                    .filter(|s| want.is_none_or(|n| s.pull_requests.contains(&n)))
+                    .filter(|s| want.is_none_or(|n| s.changes.contains(&n)))
                     .map(|s| self.stack_json(&repo, s))
                     .collect();
                 Ok((200, json!(list)))
@@ -1212,13 +855,13 @@ impl Fake {
                     return Ok(invalid("add 1 to 100 pull requests"));
                 }
                 let tail = *self.stacks[ix]
-                    .pull_requests
+                    .changes
                     .last()
                     .expect("stacks are never empty");
                 if let Err(why) = self.check_chain(&nums, Some(tail)) {
                     return Ok(invalid(why));
                 }
-                self.stacks[ix].pull_requests.extend(nums);
+                self.stacks[ix].changes.extend(nums);
                 Ok((200, self.stack_json(&repo, &self.stacks[ix])))
             }
             // no body; removes every unmerged PR (the fake merges nothing), so the stack dissolves: 204
@@ -1278,9 +921,9 @@ impl Fake {
                 let below: Vec<u64> = self
                     .stacks
                     .iter()
-                    .find(|s| s.pull_requests.contains(&n))
+                    .find(|s| s.changes.contains(&n))
                     .map(|s| {
-                        s.pull_requests
+                        s.changes
                             .iter()
                             .take_while(|&&x| x != n)
                             .copied()
@@ -1354,7 +997,7 @@ impl Fake {
             let Some(p) = pr(n) else {
                 return Err(format!("PR #{n} does not exist"));
             };
-            if self.stacks.iter().any(|s| s.pull_requests.contains(&n)) {
+            if self.stacks.iter().any(|s| s.changes.contains(&n)) {
                 return Err(format!("PR #{n} is already in a stack"));
             }
             if let Some(below) = prev

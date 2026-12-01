@@ -4,6 +4,7 @@
 mod common;
 
 use cake_core::cut::Cut;
+use cake_gh::FromGithub as _;
 use cake_gh::{Fake, Pr, Stack, app_footer, plan_pr, plan_update, substitute};
 use common::{conforms, spec, toolpath_open_stack};
 use serde_json::{Value, json};
@@ -73,11 +74,11 @@ fn a_slice_dropped_from_the_middle_retargets_the_next_pr_and_names_the_dropped_o
         .filter(|d| d.field == "unserved")
         .collect();
     assert_eq!(unserved.len(), 1);
-    assert_eq!(unserved[0].pr, Some(361));
+    assert_eq!(unserved[0].change, Some(361));
     assert!(
         u.differences
             .iter()
-            .any(|d| d.field == "base" && d.pr == Some(362)),
+            .any(|d| d.field == "base" && d.change == Some(362)),
         "{:#?}",
         u.differences
     );
@@ -169,7 +170,7 @@ fn on_fakehub_a_served_cake_is_unchanged_and_a_grown_one_extends_its_stack() {
     let paths: Vec<&str> = grown.requests.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(paths, ["/repos/o/r/pulls", "/repos/o/r/stacks/3/add"]);
     f.run(&grown.requests).unwrap();
-    assert_eq!(f.stacks()[0].pull_requests, [1, 2, 4]);
+    assert_eq!(f.stacks()[0].changes, [1, 2, 4]);
     let (open, stacks) = state(&mut f);
     let again = plan_update(&chain(&["a", "b", "c"]), "o/r", &open, &stacks).unwrap();
     assert!(again.requests.is_empty(), "{again:#?}");
@@ -199,7 +200,7 @@ fn on_fakehub_a_reordered_cake_retargets_and_remakes_its_stack() {
     );
     f.run(&u.requests).unwrap();
     assert_eq!(f.stacks().len(), 1);
-    assert_eq!(f.stacks()[0].pull_requests, [1, 3, 2]);
+    assert_eq!(f.stacks()[0].changes, [1, 3, 2]);
 }
 
 #[test]
@@ -288,7 +289,7 @@ fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_matc
     let fields: Vec<&str> = u
         .differences
         .iter()
-        .filter(|d| d.pr == Some(359))
+        .filter(|d| d.change == Some(359))
         .map(|d| d.field.as_str())
         .collect();
     assert_eq!(fields, ["draft", "assignees", "reviewers", "labels"]);
@@ -356,7 +357,7 @@ fn on_fakehub_a_new_slice_gets_its_state_and_a_drifted_one_is_put_back() {
     f.handle(
         "POST",
         "/graphql",
-        json!({"query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }", "variables": {"id": b.node_id}}),
+        json!({"query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }", "variables": {"id": b.handle}}),
     )
     .unwrap();
     f.handle(

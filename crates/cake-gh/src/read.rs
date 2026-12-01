@@ -3,10 +3,10 @@
 //! no other tool needs a token or a `gh` call to see the plan's pull requests.
 
 use anyhow::Result;
-use serde::Serialize;
 use serde_json::Value;
 
-use crate::{flatten, land};
+use crate::{Pr, flatten, land};
+pub use cake_forge::{CheckStatus, SliceStatus, render};
 
 /// One GET: the JSON body of a 2xx, an error otherwise.
 pub type Get<'a> = &'a mut dyn FnMut(&str) -> Result<Value>;
@@ -81,38 +81,6 @@ pub fn fetch(get: Get, repo: &str, heads: &[String]) -> Result<(Vec<Value>, Vec<
     Ok((open, stacks))
 }
 
-/// One check of a PR's head commit.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct CheckStatus {
-    pub name: String,
-    pub status: String,
-    pub conclusion: String,
-    /// the branch's rules require this check
-    pub required: bool,
-}
-
-/// One slice and what GitHub says of its PR.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SliceStatus {
-    pub slice: String,
-    pub branch: String,
-    /// `None`: no open PR for the branch
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pr: Option<u64>,
-    /// `open`, or `none` when the slice has no open PR
-    pub state: String,
-    pub draft: bool,
-    /// GitHub's `mergeable`; `None` while it is still computing
-    pub mergeable: Option<bool>,
-    /// GitHub's `mergeable_state` (clean, blocked, behind, dirty, unstable, draft, unknown, …)
-    pub merge_state: String,
-    /// every check of the head commit (the latest run of each name), then the required ones that
-    /// have not run at all (status `missing`)
-    pub checks: Vec<CheckStatus>,
-    /// APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED (reviewers requested, none decided) or NONE
-    pub review_decision: String,
-}
-
 /// The names of the status checks the rules of `branch` require (`required_status_checks` rules).
 pub fn required_checks(rules: &Value) -> Vec<String> {
     let mut names: Vec<String> = flatten(rules)
@@ -163,12 +131,12 @@ pub fn status(
     get: Get,
     repo: &str,
     slices: &[(String, String)],
-    open: &[Value],
+    open: &[Pr],
 ) -> Result<Vec<SliceStatus>> {
     let mut required_of: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     let mut out = vec![];
     for (slice, branch) in slices {
-        let Some(p) = open.iter().find(|p| p["head"]["ref"] == *branch) else {
+        let Some(p) = open.iter().find(|p| p.head == *branch) else {
             out.push(SliceStatus {
                 slice: slice.clone(),
                 branch: branch.clone(),
@@ -182,9 +150,9 @@ pub fn status(
             });
             continue;
         };
-        let n = p["number"].as_u64().unwrap_or(0);
-        let base = p["base"]["ref"].as_str().unwrap_or("").to_string();
-        let sha = p["head"]["sha"].as_str().unwrap_or("").to_string();
+        let n = p.number;
+        let base = p.base.clone();
+        let sha = p.head_sha.clone();
         // the list omits mergeable; the single PR has it
         let one = get(&format!("/repos/{repo}/pulls/{n}"))?;
         if !required_of.contains_key(&base) {
@@ -226,7 +194,7 @@ pub fn status(
             &format!("/repos/{repo}/pulls/{n}/reviews"),
             None,
         )?);
-        let requested = p["requested_reviewers"].as_array().map_or(0, Vec::len);
+        let requested = p.reviewers.len();
         out.push(SliceStatus {
             slice: slice.clone(),
             branch: branch.clone(),
@@ -242,40 +210,3 @@ pub fn status(
     Ok(out)
 }
 
-/// The text form: one line per slice, its checks under it.
-pub fn render(rows: &[SliceStatus]) -> String {
-    let mut s = String::new();
-    for r in rows {
-        match r.pr {
-            None => s.push_str(&format!("{}: no open PR ({})\n", r.slice, r.branch)),
-            Some(n) => {
-                let mergeable = match r.mergeable {
-                    Some(true) => "mergeable",
-                    Some(false) => "conflicting",
-                    None => "mergeable unknown",
-                };
-                s.push_str(&format!(
-                    "{}: #{n} {}{} {mergeable} ({}) review {}\n",
-                    r.slice,
-                    r.state,
-                    if r.draft { " draft" } else { "" },
-                    r.merge_state,
-                    r.review_decision
-                ));
-                for c in &r.checks {
-                    let outcome = if c.conclusion.is_empty() {
-                        c.status.clone()
-                    } else {
-                        c.conclusion.clone()
-                    };
-                    s.push_str(&format!(
-                        "    {}{}: {outcome}\n",
-                        c.name,
-                        if c.required { " (required)" } else { "" }
-                    ));
-                }
-            }
-        }
-    }
-    s
-}
