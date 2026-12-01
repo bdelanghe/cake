@@ -130,7 +130,18 @@ fn crawl(s: &Server) -> Vec<(String, u16, String)> {
             continue;
         }
         assert!(seen.len() < 200, "the crawl does not end: {seen:?}");
-        let (status, body) = request(s, "GET", &path);
+        // bytes, not text: the pages link to images, and a PNG is not UTF-8 (`raw` would read it as no reply)
+        let mut c = TcpStream::connect(&s.addr).unwrap();
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut bytes = vec![];
+        let _ = c.read_to_end(&mut bytes);
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        let status: u16 = body
+            .split_whitespace()
+            .nth(1)
+            .and_then(|w| w.parse().ok())
+            .unwrap_or_else(|| panic!("no reply for {path} (linked from {from})"));
         seen.push((path.clone(), status, from));
         for attr in ["href=\"", "src=\""] {
             for piece in body.split(attr).skip(1) {
