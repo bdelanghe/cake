@@ -785,6 +785,8 @@ fn main() -> Result<()> {
             };
             if let Some(log) = log {
                 let _ = hook::append(&log, &hook::lines(&event, ts));
+            }
+        }
         Some("where") => {
             // read-only (locate.rs): is this directory served, where is the plan, what is the wip, the next command
             let mut targets: Vec<PathBuf> = args
