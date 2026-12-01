@@ -105,6 +105,7 @@ pub fn translate(repo: &str, ops: &[Op]) -> Vec<Request> {
             Op::Edit {
                 slice,
                 number,
+                draft: _,
                 base,
                 title,
                 body,

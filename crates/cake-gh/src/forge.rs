@@ -129,7 +129,14 @@ impl Forge for Github {
             .iter()
             .map(|s| Ok(serde_json::from_str::<Request>(s.wire.get())?))
             .collect::<Result<Vec<_>>>()?;
-        run_plan(&self.root()?, &reqs)
+        // a slice's later requests (its labels, its draft state) answer with the same number
+        let mut made: Vec<(String, u64)> = vec![];
+        for (slice, n) in run_plan(&self.root()?, &reqs)? {
+            if !made.iter().any(|(s, _)| *s == slice) {
+                made.push((slice, n));
+            }
+        }
+        Ok(made)
     }
 
     fn unsigned_commit_blockers(&self, repo: &str, branch: &str) -> Result<Vec<String>> {
@@ -149,8 +156,7 @@ impl Forge for Github {
             commit: v["commit"]["sha"].as_str().unwrap_or("").to_string(),
             tree: v["commit"]["commit"]["tree"]["sha"]
                 .as_str()
-                .unwrap_or("")
-                .to_string(),
+                .map(String::from),
         }))
     }
 

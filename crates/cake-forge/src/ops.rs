@@ -27,10 +27,12 @@ pub enum Ref {
 pub enum Op {
     /// open a change request for the slice
     Open(Want),
-    /// change an open one's base, title or body (only the fields given)
+    /// change an open one's base, title or body (only the fields given); `draft` is the draft state
+    /// it should have afterwards (a forge that keeps draft state in the title needs it to keep it)
     Edit {
         slice: String,
         number: u64,
+        draft: bool,
         base: Option<String>,
         title: Option<String>,
         body: Option<String>,
@@ -241,6 +243,7 @@ pub fn plan_update(
             ops.push(Op::Edit {
                 slice: w.slice.clone(),
                 number: p.number,
+                draft: w.draft,
                 base,
                 title,
                 body,

@@ -57,7 +57,8 @@ pub struct Records {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BranchTip {
     pub commit: String,
-    pub tree: String,
+    /// its root tree, when the forge says (not every forge does)
+    pub tree: Option<String>,
 }
 
 /// A branch looked up on the forge.

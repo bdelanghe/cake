@@ -239,6 +239,7 @@ dependencies = [
  "cake-core",
  "serde",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -246,8 +247,11 @@ name = "cake-forges"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cake-core",
  "cake-forge",
  "cake-gh",
+ "cake-gitlab",
+ "serde_json",
 ]
 
 [[package]]
@@ -276,6 +280,16 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "typify",
+]
+
+[[package]]
+name = "cake-gitlab"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cake-forge",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -10,3 +10,4 @@ anyhow.workspace = true
 cake-core = { path = "../cake-core" }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }

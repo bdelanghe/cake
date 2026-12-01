@@ -9,3 +9,8 @@ license.workspace = true
 anyhow.workspace = true
 cake-forge = { path = "../cake-forge" }
 cake-gh = { path = "../cake-gh" }
+cake-gitlab = { path = "../cake-gitlab" }
+
+[dev-dependencies]
+cake-core = { path = "../cake-core" }
+serde_json.workspace = true

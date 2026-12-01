@@ -366,16 +366,41 @@ fn heads_of(cut: &Cut) -> Vec<String> {
         .collect()
 }
 
-/// The forge a verb talks to: `--forge` (default: the one the remote's host names, else github)
-/// reached as `--github` says (`default_spec` when absent), with `--github-api` naming the proxy.
-/// cake holds no credential: the proxy does.
+/// `owner/name` on the forge: `--forge-repo`, or `--github-repo` (the older spelling).
+fn repo_arg(args: &[String]) -> String {
+    match arg(args, "--forge-repo", "") {
+        r if !r.is_empty() => r,
+        _ => arg(args, "--github-repo", ""),
+    }
+}
+
+/// The forge a verb talks to: `--forge` (else `$CAKE_FORGE`, else the one the remote's host names,
+/// else github), reached through a proxy: `--github` says how for GitHub (`default_spec` when
+/// absent), `--github-api` / `--gitlab-api` name the proxies. cake holds no credential: the proxy
+/// does.
 fn forge_of(args: &[String], default_spec: &str) -> Result<Box<dyn cake_forge::Forge>> {
     let flag = |name: &str| args.iter().any(|a| a == name).then(|| arg(args, name, ""));
-    cake_forges::select(
-        flag("--forge").as_deref(),
-        &arg(args, "--github", default_spec),
-        flag("--github-api").as_deref(),
-    )
+    let forge = flag("--forge");
+    // the remote's URL names the forge when nothing else does
+    let remote_url = if forge.is_none() && std::env::var("CAKE_FORGE").is_err() {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(arg(args, "--repo", "."))
+            .args(["remote", "get-url", &arg(args, "--remote", "origin")])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    } else {
+        None
+    };
+    cake_forges::select(&cake_forges::Choice {
+        forge: forge.as_deref(),
+        remote_url: remote_url.as_deref(),
+        github: &arg(args, "--github", default_spec),
+        github_api: flag("--github-api").as_deref(),
+        gitlab_api: flag("--gitlab-api").as_deref(),
+    })
 }
 
 /// What is open: recorded replies (`--open`: the open change requests, `--stacks`: the stacks) or,
@@ -494,7 +519,7 @@ fn main() -> Result<()> {
                 }
                 // --github-repo with --open (or --github): the served PRs must be what the plan and
                 // the repo derive (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
-                let repo_name = arg(&args, "--github-repo", "");
+                let repo_name = repo_arg(&args);
                 let url = arg(&args, "--github", "");
                 let forge = forge_of(&args, "")?;
                 if !repo_name.is_empty()
@@ -785,7 +810,7 @@ fn main() -> Result<()> {
             // `GET …/pulls?state=open` / `…/stacks` arrays `ice --check --open` and
             // `serve pr --update --open` read. --out FILE (else stdout); --stacks FILE
             let cut = load()?;
-            let repo_name = arg(&args, "--github-repo", "");
+            let repo_name = repo_arg(&args);
             if repo_name.is_empty() {
                 bail!(
                     "usage: cake fetch --github-repo owner/name [--github api|http://127.0.0.1:PORT] [--out pulls.json] [--stacks stacks.json]"
@@ -823,7 +848,7 @@ fn main() -> Result<()> {
             // per slice: its open PR's state, draft, mergeability, checks (required or not) and
             // review decision, read through cake-gh
             let cut = load()?;
-            let repo_name = arg(&args, "--github-repo", "");
+            let repo_name = repo_arg(&args);
             if repo_name.is_empty() {
                 bail!(
                     "usage: cake status --github-repo owner/name [--github api|http://127.0.0.1:PORT] [--json]"
@@ -900,7 +925,7 @@ fn main() -> Result<()> {
             // a bors-style queue (cake-gh land.rs): the longest ready run from the bottom of the
             // first chain lands with ONE squash merge-async on its top PR. Dry run unless --apply.
             let cut = load()?;
-            let repo_name = arg(&args, "--github-repo", "");
+            let repo_name = repo_arg(&args);
             let url = arg(&args, "--github", "");
             if repo_name.is_empty() || url.is_empty() {
                 bail!(
@@ -1575,7 +1600,7 @@ fn main() -> Result<()> {
         Some("serve") if args.get(1).map(String::as_str) == Some("pr") => {
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
-            let repo_name = arg(&args, "--github-repo", "");
+            let repo_name = repo_arg(&args);
             if repo_name.is_empty() {
                 bail!("usage: cake serve pr --github-repo owner/name --dry-run");
             }
@@ -1703,8 +1728,17 @@ fn main() -> Result<()> {
             if forge.is_live() {
                 let mut signed = vec![];
                 for h in served_heads.clone() {
-                    for r in forge.unsigned_commit_blockers(&repo_name, &h)? {
-                        signed.push(format!("{h}: {r} requires signed commits"));
+                    match forge.unsigned_commit_blockers(&repo_name, &h) {
+                        Ok(rules) => {
+                            for r in rules {
+                                signed.push(format!("{h}: {r} requires signed commits"));
+                            }
+                        }
+                        // a dry run says what it could not check; a send does not guess
+                        Err(e) if dry && e.downcast_ref::<cake_forge::Unsupported>().is_some() => {
+                            eprintln!("{h}: {e:#}");
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
                 for s in &signed {
@@ -1728,16 +1762,28 @@ fn main() -> Result<()> {
                         cake_forge::BranchLookup::Missing { why } => {
                             wrong.push(format!("{h}: not on {} ({why})", forge.name()))
                         }
-                        cake_forge::BranchLookup::Found(tip) => {
-                            if let Some(l) = local.filter(|l| *l != tip.tree) {
-                                wrong.push(format!(
-                                    "{h}: {}'s {} has tree {}, the baked branch's tree is {l}",
-                                    forge.name(),
-                                    tip.commit,
-                                    tip.tree
-                                ));
+                        cake_forge::BranchLookup::Found(tip) => match &tip.tree {
+                            Some(t) => {
+                                if let Some(l) = local.filter(|l| l != t) {
+                                    wrong.push(format!(
+                                        "{h}: {}'s {} has tree {t}, the baked branch's tree is {l}",
+                                        forge.name(),
+                                        tip.commit
+                                    ));
+                                }
                             }
-                        }
+                            // a forge that does not say a branch's tree: the commit decides
+                            None => {
+                                let mine = tree::rev(&repo, &format!("refs/heads/{h}")).ok();
+                                if let Some(l) = mine.filter(|l| *l != tip.commit) {
+                                    wrong.push(format!(
+                                        "{h}: {}'s tip is {}, the baked branch is {l}",
+                                        forge.name(),
+                                        tip.commit
+                                    ));
+                                }
+                            }
+                        },
                     }
                 }
                 if !wrong.is_empty() {

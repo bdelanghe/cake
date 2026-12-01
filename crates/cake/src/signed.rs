@@ -257,7 +257,10 @@ fn carry_out(cake: &str, t: &Target, o: &Order) -> Result<String> {
     send.extend(["--expect-plan", &o.plan_sha256].map(String::from));
     let out: Value = serde_json::from_str(&run(&t.clone, cake, &args(&send))?)?;
     // the forge is the environment's: CAKE_FORGE and the proxy variable pass to the child cake
-    let forge = cake_forges::select(None, "api", None)?;
+    let forge = cake_forges::select(&cake_forges::Choice {
+        github: "api",
+        ..Default::default()
+    })?;
     let prs: Vec<String> = out["served"]
         .as_array()
         .into_iter()

@@ -31,40 +31,8 @@ pub fn root_for(
     flag: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<String> {
-    let url = if spec.is_empty() || is_api(spec) {
-        match flag
-            .map(str::to_string)
-            .or_else(|| env(API_ENV))
-            .filter(|u| !u.is_empty())
-        {
-            Some(u) => u,
-            None => bail!(
-                "no GitHub API URL: cake holds no credential and talks to a proxy that does; set {API_ENV} (or pass --github-api URL) to the proxy's address"
-            ),
-        }
-    } else {
-        spec.to_string()
-    };
-    check_root(&url)?;
-    Ok(url.trim_end_matches('/').to_string())
-}
-
-/// `http://` only on loopback; `https://` anywhere.
-fn check_root(url: &str) -> Result<()> {
-    if url.starts_with("https://") {
-        return Ok(());
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
-        bail!("{url}: give --github api, https://HOST, or http:// on loopback");
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let (host, port) = authority.rsplit_once(':').unwrap_or((authority, ""));
-    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") || port.parse::<u16>().is_err() {
-        bail!(
-            "{url}: plain http:// is only for a loopback address with a port (127.0.0.1:N, localhost:N); use https:// for anything else"
-        );
-    }
-    Ok(())
+    let direct = (!spec.is_empty() && !is_api(spec)).then_some(spec);
+    cake_forge::proxy::resolve_root("GitHub API", API_ENV, direct, flag, env)
 }
 
 /// Where GraphQL is for a REST root: `…/graphql`, but an Enterprise host's REST lives at
@@ -87,7 +55,7 @@ pub fn send(base: &str, req: &Request) -> Result<(u16, Value)> {
 /// [`graphql_url`]. The status is an answer, not an error: a 4xx returns `(status, body)`. Redirects
 /// are followed.
 pub fn send_to(root: &str, req: &Request) -> Result<(u16, Value)> {
-    check_root(root)?;
+    cake_forge::proxy::check_root(root)?;
     let url = if req.path == "/graphql" {
         graphql_url(root)
     } else {
@@ -97,29 +65,16 @@ pub fn send_to(root: &str, req: &Request) -> Result<(u16, Value)> {
             req.path.trim_start_matches('/')
         )
     };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
-        .user_agent("cake")
-        .build()
-        .into();
-    let mut b = ureq::http::Request::builder()
-        .method(req.method.as_str())
-        .uri(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    let body = if req.body.is_null() {
-        Vec::new()
-    } else {
-        b = b.header("Content-Type", "application/json");
-        req.body.to_string().into_bytes()
-    };
-    let fail = |e: &dyn std::fmt::Display| anyhow::anyhow!("{} {}: {e}", req.method, req.path);
-    let request = b.body(body).map_err(|e| fail(&e))?;
-    let mut resp = agent.run(request).map_err(|e| fail(&e))?;
-    let status = resp.status().as_u16();
-    let text = resp.body_mut().read_to_string().map_err(|e| fail(&e))?;
-    Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+    cake_forge::proxy::send(
+        &url,
+        &req.method,
+        &format!("{} {}", req.method, req.path),
+        &[
+            ("Accept", "application/vnd.github+json"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+        ],
+        &req.body,
+    )
 }
 
 /// Run a plan against `base`: PRs first, then stacks with the real numbers. Stops at the first

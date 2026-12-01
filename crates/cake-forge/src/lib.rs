@@ -6,6 +6,7 @@
 pub mod forge;
 pub mod land;
 pub mod ops;
+pub mod proxy;
 pub mod want;
 
 pub use forge::*;
