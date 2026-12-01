@@ -28,7 +28,10 @@ impl Drop for Server {
     }
 }
 
-fn start() -> Server {
+/// Sets up the fixture plan (repo `o/r`, wip `wip/x`, two slices) and calls `before` with the
+/// targets file's own directory, so a test can write a `shop-<owner>.json` there before the
+/// server starts; `start()` is this with nothing extra.
+fn start_with(before: impl FnOnce(&Path)) -> Server {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().to_path_buf();
     let work = root.join("work");
@@ -63,6 +66,7 @@ fn start() -> Server {
         ),
     )
     .unwrap();
+    before(&root);
     let mut child = Command::new(env!("CARGO_BIN_EXE_cake"))
         .args(["serve", "ui", "--targets"])
         .arg(&t)
@@ -85,6 +89,10 @@ fn start() -> Server {
         _d: d,
         dir,
     }
+}
+
+fn start() -> Server {
+    start_with(|_| {})
 }
 
 fn request(s: &Server, method: &str, path: &str) -> (u16, String) {
@@ -112,11 +120,60 @@ fn get(s: &Server, path: &str) -> String {
 }
 
 #[test]
-fn the_targets_page_lists_each_wip() {
+fn the_shop_page_is_titled_cake_shop_and_lists_each_wip() {
     let s = start();
     let b = get(&s, "/");
-    assert!(b.contains("<title>cake targets</title>"));
+    assert!(b.contains("<title>cake shop</title>"));
+    assert!(b.contains("<h1>cake shop</h1>"));
+    // no GitHub shop snapshot for owner "o": the configured target still shows, in words
     assert!(b.contains("href=\"/t/0\"") && b.contains("o/r") && b.contains("wip/x"));
+}
+
+#[test]
+fn the_shop_page_explains_how_cake_works_with_no_commerce_words() {
+    let s = start();
+    let b = get(&s, "/");
+    assert!(b.contains("<h2>How cake works</h2>"));
+    for step in ["wip", "plan", "ice", "bake", "serve", "Changeling"] {
+        assert!(b.contains(step), "how-it-works step {step:?} missing: {b}");
+    }
+    // a shop window, never a storefront
+    let lower = b.to_ascii_lowercase();
+    for word in ["buy", "price", "cart", "checkout", "sale"] {
+        assert!(!lower.contains(word), "commerce word {word:?} on the shop page");
+    }
+}
+
+#[test]
+fn the_shop_window_reads_its_github_snapshot_file_never_the_network() {
+    let snapshot = serde_json::json!({
+        "owner": "o",
+        "branch": "wip/x",
+        "repos": [{
+            "repo": "other",
+            "default_branch": "main",
+            "ahead_by": 2,
+            "behind_by": 1,
+            "status": "diverged",
+            "last_commit": "2026-11-20T00:00:00Z",
+            "prs_ready": 1,
+            "prs_draft": 2,
+            "private": true,
+            "description": "another repo of o",
+            "language": "Rust",
+            "pushed_at": "2026-11-21T00:00:00Z",
+        }]
+    });
+    let s = start_with(|root| {
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let b = get(&s, "/");
+    assert!(b.contains("other"), "{b}");
+    assert!(b.contains("another repo of o"));
+    assert!(b.contains("Rust"));
+    assert!(b.contains("private"));
+    assert!(b.contains("no cake plan yet"), "other has no target configured: {b}");
+    assert!(!b.contains("unavailable"), "a present snapshot is not an outage: {b}");
 }
 
 #[test]
@@ -125,11 +182,24 @@ fn every_page_follows_the_clax_page_contract() {
     for p in ["/", "/t/0", "/t/0/s/one", "/t/0/fridge", "/t/0/pins"] {
         let b = get(&s, p);
         assert!(b.contains("<title>") && b.contains("</title>"), "{p}: title");
-        assert!(b.contains(":root{--bg:"), "{p}: tokens on :root");
+        assert!(b.contains(":root{--ink:"), "{p}: tokens on :root");
         assert!(b.contains("prefers-color-scheme:dark"), "{p}: dark mode");
-        assert!(b.contains("body{background:var(--bg)"), "{p}: explicit body background");
+        assert!(b.contains("body{background:var(--page)"), "{p}: explicit body background");
         assert!(b.contains("width=device-width"), "{p}: phone width");
     }
+}
+
+#[test]
+fn the_target_page_has_its_sections_and_no_raw_json_dump() {
+    let s = start();
+    let b = get(&s, "/t/0");
+    assert!(b.contains("<h1>o/r</h1>"), "h1 is the repo, not repo+branch: {b}");
+    for h2 in ["<h2>Slices</h2>", "<h2>Differences from GitHub</h2>", "<h2>Fridge</h2>", "<h2>Pins</h2>"] {
+        assert!(b.contains(h2), "{h2} missing: {b}");
+    }
+    assert!(!b.contains("<pre"), "no raw dump on the target page: {b}");
+    // the stack heading names what it stands on, not the bare word "stack"
+    assert!(b.contains("On main, starting with"), "{b}");
 }
 
 #[test]
@@ -318,6 +388,10 @@ fn the_favicon_and_status_marks_are_served_and_every_image_has_alt_text() {
     for p in ["/", "/t/0", "/t/0/s/one", "/t/0/fridge", "/t/0/pins"] {
         let b = get(&s, p);
         assert!(b.contains("rel=\"icon\"") && b.contains("/assets/favicon-32.png"), "{p}");
+        assert!(
+            b.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/mark.svg\">"),
+            "{p}: svg favicon"
+        );
         for img in b.split("<img ").skip(1) {
             let tag = img.split('>').next().unwrap();
             let alt = tag.split("alt=\"").nth(1).and_then(|a| a.split('"').next());
@@ -352,4 +426,15 @@ fn the_favicon_and_status_marks_are_served_and_every_image_has_alt_text() {
     assert_eq!(st, 404);
     let (st, _) = raw(&s, "GET /assets/mark-iced.png HTTP/1.1\r\nHost: evil.example\r\n\r\n");
     assert_eq!(st, 403);
+}
+
+#[test]
+fn the_mark_is_served_as_svg_with_the_right_content_type() {
+    let s = start();
+    let r = bytes(&s, "GET", "/assets/mark.svg");
+    let at = r.windows(4).position(|w| w == b"\r\n\r\n").expect("a header") + 4;
+    let head = String::from_utf8_lossy(&r[..at]).to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("content-type: image/svg+xml"), "{head}");
+    assert!(String::from_utf8_lossy(&r[at..]).trim_start().starts_with("<svg"), "not an svg body");
 }
