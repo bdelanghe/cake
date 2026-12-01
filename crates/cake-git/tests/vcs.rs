@@ -275,6 +275,19 @@ fn walks_agree_with_rev_list() {
         Walk::new(main()).first_parent().order(Order::Oldest),
         &["rev-list", "--first-parent", "--reverse", "main"],
     );
+    // a first-parent walk is cut by everything the excluded commits reach, by any path
+    for not in ["a", "b", "main~2", "main^2"] {
+        walk_matches_binary(
+            &f,
+            Walk::new(Range::between(not, "main")).first_parent(),
+            &["rev-list", "--first-parent", &format!("{not}..main")],
+        );
+        walk_matches_binary(
+            &f,
+            Walk::new(Range::between(not, "main")).first_parent().order(Order::Oldest),
+            &["rev-list", "--first-parent", "--reverse", &format!("{not}..main")],
+        );
+    }
     walk_matches_binary(&f, Walk::new(main()).limit(3), &["rev-list", "-n", "3", "main"]);
     walk_matches_binary(&f, Walk::new(Range::between("a", "main")), &["rev-list", "a..main"]);
     walk_matches_binary(&f, Walk::new(Range::between("main", "a")), &["rev-list", "main..a"]);

@@ -2144,7 +2144,7 @@ fn main() -> Result<()> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let us = tree::units(&pop, &stand, &wip)?;
+            let us = tree::units(&LibgitVcs::at(&pop), &stand, &wip)?;
             let mut touched: Vec<&str> = us
                 .iter()
                 .filter(|u| {

@@ -193,29 +193,70 @@ fn find_renames(d: &mut git2::Diff<'_>) -> Result<()> {
 
 /// The commits of `w` (not yet ordered into their final order).
 fn walk_ids(r: &Repository, w: &Walk) -> Result<Vec<Oid>> {
-    let mut rw = r.revwalk().map_err(fail)?;
-    let topo = matches!(w.order, Order::Topological | Order::TopologicalOldest);
-    rw.set_sorting(if topo { Sort::TOPOLOGICAL } else { Sort::TIME })
-        .map_err(fail)?;
-    if w.first_parent {
-        rw.simplify_first_parent().map_err(fail)?;
-    }
-    for rev in &w.range.include {
-        rw.push(commit_of(r, rev)?.id()).map_err(fail)?;
-    }
+    let mut excluded: Vec<Oid> = vec![];
     for rev in &w.range.exclude {
-        rw.hide(commit_of(r, rev)?.id()).map_err(fail)?;
+        excluded.push(commit_of(r, rev)?.id());
     }
     if w.range.exclude_remote_refs {
         for rf in r.references_glob("refs/remotes/*").map_err(fail)?.flatten() {
             if let Ok(c) = rf.resolve().and_then(|x| x.peel_to_commit()) {
-                rw.hide(c.id()).map_err(fail)?;
+                excluded.push(c.id());
             }
         }
     }
+    let mut tips: Vec<Oid> = vec![];
+    for rev in &w.range.include {
+        tips.push(commit_of(r, rev)?.id());
+    }
+    let all: Vec<Oid> = if w.first_parent {
+        // the first-parent chain of each tip, up to what the excluded commits reach by any path
+        // (libgit2's own first-parent walk hides only along first parents, which git does not)
+        let mut hidden: std::collections::HashSet<Oid> = Default::default();
+        if !excluded.is_empty() {
+            let mut hw = r.revwalk().map_err(fail)?;
+            for e in &excluded {
+                hw.push(*e).map_err(fail)?;
+            }
+            for o in hw {
+                hidden.insert(o.map_err(fail)?);
+            }
+        }
+        let mut seen: std::collections::HashSet<Oid> = Default::default();
+        let mut chain: Vec<(i64, Oid)> = vec![];
+        for tip in tips {
+            let mut at = Some(tip);
+            while let Some(o) = at {
+                if hidden.contains(&o) || !seen.insert(o) {
+                    break;
+                }
+                let c = r.find_commit(o).map_err(fail)?;
+                chain.push((c.time().seconds(), o));
+                at = c.parent_ids().next();
+            }
+        }
+        if w.range.include.len() > 1 {
+            chain.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+        }
+        chain.into_iter().map(|(_, o)| o).collect()
+    } else {
+        let mut rw = r.revwalk().map_err(fail)?;
+        let topo = matches!(w.order, Order::Topological | Order::TopologicalOldest);
+        rw.set_sorting(if topo { Sort::TOPOLOGICAL } else { Sort::TIME })
+            .map_err(fail)?;
+        for t in tips {
+            rw.push(t).map_err(fail)?;
+        }
+        for e in excluded {
+            rw.hide(e).map_err(fail)?;
+        }
+        let mut all = vec![];
+        for o in rw {
+            all.push(o.map_err(fail)?);
+        }
+        all
+    };
     let mut out = vec![];
-    for o in rw {
-        let o = o.map_err(fail)?;
+    for o in all {
         let parents = r.find_commit(o).map_err(fail)?.parent_count();
         let keep = match w.merges {
             Merges::Include => true,
@@ -224,9 +265,6 @@ fn walk_ids(r: &Repository, w: &Walk) -> Result<Vec<Oid>> {
         };
         if keep {
             out.push(o);
-        }
-        if w.limit.is_some_and(|n| out.len() >= n) && !matches!(w.order, Order::Oldest | Order::TopologicalOldest) {
-            break;
         }
     }
     if let Some(n) = w.limit {
@@ -237,6 +275,7 @@ fn walk_ids(r: &Repository, w: &Walk) -> Result<Vec<Oid>> {
     }
     Ok(out)
 }
+
 
 /// Write `tree` under `dir`.
 fn export(r: &Repository, tree: &git2::Tree<'_>, dir: &Path) -> Result<()> {

@@ -158,8 +158,11 @@ Checked against the crates' own source (the registry copies, not memory):
 - **What libgit2 does not do identically to git, found by testing it against the binary** (the
   tests are in `crates/cake-git/tests/vcs.rs`): it writes `---`/`+++` lines for an empty added or
   deleted file that git leaves out; it writes a file-became-symlink as add-then-delete where git
-  writes delete-then-add; and its binary patch payload is deflated at a different zlib level than
-  git's. The first two are corrected in `print_patch`, so text patches are byte-identical to
+  writes delete-then-add; its binary patch payload is deflated at a different zlib level than
+  git's; and its first-parent walk hides only along first parents, where git hides everything the
+  excluded commits reach (the stand's `restack` test caught that: a side ref's chain was refused as
+  "amended or replaced"), so `walk(first_parent)` computes the hidden set itself. The first two are
+  corrected in `print_patch`, so text patches are byte-identical to
   `git diff` on every fixture (text, add, delete, mode change, CRLF, no-newline, empty file, pure
   rename, rename with edit, type change). The third cannot be, so a patch that carries binary
   content is still written by git (see 5, and the legacy `patch` functions).
@@ -204,7 +207,7 @@ did build and pass.
 
 ## 4. What remains behind `legacy_git`, by group
 
-`crates/cake-git/src/legacy.rs` has 25 spawns in 18 functions, behind one `Command::new("git")`
+`crates/cake-git/src/legacy.rs` has 24 spawns in 18 functions, behind one `Command::new("git")`
 (line 36). By group:
 
 - (a) 1 residual read, 2 functions (`patch`, `patch_for`): a patch that carries binary content.
@@ -216,7 +219,7 @@ did build and pass.
 
 Before: about 145 call sites, 8 spawn helpers. After: 0 outside `cake-git`. Every group (a) and (b)
 site above (about 120 call sites, from the tables) is a typed `Vcs` call answered by libgit2, bar
-the residual binary patch; the 25 spawns that remain are in the one file, each behind a typed
+the residual binary patch; the 24 spawns that remain are in the one file, each behind a typed
 method.
 
 ## 5. Behaviour I could not prove identical
@@ -263,10 +266,18 @@ All of these are covered by a test or a decision; none is silently different.
 10. **Ref name rules.** `is_branch_name` is libgit2's `Branch::name_is_valid`; `git check-ref-format
     --branch` is the old rule. The test compares the two over a list of names (including `@{-1}`,
     leading `-`, `..`, `.lock`, spaces, control characters, a trailing `/`).
-11. **Non-UTF-8 paths** come back lossily (U+FFFD), exactly as `String::from_utf8_lossy` over git's
+11. **Hooks.** `git update-ref` ran the repository's `reference-transaction` hook on every ref
+    update; libgit2 runs no hooks, so cake's own ref writes no longer trigger it. (cake never
+    relied on a hook; one test did, to simulate a racing writer, and now says that directly: see
+    `a_wip_that_moves_between_report_and_apply_is_a_plain_refusal_and_loses_nothing`, which runs
+    the stand in-process over a `Vcs` that delegates to `LibgitVcs` and commits on the wip the
+    moment the backup branch appears. That test is the abstraction paying for itself.) The group
+    (c)/(d) operations still run git, hooks included, except where the code already disabled them
+    (`core.hooksPath=/dev/null`).
+12. **Non-UTF-8 paths** come back lossily (U+FFFD), exactly as `String::from_utf8_lossy` over git's
     `-z` output did, and so cannot be used to address the same path again. A path that is not UTF-8
     could never round-trip before either.
-12. **`words_in`** replaces one `git grep -q -w -F` per name with one scan of the tree; for a name made
+13. **`words_in`** replaces one `git grep -q -w -F` per name with one scan of the tree; for a name made
     of letters, digits and `_` (all the callers pass) a whole-word match is a token match (tested
     against the binary, including binary files, which `git grep -q` also counts).
 
@@ -316,3 +327,11 @@ All of these are covered by a test or a decision; none is silently different.
    strictest. Fetch first (read-only), then `remote_ref`, then `push_leased`.
 5. **(a) residual**, whenever the unit id decision is made: drop `patch`/`patch_for`'s binary
    fallback.
+
+## 8. Test results for this slice
+
+`cargo test --workspace` (nix dev shell, `-j2`): origin/main at 22ba2d8, 275 passed, 0 failed;
+this branch, 312 passed, 0 failed (275 + the 37 new `cake-git` tests; the hook-based race test was
+replaced one for one by the in-process one). `cargo build --workspace --all-targets` is
+warning-free. `nix eval .#packages.aarch64-darwin.default.drvPath` evaluates with the new
+`Cargo.lock`; a full `nix build` was not run.
