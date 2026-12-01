@@ -22,6 +22,12 @@ pub struct ShopRow {
     /// open PRs by the user in this repo
     pub prs_ready: u64,
     pub prs_draft: u64,
+    /// From the repo listing already fetched by `repos`: no extra call per repo.
+    pub private: bool,
+    pub description: Option<String>,
+    pub language: Option<String>,
+    /// when the repo was last pushed to, any branch (ISO 8601); from the repo listing
+    pub pushed_at: String,
 }
 
 /// `compare/{base}...{head}`: branch names keep their `/`, which GitHub reads as part of the name.
@@ -35,9 +41,11 @@ fn is_not_found(e: &anyhow::Error) -> bool {
     e.to_string().contains("-> 404")
 }
 
-/// The non-archived repos of `owner` as (name, default branch): the caller's own repos (private
-/// ones too) when `owner` is `user`, else the organization's, else the user's public ones.
-pub fn repos(get: Get, owner: &str, user: &str) -> Result<Vec<(String, String)>> {
+/// The non-archived repos of `owner`, each the raw repo object (name, default branch, visibility,
+/// description, language, last pushed, and anything else GitHub sent): the caller's own repos
+/// (private ones too) when `owner` is `user`, else the organization's, else the user's public
+/// ones. Kept as the raw value so a caller can read more of it without a second call per repo.
+pub fn repos(get: Get, owner: &str, user: &str) -> Result<Vec<Value>> {
     let list = if owner == user {
         get_all(get, "/user/repos?affiliation=owner", None)?
     } else {
@@ -49,17 +57,11 @@ pub fn repos(get: Get, owner: &str, user: &str) -> Result<Vec<(String, String)>>
             Err(e) => return Err(e),
         }
     };
-    let mut out: Vec<(String, String)> = list
-        .iter()
-        .filter(|r| r["archived"] != true)
-        .filter_map(|r| {
-            Some((
-                r["name"].as_str()?.to_string(),
-                r["default_branch"].as_str()?.to_string(),
-            ))
-        })
+    let mut out: Vec<Value> = list
+        .into_iter()
+        .filter(|r| r["archived"] != true && r["name"].is_string() && r["default_branch"].is_string())
         .collect();
-    out.sort();
+    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(out)
 }
 
@@ -83,7 +85,9 @@ pub fn open_prs(get: Get, repo: &str, user: &str) -> Result<(u64, u64)> {
 /// is a 404), any other failure is an error.
 pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopRow>> {
     let mut rows = vec![];
-    for (name, default) in repos(get, owner, user)? {
+    for r in repos(get, owner, user)? {
+        let name = r["name"].as_str().unwrap_or_default().to_string();
+        let default = r["default_branch"].as_str().unwrap_or_default().to_string();
         let repo = format!("{owner}/{name}");
         let tip = match get(&format!("/repos/{repo}/branches/{}", enc(branch).replace("%2F", "/"))) {
             Ok(v) => v,
@@ -104,6 +108,10 @@ pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopR
                 .into(),
             prs_ready,
             prs_draft,
+            private: r["private"].as_bool().unwrap_or(false),
+            description: r["description"].as_str().map(str::to_string),
+            language: r["language"].as_str().map(str::to_string),
+            pushed_at: r["pushed_at"].as_str().unwrap_or("").into(),
         });
     }
     Ok(rows)

@@ -7,11 +7,19 @@
   {
     "name": "brand",
     "archived": false,
-    "default_branch": "main"
+    "default_branch": "main",
+    "private": false,
+    "description": null,
+    "language": null,
+    "pushed_at": "2026-10-01T00:00:00Z"
   },
   {
     "name": "cake",
     "archived": false,
-    "default_branch": "main"
+    "default_branch": "main",
+    "private": true,
+    "description": "The unhinged wip planning tool",
+    "language": "Rust",
+    "pushed_at": "2026-11-10T02:52:36Z"
   }
 ]

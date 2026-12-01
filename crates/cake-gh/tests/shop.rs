@@ -36,12 +36,17 @@ fn the_shop_has_one_row_per_unarchived_repo_that_has_the_branch() {
     assert_eq!((r.ahead_by, r.behind_by, r.status.as_str()), (3, 16, "diverged"));
     assert_eq!(r.last_commit, "2026-11-10T02:52:36Z");
     assert_eq!((r.prs_ready, r.prs_draft), (0, 0));
+    // from the repo listing already fetched by `repos`, no extra call per repo
+    assert!(r.private);
+    assert_eq!(r.description.as_deref(), Some("The unhinged wip planning tool"));
+    assert_eq!(r.language.as_deref(), Some("Rust"));
+    assert_eq!(r.pushed_at, "2026-11-10T02:52:36Z");
 }
 
 #[test]
 fn archived_repos_are_not_listed() {
     let list = repos(&mut getter, "bdelanghe", "bdelanghe").unwrap();
-    let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
+    let names: Vec<&str> = list.iter().map(|r| r["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["brand", "cake"]);
 }
 
