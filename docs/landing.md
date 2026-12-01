@@ -32,4 +32,4 @@ With `--land`, it then lands the ready run. `empathic/*` is never watched. A sch
 
 ## `cake signed-serve`
 
-`cake signed-serve --targets T --state D [--as cake-serve]` acts only on a Bobby-signed chitin message `cake serve <repo> <slice> plan <sha256>`: it bakes, pushes and serves that one slice, and replies with the link.
+`cake signed-serve --targets T --state D [--as cake-serve]` acts only on a Bobby-signed chitin message `cake serve <repo> <slice> plan <sha256>`: it bakes, pushes and serves that one slice, and replies with the link. One message `cake serve <repo> all <N> slices plan <sha256>` orders every slice of a plan instead (signing.md says exactly what that signature authorises).
