@@ -85,7 +85,7 @@ fn host_ok(host: &str, allow: &[String]) -> bool {
         || allow.iter().any(|a| *a == name)
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -205,20 +205,20 @@ fn diff_detail(d: &Value) -> String {
     )
 }
 
-/// Design tokens from the cake mark (docs/cake-design-system.html): the ink outline and icing
-/// surface, a fixed page background, and the six layer colours that each name one state. Dark
-/// mode swaps only ink, icing and page; a layer colour's own fill, and the dark-ink text on it,
-/// stay the same in both themes, which is what keeps them at or above WCAG AA (measured against
-/// the lightest layer, pink, at roughly 6:1) — so text is never white on a layer colour. Outlines
-/// and the hard offset shadow are always `--ink` too, so dark mode gets cream ones, never a
-/// separate (and lower-contrast) line colour of their own. No gradient, and no tracked uppercase
-/// on a heading: lowercase in the rounded face is the cake voice.
-const CSS: &str = ":root{--ink:#2a1a4a;--icing:#fffaf2;--page:#fbf4e6;--muted:#5b4d7a;\
---wip:#ff6f9f;--bake:#ffb13d;--pin:#ffc73a;--iced:#4fd9a0;--fridge:#63c8f2;--serve:#b59af5;--bad-chip:#ff6b5e;\
---on-layer:#2a1a4a;--bad:#9a2f22;--ok:#1b7a3a;--r:12px;--b:2.5px;--drop:4px 4px 0 var(--ink);\
---round:ui-rounded,\"SF Pro Rounded\",\"Nunito\",\"Arial Rounded MT Bold\",system-ui,sans-serif}\
-@media (prefers-color-scheme:dark){:root{--ink:#fdf3df;--icing:#241a3d;--page:#160f29;--muted:#cfc3e8;--bad:#ff8a80;--ok:#7fd99a}}\
-*{box-sizing:border-box}html{background:var(--page)}\
+/// Design tokens live in `design/tokens.json` (the single source of truth, W3C Design Tokens
+/// Community Group format) and are generated to `design/tokens.css` by `design/gen-tokens.ts`;
+/// this `include_str!`s that generated file, so the pages and the Storybook build
+/// (`design/storybook/`) read the same tokens and cannot drift: the ink outline and icing surface,
+/// a fixed page background, and the six layer colours that each name one state. Dark mode swaps
+/// only ink, icing, page, muted, bad and ok; a layer colour's own fill, and the dark-ink text on it
+/// (`--on-layer`), stay the same in both themes, which is what keeps them at or above WCAG AA
+/// (measured against the lightest layer, pink, at roughly 6:1), so text is never white on a layer
+/// colour. Outlines and the hard offset shadow are always `--ink` too. No tracked uppercase on a
+/// heading: lowercase in the rounded face is the cake voice. The rest of this constant (component
+/// rules: `.card`, `.chip`, `.mark`, ...) is cake's own CSS, not a token and not generated.
+pub(crate) const CSS: &str = concat!(
+    include_str!("../../../design/tokens.css"),
+    "*{box-sizing:border-box}html{background:var(--page)}\
 body{background:var(--page);color:var(--ink);font:16px/1.5 system-ui,sans-serif;margin:0 auto;padding:12px;max-width:44rem}\
 h1,h2,h3{font-family:var(--round);font-weight:800;line-height:1.2}\
 a{color:var(--ink);text-decoration:underline;text-underline-offset:3px}a:focus-visible,button:focus-visible{outline:3px solid var(--fridge);outline-offset:2px}\
@@ -233,7 +233,8 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
 .chip.pinned{background:var(--pin)}.chip.iced{background:var(--iced)}.chip.served{background:var(--serve)}\
 .chip.fridge{background:var(--fridge)}.chip.wip{background:var(--wip)}.chip.bad{background:var(--bad-chip)}\
 .muted{color:var(--muted)}.bad{color:var(--bad)}.ok{color:var(--ok)}code{word-break:break-all}nav{margin-bottom:8px}\
-.mark{height:1.2em;width:auto;vertical-align:-.2em}.mark-lg{width:84px;height:84px;display:block;margin:4px 0 8px}";
+.mark{height:1.2em;width:auto;vertical-align:-.2em}.mark-lg{width:84px;height:84px;display:block;margin:4px 0 8px}"
+);
 
 /// The brand images the pages use (assets/, cut from the sticker sheet), served from the binary:
 /// the favicon, the mark, and the status marks (lock = pinned, check = iced, snowflake = fridge).
@@ -248,7 +249,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
 
 /// Alt text for the cake mark, shared by every page that shows it (assets/README.md keeps the
 /// same text for the README and docs).
-const MARK_ALT: &str = "cake: a slice of rainbow layer cake with white icing and sprinkles";
+pub(crate) const MARK_ALT: &str = "cake: a slice of rainbow layer cake with white icing and sprinkles";
 
 /// The bytes and content type at `path` (`/assets/<name>`, or the `/favicon.ico` browsers ask for
 /// unprompted).
@@ -260,10 +261,16 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     ASSETS.iter().find(|(n, _, _)| *n == name).map(|(_, ct, b)| (*ct, *b))
 }
 
-/// A status mark with its own alt text (a screen reader says what the picture is; the word beside
-/// it says what it means).
+/// A brand image at some CSS class (`mark`, inline with text, or `mark-lg`, the shop window's own
+/// size), with its own alt text: a screen reader says what the picture is; the word beside it
+/// says what it means.
+pub(crate) fn mark_img(class: &str, file: &str, alt: &str) -> String {
+    format!("<img class=\"{class}\" src=\"/assets/{file}\" alt=\"{alt}\">")
+}
+
+/// A status mark at the inline `mark` size (lock, check, snowflake beside a word).
 fn mark(file: &str, alt: &str) -> String {
-    format!("<img class=\"mark\" src=\"/assets/{file}\" alt=\"{alt}\">")
+    mark_img("mark", file, alt)
 }
 
 /// `title` names the browser tab; `h1` is the page's own heading, which does not have to repeat
@@ -592,10 +599,7 @@ impl Ui {
     /// shop window of every owner's repos that have the wip branch. No prices, carts or sales —
     /// this is a window to look through, not a storefront to buy from.
     fn index(&self) -> String {
-        let mut b = format!(
-            "<img class=\"mark-lg\" src=\"/assets/mark.svg\" alt=\"{}\">",
-            esc(MARK_ALT)
-        );
+        let mut b = mark_img("mark-lg", "mark.svg", MARK_ALT);
         b += "<p>A shop window over the slices in flight: read what each one is for, and follow the ones that are ready into Changeling.</p>";
         b += "<h2>How cake works</h2><ol>";
         b += "<li>wip: one commit holds everything in flight, on a branch named wip/&lt;you&gt;.</li>";
