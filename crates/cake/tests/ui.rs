@@ -119,6 +119,88 @@ fn get(s: &Server, path: &str) -> String {
     body
 }
 
+/// Every internal address (`href` or `src` starting with `/`) reachable from the front page, with
+/// its status and the page that links to it. The one place that says a cake page may not link to
+/// an address the server does not answer.
+fn crawl(s: &Server) -> Vec<(String, u16, String)> {
+    let mut seen: Vec<(String, u16, String)> = vec![];
+    let mut queue: Vec<(String, String)> = vec![("/".to_string(), "(start)".to_string())];
+    while let Some((path, from)) = queue.pop() {
+        if seen.iter().any(|(p, _, _)| *p == path) {
+            continue;
+        }
+        assert!(seen.len() < 200, "the crawl does not end: {seen:?}");
+        // bytes, not text: the pages link to images, and a PNG is not UTF-8 (`raw` would read it as no reply)
+        let mut c = TcpStream::connect(&s.addr).unwrap();
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut bytes = vec![];
+        let _ = c.read_to_end(&mut bytes);
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        let status: u16 = body
+            .split_whitespace()
+            .nth(1)
+            .and_then(|w| w.parse().ok())
+            .unwrap_or_else(|| panic!("no reply for {path} (linked from {from})"));
+        seen.push((path.clone(), status, from));
+        for attr in ["href=\"", "src=\""] {
+            for piece in body.split(attr).skip(1) {
+                let link = piece.split('"').next().unwrap_or("").replace("&amp;", "&");
+                if link.starts_with('/') && !link.starts_with("//") {
+                    queue.push((link, path.clone()));
+                }
+            }
+        }
+    }
+    seen
+}
+
+fn dead(seen: &[(String, u16, String)]) -> Vec<String> {
+    seen.iter()
+        .filter(|(_, st, _)| *st != 200)
+        .map(|(p, st, from)| format!("{st} {p} (linked from {from})"))
+        .collect()
+}
+
+#[test]
+fn no_page_links_to_an_address_the_server_does_not_answer() {
+    let s = start();
+    let seen = crawl(&s);
+    assert_eq!(dead(&seen), Vec::<String>::new());
+    // the crawl really went through the site: the target, both slices, the fridge and the pins
+    for p in ["/t/0", "/t/0/s/one", "/t/0/s/two", "/t/0/fridge", "/t/0/pins"] {
+        assert!(seen.iter().any(|(q, _, _)| q == p), "{p} was not reached: {seen:?}");
+    }
+}
+
+#[test]
+fn a_slice_whose_id_holds_a_slash_has_a_page_and_every_link_to_it_works() {
+    let s = start();
+    // ids as every plan served to GitHub has them: `pr/<name>`
+    std::fs::write(
+        s.dir.join("plan.toml"),
+        PLAN.replace("id='one'", "id='pr/one'").replace("id='two'", "id='pr/two'"),
+    )
+    .unwrap();
+    std::fs::write(
+        s.dir.join("cake.pins"),
+        "[[pin]]\nslice = 'pr/one'\ntree = 'abc123'\nbody_sha256 = 'def456'\n",
+    )
+    .unwrap();
+    let b = get(&s, "/t/0/s/pr/one");
+    assert!(b.contains("feat: one"), "{b}");
+    let seen = crawl(&s);
+    assert_eq!(dead(&seen), Vec::<String>::new());
+    for p in ["/t/0/s/pr/one", "/t/0/s/pr/two"] {
+        assert!(seen.iter().any(|(q, _, _)| q == p), "{p} was not reached: {seen:?}");
+    }
+    // an id that is not a slice of the plan is still not found
+    let (st, _) = request(&s, "GET", "/t/0/s/pr/none");
+    assert_eq!(st, 404);
+    let (st, _) = request(&s, "GET", "/t/0/s/");
+    assert_eq!(st, 404);
+}
+
 #[test]
 fn the_shop_page_is_titled_cake_shop_and_lists_each_wip() {
     let s = start();
