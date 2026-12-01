@@ -204,6 +204,14 @@ pub(crate) const MARK_ALT: &str = "cake: a slice of rainbow layer cake with whit
 /// yet, so drift from GitHub cannot be known.
 pub(crate) const NO_SNAPSHOT: &str = "no GitHub snapshot: drift unknown";
 
+/// Shown on a target's pins page when it has no pins.
+pub(crate) const NOTHING_PINNED: &str = "nothing is pinned";
+
+/// Shown in the shop window when an owner has no repo with the wip branch yet.
+pub(crate) fn no_branch_notice(owner: &str) -> String {
+    format!("no repo of {owner} has your wip branch yet")
+}
+
 /// The bytes and content type at `path` (`/assets/<name>`, or the `/favicon.ico` browsers ask for
 /// unprompted).
 fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
@@ -580,7 +588,7 @@ impl Ui {
             b += &format!("<h3>{}</h3>", esc(owner));
             match self.shop_rows(owner) {
                 Ok(rows) if rows.is_empty() => {
-                    b += &notice("muted", &format!("no repo of {owner} has your wip branch yet"));
+                    b += &notice("muted", &no_branch_notice(owner));
                 }
                 Ok(rows) => {
                     for r in &rows {
@@ -800,7 +808,7 @@ impl Ui {
             );
         }
         if b.is_empty() {
-            b = notice("muted", "nothing is pinned");
+            b = notice("muted", NOTHING_PINNED);
         }
         Ok(page(&format!("pins: {}", w.branch), "pins", &b))
     }

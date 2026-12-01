@@ -56,11 +56,15 @@ From a clean checkout:
 design/build.sh
 ```
 
-This runs, in order: generate `tokens.css` from `tokens.json` and check it is not stale (plus the
-`bun test` drift gate, when bun is available); build the `cake` binary and run `cake ui parts`
-into `design/parts/`; install Storybook's pinned dependencies and generate its stories from
-`parts.json`; `storybook build` into `design/storybook-static/`, with every asset URL relative so
-the build works mounted at `/cake/` rather than a domain root.
+This runs, in order: **verify** (never regenerate) that the committed `tokens.css` still matches
+`tokens.json` — a deliberate choice: `cake` and CI compile the committed file, so a step that
+regenerated it here could let a stale, out-of-date `tokens.css` reach CI unnoticed, exactly what
+the drift gate exists to catch (plus the `bun test` drift gate, when bun is available); build the
+`cake` binary and run `cake ui parts` into `design/parts/`; install Storybook's pinned
+dependencies and generate its stories from `parts.json`; `storybook build` into
+`design/storybook-static/`, with every asset URL relative so the build works mounted at `/cake/`
+rather than a domain root. After editing `tokens.json`, regenerate by hand first (see below) and
+commit the result — `build.sh` will then verify it.
 
 It uses whatever of `bun`/`node`/`npm`/`cargo` is already on `PATH`, falling back to
 `nix shell nixpkgs#nodejs_22` / `nix shell nixpkgs#cargo nixpkgs#rustc` otherwise. `cargo` runs

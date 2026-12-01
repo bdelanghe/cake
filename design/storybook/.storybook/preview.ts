@@ -9,8 +9,9 @@ import "./story-chrome.css";
 
 const preview: Preview = {
   parameters: {
-    // addon-a11y: every story's canvas is checked (not just one you opened), surfaced on the
-    // Accessibility panel; "todo" would only log to console, so failures stay visible.
+    // addon-a11y audits the story currently open on its Accessibility panel. "todo" surfaces
+    // violations there (and in a CI run of `test-storybook`, were one set up) without failing
+    // this static build; "error" would throw instead.
     a11y: { test: "todo" },
     backgrounds: { disable: true }, // the page's own --page token already sets a real background
   },

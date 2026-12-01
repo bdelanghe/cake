@@ -169,13 +169,13 @@ pub fn parts() -> Vec<Part> {
         "notice",
         "nothing-pinned",
         "Shown on a target's pins page when nothing is pinned.",
-        ui::notice("muted", "nothing is pinned"),
+        ui::notice("muted", ui::NOTHING_PINNED),
     ));
     v.push(part(
         "notice",
         "empty-shop",
         "Shown when an owner has no repo with the wip branch yet.",
-        ui::notice("muted", "no repo of <owner> has your wip branch yet"),
+        ui::notice("muted", &ui::no_branch_notice("<owner>")),
     ));
 
     // mark: the brand image, at the shop window's size.
