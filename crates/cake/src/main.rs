@@ -1,6 +1,7 @@
 mod accept;
 mod approvers;
 mod hook;
+mod locate;
 mod signed;
 mod ui;
 mod watch;
@@ -38,6 +39,7 @@ macro_rules! print {
 
 const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/slice/pr.toml] [--out DIR] [--json]
   hook pre-tool-use [--log FILE]   log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input
+  where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
@@ -783,6 +785,21 @@ fn main() -> Result<()> {
             };
             if let Some(log) = log {
                 let _ = hook::append(&log, &hook::lines(&event, ts));
+        Some("where") => {
+            // read-only (locate.rs): is this directory served, where is the plan, what is the wip, the next command
+            let mut targets: Vec<PathBuf> = args
+                .windows(2)
+                .filter(|w| w[0] == "--targets")
+                .map(|w| PathBuf::from(&w[1]))
+                .collect();
+            if targets.is_empty() {
+                targets = locate::default_targets();
+            }
+            let rep = locate::report(&repo, &targets)?;
+            if as_json {
+                show(serde_json::to_value(&rep)?);
+            } else {
+                print!("{}", rep.text());
             }
         }
         Some("watch") => {
