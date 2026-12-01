@@ -92,6 +92,8 @@ pub trait Vcs {
             .map(|b| b.iter().take(8000).any(|b| *b == 0))
             .unwrap_or(false)
     }
+    /// The URL configured for the remote `name`; `None` when there is no such remote.
+    fn remote_url(&self, name: &str) -> Result<Option<String>>;
     /// Whether `name` is acceptable as a branch name.
     fn is_branch_name(&self, name: &str) -> bool;
     /// The branch the checkout is on (short name); `None` when HEAD is detached.

@@ -676,6 +676,14 @@ impl Vcs for LibgitVcs {
         })
     }
 
+    fn remote_url(&self, name: &str) -> Result<Option<String>> {
+        self.with(|r| match r.find_remote(name) {
+            Ok(rm) => Ok(rm.url().map(String::from)),
+            Err(e) if e.code() == ErrorCode::NotFound => Ok(None),
+            Err(e) => Err(fail(e)),
+        })
+    }
+
     fn is_branch_name(&self, name: &str) -> bool {
         git2::Branch::name_is_valid(name).unwrap_or(false)
     }

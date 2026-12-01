@@ -371,14 +371,10 @@ fn forge_of(args: &[String], default_spec: &str) -> Result<Box<dyn cake_forge::F
     let forge = flag("--forge");
     // the remote's URL names the forge when nothing else does
     let remote_url = if forge.is_none() && std::env::var("CAKE_FORGE").is_err() {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(arg(args, "--repo", "."))
-            .args(["remote", "get-url", &arg(args, "--remote", "origin")])
-            .output()
+        LibgitVcs::at(arg(args, "--repo", "."))
+            .remote_url(&arg(args, "--remote", "origin"))
             .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .flatten()
     } else {
         None
     };

@@ -1757,6 +1757,7 @@ impl cake_git::Vcs for Racy<'_> {
         export_tree(rev: &str, dir: &Path) -> cake_git::Result<()>;
         index_apply(idx: &cake_git::ScratchIndex, patch: &cake_git::Patch) -> cake_git::Result<()>;
         index_unapplies(idx: &cake_git::ScratchIndex, patch: &cake_git::Patch) -> bool;
+        remote_url(name: &str) -> cake_git::Result<Option<String>>;
         worktrees() -> cake_git::Result<Vec<cake_git::Worktree>>;
         dirty(path: &Path) -> cake_git::Result<Vec<cake_git::StatusEntry>>;
         worktree_add(path: &Path, at: &str) -> cake_git::Result<()>;

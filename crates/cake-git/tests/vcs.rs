@@ -1186,3 +1186,12 @@ fn remotes_fetch_lease_and_push() {
     v1.push_leased("origin", &c2, "refs/heads/topic", &Lease::At(theirs)).unwrap();
     assert_eq!(v1.remote_ref("origin", "refs/heads/topic").unwrap(), Some(c2));
 }
+
+#[test]
+fn a_remotes_configured_url() {
+    let f = Fx::new();
+    f.repo.remote("origin", "https://gitlab.example/g/p.git").unwrap();
+    assert_eq!(f.vcs.remote_url("origin").unwrap().as_deref(), Some("https://gitlab.example/g/p.git"));
+    assert_eq!(f.git(&["remote", "get-url", "origin"]).trim(), "https://gitlab.example/g/p.git");
+    assert_eq!(f.vcs.remote_url("nope").unwrap(), None);
+}

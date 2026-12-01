@@ -143,7 +143,7 @@ Checked against the crates' own source (the registry copies, not memory):
   `simplify_first_parent`, `hide`, topological and time sorts, `Diff` with `show_binary`,
   `context_lines`, `find_similar`, `Patch::line_stats`, `Index::open/read_tree/write_tree_to`,
   `reference_matching` (atomic compare-and-swap of a ref), `Reference::delete` (refused if the ref
-  moved), and, for the network slice, `RemoteCallbacks::credentials` and `push_negotiation`
+  moved), and, for the network slice, `push_negotiation`
   (cancels the push before anything is sent when the callback errors; its `PushUpdate` carries the
   remote's advertised old id and the new id, which is exactly what `--force-with-lease` compares).
 - **gix is in the lockfile (0.88, from jj-lib) but is not enough, and two libraries are not
@@ -295,13 +295,15 @@ All of these are covered by a test or a decision; none is silently different.
   that moves between advertisement and update, and a non-fast-forward with the right lease (which
   must go through). The slice-1 test `remotes_fetch_lease_and_push` already pins those outcomes for
   the binary; the library must satisfy the same test unchanged.
-- **Credentials.** `RemoteCallbacks::credentials`: a token from `GH_TOKEN`, then `GITHUB_TOKEN`,
-  as an HTTPS user-password pair, read from the environment at the moment the callback fires, held
-  in a type that has no `Debug`/`Display`, never put in a URL, an error, a log line or a child's
-  environment. No token in the environment: no prompt (the binary was run with
-  `GIT_TERMINAL_PROMPT=0`'s equivalent); the call fails with the remote's refusal. This needs the
-  `https` feature of `git2` (libgit2's own TLS through the platform, or vendored openssl): decide
-  that with the nix build in mind when the slice starts.
+- **No credentials, at all.** cake holds none ("no auth for cake"; credentials live in the proxy).
+  There is no `RemoteCallbacks::credentials` callback that reads a secret, no `GH_TOKEN` or
+  `GITHUB_TOKEN`, and nothing put in a URL, a log line or a child's environment. The remote URL is
+  whatever is configured (the cake-owned host store reached over the tailnet, or the proxy in front
+  of the forge); transport authentication is the network's. If the remote demands credentials the
+  operation fails with an error that names the remote and says it asked for credentials cake does
+  not have; it never prompts. Which transports `git2` needs follows from that: a tailnet or proxy
+  URL in plain `http`/`git`/`file` form needs none of libgit2's TLS, so the `https` feature (and
+  its nix cost) is only wanted if the configured URL is `https`. Decide when the slice starts.
 
 ## 7. Order of the remaining slices
 
@@ -323,7 +325,7 @@ All of these are covered by a test or a decision; none is silently different.
 3. **(d) `replay`** (the rebase) on `Repository::rebase`: it runs the stand's whole proof, so it
    goes after (c), when a scratch worktree is already libgit2's, and with the committer fallback
    (`cake stand <cake@localhost>`) as an explicit parameter instead of an environment probe.
-4. **(e)** last: it adds a TLS dependency and credentials, and its contract (section 6) is the
+4. **(e)** last: it may add a TLS dependency, and its contract (section 6) is the
    strictest. Fetch first (read-only), then `remote_ref`, then `push_leased`.
 5. **(a) residual**, whenever the unit id decision is made: drop `patch`/`patch_for`'s binary
    fallback.
@@ -335,3 +337,13 @@ this branch, 312 passed, 0 failed (275 + the 37 new `cake-git` tests; the hook-b
 replaced one for one by the in-process one). `cargo build --workspace --all-targets` is
 warning-free. `nix eval .#packages.aarch64-darwin.default.drvPath` evaluates with the new
 `Cargo.lock`; a full `nix build` was not run.
+
+## 9. After the rebase onto the forge stack
+
+The sibling's forge-inference `git remote get-url` spawn (in `main.rs`) is the typed
+`Vcs::remote_url`, answered by libgit2's remote config (a read, so group (a), not (e)). It differs
+from the binary only in that libgit2 returns the URL as configured, without `url.<base>.insteadOf`
+rewriting, which is enough to name a forge. The one-spawn property holds.
+
+On the rebased stack (after `forge-trait`): 325 passed, 0 failed across the workspace
+(cake-git 38, cake stand 52, cake 50, bake 14, ...). Formatting and `nix build` are left to CI.
