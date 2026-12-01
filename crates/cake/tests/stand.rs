@@ -605,7 +605,9 @@ fn a_wip_worktree_in_the_middle_of_a_rebase_is_refused() {
         .arg("-C")
         .arg(&w.work)
         .args(["rebase", "-q", "-i", "HEAD~1"])
-        .env("GIT_SEQUENCE_EDITOR", "perl -pi -e 's/^pick/edit/'")
+        // sed, not perl: the nix build's sandbox has no perl (`-i.bak` is the one spelling GNU and
+        // BSD sed both take)
+        .env("GIT_SEQUENCE_EDITOR", "sed -i.bak -e 's/^pick/edit/'")
         .envs(ENV)
         .output()
         .unwrap();
