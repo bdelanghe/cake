@@ -100,11 +100,10 @@ fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
     let text = format!("{e:#}");
     eprintln!("{what}: {text}");
     let why = if text.contains("bad object") || text.contains("unknown revision") {
-        "the serving clone is missing a commit the plan needs, so it needs a fetch"
-    } else if text.contains("not iced") {
-        "the plan no longer cuts this wip, so it is not iced"
+        // a commit the clone has not fetched, or a base the plan misnames: both read the same from here
+        "the plan names a commit or branch this target's clone does not have"
     } else if text.contains("No such file or directory") {
-        "a file the plan needs is not where this target says it is"
+        "a file, directory or program this target needs is not where it is expected"
     } else {
         "cake could not read this target"
     };
