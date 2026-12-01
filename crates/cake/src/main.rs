@@ -1,5 +1,6 @@
 mod accept;
 mod approvers;
+mod hook;
 mod signed;
 mod ui;
 mod watch;
@@ -36,6 +37,7 @@ macro_rules! print {
 }
 
 const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/slice/pr.toml] [--out DIR] [--json]
+  hook pre-tool-use [--log FILE]   log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
@@ -764,6 +766,23 @@ fn main() -> Result<()> {
             }
             if !all {
                 bail!("some slices cannot be served (the `#` lines say why); queue only the lines without `#`");
+            }
+        }
+        Some("hook") => {
+            // log-only (hook.rs): one Claude Code PreToolUse event on stdin; a line per git, gh or jj write
+            // verb of a Bash call goes to the log. Nothing is printed and nothing here fails the caller: an
+            // event that does not parse, or a log that cannot be written, is dropped.
+            if args.get(1).map(String::as_str) != Some("pre-tool-use") {
+                bail!("usage: cake hook pre-tool-use [--log FILE]");
+            }
+            let mut event = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut event);
+            let log = match arg(&args, "--log", "").as_str() {
+                "" => hook::default_log(),
+                f => Some(PathBuf::from(f)),
+            };
+            if let Some(log) = log {
+                let _ = hook::append(&log, &hook::lines(&event, ts));
             }
         }
         Some("watch") => {
