@@ -92,6 +92,38 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Where Changeling serves GitHub's paths (`github.com/o/r/...` is `<this>/o/r/...`).
+const CHANGELING_GH: &str = "https://changeling.tail556f5b.ts.net/gh";
+
+/// A ref as a URL path: its slashes stay (Changeling and GitHub read `wip/x` as written), every
+/// byte outside the unreserved set is percent-encoded.
+fn ref_path(r: &str) -> String {
+    r.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// A link to the diff of `branch` in Changeling: against `base` when one is known, else against
+/// the repository's default branch (Changeling's compare with the base left out). `repo` is
+/// `owner/name`. The link text names the repository, so a list of them reads apart.
+fn changeling_diff(repo: &str, base: Option<&str>, branch: &str) -> String {
+    let spec = match base {
+        Some(b) => format!("{}...{}", ref_path(b), ref_path(branch)),
+        None => ref_path(branch),
+    };
+    format!(
+        "<a href=\"{CHANGELING_GH}/{}/compare/{spec}\">{} {} diff in Changeling</a>",
+        ref_path(repo),
+        esc(repo),
+        esc(branch)
+    )
+}
+
 /// Who a [`cake_gh::Difference`] (carried here as `Value`, `field`/`pr`/`slice`/`github`/`cake`)
 /// is about, in words.
 fn diff_who(d: &Value) -> String {
@@ -441,8 +473,9 @@ impl Ui {
     /// shape as `self.snapshot` for a target's GitHub snapshot) and a malformed one.
     ///
     /// With the rows comes the snapshot's `observed` day (`None` for a file an older `cake shop`
-    /// wrote, which did not record one).
-    fn shop_rows(&self, owner: &str) -> Result<(Vec<Value>, Option<String>), String> {
+    /// wrote, which did not record one) and the `branch` the snapshot looked for in every repo.
+    #[allow(clippy::type_complexity)]
+    fn shop_rows(&self, owner: &str) -> Result<(Vec<Value>, Option<String>, Option<String>), String> {
         let dir = self
             .shop_dir
             .as_ref()
@@ -455,16 +488,21 @@ impl Ui {
             .as_array()
             .cloned()
             .ok_or_else(|| format!("{path:?}: no repos field"))?;
-        Ok((rows, v["observed"].as_str().map(str::to_string)))
+        Ok((
+            rows,
+            v["observed"].as_str().map(str::to_string),
+            v["branch"].as_str().map(str::to_string),
+        ))
     }
 
     /// A card for configured target `i`, linking to its page. The index always shows one per
     /// target the shop snapshot does not list, so `/t/N` is reachable whatever the snapshot holds.
     fn target_card(i: usize, w: &Wip) -> String {
         format!(
-            "<div class=\"card\"><p><a href=\"/t/{i}\">{}</a></p><p class=\"muted\">plan branch {}</p></div>",
+            "<div class=\"card\"><p><a href=\"/t/{i}\">{}</a></p><p class=\"muted\">plan branch {}</p><p>{}</p></div>",
             esc(&w.repo),
-            esc(&w.branch)
+            esc(&w.branch),
+            changeling_diff(&w.repo, None, &w.branch)
         )
     }
 
@@ -472,7 +510,7 @@ impl Ui {
     /// visibility, description, language, open PRs, last pushed) plus cake's own (ahead/behind
     /// the default branch, and whether it has a plan here already) — read entirely from the one
     /// `cake shop` call for its owner, no further request per repo.
-    fn shop_card(&self, owner: &str, r: &Value) -> String {
+    fn shop_card(&self, owner: &str, branch: Option<&str>, r: &Value) -> String {
         let name = r["repo"].as_str().unwrap_or("");
         let target = self
             .targets
@@ -514,6 +552,14 @@ impl Ui {
             Some(i) => format!("<p><a href=\"/t/{i}\">has a cake plan</a></p>"),
             None => "<p class=\"muted\">no cake plan yet</p>".into(),
         };
+        // the wip's whole diff against the default branch, read in Changeling (no PR needed)
+        if let Some(branch) = branch.filter(|_| !name.is_empty()) {
+            let base = Some(default_branch).filter(|d| !d.is_empty());
+            b += &format!(
+                "<p>{}</p>",
+                changeling_diff(&format!("{owner}/{name}"), base, branch)
+            );
+        }
         b += "</div>";
         b
     }
@@ -543,7 +589,7 @@ impl Ui {
         for owner in &owners {
             b += &format!("<h3>{}</h3>", esc(owner));
             match self.shop_rows(owner) {
-                Ok((rows, observed)) => {
+                Ok((rows, observed, branch)) => {
                     b += &match &observed {
                         Some(day) => format!(
                             "<p class=\"muted\">GitHub data observed {}.</p>",
@@ -558,7 +604,7 @@ impl Ui {
                         );
                     }
                     for r in &rows {
-                        b += &self.shop_card(owner, r);
+                        b += &self.shop_card(owner, branch.as_deref(), r);
                     }
                     // a configured target the snapshot does not list (another branch name, added
                     // since, archived) still gets its card: the index is the only way to /t/N
@@ -593,7 +639,11 @@ impl Ui {
         let cut = self.cut(w)?;
         let pins = self.pins(w)?;
         let shown = self.verb(w, &["show"]);
-        let mut b = format!("<p class=\"muted\">branch {}</p>{PROVENANCE}", esc(&w.branch));
+        let mut b = format!(
+            "<p class=\"muted\">branch {}</p><p>{}</p>{PROVENANCE}",
+            esc(&w.branch),
+            changeling_diff(&w.repo, cut.meta.trunk.as_deref(), &w.branch)
+        );
         b += "<h2>Slices</h2>";
         b += &match &shown {
             Ok(v) if v["iced"] == true => {
