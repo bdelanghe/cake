@@ -220,7 +220,7 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         "--github-repo",
         &w.repo,
         "--github",
-        "gh",
+        "api",
         "--update",
     ]))?;
     let mut detail = format!("served {}", w.repo);
@@ -233,7 +233,7 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
             "--github-repo",
             &w.repo,
             "--github",
-            "gh",
+            "api",
             "--apply",
         ]))?;
         detail += &format!("; land: {}", l.trim().lines().last().unwrap_or(""));

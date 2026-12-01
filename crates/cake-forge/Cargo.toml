@@ -1,0 +1,13 @@
+[package]
+name = "cake-forge"
+description = "cake's own vocabulary for a code forge: change requests, checks, stacks, and the Forge trait a forge implements"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cake-core = { path = "../cake-core" }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }

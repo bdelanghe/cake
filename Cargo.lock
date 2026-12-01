@@ -210,6 +210,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cake-core",
+ "cake-forge",
+ "cake-forges",
  "cake-gh",
  "jj-verbs",
  "serde",
@@ -230,12 +232,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "cake-forge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cake-core",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "cake-forges"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cake-core",
+ "cake-forge",
+ "cake-gh",
+ "cake-gitlab",
+ "serde_json",
+]
+
+[[package]]
 name = "cake-gh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
  "cake-core",
+ "cake-forge",
  "serde",
  "serde_json",
  "tempfile",
@@ -254,6 +280,16 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "typify",
+]
+
+[[package]]
+name = "cake-gitlab"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cake-forge",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

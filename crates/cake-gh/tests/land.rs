@@ -3,7 +3,8 @@
 mod common;
 
 use cake_core::cut::Cut;
-use cake_gh::land::{Checks, plan_land};
+use cake_gh::FromGithub as _;
+use cake_gh::land::{Checks, ChecksFromGithub as _, plan_land};
 use cake_gh::{Fake, Pr, plan_pr, wants};
 use common::golden;
 use serde_json::{Value, json};

@@ -114,7 +114,7 @@ pub fn check_base(t: &Target) -> Result<()> {
 }
 
 /// The sha256 `signed-serve` will check for `slice` of `t`'s plan: the plan hash of the dry run
-/// `serve pr --update --github gh --only <slice>`, which differs per slice and from the whole-plan
+/// `serve pr --update --github api --only <slice>`, which differs per slice and from the whole-plan
 /// dry run. Reads GitHub (gets only), sends nothing.
 pub fn slice_plan_hash(cake: &str, t: &Target, repo: &str, slice: &str) -> Result<String> {
     check_base(t)?;
@@ -129,7 +129,7 @@ pub fn slice_plan_hash(cake: &str, t: &Target, repo: &str, slice: &str) -> Resul
             repo,
             "--update",
             "--github",
-            "gh",
+            "api",
             "--plan",
             &plan,
             "--wip",
@@ -214,7 +214,7 @@ fn carry_out(cake: &str, t: &Target, o: &Order) -> Result<String> {
         &o.repo,
         "--update",
         "--github",
-        "gh",
+        "api",
     ]);
     let computed = slice_plan_hash(cake, t, &o.repo, &o.slice)?;
     if computed != o.plan_sha256 {
@@ -256,12 +256,17 @@ fn carry_out(cake: &str, t: &Target, o: &Order) -> Result<String> {
     let mut send = serve;
     send.extend(["--expect-plan", &o.plan_sha256].map(String::from));
     let out: Value = serde_json::from_str(&run(&t.clone, cake, &args(&send))?)?;
+    // the forge is the environment's: CAKE_FORGE and the proxy variable pass to the child cake
+    let forge = cake_forges::select(&cake_forges::Choice {
+        github: "api",
+        ..Default::default()
+    })?;
     let prs: Vec<String> = out["served"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|s| s["pr"].as_u64())
-        .map(|n| format!("https://github.com/{}/pull/{n}", o.repo))
+        .map(|n| forge.change_url(&o.repo, n))
         .collect();
     let mut prs = prs;
     prs.dedup();

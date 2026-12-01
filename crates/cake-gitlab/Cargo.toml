@@ -1,0 +1,12 @@
+[package]
+name = "cake-gitlab"
+description = "GitLab as a cake_forge::Forge: merge requests, pipelines as checks, approvals as review state (REST v4, through a proxy that holds the credential)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cake-forge = { path = "../cake-forge" }
+serde.workspace = true
+serde_json.workspace = true

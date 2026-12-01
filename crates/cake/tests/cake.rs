@@ -970,7 +970,7 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         .iter()
         .map(|d| d["field"].as_str().unwrap())
         .collect();
-    assert_eq!(fields, ["body", "pr", "stack"]);
+    assert_eq!(fields, ["body", "change", "stack"]);
     let states: Vec<&str> = v["branches"]
         .as_array()
         .unwrap()
@@ -1940,3 +1940,60 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
 }
 
 mod common;
+
+/// `--forge gitlab`: the same verbs, GitLab's requests, no native stack, and no credential on the
+/// wire (the proxy holds it). A dry run reads the project's push rule through the proxy; here the
+/// proxy answers 404, which a dry run reports and a send refuses.
+#[test]
+fn serve_pr_dry_run_speaks_gitlab_through_the_proxy_with_no_credential() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = s.read(&mut buf).unwrap();
+            log.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        }
+    });
+    let d = repo();
+    std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(d.path())
+        .env("CAKE_GITLAB_API", &url)
+        .args([
+            "serve", "pr", "--repo", ".", "--wip", "wip", "--plan", "plan.toml", "--forge", "gitlab",
+            "--github-repo", "o/r", "--dry-run", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let reqs = v["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 2, "two merge requests, no stack");
+    assert_eq!(reqs[0]["path"], "/projects/o%2Fr/merge_requests");
+    assert_eq!(reqs[1]["body"]["target_branch"], "cake/pr/1");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("keeps no native stacks"), "{err}");
+    assert!(err.contains("push rule"), "{err}");
+    for r in seen.lock().unwrap().iter() {
+        assert!(!r.to_ascii_lowercase().contains("authorization"), "{r}");
+    }
+    // a send does not guess about signed commits: it stops, typed, before anything is created
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(d.path())
+        .env("CAKE_GITLAB_API", &url)
+        .args([
+            "serve", "pr", "--repo", ".", "--wip", "wip", "--plan", "plan.toml", "--forge", "gitlab",
+            "--github-repo", "o/r", "--github", "api",
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("does not support"));
+    assert!(seen.lock().unwrap().iter().all(|r| r.starts_with("GET ")));
+}

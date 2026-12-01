@@ -63,7 +63,7 @@ async fn the_dry_run_plan_served_over_http_makes_stack_1_of_prs_1_2_3() {
     }
     let f = fake.lock().unwrap();
     assert_eq!(f.stacks().len(), 1);
-    assert_eq!(f.stacks()[0].pull_requests, [1, 2, 3]);
+    assert_eq!(f.stacks()[0].changes, [1, 2, 3]);
 }
 
 #[tokio::test]
@@ -111,11 +111,11 @@ async fn the_blocking_client_runs_a_plan_against_fakehub_over_loopback() {
         .unwrap()
         .unwrap();
     assert_eq!(made, [("pr/1".to_string(), 1), ("pr/2".to_string(), 2)]);
-    assert_eq!(fake.lock().unwrap().stacks()[0].pull_requests, [1, 2]);
+    assert_eq!(fake.lock().unwrap().stacks()[0].changes, [1, 2]);
 }
 
 #[test]
-fn the_client_refuses_anything_but_loopback_http_and_sends_nothing() {
+fn the_client_refuses_plain_http_off_loopback_and_sends_nothing() {
     let r = cake_gh::Request {
         method: "GET".into(),
         path: "/user".into(),
@@ -123,7 +123,6 @@ fn the_client_refuses_anything_but_loopback_http_and_sends_nothing() {
         slice: None,
     };
     for url in [
-        "https://api.github.com",
         "http://example.com",
         "http://127.0.0.1.evil.com:80",
         "ftp://127.0.0.1:1",

@@ -119,7 +119,7 @@ pub struct SliceRecord {
     pub slice: String,
     pub pr: Option<u64>,
     pub head_sha: String,
-    pub checks: Vec<cake_gh::land::Run>,
+    pub checks: Vec<cake_forge::CheckRun>,
 }
 
 /// One line of `land-audit.jsonl` per merge call (`cake land --apply`), landed or not: Pace reads

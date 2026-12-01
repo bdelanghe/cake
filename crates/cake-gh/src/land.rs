@@ -1,27 +1,13 @@
-//! `cake land`: a bors-style queue over a stack. From the bottom of each of the plan's chains, the
-//! longest run of slices that are ready to land: each has an open PR, is pinned (`cake pin`: done
-//! planning), is not a draft, and its head commit's checks are all green. The bottom one's PR
-//! must be on the trunk. Then the run lands one PR at a time from the bottom, each with one
-//! `PUT …/pulls/{n}/merge-async` (a stacked merge on the top PR can fail a required_signatures
-//! rule, and a bypass is allowed only on the bottom-most PR); `cake land --apply` repeats. Formerly
-//! ONE request landed the whole run: `PUT …/pulls/{top}/merge-async`
-//! with `merge_method = squash` (GitHub signs a squash; docs/signing.md) and `sha` = the top PR's
-//! head as checked, so a push after the check makes GitHub refuse instead of landing unchecked
-//! code. For a stacked PR GitHub merges the open PRs below it too.
+//! GitHub's side of `cake land`: check runs read from `GET …/commits/{sha}/check-runs`, and the one
+//! `PUT …/pulls/{n}/merge-async` a [`Merge`] becomes (`merge_method = squash`, GitHub signs a
+//! squash; docs/signing.md; `sha` = the head as checked, so a push after the check makes GitHub
+//! refuse instead of landing unchecked code). The queue itself is `cake_forge::plan_land`.
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{Pr, Request, Wants, generated};
-
-/// One check run, as the audit records it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Run {
-    pub name: String,
-    pub status: String,
-    pub conclusion: String,
-    pub url: String,
-}
+use crate::{Request, Wants, generated, Pr};
+pub use cake_forge::{CheckRun as Run, Checks, Merge, Step};
 
 /// The latest run of each check name: a re-run (or a run that superseded one cancelled by a
 /// newer push of the same workflow) is what counts, as it is for GitHub's required checks. Run
@@ -55,89 +41,40 @@ pub fn runs(v: &Value) -> anyhow::Result<Vec<Run>> {
         .collect())
 }
 
-/// The checks of one commit, from `GET …/commits/{sha}/check-runs`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub enum Checks {
-    Green,
-    /// every run is green except the one check accepted as failed (by name, exactly), which failed
-    Accepted(String),
-    /// some are still running or queued
-    Pending,
-    /// names of the runs that failed (or were cancelled, timed out, need action)
-    Failed(Vec<String>),
-    /// no check ran on it: nothing proved it
-    None,
-}
-
-impl Checks {
+/// Checks from a GitHub check-runs reply.
+pub trait ChecksFromGithub: Sized {
     /// From a check-runs reply (parsed as the generated `check-runs-list`).
-    pub fn from_github(v: &Value) -> anyhow::Result<Checks> {
-        let rs = latest(v)?;
-        if rs.is_empty() {
-            return Ok(Checks::None);
-        }
-        let mut failed = vec![];
-        let mut pending = false;
-        for r in &rs {
-            let status = r.status.to_string();
-            if status != "completed" {
-                pending = true;
-                continue;
-            }
-            let c = r
-                .conclusion
-                .as_ref()
-                .map(|c| c.to_string())
-                .unwrap_or_default();
-            if !matches!(c.as_str(), "success" | "neutral" | "skipped") {
-                failed.push(format!("{} ({c})", r.name));
-            }
-        }
-        Ok(if !failed.is_empty() {
-            Checks::Failed(failed)
-        } else if pending {
-            Checks::Pending
-        } else {
-            Checks::Green
-        })
+    fn from_github(v: &Value) -> anyhow::Result<Self>;
+    /// [`ChecksFromGithub::from_github`], except that a failure of exactly the check `accept` (and
+    /// nothing else failing or still running) is `Checks::Accepted`.
+    fn from_github_accepting(v: &Value, accept: Option<&str>) -> anyhow::Result<Self>;
+}
+
+impl ChecksFromGithub for Checks {
+    fn from_github(v: &Value) -> anyhow::Result<Checks> {
+        Ok(Checks::from_runs(&runs(v)?, None))
     }
 
-    /// [`Checks::from_github`], except that a failure of exactly the check `accept` (and nothing
-    /// else failing or still running) is [`Checks::Accepted`].
-    pub fn from_github_accepting(v: &Value, accept: Option<&str>) -> anyhow::Result<Checks> {
-        let c = Checks::from_github(v)?;
-        let Some(a) = accept else { return Ok(c) };
-        let rs = runs(v)?;
-        let others_green = rs.iter().filter(|r| r.name != a).all(|r| {
-            r.status == "completed"
-                && matches!(r.conclusion.as_str(), "success" | "neutral" | "skipped")
-        });
-        let it_failed = rs.iter().any(|r| {
-            r.name == a
-                && r.status == "completed"
-                && !matches!(r.conclusion.as_str(), "success" | "neutral" | "skipped")
-        });
-        let only_it_failed =
-            matches!(&c, Checks::Failed(f) if f.iter().all(|x| x.starts_with(&format!("{a} ("))));
-        Ok(if others_green && it_failed {
-            Checks::Accepted(a.to_string())
-        } else if only_it_failed {
-            // the accepted failure, and the others still running
-            Checks::Pending
-        } else {
-            c
-        })
+    fn from_github_accepting(v: &Value, accept: Option<&str>) -> anyhow::Result<Checks> {
+        Ok(Checks::from_runs(&runs(v)?, accept))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Step {
-    pub slice: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pr: Option<u64>,
-    /// ready to land, or why not (the queue stops at the first that is not)
-    pub ready: bool,
-    pub why: String,
+/// The request that lands `m` on `repo`.
+pub fn merge_request(repo: &str, m: &Merge) -> Request {
+    let mut body = json!({ "merge_method": "squash", "sha": m.head_sha });
+    if m.bypass_rules {
+        body["bypass_rules"] = json!(true);
+    }
+    if let Some(msg) = &m.commit_message {
+        body["commit_message"] = json!(msg);
+    }
+    Request {
+        method: "PUT".into(),
+        path: format!("/repos/{repo}/pulls/{}/merge-async", m.number),
+        body,
+        slice: None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -173,108 +110,9 @@ pub fn plan_land_after(
     checks: &mut dyn FnMut(&str) -> anyhow::Result<Checks>,
     landed: &[String],
 ) -> anyhow::Result<Landing> {
-    // every chain is its own queue; the first chain with a ready run gives this run's request
-    // (`cake land --apply` repeats until none is ready)
-    let mut all = Landing {
-        steps: vec![],
-        request: None,
-    };
-    for c in &wants.chains {
-        let l = land_chain(wants, c, repo, open, trunk, pinned, checks, landed)?;
-        all.steps.extend(l.steps);
-        if all.request.is_none() {
-            all.request = l.request;
-        }
-    }
-    Ok(all)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn land_chain(
-    wants: &Wants,
-    chain: &[usize],
-    repo: &str,
-    open: &[Pr],
-    trunk: &str,
-    pinned: &dyn Fn(&str) -> bool,
-    checks: &mut dyn FnMut(&str) -> anyhow::Result<Checks>,
-    landed: &[String],
-) -> anyhow::Result<Landing> {
-    let mut steps = vec![];
-    let mut top: Option<&Pr> = None;
-    let mut stopped = false;
-    let mut accepted: Vec<(String, String)> = vec![];
-    let chain: Vec<usize> = chain
-        .iter()
-        .copied()
-        .skip_while(|&i| landed.contains(&wants.list[i].slice))
-        .collect();
-    let chain = &chain;
-    for (k, &i) in chain.iter().enumerate() {
-        let w = &wants.list[i];
-        let pr = open.iter().find(|p| p.head == w.head && p.state == "open");
-        let why = if stopped {
-            Some("waits for the slice below it".to_string())
-        } else {
-            match pr {
-                None => Some("no open PR".to_string()),
-                Some(p) if k == 0 && p.base != trunk => {
-                    Some(format!("its PR is on {}, not {trunk}", p.base))
-                }
-                Some(_) if !pinned(&w.slice) => Some("not pinned (still planning)".to_string()),
-                Some(p) if p.draft => Some("its PR is a draft".to_string()),
-                Some(p) => match checks(&p.head_sha)? {
-                    Checks::Green => None,
-                    Checks::Accepted(a) => {
-                        accepted.push((w.slice.clone(), a));
-                        None
-                    }
-                    Checks::Pending => Some("checks are still running".to_string()),
-                    Checks::None => Some("no checks ran on its head".to_string()),
-                    Checks::Failed(f) => Some(format!("checks failed: {}", f.join(", "))),
-                },
-            }
-        };
-        let ready = why.is_none();
-        if ready {
-            top = pr;
-        } else {
-            stopped = true;
-        }
-        steps.push(Step {
-            slice: w.slice.clone(),
-            pr: pr.map(|p| p.number),
-            ready,
-            why: why.unwrap_or_else(|| match accepted.last() {
-                Some((sl, a)) if *sl == w.slice => {
-                    format!("ready: pinned, ready for review; every check green but {a}, which failed and is accepted")
-                }
-                _ => "ready: pinned, ready for review, checks green".into(),
-            }),
-        });
-    }
-    // the accepted failure is a required check, so the merge passes the rules, on the record; GitHub
-    // lets rules be bypassed only for the bottom-most unmerged PR of a stack (measured 2026-10-29:
-    // 400 "Rules can only be bypassed when merging the bottom-most unmerged pull request in the
-    // stack"), so such a run lands one PR at a time from the bottom (`cake land --apply` repeats)
-    // and a stacked merge-async on the top PR can fail a branch's required_signatures rule
-    // (measured 2026-10-29, bdelanghe/home #870 over #866: "Commits must have verified
-    // signatures."), while the squash of a single PR is GitHub-signed: so every run lands one PR
-    // at a time from the bottom, each a signed squash
-    let _ = accepted;
-    let target = top.and(chain.first().and_then(|&i| {
-        open.iter()
-            .find(|p| p.head == wants.list[i].head && p.state == "open")
-    }));
-    let request = target.map(|p| Request {
-        method: "PUT".into(),
-        path: format!("/repos/{repo}/pulls/{}/merge-async", p.number),
-        body: if accepted.is_empty() {
-            json!({ "merge_method": "squash", "sha": p.head_sha })
-        } else {
-            json!({ "merge_method": "squash", "sha": p.head_sha, "bypass_rules": true })
-        },
-        slice: None,
-    });
-    Ok(Landing { steps, request })
+    let l = cake_forge::plan_land_after(wants, open, trunk, pinned, checks, landed)?;
+    Ok(Landing {
+        steps: l.steps,
+        request: l.merge.as_ref().map(|m| merge_request(repo, m)),
+    })
 }

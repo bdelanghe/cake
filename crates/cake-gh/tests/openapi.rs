@@ -5,6 +5,7 @@
 mod common;
 
 use cake_core::cut::Cut;
+use cake_gh::FromGithub as _;
 use cake_gh::{Fake, Pr, Request, Stack, plan_pr, substitute};
 use common::{conforms, golden, spec, toolpath_open_stack};
 use serde_json::{Value, json};
@@ -164,7 +165,7 @@ fn recorded_stacks_parse_carry_the_required_fields_and_share_the_issue_numbers()
             assert!(v.get(r.as_str().unwrap()).is_some(), "{r} missing in {v}");
         }
         let st = Stack::from_github(v).unwrap();
-        assert!(!st.pull_requests.is_empty());
+        assert!(!st.changes.is_empty());
         numbers.push(st.number);
     }
     // stack numbers are not PR numbers: none of the stacks is an open PR of the recorded stack,
@@ -174,7 +175,7 @@ fn recorded_stacks_parse_carry_the_required_fields_and_share_the_issue_numbers()
     assert!(numbers.contains(&357));
     // creating takes two PRs (minItems 2), but a listed stack can hold one: #326 is [#324]
     let one = listed.iter().find(|v| v["number"] == 326).unwrap();
-    assert_eq!(Stack::from_github(one).unwrap().pull_requests, [324]);
+    assert_eq!(Stack::from_github(one).unwrap().changes, [324]);
     // the open #359..#370 chain is not a native stack
     assert_eq!(
         golden("github/toolpath/stacks-pull_request-359.json"),
@@ -230,7 +231,7 @@ fn fakehub_answers_in_the_published_shapes() {
         .handle("GET", "/repos/o/r/stacks?pull_request=2", Value::Null)
         .unwrap();
     assert_eq!(
-        Stack::from_github(&listed[0]).unwrap().pull_requests,
+        Stack::from_github(&listed[0]).unwrap().changes,
         [1, 2]
     );
     let (_, none) = f
@@ -295,7 +296,7 @@ fn real_creates_on_bdelanghe_cake_conform_and_the_stack_takes_the_next_issue_num
         assert!(st.get(&r).is_some(), "stack: {r} missing");
     }
     let stack = Stack::from_github(&st).unwrap();
-    assert_eq!(stack.pull_requests, [2, 3]);
+    assert_eq!(stack.changes, [2, 3]);
     assert_eq!(stack.number, 4, "after PRs #2 and #3, the stack is #4");
     assert_eq!(st["base"]["ref"], "main", "the bottom PR's base");
     let listed = golden("github/cake/stacks-pull_request-3.json");
