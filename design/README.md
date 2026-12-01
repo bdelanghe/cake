@@ -6,7 +6,7 @@ Hosted at **https://design.tail556f5b.ts.net/cake/** (the server that mounts thi
 ## Source of truth
 
 - **Tokens**: `tokens.json` (W3C Design Tokens Community Group format — `$value`, `$type`,
-  `$description`). Colour, radius, border width, shadow and font-family tokens live here, once.
+  `$description`). Colour, radius, border width, size (tap, gap, text), shadow and font-family tokens live here, once.
   `gen-tokens.ts` renders it to `tokens.css` (a `:root` block, a `prefers-color-scheme: dark`
   block guarded against an explicit `data-theme="light"`, and a `[data-theme="dark"]` override for
   a manual switch). `crates/cake/src/ui.rs` `include_str!`s `tokens.css` directly — it holds no
@@ -17,8 +17,9 @@ Hosted at **https://design.tail556f5b.ts.net/cake/** (the server that mounts thi
   `crates/cake/src/parts.rs`) writes one HTML fragment per UI component and state by calling the
   exact Rust functions `cake serve ui`'s pages call, from fixtures. It also writes `ui.css` (cake's
   full stylesheet: the generated tokens plus every component rule) and `parts.json`, an index
-  Storybook reads. The parts listed are the ones `parts.rs` names; a page that gains a component
-  adds its part there.
+  Storybook reads. The parts are the ones `parts.rs` names: the cake in each state of being sliced, the cake of
+  the day, a served and a planned slice, a baker, the rotary, the mark. A page that gains a
+  component adds its part there.
 - **Voice and Rules**: wording transcribed from a hand-made design doc (`gen-ds.ts`, a one-off
   scratchpad script written before this Storybook existed, outside this repo and not part of the
   build). The transcription is the source now: `storybook/stories/docs/voice.stories.js` and
