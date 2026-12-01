@@ -93,6 +93,7 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | `fetch --github-repo o/r [--out F] [--stacks F]` | the plan's open PRs and stacks, exactly what `ice --check --open` and `serve pr --update --open` read | built |
 | `status --github-repo o/r` | per slice: PR, state, draft, mergeable, checks (required or not), review decision | built |
 | `shop [--owner O] [--branch B] [--html FILE]` | every repo of the owner with the branch: ahead/behind its default branch, last commit, your open PRs | built |
+| `where [--repo DIR] [--targets FILE]...` | read-only, for the checkout you are in: its top directory, repository and branch; whether a targets file serves it (from this directory, or the same repository from another clone); the plan (the serving cake's `plan.toml`, else `cake/live/pr.toml`, else `cake/slice/pr.toml`); the wip and whether it contains the plan's base; then the next command (run it from the top directory) and why. Targets: `--targets`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists. It writes, fetches and sends nothing | built |
 | `land` | merge the ready run (landing.md) | built |
 | `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--flatten] [--resolve REF] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
 | `sync [--onto REF] [--apply]` | drop what landed from the plan | built |
