@@ -57,3 +57,33 @@ jobs:
         run: >-
           cargo run --locked -q -p cake --
           ice --plan cake/live/pr.toml --lock "$RUNNER_TEMP/cake-live.lock" --base origin/main --wip HEAD
+
+  # The flake's package, built the way bdelanghe/home builds it: `nix build` runs the workspace tests inside the nix
+  # sandbox (no network, no HOME, only nativeCheckInputs on PATH). A test that leans on a program the sandbox lacks
+  # passes `cargo test` above and fails here, in cake's own CI, instead of in the machine build that pins cake
+  # (2026-12-01: the stand test called perl and turned home's main red).
+  #
+  # The same self-hosted runner as `test` (no GitHub-hosted job on this account). Its host, bd-ci-eval, runs a nix
+  # daemon and puts /nix/var/nix/profiles/default/bin on every runner's PATH (bdelanghe/home
+  # bin/bd-ci-eval-runners), so nothing is installed here: the first step fails with a plain message if that changes.
+  nix:
+    runs-on: [ self-hosted, linux-x64, pr-untrusted ]
+    timeout-minutes: 45
+    env:
+      NIX_CONFIG: extra-experimental-features = nix-command flakes
+    steps:
+      # actions/checkout v7.0.1; the whole history: the smoke step's wip is a past commit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: nix is on this runner
+        run: command -v nix && nix --version
+      # ./result is the only garbage-collector root for the build; the next checkout removes it, so the host's own
+      # store collection can take an old build
+      - name: nix build (the package, with its tests)
+        run: nix build --print-build-logs .#default
+      # The smoke test of the BUILT binary (a green test run does not prove the packaged CLI starts): the cake/self
+      # gate again, this time by the store's cake instead of `cargo run`.
+      - name: the built cake runs (cake/self by the nix-built binary)
+        run: ./result/bin/cake ice --check --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949
