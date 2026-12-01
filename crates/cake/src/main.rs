@@ -2,6 +2,7 @@ mod accept;
 mod approvers;
 mod hook;
 mod locate;
+mod parts;
 mod signed;
 mod ui;
 mod watch;
@@ -959,6 +960,18 @@ fn main() -> Result<()> {
                 if !out_path.is_empty() {
                     println!("wrote {out_path}: {} repo(s) of {owner} with {branch}", rows.len());
                 }
+            }
+        }
+        Some("ui") if args.get(1).map(String::as_str) == Some("parts") => {
+            // Not in USAGE: dev-only, feeds design/storybook/ (design/README.md). Renders the
+            // components from fixtures through the same functions the real pages call (ui.rs), so
+            // Storybook cannot drift from `cake serve ui`.
+            let out = PathBuf::from(arg(&args, "--out", "cake-ui-parts"));
+            let written = parts::write(&out)?;
+            if as_json {
+                show(json!({"out": out.display().to_string(), "parts": written.len()}));
+            } else {
+                println!("wrote {}: {} part(s) plus ui.css and parts.json", out.display(), written.len());
             }
         }
         Some("serve") if args.get(1).map(String::as_str) == Some("ui") => {

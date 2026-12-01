@@ -1,0 +1,43 @@
+/* The thin wrapper every generated and hand-written story renders inside (not a cake token: this
+   is Storybook's own presentation, never shipped by cake serve ui). */
+.cake-story {
+  padding: 12px;
+}
+.cake-story-caption {
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin-top: 10px;
+}
+.cake-doc-swatch {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  border: var(--b) solid var(--ink);
+  border-radius: 3px;
+  vertical-align: -0.15em;
+  margin-right: 0.4em;
+}
+.cake-doc table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 10px 0;
+}
+.cake-doc th,
+.cake-doc td {
+  border: 1px solid var(--muted);
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+.cake-doc figure {
+  display: inline-block;
+  padding: 16px;
+  border: var(--b) solid var(--ink);
+  border-radius: var(--r);
+  margin: 0 12px 12px 0;
+  text-align: center;
+}
+.cake-doc figcaption {
+  margin-top: 8px;
+  font-size: 0.85rem;
+}

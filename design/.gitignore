@@ -1,0 +1,6 @@
+# Generated, not source: regenerate with `just design` (design/README.md).
+/parts/
+/storybook-static/
+/storybook/node_modules/
+/storybook/storybook-static/
+/storybook/stories/components/
