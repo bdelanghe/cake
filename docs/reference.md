@@ -99,7 +99,8 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--flatten] [--resolve REF] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
 | `sync [--onto REF] [--apply]` | drop what landed from the plan | built |
 | `watch --targets T --state D [--land]` | one pass over every wip that moved (landing.md) | built |
-| `signed-serve --targets T --state D` | serve one slice on a Bobby-signed chitin message (landing.md) | built |
+| `signed-serve --targets T --state D` | serve one slice, or every slice of one plan, on a Bobby-signed chitin message (landing.md, signing.md) | built |
+| `signed-orders --targets T [--repo o/r] [--slice ID \| --plan-order]` | print the order lines to queue for that signature: one per slice, or with `--plan-order` one per plan after `#` lines listing what it causes (signing.md) | built |
 | `toss <slice\|fridge> [--apply]`, `undo` | throw a slice away on purpose (logged in `cake.oplog`); put the last toss back | built |
 | `show --foryou`, `show --fridge` | the stale slices, oldest first, with land / fridge / toss; the fridge ("still want this?" after 90 days) | built |
 | `new --from-pop <dir>` | draft a plan from a **pop**: a scratch worktree off a base ref (its **stand**) whose `.cake-pop.toml` names `stand` and `stick` (files the pop may not edit; one that did is refused). The key names are cake's own choice, not from a spec | partial |
