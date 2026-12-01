@@ -1,8 +1,13 @@
 //! A blocking client for `cake serve pr --github <where>`. Two transports:
-//! - `--github gh`: real GitHub through the GitHub CLI (`gh api`). gh reads its own token from its
-//!   keyring at run time; cake never reads, holds, prints or stores a credential.
+//! - `--github api` (`gh` is the older spelling of the same thing): the GitHub REST/GraphQL API
+//!   over HTTPS, straight from Rust (no `gh` process). The token comes only from the environment
+//!   (`GH_TOKEN`, then `GITHUB_TOKEN`); it is never read from disk, never printed and redacted from
+//!   every error.
 //! - `--github http://127.0.0.1:PORT`: plain HTTP/1.1 to a LOOPBACK fakehub; any other URL is
-//!   refused before a socket is opened.
+//!   refused before a socket is opened. No token is sent there.
+//!
+//! `CAKE_GITHUB_API=http://127.0.0.1:PORT` points the `api` transport at a loopback server (the
+//! tests' stand-in for GitHub); like any loopback target it gets no token.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -16,7 +21,7 @@ use crate::{Request, substitute, substitute_path};
 fn loopback_authority(base: &str) -> Result<String> {
     let Some(rest) = base.strip_prefix("http://") else {
         bail!(
-            "{base}: give --github gh (real GitHub through the GitHub CLI) or http:// on loopback (a fakehub)"
+            "{base}: give --github api (real GitHub over HTTPS) or http:// on loopback (a fakehub)"
         );
     };
     let authority = rest.split('/').next().unwrap_or("");
@@ -36,12 +41,21 @@ fn loopback_authority(base: &str) -> Result<String> {
 
 /// Send one request; returns (status, JSON body, `Null` when the body is empty or not JSON).
 pub fn send(base: &str, req: &Request) -> Result<(u16, Value)> {
-    if base == "gh" {
-        return send_gh(
-            &std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
-            req,
-        );
+    if is_api(base) {
+        return match std::env::var("CAKE_GITHUB_API") {
+            Ok(over) if !over.is_empty() => send_loopback(&over, req),
+            _ => send_api(req),
+        };
     }
+    send_loopback(base, req)
+}
+
+/// `--github api`, or `gh`, its older spelling.
+pub fn is_api(base: &str) -> bool {
+    matches!(base, "api" | "gh")
+}
+
+fn send_loopback(base: &str, req: &Request) -> Result<(u16, Value)> {
     let addr = loopback_authority(base)?;
     let payload = if req.body.is_null() {
         String::new()
@@ -112,48 +126,65 @@ pub fn run_plan(base: &str, reqs: &[Request]) -> Result<Vec<(String, u64)>> {
     Ok(made)
 }
 
-/// One request through `gh api` (`gh` is the GitHub CLI binary to run). REST: `gh api -X METHOD
-/// PATH -i [--input -]`; `/graphql`: `gh api graphql -i --input -`. The status comes from the `-i`
-/// status line, so a 4xx is an answer, not an error.
-pub fn send_gh(gh: &str, req: &Request) -> Result<(u16, Value)> {
-    use std::process::{Command, Stdio};
-    let mut c = Command::new(gh);
-    c.arg("api");
-    if req.path == "/graphql" {
-        c.arg("graphql");
-    } else {
-        c.args(["-X", &req.method, req.path.trim_start_matches('/')]);
-    }
-    c.arg("-i");
-    let body = (!req.body.is_null()).then(|| req.body.to_string());
-    if body.is_some() {
-        c.args(["--input", "-"]);
-    }
-    c.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| anyhow::anyhow!("run {gh}: {e}"))?;
-    {
-        let mut i = child.stdin.take().expect("piped");
-        if let Some(b) = &body {
-            i.write_all(b.as_bytes())?;
-        }
-    }
-    let o = child.wait_with_output()?;
-    let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
-    let Some(status) = text
-        .lines()
-        .next()
-        .filter(|l| l.starts_with("HTTP/"))
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-    else {
-        bail!(
-            "{gh} api {}: no HTTP status: {}",
-            req.path,
-            String::from_utf8_lossy(&o.stderr).trim()
-        );
+
+const API_ROOT: &str = "https://api.github.com";
+const API_VERSION: &str = "2022-11-28";
+
+/// The token: `GH_TOKEN`, then `GITHUB_TOKEN`, from the environment only.
+pub fn token_from(get: impl Fn(&str) -> Option<String>) -> Result<String> {
+    ["GH_TOKEN", "GITHUB_TOKEN"]
+        .iter()
+        .filter_map(|k| get(k))
+        .map(|t| t.trim().to_string())
+        .find(|t| !t.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no GitHub token: set GH_TOKEN (or GITHUB_TOKEN) in the environment; cake reads no other source"
+            )
+        })
+}
+
+/// One request to real GitHub over HTTPS, authenticated by the environment's token.
+pub fn send_api(req: &Request) -> Result<(u16, Value)> {
+    let token = token_from(|k| std::env::var(k).ok())?;
+    send_with_token(API_ROOT, &token, req)
+}
+
+/// One request to `root` (an `https://` API root; `http://` only in tests, on loopback) with
+/// `Authorization: Bearer <token>`. REST goes to `root/PATH`, GraphQL to `root/graphql`, as
+/// `gh api` addressed them. The status is an answer, not an error: a 4xx returns `(status, body)`
+/// (`Null` when the body is empty or not JSON). Redirects are followed; ureq drops the
+/// Authorization header when one leaves the host. The token is redacted from every error.
+pub fn send_with_token(root: &str, token: &str, req: &Request) -> Result<(u16, Value)> {
+    let fail = |e: &dyn std::fmt::Display| {
+        anyhow::anyhow!("{}", format!("{} {}: {e}", req.method, req.path).replace(token, "***"))
     };
-    let body = text.split_once("\n\n").map(|(_, b)| b).unwrap_or("");
-    Ok((status, serde_json::from_str(body).unwrap_or(Value::Null)))
+    let url = format!(
+        "{}/{}",
+        root.trim_end_matches('/'),
+        req.path.trim_start_matches('/')
+    );
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(60)))
+        .user_agent("cake")
+        .build()
+        .into();
+    let mut b = ureq::http::Request::builder()
+        .method(req.method.as_str())
+        .uri(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", API_VERSION);
+    let body = if req.body.is_null() {
+        Vec::new()
+    } else {
+        b = b.header("Content-Type", "application/json");
+        req.body.to_string().into_bytes()
+    };
+    let request = b.body(body).map_err(|e| fail(&e))?;
+    let mut resp = agent.run(request).map_err(|e| fail(&e))?;
+    let status = resp.status().as_u16();
+    let text = resp.body_mut().read_to_string().map_err(|e| fail(&e))?;
+    Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }

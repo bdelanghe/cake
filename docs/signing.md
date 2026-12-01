@@ -16,7 +16,7 @@ So:
   signing path. The UI's "Rebase stack" may sign, but it is not exposed in the REST description.
 - **The signing path is landing by squash:** GitHub commits the PR head's exact tree to the base and signs it as GitHub. cake's slice
   branches stay deterministic and unsigned, and what reaches main is signed with the same tree. `cake land` should squash.
-- A branch GitHub rewrote is judged by its tree. `cake serve pr --github gh` accepts a pushed branch whose commit differs from the baked one
+- A branch GitHub rewrote is judged by its tree. `cake serve pr --github api` accepts a pushed branch whose commit differs from the baked one
   when the tree is the same: reconciled, not drift. A different tree still stops the send.
 
 ## What this depends on: no signature rule on the slice branches
@@ -26,7 +26,7 @@ requires signed commits on the slice branches.
   `GET /repos/{owner}/{repo}/rules/branches/{branch}` for the branch in question; `[]` means no rule applies there.
 - A branch that does carry `required_signatures` is recorded in `crates/cake-gh/tests/golden/github/rules/`: bdelanghe/cake's
   `golden/required-signatures`, under a ruleset made for that recording.
-`cake serve pr --github gh` reads each slice branch's rules (`GET .../rules/branches/{branch}`, typed from the description) on every
+`cake serve pr --github api` reads each slice branch's rules (`GET .../rules/branches/{branch}`, typed from the description) on every
 run. A dry run names any branch that requires signed commits. A send stops before anything but GETs:
 "a slice branch requires signed commits and cake's are unsigned: nothing was sent".
 

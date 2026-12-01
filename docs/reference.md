@@ -10,10 +10,10 @@ The README has the idea and a dry-run quick start. This is the rest. Merging, ap
 2. **Ice.** `cake ice` proves the cut lossless and writes `cake.lock`. `cake crumbs` says which hunks nobody claimed; `cake deps` what a slice needs from a later one. `cake ice --check` is the read-only CI gate.
 3. **Bake.** `cake bake --apply` makes one local branch per slice from the wip (nothing is pushed).
 4. **Push** the slice branches (you, or `cake watch`; `cake serve` never pushes).
-5. **Serve.** `cake serve pr --github-repo o/r --dry-run`, then `--github gh`: one PR per slice, one native GitHub Stack per chain. Run again with `--update` after anything moves.
+5. **Serve.** `cake serve pr --github-repo o/r --dry-run`, then `--github api`: one PR per slice, one native GitHub Stack per chain. Run again with `--update` after anything moves.
 6. **Pin.** `cake pin <slice>` says a slice is done planning: its PR is marked ready and `ice --check` holds it still.
 7. **Watch GitHub.** `cake fetch` and `cake status` read the PRs, checks and reviews.
-8. **Land.** `cake land --github-repo o/r --github gh --apply` merges the ready run from the bottom (landing.md).
+8. **Land.** `cake land --github-repo o/r --github api --apply` merges the ready run from the bottom (landing.md).
 9. **Sync.** After the author rebases the wip onto the trunk, `cake sync --apply` drops what landed. When every slice has landed, the cake is eaten.
 
 ## The plan file
@@ -88,7 +88,7 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | `deps` | what a slice needs from a later one, and the `move` that fixes it | built |
 | `pin`, `unpin` | mark a slice done planning / planning again (`cake.pins`) | built |
 | <img src="../assets/verb-bake.png" alt="cake bake: the cake mascot in a chef's hat holding a spatula beside an oven baking three slices" width="110"><br>`bake [--apply] [--only SLICE]` | the slice branches from the wip (see "Baking") | built |
-| <img src="../assets/verb-serve-pr.png" alt="cake serve pr: the cake mascot in headphones at a laptop beside three pull requests, two with green checks and one with a heart" width="110"><br>`serve pr` | PRs and Stacks: `--dry-run`, `--github gh`, `--github http://127.0.0.1:PORT` (a local fakehub), `--update`, `--expect-plan SHA256`, `--only SLICE`, `--remote R`, `--bodies` | built |
+| <img src="../assets/verb-serve-pr.png" alt="cake serve pr: the cake mascot in headphones at a laptop beside three pull requests, two with green checks and one with a heart" width="110"><br>`serve pr` | PRs and Stacks: `--dry-run`, `--github api`, `--github http://127.0.0.1:PORT` (a local fakehub), `--update`, `--expect-plan SHA256`, `--only SLICE`, `--remote R`, `--bodies` | built |
 | `serve ui` | a read-mostly, loopback-only HTTP view of the plans (`/`, `/t/N`, slices, fridge, pins); status marks: lock = pinned, check = iced, snowflake = fridge | built (#56) |
 | `fetch --github-repo o/r [--out F] [--stacks F]` | the plan's open PRs and stacks, exactly what `ice --check --open` and `serve pr --update --open` read | built |
 | `status --github-repo o/r` | per slice: PR, state, draft, mergeable, checks (required or not), review decision | built |
@@ -128,7 +128,7 @@ A **chain** is a run of slices each standing on the one before; a slice whose `b
 ## Serving (`cake serve pr`)
 
 - `--dry-run` prints the GitHub requests and sends nothing. Only an iced cake is served.
-- `--github gh` uses real GitHub through `gh api`; gh reads its own token at run time. State is read per slice branch (`GET …/pulls?head=owner:branch`, then `GET …/stacks?pull_request=N`). Before sending anything, every slice's branch must be on GitHub (`GET …/branches/{b}`) at the same tree as the local baked branch, else nothing is sent (a commit GitHub rewrote with the same tree is reconciled; signing.md). A GraphQL `errors` reply stops the run.
+- `--github api` uses real GitHub over HTTPS (no `gh` process; `gh` is the older spelling). The token is read only from `GH_TOKEN`, then `GITHUB_TOKEN`; never from disk, never printed. State is read per slice branch (`GET …/pulls?head=owner:branch`, then `GET …/stacks?pull_request=N`). Before sending anything, every slice's branch must be on GitHub (`GET …/branches/{b}`) at the same tree as the local baked branch, else nothing is sent (a commit GitHub rewrote with the same tree is reconciled; signing.md). A GraphQL `errors` reply stops the run.
 - `--github http://127.0.0.1:PORT` sends to a local **fakehub** (`cargo build -p cake-gh --features fake --bin fakehub`; binds loopback only, no token, no TLS). It implements the PR, Stack, check-run, review, branch-rule and merge-async routes, `GET /user`, and the two GraphQL draft/ready mutations.
 - `--update [--open pulls.json] [--stacks stacks.json] [--remote R]` serves onto what is already open: a slice whose branch has an open PR keeps it and gets a `PATCH` for each of base, title, body that differs (an app's footer on the body is kept); a missing one is created; the Stack is kept, extended with `add`, or unstacked and made again. Every difference is named (also an open PR on a slice's branch no slice serves). `--remote R` compares each slice's tree with `R/<branch>`.
 - PR state lives in the plan: `draft`, `assignees`, `reviewers`, `labels` per slice (absent = not managed). Serving makes GitHub match (REST for assignees, reviewers, labels; GraphQL `markPullRequestReadyForReview` / `convertPullRequestToDraft` for draft, the one thing REST cannot set).
@@ -136,7 +136,7 @@ A **chain** is a run of slices each standing on the one before; a slice whose `b
 
 ## Reading GitHub (`cake fetch`, `cake status`)
 
-cake is the one reader of GitHub in the workflow; both verbs go through cake-gh (`--github gh`, the default, or a fakehub), GET only, and only for the plan's slice branches. Lists are read 100 a page until a short page.
+cake is the one reader of GitHub in the workflow; both verbs go through cake-gh (`--github api`, the default, or a fakehub), GET only, and only for the plan's slice branches. Lists are read 100 a page until a short page.
 - `cake fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]` writes the open PRs of the plan's slices (and the stacks they are in) as the raw `GET …/pulls?state=open` / `…/stacks` arrays that `ice --check --open` and `serve pr --update --open` read (pulls to stdout without `--out`). Files are written by temp file and rename.
 - `cake status --github-repo o/r [--json]` says per slice: PR number, state, draft, `mergeable` and `mergeable_state`, every check of the head commit with its conclusion (marked `required` when the branch's rules require it; a required check that has not run is `missing`), and the review decision (APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, NONE; derived from the reviews and requested reviewers).
 
