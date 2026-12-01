@@ -44,7 +44,7 @@ export function resolveAlias(value: string): string {
 
 // CSS generic font keywords are never quoted; every other family name is, even a one-word one
 // (matching ui.rs's original literal: ui-rounded and system-ui bare, "Nunito" quoted).
-const GENERIC_FONT_KEYWORDS = new Set(["ui-rounded", "system-ui", "sans-serif", "serif", "monospace", "cursive", "fantasy"]);
+const GENERIC_FONT_KEYWORDS = new Set(["ui-rounded", "ui-monospace", "system-ui", "sans-serif", "serif", "monospace", "cursive", "fantasy"]);
 
 export function fontFamilyValue(families: string[]): string {
   return families.map((f) => (GENERIC_FONT_KEYWORDS.has(f) ? f : `"${f}"`)).join(",");

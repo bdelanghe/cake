@@ -20,6 +20,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::ui;
+use crate::ui::art::{self, Look, SliceState};
 
 /// One rendered fragment: `name` groups states of the same component (`Components/<name>` in
 /// Storybook); `state` is the variant; `file` is where it was written, relative to `--out`;
@@ -43,9 +44,84 @@ fn part(name: &str, state: &str, description: &str, html: String) -> Part {
     }
 }
 
+/// A cake's slices for a drawing: `served` gone from the cake, `planned` still in it.
+fn slices(served: usize, planned: usize) -> Vec<SliceState> {
+    let mut v = vec![SliceState::Served; served];
+    v.extend(vec![SliceState::Planned; planned]);
+    v
+}
+
 /// Every part `cake ui parts` writes.
 pub fn parts() -> Vec<Part> {
+    let look = Look::of("empathic/toolpath");
     vec![
+        // cake: one drawing function, four states of being sliced
+        part(
+            "cake",
+            "whole",
+            "A cake with no plan: whole, nothing scored on its icing.",
+            art::cake_svg(&slices(0, 0), &look, "cake-art"),
+        ),
+        part(
+            "cake",
+            "scored",
+            "A cake with five planned slices and none served: whole, scored with dashed lines.",
+            art::cake_svg(&slices(0, 5), &look, "cake-art"),
+        ),
+        part(
+            "cake",
+            "open",
+            "A cake with two of five slices served: a piece gone, the rainbow layers showing on the cut.",
+            art::cake_svg(&slices(2, 3), &look, "cake-art"),
+        ),
+        part(
+            "cake",
+            "nearly-gone",
+            "A cake with every slice served: most of it gone.",
+            art::cake_svg(&slices(5, 0), &look, "cake-art"),
+        ),
+        part(
+            "cake",
+            "another-name",
+            "The cake of another repository: a cake is built from a hash of its name.",
+            art::cake_svg(&slices(1, 2), &Look::of("bdelanghe/cake"), "cake-art"),
+        ),
+        // cake of the day: the same cake at its grandest
+        part(
+            "cake-of-the-day",
+            "default",
+            "The cake of the day: three tiers on a stand, a crown, a heart and sparkles.",
+            art::cake_svg(&slices(1, 4), &Look::epic("empathic/toolpath"), "cake-art epic"),
+        ),
+        // slice: its state is a shape
+        part(
+            "slice",
+            "served",
+            "A served slice: on a plate with a fork beside it, a solid outline.",
+            art::slice_svg(SliceState::Served, &look),
+        ),
+        part(
+            "slice",
+            "planned",
+            "A planned slice: no plate, a dashed outline; it has not left the cake.",
+            art::slice_svg(SliceState::Planned, &look),
+        ),
+        // baker: a face under a chef's hat, from a hash of the baker's name
+        part("baker", "empathic", "The baker empathic.", art::baker_svg("empathic")),
+        part("baker", "bdelanghe", "The baker bdelanghe.", art::baker_svg("bdelanghe")),
+        // rotary: always more, never how many
+        part(
+            "rotary",
+            "first-screen",
+            "The rotary on a first screen: one round arrow, on to more.",
+            ui::rotary("/?baker=empathic", 1, true, "cakes by <empathic>"),
+        ),
+        part(
+            "rotary",
+            "middle-screen",
+            "The rotary between screens: an arrow back and an arrow on.",
+            ui::rotary("/?baker=empathic", 2, true, "cakes by <empathic>"),
+        ),
         // mark: the brand image, at the shop window's size and inline beside a word
         part(
             "mark",
