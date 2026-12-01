@@ -176,7 +176,7 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
 .card>*{rotate:0deg}\
 @media (prefers-reduced-motion:reduce),(prefers-contrast:more){.card{rotate:none!important}}\
 .chip{display:inline-block;border:2px solid var(--ink);border-radius:99px;padding:1px 10px;margin:0 .3em .3em 0;font:700 .85rem var(--round);color:var(--ink);background:var(--icing)}\
-.chip.pinned,.chip.iced,.chip.served,.chip.fridge,.chip.wip,.chip.bad{color:var(--on-layer)}\
+.chip.pinned,.chip.iced,.chip.served,.chip.fridge,.chip.wip,.chip.bad{color:var(--on-layer)}.chip a{color:inherit}\
 .chip.pinned{background:var(--pin)}.chip.iced{background:var(--iced)}.chip.served{background:var(--serve)}\
 .chip.fridge{background:var(--fridge)}.chip.wip{background:var(--wip)}.chip.bad{background:var(--bad-chip)}\
 .muted{color:var(--muted)}.bad{color:var(--bad)}.ok{color:var(--ok)}code{word-break:break-all}nav{margin-bottom:8px}\
@@ -439,7 +439,10 @@ impl Ui {
     /// shop-<owner>.json` writes, never read over the network here. `Err` in words, covering a
     /// missing `shop_dir`, a missing or unreadable file (no run has written one yet — the same
     /// shape as `self.snapshot` for a target's GitHub snapshot) and a malformed one.
-    fn shop_rows(&self, owner: &str) -> Result<Vec<Value>, String> {
+    ///
+    /// With the rows comes the snapshot's `observed` day (`None` for a file an older `cake shop`
+    /// wrote, which did not record one).
+    fn shop_rows(&self, owner: &str) -> Result<(Vec<Value>, Option<String>), String> {
         let dir = self
             .shop_dir
             .as_ref()
@@ -448,10 +451,21 @@ impl Ui {
         let text = std::fs::read_to_string(&path)
             .map_err(|_| "no GitHub shop snapshot (cake shop --out writes one)".to_string())?;
         let v: Value = serde_json::from_str(&text).map_err(|e| format!("{path:?}: {e}"))?;
-        v["repos"]
+        let rows = v["repos"]
             .as_array()
             .cloned()
-            .ok_or_else(|| format!("{path:?}: no repos field"))
+            .ok_or_else(|| format!("{path:?}: no repos field"))?;
+        Ok((rows, v["observed"].as_str().map(str::to_string)))
+    }
+
+    /// A card for configured target `i`, linking to its page. The index always shows one per
+    /// target the shop snapshot does not list, so `/t/N` is reachable whatever the snapshot holds.
+    fn target_card(i: usize, w: &Wip) -> String {
+        format!(
+            "<div class=\"card\"><p><a href=\"/t/{i}\">{}</a></p><p class=\"muted\">plan branch {}</p></div>",
+            esc(&w.repo),
+            esc(&w.branch)
+        )
     }
 
     /// One repo card for the shop window: the fields GitHub's own repo list shows (name,
@@ -529,15 +543,32 @@ impl Ui {
         for owner in &owners {
             b += &format!("<h3>{}</h3>", esc(owner));
             match self.shop_rows(owner) {
-                Ok(rows) if rows.is_empty() => {
-                    b += &format!(
-                        "<p class=\"muted\">no repo of {} has your wip branch yet</p>",
-                        esc(owner)
-                    );
-                }
-                Ok(rows) => {
+                Ok((rows, observed)) => {
+                    b += &match &observed {
+                        Some(day) => format!(
+                            "<p class=\"muted\">GitHub data observed {}.</p>",
+                            esc(day)
+                        ),
+                        None => "<p class=\"muted\">GitHub data of unknown age (its snapshot records no day).</p>".into(),
+                    };
+                    if rows.is_empty() {
+                        b += &format!(
+                            "<p class=\"muted\">no repo of {} has your wip branch yet</p>",
+                            esc(owner)
+                        );
+                    }
                     for r in &rows {
                         b += &self.shop_card(owner, r);
+                    }
+                    // a configured target the snapshot does not list (another branch name, added
+                    // since, archived) still gets its card: the index is the only way to /t/N
+                    for (i, w) in self.targets.wips.iter().enumerate() {
+                        let listed = rows.iter().any(|r| {
+                            format!("{owner}/{}", r["repo"].as_str().unwrap_or("")) == w.repo
+                        });
+                        if w.repo.starts_with(&format!("{owner}/")) && !listed {
+                            b += &Self::target_card(i, w);
+                        }
                     }
                 }
                 Err(e) => {
@@ -548,11 +579,7 @@ impl Ui {
                     );
                     for (i, w) in self.targets.wips.iter().enumerate() {
                         if w.repo.starts_with(&format!("{owner}/")) {
-                            b += &format!(
-                                "<div class=\"card\"><p><a href=\"/t/{i}\">{}</a></p><p class=\"muted\">plan branch {}</p></div>",
-                                esc(&w.repo),
-                                esc(&w.branch)
-                            );
+                            b += &Self::target_card(i, w);
                         }
                     }
                 }

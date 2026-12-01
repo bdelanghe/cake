@@ -55,7 +55,7 @@ case "${1:-}" in
     # private ones; /users/NAME/repos does not).
     out="$here/github/shop"; mkdir -p "$out"
     gh api 'user/repos?affiliation=owner&per_page=100' --paginate \
-      | jq -s '[.[][] | select(.name == "cake" or .name == "brand" or .name == "bdelanghe.github.io") | {name, archived, default_branch}]' > "$out/repos-bdelanghe.json"
+      | jq -s '[.[][] | select(.name == "cake" or .name == "brand" or .name == "bdelanghe.github.io") | {name, archived, default_branch, private, description, language, pushed_at}]' > "$out/repos-bdelanghe.json"
     gh api 'repos/bdelanghe/cake/pulls?state=open&per_page=100' | jq '[.[] | {number, draft, user: {login: .user.login}}]' > "$out/pulls-cake-open.json"
     for r in bdelanghe/cake empathic/toolpath; do
       n=${r#*/}

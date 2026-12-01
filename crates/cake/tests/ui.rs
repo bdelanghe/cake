@@ -149,6 +149,7 @@ fn the_shop_window_reads_its_github_snapshot_file_never_the_network() {
     let snapshot = serde_json::json!({
         "owner": "o",
         "branch": "wip/x",
+        "observed": "2026-11-22",
         "repos": [{
             "repo": "other",
             "default_branch": "main",
@@ -174,6 +175,12 @@ fn the_shop_window_reads_its_github_snapshot_file_never_the_network() {
     assert!(b.contains("private"));
     assert!(b.contains("no cake plan yet"), "other has no target configured: {b}");
     assert!(!b.contains("unavailable"), "a present snapshot is not an outage: {b}");
+    assert!(
+        b.contains("href=\"/t/0\"") && b.contains("o/r"),
+        "the configured target o/r is not in the snapshot and still gets its link: {b}"
+    );
+    assert!(b.contains("GitHub data observed 2026-11-22."), "the snapshot's age is shown: {b}");
+    assert!(b.contains(".chip a{color:inherit}"), "a link in a coloured chip takes the chip's text colour");
 }
 
 #[test]

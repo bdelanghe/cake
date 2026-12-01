@@ -867,7 +867,8 @@ fn main() -> Result<()> {
             let owner = arg(&args, "--owner", "empathic");
             let branch = arg(&args, "--branch", &format!("wip/{user}"));
             let rows = cake_gh::shop::shop(get, &owner, &branch, &user)?;
-            let snapshot = json!({"owner": owner, "branch": branch, "repos": rows});
+            // `observed`: the day this was read from GitHub, so the shop window can say how old it is
+            let snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "repos": rows});
             let html_path = arg(&args, "--html", "");
             if !html_path.is_empty() {
                 let page = cake_gh::shop::html(&owner, &branch, &rows, &cake_gh::shop::iso_day(ts));
