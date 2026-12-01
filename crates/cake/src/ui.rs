@@ -85,7 +85,7 @@ fn host_ok(host: &str, allow: &[String]) -> bool {
         || allow.iter().any(|a| *a == name)
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -116,7 +116,7 @@ fn diff_word(v: &Value) -> String {
 
 /// One sentence for the target page's summary: long bodies are named by their length, never
 /// dumped (`body text differs (123 character(s) vs 90)`), everything else states both sides.
-fn diff_sentence(d: &Value) -> String {
+pub(crate) fn diff_sentence(d: &Value) -> String {
     let who = diff_who(d);
     let field = d["field"].as_str().unwrap_or("?");
     if field == "body" {
@@ -152,20 +152,22 @@ fn diff_detail(d: &Value) -> String {
     )
 }
 
-/// Design tokens from the cake mark (docs/cake-design-system.html): the ink outline and icing
-/// surface, a fixed page background, and the six layer colours that each name one state. Dark
-/// mode swaps only ink, icing and page; a layer colour's own fill, and the dark-ink text on it,
-/// stay the same in both themes, which is what keeps them at or above WCAG AA (measured against
-/// the lightest layer, pink, at roughly 6:1) — so text is never white on a layer colour. Outlines
-/// and the hard offset shadow are always `--ink` too, so dark mode gets cream ones, never a
-/// separate (and lower-contrast) line colour of their own. No gradient, and no tracked uppercase
-/// on a heading: lowercase in the rounded face is the cake voice.
-const CSS: &str = ":root{--ink:#2a1a4a;--icing:#fffaf2;--page:#fbf4e6;--muted:#5b4d7a;\
---wip:#ff6f9f;--bake:#ffb13d;--pin:#ffc73a;--iced:#4fd9a0;--fridge:#63c8f2;--serve:#b59af5;--bad-chip:#ff6b5e;\
---on-layer:#2a1a4a;--bad:#9a2f22;--ok:#1b7a3a;--r:12px;--b:2.5px;--drop:4px 4px 0 var(--ink);\
---round:ui-rounded,\"SF Pro Rounded\",\"Nunito\",\"Arial Rounded MT Bold\",system-ui,sans-serif}\
-@media (prefers-color-scheme:dark){:root{--ink:#fdf3df;--icing:#241a3d;--page:#160f29;--muted:#cfc3e8;--bad:#ff8a80;--ok:#7fd99a}}\
-*{box-sizing:border-box}html{background:var(--page)}\
+/// Design tokens live in `design/tokens.json` (the single source of truth, W3C Design Tokens
+/// Community Group format) and are generated to `design/tokens.css` by `design/gen-tokens.ts`;
+/// this `include_str!`s that generated file, so the UI and the Storybook build it feeds
+/// (`design/storybook/`) read the same tokens and cannot drift. The ink outline and icing
+/// surface, a fixed page background, and the six layer colours each name one state. Dark mode
+/// swaps only ink, icing, page, muted, bad and ok; a layer colour's own fill, and the dark-ink
+/// text on it (`--on-layer`), stay the same in both themes, which is what keeps them at or above
+/// WCAG AA (measured against the lightest layer, pink, at roughly 6:1) — so text is never white
+/// on a layer colour. Outlines and the hard offset shadow are always `--ink` too, so dark mode
+/// gets cream ones, never a separate (and lower-contrast) line colour of their own. No gradient,
+/// and no tracked uppercase on a heading: lowercase in the rounded face is the cake voice. The
+/// rest of this constant (component rules: `.card`, `.chip`, `.mark`, ...) is cake's own CSS,
+/// not a token and not generated.
+pub(crate) const CSS: &str = concat!(
+    include_str!("../../../design/tokens.css"),
+    "*{box-sizing:border-box}html{background:var(--page)}\
 body{background:var(--page);color:var(--ink);font:16px/1.5 system-ui,sans-serif;margin:0 auto;padding:12px;max-width:44rem}\
 h1,h2,h3{font-family:var(--round);font-weight:800;line-height:1.2}\
 a{color:var(--ink);text-decoration:underline;text-underline-offset:3px}a:focus-visible,button:focus-visible{outline:3px solid var(--fridge);outline-offset:2px}\
@@ -176,11 +178,12 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
 .card>*{rotate:0deg}\
 @media (prefers-reduced-motion:reduce),(prefers-contrast:more){.card{rotate:none!important}}\
 .chip{display:inline-block;border:2px solid var(--ink);border-radius:99px;padding:1px 10px;margin:0 .3em .3em 0;font:700 .85rem var(--round);color:var(--ink);background:var(--icing)}\
-.chip.pinned,.chip.iced,.chip.served,.chip.fridge,.chip.wip,.chip.bad{color:var(--on-layer)}\
+.chip.pinned,.chip.iced,.chip.served,.chip.fridge,.chip.wip,.chip.bake,.chip.bad{color:var(--on-layer)}\
 .chip.pinned{background:var(--pin)}.chip.iced{background:var(--iced)}.chip.served{background:var(--serve)}\
-.chip.fridge{background:var(--fridge)}.chip.wip{background:var(--wip)}.chip.bad{background:var(--bad-chip)}\
+.chip.fridge{background:var(--fridge)}.chip.wip{background:var(--wip)}.chip.bake{background:var(--bake)}.chip.bad{background:var(--bad-chip)}\
 .muted{color:var(--muted)}.bad{color:var(--bad)}.ok{color:var(--ok)}code{word-break:break-all}nav{margin-bottom:8px}\
-.mark{height:1.2em;width:auto;vertical-align:-.2em}.mark-lg{width:84px;height:84px;display:block;margin:4px 0 8px}";
+.mark{height:1.2em;width:auto;vertical-align:-.2em}.mark-lg{width:84px;height:84px;display:block;margin:4px 0 8px}"
+);
 
 /// The brand images the pages use (assets/, cut from the sticker sheet), served from the binary:
 /// the favicon, the mark, and the status marks (lock = pinned, check = iced, snowflake = fridge).
@@ -195,7 +198,11 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
 
 /// Alt text for the cake mark, shared by every page that shows it (assets/README.md keeps the
 /// same text for the README and docs).
-const MARK_ALT: &str = "cake: a slice of rainbow layer cake with white icing and sprinkles";
+pub(crate) const MARK_ALT: &str = "cake: a slice of rainbow layer cake with white icing and sprinkles";
+
+/// Shown on the target and slice pages wherever `cake fetch` has not written a GitHub snapshot
+/// yet, so drift from GitHub cannot be known.
+pub(crate) const NO_SNAPSHOT: &str = "no GitHub snapshot: drift unknown";
 
 /// The bytes and content type at `path` (`/assets/<name>`, or the `/favicon.ico` browsers ask for
 /// unprompted).
@@ -207,10 +214,68 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     ASSETS.iter().find(|(n, _, _)| *n == name).map(|(_, ct, b)| (*ct, *b))
 }
 
-/// A status mark with its own alt text (a screen reader says what the picture is; the word beside
-/// it says what it means).
-fn mark(file: &str, alt: &str) -> String {
-    format!("<img class=\"mark\" src=\"/assets/{file}\" alt=\"{alt}\">")
+/// A brand image at some CSS class (`mark`, inline with text, or `mark-lg`, the shop window's own
+/// size), with its own alt text: a screen reader says what the picture is; the word beside it
+/// says what it means.
+pub(crate) fn mark_img(class: &str, file: &str, alt: &str) -> String {
+    format!("<img class=\"{class}\" src=\"/assets/{file}\" alt=\"{alt}\">")
+}
+
+/// A status mark at the inline `mark` size (lock, check, snowflake beside a word).
+pub(crate) fn mark(file: &str, alt: &str) -> String {
+    mark_img("mark", file, alt)
+}
+
+/// A pill: the state word on its layer colour (`class` is one of the `.chip.*` rules in [`CSS`]:
+/// pinned, iced, served, fridge, wip, bake, bad — or empty for the plain chip, e.g. a visibility
+/// label). `inner` is already-escaped HTML (text via [`esc`], or a nested `<a>`).
+pub(crate) fn chip(class: &str, inner: &str) -> String {
+    if class.is_empty() {
+        format!("<span class=\"chip\">{inner}</span>")
+    } else {
+        format!("<span class=\"chip {class}\">{inner}</span>")
+    }
+}
+
+/// A one-line notice in a muted/good/bad tone: an empty list, a missing snapshot, a problem
+/// reading one. `class` is `muted`, `ok` or `bad`; `text` is escaped.
+pub(crate) fn notice(class: &str, text: &str) -> String {
+    format!("<p class=\"{class}\">{}</p>", esc(text))
+}
+
+/// "How cake works" in five steps plus the handoff to Changeling: the shop window's own
+/// explanation, shown as-is on the shop page and as a part for Storybook.
+pub(crate) fn how_it_works() -> String {
+    "<ol>\
+<li>wip: one commit holds everything in flight, on a branch named wip/&lt;you&gt;.</li>\
+<li>plan: slices carve that one commit by intent, each named for what it changes.</li>\
+<li>ice: every hunk gets a home; a plan that leaves one out is not iced.</li>\
+<li>bake: each slice builds on its own, so a broken slice never ships with the rest.</li>\
+<li>serve: pull requests open on GitHub, one per slice.</li>\
+<li>review and land: follow a served slice into <a href=\"https://changeling.tail556f5b.ts.net\">Changeling</a> — cake does not grow its own review screen.</li>\
+</ol>"
+        .to_string()
+}
+
+/// One slice in a target's stack list: its position (`n`/`m`), outcome or title, link, and
+/// state chips (pinned, and/or served with the PR link). Free of `self` so `cake ui parts` can
+/// render every state from fixtures, exactly as [`Ui::target`] renders the real ones.
+pub(crate) fn slice_row(target_i: usize, slice_id: &str, n: usize, m: usize, label: &str, pinned: bool, served: Option<(u64, &str)>) -> String {
+    let mut state = String::new();
+    if pinned {
+        state += &format!(" {}", chip("pinned", &format!("{} pinned", mark("mark-pinned.png", "lock icon"))));
+    }
+    if let Some((pr, url)) = served {
+        state += &format!(
+            " {}",
+            chip("served", &format!("served as <a href=\"{}\">PR #{pr} on GitHub</a>", esc(url)))
+        );
+    }
+    format!(
+        "<li><a href=\"/t/{target_i}/s/{}\">{n}/{m} {}</a>{state}</li>",
+        esc(slice_id),
+        esc(label)
+    )
 }
 
 /// `title` names the browser tab; `h1` is the page's own heading, which does not have to repeat
@@ -457,14 +522,12 @@ impl Ui {
     /// One repo card for the shop window: the fields GitHub's own repo list shows (name,
     /// visibility, description, language, open PRs, last pushed) plus cake's own (ahead/behind
     /// the default branch, and whether it has a plan here already) — read entirely from the one
-    /// `cake shop` call for its owner, no further request per repo.
-    fn shop_card(&self, owner: &str, r: &Value) -> String {
+    /// `cake shop` call for its owner, no further request per repo. `target` is the index of the
+    /// configured target with this repo, if any (the caller looks it up: this function needs no
+    /// `self`, so `cake ui parts` can render both the "has a plan" and "no plan yet" cards from a
+    /// fixture `Value` without a `Targets` to search).
+    pub(crate) fn shop_card(target: Option<usize>, r: &Value) -> String {
         let name = r["repo"].as_str().unwrap_or("");
-        let target = self
-            .targets
-            .wips
-            .iter()
-            .position(|w| w.repo == format!("{owner}/{name}"));
         let visibility = if r["private"].as_bool().unwrap_or(false) { "private" } else { "public" };
         let status = r["status"].as_str().unwrap_or("");
         let (ahead, behind) = (r["ahead_by"].as_u64().unwrap_or(0), r["behind_by"].as_u64().unwrap_or(0));
@@ -475,11 +538,7 @@ impl Ui {
         let (ready, draft) = (r["prs_ready"].as_u64().unwrap_or(0), r["prs_draft"].as_u64().unwrap_or(0));
         let mut b = String::new();
         b += "<div class=\"card\">";
-        b += &format!(
-            "<p><b>{}</b> <span class=\"chip\">{}</span></p>",
-            esc(name),
-            esc(visibility)
-        );
+        b += &format!("<p><b>{}</b> {}</p>", esc(name), chip("", &esc(visibility)));
         if let Some(d) = r["description"].as_str().filter(|d| !d.is_empty()) {
             b += &format!("<p>{}</p>", esc(d));
         }
@@ -498,7 +557,7 @@ impl Ui {
         );
         b += &match target {
             Some(i) => format!("<p><a href=\"/t/{i}\">has a cake plan</a></p>"),
-            None => "<p class=\"muted\">no cake plan yet</p>".into(),
+            None => notice("muted", "no cake plan yet"),
         };
         b += "</div>";
         b
@@ -508,36 +567,30 @@ impl Ui {
     /// shop window of every owner's repos that have the wip branch. No prices, carts or sales —
     /// this is a window to look through, not a storefront to buy from.
     fn index(&self) -> String {
-        let mut b = format!(
-            "<img class=\"mark-lg\" src=\"/assets/mark.svg\" alt=\"{}\">",
-            esc(MARK_ALT)
-        );
+        let mut b = mark_img("mark-lg", "mark.svg", MARK_ALT);
         b += "<p>A shop window over the slices in flight: read what each one is for, and follow the ones that are ready into Changeling.</p>";
-        b += "<h2>How cake works</h2><ol>";
-        b += "<li>wip: one commit holds everything in flight, on a branch named wip/&lt;you&gt;.</li>";
-        b += "<li>plan: slices carve that one commit by intent, each named for what it changes.</li>";
-        b += "<li>ice: every hunk gets a home; a plan that leaves one out is not iced.</li>";
-        b += "<li>bake: each slice builds on its own, so a broken slice never ships with the rest.</li>";
-        b += "<li>serve: pull requests open on GitHub, one per slice.</li>";
-        b += "<li>review and land: follow a served slice into <a href=\"https://changeling.tail556f5b.ts.net\">Changeling</a> — cake does not grow its own review screen.</li>";
-        b += "</ol>";
+        b += "<h2>How cake works</h2>";
+        b += &how_it_works();
         b += "<h2>Shop window</h2>";
         let owners = self.shop_owners();
         if owners.is_empty() {
-            b += "<p class=\"muted\">no target is configured yet, so there is no owner to show</p>";
+            b += &notice("muted", "no target is configured yet, so there is no owner to show");
         }
         for owner in &owners {
             b += &format!("<h3>{}</h3>", esc(owner));
             match self.shop_rows(owner) {
                 Ok(rows) if rows.is_empty() => {
-                    b += &format!(
-                        "<p class=\"muted\">no repo of {} has your wip branch yet</p>",
-                        esc(owner)
-                    );
+                    b += &notice("muted", &format!("no repo of {owner} has your wip branch yet"));
                 }
                 Ok(rows) => {
                     for r in &rows {
-                        b += &self.shop_card(owner, r);
+                        let name = r["repo"].as_str().unwrap_or("");
+                        let target = self
+                            .targets
+                            .wips
+                            .iter()
+                            .position(|w| w.repo == format!("{owner}/{name}"));
+                        b += &Self::shop_card(target, r);
                     }
                 }
                 Err(e) => {
@@ -593,18 +646,15 @@ impl Ui {
             );
             for s in chain {
                 let sl = &cut.slices[s];
-                let mut state = String::new();
-                if pins.get(&sl.id).is_some() {
-                    state += &format!(" <span class=\"chip pinned\">{} pinned</span>", mark("mark-pinned.png", "lock icon"));
-                }
-                if let Some((n, url)) = self.open_pr(w, &cut, &sl.id) {
-                    state += &format!(" <span class=\"chip served\">served as <a href=\"{}\">PR #{n} on GitHub</a></span>", esc(&url));
-                }
-                b += &format!(
-                    "<li><a href=\"/t/{i}/s/{}\">{}/{m} {}</a>{state}</li>",
-                    esc(&sl.id),
+                let served = self.open_pr(w, &cut, &sl.id);
+                b += &slice_row(
+                    i,
+                    &sl.id,
                     s + 1,
-                    esc(sl.outcome.as_deref().unwrap_or(&sl.title))
+                    m,
+                    sl.outcome.as_deref().unwrap_or(&sl.title),
+                    pins.get(&sl.id).is_some(),
+                    served.as_ref().map(|(n, url)| (*n, url.as_str())),
                 );
             }
             b += "</ol>";
@@ -625,7 +675,7 @@ impl Ui {
                     b += "</ul><p class=\"muted\">The full text of a body difference is on its own slice page.</p>";
                 }
             }
-            Ok((_, false)) => b += "<p class=\"muted\">no GitHub snapshot: drift unknown</p>",
+            Ok((_, false)) => b += &notice("muted", NO_SNAPSHOT),
             Err(e) => b += &format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
         }
         b += &format!(
@@ -696,7 +746,7 @@ impl Ui {
                 }
                 b += "<h2>drift</h2>";
                 if !snap {
-                    b += "<p class=\"muted\">no GitHub snapshot: drift unknown</p>";
+                    b += &notice("muted", NO_SNAPSHOT);
                 } else {
                     let d: Vec<&Value> = v["differences"]
                         .as_array()
@@ -750,7 +800,7 @@ impl Ui {
             );
         }
         if b.is_empty() {
-            b = "<p class=\"muted\">nothing is pinned</p>".into();
+            b = notice("muted", "nothing is pinned");
         }
         Ok(page(&format!("pins: {}", w.branch), "pins", &b))
     }

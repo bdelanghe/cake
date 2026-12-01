@@ -1,0 +1,5 @@
+# Generated, not source: regenerate with design/build.sh (design/README.md).
+/parts/
+/storybook-static/
+/storybook/node_modules/
+/storybook/storybook-static/

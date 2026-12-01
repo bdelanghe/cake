@@ -1,5 +1,6 @@
 mod accept;
 mod approvers;
+mod parts;
 mod signed;
 mod ui;
 mod watch;
@@ -922,6 +923,18 @@ fn main() -> Result<()> {
             ));
             println!("listening on http://{}", l.local_addr()?);
             ui.serve(l)?;
+        }
+        Some("ui") if args.get(1).map(String::as_str) == Some("parts") => {
+            // Not in USAGE: dev-only, feeds design/storybook/ (design/README.md). Renders every
+            // component and state from fixtures through the same functions the real pages call
+            // (ui.rs), so Storybook cannot drift from `cake serve ui`.
+            let out = PathBuf::from(arg(&args, "--out", "cake-ui-parts"));
+            let written = parts::write(&out)?;
+            if as_json {
+                show(json!({"out": out.display().to_string(), "parts": written.len()}));
+            } else {
+                println!("wrote {}: {} part(s) plus ui.css and parts.json", out.display(), written.len());
+            }
         }
         Some("deps") => {
             // what each slice needs from a later owner, and the move that fixes it
