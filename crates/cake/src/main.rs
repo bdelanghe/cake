@@ -45,6 +45,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
+  shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE]   every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, and your open PRs there (ready, draft); --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only
   serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
@@ -858,6 +859,44 @@ fn main() -> Result<()> {
                 print!("{}", cake_gh::read::render(&rows));
             }
         }
+        Some("shop") => {
+            // every repo of --owner that has --branch, against its default branch: read-only
+            let url = arg(&args, "--github", "gh");
+            let get = &mut |p: &str| gh_get(&url, p);
+            let user = cake_gh::shop::login(get)?;
+            let owner = arg(&args, "--owner", "empathic");
+            let branch = arg(&args, "--branch", &format!("wip/{user}"));
+            let rows = cake_gh::shop::shop(get, &owner, &branch, &user)?;
+            // `observed`: the day this was read from GitHub, so the shop window can say how old it is
+            let snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "repos": rows});
+            let html_path = arg(&args, "--html", "");
+            if !html_path.is_empty() {
+                let page = cake_gh::shop::html(&owner, &branch, &rows, &cake_gh::shop::iso_day(ts));
+                std::fs::write(&html_path, page)?;
+            }
+            // --out: the same object `cake serve ui` reads for the shop window
+            // (<targets dir>/shop-<owner>.json); atomic, so a reader sees the old file or the new.
+            let out_path = arg(&args, "--out", "");
+            if !out_path.is_empty() {
+                let tmp = format!("{out_path}.tmp{}", std::process::id());
+                std::fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(&snapshot)?))?;
+                std::fs::rename(&tmp, &out_path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })?;
+            }
+            if as_json {
+                show(snapshot);
+            } else if html_path.is_empty() && out_path.is_empty() {
+                print!("{}", cake_gh::shop::render(&owner, &branch, &rows));
+            } else {
+                if !html_path.is_empty() {
+                    println!("wrote {html_path}: {} repo(s) of {owner} with {branch}", rows.len());
+                }
+                if !out_path.is_empty() {
+                    println!("wrote {out_path}: {} repo(s) of {owner} with {branch}", rows.len());
+                }
+            }
+        }
         Some("serve") if args.get(1).map(String::as_str) == Some("ui") => {
             // read-mostly HTTP (ui.rs): GET only, no GitHub calls; loopback only, Host-checked
             let t = arg(&args, "--targets", "");
@@ -874,10 +913,13 @@ fn main() -> Result<()> {
                 .map(|w| w[1].clone())
                 .collect();
             let l = std::net::TcpListener::bind(&listen)?;
+            let targets_path = std::path::Path::new(&t);
+            let shop_dir = targets_path.parent().map(std::path::Path::to_path_buf);
             let ui = std::sync::Arc::new(ui::Ui::new(
                 std::env::current_exe()?.to_string_lossy().to_string(),
-                ui::load_targets(std::path::Path::new(&t))?,
+                ui::load_targets(targets_path)?,
                 allow,
+                shop_dir,
             ));
             println!("listening on http://{}", l.local_addr()?);
             ui.serve(l)?;

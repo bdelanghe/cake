@@ -18,5 +18,10 @@ Cut from the sticker sheet `cake-stickers-2026-11-12.png` (1536x1024, the calm s
 | `mark-pinned.png` | lock icon (beside the word "pinned") | `cake serve ui` |
 | `mark-fridge.png` | snowflake icon (beside the link "fridge") | `cake serve ui` |
 | `icon-slice.png`, `icon-branch.png`, `icon-check.png`, `icon-lock.png`, `icon-snowflake.png`, `icon-oven.png` | the full-size icons from the sheet's bottom row: a cake slice, a git branch, a green check, a yellow padlock, a snowflake tile, an oven | source for the marks |
+| `mark.svg` | cake: a slice of rainbow layer cake with white icing and sprinkles | the cake shop page (`/`), `<link rel="icon" type="image/svg+xml">` |
+| `mark-sticker.svg` | (source only, not served) the fitted drawing with its sticker backing, one shared icing fill plus its ink line | input to `make-marks.ts` |
+| `mark-chocolate.svg` | cake: a slice of chocolate layer cake with dark icing and rainbow sprinkles | not used in the UI yet; the same paths as `mark.svg`, a chocolate palette |
+| `make-marks.ts` | (a script, not an image) | writes `mark.svg` from `mark-sticker.svg` (backing removed) and `mark-chocolate.svg` (same paths, chocolate palette); run with `bun make-marks.ts` |
+| `gaps.sh` | (a script, not an image) | a hole check for a mark svg: paints magenta under the slice, renders it, and counts magenta pixels still showing (0 is a pass, any more is a gap between shapes) |
 
-`cake serve ui` carries the favicon and the three marks inside the binary (`include_bytes!` in crates/cake/src/ui.rs), so rebuild after changing them. Resizes: `sips -Z 48` for the marks, `sips -z 32 32` and `sips -z 180 180` for the page icons.
+`cake serve ui` carries the favicon, `mark.svg` and the three PNG marks inside the binary (`include_bytes!` in crates/cake/src/ui.rs), so rebuild after changing any of them. Resizes: `sips -Z 48` for the PNG marks, `sips -z 32 32` and `sips -z 180 180` for the page icons. `mark.svg` is one drawing for both themes (2026-12-01: a cream outline on dark was rejected — "no border" — so the navy outline stays navy and simply sits on the dark ground with no halo).

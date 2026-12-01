@@ -1,16 +1,23 @@
 //! `cake serve ui`: a read-mostly HTTP server so a plan can be read, and commented on with the
 //! Clax extension, in a browser (tailnet, Caddy). GET only: there are no write endpoints, writes
-//! stay cake verbs behind signing. It makes no GitHub calls: drift is computed against the last
-//! snapshot of what GitHub holds, `<state>/<repo with / as _>.pulls.json` (GET .../pulls?state=open)
-//! and `.stacks.json` (GET .../stacks), exactly the files `serve pr --update --open/--stacks` reads.
+//! stay cake verbs behind signing.
 //!
-//! Pages: `/` targets; `/t/N` its stacks and slices; `/t/N/s/ID` one slice (hunks, the derived PR
-//! body as `serve pr` would send it, drift); `/t/N/fridge`; `/t/N/pins`.
+//! Pages: `/` cake shop, a shop window over every configured target plus every other repo of its
+//! owner that has the wip branch (`cake shop`), and how cake works; `/t/N` one target's stack and
+//! its drift from GitHub; `/t/N/s/ID` one slice (hunks, the derived PR body as `serve pr` would
+//! send it, drift); `/t/N/fridge`; `/t/N/pins`.
 //! Every page follows the Clax page contract: a `<title>`, CSS tokens on `:root` with a dark mode,
 //! an explicit body background, phone width.
 //!
-//! Each page is built by running the cake verbs themselves in the wip's clone (`show`, `serve pr
-//! --dry-run`), so the UI can never disagree with them.
+//! Each target page is built by running the cake verbs themselves in the wip's clone (`show`,
+//! `serve pr --dry-run`), so the UI can never disagree with them. It makes no GitHub calls of its
+//! own, for any page, the shop window included: drift is read from the last snapshot of what
+//! GitHub holds, `<plan dir>/github.pulls.json` (GET .../pulls?state=open) and `.stacks.json`
+//! (GET .../stacks), exactly the files `serve pr --update --open/--stacks` read; the shop window
+//! is read from `<targets dir>/shop-<owner>.json`, exactly what `cake shop --owner <owner> --out
+//! shop-<owner>.json` writes (a cron or `cake watch`-style job runs it; this page never does). An
+//! owner with no such file, or one `cake shop` could not fully write, says so in words and still
+//! shows that owner's configured targets.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -32,6 +39,9 @@ pub struct Ui {
     pub targets: Targets,
     /// Host header values (lowercased, without port) accepted besides loopback names.
     pub allow_hosts: Vec<String>,
+    /// The targets file's own directory: where `shop-<owner>.json` is looked for. `None` when the
+    /// targets file has no parent to speak of (it was given as a bare filename).
+    pub shop_dir: Option<PathBuf>,
     /// Slice pages by (target, slice) and a digest of everything they are made from.
     cache: Mutex<HashMap<(usize, String), (String, String)>>,
     active: AtomicUsize,
@@ -82,31 +92,119 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-const CSS: &str = ":root{--bg:#fafaf7;--fg:#1d1d1b;--muted:#666;--line:#d8d8d0;--card:#fff;--accent:#0b5cad;--bad:#b3261e;--ok:#1b7a3a}\
-@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#e8e8e3;--muted:#9a9a94;--line:#333;--card:#1f1f1f;--accent:#7ab7ff;--bad:#ff8a80;--ok:#7fd99a}}\
-html{background:var(--bg)}body{background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif;margin:0 auto;padding:12px;max-width:44rem}\
-a{color:var(--accent)}pre{background:var(--card);border:1px solid var(--line);padding:8px;overflow-x:auto;white-space:pre-wrap;word-break:break-word}\
-.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:8px 0}\
+/// Who a [`cake_gh::Difference`] (carried here as `Value`, `field`/`pr`/`slice`/`github`/`cake`)
+/// is about, in words.
+fn diff_who(d: &Value) -> String {
+    match (d["slice"].as_str(), d["pr"].as_u64()) {
+        (Some(s), Some(n)) => format!("slice {s} (PR #{n})"),
+        (Some(s), None) => format!("slice {s}"),
+        (None, Some(n)) => format!("PR #{n}"),
+        (None, None) => "the stack".into(),
+    }
+}
+
+/// One side of a difference, in words: never the raw JSON value.
+fn diff_word(v: &Value) -> String {
+    match v {
+        Value::String(s) if s.is_empty() => "nothing".into(),
+        Value::String(s) => s.clone(),
+        Value::Null => "nothing".into(),
+        Value::Bool(b) => b.to_string(),
+        v => v.to_string(),
+    }
+}
+
+/// One sentence for the target page's summary: long bodies are named by their length, never
+/// dumped (`body text differs (123 character(s) vs 90)`), everything else states both sides.
+fn diff_sentence(d: &Value) -> String {
+    let who = diff_who(d);
+    let field = d["field"].as_str().unwrap_or("?");
+    if field == "body" {
+        return match (d["cake"].as_str(), d["github"].as_str()) {
+            (Some(c), Some(g)) => format!(
+                "{who}: body text differs ({} character(s) vs {}).",
+                c.chars().count(),
+                g.chars().count()
+            ),
+            _ => format!("{who}: body text differs."),
+        };
+    }
+    format!("{who}: {field} — cake has {}, GitHub has {}.", diff_word(&d["cake"]), diff_word(&d["github"]))
+}
+
+/// The same difference, in full, for the slice page: a `body` difference shows both whole texts
+/// (never truncated here — the target page already named their lengths), anything else states
+/// both sides as `diff_sentence` does.
+fn diff_detail(d: &Value) -> String {
+    let field = d["field"].as_str().unwrap_or("?");
+    if field == "body" {
+        return format!(
+            "<p>body differs between cake and GitHub.</p><p class=\"muted\">cake's text:</p><pre>{}</pre><p class=\"muted\">GitHub's text:</p><pre>{}</pre>",
+            esc(d["cake"].as_str().unwrap_or("")),
+            esc(d["github"].as_str().unwrap_or(""))
+        );
+    }
+    format!(
+        "<p>{}: cake has {}; GitHub has {}.</p>",
+        esc(field),
+        esc(&diff_word(&d["cake"])),
+        esc(&diff_word(&d["github"]))
+    )
+}
+
+/// Design tokens from the cake mark (docs/cake-design-system.html): the ink outline and icing
+/// surface, a fixed page background, and the six layer colours that each name one state. Dark
+/// mode swaps only ink, icing and page; a layer colour's own fill, and the dark-ink text on it,
+/// stay the same in both themes, which is what keeps them at or above WCAG AA (measured against
+/// the lightest layer, pink, at roughly 6:1) — so text is never white on a layer colour. Outlines
+/// and the hard offset shadow are always `--ink` too, so dark mode gets cream ones, never a
+/// separate (and lower-contrast) line colour of their own. No gradient, and no tracked uppercase
+/// on a heading: lowercase in the rounded face is the cake voice.
+const CSS: &str = ":root{--ink:#2a1a4a;--icing:#fffaf2;--page:#fbf4e6;--muted:#5b4d7a;\
+--wip:#ff6f9f;--bake:#ffb13d;--pin:#ffc73a;--iced:#4fd9a0;--fridge:#63c8f2;--serve:#b59af5;--bad-chip:#ff6b5e;\
+--on-layer:#2a1a4a;--bad:#9a2f22;--ok:#1b7a3a;--r:12px;--b:2.5px;--drop:4px 4px 0 var(--ink);\
+--round:ui-rounded,\"SF Pro Rounded\",\"Nunito\",\"Arial Rounded MT Bold\",system-ui,sans-serif}\
+@media (prefers-color-scheme:dark){:root{--ink:#fdf3df;--icing:#241a3d;--page:#160f29;--muted:#cfc3e8;--bad:#ff8a80;--ok:#7fd99a}}\
+*{box-sizing:border-box}html{background:var(--page)}\
+body{background:var(--page);color:var(--ink);font:16px/1.5 system-ui,sans-serif;margin:0 auto;padding:12px;max-width:44rem}\
+h1,h2,h3{font-family:var(--round);font-weight:800;line-height:1.2}\
+a{color:var(--ink);text-decoration:underline;text-underline-offset:3px}a:focus-visible,button:focus-visible{outline:3px solid var(--fridge);outline-offset:2px}\
+pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(--r);padding:8px;overflow-x:auto;white-space:pre-wrap;word-break:break-word}\
+.card{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(--r);box-shadow:var(--drop);padding:10px 14px;margin:10px 0}\
+.card:nth-of-type(odd){border-radius:14px 11px 13px 10px;rotate:-.35deg}\
+.card:nth-of-type(even){border-radius:10px 13px 11px 14px;rotate:.3deg}\
+.card>*{rotate:0deg}\
+@media (prefers-reduced-motion:reduce),(prefers-contrast:more){.card{rotate:none!important}}\
+.chip{display:inline-block;border:2px solid var(--ink);border-radius:99px;padding:1px 10px;margin:0 .3em .3em 0;font:700 .85rem var(--round);color:var(--ink);background:var(--icing)}\
+.chip.pinned,.chip.iced,.chip.served,.chip.fridge,.chip.wip,.chip.bad{color:var(--on-layer)}.chip a{color:inherit}\
+.chip.pinned{background:var(--pin)}.chip.iced{background:var(--iced)}.chip.served{background:var(--serve)}\
+.chip.fridge{background:var(--fridge)}.chip.wip{background:var(--wip)}.chip.bad{background:var(--bad-chip)}\
 .muted{color:var(--muted)}.bad{color:var(--bad)}.ok{color:var(--ok)}code{word-break:break-all}nav{margin-bottom:8px}\
-.mark{height:1.2em;width:auto;vertical-align:-.2em}";
+.mark{height:1.2em;width:auto;vertical-align:-.2em}.mark-lg{width:84px;height:84px;display:block;margin:4px 0 8px}";
 
 /// The brand images the pages use (assets/, cut from the sticker sheet), served from the binary:
-/// the favicon and the status marks (lock = pinned, check = iced, snowflake = fridge).
-const ASSETS: &[(&str, &[u8])] = &[
-    ("favicon-32.png", include_bytes!("../../../assets/favicon-32.png")),
-    ("apple-touch-icon.png", include_bytes!("../../../assets/apple-touch-icon.png")),
-    ("mark-pinned.png", include_bytes!("../../../assets/mark-pinned.png")),
-    ("mark-iced.png", include_bytes!("../../../assets/mark-iced.png")),
-    ("mark-fridge.png", include_bytes!("../../../assets/mark-fridge.png")),
+/// the favicon, the mark, and the status marks (lock = pinned, check = iced, snowflake = fridge).
+const ASSETS: &[(&str, &str, &[u8])] = &[
+    ("favicon-32.png", "image/png", include_bytes!("../../../assets/favicon-32.png")),
+    ("apple-touch-icon.png", "image/png", include_bytes!("../../../assets/apple-touch-icon.png")),
+    ("mark.svg", "image/svg+xml", include_bytes!("../../../assets/mark.svg")),
+    ("mark-pinned.png", "image/png", include_bytes!("../../../assets/mark-pinned.png")),
+    ("mark-iced.png", "image/png", include_bytes!("../../../assets/mark-iced.png")),
+    ("mark-fridge.png", "image/png", include_bytes!("../../../assets/mark-fridge.png")),
 ];
 
-/// The bytes at `path` (`/assets/<name>`, or the `/favicon.ico` browsers ask for unprompted).
-fn asset(path: &str) -> Option<&'static [u8]> {
+/// Alt text for the cake mark, shared by every page that shows it (assets/README.md keeps the
+/// same text for the README and docs).
+const MARK_ALT: &str = "cake: a slice of rainbow layer cake with white icing and sprinkles";
+
+/// The bytes and content type at `path` (`/assets/<name>`, or the `/favicon.ico` browsers ask for
+/// unprompted).
+fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     let name = match path {
         "/favicon.ico" => "favicon-32.png",
         p => p.strip_prefix("/assets/")?,
     };
-    ASSETS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+    ASSETS.iter().find(|(n, _, _)| *n == name).map(|(_, ct, b)| (*ct, *b))
 }
 
 /// A status mark with its own alt text (a screen reader says what the picture is; the word beside
@@ -115,11 +213,13 @@ fn mark(file: &str, alt: &str) -> String {
     format!("<img class=\"mark\" src=\"/assets/{file}\" alt=\"{alt}\">")
 }
 
-fn page(title: &str, body: &str) -> String {
+/// `title` names the browser tab; `h1` is the page's own heading, which does not have to repeat
+/// it (the target page's tab names the branch too, but its `<h1>` is just the repo).
+fn page(title: &str, h1: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" type=\"image/png\" href=\"/assets/favicon-32.png\"><link rel=\"apple-touch-icon\" href=\"/assets/apple-touch-icon.png\"><title>{}</title><style>{CSS}</style></head><body><nav><a href=\"/\">cake</a></nav><h1>{}</h1>{body}</body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/mark.svg\"><link rel=\"icon\" type=\"image/png\" href=\"/assets/favicon-32.png\"><link rel=\"apple-touch-icon\" href=\"/assets/apple-touch-icon.png\"><title>{}</title><style>{CSS}</style></head><body><nav><a href=\"/\">cake</a></nav><h1>{}</h1>{body}</body></html>",
         esc(title),
-        esc(title)
+        esc(h1)
     )
 }
 
@@ -244,6 +344,19 @@ impl Ui {
         Pins::load(&w.dir.join("cake.pins").to_string_lossy())
     }
 
+    /// The open PR already recorded for `id`, read from the GitHub snapshot (never a live call):
+    /// its number and `html_url`, matched by the slice's own branch name. `None` when there is no
+    /// snapshot, or no open PR on that branch in it.
+    fn open_pr(&self, w: &Wip, cut: &Cut, id: &str) -> Option<(u64, String)> {
+        let (pulls, _) = self.snapshot(w)?;
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(pulls).ok()?).ok()?;
+        let head = cake_gh::head_of(cut, id);
+        v.as_array()?
+            .iter()
+            .find(|p| p["head"]["ref"].as_str() == Some(head.as_str()) && p["state"].as_str() == Some("open"))
+            .map(|p| (p["number"].as_u64().unwrap_or(0), p["html_url"].as_str().unwrap_or("").to_string()))
+    }
+
     /// A page built from the verbs (seconds): kept until something it is made from changes (the
     /// wip commit, the plan, lock, pins or GitHub snapshot). The snapshot's age is not cached.
     fn cached(
@@ -307,19 +420,172 @@ impl Ui {
         Ok(i)
     }
 
-    fn index(&self) -> String {
+    /// The owners of the configured targets (e.g. `bdelanghe`, `empathic`), each repo's `owner`
+    /// before the `/`, deduplicated: the shop window shows every repo of each one with the wip
+    /// branch, not only the targets already set up.
+    fn shop_owners(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .targets
+            .wips
+            .iter()
+            .filter_map(|w| w.repo.split('/').next().map(str::to_string))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// `<shop_dir>/shop-<owner>.json`: exactly what `cake shop --owner <owner> --out
+    /// shop-<owner>.json` writes, never read over the network here. `Err` in words, covering a
+    /// missing `shop_dir`, a missing or unreadable file (no run has written one yet — the same
+    /// shape as `self.snapshot` for a target's GitHub snapshot) and a malformed one.
+    ///
+    /// With the rows comes the snapshot's `observed` day (`None` for a file an older `cake shop`
+    /// wrote, which did not record one).
+    fn shop_rows(&self, owner: &str) -> Result<(Vec<Value>, Option<String>), String> {
+        let dir = self
+            .shop_dir
+            .as_ref()
+            .ok_or_else(|| "no GitHub shop snapshot (cake shop --out writes one)".to_string())?;
+        let path = dir.join(format!("shop-{owner}.json"));
+        let text = std::fs::read_to_string(&path)
+            .map_err(|_| "no GitHub shop snapshot (cake shop --out writes one)".to_string())?;
+        let v: Value = serde_json::from_str(&text).map_err(|e| format!("{path:?}: {e}"))?;
+        let rows = v["repos"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| format!("{path:?}: no repos field"))?;
+        Ok((rows, v["observed"].as_str().map(str::to_string)))
+    }
+
+    /// A card for configured target `i`, linking to its page. The index always shows one per
+    /// target the shop snapshot does not list, so `/t/N` is reachable whatever the snapshot holds.
+    fn target_card(i: usize, w: &Wip) -> String {
+        format!(
+            "<div class=\"card\"><p><a href=\"/t/{i}\">{}</a></p><p class=\"muted\">plan branch {}</p></div>",
+            esc(&w.repo),
+            esc(&w.branch)
+        )
+    }
+
+    /// One repo card for the shop window: the fields GitHub's own repo list shows (name,
+    /// visibility, description, language, open PRs, last pushed) plus cake's own (ahead/behind
+    /// the default branch, and whether it has a plan here already) — read entirely from the one
+    /// `cake shop` call for its owner, no further request per repo.
+    fn shop_card(&self, owner: &str, r: &Value) -> String {
+        let name = r["repo"].as_str().unwrap_or("");
+        let target = self
+            .targets
+            .wips
+            .iter()
+            .position(|w| w.repo == format!("{owner}/{name}"));
+        let visibility = if r["private"].as_bool().unwrap_or(false) { "private" } else { "public" };
+        let status = r["status"].as_str().unwrap_or("");
+        let (ahead, behind) = (r["ahead_by"].as_u64().unwrap_or(0), r["behind_by"].as_u64().unwrap_or(0));
+        let default_branch = r["default_branch"].as_str().unwrap_or("");
+        let last_commit = r["last_commit"].as_str().unwrap_or("").get(..10).unwrap_or("");
+        let pushed = r["pushed_at"].as_str().unwrap_or("");
+        let pushed = pushed.get(..10).unwrap_or(pushed);
+        let (ready, draft) = (r["prs_ready"].as_u64().unwrap_or(0), r["prs_draft"].as_u64().unwrap_or(0));
         let mut b = String::new();
-        for (i, w) in self.targets.wips.iter().enumerate() {
-            b += &format!(
-                "<div class=\"card\"><a href=\"/t/{i}\">{}</a> <span class=\"muted\">{}</span></div>",
-                esc(&w.repo),
-                esc(&w.branch)
-            );
+        b += "<div class=\"card\">";
+        b += &format!(
+            "<p><b>{}</b> <span class=\"chip\">{}</span></p>",
+            esc(name),
+            esc(visibility)
+        );
+        if let Some(d) = r["description"].as_str().filter(|d| !d.is_empty()) {
+            b += &format!("<p>{}</p>", esc(d));
         }
-        if b.is_empty() {
-            b = "<p class=\"muted\">no targets</p>".into();
+        if let Some(l) = r["language"].as_str() {
+            b += &format!("<p class=\"muted\">written in {}</p>", esc(l));
         }
-        page("cake targets", &b)
+        b += &format!(
+            "<p>{}: {ahead} ahead and {behind} behind {}, last commit {}; the repo was last pushed {}.</p>",
+            esc(status),
+            esc(default_branch),
+            esc(last_commit),
+            esc(pushed)
+        );
+        b += &format!(
+            "<p>{ready} open pull request(s) ready for review, {draft} still in draft.</p>"
+        );
+        b += &match target {
+            Some(i) => format!("<p><a href=\"/t/{i}\">has a cake plan</a></p>"),
+            None => "<p class=\"muted\">no cake plan yet</p>".into(),
+        };
+        b += "</div>";
+        b
+    }
+
+    /// cake shop: the mark, how cake works in five steps plus the handoff to Changeling, then a
+    /// shop window of every owner's repos that have the wip branch. No prices, carts or sales —
+    /// this is a window to look through, not a storefront to buy from.
+    fn index(&self) -> String {
+        let mut b = format!(
+            "<img class=\"mark-lg\" src=\"/assets/mark.svg\" alt=\"{}\">",
+            esc(MARK_ALT)
+        );
+        b += "<p>A shop window over the slices in flight: read what each one is for, and follow the ones that are ready into Changeling.</p>";
+        b += "<h2>How cake works</h2><ol>";
+        b += "<li>wip: one commit holds everything in flight, on a branch named wip/&lt;you&gt;.</li>";
+        b += "<li>plan: slices carve that one commit by intent, each named for what it changes.</li>";
+        b += "<li>ice: every hunk gets a home; a plan that leaves one out is not iced.</li>";
+        b += "<li>bake: each slice builds on its own, so a broken slice never ships with the rest.</li>";
+        b += "<li>serve: pull requests open on GitHub, one per slice.</li>";
+        b += "<li>review and land: follow a served slice into <a href=\"https://changeling.tail556f5b.ts.net\">Changeling</a> — cake does not grow its own review screen.</li>";
+        b += "</ol>";
+        b += "<h2>Shop window</h2>";
+        let owners = self.shop_owners();
+        if owners.is_empty() {
+            b += "<p class=\"muted\">no target is configured yet, so there is no owner to show</p>";
+        }
+        for owner in &owners {
+            b += &format!("<h3>{}</h3>", esc(owner));
+            match self.shop_rows(owner) {
+                Ok((rows, observed)) => {
+                    b += &match &observed {
+                        Some(day) => format!(
+                            "<p class=\"muted\">GitHub data observed {}.</p>",
+                            esc(day)
+                        ),
+                        None => "<p class=\"muted\">GitHub data of unknown age (its snapshot records no day).</p>".into(),
+                    };
+                    if rows.is_empty() {
+                        b += &format!(
+                            "<p class=\"muted\">no repo of {} has your wip branch yet</p>",
+                            esc(owner)
+                        );
+                    }
+                    for r in &rows {
+                        b += &self.shop_card(owner, r);
+                    }
+                    // a configured target the snapshot does not list (another branch name, added
+                    // since, archived) still gets its card: the index is the only way to /t/N
+                    for (i, w) in self.targets.wips.iter().enumerate() {
+                        let listed = rows.iter().any(|r| {
+                            format!("{owner}/{}", r["repo"].as_str().unwrap_or("")) == w.repo
+                        });
+                        if w.repo.starts_with(&format!("{owner}/")) && !listed {
+                            b += &Self::target_card(i, w);
+                        }
+                    }
+                }
+                Err(e) => {
+                    b += &format!(
+                        "<p class=\"bad\">GitHub data for {} is unavailable right now ({}); showing only the targets already configured here.</p>",
+                        esc(owner),
+                        esc(&e)
+                    );
+                    for (i, w) in self.targets.wips.iter().enumerate() {
+                        if w.repo.starts_with(&format!("{owner}/")) {
+                            b += &Self::target_card(i, w);
+                        }
+                    }
+                }
+            }
+        }
+        page("cake shop", "cake shop", &b)
     }
 
     fn target(&self, i: usize) -> Result<String> {
@@ -327,68 +593,76 @@ impl Ui {
         let cut = self.cut(w)?;
         let pins = self.pins(w)?;
         let shown = self.verb(w, &["show"]);
-        let mut b = format!(
-            "<p class=\"muted\">{} · {}</p>{PROVENANCE}<p><a href=\"/t/{i}/fridge\">{} fridge</a> · <a href=\"/t/{i}/pins\">pins</a></p>",
-            esc(&w.repo),
-            esc(&w.branch),
-            mark("mark-fridge.png", "snowflake icon")
-        );
+        let mut b = format!("<p class=\"muted\">branch {}</p>{PROVENANCE}", esc(&w.branch));
+        b += "<h2>Slices</h2>";
         b += &match &shown {
             Ok(v) if v["iced"] == true => {
-                format!("<p class=\"ok\">{} iced</p>", mark("mark-iced.png", "check mark icon"))
+                format!("<p class=\"ok\">{} iced: every hunk has a home.</p>", mark("mark-iced.png", "check mark icon"))
             }
-            Ok(v) => format!(
-                "<p class=\"bad\">not iced: {}</p>",
-                esc(&v["reasons"].to_string())
-            ),
+            Ok(v) => format!("<p class=\"bad\">not iced: {}</p>", esc(&v["reasons"].to_string())),
             Err(e) => format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
         };
-        // stacks: each chain bottom first; a slice that stands on the trunk starts one
+        // stacks: each chain bottom first; a slice that stands on the trunk starts one. The
+        // heading names what the chain stands on instead of repeating the bare word "stack".
         let parents = cut.parents();
         let m = cut.slices.len();
+        let base_name = cut.meta.trunk.as_deref().or(cut.meta.base.as_deref()).unwrap_or("the trunk");
         for (top, _) in cut.slices.iter().enumerate() {
             if parents.iter().any(|p| *p == Some(top)) {
                 continue; // not a top of a chain
             }
             let chain = cut.chain_of(top);
-            b += "<div class=\"card\"><b>stack</b><ol>";
+            let bottom = &cut.slices[chain[0]];
+            b += &format!(
+                "<h3>On {}, starting with {}</h3><ol>",
+                esc(base_name),
+                esc(bottom.outcome.as_deref().unwrap_or(&bottom.title))
+            );
             for s in chain {
                 let sl = &cut.slices[s];
-                let pinned = if pins.get(&sl.id).is_some() {
-                    format!(
-                        " <span class=\"ok\">{} pinned</span>",
-                        mark("mark-pinned.png", "lock icon")
-                    )
-                } else {
-                    String::new()
-                };
+                let mut state = String::new();
+                if pins.get(&sl.id).is_some() {
+                    state += &format!(" <span class=\"chip pinned\">{} pinned</span>", mark("mark-pinned.png", "lock icon"));
+                }
+                if let Some((n, url)) = self.open_pr(w, &cut, &sl.id) {
+                    state += &format!(" <span class=\"chip served\">served as <a href=\"{}\">PR #{n} on GitHub</a></span>", esc(&url));
+                }
                 b += &format!(
-                    "<li><a href=\"/t/{i}/s/{}\">{}/{m} {}</a>{pinned}</li>",
+                    "<li><a href=\"/t/{i}/s/{}\">{}/{m} {}</a>{state}</li>",
                     esc(&sl.id),
                     s + 1,
                     esc(sl.outcome.as_deref().unwrap_or(&sl.title))
                 );
             }
-            b += "</ol></div>";
+            b += "</ol>";
         }
-        // drift summary
+        // drift summary: one sentence per difference, never the raw JSON (full texts are on the
+        // slice page)
+        b += "<h2>Differences from GitHub</h2>";
         match self.served(w) {
             Ok((v, true)) => {
                 let d = v["differences"].as_array().cloned().unwrap_or_default();
                 if d.is_empty() {
                     b += "<p class=\"ok\">no drift from the GitHub snapshot</p>";
                 } else {
-                    b += &format!(
-                        "<p class=\"bad\">{} difference(s) from the GitHub snapshot</p><pre>{}</pre>",
-                        d.len(),
-                        esc(&serde_json::to_string_pretty(&d)?)
-                    );
+                    b += &format!("<p class=\"bad\">{} difference(s) from the GitHub snapshot:</p><ul>", d.len());
+                    for x in &d {
+                        b += &format!("<li>{}</li>", esc(&diff_sentence(x)));
+                    }
+                    b += "</ul><p class=\"muted\">The full text of a body difference is on its own slice page.</p>";
                 }
             }
             Ok((_, false)) => b += "<p class=\"muted\">no GitHub snapshot: drift unknown</p>",
             Err(e) => b += &format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
         }
-        Ok(page(&format!("{} {}", w.repo, w.branch), &b))
+        b += &format!(
+            "<h2>Fridge</h2><p>{} Hunks held back on purpose, nothing lost. <a href=\"/t/{i}/fridge\">See what is in the fridge</a>.</p>",
+            mark("mark-fridge.png", "snowflake icon")
+        );
+        b += &format!(
+            "<h2>Pins</h2><p>Slices whose tree and body are locked in and will not move. <a href=\"/t/{i}/pins\">See what is pinned</a>.</p>"
+        );
+        Ok(page(&format!("{} {}", w.repo, w.branch), &w.repo, &b))
     }
 
     fn slice(&self, i: usize, id: &str) -> Result<Option<String>> {
@@ -461,17 +735,14 @@ impl Ui {
                         b += "<p class=\"ok\">matches the GitHub snapshot</p>";
                     } else {
                         for x in d {
-                            b += &format!(
-                                "<pre>{}</pre>",
-                                esc(&serde_json::to_string_pretty(x)?)
-                            );
+                            b += &diff_detail(x);
                         }
                     }
                 }
             }
             Err(e) => b += &format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
         }
-        Ok(Some(page(&format!("{id}: {}", sl.title), &b)))
+        Ok(Some(page(&format!("{id}: {}", sl.title), &sl.title, &b)))
     }
 
     fn fridge(&self, i: usize) -> Result<String> {
@@ -489,7 +760,7 @@ impl Ui {
         if let Some(s) = &cut.fridge.since {
             b += &format!("<p class=\"muted\">since {}</p>", esc(s));
         }
-        Ok(page(&format!("fridge: {}", w.branch), &b))
+        Ok(page(&format!("fridge: {}", w.branch), "fridge", &b))
     }
 
     fn pins_page(&self, i: usize) -> Result<String> {
@@ -508,7 +779,7 @@ impl Ui {
         if b.is_empty() {
             b = "<p class=\"muted\">nothing is pinned</p>".into();
         }
-        Ok(page(&format!("pins: {}", w.branch), &b))
+        Ok(page(&format!("pins: {}", w.branch), "pins", &b))
     }
 
     /// The request line and the Host header, read within MAX_REQUEST_BYTES; `Err(status)` for a
@@ -545,7 +816,7 @@ impl Ui {
 
     fn handle(&self, mut s: TcpStream) -> Result<()> {
         let refuse = |s: &mut TcpStream, status: &str| -> Result<()> {
-            let body = page(status, "<p>refused</p>");
+            let body = page(status, status, "<p>refused</p>");
             write!(
                 s,
                 "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -567,28 +838,28 @@ impl Ui {
         }
         // the brand images: bytes from the binary, GET and HEAD like everything else here
         if (method == "GET" || method == "HEAD")
-            && let Some(png) = asset(path)
+            && let Some((content_type, bytes)) = asset(path)
         {
             let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
-                png.len()
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
+                bytes.len()
             );
             s.write_all(head.as_bytes())?;
             if method != "HEAD" {
-                s.write_all(png)?;
+                s.write_all(bytes)?;
             }
             drain(&mut s);
             return Ok(());
         }
         let (status, body) = if method != "GET" && method != "HEAD" {
-            ("405 Method Not Allowed", page("405", "<p>read-only: GET only</p>"))
+            ("405 Method Not Allowed", page("405", "405", "<p>read-only: GET only</p>"))
         } else {
             match self.route(path) {
                 Ok(Some(b)) => ("200 OK", b),
-                Ok(None) => ("404 Not Found", page("404", "<p>not found</p>")),
+                Ok(None) => ("404 Not Found", page("404", "404", "<p>not found</p>")),
                 Err(e) => (
                     "500 Internal Server Error",
-                    page("error", &format!("<pre>{}</pre>", esc(&format!("{e:#}")))),
+                    page("error", "error", &format!("<pre>{}</pre>", esc(&format!("{e:#}")))),
                 ),
             }
         };
@@ -641,11 +912,12 @@ impl Ui {
         Ok(())
     }
 
-    pub fn new(cake: String, targets: Targets, allow_hosts: Vec<String>) -> Ui {
+    pub fn new(cake: String, targets: Targets, allow_hosts: Vec<String>, shop_dir: Option<PathBuf>) -> Ui {
         Ui {
             cake,
             targets,
             allow_hosts: allow_hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect(),
+            shop_dir,
             cache: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
         }
