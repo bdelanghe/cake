@@ -53,10 +53,11 @@ take = [
 ]
 
 # signed-serve passes a target's cycle intents, or a derived-fields cake holds every slice of a plan whose wip has no
-# intent records. Appended; no outcome or prose: derived.
+# intent records. Appended; no outcome or prose: derived. Stands on human-pr-text: signed-effects, above it, shows that
+# a draft asks nobody, which is that slice's change.
 [[slice]]
 id = "signed-serve-intents"
-base = "main"
+base = "human-pr-text"
 title = "cake signed-serve: a target may name an intents map; what is hashed and what is sent are rendered from it"
 take = [
   "crates/cake/src/signed.rs",
