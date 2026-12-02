@@ -160,7 +160,8 @@ fn ref_line(refs: &serde_json::Value) -> String {
 /// Intents from the cycles (Bobby, 2026-12-02: "the intent should come from the cycles"): a
 /// slice-to-cycle map (`{"slices": [{"repo", "slice", "node", "week", "owner", "intent": {"title",
 /// "goalTitle", "step"}, "refs": [{"url", "label"}]}]}`) gives each mapped slice of `repo` (every
-/// repo's when `repo` is empty) one intent record: the cycle node's title is the PR title, its goal
+/// repo's when `repo` is empty) one intent record: the cycle node's title (`nodeTitle`, else its
+/// short `title`) is the PR title, its goal
 /// step the why, its week, owner and refs the context. The record is about the slice, not a file
 /// (`file` is empty, tagged `slice:<id>`). A slice the map leaves out gets none, so it is held.
 pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
@@ -178,9 +179,10 @@ pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
         }
         let (slice, node) = (str_of(s, "slice"), str_of(s, "node"));
         let intent = s.get("intent").cloned().unwrap_or_default();
-        let mut title = str_of(&intent, "title");
+        // the node's full title (up to 40 characters) over its short label (up to 22)
+        let mut title = str_of(&intent, "nodeTitle");
         if title.is_empty() {
-            title = str_of(&intent, "nodeTitle");
+            title = str_of(&intent, "title");
         }
         if slice.is_empty() || node.is_empty() || title.is_empty() {
             continue;

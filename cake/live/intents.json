@@ -1,0 +1,89 @@
+{
+ "generated": "2026-12-02T04:50:34.186Z",
+ "note": "cake's slices -> their cycle-skill-tree node (week cycle-2026-11-30). Derived, never hand-typed; regenerated from the tree.",
+ "slices": [
+  {
+   "repo": "bdelanghe/cake",
+   "slice": "serve-derived-fields",
+   "node": "item:cycle-2026-11-30-cake-slice-serve-derived-fields-served",
+   "week": "cycle-2026-11-30",
+   "owner": "bdelanghe",
+   "intent": {
+    "title": "Derived PR fields",
+    "nodeTitle": "PR fields rendered from qualifier",
+    "goal": "goal:cycle-2026-11-30-cake-derived-fields",
+    "goalTitle": "PR fields derived from qualifier records and selectors",
+    "step": null
+   },
+   "refs": [
+    {
+     "kind": "slice",
+     "url": "https://github.com/bdelanghe/cake/blob/f0015b8b3c853c9cd0120cdf7ac5d650a37e3fb1/cake/live/pr.toml",
+     "label": "Slice serve-derived-fields"
+    },
+    {
+     "kind": "notes",
+     "url": "urn:cake:ruling:2026-12-02:pr-fields-derived",
+     "label": "Ruling 12-02: PR fields derived"
+    },
+    {
+     "kind": "notes",
+     "url": "urn:cake:design-note:5",
+     "label": "Design note, section 5"
+    }
+   ]
+  },
+  {
+   "repo": "bdelanghe/cake",
+   "slice": "bake-gate-stderr-tail",
+   "node": "item:cycle-2026-11-30-cake-slice-bake-gate-stderr-tail-served",
+   "week": "cycle-2026-11-30",
+   "owner": "bdelanghe",
+   "intent": {
+    "title": "Bake gate tail",
+    "nodeTitle": "Failed gate quotes stderr's last 40",
+    "goal": "goal:cycle-2026-11-30-cake-bake-gate",
+    "goalTitle": "Bake gate quotes stderr's end",
+    "step": null
+   },
+   "refs": [
+    {
+     "kind": "slice",
+     "url": "https://github.com/bdelanghe/cake/blob/f0015b8b3c853c9cd0120cdf7ac5d650a37e3fb1/cake/live/pr.toml",
+     "label": "Slice bake-gate-stderr-tail"
+    }
+   ]
+  },
+  {
+   "repo": "bdelanghe/cake",
+   "slice": "sign-wordmark-shop",
+   "node": "item:cycle-2026-11-30-cake-slice-sign-wordmark-shop-served",
+   "week": "cycle-2026-11-30",
+   "owner": "bdelanghe",
+   "intent": {
+    "title": "Bursting wordmark",
+    "nodeTitle": "Shop wordmark bursts out of the sign",
+    "goal": "goal:cycle-2026-11-30-cake-princess-shop",
+    "goalTitle": "The shop passes the five-year-old princess test",
+    "step": null
+   },
+   "refs": [
+    {
+     "kind": "slice",
+     "url": "https://github.com/bdelanghe/cake/blob/f0015b8b3c853c9cd0120cdf7ac5d650a37e3fb1/cake/live/pr.toml",
+     "label": "Slice sign-wordmark-shop"
+    },
+    {
+     "kind": "notes",
+     "url": "urn:cake:ruling:2026-12-01:princess-test",
+     "label": "Ruling 12-01: princess test"
+    },
+    {
+     "kind": "notes",
+     "url": "urn:cake:design-note:12",
+     "label": "Design note, section 12"
+    }
+   ]
+  }
+ ]
+}
