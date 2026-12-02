@@ -22,6 +22,44 @@ Before cake goes public (Bobby, 2026-10-30: "Cake should be public"), docs/signi
 """
 take = ["docs/signing.md"]
 
+[[slice]]
+id = "bake-gate-stderr-tail"
+base = "main"
+title = "cake bake: a failed gate quotes its last 40 stderr lines, not its first 8"
+outcome = "Bake gate quotes stderr's end"
+prose = """
+## Why
+A failed cargo gate's cause is at the end of its stderr (the error and the test failures), not the first lines (compile progress).
+
+## What changes
+- `cake bake` quotes the last 40 lines of a failed gate's stderr instead of the first 8.
+"""
+take = ["crates/cake-core/src/cargo.rs"]
+
+[[slice]]
+id = "shop-unhinged-day-and-truthful-attention"
+base = "main"
+title = "serve ui: an unhinged cake of the day; the attention card tells a plan with no slices from a missing plan; each repo once; the snapshot's day in the viewer's zone"
+outcome = "Wilder cake, truer attention cards"
+prose = """
+## Why
+Bobby on the new shop: "can we make it more on hinged"; "clax shows up twice and 2 december is wrong for my time zone and it should show local". And the clax card said its plan was not in the repository when the plan is there with every path in the fridge.
+
+## What changes
+- The cake of the day has five tiers, an eyeball, a lightning bolt, a flag, a crescent moon, a lollipop and more sparkles, and wears a loud generated name (`THE HAUNTED TURBO MONOLITH!`). Its screen-reader sentence describes exactly that; the `Cake of the day` heading stays.
+- Rule 3 splits: no `cake/live/pr.toml` (null `plan_slices`) keeps "plan not in the repository"; a plan with no slices (0) says so, that no open pull request is one of its slices, and a next step that is true.
+- The window's shelf leaves out the repository that is the cake of the day, so each shows once (test: every repository shows once across the window).
+- `cake shop --out` also writes `observed_at` (the instant, UTC); the window puts it in `<time datetime data-local>` and one line of script shows it as the viewer's local day. An older snapshot keeps the UTC day as before.
+"""
+take = [
+  "crates/cake/src/main.rs",
+  "crates/cake/src/parts.rs",
+  "crates/cake/src/ui.css",
+  "crates/cake/src/ui.rs",
+  "crates/cake/src/ui/art.rs",
+  "crates/cake/tests/ui.rs",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"

@@ -90,7 +90,7 @@ pub fn parts() -> Vec<Part> {
         part(
             "cake-of-the-day",
             "default",
-            "The cake of the day: three tiers on a stand, a crown, a heart and sparkles.",
+            "The cake of the day: five tiers on a stand, a crown, a heart, odd toppings and sparkles.",
             art::cake_svg(&slices(1, 4), &Look::epic("empathic/toolpath"), "cake-art epic"),
         ),
         // slice: its state is a shape
