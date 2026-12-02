@@ -67,6 +67,14 @@ take = [
   "crates/cake/tests/ui.rs~wordmark-shop",
 ]
 
+# crane: the Rust dependencies become their own derivation (buildDepsOnly), so a code change rebuilds only the
+# workspace crates; phobos load hit 85 recompiling jj-lib, gix and syn on every change. No outcome or prose: derived.
+[[slice]]
+id = "nix-crane-deps"
+base = "main"
+title = "nix: build with crane; the Rust dependencies are their own derivation, so a code change rebuilds only cake's crates"
+take = ["flake.nix", "flake.lock"]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"
