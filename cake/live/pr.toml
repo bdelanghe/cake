@@ -51,20 +51,6 @@ take = [
 ]
 
 [[slice]]
-id = "signing-doc-generic"
-base = "main"
-title = "docs/signing: a ruleset can target no branch; trust only the branch's own rules"
-outcome = "Signing doc names no org"
-prose = """
-## Why
-Before cake goes public (Bobby, 2026-10-30: "Cake should be public"), docs/signing.md must not record a specific work org's ruleset that targets no branch: that describes a gap in someone else's protection.
-
-## What changes
-- The passage now says it generically: a ruleset can exist and still target no branch; trust only `GET /repos/{owner}/{repo}/rules/branches/{branch}`, where `[]` means no rule applies.
-"""
-take = ["docs/signing.md"]
-
-[[slice]]
 id = "bake-gate-stderr-tail"
 base = "main"
 title = "cake bake: a failed gate quotes its last 40 stderr lines, not its first 8"
@@ -78,36 +64,11 @@ A failed cargo gate's cause is at the end of its stderr (the error and the test 
 """
 take = ["crates/cake-core/src/cargo.rs"]
 
-[[slice]]
-id = "shop-unhinged-day-and-truthful-attention"
-base = "main"
-head = "shop-unhinged-day"
-title = "serve ui: an unhinged cake of the day; the attention card tells a plan with no slices from a missing plan; each repo once; the snapshot's day in the viewer's zone"
-outcome = "Wilder cake, truer attention cards"
-prose = """
-## Why
-Bobby on the new shop: "can we make it more on hinged"; "clax shows up twice and 2 december is wrong for my time zone and it should show local". And the clax card said its plan was not in the repository when the plan is there with every path in the fridge.
-
-## What changes
-- The cake of the day has five tiers, an eyeball, a lightning bolt, a flag, a crescent moon, a lollipop and more sparkles, and wears a loud generated name (`THE HAUNTED TURBO MONOLITH!`). Its screen-reader sentence describes exactly that; the `Cake of the day` heading stays.
-- Rule 3 splits: no `cake/live/pr.toml` (null `plan_slices`) keeps "plan not in the repository"; a plan with no slices (0) says so, that no open pull request is one of its slices, and a next step that is true.
-- The window's shelf leaves out the repository that is the cake of the day, so each shows once (test: every repository shows once across the window).
-- `cake shop --out` also writes `observed_at` (the instant, UTC); the window puts it in `<time datetime data-local>` and one line of script shows it as the viewer's local day. An older snapshot keeps the UTC day as before.
-"""
-take = [
-  "crates/cake/src/main.rs",
-  "crates/cake/src/parts.rs",
-  "crates/cake/src/ui.css",
-  "crates/cake/src/ui.rs",
-  "crates/cake/src/ui/art.rs",
-  "crates/cake/tests/ui.rs",
-]
-
-# The sign's wordmark, its own PR on top of #128's slice: its hunks in the files that slice takes
-# are moved here by the text they change, so #128's head stays exactly as served.
+# The sign's wordmark. #128 (the shop slice it stacked on) landed as bcf09ae and signing-doc-generic is already on
+# main, so both empty slices left the plan (what `cake sync` does) and this one is on main now.
 [[slice]]
 id = "sign-wordmark-shop"
-base = "shop-unhinged-day-and-truthful-attention"
+base = "main"
 title = "serve ui: the sign's name is the README wordmark with shop in the same lettering, bursting out of the sign"
 take = [
   "assets/make-wordmark-shop.ts",
