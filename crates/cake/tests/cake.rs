@@ -1194,6 +1194,13 @@ fn serve_pr_refuses_hand_typed_titles_and_bodies_and_sends_nothing() {
     // --only a slice with no raw text is not held back by another slice's
     let o = serve(&["--only", "pr/2", "--dry-run"]);
     assert!(!String::from_utf8_lossy(&o.stderr).contains("refused when sent"));
+    // --derived-only: the hand-typed slice is held back and named, the other one is still served
+    let o = serve(&["--derived-only", "--dry-run", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("held back") && err.contains("pr/1"), "{err}");
+    assert!(!err.contains("refused when sent"), "{err}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("pr/2"));
 }
 
 #[test]

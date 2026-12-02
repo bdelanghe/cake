@@ -8,7 +8,8 @@
 //! 4. `cake bake --apply`, gated by the plan's `[meta] gate` when it has one: a slice that does
 //!    not build is reported, nothing is sent;
 //! 5. each slice branch (stack/*, pr/*, cake/* only) is pushed with a lease on what was there;
-//! 6. `cake serve pr --update` through gh; the head is recorded as served.
+//! 6. `cake serve pr --update --derived-only` through gh (a slice with hand-typed text is held back
+//!    and named, the rest are served); the head is recorded as served.
 //!
 //! With `--land` it then runs `cake land --apply`, which lands only pinned, ready, green slices.
 //! Never for empathic/*. A run is one pass: launchd (or the lander) starts it.
@@ -222,6 +223,7 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         "--github",
         "gh",
         "--update",
+        "--derived-only",
     ]))?;
     let mut detail = format!("served {}", w.repo);
     if !moved.is_empty() {

@@ -71,6 +71,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
   serve pr ... --only SLICE   serve just that slice of the whole plan (repeatable); it keeps its n/m place
+  serve pr ... --derived-only   serve only the slices whose title and body are derived (no outcome, prose or body in the cut) and name the ones held back, instead of refusing the whole plan; `cake watch` passes it
   serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R] [--bodies]   onto what is already open: keep each slice's open PR (PATCH what differs), name every difference; --remote compares each slice's tree with R/<branch>; titles and bodies are derived from the commits and the cut
   show    the whole cake: every owner with its hunks, and whether it is iced
   move <path#id> <owner|fridge>   send one hunk elsewhere; re-ices, and leaves the plan alone if it would not be iced
@@ -1844,7 +1845,7 @@ fn main() -> Result<()> {
             };
             // --only <slice> (repeatable): serve just those slices of the whole plan, so their titles
             // and bodies keep their place in it (`1/15 …`); stack requests wait for the rest
-            let only: Vec<String> = args
+            let mut only: Vec<String> = args
                 .windows(2)
                 .filter(|w| w[0] == "--only")
                 .map(|w| w[1].clone())
@@ -1858,7 +1859,23 @@ fn main() -> Result<()> {
             // title or body would come from the cut's raw `outcome`, `prose` or `body` is refused
             // until serve derives them from the slice's inputs. A dry run shows it and says so.
             let typed = hand_typed(&cut, &only);
-            if !typed.is_empty() {
+            // --derived-only (what `cake watch` passes): serve the slices with no raw text and name
+            // the ones held back, instead of refusing the whole plan for one hand-typed slice
+            if !typed.is_empty() && args.iter().any(|a| a == "--derived-only") {
+                let held: Vec<&str> = typed.iter().map(|(id, _)| id.as_str()).collect();
+                eprintln!(
+                    "held back (hand-typed title or body; serve waits until they are derived): {}",
+                    held.join(", ")
+                );
+                if only.is_empty() {
+                    only = cut.slices.iter().map(|s| s.id.clone()).collect();
+                }
+                only.retain(|id| !held.contains(&id.as_str()));
+                if only.is_empty() {
+                    println!("no slice to serve: every slice is held back; nothing was sent");
+                    return Ok(());
+                }
+            } else if !typed.is_empty() {
                 let why = format!(
                     "PR titles and bodies are derived, never hand-typed: {} would serve hand-written text from the cut ({}); serve waits until they are derived from the slice's intent, selector and qualifier records",
                     typed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(", "),
