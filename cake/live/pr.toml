@@ -125,6 +125,20 @@ take = [
   "docs/signing.md~Stacks",
 ]
 
+# each fridge entry has a recorded reason and one state; a report, nothing fails on it yet. Appended; derived.
+[[slice]]
+id = "fridge-reasons"
+base = "main"
+title = "cake show --fridge: each entry's reason and state come from its record"
+take = [
+  "crates/cake-core/src/fridge.rs",
+  "crates/cake-core/src/lib.rs",
+  "crates/cake/src/main.rs~fridge::entries",
+  "crates/cake/src/main.rs~e.line()",
+  "crates/cake/tests/cake.rs~no record says why it is held",
+  "docs/reference.md~state:draft-next",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"

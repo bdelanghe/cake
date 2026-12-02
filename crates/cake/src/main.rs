@@ -2196,8 +2196,11 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             if args.iter().any(|a| a == "--fridge") {
+                // why each entry is held and what is next for it: the wip's `fridge` records
+                let records = cake_core::qual::read(&repo, &wip)?;
+                let entries = cake_core::fridge::entries(&cut, &records);
                 if as_json {
-                    show(json!({ "fridge": shelf.fridge, "take": cut.fridge.take }));
+                    show(json!({ "fridge": shelf.fridge, "take": cut.fridge.take, "entries": entries }));
                 } else {
                     let f = shelf.fridge.as_ref();
                     println!(
@@ -2205,8 +2208,8 @@ fn main() -> Result<()> {
                         f.and_then(|f| f.why.as_deref())
                             .unwrap_or("(no reason given)")
                     );
-                    for t in &cut.fridge.take {
-                        println!("  {t}");
+                    for e in &entries {
+                        println!("  {}", e.line());
                     }
                     if let Some(r) = f.and_then(|f| f.review.as_ref()) {
                         println!(
