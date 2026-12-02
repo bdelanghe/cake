@@ -207,6 +207,8 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ("favicon-32.png", "image/png", include_bytes!("../../../assets/favicon-32.png")),
     ("apple-touch-icon.png", "image/png", include_bytes!("../../../assets/apple-touch-icon.png")),
     ("mark.svg", "image/svg+xml", include_bytes!("../../../assets/mark.svg")),
+    ("wordmark-shop.svg", "image/svg+xml", include_bytes!("../../../assets/wordmark-shop.svg")),
+    ("wordmark-shop-dark.svg", "image/svg+xml", include_bytes!("../../../assets/wordmark-shop-dark.svg")),
     ("mark-pinned.png", "image/png", include_bytes!("../../../assets/mark-pinned.png")),
     ("mark-iced.png", "image/png", include_bytes!("../../../assets/mark-iced.png")),
     ("mark-fridge.png", "image/png", include_bytes!("../../../assets/mark-fridge.png")),
@@ -256,10 +258,25 @@ struct Dress {
     party: bool,
 }
 
+/// The shop's name on the sign: the README's wordmark with "shop" set in the same lettering
+/// (assets/make-wordmark-shop.ts makes both inks from assets/wordmark.svg), bursting out of the
+/// sign with a pop of sprinkles. The ink follows the page's theme (the system's, or a
+/// `data-theme` that overrides it), so it is two images and CSS shows one; a screen reader hears
+/// "cake shop" once. Nothing in the burst takes a click: the doors beside it stay reachable.
+fn sign_name() -> String {
+    let mut burst = String::from("<span class=\"burst\" aria-hidden=\"true\">");
+    for i in 0..12 {
+        burst += &format!("<i style=\"--i:{i}\"></i>");
+    }
+    burst += "</span>";
+    format!(
+        "<p class=\"name\"><img class=\"wordmark ink-light\" src=\"/assets/wordmark-shop.svg\" alt=\"cake shop\"><img class=\"wordmark ink-dark\" src=\"/assets/wordmark-shop-dark.svg\" alt=\"cake shop\">{burst}</p>"
+    )
+}
+
 /// The one layout every page is rendered under, an error included: sprinkles behind everything,
-/// the awning, the sign (the mark, the shop's name, and `doors`, the navigation), then `<main>`
-/// with the page's own `<h1>` and `body`. `title` names the browser tab. The mark is decoration
-/// here (empty alt text): the name beside it says the same thing in words.
+/// the awning, the sign (the shop's name and `doors`, the navigation), then `<main>` with the
+/// page's own `<h1>` and `body`. `title` names the browser tab.
 fn shell(title: &str, h1: &str, doors: &str, body: &str, dress: Dress) -> String {
     let mut confetti = String::new();
     if dress.party {
@@ -270,9 +287,10 @@ fn shell(title: &str, h1: &str, doors: &str, body: &str, dress: Dress) -> String
         confetti += "</div>";
     }
     format!(
-        "{}<body>{}{confetti}<div class=\"shop\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\"><img src=\"/assets/mark.svg\" alt=\"\"><p class=\"name\">cake shop</p>{doors}</header><main><h1{}>{}</h1>{body}</main></div></body></html>",
+        "{}<body>{}{confetti}<div class=\"shop\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\">{}{doors}</header><main><h1{}>{}</h1>{body}</main></div></body></html>",
         head(title),
         art::sprinkles_svg(),
+        sign_name(),
         if dress.quiet { " class=\"vh\"" } else { "" },
         esc(h1)
     )

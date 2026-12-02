@@ -231,7 +231,9 @@ fn rules(path: &str, body: &str) -> Vec<String> {
     for (part, times) in [
         ("<div class=\"awning\" aria-hidden=\"true\">", 1),
         ("<header class=\"sign\">", 1),
-        ("<p class=\"name\">cake shop</p>", 1),
+        // the shop's name is the README's wordmark with "shop" in the same lettering, one image
+        // per ink (CSS shows the one for the theme), each named "cake shop"; its burst takes no click
+        ("<p class=\"name\"><img class=\"wordmark ink-light\" src=\"/assets/wordmark-shop.svg\" alt=\"cake shop\"><img class=\"wordmark ink-dark\" src=\"/assets/wordmark-shop-dark.svg\" alt=\"cake shop\"><span class=\"burst\" aria-hidden=\"true\">", 1),
         ("<main>", 1),
         ("<h1", 1),
         ("<title>", 1),
@@ -917,10 +919,36 @@ fn the_favicon_and_status_marks_are_served_and_every_image_has_alt_text() {
 #[test]
 fn the_mark_is_served_as_svg_with_the_right_content_type() {
     let s = start();
-    let r = bytes(&s, "GET", "/assets/mark.svg");
-    let at = r.windows(4).position(|w| w == b"\r\n\r\n").expect("a header") + 4;
-    let head = String::from_utf8_lossy(&r[..at]).to_ascii_lowercase();
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert!(head.contains("content-type: image/svg+xml"), "{head}");
-    assert!(String::from_utf8_lossy(&r[at..]).trim_start().starts_with("<svg"), "not an svg body");
+    for path in ["/assets/mark.svg", "/assets/wordmark-shop.svg", "/assets/wordmark-shop-dark.svg"] {
+        let r = bytes(&s, "GET", path);
+        let at = r.windows(4).position(|w| w == b"\r\n\r\n").expect("a header") + 4;
+        let head = String::from_utf8_lossy(&r[..at]).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{path}: {head}");
+        assert!(head.contains("content-type: image/svg+xml"), "{path}: {head}");
+        assert!(String::from_utf8_lossy(&r[at..]).trim_start().starts_with("<svg"), "{path}: not an svg body");
+    }
+}
+
+/// The sign's wordmark is the README's, not a redrawing: every element of assets/wordmark.svg
+/// (its slice, rays, "cake" and underline) is in assets/wordmark-shop.svg as it is, and the same
+/// for the dark ink (assets/make-wordmark-shop.ts makes them).
+#[test]
+fn the_sign_wordmark_is_the_readme_wordmark_with_shop_added() {
+    for (readme, shop) in [
+        (include_str!("../../../assets/wordmark.svg"), include_str!("../../../assets/wordmark-shop.svg")),
+        (include_str!("../../../assets/wordmark-dark.svg"), include_str!("../../../assets/wordmark-shop-dark.svg")),
+    ] {
+        let body = |s: &str| {
+            s.lines()
+                .filter(|l| !l.contains("viewBox") && !l.contains("<title"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let shop_lines = body(shop);
+        for line in body(readme).iter().filter(|l| l.trim() != "</svg>") {
+            assert!(shop_lines.contains(line), "the README wordmark's line is not in the shop's: {line}");
+        }
+        assert!(shop.contains("<title id=\"t\">cake shop</title>"));
+        assert!(shop.contains("the word \"shop\": made by make-wordmark-shop.ts"));
+    }
 }
