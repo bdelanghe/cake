@@ -86,8 +86,10 @@ impl Policy {
         Ok(p)
     }
 
+    /// GitHub matches an owner and a repository name without regard to case, so `BDelanghe/Home`
+    /// is the same repository as `bdelanghe/home` and is covered like it.
     pub fn covers(&self, repo: &str) -> bool {
-        self.repos.iter().any(|r| r == repo)
+        self.repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
     }
 
     /// Who may approve one class: bobby always, plus the policy's list for a delegable class.
@@ -730,6 +732,15 @@ mod tests {
         }
         p
     }
+    #[test]
+    fn a_repo_is_covered_however_its_name_is_cased() {
+        let p = Policy::compiled().unwrap();
+        assert!(p.covers("bdelanghe/home"));
+        assert!(p.covers("BDelanghe/Home"));
+        assert!(!p.covers("bdelanghe/home-2"));
+        assert!(!p.covers("o/r"));
+    }
+
     const BG: &str = "claude-break-glass";
     const CLK: Clock = Clock {
         eval_green_at: Some(1_000_000),
