@@ -8,15 +8,9 @@ base = "origin/main"
 trunk = "main"
 branch = "stack/{n}-{slug}"
 
-# The CI slice, all of check.yml: the static merge gate, the eat job, hosted runners. GITHUB_TOKEN cannot push a
-# commit that changes .github/workflows/, so its branch is first pushed by hand; the job's later pushes change no
-# workflow file against that tip. Its PR text is rendered from its intent record (.github/workflows/.qual).
+# The CI slice (check.yml: hosted runners, the static merge gate, eat) landed as #133 (30cd0be) and left the plan.
+# A slice that changes .github/workflows/ needs its branch pushed by hand first: GITHUB_TOKEN cannot push it.
 # CI adds `draft = true` to every slice, so none is written here.
-[[slice]]
-id = "ci-pr-static"
-base = "main"
-title = "ci: hosted runners; a static merge gate; cake eats its own wip"
-take = [".github/workflows/check.yml"]
 
 # Derived PR fields (Bobby, 2026-12-02: "derived from qualifier and selectors"): serve pr renders each PR's title,
 # body and labels from the slice's qualifier records and selectors (cake-core/src/qual.rs), holds a slice with no
