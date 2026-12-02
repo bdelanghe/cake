@@ -370,6 +370,9 @@ fn count(n: u64, what: &str) -> String {
     }
 }
 
+/// Rewrites each `<time data-local>` as the day it is in the viewer's own time zone (`1 December`).
+const LOCAL_DAY_SCRIPT: &str = "<script>for(const t of document.querySelectorAll('time[data-local]')){const d=new Date(t.dateTime);if(!isNaN(d))t.textContent=d.toLocaleDateString(undefined,{day:'numeric',month:'long'})}</script>";
+
 /// An ISO day (`2026-12-01`) as `1 December`; anything else as it is.
 fn day_words(iso: &str) -> String {
     const MONTHS: [&str; 12] = [
@@ -458,21 +461,33 @@ pub(crate) fn rotary(base: &str, page_no: usize, more: bool, what: &str) -> Stri
 /// and a few words. The whole of it is one link to the screen that says everything, and that
 /// link's name for a screen reader is the full sentence. With nothing that needs him, a cake and
 /// three words, and no link.
+/// The cake of the day in words, for a screen reader: it matches the drawing.
+fn day_look() -> String {
+    format!(
+        "The cake of the day is a five-tier cake on a stand, wearing a crown, with {}, and sparkles all around.",
+        art::ODDITIES
+    )
+}
+
 fn day_html(need: Option<&Need>) -> String {
     let mut s = String::from(
         "<section class=\"day\" aria-labelledby=\"day\"><h2 id=\"day\" class=\"vh\">Cake of the day</h2>",
     );
     s += &match need {
         Some(n) => format!(
-            "<a class=\"feature\" href=\"/attention\">{}<span class=\"words\"><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. {} Open what needs you.</span></span></a>",
+            "<a class=\"feature\" href=\"/attention\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. {} {} Open what needs you.</span></span></a>",
             art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
+            esc(&art::loud_name(&n.repo)),
             esc(&n.name),
             esc(&n.short),
-            esc(&n.what)
+            esc(&n.what),
+            esc(&day_look())
         ),
         None => format!(
-            "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-short\">Nothing needs you.</span></span></div>",
-            art::cake_svg(&[], &Look::epic("cake shop"), "cake-art epic")
+            "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-short\">Nothing needs you.</span><span class=\"vh\"> {}</span></span></div>",
+            art::cake_svg(&[], &Look::epic("cake shop"), "cake-art epic"),
+            esc(&art::loud_name("cake shop")),
+            esc(&day_look())
         ),
     };
     s + "</section>"
@@ -725,7 +740,7 @@ impl Ui {
             .ok_or_else(|| format!("{path:?}: no repos field"))?;
         Ok((
             rows,
-            v["observed"].as_str().map(str::to_string),
+            v["observed_at"].as_str().or(v["observed"].as_str()).map(str::to_string),
             v["branch"].as_str().map(str::to_string),
         ))
     }
@@ -894,15 +909,26 @@ impl Ui {
             ));
         }
         let prs = r["prs_ready"].as_u64().unwrap_or(0) + r["prs_draft"].as_u64().unwrap_or(0);
-        if prs > 0 && matches!(r.get("plan_slices"), Some(p) if p.as_u64().unwrap_or(0) == 0) {
-            v.push(need(
+        // `plan_slices`: null when the wip has no cake/live/pr.toml, 0 when it has one with no slices
+        match r.get("plan_slices") {
+            Some(Value::Null) if prs > 0 => v.push(need(
                 3,
                 "plan not in the repository",
                 format!(
                     "{} has pull requests open but its plan is not in the repository. Next: commit the plan as cake/live/pr.toml on the wip.",
                     c.repo
                 ),
-            ));
+            )),
+            Some(p) if prs > 0 && p.as_u64() == Some(0) => v.push(need(
+                3,
+                "plan has no slices",
+                format!(
+                    "{} has {} open, but the plan on its wip (cake/live/pr.toml) has no slices: the whole wip is in the fridge, so no open pull request is one of its slices. Next: when the fridge's paths are ready to serve, cut them into slices in the plan; until then cake serves nothing here.",
+                    c.repo,
+                    count(prs, "pull request")
+                ),
+            )),
+            _ => {}
         }
         v
     }
@@ -974,8 +1000,11 @@ impl Ui {
             ));
         };
         let shelf = self.shelf(&owner);
+        // the cake of the day is not on the shelf too: each repository shows once
+        let day_repo = needs.first().map(|n| n.repo.as_str());
+        let cakes: Vec<&Cake> = shelf.cakes.iter().filter(|c| Some(c.repo.as_str()) != day_repo).collect();
         let start = (page_no - 1).saturating_mul(WINDOW);
-        if page_no > 1 && start >= shelf.cakes.len() {
+        if page_no > 1 && start >= cakes.len() {
             return None;
         }
         let who = esc(&owner);
@@ -984,7 +1013,7 @@ impl Ui {
             b += &format!("<p>No repository of {who} has your wip branch yet.</p>");
         } else {
             b += "<ul class=\"shelf\" role=\"list\">";
-            for c in shelf.cakes.iter().skip(start).take(WINDOW) {
+            for c in cakes.iter().skip(start).take(WINDOW) {
                 b += &format!(
                     "<li><a class=\"cake\" href=\"{}\">{}<span class=\"cake-name\">{}</span><span class=\"vh\">: {}</span></a></li>",
                     c.href,
@@ -1001,10 +1030,17 @@ impl Ui {
         b += &rotary(
             &format!("/?baker={}", ref_path(&owner)),
             page_no,
-            start.saturating_add(WINDOW) < shelf.cakes.len(),
+            start.saturating_add(WINDOW) < cakes.len(),
             &format!("cakes by {owner}"),
         );
         b += &match (&shelf.observed, shelf.readable) {
+            // an instant (a newer snapshot's `observed_at`) is shown as the viewer's own local day,
+            // by a line of script; the UTC day stays as the words without it
+            (Some(day), _) if day.contains('T') => format!(
+                "<p class=\"muted small read\"><span class=\"vh\">Read from GitHub on </span><time datetime=\"{}\" data-local>{}</time><span class=\"vh\">.</span></p>{LOCAL_DAY_SCRIPT}",
+                esc(day),
+                esc(&day_words(day))
+            ),
             (Some(day), _) => format!(
                 "<p class=\"muted small read\"><span class=\"vh\">Read from GitHub on </span><time datetime=\"{}\">{}</time><span class=\"vh\">.</span></p>",
                 esc(day),

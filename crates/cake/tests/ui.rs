@@ -297,7 +297,12 @@ fn start_full() -> Server {
             .enumerate()
             .map(|(n, name)| {
                 let behind = if n == 0 { 3 } else { 0 };
-                let plan = if n == 1 { serde_json::Value::Null } else { serde_json::json!(3) };
+                // beta: no plan file; delta: a plan with no slices (all in the fridge)
+                let plan = match n {
+                    1 => serde_json::Value::Null,
+                    3 => serde_json::json!(0),
+                    _ => serde_json::json!(3),
+                };
                 let wips: Vec<&str> = if n == 2 { vec!["wip/old"] } else { vec![] };
                 serde_json::json!({
                     "repo": name,
@@ -318,7 +323,7 @@ fn start_full() -> Server {
                 })
             })
             .collect();
-        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": repos });
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "observed_at": "2026-11-22T03:10:00Z", "repos": repos });
         std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
         // nine slices, each pinned
         let (head, fridge) = PLAN.split_once("[fridge]").unwrap();
@@ -402,8 +407,28 @@ fn every_route_keeps_the_same_rules() {
 #[test]
 fn a_screen_past_the_end_of_a_rotary_is_not_found() {
     let s = start_full();
-    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=4", "/t/0?page=4", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q"] {
+    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/t/0?page=4", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q"] {
         assert_eq!(request(&s, "GET", p).0, 404, "{p}");
+    }
+}
+
+#[test]
+fn every_repository_shows_once_across_the_window() {
+    let s = start_full();
+    // the cake of the day heads every screen of the window; the shelf runs on across the screens
+    let first = get(&s, "/?baker=o");
+    let mut all = String::new();
+    for page in 1..=5 {
+        let (st, b) = request(&s, "GET", &format!("/?baker=o&page={page}"));
+        if st != 200 {
+            break;
+        }
+        all += &b;
+    }
+    for name in ["alpha", "beta", "gamma", "delta"] {
+        let shown = all.matches(&format!("class=\"cake-name\">{name}<")).count()
+            + first.matches(&format!("class=\"day-name\">{name}<")).count();
+        assert_eq!(shown, 1, "{name} shows {shown} times: {all}");
     }
 }
 
@@ -423,7 +448,7 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     assert!(b.contains("<span class=\"day-name\">gamma</span>"), "{b}");
     assert!(b.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{b}");
     // the cake of the day is the grand one: a crown and sparkles, and confetti when the page opens
-    assert_eq!(b.matches("class=\"sparkle\"").count(), 8, "{b}");
+    assert_eq!(b.matches("class=\"sparkle\"").count(), 14, "{b}");
     assert!(b.contains("<div class=\"confetti\" aria-hidden=\"true\">"), "{b}");
     // three cakes, each drawn and each one link to its own screen; only its name to see, the
     // sentence about it in the link's name
@@ -435,9 +460,13 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     assert!(b.contains("<a class=\"arrow next\" href=\"/?baker=o&amp;page=2\"><span class=\"vh\">More cakes by o</span><svg "), "{b}");
     assert!(!b.contains("Earlier"), "the first screen has nothing before it: {b}");
     assert!(
-        b.contains("<span class=\"vh\">Read from GitHub on </span><time datetime=\"2026-11-22\">22 November</time>"),
+        b.contains("<span class=\"vh\">Read from GitHub on </span><time datetime=\"2026-11-22T03:10:00Z\" data-local>22 November</time>"),
         "{b}"
     );
+    // the instant is shown as the viewer's own local day, by the browser
+    assert!(b.contains("querySelectorAll('time[data-local]')") && b.contains("toLocaleDateString"), "{b}");
+    // the cake of the day is not on the shelf too
+    assert!(!b.contains("<span class=\"cake-name\">gamma</span>"), "{b}");
     // both bakers have a door on the sign, each a drawn baker and the name
     assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"true\"><svg class=\"baker-art\""), "{b}");
     assert!(b.contains("<a href=\"/?baker=p\"><svg class=\"baker-art\""), "{b}");
@@ -463,6 +492,13 @@ fn what_needs_him_is_one_thing_a_screen_with_every_word_and_one_action() {
     assert!(a.contains("The wip of o/alpha is 3 commits behind main, so no slice can be served. Next: run cake stand, which moves the wip onto main."), "{a}");
     let a = get(&s, "/attention?page=3");
     assert!(a.contains("o/beta has pull requests open but its plan is not in the repository."), "{a}");
+    // a plan that is there but has no slices is not called missing, and its next step is true
+    let a = get(&s, "/attention?page=4");
+    assert!(
+        a.contains("o/delta has 1 pull request open, but the plan on its wip (cake/live/pr.toml) has no slices: the whole wip is in the fridge, so no open pull request is one of its slices."),
+        "{a}"
+    );
+    assert!(!a.contains("not in the repository"), "{a}");
     assert!(!a.contains("class=\"arrow next\""), "{a}");
     // nothing needs him: a cake and three words, no link to nowhere
     let s = start();
