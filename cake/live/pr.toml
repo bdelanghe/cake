@@ -26,7 +26,19 @@ take = [
   "crates/cake-core/src/qual.rs",
   "crates/cake-core/tests/derive.rs",
   "crates/cake-gh/src/lib.rs~reader_title",
+  "crates/cake-gh/src/lib.rs~a draft needs nobody yet",
+  "crates/cake-gh/src/lib.rs~named(&w.reviewers",
+  "crates/cake-gh/tests/generated.rs",
   "crates/cake-gh/tests/serve_pr.rs",
+  "crates/cake-gh/tests/serve_update.rs~whom a draft does not assign",
+  "crates/cake-gh/tests/serve_update.rs~/issues/359/assignees",
+  "crates/cake-gh/tests/serve_update.rs~mine[1].body",
+  "crates/cake-gh/tests/serve_update.rs~[\"draft\", \"reviewers\", \"labels\"]",
+  "crates/cake-gh/tests/serve_update.rs~fn a_draft_asks_nobody",
+  "crates/cake-gh/tests/serve_update.rs~draft = Some(false)",
+  "crates/cake-gh/tests/serve_update.rs~assert!(!b.draft)",
+  "crates/cake-gh/tests/serve_update.rs~someone makes it a draft",
+  "crates/cake-gh/tests/serve_update.rs~{ convertPullRequestToDraft(input",
   "crates/cake/src/main.rs",
   "crates/cake/tests/cake.rs",
   "crates/cake/tests/ui.rs~1/2 Adds A",
@@ -137,6 +149,48 @@ take = [
   "crates/cake/src/main.rs~e.line()",
   "crates/cake/tests/cake.rs~no record says why it is held",
   "docs/reference.md~state:draft-next",
+]
+
+# a signed order's shown effects name every person, label, flip and force push, and its hash covers the commit too, so
+# nothing is sent that was not shown. Stacked: it extends the same files. Appended; derived.
+[[slice]]
+id = "signed-effects"
+base = "signed-serve-stacks"
+title = "cake signed-orders: every reviewer, assignee, label, draft flip and push is shown above the order"
+take = [
+  "crates/cake/src/signed.rs~with what those requests do",
+  "crates/cake/src/signed.rs~fn plan_hash(",
+  "crates/cake/src/signed.rs~let shown = effects",
+  "crates/cake/src/signed.rs~pub effects: Vec",
+  "crates/cake/src/signed.rs~fn branch_of",
+  "crates/cake/src/signed.rs~let mut own",
+  "crates/cake/src/signed.rs~branches.push(branch_of",
+  "crates/cake/src/signed.rs~fn effects(",
+  "crates/cake/src/signed.rs~fn shown(",
+  "crates/cake/src/signed.rs~every person, label, flip",
+  "crates/cake/src/signed.rs~lines.extend(shown(&t.repo, b)",
+  "crates/cake/src/signed.rs~slice_scope(cake, t, &t.repo",
+  "crates/cake/src/signed.rs~still what was shown",
+  "crates/cake/src/signed.rs~let prs = match send_slice",
+  "crates/cake/src/signed.rs~match send_slice(cake, t, repo, b,",
+  "crates/cake/src/signed.rs~of its kept request hash",
+  "crates/cake/src/signed.rs~the slice as its order hashed",
+  "crates/cake/src/signed.rs~k: &Branch",
+  "crates/cake/src/signed.rs~let slice = k.slice",
+  "crates/cake/src/signed.rs~if k.branch != branch",
+  "crates/cake/src/signed.rs~let (lease, source)",
+  "crates/cake/src/signed.rs~&k.requests_sha256",
+  "crates/cake/src/signed.rs~effects: vec![]",
+  "crates/cake/src/signed.rs~fn every_person_label",
+  "crates/cake/tests/signed.rs~names: the last word of what",
+  "crates/cake/tests/signed.rs~let o = orders(w, &[\"--slice\"",
+  "crates/cake/tests/signed.rs~above each line, what signing",
+  "crates/cake/tests/signed.rs~it covers the commit too",
+  "crates/cake/tests/signed.rs~one.lines().last()",
+  "crates/cake/tests/signed.rs~fn pr_1_also",
+  "crates/cake/tests/signed.rs~followed by what its requests do",
+  "crates/cake/tests/signed.rs~pushed as {c}: unchanged",
+  "docs/signing.md~cake slice order v1",
 ]
 
 [fridge]

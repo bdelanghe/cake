@@ -173,8 +173,11 @@ fn dry_run_sha(w: &World, only: Option<&str>) -> String {
     v["plan_sha256"].as_str().unwrap().to_string()
 }
 
+/// The sha256 a one-slice order for pr/1 names: the last word of what `signed-orders` prints for it.
 fn plan_sha(w: &World) -> String {
-    dry_run_sha(w, Some("pr/1"))
+    let o = orders(w, &["--slice", "pr/1"]);
+    let out = String::from_utf8(o.stdout).unwrap();
+    out.trim().rsplit(' ').next().unwrap().to_string()
 }
 
 fn whole_plan_sha(w: &World) -> String {
@@ -353,7 +356,8 @@ fn a_targets_intents_map_is_rendered_hashed_and_sent_and_a_changed_map_is_refuse
     let with = orders(&w, &["--slice", "pr/1"]);
     assert!(with.status.success(), "{}", String::from_utf8_lossy(&with.stderr));
     assert_ne!(without.stdout, with.stdout, "the map is part of what is signed");
-    let line = String::from_utf8(with.stdout).unwrap().trim().to_string();
+    let with = String::from_utf8(with.stdout).unwrap();
+    let line = with.lines().last().unwrap().to_string();
     let order = |id: &str| {
         inbox(
             &w,
@@ -412,9 +416,20 @@ fn signed_orders_prints_the_lines_to_queue_with_the_hash_signed_serve_checks() {
     let o = orders(&w, &[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8(o.stdout).unwrap();
-    let lines: Vec<&str> = out.lines().collect();
+    // above each line, what signing it does: the push, then everything it sends
+    let commits = baked_commits(&w);
+    for (n, c) in [(1, &commits[0]), (2, &commits[1])] {
+        assert!(
+            out.contains(&format!(
+                "# o/r pr/{n}: branch cake/pr/{n}, origin has none, pushed as {c}: created\n# o/r pr/{n}: opens a new pull request ready for review, base \"main\", title "
+            )),
+            "{out}"
+        );
+    }
+    let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with('#')).collect();
     assert_eq!(lines.len(), 2, "{out}");
     let sha1 = plan_sha(&w);
+    assert_ne!(sha1, dry_run_sha(&w, Some("pr/1")), "it covers the commit too");
     assert_eq!(lines[0], format!("cake serve o/r pr/1 plan {sha1}"));
     assert!(lines[1].starts_with("cake serve o/r pr/2 plan "), "{out}");
     // the hash is per slice: it is not the whole-plan dry run's, and the slices differ
@@ -440,7 +455,9 @@ fn signed_orders_prints_the_lines_to_queue_with_the_hash_signed_serve_checks() {
     assert!(!out.contains(whole["plan_sha256"].as_str().unwrap()), "{out}");
     // --slice narrows it
     let one = orders(&w, &["--slice", "pr/1"]);
-    assert_eq!(String::from_utf8(one.stdout).unwrap().trim(), lines[0]);
+    let one = String::from_utf8(one.stdout).unwrap();
+    assert_eq!(one.lines().last(), Some(lines[0]), "{one}");
+    assert!(!one.contains("pr/2"), "{one}");
     // and a printed line is accepted as it stands, and the reply names the hash it computed
     inbox(
         &w,
@@ -454,6 +471,80 @@ fn signed_orders_prints_the_lines_to_queue_with_the_hash_signed_serve_checks() {
         )),
         "{calls}"
     );
+}
+
+/// Replace the plan's slice pr/1 with one that has these extra fields.
+fn pr_1_also(w: &World, fields: &str) {
+    let plan = target_field(w, "plan");
+    let text = std::fs::read_to_string(&plan).unwrap();
+    assert!(text.contains("title='one'\n"), "{text}");
+    std::fs::write(&plan, text.replace("title='one'\n", &format!("title='one'\n{fields}"))).unwrap();
+}
+
+#[test]
+fn an_order_shows_every_person_and_label_and_a_draft_asks_nobody() {
+    let people = "reviewers=['ann','bo']\nassignees=['cy']\nlabels=['l1']\n";
+    // ready: each person and label is named above the order, in both forms
+    let w = world();
+    pr_1_also(&w, people);
+    for extra in [vec!["--slice", "pr/1"], vec!["--plan-order"]] {
+        let out = String::from_utf8(orders(&w, &extra).stdout).unwrap();
+        for line in [
+            "# o/r pr/1: the new pull request: asks for review: ann, bo\n",
+            "# o/r pr/1: the new pull request: assigns: cy\n",
+            "# o/r pr/1: the new pull request: labels become exactly: l1\n",
+        ] {
+            assert!(out.contains(line), "{line}: {out}");
+        }
+    }
+    // a draft: nobody is asked, whatever the plan names; what is sent is what was shown
+    let w = world();
+    pr_1_also(&w, &format!("draft=true\n{people}"));
+    let out = String::from_utf8(orders(&w, &["--slice", "pr/1"]).stdout).unwrap();
+    assert!(out.contains("opens a new pull request as a draft"), "{out}");
+    assert!(!out.contains("asks for review") && !out.contains("assigns"), "{out}");
+    let line = out.lines().last().unwrap();
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("pr/1: served "), "{calls}");
+    for path in ["requested_reviewers", "/assignees"] {
+        assert!(!calls.contains(path), "{path}: {calls}");
+    }
+}
+
+#[test]
+fn an_order_signed_before_a_person_was_added_or_the_code_changed_sends_nothing() {
+    let w = world();
+    let old = plan_sha(&w);
+    pr_1_also(&w, "reviewers=['ann']\n");
+    let refused = |w: &World, id: &str| {
+        inbox(
+            w,
+            &[serde_json::json!({"msg_id": id, "from": "bobby", "text": format!("cake serve o/r pr/1 plan {old}")})],
+        );
+        serve(w);
+        let calls = std::fs::read_to_string(&w.log).unwrap();
+        assert!(calls.contains("the plan changed since it was approved"), "{calls}");
+        assert!(!calls.contains("-X POST"), "{calls}");
+        assert!(cake_branches_on_origin(w).is_empty(), "{calls}");
+    };
+    refused(&w, "m1");
+    // the requests are the same and the commit is not: the push was not the one shown
+    let w = world();
+    let requests = dry_run_sha(&w, Some("pr/1"));
+    let wip = git(&w.work, &["rev-parse", "wip"]);
+    std::fs::write(w.work.join("a.txt"), "a\nB\n").unwrap();
+    git(&w.work, &["add", "-A"]);
+    git(&w.work, &["commit", "-q", "--amend", "--no-edit"]);
+    let wip2 = git(&w.work, &["rev-parse", "wip"]);
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, t.replace(&wip, &wip2)).unwrap();
+    assert_eq!(dry_run_sha(&w, Some("pr/1")), requests);
+    refused(&w, "m2");
 }
 
 #[test]
@@ -803,6 +894,14 @@ fn signed_orders_plan_order_prints_one_line_that_signed_serve_accepts() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8(o.stdout).unwrap();
     let lines: Vec<&str> = out.lines().collect();
+    // each slice's line is followed by what its requests do; the rest as listed without those
+    let does: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.contains(": opens a new pull request "))
+        .collect();
+    assert_eq!(does.len(), 2, "{out}");
+    let lines: Vec<&str> = lines.into_iter().filter(|l| !does.contains(l)).collect();
     assert_eq!(lines.len(), 6, "{out}");
     // what the signature causes, as comments: never an order
     assert!(
@@ -889,14 +988,14 @@ fn signed_orders_plan_order_prints_one_line_that_signed_serve_accepts() {
     );
     // origin now has the baked commits, and the listing, which asks origin, says so
     let again = plan_order_listing(&w);
-    assert!(
-        again.contains(&format!(
-            "# o/r pr/1: branch cake/pr/1, origin has {c1}, pushed as {c1}: unchanged\n# o/r pr/2: branch cake/pr/2, origin has {c2}, pushed as {c2}: unchanged\n",
-            c1 = commits[0],
-            c2 = commits[1]
-        )),
-        "{again}"
-    );
+    for (n, c) in [(1, &commits[0]), (2, &commits[1])] {
+        assert!(
+            again.contains(&format!(
+                "# o/r pr/{n}: branch cake/pr/{n}, origin has {c}, pushed as {c}: unchanged\n"
+            )),
+            "{again}"
+        );
+    }
     // what origin holds is in the hash: the order just carried out is not the plan's order now
     assert_ne!(again.lines().last().unwrap(), lines[5], "{again}");
 }

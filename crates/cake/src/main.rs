@@ -250,12 +250,6 @@ fn derived_wants(
             + &lead
             + &derive::body(f, place, &s.proves);
     }
-    // a draft needs nobody yet: no one is asked to review or assigned until it is ready (a plan
-    // that names them keeps the names for then). Unmanaged people (absent in the plan) stay so.
-    for w in ws.list.iter_mut().filter(|w| w.draft) {
-        w.reviewers = w.reviewers.take().map(|_| vec![]);
-        w.assignees = w.assignees.take().map(|_| vec![]);
-    }
     Ok((ws, held))
 }
 

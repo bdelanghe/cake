@@ -34,7 +34,7 @@ run. A dry run names any branch that requires signed commits. A send stops befor
 This is for Bobby, who can't run a shell from an iPad. cake never sends on its own. `cake signed-serve --targets T --state D --as cake-serve`
 reads the chitin inbox of the `cake-serve` seat. chitin admits only verified senders: a Secure Enclave or passkey signature for `bobby`.
 signed-serve acts only on a message from `bobby` whose text is exactly `cake serve <owner/repo> <slice> plan <sha256>`.
-The sha256 is the one that `cake serve pr --only <slice> --dry-run` printed, for a repo listed in the targets file. A target may name
+The sha256 is the one `cake signed-orders` prints, for a repo listed in the targets file. A target may name
 `intents`, a cycle map that every dry run and send passes as `--intents`; a changed map changes the hash, so the order is refused.
 For that one slice it:
 1. re-runs the dry run with `--expect-plan` (a changed plan stops here);
@@ -43,6 +43,14 @@ For that one slice it:
 4. replies to bobby with the PR link, acks the message, and records its id, so a message is never acted on twice.
 Any other text, sender or repo is answered (or, from anyone but bobby, only acked) and nothing is sent.
 The fleet only queues the request (`chitin say --as bobby --queue cake-serve "cake serve …"`). His approval on /approve is the "y".
+
+The hash is the sha256 of two lines, each ending in one newline: `cake slice order v1`, then the slice's line as in a plan order's text
+(below). So it covers the commit that is pushed and what origin held: a changed plan, commit, origin branch or pull request is refused.
+An order signed before this format named only the slice's request hash; none matches now.
+Above the line `cake signed-orders` prints `#` lines, never an order, with everything that signing it does: the branch, what origin has and
+what is pushed (a force push says so), then every reviewer, assignee, label, draft or ready flip, title and base, and that the body
+changes. They are rendered from the requests the hash covers. A request it cannot show gets no order. So nothing is sent that was not
+shown. The same lines are printed per slice above a plan order.
 
 ## One signature for a whole plan
 A plan of thirteen slices would need thirteen signatures. One order can cover the plan instead. Its text is exactly
