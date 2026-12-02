@@ -292,6 +292,21 @@ take = [
   "docs/signing.md~ALREADY READY",
 ]
 
+# a plan order counted its stack requests instead of listing them. Appended; derived.
+[[slice]]
+id = "stack-request-lines"
+base = "ready-call-out"
+title = "cake signed-orders: every stack request of a plan order is listed one by one"
+take = [
+  "crates/cake/src/signed_each.rs",
+  "crates/cake/src/signed.rs~mod each;",
+  "crates/cake/src/signed.rs~each::lines",
+  "crates/cake/tests/signed.rs~fn a_plan_order_lists_every_stack_request",
+  "crates/cake/tests/signed.rs~its one stack request",
+  "crates/cake/tests/signed.rs~unwrap(), listed)",
+  "docs/signing.md~one line each",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"
