@@ -276,11 +276,17 @@ pub fn toss_slice(plan: &str, id: &str) -> Result<(String, Tossed)> {
     else {
         bail!("no slice {id:?} in the plan");
     };
+    // a slice stands on `id` when its `base` names it, or when it has no `base` and comes right
+    // after it ([`crate::cut::Cut::parents`])
     if let Some(dep) = slices
         .iter()
-        .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(|i| (i, s)))
-        .find(|(_, s)| s.get("base").and_then(|v| v.as_str()) == Some(id))
-        .map(|(i, _)| i.to_string())
+        .enumerate()
+        .filter_map(|(j, s)| s.get("id").and_then(|v| v.as_str()).map(|i| (j, i, s)))
+        .find(|(j, _, s)| match s.get("base").and_then(|v| v.as_str()) {
+            Some(b) => b == id,
+            None => *j == index + 1,
+        })
+        .map(|(_, i, _)| i.to_string())
     {
         bail!("{dep} is based on {id}; toss or re-base {dep} first");
     }
