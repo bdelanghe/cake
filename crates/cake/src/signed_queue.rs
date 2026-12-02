@@ -1,7 +1,8 @@
 //! `signed-orders --queue`: each order is queued for Bobby's signature with the `#` lines printed above
-//! it as chitin's `--effect`, so what he reads before he signs is the listing and nobody types it.
-//! chitin cuts a longer effect without saying so. An order that does not fit is refused, and then no
-//! order of the run is queued: a shortened list is never signed. Signs nothing.
+//! it as chitin's `--effect`, so what he reads beside it is the listing and nobody types it. The effect
+//! is unsigned: he signs the order line alone, whose hash covers the commits and requests the `#` lines
+//! are rendered from, not their text. chitin cuts a longer effect (to end in `...`) and still queues it.
+//! An order that does not fit is refused, and then no order of the run is queued. Signs nothing.
 
 use super::{Result, bail, run};
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::path::Path;
 const ASK_MAX: usize = 120;
 const EFFECT_MAX: usize = 300;
 
-const WHY: &str = "cake sends nothing unsigned: cake signed-serve carries out only this exact order, and refuses it if anything in the effect has changed since.";
+const WHY: &str = "cake sends nothing unsigned: cake signed-serve carries out only this exact order, and refuses it if the commits or requests its hash covers have changed since.";
 const UNDO_HOW: &str = "a replaced branch can be pushed back at the commit named and a pull request edited or closed; whoever was notified stays notified";
 
 /// One order, with what it does: the `#` lines above it, up to the order before.
@@ -43,7 +44,7 @@ fn fits(q: &Queued) -> Result<()> {
         let n = text.chars().count();
         if text.is_empty() || n > max {
             bail!(
-                "{}: its {what} is {n} characters and chitin shows 1 to {max}: nothing was queued, so no shortened list is signed",
+                "{}: its {what} is {n} characters and chitin shows 1 to {max}: nothing was queued, so no shortened list is read in its place",
                 q.order
             );
         }
