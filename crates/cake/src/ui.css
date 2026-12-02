@@ -33,7 +33,7 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
    over the awning and past the page's edge. It and its sprinkles take no clicks (the doors beside
    it stay reachable), and the page never scrolls sideways for it */
 html,body{overflow-x:clip}
-.sign .name{position:relative;z-index:3;pointer-events:none;line-height:0;margin:calc(var(--face)*-.9) 0 calc(var(--face)*-.5) calc(var(--gap)*-1.5)}
+.sign .name{position:relative;z-index:3;pointer-events:none;line-height:0;margin:calc(var(--face)*.3) 0 calc(var(--face)*-1.6) 0}
 .sign .wordmark{height:calc(var(--face)*3.2);width:auto;rotate:-4deg;scale:1.12;transform-origin:left center;filter:drop-shadow(var(--drop))}
 .ink-dark{display:none}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .ink-light{display:none}:root:not([data-theme="light"]) .ink-dark{display:inline}}
@@ -97,7 +97,7 @@ div.feature .day-short{text-decoration:none}
  .slice-art{width:min(calc(var(--cake)*1.5),70%,20svh)}
 }
 @media (max-width:899px){
- .sign{padding:calc(var(--gap)/3) var(--gap)}.sign nav{margin-left:0;width:100%}
+ .sign{padding:calc(var(--gap)/3) var(--gap)}.sign nav{margin-left:0;width:100%}.sign .name{margin-bottom:calc(var(--gap)/2)}
  .told{flex-direction:column;text-align:center}
 }
 /* things move only for a reader who has not asked for stillness */
