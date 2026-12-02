@@ -119,14 +119,13 @@ pub struct Wants {
 /// whose `base` is the base branch starts its own chain. The fridge is never a PR. Titles and
 /// bodies are the plan's; `cake serve pr` replaces them with the derived ones.
 pub fn wants(cut: &Cut) -> Result<Wants> {
-    let trunk = cut.meta.base.clone().unwrap_or_else(|| "main".to_string());
-    // the branch a PR on the base goes into: `[meta] trunk`, else the base itself
-    let branch = cut.meta.trunk.clone().unwrap_or_else(|| trunk.clone());
+    // the branch a PR on the base goes into
+    let branch = cut.trunk().to_string();
     let mut out = Vec::new();
     let mut chains: Vec<Vec<usize>> = Vec::new();
     for (i, s) in cut.slices.iter().enumerate() {
         let parent: Option<&str> = match s.base.as_deref() {
-            Some(b) if b == trunk || b == branch || b == "main" => None,
+            Some(b) if cut.is_trunk(b) => None,
             Some(b) => Some(b),
             None if i > 0 => Some(cut.slices[i - 1].id.as_str()),
             None => None,

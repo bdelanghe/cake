@@ -1166,12 +1166,7 @@ fn main() -> Result<()> {
                 bail!("cake land reads GitHub through --github");
             };
             let pins = pins_now(&args)?;
-            let trunk = cut
-                .meta
-                .trunk
-                .clone()
-                .or_else(|| cut.meta.base.clone())
-                .unwrap_or_else(|| "main".into());
+            let trunk = cut.trunk().to_string();
             let get = |path: String| -> Result<serde_json::Value> {
                 let (st, v) = cake_gh::client::send(
                     &url,

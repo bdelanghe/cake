@@ -135,8 +135,7 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<BTreeMap<String, Vec<usize>>
         // a base is an earlier slice, or the trunk (an independent slice, its own PR on the trunk)
         if let Some(b) = &s.base
             && !seen.contains(&b.as_str())
-            && b != "main"
-            && Some(b) != cut.meta.base.as_ref()
+            && !cut.is_trunk(b)
         {
             problems.push(Problem::BadBase {
                 slice: s.id.clone(),
