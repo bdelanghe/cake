@@ -432,6 +432,22 @@ take = [
   "crates/cake/tests/cake.rs~a_gate_flag_given_without_a_value",
 ]
 
+# an SVG beside each PNG; nothing points at them yet. Appended; derived.
+[[slice]]
+id = "asset-svgs"
+base = "main"
+title = "assets: an SVG beside each PNG graphic"
+take = [
+  "assets/README.md",
+  "assets/icon-*.svg",
+  "assets/mark-iced.svg",
+  "assets/mark-pinned.svg",
+  "assets/mark-fridge.svg",
+  "assets/mascot.svg",
+  "assets/tagline.svg",
+  "assets/verb-*.svg",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"
