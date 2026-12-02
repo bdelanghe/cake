@@ -1,5 +1,6 @@
 mod accept;
 mod approvers;
+mod bakehouses;
 mod hook;
 mod locate;
 mod parts;
@@ -51,7 +52,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
-  shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE]   every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only
+  shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE]   every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only. The snapshot also holds the owner's bakehouse (one GraphQL read): every non-archived repo the token sees, ranked by its default branch's last commit, with fork, mirror, push rights (whether cake can serve there), GitHub's language colours and topics, its workspace packages (crates/*, packages/*), its description as GitHub renders it, the take-aways other repos' plans label for it (`take-away:<repo>`), and storefront art seeded from the owner; --no-forks, --no-mirrors and --recent-days N leave repos out of the window and count them; --as LOGIN is whose wip and PRs (default: the token's login)
+  shop --targets T [--out-dir DIR]   one shop snapshot per bakehouse: each owner of a [[wip]] target and each [[bakehouse]] table (owner, gh_user, no_forks, no_mirrors, recent_days, branch), written as DIR/shop-<owner>.json (DIR defaults to T's directory); a bakehouse with gh_user is read with that gh login's token, set for its run alone
   serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
@@ -387,6 +389,24 @@ fn gh_get(url: &str, path: &str) -> Result<serde_json::Value> {
         bail!("GET {path} -> {st}: {v}");
     }
     Ok(v)
+}
+
+/// One GraphQL read through `url` (as [`gh_get`]): the reply's `data`; a reply with `errors`
+/// (GitHub answers those with a 200) is an error.
+fn gh_graphql(url: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+    let (st, v) = cake_gh::client::send(
+        url,
+        &cake_gh::Request {
+            method: "POST".into(),
+            path: "/graphql".into(),
+            body: body.clone(),
+            slice: None,
+        },
+    )?;
+    if st >= 300 || v.get("errors").is_some_and(|e| !e.is_null()) {
+        bail!("POST /graphql -> {st}: {v}");
+    }
+    Ok(v["data"].clone())
 }
 
 /// What is open on GitHub: recorded replies (`--open`: GET .../pulls?state=open, `--stacks`: GET
@@ -924,18 +944,52 @@ fn main() -> Result<()> {
                 print!("{}", cake_gh::read::render(&rows));
             }
         }
+        Some("shop") if args.iter().any(|a| a == "--targets") => {
+            // one `cake shop` run per bakehouse of the targets file (bakehouses.rs)
+            let url = arg(&args, "--github", "gh");
+            let login = cake_gh::shop::login(&mut |p: &str| gh_get(&url, p))?;
+            let out_dir = Some(arg(&args, "--out-dir", "")).filter(|d| !d.is_empty()).map(PathBuf::from);
+            let done = bakehouses::run(
+                &std::env::current_exe()?,
+                std::path::Path::new(&arg(&args, "--targets", "")),
+                out_dir,
+                &login,
+                &url,
+            )?;
+            if as_json {
+                show(json!({"bakehouses": done}));
+            } else {
+                println!("wrote a shop snapshot for {}", done.join(", "));
+            }
+        }
         Some("shop") => {
             // every repo of --owner that has --branch, against its default branch: read-only
             let url = arg(&args, "--github", "gh");
             let get = &mut |p: &str| gh_get(&url, p);
-            let user = cake_gh::shop::login(get)?;
+            // whose wip and PRs: --as, else the token's own login
+            let user = match arg(&args, "--as", "").as_str() {
+                "" => cake_gh::shop::login(get)?,
+                u => u.to_string(),
+            };
             let owner = arg(&args, "--owner", "empathic");
             let branch = arg(&args, "--branch", &format!("wip/{user}"));
             let rows = cake_gh::shop::shop(get, &owner, &branch, &user)?;
+            let policy = cake_gh::bakehouse::Policy {
+                no_forks: args.iter().any(|a| a == "--no-forks"),
+                no_mirrors: args.iter().any(|a| a == "--no-mirrors"),
+                recent_days: match arg(&args, "--recent-days", "").as_str() {
+                    "" => None,
+                    d => Some(d.parse().map_err(|_| anyhow::anyhow!("--recent-days takes a number of days"))?),
+                },
+            };
+            let mut bakehouse =
+                cake_gh::bakehouse::bakehouse(&mut |q: &serde_json::Value| gh_graphql(&url, q), &owner, policy, ts)?;
+            cake_gh::bakehouse::join(&mut bakehouse, &rows);
             // `observed`: the day this was read from GitHub, so the shop window can say how old it is
             // `observed_at`: the same moment to the second (UTC), so a page can show it in the viewer's zone
             let at = format!("{}T{:02}:{:02}:{:02}Z", cake_gh::shop::iso_day(ts), ts % 86400 / 3600, ts % 3600 / 60, ts % 60);
-            let snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "observed_at": at, "repos": rows});
+            let mut snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "observed_at": at, "repos": rows});
+            snapshot["bakehouse"] = json!(bakehouse);
             let html_path = arg(&args, "--html", "");
             if !html_path.is_empty() {
                 let page = cake_gh::shop::html(&owner, &branch, &rows, &cake_gh::shop::iso_day(ts));

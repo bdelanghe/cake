@@ -38,6 +38,47 @@ pub struct ShopRow {
     pub other_wips: Vec<String>,
     /// There are more other wip branches than `other_wips` names.
     pub other_wips_more: bool,
+    /// The plan's slices labelled [`TAKE_AWAY`]`<repo>`: ideas cut here for another repo, never
+    /// served here. Empty when the plan has none, is absent, or does not parse.
+    pub take_aways: Vec<TakeAway>,
+}
+
+/// The label that makes a slice a take-away for another repo: `take-away:<repo>`.
+pub const TAKE_AWAY: &str = "take-away:";
+
+/// One slice of a plan that is an idea for another repo of the same owner.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TakeAway {
+    /// the slice id, e.g. `01:agent-loop`
+    pub slice: String,
+    /// the slice's title, as the plan has it
+    pub title: String,
+    /// the repo it is a take-away for (the label after [`TAKE_AWAY`])
+    pub for_repo: String,
+}
+
+/// The take-aways of a plan's text: every slice with a [`TAKE_AWAY`] label, once per label, in
+/// plan order. A plan that does not parse as a plan (`Cut::parse`: a `[fridge]` table is
+/// required) has none; its slices are still counted by [`count_slices`].
+pub fn take_aways(plan: &str) -> Vec<TakeAway> {
+    let Ok(cut) = cake_core::cut::Cut::parse(plan) else {
+        return vec![];
+    };
+    cut.slices
+        .iter()
+        .flat_map(|s| {
+            s.labels
+                .iter()
+                .flatten()
+                .filter_map(|l| l.strip_prefix(TAKE_AWAY))
+                .filter(|r| !r.is_empty())
+                .map(|r| TakeAway {
+                    slice: s.id.clone(),
+                    title: s.title.clone(),
+                    for_repo: r.to_string(),
+                })
+        })
+        .collect()
 }
 
 /// Where a repo keeps its committed plan.
@@ -121,6 +162,12 @@ pub fn count_slices(plan: &str) -> u64 {
 /// The slices of the plan committed at `branch` of `repo` ([`PLAN_PATH`], read through the
 /// contents API); `None` when the branch has no such file (a 404).
 pub fn plan_slices(get: Get, repo: &str, branch: &str) -> Result<Option<u64>> {
+    Ok(plan_text(get, repo, branch)?.map(|t| count_slices(&t)))
+}
+
+/// The text of the plan committed at `branch` of `repo` ([`PLAN_PATH`], read through the contents
+/// API); `None` when the branch has no such file (a 404).
+pub fn plan_text(get: Get, repo: &str, branch: &str) -> Result<Option<String>> {
     let path = format!("/repos/{repo}/contents/{PLAN_PATH}?ref={}", enc(branch));
     let v = match get(&path) {
         Ok(v) => v,
@@ -131,7 +178,7 @@ pub fn plan_slices(get: Get, repo: &str, branch: &str) -> Result<Option<u64>> {
         .as_str()
         .and_then(base64)
         .ok_or_else(|| anyhow::anyhow!("GET {path}: no base64 file content"))?;
-    Ok(Some(count_slices(&String::from_utf8_lossy(&bytes))))
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// The other branches of `repo` named `wip/...` (not `branch`), at most [`OTHER_WIPS_MAX`] names,
@@ -180,7 +227,7 @@ pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopR
         };
         let cmp = get(&compare_path(&repo, &default, branch))?;
         let (prs_ready, prs_draft) = open_prs(get, &repo, user)?;
-        let slices = plan_slices(get, &repo, branch)?;
+        let plan = plan_text(get, &repo, branch)?;
         let (wips, wips_more) = other_wips(get, &repo, branch)?;
         rows.push(ShopRow {
             repo: name,
@@ -198,9 +245,10 @@ pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopR
             description: r["description"].as_str().map(str::to_string),
             language: r["language"].as_str().map(str::to_string),
             pushed_at: r["pushed_at"].as_str().unwrap_or("").into(),
-            plan_slices: slices,
+            plan_slices: plan.as_deref().map(count_slices),
             other_wips: wips,
             other_wips_more: wips_more,
+            take_aways: plan.as_deref().map(take_aways).unwrap_or_default(),
         });
     }
     Ok(rows)
