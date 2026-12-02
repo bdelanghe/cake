@@ -224,6 +224,7 @@ take = [
   "crates/cake-gh/src/lib.rs~pub mod phase",
   "crates/cake/src/main.rs~cake_gh::phase::phase",
   "crates/cake/src/main.rs~\"phases\": phases",
+  "crates/cake/src/main.rs~in &phases",
   "crates/cake/tests/cake.rs~[\"phases\"]",
 ]
 
