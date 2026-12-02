@@ -18,21 +18,26 @@ id = "ci-pr-static"
 base = "main"
 title = "ci: the merge gate is static (cargo check, flake eval, cake ice); tests and the nix build run after a push"
 take = [
-  ".github/workflows/check.yml#ada9516407ab",
-  ".github/workflows/check.yml#5fbc7130c0ba",
+  ".github/workflows/check.yml#ccc09d5d5836",
+  ".github/workflows/check.yml#0df34d5bdfe5",
   ".github/workflows/check.yml#7f2082304a28",
   ".github/workflows/check.yml#6af9493d3932",
-  ".github/workflows/check.yml#da5de653d749",
-  ".github/workflows/check.yml#17df857f5051",
-  ".github/workflows/check.yml#cc81b1025fd7",
+  ".github/workflows/check.yml#e83b60410dd3",
+  ".github/workflows/check.yml#8b192ad19066",
+  ".github/workflows/check.yml#f3ab92b3a9c3",
 ]
 
-# The eat job needs the `unit` job the slice above adds, so it stacks on it.
+# The eat job stacks on the static gate (it needs only `test`). Its hunks: the job, the wip's cancel-in-progress (a
+# newer wip push cancels the older run), and the rust-cache key it shares with `test`.
 [[slice]]
 id = "ci-eat-wip"
 base = "ci-pr-static"
-title = "ci: cake eats its own wip; draft slice PRs on every green wip push"
-take = [".github/workflows/check.yml#71bb3d6a086a"]
+title = "ci: cake eats its own wip; draft slice PRs on every green wip push, the newest push wins"
+take = [
+  ".github/workflows/check.yml#1c00a664952a",
+  ".github/workflows/check.yml#bc607cf40849",
+  ".github/workflows/check.yml#e205732376fe",
+]
 
 # Derived PR fields (Bobby, 2026-12-02: "derived from qualifier and selectors"): serve pr renders each PR's title,
 # body and labels from the slice's qualifier records and selectors (cake-core/src/qual.rs), holds a slice with no
