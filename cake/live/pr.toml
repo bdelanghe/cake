@@ -17,6 +17,22 @@ base = "main"
 title = "ci: cake eats its own wip; draft slice PRs on every green wip push"
 take = [".github/workflows/check.yml"]
 
+# The serve gate (86ca066) and `--derived-only`, which `cake watch` passes so one hand-typed slice holds back only
+# itself. The main.rs hunks are moved here by id (the shop slice takes the rest of main.rs).
+[[slice]]
+id = "serve-derived-only"
+base = "main"
+title = "cake serve pr: refuse hand-typed PR titles and bodies; --derived-only serves the rest, and cake watch uses it"
+take = [
+  "crates/cake/src/watch.rs",
+  "crates/cake/tests/cake.rs",
+  "crates/cake/tests/signed.rs",
+  "crates/cake/src/main.rs#69131d807300",
+  "crates/cake/src/main.rs#576c480426ea",
+  "crates/cake/src/main.rs#12505e9b59c7",
+  "crates/cake/src/main.rs#31436bbd4bc9",
+]
+
 [[slice]]
 id = "signing-doc-generic"
 base = "main"
@@ -48,6 +64,7 @@ take = ["crates/cake-core/src/cargo.rs"]
 [[slice]]
 id = "shop-unhinged-day-and-truthful-attention"
 base = "main"
+head = "shop-unhinged-day"
 title = "serve ui: an unhinged cake of the day; the attention card tells a plan with no slices from a missing plan; each repo once; the snapshot's day in the viewer's zone"
 outcome = "Wilder cake, truer attention cards"
 prose = """
@@ -61,6 +78,9 @@ Bobby on the new shop: "can we make it more on hinged"; "clax shows up twice and
 - `cake shop --out` also writes `observed_at` (the instant, UTC); the window puts it in `<time datetime data-local>` and one line of script shows it as the viewer's local day. An older snapshot keeps the UTC day as before.
 """
 take = [
+  "assets/make-wordmark-shop.ts",
+  "assets/wordmark-shop-dark.svg",
+  "assets/wordmark-shop.svg",
   "crates/cake/src/main.rs",
   "crates/cake/src/parts.rs",
   "crates/cake/src/ui.css",
