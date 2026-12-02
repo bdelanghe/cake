@@ -41,8 +41,14 @@ pub struct Target {
     pub repo: String,
     /// a clone of it, with the wip commit present
     pub clone: PathBuf,
-    /// the plan (a cut file)
+    /// the plan (a cut file): its path in the wip; `signed_plan::pin` puts its copy of it here
+    #[serde(default = "crate::signed_plan::live")]
     pub plan: PathBuf,
+    /// the plan's path in the wip, kept for what is shown, and why it could not be read there
+    #[serde(skip)]
+    pub source: String,
+    #[serde(skip)]
+    pub unread: Option<String>,
     /// the wip commit the plan was iced on (pinned: a later wip push changes nothing here)
     pub wip: String,
     /// each slice's intent from the cycles (`serve pr --intents`); absent = the wip's records alone.
@@ -205,6 +211,9 @@ fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
 /// exists only in the clone the plan was cut in makes every `serve pr` here fail late, after
 /// someone has signed. Checked when orders are listed and again before anything is carried out.
 pub fn check_base(t: &Target) -> Result<()> {
+    if let Some(why) = &t.unread {
+        bail!("{why}");
+    }
     let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     let base = cut.meta.base.as_deref().unwrap_or("main");
@@ -696,7 +705,7 @@ pub fn plan_orders(
         lines.push(comment(&format!(
             "{}: one signature serves all {n} slices of {} from wip {}, in this order (origin was read just now, by git ls-remote in {}):",
             t.repo,
-            t.plan.display(),
+            t.source,
             t.wip,
             t.clone.display()
         )));
@@ -744,13 +753,13 @@ pub fn orders(
         .iter()
         .filter(|t| only_repo.is_none_or(|r| t.repo == r))
     {
-        let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
-            .with_context(|| format!("read plan {}", t.plan.display()))?;
         if let Err(e) = check_base(t) {
             lines.push(format!("# {}: {e:#}", t.repo));
             all = false;
             continue;
         }
+        let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+            .with_context(|| format!("read plan {}", t.plan.display()))?;
         for s in cut
             .slices
             .iter()

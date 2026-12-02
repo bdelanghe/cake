@@ -246,6 +246,36 @@ take = [
   "crates/cake/tests/watch.rs~fn a_slice_whose_number_changes",
 ]
 
+# a signed order's plan was whatever file the host held. Stacked: it extends the same files. Appended; derived.
+[[slice]]
+id = "plan-from-wip"
+base = "signed-effects"
+title = "cake signed-orders, signed-serve: the plan is read only from the pinned wip commit"
+take = [
+  "crates/cake/src/signed_plan.rs",
+  "crates/cake/src/main.rs~signed_plan",
+  "crates/cake/src/main.rs~let mut targets",
+  "crates/cake/src/signed.rs~signed_plan::pin",
+  "crates/cake/src/signed.rs~pub source: String",
+  "crates/cake/src/signed.rs~&t.unread",
+  "crates/cake/src/signed.rs~t.source",
+  "crates/cake/src/signed.rs~&std::fs::read_to_string(&t.plan)?",
+  "crates/cake/tests/signed.rs~PLAN",
+  "crates/cake/tests/signed.rs~pin_the_plan",
+  "crates/cake/tests/signed.rs~root.join(\"plan.toml\")",
+  "crates/cake/tests/signed.rs~the file the work tree has of it",
+  "crates/cake/tests/signed.rs~let v = t",
+  "crates/cake/tests/signed.rs~w.work.join(v)",
+  "crates/cake/tests/signed.rs~w.work.join(plan)",
+  "crates/cake/tests/signed.rs~when_a_pull_is_created",
+  "crates/cake/tests/signed.rs~{command}",
+  "crates/cake/tests/signed.rs~a_plan_base_moved",
+  "crates/cake/tests/signed.rs~the base did move",
+  "crates/cake/tests/signed.rs~let plan = target_field(&w, \"plan\")",
+  "docs/signing.md~Where the plan is read from",
+  "docs/signing.md~to the clone or GitHub",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"
