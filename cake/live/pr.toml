@@ -321,6 +321,19 @@ take = [
   "docs/signing.md~signed-orders … --queue",
 ]
 
+# nothing said whether a pull request is one planned slice with a recorded intent. Independent; not wired into CI yet.
+[[slice]]
+id = "pr-slice"
+base = "main"
+title = "cake pr-slice: is a pull request exactly one planned slice, with its intent recorded"
+take = [
+  "crates/cake/src/pr_slice.rs",
+  "crates/cake/src/main.rs~mod pr_slice;",
+  "crates/cake/src/main.rs~pr_slice::check",
+  "crates/cake/src/main.rs~pr-slice --wip COMMIT",
+  "crates/cake/tests/pr_slice.rs",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"
