@@ -71,6 +71,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
   serve pr ... --only SLICE   serve just that slice of the whole plan (repeatable); it keeps its n/m place
+  serve pr ... --derived-only   serve only the slices whose title and body are derived (no outcome, prose or body in the cut) and name the ones held back, instead of refusing the whole plan; `cake watch` passes it
   serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R] [--bodies]   onto what is already open: keep each slice's open PR (PATCH what differs), name every difference; --remote compares each slice's tree with R/<branch>; titles and bodies are derived from the commits and the cut
   show    the whole cake: every owner with its hunks, and whether it is iced
   move <path#id> <owner|fridge>   send one hunk elsewhere; re-ices, and leaves the plan alone if it would not be iced
@@ -124,8 +125,9 @@ fn empty_slices(repo: &std::path::Path, base: &str, iced: &lock::Lock) -> Result
     Ok(out)
 }
 
-/// Every slice's PR with its title and body derived from the repo (the commits, the cut, the tests,
-/// the plan's `proves`): nothing is taken from a hand-kept body.
+/// Every slice's PR, and the slices held (no intent record). A slice with an intent record on its
+/// files is rendered from its qualifier records and selectors (`cake_core::qual`); a held one keeps
+/// the older derivation (the commits, the cut, the plan), which `serve pr` never sends.
 fn derived_wants(
     repo: &std::path::Path,
     base: &str,
@@ -133,9 +135,22 @@ fn derived_wants(
     cut: &Cut,
     iced: &lock::Lock,
     pins: &cake_core::pins::Pins,
-) -> Result<cake_gh::Wants> {
+    args: &[String],
+) -> Result<(cake_gh::Wants, Vec<String>)> {
     use cake_core::derive;
     let mut ws = cake_gh::wants(cut)?;
+    let mut records = cake_core::qual::read(repo, wip)?;
+    // `--intents <map.json>`: each slice's intent from the cycles (its skill-tree node), for the
+    // `--github-repo` repo's slices (every repo's without one)
+    let map = arg(args, "--intents", "");
+    if !map.is_empty() {
+        let text = std::fs::read_to_string(&map).map_err(|e| anyhow::anyhow!("read {map}: {e}"))?;
+        records.extend(cake_core::qual::from_cycle_map(
+            &text,
+            &arg(args, "--github-repo", ""),
+        )?);
+    }
+    let mut held: Vec<String> = vec![];
     let steps: Vec<(String, String)> = iced
         .steps
         .iter()
@@ -163,6 +178,24 @@ fn derived_wants(
             }];
         }
         let f = &f;
+        // a slice with an intent record is rendered from its qualifier records and selectors
+        // alone: no plan text, no commit message
+        let place = derive::Place {
+            n: w.n,
+            m: w.m,
+            into: w.base.clone(),
+            above: w.above.clone(),
+        };
+        if let Some(r) = cake_core::qual::render(&w.slice, &s.take, f, &place, &records) {
+            w.title = r.title;
+            w.body = r.body;
+            w.labels = Some(r.labels);
+            if pins.get(&w.slice).is_some() {
+                w.draft = false;
+            }
+            continue;
+        }
+        held.push(w.slice.clone());
         let subject = derive::title(f, &s.title);
         // with an outcome, people read `<n>/<m> <outcome>`; the conventional subject goes first
         // in the body
@@ -208,7 +241,7 @@ fn derived_wants(
                 &s.proves,
             );
     }
-    Ok(ws)
+    Ok((ws, held))
 }
 
 /// The first sentence of the prose's `## Why` section (else of its first paragraph).
@@ -493,7 +526,7 @@ fn main() -> Result<()> {
                 // pinned slices hold still: same tree, same PR body, until unpinned
                 let pins = pins_now(&args)?;
                 if !pins.pins.is_empty() {
-                    let ws = derived_wants(&repo, &base, &wip, &cut, &now, &pins)?;
+                    let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &now, &pins, &args)?;
                     let held: Vec<(String, String, String)> = ws
                         .list
                         .iter()
@@ -523,7 +556,8 @@ fn main() -> Result<()> {
                     && let Some((open, stacks)) =
                         github_state(&args, &url, &gh_repo, &heads_of(&cut))?
                 {
-                    let ws = derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?)?;
+                    let (ws, _) =
+                        derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?, &args)?;
                     let drift =
                         cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?.differences;
                     if !drift.is_empty() {
@@ -713,7 +747,7 @@ fn main() -> Result<()> {
                 .unwrap_or_default();
             // the body is derived as pinned (its glance says so), then recorded
             pins.pin(&slice, &tree, "");
-            let ws = derived_wants(&repo, &base, &wip, &cut, &iced, &pins)?;
+            let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &iced, &pins, &args)?;
             let body = ws
                 .list
                 .iter()
@@ -1790,7 +1824,8 @@ fn main() -> Result<()> {
                 );
             }
             // titles and bodies are derived from the repo, never taken from the plan
-            let ws = derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?)?;
+            let (ws, unrendered) =
+                derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?, &args)?;
             // a PR needs a diff and a base branch GitHub has: refuse before anything is printed or sent
             let empty = empty_slices(&repo, &base_of(&cut), &iced)?;
             if !empty.is_empty() {
@@ -1824,7 +1859,7 @@ fn main() -> Result<()> {
             };
             // --only <slice> (repeatable): serve just those slices of the whole plan, so their titles
             // and bodies keep their place in it (`1/15 …`); stack requests wait for the rest
-            let only: Vec<String> = args
+            let mut only: Vec<String> = args
                 .windows(2)
                 .filter(|w| w[0] == "--only")
                 .map(|w| w[1].clone())
@@ -1832,6 +1867,40 @@ fn main() -> Result<()> {
             for o in &only {
                 if !cut.slices.iter().any(|s| &s.id == o) {
                     bail!("--only {o}: not a slice of {plan}");
+                }
+            }
+            // PR fields are never hand-typed (Bobby, 2026-12-01/02): they are rendered from the
+            // slice's qualifier records and selectors, and a slice with no intent record on its
+            // files has nothing to render them from, so it is not sent. A dry run shows it.
+            let typed: Vec<&String> = unrendered
+                .iter()
+                .filter(|id| only.is_empty() || only.contains(id))
+                .collect();
+            // --derived-only (what `cake watch` passes): serve the rendered slices and name the
+            // ones held back, instead of refusing the whole plan for one slice
+            if !typed.is_empty() && args.iter().any(|a| a == "--derived-only") {
+                let held: Vec<&str> = typed.iter().map(|id| id.as_str()).collect();
+                eprintln!(
+                    "held back (no intent record on its files; record one with `qualifier record intent <file> \"<why>\"`): {}",
+                    held.join(", ")
+                );
+                if only.is_empty() {
+                    only = cut.slices.iter().map(|s| s.id.clone()).collect();
+                }
+                only.retain(|id| !held.contains(&id.as_str()));
+                if only.is_empty() {
+                    println!("no slice to serve: every slice is held back; nothing was sent");
+                    return Ok(());
+                }
+            } else if !typed.is_empty() {
+                let why = format!(
+                    "PR fields are rendered from qualifier records and selectors, never hand-typed: {} has no intent record on its files (record one with `qualifier record intent <file> \"<why>\"`)",
+                    typed.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", "),
+                );
+                if dry {
+                    eprintln!("refused when sent: {why}");
+                } else {
+                    bail!("{why}; nothing was sent");
                 }
             }
             let (requests, differences) = if only.is_empty() {
