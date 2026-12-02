@@ -933,7 +933,9 @@ fn main() -> Result<()> {
             let branch = arg(&args, "--branch", &format!("wip/{user}"));
             let rows = cake_gh::shop::shop(get, &owner, &branch, &user)?;
             // `observed`: the day this was read from GitHub, so the shop window can say how old it is
-            let snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "repos": rows});
+            // `observed_at`: the same moment to the second (UTC), so a page can show it in the viewer's zone
+            let at = format!("{}T{:02}:{:02}:{:02}Z", cake_gh::shop::iso_day(ts), ts % 86400 / 3600, ts % 3600 / 60, ts % 60);
+            let snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "observed_at": at, "repos": rows});
             let html_path = arg(&args, "--html", "");
             if !html_path.is_empty() {
                 let page = cake_gh::shop::html(&owner, &branch, &rows, &cake_gh::shop::iso_day(ts));

@@ -105,7 +105,7 @@ impl Look {
     /// the crown.
     pub fn epic(name: &str) -> Look {
         Look {
-            tiers: 3,
+            tiers: 5,
             stand: true,
             epic: true,
             ..Look::of(name)
@@ -127,12 +127,81 @@ fn tiers(n: usize) -> Vec<Tier> {
     match n {
         1 => vec![t(50.0, 14.0, 52.0, 90.0)],
         2 => vec![t(50.0, 14.0, 66.0, 90.0), t(36.0, 11.0, 42.0, 64.0)],
-        _ => vec![
+        3 => vec![
             t(50.0, 14.0, 70.0, 90.0),
             t(37.0, 11.0, 50.0, 68.0),
             t(25.0, 8.0, 31.0, 48.0),
         ],
+        _ => vec![
+            t(50.0, 14.0, 76.0, 92.0),
+            t(43.0, 12.0, 62.0, 78.0),
+            t(35.0, 10.0, 48.0, 64.0),
+            t(27.0, 8.0, 36.0, 50.0),
+            t(18.0, 6.0, 25.0, 38.0),
+        ],
     }
+}
+
+/// The odd things stuck on the cake of the day, in the words the page's text description uses.
+pub const ODDITIES: &str = "a heart, an eyeball, a lightning bolt, a flag, a crescent moon and a lollipop";
+
+/// The oddities of the cake of the day (the heart is drawn with the tiers): all at fixed places
+/// round the five tiers, so they never cover the crown or the cut. Nothing for fewer tiers.
+fn oddities(all: &[Tier]) -> String {
+    let mut s = String::new();
+    if all.len() < 5 {
+        return s;
+    }
+    // an eyeball on the front of the middle tier
+    let m = &all[2];
+    let (ex, ey) = (CX, m.top + m.ry + 5.0);
+    s += &format!(
+        "<circle cx=\"{}\" cy=\"{}\" r=\"6.5\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2\"/><circle cx=\"{}\" cy=\"{}\" r=\"3\" fill=\"var(--fridge)\" stroke=\"{INK}\" stroke-width=\"1.5\"/><circle cx=\"{}\" cy=\"{}\" r=\"1.3\" fill=\"{INK}\"/>",
+        n(ex),
+        n(ey),
+        n(ex + 1.5),
+        n(ey + 0.5),
+        n(ex + 2.0),
+        n(ey + 0.8)
+    );
+    // a lightning bolt beside the cake, left
+    s += &format!(
+        "<polygon points=\"14,52 6,74 13,74 9,92 24,66 16,66 21,52\" fill=\"var(--pin)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
+    );
+    // a flag on a pole, right
+    s += &format!(
+        "<path d=\"M108 40 V92\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><path d=\"M108 42 L119 47 L108 53 Z\" fill=\"var(--bad-chip)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
+    );
+    // a crescent moon, top left
+    s += &format!(
+        "<path d=\"M26 5 A10 10 0 1 0 34 21 A12 12 0 0 1 26 5 Z\" fill=\"var(--serve)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
+    );
+    // a lollipop in the second tier from the top, leaning right
+    let p = &all[3];
+    s += &format!(
+        "<path d=\"M{} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><circle cx=\"{}\" cy=\"{}\" r=\"6\" fill=\"var(--wip)\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M{} {} a3 3 0 1 1 3 3 a1.5 1.5 0 1 1 -1.5 -1.5\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"1.4\" stroke-linecap=\"round\"/>",
+        n(CX + p.rx * 0.5),
+        n(p.top + p.ry + 2.0),
+        n(CX + p.rx * 0.5 + 6.0),
+        n(p.top - 4.0),
+        n(CX + p.rx * 0.5 + 6.0),
+        n(p.top - 8.0),
+        n(CX + p.rx * 0.5 + 3.0),
+        n(p.top - 8.0)
+    );
+    s
+}
+
+const LOUD_A: [&str; 8] = ["THE COSMIC", "THE FERAL", "THE MOLTEN", "THE ILLEGAL", "THE HAUNTED", "THE UNHINGED", "THE SCREAMING", "THE GLORIOUS"];
+const LOUD_B: [&str; 8] = ["VELVET", "NEON", "THUNDER", "WOBBLY", "CRIMSON", "TURBO", "MIDNIGHT", "GLITTER"];
+const LOUD_C: [&str; 8] = ["WOBBLER", "AVALANCHE", "MONOLITH", "CALAMITY", "DELIGHT", "TOWER", "RIOT", "GATEAU"];
+
+/// A loud name for the cake of `name`: always the same one for the same cake, in capitals, with
+/// an exclamation mark. Only the cake of the day wears it.
+pub fn loud_name(name: &str) -> String {
+    let h = hash(name);
+    let pick = |shift: u32, list: &[&'static str; 8]| list[((h >> shift) % 8) as usize];
+    format!("{} {} {}!", pick(3, &LOUD_A), pick(19, &LOUD_B), pick(37, &LOUD_C))
 }
 
 const CX: f64 = 60.0;
@@ -383,12 +452,18 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
         for (x, y, r) in [
             (9.0, 26.0, 6.0),
             (110.0, 16.0, 5.0),
-            (12.0, 64.0, 4.0),
+            (116.0, 70.0, 3.0),
             (108.0, 56.0, 6.0),
-            (26.0, 8.0, 4.0),
+            (4.0, 40.0, 3.5),
             (94.0, 34.0, 3.5),
             (30.0, 44.0, 3.0),
             (100.0, 78.0, 4.0),
+            (40.0, 12.0, 3.0),
+            (82.0, 12.0, 4.5),
+            (114.0, 90.0, 3.5),
+            (4.0, 100.0, 4.0),
+            (92.0, 54.0, 3.0),
+            (70.0, 4.0, 3.0),
         ] {
             s += &sparkle(x, y, r);
         }
@@ -403,10 +478,12 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
     );
     let all = tiers(look.tiers);
     let last = all.len() - 1;
-    let filling_of = |i: usize| if look.filling == look.sponge[i] { CREAM } else { look.filling };
+    // three sponges, cycled up a cake of more tiers
+    let sponge = |i: usize| look.sponge[i % 3];
+    let filling_of = |i: usize| if look.filling == sponge(i) { CREAM } else { look.filling };
     // the tiers under the top one: whole
     for (i, t) in all.iter().enumerate().take(last) {
-        s += &side(t, 0.0, PI, look.sponge[i], filling_of(i), look.seed >> (i * 11));
+        s += &side(t, 0.0, PI, sponge(i), filling_of(i), look.seed >> (i * 11));
         s += &format!(
             "<ellipse cx=\"{CX}\" cy=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
             n(t.top),
@@ -431,7 +508,7 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
     let centre = PI * 0.42;
     let (a0, a1) = (centre - half, centre + half);
     if half == 0.0 {
-        s += &side(t, 0.0, PI, look.sponge[last], filling_of(last), look.seed >> (last * 11));
+        s += &side(t, 0.0, PI, sponge(last), filling_of(last), look.seed >> (last * 11));
         s += &format!(
             "<ellipse cx=\"{CX}\" cy=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
             n(t.top),
@@ -448,8 +525,8 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
         for a in faces {
             s += &cut_face(t, a);
         }
-        s += &side(t, 0.0, a0.min(PI), look.sponge[last], filling_of(last), look.seed >> (last * 11));
-        s += &side(t, a1.max(0.0), PI, look.sponge[last], filling_of(last), look.seed >> (last * 11 + 7));
+        s += &side(t, 0.0, a0.min(PI), sponge(last), filling_of(last), look.seed >> (last * 11));
+        s += &side(t, a1.max(0.0), PI, sponge(last), filling_of(last), look.seed >> (last * 11 + 7));
         let (x0, y0) = rim(t, a0, 0.0);
         let (x1, y1) = rim(t, a1, 0.0);
         let large = if 2.0 * PI - 2.0 * half > PI { 1 } else { 0 };
@@ -488,6 +565,9 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
     }
     // what sits on top: on the icing at the back, clear of the gap
     let y = t.top - t.ry * 0.35;
+    if look.epic {
+        s += &oddities(&all);
+    }
     s += &if look.epic { crown(y) } else { topping(look.topping, y) };
     s + "</svg>"
 }
@@ -692,7 +772,7 @@ mod tests {
         let plain = cake(0, 1, &Look::of("o/r"));
         let epic = cake(0, 1, &Look::epic("o/r"));
         assert_eq!(plain.matches("class=\"sparkle\"").count(), 0, "{plain}");
-        assert_eq!(epic.matches("class=\"sparkle\"").count(), 8, "{epic}");
+        assert_eq!(epic.matches("class=\"sparkle\"").count(), 14, "{epic}");
         assert!(epic.contains("M50 100 L43 117"), "the stand: {epic}");
         assert!(epic.contains("M49 ") && !plain.contains("M49 "), "the crown: {epic}");
     }
