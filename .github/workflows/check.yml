@@ -1,5 +1,6 @@
 name: check
-# CI green is the merge gate. One job: the workspace tests, then the cake gates.
+# CI green is the merge gate. On a pull request one job runs, `test`: static checks and the cake gates. On a wip push,
+# `test` then `eat`. The tests and the nix build run on main, after a merge.
 #
 # cake lands itself: every change goes on wip/bdelanghe, is cut by cake/live/pr.toml (the live
 # plan, which lives on the wip only: it is in its own fridge's `never`), and is baked, served and
@@ -19,35 +20,47 @@ on:
 
 concurrency:
   group: check-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A newer push to the wip cancels the older run, running or queued, so the newest wip head is the one that is eaten
+  # (sessions push the wip often; a run kept alive only delays it). main's runs are never cancelled: each merge's build counts.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/wip/bdelanghe' }}
 
 permissions:
   contents: read
 
 jobs:
+  # THE MERGE GATE: fast static checks only, no test run and no nix build (Bobby, 2026-12-02: "the pr merge ci should
+  # be fast and no build just static aganysis"). Named `test` because that is the context main's ruleset requires
+  # (bdelanghe/infra github-admin/rulesets-cake.tf); renaming it would lock main. Type-check, the flake evaluates,
+  # and the cake gates. The gates need the cake binary, so `cargo run` makes an incremental debug build of the one
+  # crate (the runner keeps its target dir); that is the only compile here. `cargo fmt --check` is not a step yet:
+  # 214 diffs in 20 files on 2026-12-02, so it needs one reformat slice first.
+  # The tests and the nix build run on main after a merge, in `unit` and `nix` below, and never block a merge.
+  #
+  # GitHub-hosted, every job in this file (2026-12-02: cake is public, so hosted runners are free and parallel; Bobby:
+  # "we'll need to speed up ci"). No job here reaches a self-hosted runner: a fork's pull request runs only on GitHub's
+  # machines. The image has rustup and gh; nix comes from install-nix-action where a job needs it.
   test:
-    # Self-hosted (2026-11-25: GitHub refuses hosted jobs on this account): the declared pool's PR runner
-    # (bdelanghe/home hosts/bd-ci-eval/runners.tsv, exe-cake-pr). It holds nothing, and this job needs nothing
-    # (contents: read, no secret), so PR and push runs share it.
-    runs-on: [ self-hosted, linux-x64, pr-untrusted ]
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       # actions/checkout v7.0.1; the whole history: the gate's base and wip are past commits
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      # The hosted image carried rustup; the runner's user gets its own (in its home, no sudo) on first use
-      - name: rustup
-        run: |
-          command -v rustup >/dev/null || [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ] || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
-          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+      # cachix/install-nix-action v32.1.0 (flakes on)
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       # Swatinem/rust-cache v2.9.3
+      # one key with `eat`, so eat restores the debug cake this job builds
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - name: cargo test
-        run: cargo test --workspace --all-features --locked
+        with:
+          shared-key: gate
+      - name: cargo check (every crate and target, no codegen)
+        run: cargo check --workspace --all-targets --all-features --locked
+      # evaluates the flake's outputs (the package's derivation included) without building any of them
+      - name: nix flake check --no-build
+        run: nix flake check --no-build
       - name: cake ice --check (cake/self)
         run: >-
           cargo run --locked -q -p cake --
@@ -58,32 +71,112 @@ jobs:
           cargo run --locked -q -p cake --
           ice --plan cake/live/pr.toml --lock "$RUNNER_TEMP/cake-live.lock" --base origin/main --wip HEAD
 
+  # The workspace tests, on main after a merge: off the merge path, and off the wip (a wip push runs only `test` and
+  # `eat`, so the newest wip is eaten in minutes).
+  unit:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: cargo test
+        run: cargo test --workspace --all-features --locked
+
+  # On main after a merge only, never on a pull request or the wip. A red build here shows on main before
+  # bdelanghe/home's cake pin moves to it; the pin bump must wait for this job to pass on its commit.
+  #
   # The flake's package, built the way bdelanghe/home builds it: `nix build` runs the workspace tests inside the nix
   # sandbox (no network, no HOME, only nativeCheckInputs on PATH). A test that leans on a program the sandbox lacks
   # passes `cargo test` above and fails here, in cake's own CI, instead of in the machine build that pins cake
   # (2026-12-01: the stand test called perl and turned home's main red).
   #
-  # The same self-hosted runner as `test` (no GitHub-hosted job on this account). Its host, bd-ci-eval, runs a nix
-  # daemon and puts /nix/var/nix/profiles/default/bin on every runner's PATH (bdelanghe/home
-  # bin/bd-ci-eval-runners), so nothing is installed here: the first step fails with a plain message if that changes.
   nix:
-    runs-on: [ self-hosted, linux-x64, pr-untrusted ]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      NIX_CONFIG: extra-experimental-features = nix-command flakes
     steps:
       # actions/checkout v7.0.1; the whole history: the smoke step's wip is a past commit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: nix is on this runner
-        run: command -v nix && nix --version
-      # ./result is the only garbage-collector root for the build; the next checkout removes it, so the host's own
-      # store collection can take an old build
+      # cachix/install-nix-action v32.1.0 (flakes on)
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
       - name: nix build (the package, with its tests)
         run: nix build --print-build-logs .#default
       # The smoke test of the BUILT binary (a green test run does not prove the packaged CLI starts): the cake/self
       # gate again, this time by the store's cake instead of `cargo run`.
       - name: the built cake runs (cake/self by the nix-built binary)
         run: ./result/bin/cake ice --check --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949
+
+  # cake eats its own wip (Bobby, 2026-12-01: "make sure cake is always caking"). After the static gate passes on a push
+  # to wip/bdelanghe, one `cake watch` pass over this checkout: ice the live plan, bake one commit per slice, push the
+  # stack/* branches with a lease, `cake serve pr --update` through gh. No second pipeline: watch is the verb the
+  # serving host runs (crates/cake/src/watch.rs); this job only gives it a checkout, a token and an empty state dir.
+  #
+  # DRAFTS ONLY, and no auto-merge, until PR fields are derived. Today a slice's PR title and body come from the plan's
+  # hand-typed title, outcome and prose; Bobby's rule (2026-12-02) is that every PR field is derived from the slice's
+  # qualifier records and selectors. So the job serves a copy of the plan with `draft = true` on every slice (a slice
+  # that already says `draft` is a duplicate key, and the job fails closed), and pins nothing: an unpinned slice is
+  # never marked ready, and `cake land` lands only pinned, ready slices. Arming auto-merge is the next stage, not this.
+  #
+  # The token: the run's own GITHUB_TOKEN, contents and pull-requests write, for this job only and only on a push to
+  # the wip (Bobby's own pushes; a pull_request run never reaches this job). Known limits of that token: GitHub raises no workflow event for its pushes or PRs, so `check`
+  # does not run on the slice PRs it opens; and it cannot push a branch whose commits change .github/workflows/.
+  #
+  # LIGHT: no nix build of cake and no test run (Bobby, 2026-12-02: "fast, no build"). cake is the debug build `test`
+  # just made through `cargo run` (the same rust-cache key, so an incremental build), and gh is the image's.
+  eat:
+    needs: [ test ]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/wip/bdelanghe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # actions/checkout v7.0.1; the whole history (the plan's base and the wip), and the token kept for `git push`
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: a live plan is on this wip
+        id: plan
+        run: |
+          if [ -f cake/live/pr.toml ]; then echo "found=yes" >> "$GITHUB_OUTPUT"; else echo "no cake/live/pr.toml on this wip: nothing to eat"; fi
+      # bake also needs cargo (`cargo metadata --offline`, over the registry the cache restores)
+      - if: steps.plan.outputs.found == 'yes'
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.plan.outputs.found == 'yes'
+        with:
+          shared-key: gate
+          save-if: false
+      - name: cake (debug, the build `test` made)
+        if: steps.plan.outputs.found == 'yes'
+        run: |
+          cargo build --locked -q -p cake
+          mkdir -p "$RUNNER_TEMP/cake/bin" && cp target/debug/cake "$RUNNER_TEMP/cake/bin/cake"
+      - name: the plan, every slice a draft
+        if: steps.plan.outputs.found == 'yes'
+        run: |
+          mkdir -p "$RUNNER_TEMP/eat/state"
+          awk '{ print } $0 == "[[slice]]" { print "draft = true" }' cake/live/pr.toml > "$RUNNER_TEMP/eat/plan.toml"
+          printf '[[wip]]\nrepo = "%s"\nclone = "%s"\nbranch = "%s"\ndir = "%s"\n' \
+            "$GITHUB_REPOSITORY" "$GITHUB_WORKSPACE" "$GITHUB_REF_NAME" "$RUNNER_TEMP/eat" > "$RUNNER_TEMP/eat/targets.toml"
+      - name: cake watch (ice, bake, push stack/*, serve pr --update; no --land)
+        if: steps.plan.outputs.found == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out=$("$RUNNER_TEMP/cake/bin/cake" watch --targets "$RUNNER_TEMP/eat/targets.toml" --state "$RUNNER_TEMP/eat/state")
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -qE '^(served|unchanged) ' || { echo "cake watch did not serve this wip"; exit 1; }
