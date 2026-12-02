@@ -1453,10 +1453,7 @@ fn main() -> Result<()> {
                             .join(".local/state/chitin")
                     });
                 let ru = approval(&chitin, &chitin_state, &ruling_id, &[approvers::BOBBY])?;
-                if !(ru.text.contains("bypass_rules")
-                    && ru.text.contains(&format!("on {gh_repo}"))
-                    && ru.text.contains("required-signed-commits"))
-                {
+                if !accept::ruling_covers(&ru.text, &gh_repo) {
                     bail!(
                         "{} is not the signed-commits ruling for {gh_repo}; its text: {:?}",
                         ru.msg_id,
