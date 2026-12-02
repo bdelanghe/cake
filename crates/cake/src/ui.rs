@@ -129,9 +129,6 @@ fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
     )
 }
 
-/// Where Changeling serves GitHub's paths (`github.com/o/r/...` is `<this>/o/r/...`).
-const CHANGELING_GH: &str = "https://changeling.tail556f5b.ts.net/gh";
-
 /// A ref as a URL path: its slashes stay (Changeling and GitHub read `wip/x` as written), every
 /// byte outside the unreserved set is percent-encoded.
 fn ref_path(r: &str) -> String {
@@ -147,18 +144,21 @@ fn ref_path(r: &str) -> String {
 
 /// A link to the diff of `branch` in Changeling: against `base` when one is known, else against
 /// the repository's default branch (Changeling's compare with the base left out). `repo` is
-/// `owner/name`. The link text names the repository, so a list of them reads apart.
-fn changeling_diff(repo: &str, base: Option<&str>, branch: &str) -> String {
+/// `owner/name`. The link text names the repository, so a list of them reads apart. `at` is where
+/// Changeling is (the targets file's `changeling`; it serves GitHub's paths under `/gh`): unset,
+/// there is no link.
+fn changeling_diff(at: Option<&str>, repo: &str, base: Option<&str>, branch: &str) -> Option<String> {
     let spec = match base {
         Some(b) => format!("{}...{}", ref_path(b), ref_path(branch)),
         None => ref_path(branch),
     };
-    format!(
-        "<a href=\"{CHANGELING_GH}/{}/compare/{spec}\"><span class=\"vh\">{} {} </span>diff in Changeling</a>",
+    Some(format!(
+        "<a href=\"{}/gh/{}/compare/{spec}\"><span class=\"vh\">{} {} </span>diff in Changeling</a>",
+        esc(at?.trim_end_matches('/')),
         ref_path(repo),
         esc(repo),
         esc(branch)
-    )
+    ))
 }
 
 /// One side of a difference, in words: never the raw JSON value.
@@ -1124,7 +1124,11 @@ impl Ui {
         b += "<li>ice: every hunk gets a home; a plan that leaves one out is not iced.</li>";
         b += "<li>bake: each slice builds on its own, so a broken slice never ships with the rest.</li>";
         b += "<li>serve: pull requests open on GitHub, one per slice.</li>";
-        b += "<li>review and land: follow a served slice into <a href=\"https://changeling.tail556f5b.ts.net\">Changeling</a>. cake does not grow its own review screen.</li>";
+        let changeling = match self.targets.changeling.as_deref() {
+            Some(at) => format!("<a href=\"{}\">Changeling</a>", esc(at.trim_end_matches('/'))),
+            None => "Changeling".to_string(),
+        };
+        b += &format!("<li>review and land: follow a served slice into {changeling}. cake does not grow its own review screen.</li>");
         b += "</ol>";
         self.page("cake shop: how cake works", "How cake works", Door::How, &b)
     }
@@ -1186,8 +1190,10 @@ impl Ui {
             b += &format!("<p>Other wip branches: {}{more}.</p>", esc(&wips.join(", ")));
         }
         b += "</div></div>";
-        if let Some(branch) = branch.as_deref() {
-            b += &format!("<p class=\"acts\">{}</p>", changeling_diff(&c.repo, base, branch));
+        if let Some(branch) = branch.as_deref()
+            && let Some(link) = changeling_diff(self.targets.changeling.as_deref(), &c.repo, base, branch)
+        {
+            b += &format!("<p class=\"acts\">{link}</p>");
         }
         Some(self.page(
             &format!("cake shop: {}", c.repo),
@@ -1296,7 +1302,7 @@ impl Ui {
         };
         b += &format!(
             "<p class=\"acts\">{} <a href=\"/t/{i}/fridge\"><span class=\"vh\">The {} </span>fridge</a> <a href=\"/t/{i}/pins\">Pinned<span class=\"vh\"> on {}</span></a></p><p class=\"muted small facts\">{iced}{PROVENANCE}</p>",
-            changeling_diff(&w.repo, cut.meta.trunk.as_deref(), &w.branch),
+            changeling_diff(self.targets.changeling.as_deref(), &w.repo, cut.meta.trunk.as_deref(), &w.branch).unwrap_or_default(),
             esc(name),
             esc(name)
         );
@@ -1676,5 +1682,11 @@ fn drain(s: &mut TcpStream) {
 }
 
 pub fn load_targets(path: &Path) -> Result<Targets> {
-    Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+    let t: Targets = toml::from_str(&std::fs::read_to_string(path)?)?;
+    if let Some(at) = &t.changeling
+        && !at.starts_with("https://")
+    {
+        bail!("{}: changeling is an https:// address", path.display());
+    }
+    Ok(t)
 }
