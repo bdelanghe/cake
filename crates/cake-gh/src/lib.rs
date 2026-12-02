@@ -83,11 +83,6 @@ pub fn slug(text: &str) -> String {
         .join("-")
 }
 
-/// The title people read: `<n>/<m> <outcome>` when the slice has an outcome.
-pub fn reader_title(n: usize, m: usize, outcome: &str) -> String {
-    format!("{n}/{m} {}", outcome.trim())
-}
-
 /// The PR one slice wants. The plan holds all of it; GitHub is its projection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Want {

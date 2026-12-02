@@ -696,7 +696,8 @@ fn a_slice_page_shows_its_hunks_and_its_derived_pr_body() {
     assert!(b.contains("a.txt#"), "hunks: {b}");
     assert!(!b.contains("b.txt#"), "only its own hunks");
     assert!(b.contains("<h2>Pull request text</h2>"));
-    assert!(b.contains("1/2 Adds A"), "the derived title: {b}");
+    assert!(b.contains("Adds A"), "the derived title: {b}");
+    assert!(!b.contains("1/2 Adds A"), "no counter: {b}");
     assert!(b.contains("Planned, not served, pinned."), "{b}");
     assert!(b.contains("<a href=\"/t/0\">Back to the r cake</a>"), "{b}");
 }

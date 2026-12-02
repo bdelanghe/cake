@@ -122,7 +122,7 @@ iced: 6 steps (slices + fridge); tree identical to 1e05949; cake/self/cake.lock 
 
 ## Who writes the frosting on top?
 
-That is, a PR's title and prose. Today the plan *can*: a slice's `outcome` sets the title (`<n>/<m> <outcome>`) and its `prose` is the prose. When those are absent, cake falls back to the messages of the commits in `base..wip` that touch only that slice's files. So the plan is not yet the only owner; making it so is a code change, tracked separately (see docs/reference.md, "Where a PR's title and body come from").
+That is, a PR's title and prose. Today the plan *can*: a slice's `outcome` sets the title and its `prose` is the prose. When those are absent, cake falls back to the messages of the commits in `base..wip` that touch only that slice's files. So the plan is not yet the only owner; making it so is a code change, tracked separately (see docs/reference.md, "Where a PR's title and body come from").
 
 ## Not every party needs this cake
 

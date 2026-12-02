@@ -693,7 +693,7 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
         .to_string();
     assert!(
         body.starts_with(
-            "> **1/2 · A5 is kept · planning**\n> A5 was lost on export.\n\n`fix(a): a5 survives`"
+            "> **A5 is kept · planning**\n> A5 was lost on export.\n\n`fix(a): a5 survives`"
         ),
         "{body}"
     );
@@ -707,7 +707,7 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
         v["requests"][0]["body"]["body"]
             .as_str()
             .unwrap()
-            .starts_with("> **1/2 · A5 is kept · pinned**")
+            .starts_with("> **A5 is kept · pinned**")
     );
     assert!(
         v["requests"][0]["body"].get("draft").is_none(),
@@ -809,14 +809,45 @@ fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
             "/repos/o/r/pulls/{pr:pr/1}/requested_reviewers"
         ]
     );
-    assert_eq!(
-        reqs[0]["body"]["title"], "1/2 First thing",
-        "its place in the whole plan"
-    );
+    assert_eq!(reqs[0]["body"]["title"], "First thing", "no counter");
+}
+
+/// Bobby, 2026-12-02: GitHub's stack already numbers the PRs, so neither a title nor a body does.
+#[test]
+fn no_title_or_body_counts_its_place_and_a_draft_asks_nobody() {
+    let d = intended();
+    let p = d.path();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\ndraft=true\nreviewers=['octo']\nassignees=['octo']\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\nreviewers=['octo']\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(p)
+        .args([
+            "serve", "pr", "--wip", "wip", "--plan", "plan.toml", "--github-repo", "o/r",
+            "--dry-run", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    for b in v["bodies"].as_array().unwrap() {
+        for text in [b["title"].as_str().unwrap(), b["body"].as_str().unwrap()] {
+            for counter in ["1/2", "2/2", "1 of 2", "2 of 2"] {
+                assert!(!text.contains(counter), "{counter}: {text}");
+            }
+        }
+    }
+    let asked: Vec<&str> = v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].as_str().unwrap())
+        .filter(|p| p.ends_with("/requested_reviewers") || p.ends_with("/assignees"))
+        .collect();
+    // pr/1 is a draft: nobody is asked; pr/2 is ready: its reviewer is
+    assert_eq!(asked, ["/repos/o/r/pulls/{pr:pr/2}/requested_reviewers"]);
 }
 
 #[test]
-fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_the_body() {
+fn with_an_outcome_the_pr_title_is_its_plain_words_and_the_subject_moves_to_the_body() {
     let d = repo();
     std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='fix(a): a5 survives'\noutcome='A5 is kept'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
@@ -837,12 +868,12 @@ fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_t
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["requests"][0]["body"]["title"], "1/2 A5 is kept");
+    assert_eq!(v["requests"][0]["body"]["title"], "A5 is kept");
     assert!(
         v["requests"][0]["body"]["body"]
             .as_str()
             .unwrap()
-            .starts_with("> **1/2 · A5 is kept · ready**\n\n`fix(a): a5 survives`\n\n")
+            .starts_with("> **A5 is kept · ready**\n\n`fix(a): a5 survives`\n\n")
     );
     assert_eq!(
         v["requests"][1]["body"]["title"], "two",
@@ -1241,12 +1272,12 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
         .iter()
         .find(|b| b["slice"] == "pr/2")
         .expect("pr/2's fields");
-    // the intent is the title and the why; the claim carries its record; the inputs are hashed
+    // the intent is the title; the claim is a plain sentence, with no record id or ref
     assert_eq!(two["title"], "Add the new file");
     let body = two["body"].as_str().unwrap();
-    assert!(body.starts_with("## Why\n\nAdd the new file\n"), "{body}");
-    assert!(body.contains("- **pass**: S2 checked · `shared.txt:2` · record `pass9` · git:abc"), "{body}");
-    assert!(body.contains("cake-pr/1 inputs sha256:"), "{body}");
+    assert!(body.starts_with("## Why\n\n"), "{body}");
+    assert!(body.contains("- Proven: S2 checked.\n"), "{body}");
+    assert!(!body.contains("pass9") && !body.contains("sha256") && !body.contains("<!--"), "{body}");
     assert!(!body.contains("First thing") && !body.contains("Because."), "{body}");
 }
 

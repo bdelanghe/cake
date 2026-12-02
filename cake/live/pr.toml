@@ -12,25 +12,26 @@ branch = "stack/{n}-{slug}"
 # A slice that changes .github/workflows/ needs its branch pushed by hand first: GITHUB_TOKEN cannot push it.
 # CI adds `draft = true` to every slice, so none is written here.
 
-# Derived PR fields (Bobby, 2026-12-02: "derived from qualifier and selectors"): serve pr renders each PR's title,
-# body and labels from the slice's qualifier records and selectors (cake-core/src/qual.rs), holds a slice with no
-# intent record, and `--derived-only` (what `cake watch` passes) serves the rest. One slice: the gate and the
-# renderer are the same main.rs code. A slice's `.qual` records ride on the wip and are never served.
+# serve-derived-fields landed as #135 (5985a9b) and github-replies-read as #138 (3cc6a8c); both left the plan.
+# Short titles and bodies a person can read (Bobby, 2026-12-02): no counters, hashes or record ids, 150 words at most,
+# and a draft asks nobody to review. Appended; no outcome or prose: derived.
 [[slice]]
-id = "serve-derived-fields"
+id = "human-pr-text"
 base = "main"
-title = "cake serve pr: PR title, body and labels are rendered from qualifier records and selectors; a slice with no intent is held"
+title = "cake serve pr: short titles and plain bodies; a draft requests no reviewers or assignees"
 take = [
-  "Cargo.lock",
-  "crates/cake-core/Cargo.toml",
+  "README.md",
+  "crates/cake-core/src/cut.rs",
   "crates/cake-core/src/derive.rs",
-  "crates/cake-core/src/lib.rs",
   "crates/cake-core/src/qual.rs",
+  "crates/cake-core/tests/derive.rs",
+  "crates/cake-gh/src/lib.rs",
+  "crates/cake-gh/tests/serve_pr.rs",
   "crates/cake/src/main.rs",
-  "crates/cake/src/watch.rs",
   "crates/cake/tests/cake.rs",
-  "crates/cake/tests/signed.rs",
-  "crates/cake/tests/watch.rs",
+  "crates/cake/tests/ui.rs~1/2 Adds A",
+  "docs/naming.md",
+  "docs/reference.md",
 ]
 
 [[slice]]
@@ -74,22 +75,6 @@ id = "nix-crane-deps"
 base = "main"
 title = "nix: build with crane; the Rust dependencies are their own derivation, so a code change rebuilds only cake's crates"
 take = ["flake.nix", "flake.lock"]
-
-# main's unit test failed with "Text file busy" (run 46813029079) and eat could not read its own PR #134 back (run
-# 46813525759). Appended; no outcome or prose: derived.
-[[slice]]
-id = "github-replies-read"
-base = "main"
-title = "cake-gh: spawn gh again when it is busy, and read a label with no description"
-take = [
-  "crates/cake-gh-gen/src/lib.rs",
-  "crates/cake-gh/spec/github-subset.json",
-  "crates/cake-gh/src/client.rs",
-  "crates/cake-gh/src/generated.rs",
-  "crates/cake-gh/tests/generated.rs",
-  "crates/cake-gh/tests/golden/github/cake/RECORDED.md",
-  "crates/cake-gh/tests/golden/github/cake/pulls-134-label.json",
-]
 
 [fridge]
 take = []

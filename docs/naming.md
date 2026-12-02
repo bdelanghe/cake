@@ -2,8 +2,8 @@
 
 - **The slice id is stable.** It names the slice in the plan and the lock, and every baked commit carries it as a `Cake-Slice: <id>` trailer.
   Renaming what people read never renames the slice.
-- **The PR title is what people read.** With an `outcome` on the slice it is `<n>/<m> <outcome>`, e.g. `1/15 Agents run from pinned
-  binaries`, where n of m is the slice's place in its stack. The outcome is at most `[meta] title_words` words (default 6), and
+- **The PR title is what people read.** With an `outcome` on the slice it is the outcome, e.g. `Agents run from pinned binaries`; GitHub's
+  stack already numbers the PRs, so cake does not. The outcome is at most `[meta] title_words` words (default 6), and
   `cake ice` (so `ice --check` too) fails a longer one. The conventional commit subject (`test(agents): …`) moves to the first line of
   the body. Without an outcome, the subject stays the title.
 - **Branches.** `[meta] branch = "stack/{n}-{slug}"` names new branches (`{n}` the slice's place, `{slug}` the outcome's first three
@@ -15,7 +15,7 @@
 ## Phases: draft, then pin, then continue
 "There is a time for planning and then there is what already happened." Every derived PR body opens with a glance:
 
-    > **1/15 · Agents run from pinned binaries · planning**
+    > **Agents run from pinned binaries · planning**
     > <the first sentence of the slice's ## Why>
 
 - **planning:** the slice's PR is a draft and free to change.

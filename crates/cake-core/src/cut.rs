@@ -54,8 +54,8 @@ pub struct Slice {
     /// The slice's prose (markdown): the body of the commit `cake bake` makes for it, and so the
     /// prose of its PR. Seeded once from a record's `## Why` and `## What changes`, then owned here.
     pub prose: Option<String>,
-    /// What the PR does, in plain words (at most `[meta] title_words`): the PR title is then
-    /// `<n>/<m> <outcome>`, and the conventional commit subject moves into the body.
+    /// What the PR does, in plain words (at most `[meta] title_words`): it is then the PR title
+    /// (no counter: GitHub's stack numbers the PRs), and the conventional commit subject moves into the body.
     pub outcome: Option<String>,
     /// The branch this slice's PR is on, when it must not follow `[meta] branch`: an open PR keeps
     /// its head (GitHub closes a PR whose head branch is renamed; measured, docs/naming.md).

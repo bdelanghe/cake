@@ -10,14 +10,15 @@
 //!   slice with no intent record is not rendered: it is held, and serve names it.
 //!   An intent tagged `slice:<id>` is that slice's only; an untagged one is every slice's that
 //!   changes its file. Several intents: the earliest is the title, all are the why.
-//! - every other kind (`pass`, `fail`, `concern`, `blocker`, …): a claim, listed with its record id
-//!   and `ref`, so each one can be checked against the record that makes it.
+//! - every other kind (`pass`, `fail`, `concern`, `blocker`, …): a claim, one plain sentence.
 //!
 //! Records superseded by a later one (`supersedes`) are gone; a `resolve` closes the one it
 //! supersedes and is not itself a claim.
 //!
-//! The body carries `cake-pr/<version> inputs sha256:<hash>`: the hash of every input the
-//! rendering read, so a changed record or selector renders anew and a stale body shows.
+//! Title and body are for people (Bobby, 2026-12-02: "readable in a minute tops"): at most
+//! [`MAX_WORDS`] words, and text with a hash, an HTML comment or a record id in it is left out and
+//! counted, never printed. The hash of every input ([`Fields::inputs`]) stays out of both: a stale
+//! PR is one whose text differs from the text rendered now, which is what `--update` compares.
 
 use std::path::Path;
 
@@ -27,8 +28,32 @@ use serde::Serialize;
 use crate::derive::{Facts, Place};
 use crate::tree::git;
 
-/// Bump when the rendering changes, so every body renders anew.
-pub const RENDERER: &str = "cake-pr/1";
+/// Bump when the rendering changes, so every inputs hash changes with it.
+pub const RENDERER: &str = "cake-pr/2";
+
+/// The longest a body gets.
+pub const MAX_WORDS: usize = 150;
+
+fn words(s: &str) -> usize {
+    s.split_whitespace().count()
+}
+
+/// Is `text` for people: no HTML comment, no hash, and none of `ids` (record ids)?
+pub fn human(text: &str, ids: &[&str]) -> bool {
+    if text.contains("<!--") || text.contains("sha256:") {
+        return false;
+    }
+    if ids.iter().any(|i| i.len() >= 6 && text.contains(i)) {
+        return false;
+    }
+    // seven or more hex digits with both a digit and a letter: a commit or content hash
+    !text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        w.len() >= 7
+            && w.chars().all(|c| c.is_ascii_hexdigit())
+            && w.chars().any(|c| c.is_ascii_digit())
+            && w.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Record {
@@ -45,6 +70,8 @@ pub struct Record {
     pub issuer: String,
     pub created_at: String,
     pub tags: Vec<String>,
+    /// the cycle goal an intent serves: the stack's name
+    pub goal: String,
 }
 
 /// `path:42` or `path:42:58` -> `path`.
@@ -97,6 +124,7 @@ pub fn parse(text: &str) -> Vec<Record> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            goal: String::new(),
         };
         if r.id.is_empty() || r.kind.is_empty() {
             continue;
@@ -162,7 +190,7 @@ fn ref_line(refs: &serde_json::Value) -> String {
 /// "goalTitle", "step"}, "refs": [{"url", "label"}]}]}`) gives each mapped slice of `repo` (every
 /// repo's when `repo` is empty) one intent record: the cycle node's title (`nodeTitle`, else its
 /// short `title`) is the PR title, its goal
-/// step the why, its week, owner and refs the context. The record is about the slice, not a file
+/// step the why, its goal the stack's name. The record is about the slice, not a file
 /// (`file` is empty, tagged `slice:<id>`). A slice the map leaves out gets none, so it is held.
 pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
     let v: serde_json::Value = serde_json::from_str(text)?;
@@ -187,22 +215,7 @@ pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
         if slice.is_empty() || node.is_empty() || title.is_empty() {
             continue;
         }
-        let mut detail = str_of(&intent, "step");
-        let context: Vec<String> = [
-            ("cycle goal", str_of(&intent, "goalTitle")),
-            ("week", str_of(s, "week")),
-            ("owner", str_of(s, "owner")),
-        ]
-        .into_iter()
-        .filter(|(_, x)| !x.is_empty())
-        .map(|(k, x)| format!("{k}: {x}"))
-        .collect();
-        if !context.is_empty() {
-            if !detail.is_empty() {
-                detail += "\n\n";
-            }
-            detail += &context.join(" · ");
-        }
+        let detail = str_of(&intent, "step");
         out.push(Record {
             id: format!("{node}#{slice}"),
             file: String::new(),
@@ -214,6 +227,7 @@ pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
             issuer: "cycle-skill-tree".into(),
             created_at: generated.clone(),
             tags: vec![format!("slice:{slice}")],
+            goal: str_of(&intent, "goalTitle").trim().to_string(),
         });
     }
     Ok(out)
@@ -263,8 +277,37 @@ pub struct Fields {
 /// Claim kinds that put a label on the PR while open.
 const LABELLED: [&str; 3] = ["blocker", "fail", "concern"];
 
-fn short(id: &str) -> &str {
-    &id[..id.len().min(12)]
+/// How a claim reads, worst first: (kind, the words before its summary).
+const READS: [(&str, &str); 4] = [
+    ("blocker", "Blocked"),
+    ("fail", "Failing"),
+    ("concern", "Open concern"),
+    ("pass", "Proven"),
+];
+
+/// The title and the stack (cycle goal) of `slice`, or `None` when it has no intent record.
+pub fn name(slice: &str, f: &Facts, records: &[Record]) -> Option<(String, String)> {
+    let files: Vec<String> = f.files.iter().map(|s| s.path.clone()).collect();
+    let (intents, _) = for_slice(slice, &files, records);
+    let title = intents.first()?.summary.clone();
+    let goal = intents
+        .iter()
+        .map(|r| r.goal.clone())
+        .find(|g| !g.is_empty());
+    Some((title, goal.unwrap_or_default()))
+}
+
+fn sentence(s: &str) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.ends_with(['.', '!', '?']) {
+        s
+    } else {
+        s + "."
+    }
+}
+
+fn plural(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
 /// The PR fields of `slice`, or `None` when it has no intent record (it is held).
@@ -284,9 +327,10 @@ pub fn render(
             "renderer": RENDERER,
             "slice": slice,
             "take": take,
-            "place": [place.n, place.m],
             "into": place.into,
-            "above": place.above,
+            "stack": place.stack,
+            "below": place.below,
+            "above": place.above_title,
             "files": f.files,
             "tests": f.tests,
             "intents": intents,
@@ -294,49 +338,71 @@ pub fn render(
         })
         .to_string(),
     );
+    let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+    // a title that is not for people cannot be served: the slice is held like one with no intent
+    if !human(&first.summary, &ids) {
+        return None;
+    }
+    // what the change is, in size
+    let (adds, dels) = f.files.iter().fold((0, 0), |(a, d), s| {
+        (a + s.added.unwrap_or(0), d + s.deleted.unwrap_or(0))
+    });
+    let mut change = format!("{}, +{adds} −{dels}", plural(f.files.len(), "file"));
+    if !f.tests.is_empty() {
+        change += &format!("; {} added", plural(f.tests.len(), "test"));
+    }
+    let mut stack = vec![];
+    if !place.stack.is_empty() && human(&place.stack, &ids) {
+        stack.push(place.stack.clone());
+    }
+    if let Some(t) = place.below.as_ref().filter(|t| human(t, &ids)) {
+        stack.push(format!("after “{t}”"));
+    }
+    if let Some(t) = place.above_title.as_ref().filter(|t| human(t, &ids)) {
+        stack.push(format!("before “{t}”"));
+    }
+    let mut tail = format!("## Change\n\n{change}.\n");
+    if !stack.is_empty() {
+        tail += &format!("\n## Stack\n\n{}\n", sentence(&stack.join(", ")));
+    }
+
     let mut b = String::from("## Why\n\n");
-    for r in &intents {
-        b += &format!("{}\n\n", r.summary);
-        if !r.detail.is_empty() {
-            b += &format!("{}\n\n", r.detail);
-        }
-        b += &format!(
-            "<sub>intent `{}` on `{}`{}</sub>\n\n",
-            short(&r.id),
-            r.subject,
-            if r.r#ref.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", r.r#ref)
-            }
-        );
+    // the first intent detail that is for people and leaves room for the rest
+    let why = intents
+        .iter()
+        .map(|r| sentence(&r.detail))
+        .find(|d| d != "." && human(d, &ids) && words(d) <= MAX_WORDS / 2);
+    b += &why.unwrap_or_else(|| {
+        "No short why is recorded: the intent record or cycle node needs one.".into()
+    });
+    b += "\n\n## Claims\n\n";
+    let rank = |r: &Record| {
+        READS
+            .iter()
+            .position(|(k, _)| *k == r.kind)
+            .unwrap_or(READS.len())
+    };
+    let mut sorted = claims.clone();
+    sorted.sort_by_key(|r| rank(r));
+    if sorted.is_empty() {
+        b += "No claim is recorded yet.\n";
     }
-    b += "## Claims\n\n";
-    if claims.is_empty() {
-        b += "No qualifier records on this slice's files beyond its intent.\n";
-    } else {
-        for r in &claims {
-            b += &format!(
-                "- **{}**: {} · `{}` · record `{}`",
-                r.kind,
-                r.summary,
-                r.subject,
-                short(&r.id)
-            );
-            if !r.r#ref.is_empty() {
-                b += &format!(" · {}", r.r#ref);
-            }
-            b += "\n";
+    let mut left_out = 0;
+    for r in sorted {
+        let reads = READS.get(rank(r)).map_or("Noted", |(_, w)| *w);
+        let line = format!("- {reads}: {}\n", sentence(&r.summary));
+        // 8 words are kept for the line that counts what was left out
+        if human(&line, &ids) && words(&b) + words(&line) + words(&tail) + 8 <= MAX_WORDS {
+            b += &line;
+        } else {
+            left_out += 1;
         }
     }
-    b += "\n## Selectors\n\n";
-    for t in take {
-        b += &format!("- `{t}`\n");
+    if left_out > 0 {
+        b += &format!("- {} not shown.\n", plural(left_out, "more record"));
     }
-    b += &crate::derive::sections(f, place);
-    b += &format!(
-        "\n<!-- {RENDERER} inputs sha256:{inputs}: rendered by cake serve pr from this slice's qualifier records and selectors; change those, not this text -->\n"
-    );
+    b += "\n";
+    b += &tail;
     let mut labels = vec!["cake".to_string()];
     for k in LABELLED {
         if claims.iter().any(|r| r.kind == k) {
@@ -384,10 +450,11 @@ mod tests {
 
     fn place() -> Place {
         Place {
-            n: 1,
-            m: 2,
             into: "main".into(),
             above: None,
+            stack: "Faster parsing".into(),
+            below: None,
+            above_title: Some("Parse in parallel".into()),
         }
     }
 
@@ -446,23 +513,82 @@ mod tests {
         );
         let f = render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).unwrap();
         assert_eq!(f.title, "Parse faster");
-        assert!(
-            f.body.starts_with("## Why\n\nParse faster\n\nBobby asked."),
-            "{}",
-            f.body
-        );
-        assert!(
-            f.body
-                .contains("- **pass**: bench 2x · `a.rs` · record `pass22` · git:abc")
-        );
-        assert!(f.body.contains("- **concern**: no fuzzing"));
-        assert!(!f.body.contains("Not mine"));
-        assert!(f.body.contains("- `a.rs`"));
-        assert!(
-            f.body
-                .contains(&format!("{RENDERER} inputs sha256:{}", f.inputs))
+        // the whole body: the title is not repeated, and no file list, test name, counter or ref
+        assert_eq!(
+            f.body,
+            "## Why\n\nBobby asked.\n\n## Claims\n\n- Open concern: no fuzzing.\n- Proven: bench 2x.\n\n\
+             ## Change\n\n1 file, +1 −0; 1 test added.\n\n\
+             ## Stack\n\nFaster parsing, before “Parse in parallel”.\n"
         );
         assert_eq!(f.labels, ["cake", "qual:concern"]);
+    }
+
+    #[test]
+    fn the_title_and_body_are_short_and_hold_nothing_for_machines() {
+        let hash = "f54faf68af8f0724198f2a05a6d533889e65be26";
+        let mut lines = vec![line(
+            "intent001",
+            "a.rs",
+            "intent",
+            "Parse faster",
+            r#","detail":"Parsing is slow.""#,
+        )];
+        for i in 0..60 {
+            let (id, summary) = (format!("record{i:03}"), format!("claim number {i} holds"));
+            lines.push(line(&id, "a.rs", "pass", &summary, ""));
+        }
+        lines.push(line(
+            "rec777",
+            "a.rs",
+            "fail",
+            &format!("broke at {hash}"),
+            "",
+        ));
+        lines.push(line("rec778", "a.rs", "fail", "see record005", ""));
+        lines.push(line("rec779", "a.rs", "fail", "<!-- x -->", ""));
+        let rs = parse(&lines.join("\n"));
+        let f = render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).unwrap();
+        assert!(
+            words(&f.body) <= MAX_WORDS,
+            "{}: {}",
+            words(&f.body),
+            f.body
+        );
+        let ids: Vec<&str> = rs.iter().map(|r| r.id.as_str()).collect();
+        for text in [&f.title, &f.body] {
+            assert!(human(text, &ids), "{text}");
+            assert!(
+                !text.contains("cake-pr/") && !text.contains(&f.inputs),
+                "{text}"
+            );
+        }
+        assert!(f.body.contains("more records not shown."), "{}", f.body);
+        // plain words that only look like hex are not hashes; a short hash is
+        assert!(human("added a facade, 14 files, 1234567 lines", &[]));
+        assert!(!human("fixed in f54faf6", &[]));
+        // a title with a hash is not served: the slice is held
+        let bad = parse(&line("int1", "a.rs", "intent", &format!("Pin {hash}"), ""));
+        assert!(render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &bad).is_none());
+    }
+
+    #[test]
+    fn an_intent_with_no_short_why_names_what_is_missing() {
+        let long = "word ".repeat(MAX_WORDS);
+        for detail in ["", long.as_str()] {
+            let rs = parse(&line(
+                "int1",
+                "a.rs",
+                "intent",
+                "One",
+                &format!(r#","detail":"{detail}""#),
+            ));
+            let f = render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).unwrap();
+            assert!(
+                f.body.starts_with("## Why\n\nNo short why is recorded"),
+                "{}",
+                f.body
+            );
+        }
     }
 
     #[test]
@@ -501,16 +627,20 @@ mod tests {
         // no file in the slice carries the record: it is about the slice itself
         let f = render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).unwrap();
         assert_eq!(f.title, "Isolated testing");
-        assert!(f.body.starts_with("## Why\n\nIsolated testing\n\nLand the setup.\n\ncycle goal: Isolated testing setup · week: cycle-2026-11-30 · owner: R\n"), "{}", f.body);
         assert!(
-            f.body
-                .contains("intent `goal:g#s` on `goal:g` · [Hub goal page](https://hub/goal/g)"),
+            f.body.starts_with(
+                "## Why\n\nLand the setup.\n\n## Claims\n\nNo claim is recorded yet.\n"
+            ),
             "{}",
             f.body
         );
-        assert!(
-            !f.body.contains("file://"),
-            "local paths stay out of the PR"
+        for machine in ["file://", "goal:g", "https://", "cycle-2026"] {
+            assert!(!f.body.contains(machine), "{machine}: {}", f.body);
+        }
+        // the goal names the stack
+        assert_eq!(
+            name("s", &facts(&["a.rs"]), &rs),
+            Some(("Isolated testing".into(), "Isolated testing setup".into()))
         );
         assert!(render("u", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).is_none());
         assert_eq!(from_cycle_map(MAP, "").unwrap().len(), 2);

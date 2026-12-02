@@ -70,7 +70,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
-  serve pr ... --only SLICE   serve just that slice of the whole plan (repeatable); it keeps its n/m place
+  serve pr ... --only SLICE   serve just that slice of the whole plan (repeatable)
   serve pr ... --derived-only   serve only the slices whose title and body are derived (no outcome, prose or body in the cut) and name the ones held back, instead of refusing the whole plan; `cake watch` passes it
   serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R] [--bodies]   onto what is already open: keep each slice's open PR (PATCH what differs), name every difference; --remote compares each slice's tree with R/<branch>; titles and bodies are derived from the commits and the cut
   show    the whole cake: every owner with its hunks, and whether it is iced
@@ -157,7 +157,31 @@ fn derived_wants(
         .map(|s| (s.owner.clone(), s.tree.clone()))
         .collect();
     let facts = derive::facts(repo, base, wip, &steps)?;
-    for w in &mut ws.list {
+    // each slice's title and cycle goal; a stack's name is the one goal all its slices serve
+    let names: Vec<Option<(String, String)>> = ws
+        .list
+        .iter()
+        .map(|w| {
+            let f = facts.iter().find(|f| f.slice == w.slice)?;
+            cake_core::qual::name(&w.slice, f, &records)
+        })
+        .collect();
+    let mut places = vec![derive::Place::default(); ws.list.len()];
+    for chain in &ws.chains {
+        let goal = |i: usize| names[i].as_ref().map_or("", |n| n.1.as_str());
+        let one = chain.iter().all(|&i| goal(i) == goal(chain[0]));
+        for (k, &i) in chain.iter().enumerate() {
+            let title = |j: usize| names[j].as_ref().map(|n| n.0.clone());
+            places[i] = derive::Place {
+                into: ws.list[i].base.clone(),
+                above: ws.list[i].above.clone(),
+                stack: if one { goal(i).to_string() } else { String::new() },
+                below: k.checked_sub(1).and_then(|b| title(chain[b])),
+                above_title: chain.get(k + 1).and_then(|&a| title(a)),
+            };
+        }
+    }
+    for (w, place) in ws.list.iter_mut().zip(&places) {
         let mut f = facts
             .iter()
             .find(|f| f.slice == w.slice)
@@ -180,13 +204,7 @@ fn derived_wants(
         let f = &f;
         // a slice with an intent record is rendered from its qualifier records and selectors
         // alone: no plan text, no commit message
-        let place = derive::Place {
-            n: w.n,
-            m: w.m,
-            into: w.base.clone(),
-            above: w.above.clone(),
-        };
-        if let Some(r) = cake_core::qual::render(&w.slice, &s.take, f, &place, &records) {
+        if let Some(r) = cake_core::qual::render(&w.slice, &s.take, f, place, &records) {
             w.title = r.title;
             w.body = r.body;
             w.labels = Some(r.labels);
@@ -197,11 +215,11 @@ fn derived_wants(
         }
         held.push(w.slice.clone());
         let subject = derive::title(f, &s.title);
-        // with an outcome, people read `<n>/<m> <outcome>`; the conventional subject goes first
+        // with an outcome, people read it as the title; the conventional subject goes first
         // in the body
         let lead = match &s.outcome {
             Some(o) => {
-                w.title = cake_gh::reader_title(w.n, w.m, o);
+                w.title = o.trim().to_string();
                 format!("`{subject}`\n\n")
             }
             None => {
@@ -221,25 +239,22 @@ fn derived_wants(
         } else {
             "ready"
         };
-        // the glance: place, what it does, its phase; then why, in one sentence
+        // the glance: what it does, its phase; then why, in one sentence
         let what = s.outcome.clone().unwrap_or(subject);
-        let mut glance = format!("> **{}/{} · {what} · {phase}**\n", w.n, w.m);
+        let mut glance = format!("> **{what} · {phase}**\n");
         if let Some(why) = s.prose.as_deref().and_then(why_sentence) {
             glance += &format!("> {why}\n");
         }
         w.body = glance
             + "\n"
             + &lead
-            + &derive::body(
-                f,
-                &derive::Place {
-                    n: w.n,
-                    m: w.m,
-                    into: w.base.clone(),
-                    above: w.above.clone(),
-                },
-                &s.proves,
-            );
+            + &derive::body(f, place, &s.proves);
+    }
+    // a draft needs nobody yet: no one is asked to review or assigned until it is ready (a plan
+    // that names them keeps the names for then). Unmanaged people (absent in the plan) stay so.
+    for w in ws.list.iter_mut().filter(|w| w.draft) {
+        w.reviewers = w.reviewers.take().map(|_| vec![]);
+        w.assignees = w.assignees.take().map(|_| vec![]);
     }
     Ok((ws, held))
 }

@@ -44,14 +44,17 @@ pub struct Facts {
     pub tests: Vec<Test>,
 }
 
-/// Where the slice's PR sits: `n` of `m` in its stack, opened into `into`, with `above` (the next
-/// slice's branch) on top of it.
-#[derive(Debug, Clone, PartialEq)]
+/// Where the slice's PR sits: opened into `into`, with `above` (the next slice's branch) on top of
+/// it. GitHub's native stack numbers the PRs, so there is no counter here.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Place {
-    pub n: usize,
-    pub m: usize,
     pub into: String,
     pub above: Option<String>,
+    /// the stack's name (its slices' one cycle goal), empty without one
+    pub stack: String,
+    /// the titles of the slices below and above
+    pub below: Option<String>,
+    pub above_title: Option<String>,
 }
 
 fn numstat(repo: &Path, from: &str, to: &str) -> Result<Vec<FileStat>> {
@@ -240,10 +243,7 @@ pub fn body(f: &Facts, place: &Place, proves: &[String]) -> String {
 /// The body's stack, files and tests: what the slice's selectors resolve to.
 pub fn sections(f: &Facts, place: &Place) -> String {
     let mut b = String::new();
-    b += &format!(
-        "\n## Stack\n\n{} of {} · into `{}`",
-        place.n, place.m, place.into
-    );
+    b += &format!("\n## Stack\n\nInto `{}`", place.into);
     if let Some(a) = &place.above {
         b += &format!(" · under `{a}`");
     }
