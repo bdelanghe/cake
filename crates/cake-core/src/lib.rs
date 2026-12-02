@@ -7,6 +7,7 @@ pub mod diff;
 pub mod lock;
 pub mod pins;
 pub mod plan;
+pub mod qual;
 pub mod records;
 pub mod resolve;
 pub mod shelf;

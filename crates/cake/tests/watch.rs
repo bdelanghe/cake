@@ -34,7 +34,12 @@ struct World {
     log: PathBuf,
 }
 
-const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\nbranch='stack/{n}-{id}'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\n";
+const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\nbranch='stack/{n}-{id}'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n";
+
+/// The wip's `.qual`: an intent record on each slice's file, so both slices' PR fields render.
+const QUAL: &str = r#"{"metabox":"1","type":"annotation","subject":"a.txt","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"i1","body":{"kind":"intent","summary":"A grows"}}
+{"metabox":"1","type":"annotation","subject":"b.txt","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"i2","body":{"kind":"intent","summary":"B arrives"}}
+"#;
 
 fn world() -> World {
     let d = tempfile::tempdir().unwrap();
@@ -51,6 +56,7 @@ fn world() -> World {
     git(&work, &["checkout", "-qb", "wip/x"]);
     std::fs::write(work.join("a.txt"), "a\nA\n").unwrap();
     std::fs::write(work.join("b.txt"), "b\n").unwrap();
+    std::fs::write(work.join(".qual"), QUAL).unwrap();
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-qm", "wip: all"]);
     git(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);

@@ -34,20 +34,25 @@ base = "ci-pr-static"
 title = "ci: cake eats its own wip; draft slice PRs on every green wip push"
 take = [".github/workflows/check.yml#71bb3d6a086a"]
 
-# The serve gate (86ca066) and `--derived-only`, which `cake watch` passes so one hand-typed slice holds back only
-# itself. The main.rs hunks are moved here by id (the shop slice takes the rest of main.rs).
+# Derived PR fields (Bobby, 2026-12-02: "derived from qualifier and selectors"): serve pr renders each PR's title,
+# body and labels from the slice's qualifier records and selectors (cake-core/src/qual.rs), holds a slice with no
+# intent record, and `--derived-only` (what `cake watch` passes) serves the rest. One slice: the gate and the
+# renderer are the same main.rs code. A slice's `.qual` records ride on the wip and are never served.
 [[slice]]
-id = "serve-derived-only"
+id = "serve-derived-fields"
 base = "main"
-title = "cake serve pr: refuse hand-typed PR titles and bodies; --derived-only serves the rest, and cake watch uses it"
+title = "cake serve pr: PR title, body and labels are rendered from qualifier records and selectors; a slice with no intent is held"
 take = [
+  "Cargo.lock",
+  "crates/cake-core/Cargo.toml",
+  "crates/cake-core/src/derive.rs",
+  "crates/cake-core/src/lib.rs",
+  "crates/cake-core/src/qual.rs",
+  "crates/cake/src/main.rs",
   "crates/cake/src/watch.rs",
   "crates/cake/tests/cake.rs",
   "crates/cake/tests/signed.rs",
-  "crates/cake/src/main.rs#69131d807300",
-  "crates/cake/src/main.rs#576c480426ea",
-  "crates/cake/src/main.rs#12505e9b59c7",
-  "crates/cake/src/main.rs#31436bbd4bc9",
+  "crates/cake/tests/watch.rs",
 ]
 
 [[slice]]
@@ -87,4 +92,4 @@ take = [
 [fridge]
 take = []
 why = "the live plan itself: never served"
-never = ["cake/live/**"]
+never = ["cake/live/**", ".qual", "**/.qual"]
