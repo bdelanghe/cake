@@ -24,8 +24,10 @@ pub struct Entry {
     /// who decides, for `decide`
     pub who: Option<String>,
     pub why: Option<String>,
-    /// when its record was made: how long it has been held for a stated reason
+    /// when its oldest open record was made: how long it has been held for a stated reason
     pub since: Option<String>,
+    /// whole days from `since` to now; `None` when there is no record or no date to count from
+    pub age_days: Option<u64>,
     /// what its record lacks; empty = it has a reason and one state
     pub problems: Vec<String>,
 }
@@ -44,7 +46,12 @@ impl Entry {
             Some(State::Keep) => "keep".to_string(),
             None => String::new(),
         };
-        format!("{}: {state}: {}", self.take, self.why.as_deref().unwrap_or(""))
+        let age = match self.age_days {
+            Some(1) => ", held 1 day".to_string(),
+            Some(n) => format!(", held {n} days"),
+            None => String::new(),
+        };
+        format!("{}: {state}{age}: {}", self.take, self.why.as_deref().unwrap_or(""))
     }
 }
 
@@ -56,10 +63,12 @@ fn tagged<'a>(r: &'a Record, prefix: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Every entry of `cut`'s fridge, in plan order. Of several open records for one entry the newest
-/// counts (`records` is oldest first, as `qual::parse` gives it).
-pub fn entries(cut: &Cut, records: &[Record]) -> Vec<Entry> {
-    cut.fridge
+/// Every entry of `cut`'s fridge at `now` (unix seconds), oldest first, then those of no known age, each
+/// in plan order. Of several open records for one entry the newest gives its reason and state, and
+/// the oldest its age (`records` is oldest first, as `qual::parse` gives it).
+pub fn entries(cut: &Cut, records: &[Record], now: u64) -> Vec<Entry> {
+    let mut all: Vec<Entry> = cut
+        .fridge
         .take
         .iter()
         .map(|take| {
@@ -69,17 +78,23 @@ pub fn entries(cut: &Cut, records: &[Record]) -> Vec<Entry> {
                 who: None,
                 why: None,
                 since: None,
+                age_days: None,
                 problems: vec![],
             };
-            let Some(r) = records
+            let mine: Vec<&Record> = records
                 .iter()
-                .rev()
-                .find(|r| r.kind == "fridge" && tagged(r, "take:").contains(&take.as_str()))
-            else {
+                .filter(|r| r.kind == "fridge" && tagged(r, "take:").contains(&take.as_str()))
+                .collect();
+            let (Some(first), Some(r)) = (mine.first(), mine.last()) else {
                 e.problems.push("no record says why it is held".into());
                 return e;
             };
-            e.since = Some(r.created_at.clone());
+            e.since = Some(first.created_at.clone());
+            e.age_days = first
+                .created_at
+                .get(..10)
+                .and_then(|d| crate::shelf::parse_date(d).ok())
+                .map(|t| now.saturating_sub(t) / 86_400);
             if r.summary.is_empty() {
                 e.problems.push("its record gives no reason".into());
             } else {
@@ -103,7 +118,9 @@ pub fn entries(cut: &Cut, records: &[Record]) -> Vec<Entry> {
             }
             e
         })
-        .collect()
+        .collect();
+    all.sort_by_key(|e| std::cmp::Reverse(e.age_days));
+    all
 }
 
 #[cfg(test)]
@@ -115,7 +132,11 @@ mod tests {
         Cut::parse(&format!("[fridge]\ntake=[{}]\n", list.join(","))).unwrap()
     }
 
-    fn record(at: &str, summary: &str, tags: &[&str]) -> String {
+    fn now() -> u64 {
+        crate::shelf::parse_date("2026-12-03").unwrap()
+    }
+
+    fn record(at: &str,summary: &str, tags: &[&str]) -> String {
         serde_json::json!({"type": "annotation", "subject": "a.txt", "id": at, "created_at": at,
             "body": {"kind": "fridge", "summary": summary, "tags": tags}})
         .to_string()
@@ -129,11 +150,15 @@ mod tests {
             record("2026-12-02", "It deletes data", &["take:b.txt", "state:decide", "who:owner"]),
         ]
         .join("\n");
-        let es = entries(&cut(&["a.txt", "nix/**", "b.txt"]), &crate::qual::parse(&text));
+        // the plan names the newest first; the list is oldest first
+        let es = entries(&cut(&["b.txt", "a.txt", "nix/**"]), &crate::qual::parse(&text), now());
         assert!(es.iter().all(|e| e.problems.is_empty()), "{es:?}");
-        assert_eq!(es[0].line(), "a.txt: draft next: The tests come next");
-        assert_eq!(es[1].line(), "nix/**: keep: Local machine setup");
-        assert_eq!(es[2].line(), "b.txt: needs a decision from owner: It deletes data");
+        assert_eq!(es[0].line(), "a.txt: draft next, held 2 days: The tests come next");
+        assert_eq!(es[1].line(), "nix/**: keep, held 2 days: Local machine setup");
+        assert_eq!(
+            es[2].line(),
+            "b.txt: needs a decision from owner, held 1 day: It deletes data"
+        );
         assert_eq!(es[2].since.as_deref(), Some("2026-12-02"));
     }
 
@@ -146,16 +171,17 @@ mod tests {
             record("2026-12-04", "", &["take:e", "state:keep"]),
         ]
         .join("\n");
-        let es = entries(&cut(&["a", "b", "c", "d", "e"]), &crate::qual::parse(&text));
+        let es = entries(&cut(&["a", "b", "c", "d", "e"]), &crate::qual::parse(&text), now());
         let lines: Vec<String> = es.iter().map(Entry::line).collect();
+        // "a" has no age, so it is last
         assert_eq!(
             lines,
             [
-                "a: no record says why it is held",
                 "b: its record gives no state",
                 "c: it needs a decision and names no one person",
                 "d: its record's state is not one of draft-next, decide, keep: keep, draft-next",
                 "e: its record gives no reason",
+                "a: no record says why it is held",
             ]
         );
     }
@@ -168,7 +194,9 @@ mod tests {
             record("2026-12-03", "Other", &["take:ab", "state:keep"]),
         ]
         .join("\n");
-        let es = entries(&cut(&["a"]), &crate::qual::parse(&text));
-        assert_eq!(es[0].line(), "a: draft next: New");
+        let es = entries(&cut(&["a"]), &crate::qual::parse(&text), now());
+        // the newest record's reason, the oldest record's age
+        assert_eq!(es[0].line(), "a: draft next, held 2 days: New");
+        assert_eq!(es[0].since.as_deref(), Some("2026-12-01"));
     }
 }

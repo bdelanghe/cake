@@ -193,6 +193,17 @@ take = [
   "docs/signing.md~cake slice order v1",
 ]
 
+# the fridge screen says the same as `show --fridge`. Appended; derived.
+[[slice]]
+id = "fridge-page"
+base = "fridge-reasons"
+title = "serve ui: the fridge screen says why each entry is held and how long, oldest first"
+take = [
+  "crates/cake/src/ui.rs~The entries on one screen of a fridge",
+  "crates/cake/src/ui.rs~fridge::entries",
+  "crates/cake/tests/ui.rs~fn the_fridge_page_says",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"

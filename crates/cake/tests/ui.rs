@@ -740,6 +740,36 @@ fn the_fridge_and_pins_pages() {
 }
 
 #[test]
+fn the_fridge_page_says_why_each_entry_is_held_and_how_long_oldest_first() {
+    let s = start_with(|root| {
+        let work = root.join("work");
+        let record = |id: &str, take: &str, at: &str, why: &str| {
+            serde_json::json!({"type": "annotation", "subject": "c.txt", "id": id, "created_at": at,
+                "body": {"kind": "fridge", "summary": why, "tags": [format!("take:{take}"), "state:keep"]}})
+            .to_string()
+        };
+        let text = [
+            record("f1", "c.txt", "2026-11-02T00:00:00Z", "The newer one"),
+            record("f2", "d.txt", "2026-11-01T00:00:00Z", "The older <one>"),
+        ]
+        .join("\n");
+        std::fs::write(work.join(".qual"), text).unwrap();
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-qm", "wip: records"]);
+        let plan = PLAN.replace("take=['c.txt']\n", "take=['c.txt','d.txt','e.txt','.qual']\n");
+        assert_ne!(plan, PLAN);
+        std::fs::write(root.join("cake-x").join("plan.toml"), plan).unwrap();
+    });
+    let f = get(&s, "/t/0/fridge");
+    let at = |what: &str| f.find(what).unwrap_or_else(|| panic!("{what}: {f}"));
+    let older = at("The older &lt;one&gt;");
+    let newer = at("The newer one");
+    let unknown = at("<code>e.txt</code>: no record says why it is held");
+    assert!(older < newer && newer < unknown, "{f}");
+    assert!(f.contains("<code>d.txt</code>: keep, held "), "{f}");
+}
+
+#[test]
 fn there_are_no_write_endpoints() {
     let s = start();
     for m in ["POST", "PUT", "PATCH", "DELETE"] {

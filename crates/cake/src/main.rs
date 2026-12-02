@@ -2192,7 +2192,7 @@ fn main() -> Result<()> {
             if args.iter().any(|a| a == "--fridge") {
                 // why each entry is held and what is next for it: the wip's `fridge` records
                 let records = cake_core::qual::read(&repo, &wip)?;
-                let entries = cake_core::fridge::entries(&cut, &records);
+                let entries = cake_core::fridge::entries(&cut, &records, ts);
                 if as_json {
                     show(json!({ "fridge": shelf.fridge, "take": cut.fridge.take, "entries": entries }));
                 } else {
