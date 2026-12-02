@@ -170,40 +170,56 @@ pub fn open_prs(get: Get, repo: &str, user: &str) -> Result<(u64, u64)> {
 pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopRow>> {
     let mut rows = vec![];
     for r in repos(get, owner, user)? {
-        let name = r["name"].as_str().unwrap_or_default().to_string();
-        let default = r["default_branch"].as_str().unwrap_or_default().to_string();
-        let repo = format!("{owner}/{name}");
-        let tip = match get(&format!("/repos/{repo}/branches/{}", enc(branch).replace("%2F", "/"))) {
-            Ok(v) => v,
-            Err(e) if is_not_found(&e) => continue,
-            Err(e) => return Err(e),
-        };
-        let cmp = get(&compare_path(&repo, &default, branch))?;
-        let (prs_ready, prs_draft) = open_prs(get, &repo, user)?;
-        let slices = plan_slices(get, &repo, branch)?;
-        let (wips, wips_more) = other_wips(get, &repo, branch)?;
-        rows.push(ShopRow {
-            repo: name,
-            default_branch: default,
-            ahead_by: cmp["ahead_by"].as_u64().unwrap_or(0),
-            behind_by: cmp["behind_by"].as_u64().unwrap_or(0),
-            status: cmp["status"].as_str().unwrap_or("").into(),
-            last_commit: tip["commit"]["commit"]["committer"]["date"]
-                .as_str()
-                .unwrap_or("")
-                .into(),
-            prs_ready,
-            prs_draft,
-            private: r["private"].as_bool().unwrap_or(false),
-            description: r["description"].as_str().map(str::to_string),
-            language: r["language"].as_str().map(str::to_string),
-            pushed_at: r["pushed_at"].as_str().unwrap_or("").into(),
-            plan_slices: slices,
-            other_wips: wips,
-            other_wips_more: wips_more,
-        });
+        rows.extend(row(get, owner, &r, branch, user)?);
     }
     Ok(rows)
+}
+
+/// The shop of ONE repo (`owner/name`): its row, or no row when it lacks `branch`. It never lists
+/// the owner's repos and never asks who the caller is (`/user`), so a token that sees only this
+/// repo (a workflow's own `GITHUB_TOKEN`) is enough, and no other repo of the owner is read. `user`
+/// is whose open PRs are counted.
+pub fn shop_one(get: Get, repo: &str, branch: &str, user: &str) -> Result<Vec<ShopRow>> {
+    let owner = repo.split('/').next().unwrap_or_default();
+    let r = get(&format!("/repos/{repo}"))?;
+    Ok(row(get, owner, &r, branch, user)?.into_iter().collect())
+}
+
+/// One repo's row: `None` when it lacks `branch` (the branch lookup is a 404), any other failure
+/// is an error. `r` is the raw repo object.
+fn row(get: Get, owner: &str, r: &Value, branch: &str, user: &str) -> Result<Option<ShopRow>> {
+    let name = r["name"].as_str().unwrap_or_default().to_string();
+    let default = r["default_branch"].as_str().unwrap_or_default().to_string();
+    let repo = format!("{owner}/{name}");
+    let tip = match get(&format!("/repos/{repo}/branches/{}", enc(branch).replace("%2F", "/"))) {
+        Ok(v) => v,
+        Err(e) if is_not_found(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let cmp = get(&compare_path(&repo, &default, branch))?;
+    let (prs_ready, prs_draft) = open_prs(get, &repo, user)?;
+    let slices = plan_slices(get, &repo, branch)?;
+    let (wips, wips_more) = other_wips(get, &repo, branch)?;
+    Ok(Some(ShopRow {
+        repo: name,
+        default_branch: default,
+        ahead_by: cmp["ahead_by"].as_u64().unwrap_or(0),
+        behind_by: cmp["behind_by"].as_u64().unwrap_or(0),
+        status: cmp["status"].as_str().unwrap_or("").into(),
+        last_commit: tip["commit"]["commit"]["committer"]["date"]
+            .as_str()
+            .unwrap_or("")
+            .into(),
+        prs_ready,
+        prs_draft,
+        private: r["private"].as_bool().unwrap_or(false),
+        description: r["description"].as_str().map(str::to_string),
+        language: r["language"].as_str().map(str::to_string),
+        pushed_at: r["pushed_at"].as_str().unwrap_or("").into(),
+        plan_slices: slices,
+        other_wips: wips,
+        other_wips_more: wips_more,
+    }))
 }
 
 /// `YYYY-MM-DD` of an ISO timestamp.

@@ -51,8 +51,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
-  shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE]   every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only
-  serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
+  shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE] [--repo o/r [--as USER]]   (--repo: that one repo only, no listing of the owner and no /user call, for a token that sees only it) every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only
+  serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]... [--demo | --public]   (--demo: no diff link; --public: diff links to github.com; neither names a tailnet address, for a crawl that is published) read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
   land ... --merge-approval <chitin msg id>   empathic/*: cake merges nothing there unless Bobby's key- or passkey-verified approval names `<repo>#<n>` and the head sha it lands
@@ -928,10 +928,25 @@ fn main() -> Result<()> {
             // every repo of --owner that has --branch, against its default branch: read-only
             let url = arg(&args, "--github", "gh");
             let get = &mut |p: &str| gh_get(&url, p);
-            let user = cake_gh::shop::login(get)?;
-            let owner = arg(&args, "--owner", "empathic");
+            // --repo o/r: that one repo only (never the owner's other repos, never `/user`), for a
+            // token that sees only it; --as names whose open PRs are counted (default: the owner)
+            let only = arg(&args, "--repo", "");
+            let user = if only.is_empty() {
+                cake_gh::shop::login(get)?
+            } else {
+                arg(&args, "--as", only.split('/').next().unwrap_or_default())
+            };
+            let owner = if only.is_empty() {
+                arg(&args, "--owner", "empathic")
+            } else {
+                only.split('/').next().unwrap_or_default().to_string()
+            };
             let branch = arg(&args, "--branch", &format!("wip/{user}"));
-            let rows = cake_gh::shop::shop(get, &owner, &branch, &user)?;
+            let rows = if only.is_empty() {
+                cake_gh::shop::shop(get, &owner, &branch, &user)?
+            } else {
+                cake_gh::shop::shop_one(get, &only, &branch, &user)?
+            };
             // `observed`: the day this was read from GitHub, so the shop window can say how old it is
             // `observed_at`: the same moment to the second (UTC), so a page can show it in the viewer's zone
             let at = format!("{}T{:02}:{:02}:{:02}Z", cake_gh::shop::iso_day(ts), ts % 86400 / 3600, ts % 3600 / 60, ts % 60);
@@ -994,12 +1009,21 @@ fn main() -> Result<()> {
             let l = std::net::TcpListener::bind(&listen)?;
             let targets_path = std::path::Path::new(&t);
             let shop_dir = targets_path.parent().map(std::path::Path::to_path_buf);
-            let ui = std::sync::Arc::new(ui::Ui::new(
+            let mut ui = ui::Ui::new(
                 std::env::current_exe()?.to_string_lossy().to_string(),
                 ui::load_targets(targets_path)?,
                 allow,
                 shop_dir,
-            ));
+            );
+            // --demo / --public: no link to a tailnet address on any page, so a crawl of them can
+            // be published (--public: the diff links go to github.com, for repos public there)
+            let has = |f: &str| args.iter().any(|a| a == f);
+            if has("--public") {
+                ui.links = ui::Links::GitHub;
+            } else if has("--demo") {
+                ui.links = ui::Links::None;
+            }
+            let ui = std::sync::Arc::new(ui);
             println!("listening on http://{}", l.local_addr()?);
             ui.serve(l)?;
         }
