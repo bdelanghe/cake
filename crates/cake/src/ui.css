@@ -29,6 +29,19 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
 .sign{flex:none;display:flex;align-items:center;gap:calc(var(--gap)/2) var(--gap);flex-wrap:wrap;padding:calc(var(--gap)/2) var(--gap)}
 .sign img{height:var(--face);width:auto}
 .name{font:800 var(--text-l)/1.2 var(--round);margin:0}
+/* the shop's name bursts out of the sign: bigger than the sign's own height, tilted, spilling up
+   over the awning and past the page's edge. It and its sprinkles take no clicks (the doors beside
+   it stay reachable), and the page never scrolls sideways for it */
+html,body{overflow-x:clip}
+.sign .name{position:relative;z-index:3;pointer-events:none;line-height:0;margin:calc(var(--face)*-.9) 0 calc(var(--face)*-.5) calc(var(--gap)*-1.5)}
+.sign .wordmark{height:calc(var(--face)*3.2);width:auto;rotate:-4deg;scale:1.12;transform-origin:left center;filter:drop-shadow(var(--drop))}
+.ink-dark{display:none}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .ink-light{display:none}:root:not([data-theme="light"]) .ink-dark{display:inline}}
+:root[data-theme="dark"] .ink-light{display:none}:root[data-theme="dark"] .ink-dark{display:inline}
+.burst{position:absolute;inset:0;pointer-events:none}
+.burst i{position:absolute;left:calc(18% + var(--i)*6.5%);top:calc(50% + (var(--i) - 5.5)*var(--i)*1.4%);width:calc(var(--gap)*.9);height:calc(var(--gap)*.38);border-radius:var(--pill);background:var(--wip);rotate:calc(var(--i)*47deg);translate:calc((var(--i) - 5.5)*var(--gap)*.9) calc(var(--gap)*-2.4 + var(--i)*var(--gap)*.45)}
+.burst i:nth-child(4n+1){background:var(--iced)}.burst i:nth-child(4n+2){background:var(--bake)}.burst i:nth-child(4n+3){background:var(--serve)}
+.burst i:nth-child(3n){width:calc(var(--gap)*.5);height:calc(var(--gap)*.5)}
 .sign nav{margin-left:auto}
 .doors{display:flex;gap:calc(var(--gap)/2);flex-wrap:wrap;list-style:none;padding:0;margin:0}
 .doors a{display:inline-flex;align-items:center;gap:calc(var(--gap)/2);min-height:var(--tap);min-width:var(--tap);padding:0 var(--gap) 0 calc(var(--gap)/2);border:var(--b) solid var(--ink);border-radius:var(--pill);background:var(--icing);font:700 var(--text-m) var(--round);text-decoration:none;white-space:nowrap}
@@ -98,7 +111,11 @@ div.feature .day-short{text-decoration:none}
  .arrow:hover,.arrow:focus-visible{rotate:-14deg}.arrow.next:hover,.arrow.next:focus-visible{rotate:14deg}
  .doors a:hover{translate:0 calc(var(--gap)/-4)}
  .confetti i{animation:fall 2.8s linear both;animation-delay:calc(var(--i)*.08s)}
+ .sign .wordmark{animation:boing .9s cubic-bezier(.3,1.6,.5,1) both}
+ .burst i{animation:pop .8s cubic-bezier(.2,1.4,.4,1) both;animation-delay:calc(.15s + var(--i)*.03s)}
 }
+@keyframes boing{0%{scale:.6;rotate:6deg}60%{scale:1.2;rotate:-6deg}100%{scale:1.12;rotate:-4deg}}
+@keyframes pop{0%{translate:0 0;scale:0;opacity:0}100%{opacity:1}}
 @keyframes bob{50%{translate:0 -2%;rotate:1.5deg}}
 @keyframes wiggle{25%{rotate:-6deg}75%{rotate:6deg}}
 @keyframes twinkle{50%{scale:.55;opacity:.6}}
