@@ -1,8 +1,12 @@
 mod accept;
 mod approvers;
+mod bakehouses;
 mod heads;
 mod hook;
 mod locate;
+// the cake makers and /how; ui.rs places them (until then only their tests use all of it)
+#[allow(dead_code)]
+mod mascots;
 mod parts;
 mod pr_slice;
 mod signed;
@@ -41,20 +45,21 @@ macro_rules! print {
     ($($a:tt)*) => { out(&format!($($a)*)) };
 }
 
-const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/slice/pr.toml] [--out DIR] [--json]
+const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/slice/cut.toml (or pr.toml, its first name)] [--out DIR] [--json]
   hook pre-tool-use [--log FILE]   log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input
   where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
-  pin <slice> / unpin <slice>   a pinned slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unpinned (cake.pins)
+  plate <slice> / unplate <slice>   a plated slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unplated (cake.pins); pin and unpin are the same verbs
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent
   signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; flip draft and ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
   signed-orders --targets T [--repo o/r] [--slice ID] [--queue [--as cake-serve]]   with --queue (either form), also queue each order for Bobby's signature with the `#` lines above it as chitin's effect; none is queued if one cannot be served or its effect does not fit; print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
-  shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE]   every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only
+  shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE]   every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only. The snapshot also holds the owner's bakehouse (one GraphQL read): every non-archived repo the token sees, ranked by its default branch's last commit, with fork, mirror, push rights (whether cake can serve there), GitHub's language colours and topics, its workspace packages (crates/*, packages/*), its description as GitHub renders it, the take-aways other repos' plans label for it (`take-away:<repo>`), and storefront art seeded from the owner; --no-forks, --no-mirrors and --recent-days N leave repos out of the window and count them; --as LOGIN is whose wip and PRs (default: the token's login)
+  shop --targets T [--out-dir DIR]   one shop snapshot per bakehouse: each owner of a [[wip]] target and each [[bakehouse]] table (owner, gh_user, no_forks, no_mirrors, recent_days, branch), written as DIR/shop-<owner>.json (DIR defaults to T's directory); a bakehouse with gh_user is read with that gh login's token, set for its run alone
   serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
@@ -86,6 +91,23 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   new --from-pop <dir> [--wip REV] [--out plan.toml]   a pop's work becomes its own cake: a plan drafted on the pop's stand; refused if it edited a stick file
   (clock: --now <unix seconds> for reproducible output)
 every verb takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
+
+/// Other names for verbs, as (alias, verb): the names the verbs had first, beside the words of
+/// the cake flow on `/how`, so both keep working. (`cut` is not here: it is to become today's
+/// `bake --apply`, per the design note.)
+pub(crate) const VERB_ALIASES: &[(&str, &str)] = &[("pin", "plate"), ("unpin", "unplate")];
+
+/// The cut file `--plan` defaults to: `cake/slice/cut.toml`, unless only the file's first name,
+/// `cake/slice/pr.toml`, is there. Relative, like every default path, to where cake runs.
+fn default_cut() -> &'static str {
+    const CUT: &str = "cake/slice/cut.toml";
+    const FIRST: &str = "cake/slice/pr.toml";
+    if !std::path::Path::new(CUT).exists() && std::path::Path::new(FIRST).exists() {
+        FIRST
+    } else {
+        CUT
+    }
+}
 
 fn arg(args: &[String], flag: &str, default: &str) -> String {
     args.iter()
@@ -424,6 +446,24 @@ fn gh_get(url: &str, path: &str) -> Result<serde_json::Value> {
     Ok(v)
 }
 
+/// One GraphQL read through `url` (as [`gh_get`]): the reply's `data`; a reply with `errors`
+/// (GitHub answers those with a 200) is an error.
+fn gh_graphql(url: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+    let (st, v) = cake_gh::client::send(
+        url,
+        &cake_gh::Request {
+            method: "POST".into(),
+            path: "/graphql".into(),
+            body: body.clone(),
+            slice: None,
+        },
+    )?;
+    if st >= 300 || v.get("errors").is_some_and(|e| !e.is_null()) {
+        bail!("POST /graphql -> {st}: {v}");
+    }
+    Ok(v["data"].clone())
+}
+
 /// What is open on GitHub: recorded replies (`--open`: GET .../pulls?state=open, `--stacks`: GET
 /// .../stacks) or, without them, read through `--github` (gh, or a fakehub) for the branches
 /// `heads`. `None` when neither is given.
@@ -467,7 +507,8 @@ fn main() -> Result<()> {
     let as_json = args.iter().any(|a| a == "--json");
     let repo = PathBuf::from(arg(&args, "--repo", "."));
     let wip = arg(&args, "--wip", "HEAD");
-    let plan = arg(&args, "--plan", "cake/slice/pr.toml");
+    // the cut file: cake/slice/cut.toml, or its first name cake/slice/pr.toml when only that exists
+    let plan = arg(&args, "--plan", default_cut());
     let load = || -> Result<Cut> { Cut::parse(&std::fs::read_to_string(&plan)?) };
     let base_of = |c: &Cut| arg(&args, "--base", c.meta.base.as_deref().unwrap_or("main"));
     let show = |v: serde_json::Value| println!("{v}");
@@ -487,7 +528,10 @@ fn main() -> Result<()> {
             .ok()
             .and_then(|t| lock::Lock::parse(&t).ok())
     };
-    match args.first().map(String::as_str) {
+    let verb = args
+        .first()
+        .map(|v| VERB_ALIASES.iter().find(|(a, _)| a == v).map_or(v.as_str(), |(_, to)| to));
+    match verb {
         Some("ice") => {
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
@@ -724,7 +768,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Some(verb @ ("pin" | "unpin")) => {
+        Some(verb @ ("plate" | "unplate")) => {
             let Some(slice) = args.get(1).filter(|s| !s.starts_with("--")).cloned() else {
                 bail!("usage: cake {verb} <slice>");
             };
@@ -735,13 +779,13 @@ fn main() -> Result<()> {
             }
             let path = arg(&args, "--pins", "cake.pins");
             let mut pins = cake_core::pins::Pins::load(&path)?;
-            if verb == "unpin" {
+            if verb == "unplate" {
                 if !pins.unpin(&slice) {
-                    bail!("{slice} is not pinned");
+                    bail!("{slice} is not plated");
                 }
                 pins.save(&path)?;
                 println!(
-                    "{slice}: unpinned; free to change (its PR goes back to its plan's draft state on the next serve)"
+                    "{slice}: unplated; free to change (its PR goes back to its plan's draft state on the next serve)"
                 );
                 return Ok(());
             }
@@ -752,7 +796,7 @@ fn main() -> Result<()> {
                     for x in &why {
                         eprintln!("{x}");
                     }
-                    bail!("not iced: a slice is pinned only from an iced cake");
+                    bail!("not iced: a slice is plated only from an iced cake");
                 }
             };
             let tree = iced
@@ -778,7 +822,7 @@ fn main() -> Result<()> {
                 );
             } else {
                 println!(
-                    "{slice}: pinned at tree {tree}; serve marks its PR ready; ice --check holds it still until `cake unpin {slice}`"
+                    "{slice}: plated at tree {tree}; serve marks its PR ready; ice --check holds it still until `cake unplate {slice}`"
                 );
             }
         }
@@ -1000,18 +1044,52 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Some("shop") if args.iter().any(|a| a == "--targets") => {
+            // one `cake shop` run per bakehouse of the targets file (bakehouses.rs)
+            let url = arg(&args, "--github", "gh");
+            let login = cake_gh::shop::login(&mut |p: &str| gh_get(&url, p))?;
+            let out_dir = Some(arg(&args, "--out-dir", "")).filter(|d| !d.is_empty()).map(PathBuf::from);
+            let done = bakehouses::run(
+                &std::env::current_exe()?,
+                std::path::Path::new(&arg(&args, "--targets", "")),
+                out_dir,
+                &login,
+                &url,
+            )?;
+            if as_json {
+                show(json!({"bakehouses": done}));
+            } else {
+                println!("wrote a shop snapshot for {}", done.join(", "));
+            }
+        }
         Some("shop") => {
             // every repo of --owner that has --branch, against its default branch: read-only
             let url = arg(&args, "--github", "gh");
             let get = &mut |p: &str| gh_get(&url, p);
-            let user = cake_gh::shop::login(get)?;
+            // whose wip and PRs: --as, else the token's own login
+            let user = match arg(&args, "--as", "").as_str() {
+                "" => cake_gh::shop::login(get)?,
+                u => u.to_string(),
+            };
             let owner = arg(&args, "--owner", "empathic");
             let branch = arg(&args, "--branch", &format!("wip/{user}"));
             let rows = cake_gh::shop::shop(get, &owner, &branch, &user)?;
+            let policy = cake_gh::bakehouse::Policy {
+                no_forks: args.iter().any(|a| a == "--no-forks"),
+                no_mirrors: args.iter().any(|a| a == "--no-mirrors"),
+                recent_days: match arg(&args, "--recent-days", "").as_str() {
+                    "" => None,
+                    d => Some(d.parse().map_err(|_| anyhow::anyhow!("--recent-days takes a number of days"))?),
+                },
+            };
+            let mut bakehouse =
+                cake_gh::bakehouse::bakehouse(&mut |q: &serde_json::Value| gh_graphql(&url, q), &owner, policy, ts)?;
+            cake_gh::bakehouse::join(&mut bakehouse, &rows);
             // `observed`: the day this was read from GitHub, so the shop window can say how old it is
             // `observed_at`: the same moment to the second (UTC), so a page can show it in the viewer's zone
             let at = format!("{}T{:02}:{:02}:{:02}Z", cake_gh::shop::iso_day(ts), ts % 86400 / 3600, ts % 3600 / 60, ts % 60);
-            let snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "observed_at": at, "repos": rows});
+            let mut snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "observed_at": at, "repos": rows});
+            snapshot["bakehouse"] = json!(bakehouse);
             let html_path = arg(&args, "--html", "");
             if !html_path.is_empty() {
                 let page = cake_gh::shop::html(&owner, &branch, &rows, &cake_gh::shop::iso_day(ts));

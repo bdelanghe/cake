@@ -726,8 +726,9 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
     assert_eq!(v["requests"][0]["body"]["draft"], true);
     // pin: ready for review, and the glance says pinned
     assert!(cake(&["ice"]).status.success());
-    let o = cake(&["pin", "pr/1"]);
+    let o = cake(&["plate", "pr/1"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("pr/1: plated at tree"));
     let v = serve();
     assert!(
         v["requests"][0]["body"]["body"]
@@ -750,7 +751,7 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
     let o = cake(&["ice", "--check"]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("pr/1: pinned, but its PR body changed"));
-    // unpinned, it is free again
+    // unplated (by its first name, unpin), it is free again
     assert!(cake(&["unpin", "pr/1"]).status.success());
     assert!(cake(&["ice", "--check"]).status.success());
     assert!(!p.join("cake.pins").exists(), "no pins, no file");

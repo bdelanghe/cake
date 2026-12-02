@@ -6,19 +6,19 @@ The README has the idea and a dry-run quick start. This is the rest. Merging, ap
 
 ## The pipeline, in order
 
-1. **Plan.** `cake plan` drafts the **plan** (a TOML file, default `cake/slice/pr.toml`) from the wip: one slice per top-level directory, each standing on the trunk. A slice that needs another is chained onto it (`cake deps`). Edit it; `cake move <path#id> <slice|fridge>` sends one hunk elsewhere. The wip is `--wip` (default `HEAD`), the base `--base` (default `main`, else the plan's `[meta] base`).
+1. **Plan.** `cake plan` drafts the **cut** (a TOML file, default `cake/slice/cut.toml`; `cake/slice/pr.toml`, its first name, is read when only it exists) from the wip, the batter: one slice per top-level directory, each standing on the trunk. A slice that needs another is chained onto it (`cake deps`). Edit it; `cake move <path#id> <slice|fridge>` sends one hunk elsewhere. The wip is `--wip` (default `HEAD`), the base `--base` (default `main`, else the plan's `[meta] base`).
 2. **Ice.** `cake ice` proves the cut lossless and writes `cake.lock`. `cake crumbs` says which hunks nobody claimed; `cake deps` what a slice needs from a later one. `cake ice --check` is the read-only CI gate.
 3. **Bake.** `cake bake --apply` makes one local branch per slice from the wip (nothing is pushed).
 4. **Push** the slice branches (you, or `cake watch`; `cake serve` never pushes).
 5. **Serve.** `cake serve pr --github-repo o/r --dry-run`, then `--github gh`: one PR per slice, one native GitHub Stack per chain. Run again with `--update` after anything moves.
-6. **Pin.** `cake pin <slice>` says a slice is done planning: its PR is marked ready and `ice --check` holds it still.
+6. **Plate.** `cake plate <slice>` (or `cake pin`, its first name) says a slice is done planning: it is plated, its PR is marked ready and `ice --check` holds it still. `cake unplate` (or `unpin`) frees it.
 7. **Watch GitHub.** `cake fetch` and `cake status` read the PRs, checks and reviews.
 8. **Land.** `cake land --github-repo o/r --github gh --apply` merges the ready run from the bottom (landing.md).
 9. **Sync.** After the author rebases the wip onto the trunk, `cake sync --apply` drops what landed. When every slice has landed, the cake is eaten.
 
 ## The plan file
 
-One file holds the cut. Its default path is `cake/slice/pr.toml` (`--plan`); `cake watch` reads `<dir>/plan.toml`. (An older name for it was "cut file"; the code type is `Cut`.) A small one:
+One file holds the cut. Its default path is `cake/slice/cut.toml` (`--plan`; `cake/slice/pr.toml` when only that exists); `cake watch` reads `<dir>/plan.toml`. (An older name for it was "cut file"; the code type is `Cut`.) A small one:
 
 ```toml
 [meta]
@@ -197,7 +197,7 @@ A slice is fresh until it is `stale_after` old, then stale: the default is 7 day
 
 ## Naming
 
-See naming.md: `cake pin <slice>` / `unpin` (planning → pinned: PR ready, held still by `ice --check`); every body opens with a glance `outcome · phase` and the why in one sentence. Slice ids are stable (`Cake-Slice` trailer); a slice `outcome` is the PR title; `[meta] branch` names new branches; an open PR keeps its head.
+See naming.md: `cake plate <slice>` / `unplate` (or `pin` / `unpin`; planning → plated: PR ready, held still by `ice --check`); every body opens with a glance `outcome · phase` and the why in one sentence. Slice ids are stable (`Cake-Slice` trailer); a slice `outcome` is the PR title; `[meta] branch` names new branches; an open PR keeps its head.
 
 ## GitHub wire types are generated
 

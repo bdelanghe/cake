@@ -1,0 +1,152 @@
+# The cake makers: a rotating cast of the stack's mascots, each in a baker's hat.
+#
+# Every drawing is original (crates/cake/src/mascots.rs draws them) and only nods to its
+# mascot; no logo is copied. `licence` records what the mascot's own artwork allows and why
+# the nod is fine. A cake's cast is the members whose `languages` (GitHub's language names) or
+# `markers` (files or file endings in the repo) it has, plus every member with `always = true`.
+# The cake's name picks one of them, so one cake keeps one baker.
+#
+# Each member's words are data: `name` is shown, `alt` is what a screen reader hears for the
+# drawing, and the callout reads "<name> is <step's doing> <cake>", e.g. "Ferris is icing
+# lemon-drizzle".
+
+# how a callout is put together from a member's name, the step's doing and the cake
+callout = "{name} is {doing} {cake}"
+
+[[member]]
+key = "ferris"
+name = "Ferris"
+alt = "Ferris, a smiling orange crab in a baker's hat, holding up both claws"
+nod = "Rust"
+languages = ["Rust"]
+markers = ["Cargo.toml", ".rs"]
+licence = "Ferris is CC0 (public domain dedication, rustacean.net); drawn fresh here"
+
+[[member]]
+key = "flake"
+name = "Flake"
+alt = "Flake, a sky-blue snowflake with a happy face in a baker's hat"
+nod = "Nix"
+languages = ["Nix"]
+markers = ["flake.nix", ".nix"]
+licence = "the Nix snowflake logo is CC BY 4.0 (NixOS/nixos-artwork); this is an original snowflake character, not the lambda logo"
+
+[[member]]
+key = "sprout"
+name = "Sprout"
+alt = "Sprout, a little green seedling with two leaves and a happy face in a baker's hat"
+nod = "tree-sitter"
+languages = ["Tree-sitter Query"]
+markers = ["grammar.js", "tree-sitter.json", ".scm"]
+licence = "tree-sitter has no mascot; a seedling is a generic, original drawing"
+
+[[member]]
+key = "ellie"
+name = "Ellie"
+alt = "Ellie, a lavender elephant with a curled trunk in a baker's hat"
+nod = "Postgres"
+languages = ["PLpgSQL", "SQL"]
+markers = [".sql"]
+licence = "Postgres's Slonik is a registered trademark that may not be altered; Ellie is an original elephant, not Slonik, and is never shown as the Postgres logo"
+
+[[member]]
+key = "gopher"
+name = "Pip"
+alt = "Pip, a round teal gopher with big front teeth in a baker's hat"
+nod = "Go"
+languages = ["Go"]
+markers = ["go.mod", ".go"]
+licence = "the Go gopher by Renée French is CC BY 4.0; Pip is an original gopher, not a copy of it"
+
+[[member]]
+key = "jay"
+name = "Jay"
+alt = "Jay, a round blue jay bird with a white face and a crest in a baker's hat"
+nod = "jj"
+markers = [".jj"]
+licence = "jj has no mascot; its logo by J. Jennings is CC BY 4.0 (github.com/jj-vcs/jj, docs/images/LICENSE). Jay is an original bird, a pun on the name, not the logo"
+
+[[member]]
+key = "forky"
+name = "Forky"
+alt = "Forky, a lilac pull-request creature with a fork on its tummy, waving a whisk, in a baker's hat"
+nod = "gh"
+markers = [".github"]
+licence = "not an Octocat: GitHub's mascots need its brand team's approval (brand.github.com) and no open community one was found, so Forky is an original pull-request creature"
+
+[[member]]
+key = "crate"
+name = "Crate"
+alt = "Crate, a smiling wooden crate in a baker's hat"
+nod = "cargo"
+markers = ["Cargo.lock"]
+licence = "cargo has no mascot; Crate is an original wooden box"
+
+[[member]]
+key = "hop"
+name = "Hop"
+alt = "Hop, a cream bunny with floppy ears in a baker's hat"
+nod = "bun"
+languages = []
+markers = ["bun.lock", "bun.lockb", "bunfig.toml"]
+licence = "Bun's press kit asks that no one put a hat on its bun without asking (bun.com/press-kit), so Hop is an original bunny, the other kind of bun"
+
+[[member]]
+key = "lens"
+name = "Lens"
+alt = "Lens, a teal magnifying glass with a happy face in a baker's hat"
+nod = "semgrep"
+markers = [".semgrep.yml", ".semgrep"]
+licence = "semgrep has no mascot; Lens is an original magnifying glass"
+
+[[member]]
+key = "twig"
+name = "Twig"
+alt = "Twig, a branching pink git branch with a commit dot face in a baker's hat"
+nod = "git"
+always = true
+licence = "the git logo by Jason Long is CC BY 3.0; Twig is an original branch drawing, not the logo"
+
+[[member]]
+key = "mochi"
+name = "Mochi"
+alt = "Mochi, a cream cat with pink ears and whiskers in a baker's hat"
+nod = "the shop's cat bakers"
+always = true
+licence = "an original cat; cake's own"
+
+[[member]]
+key = "biscuit"
+name = "Biscuit"
+alt = "Biscuit, an orange tabby cat with stripes and whiskers in a baker's hat"
+nod = "the shop's cat bakers"
+always = true
+licence = "an original cat; cake's own"
+
+# Bakehouse head bakers: one per owner, shown on its storefront above the rotating cast. A head
+# baker is never drawn from the stack. Which owner each one heads is the operator's setting
+# (`CAKE_HEAD_BAKERS="owner=claxbot,other=bobbit"`), so no owner's name is in this file.
+
+[[member]]
+key = "claxbot"
+name = "ClaxBot"
+alt = "ClaxBot, a neon robot with glowing eyes and a shield on its chest, holding a whisk, in a baker's hat"
+nod = "a bakehouse's head baker"
+head = true
+licence = "an original robot; cake's own"
+
+[[member]]
+key = "bobbit"
+name = "Bobbit"
+alt = "Bobbit, a bunny alien baker with long ears, glowing antenna tips and a whisk, in a tiny baker's hat"
+nod = "a bakehouse's head baker"
+head = true
+licence = "an original bunny alien; cake's own"
+
+[[member]]
+key = "boxie"
+name = "Boxie"
+alt = "Boxie, a friendly pink box holding a little cake inside its edges, in a baker's hat"
+nod = "a bakehouse's head baker"
+head = true
+licence = "an original box character; cake's own"
