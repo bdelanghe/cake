@@ -74,8 +74,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   crumbs  explain why a cake is not iced: the hunks no slice claims
   crumbs --propose   the draft slices those hunks would be, one per intent record (its slice:<id> tag), as text to add to the plan's end; writes and sends nothing
   fridge  list the hunks held back in the fridge with the plan's reason
-  list    every hunk with its id
-  list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, ignores the plan
+  list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
+  list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
   plan    draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
@@ -318,19 +318,21 @@ fn why_sentence(prose: &str) -> Option<String> {
 /// The approval `id`, refused when it is in the void list (`CAKE_VOID_APPROVALS`, default
 /// `~/.lobby/ops/cake-home/VOID_APPROVALS`: one id prefix per line, `#` comments) before and after
 /// it resolves: an approval given by mistake or superseded lands nothing, though its signature verifies.
+/// A list that cannot be read refuses every approval (`accept::void_list`).
 fn approval(
     chitin: &str,
     state: &std::path::Path,
     id: &str,
     signers: &[&str],
 ) -> Result<accept::Approval> {
-    let path = std::env::var("CAKE_VOID_APPROVALS").unwrap_or_else(|_| {
+    let named = std::env::var("CAKE_VOID_APPROVALS").ok();
+    let path = named.clone().unwrap_or_else(|| {
         format!(
             "{}/.lobby/ops/cake-home/VOID_APPROVALS",
             std::env::var("HOME").unwrap_or_default()
         )
     });
-    let void = std::fs::read_to_string(&path).unwrap_or_default();
+    let void = accept::void_list(&path, named.is_some())?;
     accept::not_void(&void, &path, id)?;
     let ap = accept::approval(chitin, state, id, signers)?;
     accept::not_void(&void, &path, &ap.msg_id)?;
@@ -713,9 +715,16 @@ fn main() -> Result<()> {
             // --query Q: the hunk query language (jj-verbs, hunks/query.rs) over base..wip, read-only.
             // The ids are jj-verbs' (`lines_id`, stable across rebases), not the `path#id` of the
             // plan's selectors: nothing in the plan, ice or the lock reads this path yet.
+            // the base show, move and ice diff against: --base, else the plan's [meta] base, else
+            // main; with no plan file, --base or main
+            let base = if std::path::Path::new(&plan).exists() {
+                base_of(&load()?)
+            } else {
+                arg(&args, "--base", "main")
+            };
             let q = arg(&args, "--query", "");
             if !q.is_empty() {
-                let base = tree::rev(&repo, &arg(&args, "--base", "main"))?;
+                let base = tree::rev(&repo, &base)?;
                 let wip = tree::rev(&repo, &wip)?;
                 let query = jj_verbs::hunks::query::Query::parse(&q)?;
                 let found = jj_verbs::Jj::open(&repo)?.list(&base, &wip, &query)?;
@@ -741,7 +750,7 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            let hunks: Vec<_> = tree::units(&repo, &arg(&args, "--base", "main"), &wip)?
+            let hunks: Vec<_> = tree::units(&repo, &base, &wip)?
                 .into_iter()
                 .map(|u| {
                     let first = u
@@ -1201,12 +1210,7 @@ fn main() -> Result<()> {
                 bail!("cake land reads GitHub through --github");
             };
             let pins = pins_now(&args)?;
-            let trunk = cut
-                .meta
-                .trunk
-                .clone()
-                .or_else(|| cut.meta.base.clone())
-                .unwrap_or_else(|| "main".into());
+            let trunk = cut.trunk().to_string();
             let get = |path: String| -> Result<serde_json::Value> {
                 let (st, v) = cake_gh::client::send(
                     &url,
@@ -1314,7 +1318,10 @@ fn main() -> Result<()> {
                 &trunk,
                 &|s| pins.get(s).is_some(),
                 &mut |sha| {
-                    let v = get(format!("/repos/{gh_repo}/commits/{sha}/check-runs"))?;
+                    let v = cake_gh::land::check_runs(
+                        &mut |p: &str| get(p.to_string()),
+                        &format!("/repos/{gh_repo}/commits/{sha}/check-runs"),
+                    )?;
                     runs_of.insert(sha.to_string(), cake_gh::land::runs(&v)?);
                     cake_gh::land::Checks::from_github_accepting(&v, accept_check)
                 },
@@ -1398,9 +1405,10 @@ fn main() -> Result<()> {
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("compare {trunk}...{head}: no merge base"))?
                         .to_string();
-                    let evals = get(format!(
-                        "/repos/{gh_repo}/commits/{head}/check-runs?check_name=eval"
-                    ))?;
+                    let evals = cake_gh::land::check_runs(
+                        &mut |p: &str| get(p.to_string()),
+                        &format!("/repos/{gh_repo}/commits/{head}/check-runs?check_name=eval"),
+                    )?;
                     let eval_green_at = evals["check_runs"]
                         .as_array()
                         .into_iter()
@@ -1495,10 +1503,7 @@ fn main() -> Result<()> {
                             .join(".local/state/chitin")
                     });
                 let ru = approval(&chitin, &chitin_state, &ruling_id, &[approvers::BOBBY])?;
-                if !(ru.text.contains("bypass_rules")
-                    && ru.text.contains(&format!("on {gh_repo}"))
-                    && ru.text.contains("required-signed-commits"))
-                {
+                if !accept::ruling_covers(&ru.text, &gh_repo) {
                     bail!(
                         "{} is not the signed-commits ruling for {gh_repo}; its text: {:?}",
                         ru.msg_id,
@@ -1773,7 +1778,15 @@ fn main() -> Result<()> {
             let eaten = landed.len() == cut.slices.len();
             if !landed.is_empty() && rebased && !eaten {
                 // keep every remaining slice's branch: the new numbering must not rename it
-                let first = cake_core::sync::shrink(&text, &landed, &onto, &Default::default())?;
+                // a remote-tracking onto (`origin/main`): PRs on it go into the branch
+                let branch = remote_branch(&repo, &onto);
+                let first = cake_core::sync::shrink(
+                    &text,
+                    &landed,
+                    &onto,
+                    branch.as_deref(),
+                    &Default::default(),
+                )?;
                 let after = Cut::parse(&first)?;
                 let heads = cut
                     .slices
@@ -1782,7 +1795,13 @@ fn main() -> Result<()> {
                     .map(|s| (s.id.clone(), cake_gh::head_of(&cut, &s.id)))
                     .filter(|(id, h)| cake_gh::head_of(&after, id) != *h)
                     .collect();
-                new_plan = Some(cake_core::sync::shrink(&text, &landed, &onto, &heads)?);
+                new_plan = Some(cake_core::sync::shrink(
+                    &text,
+                    &landed,
+                    &onto,
+                    branch.as_deref(),
+                    &heads,
+                )?);
             }
             let apply = args.iter().any(|a| a == "--apply");
             let mut written = false;
@@ -2102,19 +2121,27 @@ fn main() -> Result<()> {
             if url == "gh" {
                 let mut signed = vec![];
                 for h in served_heads.clone() {
-                    let (st, v) = cake_gh::client::send(
-                        &url,
-                        &cake_gh::Request {
-                            method: "GET".into(),
-                            path: format!("/repos/{gh_repo}/rules/branches/{h}"),
-                            body: serde_json::Value::Null,
-                            slice: None,
+                    // every page: a required_signatures rule past the first 30 still counts
+                    let rules = cake_gh::read::get_all(
+                        &mut |p: &str| {
+                            let (st, v) = cake_gh::client::send(
+                                &url,
+                                &cake_gh::Request {
+                                    method: "GET".into(),
+                                    path: p.to_string(),
+                                    body: serde_json::Value::Null,
+                                    slice: None,
+                                },
+                            )?;
+                            if st != 200 {
+                                bail!("GET rules for {h} -> {st}: {v}");
+                            }
+                            Ok(v)
                         },
+                        &format!("/repos/{gh_repo}/rules/branches/{h}"),
+                        None,
                     )?;
-                    if st != 200 {
-                        bail!("GET rules for {h} -> {st}: {v}");
-                    }
-                    for r in cake_gh::signature_rules(&v)? {
+                    for r in cake_gh::signature_rules(&serde_json::Value::Array(rules))? {
                         signed.push(format!("{h}: {r} requires signed commits"));
                     }
                 }

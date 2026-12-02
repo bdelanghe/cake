@@ -101,6 +101,38 @@ fn a_diff_is_split_into_hunks_with_ids() {
     assert!(parse("").is_empty());
 }
 
+/// The units (paths, ids, hunks, order) are the same whatever the user's diff config says: a
+/// laptop with diff.noprefix or diff.orderFile and CI cut the same cake.
+#[test]
+fn units_do_not_depend_on_the_users_diff_config() {
+    let d = repo();
+    let p = d.path();
+    // a rename too, so rename detection shows
+    git(p, &["mv", "a.txt", "moved.txt"]);
+    git(p, &["commit", "-qm", "rename"]);
+    let key = |us: Vec<cake_core::diff::Unit>| -> Vec<(String, String, String, bool)> {
+        us.into_iter()
+            .map(|u| (u.path, u.id, u.body, u.whole_file))
+            .collect()
+    };
+    let plain = key(units(p, "main", "wip").unwrap());
+    assert!(plain.iter().all(|(path, ..)| !path.is_empty()), "{plain:?}");
+    std::fs::write(p.join(".order"), "shared.txt\nnew.txt\n").unwrap();
+    for (k, v) in [
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.algorithm", "patience"),
+        ("diff.renames", "false"),
+        ("diff.orderFile", ".order"),
+        ("diff.indentHeuristic", "false"),
+        ("diff.interHunkContext", "10"),
+        ("diff.relative", "true"),
+    ] {
+        git(p, &["config", k, v]);
+    }
+    assert_eq!(key(units(p, "main", "wip").unwrap()), plain);
+}
+
 #[test]
 fn globs() {
     assert!(glob("crates/*/src/lib.rs", "crates/x/src/lib.rs"));
@@ -1714,6 +1746,24 @@ fn toss_refuses_an_unknown_slice_and_a_slice_others_are_based_on_and_never_the_f
     assert_eq!(v["hunks"].as_array().unwrap().len(), 1);
 }
 
+#[test]
+fn toss_refuses_a_slice_the_next_one_stands_on_without_naming_it() {
+    // pr/2 has no `base`: it stands on pr/1 (the slice before it), as if it said base = 'pr/1'
+    let d = repo();
+    std::fs::write(d.path().join("plan.toml"), TOSS_PLAN).unwrap();
+    let (ok, err, _) = cake_at(d.path(), &["toss", "pr/1", "--apply"], 1);
+    assert!(
+        !ok && err.contains("pr/2") && err.contains("based on"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("plan.toml")).unwrap(),
+        TOSS_PLAN,
+        "refused: unchanged"
+    );
+    assert!(!d.path().join("cake.oplog").exists());
+}
+
 fn pop_repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
@@ -1974,6 +2024,39 @@ fn list_query_picks_hunks_with_the_hunk_query_language() {
         .unwrap();
     assert!(o.status.success());
     assert!(String::from_utf8_lossy(&o.stdout).contains("a.txt#"));
+}
+
+/// `cake list` diffs against the plan's `[meta] base`, as show, move and ice do, so its hunk ids
+/// are the plan's; `--base` still wins.
+#[test]
+fn list_diffs_against_the_plans_base() {
+    let d = repo();
+    let p = d.path();
+    // mid: main plus new.txt, so against mid the wip has no new.txt hunk
+    git(p, &["checkout", "-q", "-b", "mid", "main"]);
+    std::fs::write(p.join("new.txt"), "n\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "mid"]);
+    git(p, &["checkout", "-q", "wip"]);
+    std::fs::write(
+        p.join("plan.toml"),
+        "[meta]\nbase = \"mid\"\n\n[fridge]\ntake = []\n",
+    )
+    .unwrap();
+    let paths = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (ok, v) = cake_json(p, &["list"]);
+    assert!(ok, "{v}");
+    assert!(!paths(&v).contains(&"new.txt".to_string()), "{v}");
+    assert!(paths(&v).contains(&"a.txt".to_string()), "{v}");
+    let (ok, v) = cake_json(p, &["list", "--base", "main"]);
+    assert!(ok, "{v}");
+    assert!(paths(&v).contains(&"new.txt".to_string()), "{v}");
 }
 
 /// `cake serve pr` sends a branch GitHub has as the PR base (never `origin/main`), and refuses a

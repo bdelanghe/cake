@@ -189,7 +189,10 @@ pub fn conflict_markers(repo: &Path, from: &str, to: &str) -> Result<Vec<String>
     Ok(hits)
 }
 
-/// The units of `base..wip`.
+/// The units of `base..wip`. Every diff setting that shapes them is pinned to git's default, so
+/// the user's config (diff.noprefix, diff.mnemonicPrefix, diff.algorithm, diff.renames,
+/// diff.orderFile, diff.indentHeuristic, diff.interHunkContext, diff.relative) cannot change their
+/// paths, ids, hunks or order: a laptop and CI cut the same cake.
 pub fn units(repo: &Path, base: &str, wip: &str) -> Result<Vec<Unit>> {
     let d = git(
         repo,
@@ -199,6 +202,14 @@ pub fn units(repo: &Path, base: &str, wip: &str) -> Result<Vec<Unit>> {
             "--no-color",
             "--no-ext-diff",
             "--binary",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--diff-algorithm=myers",
+            "--find-renames",
+            "--indent-heuristic",
+            "--inter-hunk-context=0",
+            "--no-relative",
+            "-O/dev/null",
             base,
             wip,
         ],

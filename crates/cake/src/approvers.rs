@@ -251,12 +251,29 @@ fn only_removes(base: &str, head: &str) -> bool {
     head.lines().map(norm).all(|h| b.any(|x| x == h))
 }
 
-/// The owner of a github repo named by a flake url or a pin's `repo` url.
+/// The owner of a github repo named by a flake url or a pin's `repo` url: `github:o/r`,
+/// `scheme://[user@]github.com/o/r` or scp-like `[user@]github.com:o/r`. The host must be
+/// github.com; "github.com/" elsewhere in a url (a path, a query, another host's name) is not.
 fn url_owner(u: &str) -> Option<String> {
-    let rest = u
-        .strip_prefix("github:")
-        .or_else(|| u.split("github.com/").nth(1))
-        .or_else(|| u.split("github.com:").nth(1))?;
+    let rest = match u.strip_prefix("github:") {
+        Some(r) => r,
+        None => {
+            let (host, path) = match u.split_once("://") {
+                Some((_, r)) => r.split_once('/')?,
+                None => u.split_once(':')?,
+            };
+            // `?`, `#` or `\` before the first `/` ends the authority for a real URL parser
+            // (`https://evil.example?@github.com/...` is host evil.example), so refuse it
+            if host.contains(['?', '#', '\\']) {
+                return None;
+            }
+            let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+            if host != "github.com" {
+                return None;
+            }
+            path
+        }
+    };
     let o = rest.split('/').next()?;
     (!o.is_empty() && rest.contains('/')).then(|| o.to_string())
 }
@@ -992,5 +1009,36 @@ mod tests {
         assert_eq!(unix("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(unix("2026-11-10T02:05:00Z"), Some(1_794_276_300));
         assert_eq!(unix("nope"), None);
+    }
+
+    #[test]
+    fn url_owner_reads_only_a_github_host() {
+        for (u, want) in [
+            ("github:empathic/clax", Some("empathic")),
+            ("https://github.com/empathic/clax", Some("empathic")),
+            ("git+https://github.com/empathic/clax?ref=main", Some("empathic")),
+            ("git+ssh://git@github.com/empathic/clax", Some("empathic")),
+            ("git@github.com:empathic/clax", Some("empathic")),
+            // another host naming github.com in its path, query or name is not github
+            ("https://evil.example/github.com/empathic/clax", None),
+            ("https://evil.example/x?u=github.com/empathic/clax", None),
+            ("https://github.com.evil.example/empathic/clax", None),
+            ("https://notgithub.com/empathic/clax", None),
+            ("git@evil.example:github.com:empathic/clax", None),
+            // the authority ends at `?` or `#`: userinfo after it is not a host
+            ("https://evil.example?@github.com/empathic/clax", None),
+            ("https://evil.example#@github.com/empathic/clax", None),
+            ("https://github.com/empathic", None),
+        ] {
+            assert_eq!(url_owner(u).as_deref(), want, "{u}");
+        }
+    }
+
+    #[test]
+    fn a_pin_on_another_host_is_not_our_own_pin() {
+        let p = pol(&[BG]);
+        let b = r#"{"repo": "https://evil.example/github.com/empathic/clax", "ref": "wip/bdelanghe", "rev": "aaa"}"#;
+        let h = r#"{"repo": "https://evil.example/github.com/empathic/clax", "ref": "wip/bdelanghe", "rev": "bbb"}"#;
+        assert!(!may(&p, &m("pins/empathic/clax.json", b, h), CLK, BG));
     }
 }
