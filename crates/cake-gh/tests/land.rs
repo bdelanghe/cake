@@ -264,6 +264,58 @@ fn an_accepted_failure_lands_past_exactly_that_check_with_the_rules_bypassed() {
     assert!(l.request.is_none());
 }
 
+/// A required check that has not started is not among a head's check runs, so the runs alone
+/// read green. Held to what the trunk requires, the head waits (issue #70).
+#[test]
+fn a_required_check_with_no_run_holds_a_head_that_reads_green() {
+    let c = chain(&["a"]);
+    let mut f = Fake::default();
+    f.run(&plan_pr(&c, "o/r").unwrap()).unwrap();
+    f.set_required("main", &["test", "Claude Approvals"]);
+    let prs = open(&mut f);
+    let sha = prs[0].head_sha.clone();
+    let ws = wants(&c).unwrap();
+    let (_, rules) = f
+        .handle("GET", "/repos/o/r/rules/branches/main", Value::Null)
+        .unwrap();
+    let required = cake_gh::read::required_checks(&rules);
+    assert_eq!(required, ["Claude Approvals", "test"]);
+    let mut held = |f: &mut Fake, sha: &str| {
+        let (_, v) = f
+            .handle(
+                "GET",
+                &format!("/repos/o/r/commits/{sha}/check-runs"),
+                Value::Null,
+            )
+            .unwrap();
+        Checks::from_github(&v)?.requiring(&v, &required)
+    };
+    f.set_checks(&sha, &[("test", "completed", Some("success"))]);
+    assert_eq!(checks(&mut f, &sha).unwrap(), Checks::Green, "the runs alone");
+    assert_eq!(
+        held(&mut f, &sha).unwrap(),
+        Checks::Missing(vec!["Claude Approvals".into()])
+    );
+    let l = plan_land(&ws, "o/r", &prs, "main", &|_| true, &mut |s| held(&mut f, s)).unwrap();
+    assert_eq!(
+        l.steps[0].why,
+        "a required check has not reported on its head: Claude Approvals"
+    );
+    assert!(l.request.is_none());
+    // once it reports, the head is what its runs say
+    f.set_checks(
+        &sha,
+        &[
+            ("test", "completed", Some("success")),
+            ("Claude Approvals", "completed", Some("success")),
+        ],
+    );
+    assert_eq!(held(&mut f, &sha).unwrap(), Checks::Green);
+    // a head that is not landable anyway keeps its own reason
+    f.set_checks(&sha, &[("test", "completed", Some("failure"))]);
+    assert!(matches!(held(&mut f, &sha).unwrap(), Checks::Failed(_)));
+}
+
 #[test]
 fn only_the_latest_run_of_each_check_counts() {
     // recorded: bdelanghe/cake #35's head had a `test` run cancelled by the newer run of the same
