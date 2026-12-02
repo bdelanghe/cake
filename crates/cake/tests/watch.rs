@@ -140,10 +140,14 @@ fn a_moved_wip_is_baked_pushed_and_served_once() {
         &["for-each-ref", "--format=%(refname)", "refs/heads/stack"],
     );
     assert_eq!(pushed, "refs/heads/stack/1-one\nrefs/heads/stack/2-two");
-    // the top slice branch is the wip's tree
+    // the top slice branch is the wip's tree without the records, which are never served: the same
+    // mode and blob for every other path, and no `.qual` at all
+    let listed = git(&w.origin, &["ls-tree", "-r", "wip/x"]);
+    let served: Vec<&str> = listed.lines().filter(|l| !l.ends_with("\t.qual")).collect();
+    assert_eq!(served.len() + 1, listed.lines().count(), "{listed}");
     assert_eq!(
-        git(&w.origin, &["rev-parse", "stack/2-two^{tree}"]),
-        git(&w.origin, &["rev-parse", "wip/x^{tree}"])
+        git(&w.origin, &["ls-tree", "-r", "stack/2-two"]),
+        served.join("\n")
     );
     assert_eq!(
         calls(&w).matches("-X POST repos/o/r/pulls").count(),
