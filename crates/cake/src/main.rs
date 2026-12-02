@@ -9,6 +9,7 @@ mod mascots;
 mod parts;
 mod signed;
 mod ui;
+mod release;
 mod watch;
 
 use std::path::PathBuf;
@@ -69,6 +70,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   fridge  list the hunks held back in the fridge with the plan's reason
+  release-gate --github-repo o/r --sha COMMIT --check NAME... [--on main] [--github gh]   is this exact commit proven for a release? it is on the branch, and the latest GitHub Actions run of every named check on it succeeded: pending, skipped, cancelled or absent is refused; reads only
   list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
   plan    draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written
@@ -1123,6 +1125,30 @@ fn main() -> Result<()> {
             ));
             println!("listening on http://{}", l.local_addr()?);
             ui.serve(l)?;
+        }
+        Some("release-gate") => {
+            // is one exact commit proven for a release (release.rs)? reads only
+            let url = arg(&args, "--github", "gh");
+            let sha = arg(&args, "--sha", "");
+            let need: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--check")
+                .map(|w| w[1].clone())
+                .collect();
+            let why = release::unproven(
+                &mut |p: &str| gh_get(&url, p),
+                &arg(&args, "--github-repo", ""),
+                &sha,
+                &arg(&args, "--on", "main"),
+                &need,
+            )?;
+            for x in &why {
+                eprintln!("{x}");
+            }
+            if !why.is_empty() {
+                bail!("{sha} is not proven: {} problem(s); no release from it", why.len());
+            }
+            println!("{sha} is proven: {}", need.join(", "));
         }
         Some("deps") => {
             // what each slice needs from a later owner, and the move that fixes it
