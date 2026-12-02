@@ -191,12 +191,18 @@ fn on_fakehub_a_reordered_cake_retargets_and_remakes_its_stack() {
     assert_eq!(
         sent,
         [
+            ("POST", "/repos/o/r/stacks/4/unstack"),
             ("PATCH", "/repos/o/r/pulls/3"),
             ("PATCH", "/repos/o/r/pulls/2"),
-            ("POST", "/repos/o/r/stacks/4/unstack"),
             ("POST", "/repos/o/r/stacks"),
         ]
     );
+    // the order matters: GitHub refuses a base change while the pull request is in a stack
+    let (st, reply) = f
+        .handle("PATCH", "/repos/o/r/pulls/3", serde_json::json!({"base": "cake/a"}))
+        .unwrap();
+    assert_eq!(st, 422, "{reply}");
+    assert!(reply["message"].as_str().unwrap().contains("part of a stack"));
     f.run(&u.requests).unwrap();
     assert_eq!(f.stacks().len(), 1);
     assert_eq!(f.stacks()[0].pull_requests, [1, 3, 2]);
