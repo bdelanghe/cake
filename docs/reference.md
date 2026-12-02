@@ -29,7 +29,7 @@ stale_after = "14d"             # default 7d; a slice may set its own
 [[slice]]                       # slices apply in order
 id = "pr/core"                  # stable name (Cake-Slice trailer); never renamed
 title = "feat(core): hunk ids"  # conventional subject
-outcome = "Hunks get stable ids"  # PR title becomes "<n>/<m> <outcome>" (at most title_words words)
+outcome = "Hunks get stable ids"  # the PR title (at most title_words words)
 take = ["crates/core/**"]       # what this slice owns: path globs, or path#id for one hunk
 proves = ["ids survive a rebase → tests/ids.rs"]
 prose = "## Why\nIds must not move.\n"   # the baked commit's body, and the PR's prose
@@ -59,6 +59,7 @@ Every key:
 | | `head_prefix` | branch name prefix (default `cake/`) |
 | | `branch` | branch name template: `{n}` place, `{id}`, `{slug}` (first three words of `outcome`) |
 | | `title_words` | most words in an `outcome` (default 6; `ice` fails a longer one) |
+| `[meta.site]` | `repo`, `url`, `text`, `live` | a site to link in the PR bodies of that one `repo`; no link unless `live = true` |
 | `[[slice]]` | `id`, `title` | required |
 | | `take` | what it owns: path globs, `path#id` for one hunk |
 | | `base` | the earlier slice it stands on, or the trunk; absent = the previous slice |
@@ -113,8 +114,8 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 
 One account (`derived_wants` in `crates/cake/src/main.rs`, over `cake_gh::wants`, which only holds the plan's defaults): `serve pr` **derives** both and ignores the plan's `body`.
 - **Prose.** If the slice has `prose`, that is the prose (it is also the body of the commit `bake` makes). Otherwise: the commits in `base..wip` that change only the slice's files (outside the fridge; `wip:` and `HOLD` commits are private and never prose). A squashed wip has no per-slice commit, and the body says so.
-- **Title.** The lead commit's subject, else the plan's `title`. With an `outcome` the title is `<n>/<m> <outcome>` and the subject moves to the first line of the body.
-- **Body.** It opens with a glance, `> **n/m · outcome · phase**` and the first sentence of `## Why` (phase: planning = draft, pinned, ready), then the stack position and base, the files with their sizes, the `#[test]` functions the slice adds, and the slice's `proves`. See naming.md.
+- **Title.** The lead commit's subject, else the plan's `title`. With an `outcome` the title is the `outcome` (no counter: GitHub's stack numbers the PRs) and the subject moves to the first line of the body.
+- **Body.** It opens with a glance, `> **outcome · phase**` and the first sentence of `## Why` (phase: planning = draft, pinned, ready), then the base, the files with their sizes, the `#[test]` functions the slice adds, and the slice's `proves`. See naming.md.
 
 **Gap (not yet true: "the plan is the only owner").** The plan owns title and prose only where it sets `outcome` and `prose`. Without them, `serve pr` reads commit messages from `base..wip` (`crates/cake-core/src/derive.rs`, `rev-list base..wip` then `git log -1` per commit), which assumes a multi-commit wip; with a one-commit wip that touches several slices no commit "changes only this slice's files", so the body says there is no prose. Making the plan the sole owner (no commit reads) is a code change for its own PR.
 
@@ -197,7 +198,7 @@ A slice is fresh until it is `stale_after` old, then stale: the default is 7 day
 
 ## Naming
 
-See naming.md: `cake plate <slice>` / `unplate` (or `pin` / `unpin`; planning → plated: PR ready, held still by `ice --check`); every body opens with a glance `n/m · outcome · phase` and the why in one sentence. Slice ids are stable (`Cake-Slice` trailer); a slice `outcome` makes the PR title `<n>/<m> <outcome>`; `[meta] branch` names new branches; an open PR keeps its head.
+See naming.md: `cake plate <slice>` / `unplate` (or `pin` / `unpin`; planning → plated: PR ready, held still by `ice --check`); every body opens with a glance `outcome · phase` and the why in one sentence. Slice ids are stable (`Cake-Slice` trailer); a slice `outcome` is the PR title; `[meta] branch` names new branches; an open PR keeps its head.
 
 ## GitHub wire types are generated
 

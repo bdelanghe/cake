@@ -84,11 +84,6 @@ pub fn slug(text: &str) -> String {
         .join("-")
 }
 
-/// The title people read: `<n>/<m> <outcome>` when the slice has an outcome.
-pub fn reader_title(n: usize, m: usize, outcome: &str) -> String {
-    format!("{n}/{m} {}", outcome.trim())
-}
-
 /// The PR one slice wants. The plan holds all of it; GitHub is its projection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Want {
@@ -301,7 +296,12 @@ fn state_requests(
             }),
         ));
     }
-    if let Some(want) = &w.assignees {
+    // a draft needs nobody yet: the people its slice names are asked when it is ready, and the people
+    // already asked stay. Only an empty list, which says remove them, acts on a draft.
+    fn named(people: &Option<Vec<String>>, draft: bool) -> Option<&Vec<String>> {
+        people.as_ref().filter(|l| !draft || l.is_empty())
+    }
+    if let Some(want) = named(&w.assignees, w.draft) {
         let (want, got) = (sorted(want), sorted(&p.assignees));
         if want != got {
             differ("assignees", json!(got), json!(want));
@@ -323,7 +323,7 @@ fn state_requests(
             }
         }
     }
-    if let Some(want) = &w.reviewers {
+    if let Some(want) = named(&w.reviewers, w.draft) {
         let (want, got) = (sorted(want), sorted(&p.reviewers));
         if want != got {
             differ("reviewers", json!(got), json!(want));

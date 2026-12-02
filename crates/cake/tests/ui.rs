@@ -694,7 +694,8 @@ fn a_slice_page_shows_its_hunks_and_its_derived_pr_body() {
     assert!(b.contains("a.txt#"), "hunks: {b}");
     assert!(!b.contains("b.txt#"), "only its own hunks");
     assert!(b.contains("<h2>Pull request text</h2>"));
-    assert!(b.contains("1/2 Adds A"), "the derived title: {b}");
+    assert!(b.contains("Adds A"), "the derived title: {b}");
+    assert!(!b.contains("1/2 Adds A"), "no counter: {b}");
     assert!(b.contains("Planned, not served, pinned."), "{b}");
     assert!(b.contains("<a href=\"/t/0\">Back to the r cake</a>"), "{b}");
 }
@@ -834,7 +835,8 @@ fn a_page_is_cached_until_its_plan_changes() {
         PLAN.replace("outcome='Adds A'", "outcome='Adds Alpha'"),
     )
     .unwrap();
-    assert!(get(&s, "/t/0/s/one").contains("1/2 Adds Alpha"));
+    let b = get(&s, "/t/0/s/one");
+    assert!(b.contains("Adds Alpha") && !b.contains("1/2 Adds A"), "{b}");
 }
 
 #[test]
