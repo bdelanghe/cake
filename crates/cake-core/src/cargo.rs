@@ -24,21 +24,27 @@ pub struct Derived {
     pub lock_pruned: bool,
 }
 
+/// How many of a failed command's stderr lines a refusal quotes (the last ones).
+const GATE_STDERR_LINES: usize = 40;
+
 fn run(dir: &Path, cmd: &mut Command, what: &str) -> Result<String> {
     let o = cmd
         .current_dir(dir)
         .output()
         .with_context(|| format!("run {what}"))?;
     if !o.status.success() {
-        bail!(
-            "{what}: {}",
-            String::from_utf8_lossy(&o.stderr)
-                .trim()
-                .lines()
-                .take(8)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
+        // The LAST lines: a gate that runs a test script prints its FAIL lines and
+        // the reason at the end, so the head of its output only says what passed.
+        let err = String::from_utf8_lossy(&o.stderr);
+        let lines: Vec<&str> = err.trim().lines().collect();
+        let n = lines.len();
+        let shown = &lines[n.saturating_sub(GATE_STDERR_LINES)..];
+        let cut = if n > shown.len() {
+            format!("… ({} earlier lines not shown)\n", n - shown.len())
+        } else {
+            String::new()
+        };
+        bail!("{what}: {cut}{}", shown.join("\n"));
     }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
