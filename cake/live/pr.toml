@@ -204,6 +204,19 @@ take = [
   "crates/cake/tests/ui.rs~fn the_fridge_page_says",
 ]
 
+# hunks the plan does not claim after the wip moves, as draft slices to add: text only. Appended; derived.
+[[slice]]
+id = "unclaimed-draft"
+base = "main"
+title = "cake crumbs --propose: unclaimed hunks as draft slices, one per intent record; writes and sends nothing"
+take = [
+  "crates/cake-core/src/unclaimed.rs",
+  "crates/cake-core/src/lib.rs~pub mod unclaimed",
+  "crates/cake/src/main.rs~crumbs --propose",
+  "crates/cake/src/main.rs~unclaimed::propose",
+  "crates/cake/tests/cake.rs~fn crumbs_propose",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"

@@ -63,6 +63,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
+  crumbs --propose   the draft slices those hunks would be, one per intent record (its slice:<id> tag), as text to add to the plan's end; writes and sends nothing
   fridge  list the hunks held back in the fridge with the plan's reason
   list    every hunk with its id
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, ignores the plan
@@ -608,6 +609,20 @@ fn main() -> Result<()> {
         Some("crumbs") => {
             let cut = load()?;
             let us = tree::units(&repo, &base_of(&cut), &wip)?;
+            if args.iter().any(|a| a == "--propose") {
+                // plan text only: the plan is not written and nothing is served
+                let records = cake_core::qual::read(&repo, &wip)?;
+                let p = cake_core::unclaimed::propose(&cut, &us, &records);
+                if as_json {
+                    show(json!(p));
+                } else {
+                    print!("{}", p.plan);
+                    for l in &p.left {
+                        eprintln!("left unclaimed: {l}");
+                    }
+                }
+                return Ok(());
+            }
             let probs = resolve(&us, &cut).err().unwrap_or_default();
             let crumbs: Vec<String> = probs
                 .iter()
