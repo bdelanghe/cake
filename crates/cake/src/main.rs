@@ -12,6 +12,7 @@ mod pr_slice;
 mod signed;
 mod signed_plan;
 mod ui;
+mod release;
 mod watch;
 
 use std::path::PathBuf;
@@ -69,11 +70,12 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
   pr-slice --wip COMMIT --pr-base REF --head REF [--plan PATH] [--base REF]   is a pull request exactly one planned slice, with its intent recorded? the plan (PATH, default cake/live/pr.toml) and the records are read from the pinned wip commit, never from the pull request: an extra or missing hunk, a need of a later slice, no intent record or a wrong one fails; reads only
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
-  bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
+  bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author at the base's date (same wip + plan = same commits, and a slice the wip leaves alone keeps its commit); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   crumbs --propose   the draft slices those hunks would be, one per intent record (its slice:<id> tag), as text to add to the plan's end; writes and sends nothing
   fridge  list the hunks held back in the fridge with the plan's reason
+  release-gate --github-repo o/r --sha COMMIT --check NAME... [--on main] [--github gh]   is this exact commit proven for a release? it is on the branch, and the latest GitHub Actions run of every named check on it succeeded: pending, skipped, cancelled or absent is refused; reads only
   list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
   plan    draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written
@@ -115,6 +117,19 @@ fn arg(args: &[String], flag: &str, default: &str) -> String {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| default.to_string())
+}
+
+/// Refuse `flag` given with nothing after it, or with an empty value (`--expect-plan "$SHA"`
+/// with SHA unset). For a flag that gates or narrows a send, [`arg`]'s default is the open
+/// position: no `--expect-plan` is "no gate", no `--only` is "every slice". A flag that is there
+/// but empty must not read as a flag that is not there.
+fn valued(args: &[String], flag: &str) -> Result<()> {
+    for (i, a) in args.iter().enumerate() {
+        if a == flag && args.get(i + 1).is_none_or(|v| v.is_empty()) {
+            bail!("{flag} is given without a value; nothing was done");
+        }
+    }
+    Ok(())
 }
 
 /// Append one line to a file (the op log is append-only).
@@ -1182,6 +1197,30 @@ fn main() -> Result<()> {
             println!("listening on http://{}", l.local_addr()?);
             ui.serve(l)?;
         }
+        Some("release-gate") => {
+            // is one exact commit proven for a release (release.rs)? reads only
+            let url = arg(&args, "--github", "gh");
+            let sha = arg(&args, "--sha", "");
+            let need: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--check")
+                .map(|w| w[1].clone())
+                .collect();
+            let why = release::unproven(
+                &mut |p: &str| gh_get(&url, p),
+                &arg(&args, "--github-repo", ""),
+                &sha,
+                &arg(&args, "--on", "main"),
+                &need,
+            )?;
+            for x in &why {
+                eprintln!("{x}");
+            }
+            if !why.is_empty() {
+                bail!("{sha} is not proven: {} problem(s); no release from it", why.len());
+            }
+            println!("{sha} is proven: {}", need.join(", "));
+        }
         Some("deps") => {
             // what each slice needs from a later owner, and the move that fixes it
             let cut = load()?;
@@ -1221,6 +1260,9 @@ fn main() -> Result<()> {
                     "usage: cake land --github-repo owner/name --github gh|http://127.0.0.1:PORT [--apply]"
                 );
             }
+            // the gates below are on the repository GitHub will act on, which it names without
+            // regard to case: the owner is read once, here, and compared that way
+            let gh_owner = cake_gh::repo_owner(&gh_repo)?.to_string();
             let ws = cake_gh::wants(&cut)?;
             let Some((open, _)) = github_state(&args, &url, &gh_repo, &heads_of(&cut))? else {
                 bail!("cake land reads GitHub through --github");
@@ -1319,6 +1361,19 @@ fn main() -> Result<()> {
             };
             let accepting = approved.clone().filter(|_| !accept_name.is_empty());
             let accept_check = accepting.as_ref().map(|_| accept::ACCEPTABLE);
+            // the checks the trunk's rules require: one with no run on a head is not in that head's
+            // check runs at all, so it is read here and held against every head (land.rs
+            // `Checks::requiring`). Unreadable rules land nothing.
+            let required = cake_gh::read::required_checks(&serde_json::Value::Array(
+                cake_gh::read::get_all(
+                    &mut |p| get(p.to_string()),
+                    &format!(
+                        "/repos/{gh_repo}/rules/branches/{}",
+                        cake_gh::read::enc(&trunk)
+                    ),
+                    None,
+                )?,
+            ));
             let mut runs_of: std::collections::BTreeMap<String, Vec<cake_gh::land::Run>> =
                 Default::default();
             // --landed SLICE (repeatable): this run already merged it (one PR at a time, below)
@@ -1339,7 +1394,8 @@ fn main() -> Result<()> {
                         &format!("/repos/{gh_repo}/commits/{sha}/check-runs"),
                     )?;
                     runs_of.insert(sha.to_string(), cake_gh::land::runs(&v)?);
-                    cake_gh::land::Checks::from_github_accepting(&v, accept_check)
+                    cake_gh::land::Checks::from_github_accepting(&v, accept_check)?
+                        .requiring(&v, &required)
                 },
                 &landed,
             )?;
@@ -1536,9 +1592,11 @@ fn main() -> Result<()> {
             }
             // empathic/*: cake merges nothing there but on Bobby's signed word naming exactly this
             // merge (`<repo>#<n>` and the head sha it lands), checked like --approval
-            if let (true, Some(req), true) =
-                (apply, &landing.request, gh_repo.starts_with("empathic/"))
-            {
+            if let (true, Some(req), true) = (
+                apply,
+                &landing.request,
+                gh_owner.eq_ignore_ascii_case("empathic"),
+            ) {
                 let id = arg(&args, "--merge-approval", "");
                 let n = req.path.rsplit('/').nth(1).unwrap_or("");
                 let head = req.body["sha"].as_str().unwrap_or("");
@@ -1895,6 +1953,7 @@ fn main() -> Result<()> {
             println!("{slice}: is exactly its slice, with its intent recorded");
         }
         Some("bake") => {
+            valued(&args, "--only")?;
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
@@ -2036,6 +2095,7 @@ fn main() -> Result<()> {
             } else {
                 (cake_gh::plan_pr_with(&ws, &gh_repo)?, vec![])
             };
+            valued(&args, "--only")?;
             // --only <slice> (repeatable): serve just those slices of the whole plan, so their titles
             // and bodies keep their place in it (`1/15 …`); stack requests wait for the rest
             let mut only: Vec<String> = args
@@ -2095,6 +2155,7 @@ fn main() -> Result<()> {
             // --json). --expect-plan <sha> refuses, before anything is read or sent, unless the
             // requests about to be served are byte-for-byte the ones that were approved.
             let plan_sha256 = cake_core::pins::sha256(&serde_json::to_string(&requests)?);
+            valued(&args, "--expect-plan")?;
             let expect = arg(&args, "--expect-plan", "");
             if !expect.is_empty() && expect != plan_sha256 {
                 bail!(

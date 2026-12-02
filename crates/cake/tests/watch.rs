@@ -240,3 +240,20 @@ fn a_plan_on_a_trunk_other_than_main_is_watched_on_that_trunk() {
         calls(&w)
     );
 }
+
+/// GitHub names a repository without regard to case: `Empathic/toolpath` is empathic's too, and
+/// nothing is pushed or sent for it.
+#[test]
+fn empathic_is_never_watched_however_the_owner_is_cased() {
+    for repo in ["Empathic/toolpath", "EMPATHIC/toolpath"] {
+        let w = world();
+        let v = watch(&w, &targets(&w, repo, true));
+        assert_eq!(v[0]["state"], "failed", "{v}");
+        assert!(
+            v[0]["detail"].as_str().unwrap().contains("never watched"),
+            "{v}"
+        );
+        assert!(git(&w.origin, &["for-each-ref", "refs/heads/stack"]).is_empty());
+        assert!(calls(&w).is_empty(), "{}", calls(&w));
+    }
+}

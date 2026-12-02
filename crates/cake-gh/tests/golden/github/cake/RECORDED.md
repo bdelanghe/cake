@@ -19,4 +19,4 @@ head, cancelled and success: what `cake land` must read as green.
 
 Recorded 2026-12-02 (GET):
 
-    gh api repos/bdelanghe/cake/pulls/134               > pulls-134-label.json   (#134, opened by the eat job with the label `cake`, which has no description: labels[].description null, which the description calls a required string)
+    gh api repos/bdelanghe/cake/pulls/134               > pulls-134-label.json   (#134, opened by the eat job with the label `cake`, which has no description: labels[].description null, which the description calls a required string; a machine's name is cut from its body)

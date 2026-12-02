@@ -115,7 +115,7 @@ take = [
 ]
 
 # crane: the Rust dependencies become their own derivation (buildDepsOnly), so a code change rebuilds only the
-# workspace crates; phobos load hit 85 recompiling jj-lib, gix and syn on every change. No outcome or prose: derived.
+# workspace crates; a machine's load hit 85 recompiling jj-lib, gix and syn on every change. No outcome or prose: derived.
 [[slice]]
 id = "nix-crane-deps"
 head = "stack/7-nixcranedeps" # as above
@@ -349,6 +349,88 @@ id = "land-usage"
 base = "main"
 title = "cake land: its usage text says what it sends"
 take = ["crates/cake/src/main.rs~one squash merge-async per PR"]
+
+# a wip commit that left a slice alone still moved its branch: the dates were the wip's. Appended; derived.
+[[slice]]
+id = "stable-bake"
+base = "main"
+title = "cake bake: a slice the wip leaves alone keeps its commit"
+take = [
+  "crates/cake-core/src/bake.rs",
+  "crates/cake-core/tests/bake.rs",
+  "crates/cake/src/main.rs~at the base's date",
+  "docs/reference.md~a later wip that leaves the slice alone",
+]
+
+# nothing refused a release from a commit its own checks had not proven. Not wired into CI yet. Appended; derived.
+[[slice]]
+id = "release-gate"
+base = "main"
+title = "cake release-gate: refuse a release from a commit that is not proven"
+take = [
+  "crates/cake/src/release.rs",
+  "crates/cake/src/main.rs~mod release;",
+  "crates/cake/src/main.rs~release::unproven",
+  "crates/cake/src/main.rs~release-gate --github-repo",
+  "crates/cake/tests/release_gate.rs",
+]
+
+# the repository is public and its source named private hosts. Appended; derived.
+[[slice]]
+id = "no-private-hosts"
+base = "main"
+title = "Private hosts leave the source: Changeling's address is a setting"
+take = [
+  "crates/cake/src/ui.rs~changeling",
+  "crates/cake/src/ui.rs~CHANGELING_GH",
+  "crates/cake/src/ui.rs#5e6be7150318",
+  "crates/cake/src/watch.rs~changeling",
+  "crates/cake/tests/ui.rs~changeling",
+  "crates/cake/tests/no_private_hosts.rs",
+  "design/README.md",
+  "design/storybook/**",
+  "docs/reference.md~a static build to mount",
+  "crates/cake-gh/tests/golden/github/cake/pulls-134-label.json",
+  "crates/cake-gh/tests/golden/github/cake/RECORDED.md",
+]
+
+# replaces #101: a gate on the owner compared the string as given. Appended; derived.
+[[slice]]
+id = "repo-gates-case"
+base = "main"
+title = "land, watch: the repo gates hold however the owner is cased"
+take = [
+  "crates/cake-gh/src/lib.rs~fn repo_owner",
+  "crates/cake/src/approvers.rs",
+  "crates/cake/src/main.rs~gh_owner",
+  "crates/cake/src/watch.rs~repo_owner",
+  "crates/cake/tests/land_gates.rs",
+  "crates/cake/tests/watch.rs~however_the_owner_is_cased",
+]
+
+# replaces #103 (issue #70): a required check that has not reported read as green. Appended; derived.
+[[slice]]
+id = "land-required"
+base = "main"
+title = "land: a required check that has not reported holds the landing"
+take = [
+  "crates/cake-gh/src/land.rs",
+  "crates/cake-gh/tests/land.rs",
+  "crates/cake/src/main.rs~required_checks",
+  "crates/cake/src/main.rs~requiring(&v",
+  "crates/cake/tests/land_required.rs",
+  "docs/landing.md",
+]
+
+# replaces #105: a gate flag with no value read as no gate. Appended; derived.
+[[slice]]
+id = "gate-flag-value"
+base = "main"
+title = "serve pr, bake: a gate flag given without a value refuses"
+take = [
+  "crates/cake/src/main.rs~valued(",
+  "crates/cake/tests/cake.rs~a_gate_flag_given_without_a_value",
+]
 
 [fridge]
 take = []

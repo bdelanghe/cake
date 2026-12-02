@@ -61,7 +61,7 @@ fn start_with(before: impl FnOnce(&Path)) -> Server {
     std::fs::write(
         &t,
         format!(
-            "[[wip]]\nrepo = 'o/r'\nclone = '{}'\nbranch = 'wip/x'\ndir = '{}'\n",
+            "changeling = 'https://changeling.example/'\n[[wip]]\nrepo = 'o/r'\nclone = '{}'\nbranch = 'wip/x'\ndir = '{}'\n",
             work.display(),
             dir.display()
         ),
@@ -535,7 +535,7 @@ fn a_cake_screen_lists_as_many_slices_as_the_budget_leaves_each_drawn_and_a_link
     assert!(c.contains("The wip is 2 commits ahead of main and 3 commits behind it."), "{c}");
     assert!(c.contains("1 open pull request ready for review, 0 still in draft."), "{c}");
     assert!(
-        c.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/alpha/compare/main...wip/x\"><span class=\"vh\">o/alpha wip/x </span>diff in Changeling</a>"),
+        c.contains("<a href=\"https://changeling.example/gh/o/alpha/compare/main...wip/x\"><span class=\"vh\">o/alpha wip/x </span>diff in Changeling</a>"),
         "{c}"
     );
     assert!(get(&s, "/c/o/gamma").contains("Other wip branches: wip/old."));
@@ -643,9 +643,30 @@ fn the_shop_window_reads_its_github_snapshot_file_never_the_network() {
     // each wip links to its diff in Changeling, in Changeling's own address shape
     // (empathic/changeling docs/remote-relay.md: `<host>/gh/o/r/compare/base...head`, slashes kept)
     assert!(
-        c.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/other/compare/main...wip/x\"><span class=\"vh\">o/other wip/x </span>diff in Changeling</a>"),
+        c.contains("<a href=\"https://changeling.example/gh/o/other/compare/main...wip/x\"><span class=\"vh\">o/other wip/x </span>diff in Changeling</a>"),
         "a snapshot repo's wip against its default branch: {c}"
     );
+}
+
+#[test]
+fn a_shop_told_where_no_changeling_is_draws_no_link_to_one() {
+    let s = start_with(|root| {
+        let t = root.join("targets.toml");
+        let text = std::fs::read_to_string(&t).unwrap();
+        let (_, rest) = text.split_once('\n').unwrap();
+        std::fs::write(&t, rest).unwrap();
+        let repos = serde_json::json!([{ "repo": "other", "default_branch": "main", "ahead_by": 2, "behind_by": 0,
+            "status": "ahead", "last_commit": "2026-11-20T00:00:00Z", "prs_ready": 0, "prs_draft": 0, "private": false }]);
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": repos });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    for p in ["/t/0", "/c/o/other"] {
+        assert!(!get(&s, p).contains("diff in Changeling"), "{p}");
+    }
+    let how = get(&s, "/how");
+    assert!(how.contains("a served slice into Changeling."), "{how}");
+    let told = get(&start(), "/how");
+    assert!(told.contains("<a href=\"https://changeling.example\">Changeling</a>"), "{told}");
 }
 
 #[test]
@@ -672,7 +693,7 @@ fn the_cake_screen_has_its_parts_and_no_raw_dump() {
     assert!(b.contains("<a href=\"/t/0/pins\">Pinned<span class=\"vh\"> on r</span></a>"), "{b}");
     // the wip's diff against the plan's trunk, in Changeling
     assert!(
-        b.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/r/compare/main...wip/x\"><span class=\"vh\">o/r wip/x </span>diff in Changeling</a>"),
+        b.contains("<a href=\"https://changeling.example/gh/o/r/compare/main...wip/x\"><span class=\"vh\">o/r wip/x </span>diff in Changeling</a>"),
         "{b}"
     );
 }
