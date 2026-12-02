@@ -456,11 +456,6 @@ pub(crate) fn rotary(base: &str, page_no: usize, more: bool, what: &str) -> Stri
     s + "</nav>"
 }
 
-/// The cake of the day: the first thing that needs him, drawn at its grandest (three tiers, a
-/// crown, sparkles) and as big as the screen allows, with almost no words to see: the cake's name
-/// and a few words. The whole of it is one link to the screen that says everything, and that
-/// link's name for a screen reader is the full sentence. With nothing that needs him, a cake and
-/// three words, and no link.
 /// The cake of the day in words, for a screen reader: it matches the drawing.
 fn day_look() -> String {
     format!(
@@ -469,6 +464,11 @@ fn day_look() -> String {
     )
 }
 
+/// The cake of the day: the first thing that needs him, drawn at its grandest (five tiers, a
+/// crown, odd toppings, sparkles) under a loud name, as big as the screen allows, with almost no
+/// other words to see: the cake's name and a few words. The whole of it is one link to the screen
+/// that says everything, and that link's name for a screen reader is the full sentence, with the
+/// drawing told in words. With nothing that needs him, a cake and three words, and no link.
 fn day_html(need: Option<&Need>) -> String {
     let mut s = String::from(
         "<section class=\"day\" aria-labelledby=\"day\"><h2 id=\"day\" class=\"vh\">Cake of the day</h2>",
@@ -1011,7 +1011,7 @@ impl Ui {
         let mut b = format!("<div class=\"window\">{day}");
         if shelf.cakes.is_empty() {
             b += &format!("<p>No repository of {who} has your wip branch yet.</p>");
-        } else {
+        } else if !cakes.is_empty() {
             b += "<ul class=\"shelf\" role=\"list\">";
             for c in cakes.iter().skip(start).take(WINDOW) {
                 b += &format!(

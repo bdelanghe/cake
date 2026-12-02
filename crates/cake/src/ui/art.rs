@@ -143,12 +143,15 @@ fn tiers(n: usize) -> Vec<Tier> {
 }
 
 /// The odd things stuck on the cake of the day, in the words the page's text description uses.
-pub const ODDITIES: &str = "an eyeball, a lightning bolt, a flag, a crescent moon and a lollipop";
+pub const ODDITIES: &str = "a heart, an eyeball, a lightning bolt, a flag, a crescent moon and a lollipop";
 
-/// The oddities of the cake of the day: all drawn at fixed places round the five tiers, so they
-/// never cover the crown or the cut.
+/// The oddities of the cake of the day (the heart is drawn with the tiers): all at fixed places
+/// round the five tiers, so they never cover the crown or the cut. Nothing for fewer tiers.
 fn oddities(all: &[Tier]) -> String {
     let mut s = String::new();
+    if all.len() < 5 {
+        return s;
+    }
     // an eyeball on the front of the middle tier
     let m = &all[2];
     let (ex, ey) = (CX, m.top + m.ry + 5.0);
@@ -171,7 +174,7 @@ fn oddities(all: &[Tier]) -> String {
     );
     // a crescent moon, top left
     s += &format!(
-        "<path d=\"M20 8 A9 9 0 1 0 31 22 A7 7 0 1 1 20 8 Z\" fill=\"var(--serve)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
+        "<path d=\"M26 5 A10 10 0 1 0 34 21 A12 12 0 0 1 26 5 Z\" fill=\"var(--serve)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
     );
     // a lollipop in the second tier from the top, leaning right
     let p = &all[3];
@@ -449,13 +452,13 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
         for (x, y, r) in [
             (9.0, 26.0, 6.0),
             (110.0, 16.0, 5.0),
-            (12.0, 64.0, 4.0),
+            (116.0, 70.0, 3.0),
             (108.0, 56.0, 6.0),
-            (26.0, 8.0, 4.0),
+            (4.0, 40.0, 3.5),
             (94.0, 34.0, 3.5),
             (30.0, 44.0, 3.0),
             (100.0, 78.0, 4.0),
-            (40.0, 22.0, 3.5),
+            (40.0, 12.0, 3.0),
             (82.0, 12.0, 4.5),
             (114.0, 90.0, 3.5),
             (4.0, 100.0, 4.0),
