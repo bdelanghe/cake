@@ -137,14 +137,104 @@ pub fn read(repo: &Path, tree: &str) -> Result<Vec<Record>> {
     Ok(parse(&text))
 }
 
-/// The records about the files `slice` changes: its intents, then its claims.
+fn ref_line(refs: &serde_json::Value) -> String {
+    refs.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let url = str_of(r, "url");
+            if url.is_empty() || url.starts_with("file://") {
+                return None;
+            }
+            let label = str_of(r, "label");
+            Some(if label.is_empty() {
+                url
+            } else {
+                format!("[{label}]({url})")
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Intents from the cycles (Bobby, 2026-12-02: "the intent should come from the cycles"): a
+/// slice-to-cycle map (`{"slices": [{"repo", "slice", "node", "week", "owner", "intent": {"title",
+/// "goalTitle", "step"}, "refs": [{"url", "label"}]}]}`) gives each mapped slice of `repo` (every
+/// repo's when `repo` is empty) one intent record: the cycle node's title is the PR title, its goal
+/// step the why, its week, owner and refs the context. The record is about the slice, not a file
+/// (`file` is empty, tagged `slice:<id>`). A slice the map leaves out gets none, so it is held.
+pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
+    let v: serde_json::Value = serde_json::from_str(text)?;
+    let generated = str_of(&v, "generated");
+    let mut out = vec![];
+    for s in v
+        .get("slices")
+        .and_then(|x| x.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if !repo.is_empty() && str_of(s, "repo") != repo {
+            continue;
+        }
+        let (slice, node) = (str_of(s, "slice"), str_of(s, "node"));
+        let intent = s.get("intent").cloned().unwrap_or_default();
+        let mut title = str_of(&intent, "title");
+        if title.is_empty() {
+            title = str_of(&intent, "nodeTitle");
+        }
+        if slice.is_empty() || node.is_empty() || title.is_empty() {
+            continue;
+        }
+        let mut detail = str_of(&intent, "step");
+        let context: Vec<String> = [
+            ("cycle goal", str_of(&intent, "goalTitle")),
+            ("week", str_of(s, "week")),
+            ("owner", str_of(s, "owner")),
+        ]
+        .into_iter()
+        .filter(|(_, x)| !x.is_empty())
+        .map(|(k, x)| format!("{k}: {x}"))
+        .collect();
+        if !context.is_empty() {
+            if !detail.is_empty() {
+                detail += "\n\n";
+            }
+            detail += &context.join(" · ");
+        }
+        out.push(Record {
+            id: format!("{node}#{slice}"),
+            file: String::new(),
+            subject: node,
+            kind: "intent".into(),
+            summary: title.trim().to_string(),
+            detail: detail.trim().to_string(),
+            r#ref: ref_line(s.get("refs").unwrap_or(&serde_json::Value::Null)),
+            issuer: "cycle-skill-tree".into(),
+            created_at: generated.clone(),
+            tags: vec![format!("slice:{slice}")],
+        });
+    }
+    Ok(out)
+}
+
+/// The records about the files `slice` changes (and the intents about the slice itself): its
+/// intents, then its claims.
 pub fn for_slice<'a>(
     slice: &str,
     files: &[String],
     records: &'a [Record],
 ) -> (Vec<&'a Record>, Vec<&'a Record>) {
-    let mine: Vec<&Record> = records.iter().filter(|r| files.contains(&r.file)).collect();
     let tag = format!("slice:{slice}");
+    let mine: Vec<&Record> = records
+        .iter()
+        .filter(|r| {
+            if r.file.is_empty() {
+                r.kind == "intent" && r.tags.contains(&tag)
+            } else {
+                files.contains(&r.file)
+            }
+        })
+        .collect();
     let intents: Vec<&Record> = mine
         .iter()
         .copied()
@@ -394,5 +484,33 @@ mod tests {
             |rs: &[Record]| render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), rs).unwrap();
         assert_eq!(r(&a), r(&a));
         assert_ne!(r(&a).inputs, r(&b).inputs);
+    }
+
+    const MAP: &str = r#"{"generated":"2026-12-02T00:00:00Z","slices":[
+      {"repo":"o/r","slice":"s","node":"goal:g","week":"cycle-2026-11-30","owner":"R",
+       "intent":{"title":"Isolated testing","goalTitle":"Isolated testing setup","step":"Land the setup."},
+       "refs":[{"kind":"slice","url":"file:///x/pr.toml","label":"Slice s"},{"kind":"facto","url":"https://hub/goal/g","label":"Hub goal page"}]},
+      {"repo":"o/other","slice":"t","node":"goal:h","intent":{"title":"Elsewhere"}}]}"#;
+
+    #[test]
+    fn a_cycle_node_is_the_intent_of_the_slice_it_maps_and_an_unmapped_slice_is_held() {
+        let rs = from_cycle_map(MAP, "o/r").unwrap();
+        assert_eq!(rs.len(), 1, "the other repo's slice is not this repo's");
+        // no file in the slice carries the record: it is about the slice itself
+        let f = render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).unwrap();
+        assert_eq!(f.title, "Isolated testing");
+        assert!(f.body.starts_with("## Why\n\nIsolated testing\n\nLand the setup.\n\ncycle goal: Isolated testing setup · week: cycle-2026-11-30 · owner: R\n"), "{}", f.body);
+        assert!(
+            f.body
+                .contains("intent `goal:g#s` on `goal:g` · [Hub goal page](https://hub/goal/g)"),
+            "{}",
+            f.body
+        );
+        assert!(
+            !f.body.contains("file://"),
+            "local paths stay out of the PR"
+        );
+        assert!(render("u", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).is_none());
+        assert_eq!(from_cycle_map(MAP, "").unwrap().len(), 2);
     }
 }

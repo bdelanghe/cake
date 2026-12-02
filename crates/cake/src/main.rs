@@ -135,10 +135,21 @@ fn derived_wants(
     cut: &Cut,
     iced: &lock::Lock,
     pins: &cake_core::pins::Pins,
+    args: &[String],
 ) -> Result<(cake_gh::Wants, Vec<String>)> {
     use cake_core::derive;
     let mut ws = cake_gh::wants(cut)?;
-    let records = cake_core::qual::read(repo, wip)?;
+    let mut records = cake_core::qual::read(repo, wip)?;
+    // `--intents <map.json>`: each slice's intent from the cycles (its skill-tree node), for the
+    // `--github-repo` repo's slices (every repo's without one)
+    let map = arg(args, "--intents", "");
+    if !map.is_empty() {
+        let text = std::fs::read_to_string(&map).map_err(|e| anyhow::anyhow!("read {map}: {e}"))?;
+        records.extend(cake_core::qual::from_cycle_map(
+            &text,
+            &arg(args, "--github-repo", ""),
+        )?);
+    }
     let mut held: Vec<String> = vec![];
     let steps: Vec<(String, String)> = iced
         .steps
@@ -515,7 +526,7 @@ fn main() -> Result<()> {
                 // pinned slices hold still: same tree, same PR body, until unpinned
                 let pins = pins_now(&args)?;
                 if !pins.pins.is_empty() {
-                    let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &now, &pins)?;
+                    let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &now, &pins, &args)?;
                     let held: Vec<(String, String, String)> = ws
                         .list
                         .iter()
@@ -545,7 +556,8 @@ fn main() -> Result<()> {
                     && let Some((open, stacks)) =
                         github_state(&args, &url, &gh_repo, &heads_of(&cut))?
                 {
-                    let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?)?;
+                    let (ws, _) =
+                        derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?, &args)?;
                     let drift =
                         cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?.differences;
                     if !drift.is_empty() {
@@ -735,7 +747,7 @@ fn main() -> Result<()> {
                 .unwrap_or_default();
             // the body is derived as pinned (its glance says so), then recorded
             pins.pin(&slice, &tree, "");
-            let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &iced, &pins)?;
+            let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &iced, &pins, &args)?;
             let body = ws
                 .list
                 .iter()
@@ -1813,7 +1825,7 @@ fn main() -> Result<()> {
             }
             // titles and bodies are derived from the repo, never taken from the plan
             let (ws, unrendered) =
-                derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?)?;
+                derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?, &args)?;
             // a PR needs a diff and a base branch GitHub has: refuse before anything is printed or sent
             let empty = empty_slices(&repo, &base_of(&cut), &iced)?;
             if !empty.is_empty() {
