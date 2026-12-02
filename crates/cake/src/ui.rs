@@ -50,6 +50,19 @@ use crate::watch::{Targets, Wip};
 pub(crate) mod art;
 use art::{Look, SliceState};
 
+/// Where a page's diff link goes, and whether `/how` hands off to Changeling. Only
+/// [`Links::Changeling`] (the default) names a tailnet address; the other two are for a crawl that
+/// is published (site/build.sh, site/build-live.sh).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Links {
+    /// the tailnet's Changeling: the default
+    Changeling,
+    /// `--demo`: no diff link at all (made-up repos that GitHub does not have)
+    None,
+    /// `--public`: a link to the compare view on github.com, for repos that are public there
+    GitHub,
+}
+
 pub struct Ui {
     pub cake: String,
     pub targets: Targets,
@@ -58,6 +71,8 @@ pub struct Ui {
     /// The targets file's own directory: where `shop-<owner>.json` is looked for. `None` when the
     /// targets file has no parent to speak of (it was given as a bare filename).
     pub shop_dir: Option<PathBuf>,
+    /// Where the diff links go (see [`Links`]).
+    pub links: Links,
     /// Slice pages by (target, slice) and a digest of everything they are made from.
     cache: Mutex<HashMap<(usize, String), (String, String)>>,
     active: AtomicUsize,
@@ -147,17 +162,25 @@ fn ref_path(r: &str) -> String {
 
 /// A link to the diff of `branch` in Changeling: against `base` when one is known, else against
 /// the repository's default branch (Changeling's compare with the base left out). `repo` is
-/// `owner/name`. The link text names the repository, so a list of them reads apart.
-fn changeling_diff(repo: &str, base: Option<&str>, branch: &str) -> String {
+/// `owner/name`. The link text names the repository, so a list of them reads apart. With
+/// [`Links::None`] there is no link (the empty string); with [`Links::GitHub`] the same compare
+/// view on github.com.
+fn changeling_diff(links: Links, repo: &str, base: Option<&str>, branch: &str) -> String {
+    let (host, word) = match links {
+        Links::None => return String::new(),
+        Links::Changeling => (CHANGELING_GH, "Changeling"),
+        Links::GitHub => ("https://github.com", "GitHub"),
+    };
     let spec = match base {
         Some(b) => format!("{}...{}", ref_path(b), ref_path(branch)),
         None => ref_path(branch),
     };
     format!(
-        "<a href=\"{CHANGELING_GH}/{}/compare/{spec}\"><span class=\"vh\">{} {} </span>diff in Changeling</a>",
+        "<a href=\"{host}/{}/compare/{spec}\"><span class=\"vh\">{} {} </span>diff {} {word}</a>",
         ref_path(repo),
         esc(repo),
-        esc(branch)
+        esc(branch),
+        if links == Links::GitHub { "on" } else { "in" }
     )
 }
 
@@ -1124,7 +1147,11 @@ impl Ui {
         b += "<li>ice: every hunk gets a home; a plan that leaves one out is not iced.</li>";
         b += "<li>bake: each slice builds on its own, so a broken slice never ships with the rest.</li>";
         b += "<li>serve: pull requests open on GitHub, one per slice.</li>";
-        b += "<li>review and land: follow a served slice into <a href=\"https://changeling.tail556f5b.ts.net\">Changeling</a>. cake does not grow its own review screen.</li>";
+        b += if self.links != Links::Changeling {
+            "<li>review and land: follow a served slice to its pull request on GitHub. cake does not grow its own review screen.</li>"
+        } else {
+            "<li>review and land: follow a served slice into <a href=\"https://changeling.tail556f5b.ts.net\">Changeling</a>. cake does not grow its own review screen.</li>"
+        };
         b += "</ol>";
         self.page("cake shop: how cake works", "How cake works", Door::How, &b)
     }
@@ -1187,7 +1214,10 @@ impl Ui {
         }
         b += "</div></div>";
         if let Some(branch) = branch.as_deref() {
-            b += &format!("<p class=\"acts\">{}</p>", changeling_diff(&c.repo, base, branch));
+            let diff = changeling_diff(self.links, &c.repo, base, branch);
+            if !diff.is_empty() {
+                b += &format!("<p class=\"acts\">{diff}</p>");
+            }
         }
         Some(self.page(
             &format!("cake shop: {}", c.repo),
@@ -1296,7 +1326,7 @@ impl Ui {
         };
         b += &format!(
             "<p class=\"acts\">{} <a href=\"/t/{i}/fridge\"><span class=\"vh\">The {} </span>fridge</a> <a href=\"/t/{i}/pins\">Pinned<span class=\"vh\"> on {}</span></a></p><p class=\"muted small facts\">{iced}{PROVENANCE}</p>",
-            changeling_diff(&w.repo, cut.meta.trunk.as_deref(), &w.branch),
+            changeling_diff(self.links, &w.repo, cut.meta.trunk.as_deref(), &w.branch),
             esc(name),
             esc(name)
         );
@@ -1651,6 +1681,7 @@ impl Ui {
             targets,
             allow_hosts: allow_hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect(),
             shop_dir,
+            links: Links::Changeling,
             cache: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
         }

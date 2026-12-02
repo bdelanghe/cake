@@ -5,7 +5,7 @@
 
 mod common;
 
-use cake_gh::shop::{count_slices, html, iso_day, open_prs, other_wips, plan_slices, render, repos, shop};
+use cake_gh::shop::{count_slices, html, iso_day, open_prs, other_wips, plan_slices, render, repos, shop, shop_one};
 use common::golden;
 use serde_json::{Value, json};
 
@@ -64,6 +64,28 @@ fn the_shop_has_one_row_per_unarchived_repo_that_has_the_branch() {
     assert_eq!(r.plan_slices, Some(2));
     assert_eq!(r.other_wips, ["wip/old"]);
     assert!(!r.other_wips_more);
+}
+
+#[test]
+fn one_repo_is_read_without_listing_the_owner_or_asking_who_the_caller_is() {
+    let mut asked: Vec<String> = vec![];
+    let mut get = |p: &str| -> anyhow::Result<Value> {
+        asked.push(p.into());
+        if p == "/repos/bdelanghe/cake" {
+            let all = golden("github/shop/repos-bdelanghe.json");
+            return Ok(all.as_array().unwrap().iter().find(|r| r["name"] == "cake").unwrap().clone());
+        }
+        getter(p)
+    };
+    let rows = shop_one(&mut get, "bdelanghe/cake", "wip/bdelanghe", "bdelanghe").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].repo, "cake");
+    assert_eq!(rows[0].plan_slices, Some(2));
+    // a workflow's own token cannot read /user or list the owner's repos, and no other repo is asked about
+    assert!(
+        asked.iter().all(|p| p != "/user" && !p.starts_with("/user/repos") && p.contains("bdelanghe/cake")),
+        "{asked:?}"
+    );
 }
 
 #[test]
