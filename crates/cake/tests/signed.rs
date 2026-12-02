@@ -337,6 +337,46 @@ fn bobbys_signed_order_bakes_pushes_serves_and_replies_with_the_link() {
 }
 
 #[test]
+fn a_targets_intents_map_is_rendered_hashed_and_sent_and_a_changed_map_is_refused() {
+    let w = world();
+    let without = orders(&w, &["--slice", "pr/1"]);
+    let map = w.targets.parent().unwrap().join("intents.json");
+    let write = |title: &str| {
+        let text = serde_json::json!({"generated": "2026-12-02T00:00:00Z", "slices": [
+            {"repo": "o/r", "slice": "pr/1", "node": "item:n",
+             "intent": {"title": title, "nodeTitle": title, "step": title}}]});
+        std::fs::write(&map, text.to_string()).unwrap();
+    };
+    write("From the cycle");
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, format!("{t}intents = '{}'\n", map.display())).unwrap();
+    let with = orders(&w, &["--slice", "pr/1"]);
+    assert!(with.status.success(), "{}", String::from_utf8_lossy(&with.stderr));
+    assert_ne!(without.stdout, with.stdout, "the map is part of what is signed");
+    let line = String::from_utf8(with.stdout).unwrap().trim().to_string();
+    let order = |id: &str| {
+        inbox(
+            &w,
+            &[serde_json::json!({"msg_id": id, "from": "bobby", "text": line})],
+        );
+        serve(&w);
+        std::fs::read_to_string(&w.log).unwrap()
+    };
+    // a map changed after the signature sends nothing
+    write("Changed since");
+    let calls = order("m1");
+    assert!(calls.contains("the plan changed since it was approved"), "{calls}");
+    assert!(!calls.contains("gh api -X POST repos/o/r/pulls"), "{calls}");
+    // the signed map is served: what was hashed is what is sent
+    write("From the cycle");
+    let calls = order("m2");
+    assert!(
+        calls.contains("pr/1: served https://github.com/o/r/pull/7"),
+        "{calls}"
+    );
+}
+
+#[test]
 fn a_plan_that_changed_since_the_signature_sends_nothing() {
     let w = world();
     let stale = "0".repeat(64);

@@ -34,6 +34,18 @@ take = [
   "docs/reference.md",
 ]
 
+# signed-serve passes a target's cycle intents, or a derived-fields cake holds every slice of a plan whose wip has no
+# intent records. Appended; no outcome or prose: derived.
+[[slice]]
+id = "signed-serve-intents"
+base = "main"
+title = "cake signed-serve: a target may name an intents map; what is hashed and what is sent are rendered from it"
+take = [
+  "crates/cake/src/signed.rs",
+  "crates/cake/tests/signed.rs",
+  "docs/signing.md",
+]
+
 [[slice]]
 id = "bake-gate-stderr-tail"
 base = "main"

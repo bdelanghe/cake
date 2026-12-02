@@ -34,7 +34,9 @@ run. A dry run names any branch that requires signed commits. A send stops befor
 This is for Bobby, who can't run a shell from an iPad. cake never sends on its own. `cake signed-serve --targets T --state D --as cake-serve`
 reads the chitin inbox of the `cake-serve` seat. chitin admits only verified senders: a Secure Enclave or passkey signature for `bobby`.
 signed-serve acts only on a message from `bobby` whose text is exactly `cake serve <owner/repo> <slice> plan <sha256>`.
-The sha256 is the one that `cake serve pr --only <slice> --dry-run` printed, for a repo listed in the targets file. For that one slice it:
+The sha256 is the one that `cake serve pr --only <slice> --dry-run` printed, for a repo listed in the targets file. A target may name
+`intents`, a cycle map that every dry run and send passes as `--intents`; a changed map changes the hash, so the order is refused.
+For that one slice it:
 1. re-runs the dry run with `--expect-plan` (a changed plan stops here);
 2. bakes the slice's branch from the target's pinned wip and pushes it (`pr/*`, `stack/*` or `cake/*` only; the repo's pre-push hook still applies);
 3. serves it with `--expect-plan`;
