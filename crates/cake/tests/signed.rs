@@ -51,6 +51,17 @@ fn world() -> World {
     git(&work, &["checkout", "-qb", "wip"]);
     std::fs::write(work.join("a.txt"), "a\nA\n").unwrap();
     std::fs::write(work.join("b.txt"), "b\n").unwrap();
+    // an intent record on each slice's file, so their PR fields render (the plan keeps .qual out)
+    let intent = |id: &str, file: &str, why: &str| {
+        format!(
+            r#"{{"metabox":"1","type":"annotation","subject":"{file}","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"{id}","body":{{"kind":"intent","summary":"{why}"}}}}"#
+        )
+    };
+    std::fs::write(
+        work.join(".qual"),
+        format!("{}\n{}\n", intent("i1", "a.txt", "A grows"), intent("i2", "b.txt", "B arrives")),
+    )
+    .unwrap();
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-qm", "wip: all"]);
     let wip = git(&work, &["rev-parse", "wip"]);
@@ -63,7 +74,7 @@ fn world() -> World {
     let plan = root.join("plan.toml");
     std::fs::write(
         &plan,
-        "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\noutcome='A is longer'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\n",
+        "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
     )
     .unwrap();
     let targets = root.join("targets.toml");
