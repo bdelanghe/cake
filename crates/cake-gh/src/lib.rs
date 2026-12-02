@@ -13,6 +13,7 @@
 //!   no body and removes every unmerged PR (204 when none remain). Stacks merge bottom-up only, so
 //!   independent slices are separate PRs on the base branch, not part of one stack.
 
+pub mod bakehouse;
 pub mod client;
 #[cfg(feature = "fake")]
 pub mod fakehub;
