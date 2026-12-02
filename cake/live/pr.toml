@@ -135,7 +135,7 @@ take = [
   "crates/cake/src/signed.rs~stacks",
   "crates/cake/src/signed.rs~plan order v2",
   "crates/cake/src/signed.rs~numbers",
-  "crates/cake/tests/signed.rs~stack",
+  "crates/cake/tests/signed.rs~fn stacked_on_github",
   "crates/cake/tests/signed.rs~plan order v2",
   "docs/signing.md~plan order v2",
   "docs/signing.md~Stacks",
@@ -274,6 +274,22 @@ take = [
   "crates/cake/tests/signed.rs~let plan = target_field(&w, \"plan\")",
   "docs/signing.md~Where the plan is read from",
   "docs/signing.md~to the clone or GitHub",
+]
+
+# an order could change a pull request people are already reading and not say so. Appended; derived.
+[[slice]]
+id = "ready-call-out"
+base = "plan-from-wip"
+title = "cake signed-orders: a pull request that is already ready for review is called out when an order changes it"
+take = [
+  "crates/cake/src/signed_ready.rs",
+  "crates/cake/src/signed.rs~pub mod ready",
+  "crates/cake/src/main.rs~let mut ready: Vec",
+  "crates/cake/src/main.rs~ready.extend",
+  "crates/cake/src/main.rs~\"ready\": ready",
+  "crates/cake/src/main.rs~ready::call_out",
+  "crates/cake/tests/signed.rs~fn an_order_that_changes_a_pull_request_already_ready",
+  "docs/signing.md~ALREADY READY",
 ]
 
 [fridge]

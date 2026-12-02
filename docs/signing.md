@@ -62,6 +62,7 @@ the requests, and is one input to this one.
   that creates the branch, leaves it unchanged or force-pushes over what origin has;
 - one saying what the signature can do, what it cannot do and what voids it;
 - one giving the whole-plan request hash.
+In both forms of order, a slice whose pull request is ready for review now and would change has a line `ALREADY READY FOR REVIEW`.
 Origin is read with `git ls-remote origin` in the target's clone when the lines are printed, not from the clone's remote-tracking
 refs. If origin cannot be read there is a `#` line saying so and no order.
 

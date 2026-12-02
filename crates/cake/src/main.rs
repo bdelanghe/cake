@@ -840,6 +840,7 @@ fn main() -> Result<()> {
                     Some(slice.as_str()).filter(|s| !s.is_empty()),
                 )?
             };
+            let (lines, all) = signed::ready::call_out(&me.to_string_lossy(), &targets, lines, all);
             if as_json {
                 // with --plan-order the `#` lines are also the list of what a signature causes
                 let comments = if plan_order { "comments" } else { "refused" };
@@ -1889,6 +1890,8 @@ fn main() -> Result<()> {
             }
             // --update: serve onto what is open (recorded replies, or the fakehub)
             let update = args.iter().any(|a| a == "--update");
+            // the slices whose pull request is open and ready for review now, for the dry run's reader
+            let mut ready: Vec<serde_json::Value> = vec![];
             let (requests, differences) = if update {
                 let Some((open, stacks)) = github_state(&args, &url, &gh_repo, &heads_of(&cut))?
                 else {
@@ -1896,6 +1899,10 @@ fn main() -> Result<()> {
                         "serve pr --update --dry-run needs --open <file> (a recorded GET .../pulls?state=open)"
                     );
                 };
+                for w in &ws.list {
+                    let mine = |p: &&cake_gh::Pr| p.head == w.head && p.state == "open" && !p.draft;
+                    ready.extend(open.iter().find(mine).map(|p| json!({"slice": w.slice, "pr": p.number})));
+                }
                 let u = cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?;
                 (u.requests, u.differences)
             } else {
@@ -2080,7 +2087,7 @@ fn main() -> Result<()> {
             }
             if as_json {
                 show(
-                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies}),
+                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies, "ready": ready}),
                 );
             } else {
                 // --bodies: each slice's derived title and body first
