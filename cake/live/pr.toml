@@ -78,15 +78,32 @@ Bobby on the new shop: "can we make it more on hinged"; "clax shows up twice and
 - `cake shop --out` also writes `observed_at` (the instant, UTC); the window puts it in `<time datetime data-local>` and one line of script shows it as the viewer's local day. An older snapshot keeps the UTC day as before.
 """
 take = [
-  "assets/make-wordmark-shop.ts",
-  "assets/wordmark-shop-dark.svg",
-  "assets/wordmark-shop.svg",
   "crates/cake/src/main.rs",
   "crates/cake/src/parts.rs",
   "crates/cake/src/ui.css",
   "crates/cake/src/ui.rs",
   "crates/cake/src/ui/art.rs",
   "crates/cake/tests/ui.rs",
+]
+
+# The sign's wordmark, its own PR on top of #128's slice: its hunks in the files that slice takes
+# are moved here by the text they change, so #128's head stays exactly as served.
+[[slice]]
+id = "sign-wordmark-shop"
+base = "shop-unhinged-day-and-truthful-attention"
+title = "serve ui: the sign's name is the README wordmark with shop in the same lettering, bursting out of the sign"
+take = [
+  "assets/make-wordmark-shop.ts",
+  "assets/wordmark-shop.svg",
+  "assets/wordmark-shop-dark.svg",
+  "crates/cake/src/ui.css~.burst",
+  "crates/cake/src/ui.css~.sign .name{margin-bottom",
+  "crates/cake/src/ui.css~@keyframes boing",
+  "crates/cake/src/ui.rs~wordmark-shop",
+  "crates/cake/src/ui.rs~sign_name",
+  "crates/cake/src/ui.rs~the awning, the sign (the mark",
+  "crates/cake/src/ui.rs~/assets/mark.svg",
+  "crates/cake/tests/ui.rs~wordmark-shop",
 ]
 
 [fridge]
