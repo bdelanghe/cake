@@ -102,7 +102,24 @@ pub struct Hold {
 
 impl Cut {
     pub fn parse(text: &str) -> anyhow::Result<Cut> {
-        Ok(toml::from_str(text)?)
+        let cut: Cut = toml::from_str(text)?;
+        // cake's own site is linked from cake's own PRs and nobody else's, whatever the plan declares
+        if let Some(s) = &cut.meta.site {
+            let rest = s.url.split_once("://").map_or(s.url.as_str(), |(_, r)| r);
+            let host = rest.split(['/', '?', '#', '\\']).next().unwrap_or(rest);
+            let host = host.rsplit('@').next().unwrap_or(host);
+            let host = host.split(':').next().unwrap_or(host);
+            let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            let cakes = host == "cake.place" || host.ends_with(".cake.place");
+            if cakes && !s.repo.eq_ignore_ascii_case("bdelanghe/cake") {
+                anyhow::bail!(
+                    "[meta.site] links {} from {}: only bdelanghe/cake links it",
+                    s.url,
+                    s.repo
+                );
+            }
+        }
+        Ok(cut)
     }
 
     /// The branch a PR on the base goes into: `[meta] trunk`, else `[meta] base`, else `main`. The
