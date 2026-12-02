@@ -1,6 +1,6 @@
 name: check
-# CI green is the merge gate. On a pull request one job runs, `test`: static checks and the cake gates. The tests,
-# the nix build and `eat` run after a push.
+# CI green is the merge gate. On a pull request one job runs, `test`: static checks and the cake gates. On a wip push,
+# `test` then `eat`. The tests and the nix build run on main, after a merge.
 #
 # cake lands itself: every change goes on wip/bdelanghe, is cut by cake/live/pr.toml (the live
 # plan, which lives on the wip only: it is in its own fridge's `never`), and is baked, served and
@@ -20,7 +20,9 @@ on:
 
 concurrency:
   group: check-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A newer push to the wip cancels the older run, running or queued, so the newest wip head is the one that is eaten
+  # (sessions push the wip often; a run kept alive only delays it). main's runs are never cancelled: each merge's build counts.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/wip/bdelanghe' }}
 
 permissions:
   contents: read
@@ -32,7 +34,7 @@ jobs:
   # and the cake gates. The gates need the cake binary, so `cargo run` makes an incremental debug build of the one
   # crate (the runner keeps its target dir); that is the only compile here. `cargo fmt --check` is not a step yet:
   # 214 diffs in 20 files on 2026-12-02, so it needs one reformat slice first.
-  # The tests and the nix build run after a push (main, the wip), in `unit` and `nix` below, and never block a merge.
+  # The tests and the nix build run on main after a merge, in `unit` and `nix` below, and never block a merge.
   #
   # Self-hosted (2026-11-25: GitHub refuses hosted jobs on this account): the declared pool's PR runner
   # (bdelanghe/home hosts/bd-ci-eval/runners.tsv, exe-cake-pr). It holds nothing, and this job needs nothing
@@ -56,7 +58,10 @@ jobs:
           echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       # Swatinem/rust-cache v2.9.3
+      # one key with `eat`, so eat restores the debug cake this job builds
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: gate
       - name: cargo check (every crate and target, no codegen)
         run: cargo check --workspace --all-targets --all-features --locked
       # evaluates the flake's outputs (the package's derivation included) without building any of them
@@ -72,9 +77,10 @@ jobs:
           cargo run --locked -q -p cake --
           ice --plan cake/live/pr.toml --lock "$RUNNER_TEMP/cake-live.lock" --base origin/main --wip HEAD
 
-  # The workspace tests, after a push only (main after a merge, and the wip before `eat`): off the merge path.
+  # The workspace tests, on main after a merge: off the merge path, and off the wip (the repo has one runner; a wip
+  # push runs only `test` and `eat`, so the newest wip is eaten in minutes).
   unit:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [ self-hosted, linux-x64, pr-untrusted ]
     timeout-minutes: 30
     steps:
@@ -94,8 +100,8 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --all-features --locked
 
-  # After a push only (main after a merge, the wip before `eat`), never on a pull request. A red build here shows on
-  # main before bdelanghe/home's cake pin moves to it; the pin bump must wait for this job to pass on its commit.
+  # On main after a merge only, never on a pull request or the wip. A red build here shows on main before
+  # bdelanghe/home's cake pin moves to it; the pin bump must wait for this job to pass on its commit.
   #
   # The flake's package, built the way bdelanghe/home builds it: `nix build` runs the workspace tests inside the nix
   # sandbox (no network, no HOME, only nativeCheckInputs on PATH). A test that leans on a program the sandbox lacks
@@ -106,7 +112,7 @@ jobs:
   # daemon and puts /nix/var/nix/profiles/default/bin on every runner's PATH (bdelanghe/home
   # bin/bd-ci-eval-runners), so nothing is installed here: the first step fails with a plain message if that changes.
   nix:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [ self-hosted, linux-x64, pr-untrusted ]
     timeout-minutes: 45
     env:
@@ -128,8 +134,8 @@ jobs:
       - name: the built cake runs (cake/self by the nix-built binary)
         run: ./result/bin/cake ice --check --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949
 
-  # cake eats its own wip (Bobby, 2026-12-01: "make sure cake is always caking"). After both gates pass on a push to
-  # wip/bdelanghe, one `cake watch` pass over this checkout: ice the live plan, bake one commit per slice, push the
+  # cake eats its own wip (Bobby, 2026-12-01: "make sure cake is always caking"). After the static gate passes on a push
+  # to wip/bdelanghe, one `cake watch` pass over this checkout: ice the live plan, bake one commit per slice, push the
   # stack/* branches with a lease, `cake serve pr --update` through gh. No second pipeline: watch is the verb the
   # serving host runs (crates/cake/src/watch.rs); this job only gives it a checkout, a token and an empty state dir.
   #
@@ -143,11 +149,14 @@ jobs:
   # the wip (Bobby's own pushes; a pull_request run never reaches this job). Same runner as above (exe-cake-pr, the
   # repo's one runner). Known limits of that token: GitHub raises no workflow event for its pushes or PRs, so `check`
   # does not run on the slice PRs it opens; and it cannot push a branch whose commits change .github/workflows/.
+  #
+  # LIGHT: no nix build of cake and no test run (Bobby, 2026-12-02: "fast, no build"). cake is the debug build `test`
+  # just made through `cargo run` (the same rust-cache key, so an incremental no-op), and gh is a store fetch.
   eat:
-    needs: [ test, unit, nix ]
+    needs: [ test ]
     if: github.event_name == 'push' && github.ref == 'refs/heads/wip/bdelanghe'
     runs-on: [ self-hosted, linux-x64, pr-untrusted ]
-    timeout-minutes: 30
+    timeout-minutes: 20
     permissions:
       contents: write
       pull-requests: write
@@ -163,11 +172,26 @@ jobs:
         id: plan
         run: |
           if [ -f cake/live/pr.toml ]; then echo "found=yes" >> "$GITHUB_OUTPUT"; else echo "no cake/live/pr.toml on this wip: nothing to eat"; fi
-      # The same derivation the nix job just built (a store hit), and gh from the flake's own nixpkgs
-      - name: cake and gh
+      # the toolchain `test` installed in this runner user's home; bake also needs cargo (`cargo metadata --offline`)
+      - name: rustup
         if: steps.plan.outputs.found == 'yes'
         run: |
-          nix build --print-build-logs .#default -o "$RUNNER_TEMP/cake"
+          command -v rustup >/dev/null || [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" ] || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+      - if: steps.plan.outputs.found == 'yes'
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.plan.outputs.found == 'yes'
+        with:
+          shared-key: gate
+          save-if: false
+      - name: cake (debug, the build `test` made) and gh (a store fetch)
+        if: steps.plan.outputs.found == 'yes'
+        run: |
+          cargo build --locked -q -p cake
+          mkdir -p "$RUNNER_TEMP/cake/bin" && cp target/debug/cake "$RUNNER_TEMP/cake/bin/cake"
           nix build --inputs-from . nixpkgs#gh -o "$RUNNER_TEMP/gh"
           echo "$RUNNER_TEMP/gh/bin" >> "$GITHUB_PATH"
       - name: the plan, every slice a draft
@@ -182,9 +206,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # bake loads each slice's workspace with `cargo metadata --offline`: the toolchain and registry the test job
-          # left in this runner user's home
-          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           out=$("$RUNNER_TEMP/cake/bin/cake" watch --targets "$RUNNER_TEMP/eat/targets.toml" --state "$RUNNER_TEMP/eat/state")
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -qE '^(served|unchanged) ' || { echo "cake watch did not serve this wip"; exit 1; }
