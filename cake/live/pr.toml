@@ -127,6 +127,7 @@ take = [
   "crates/cake/src/signed.rs~StackRequests",
   "crates/cake/src/signed.rs~stacks",
   "crates/cake/src/signed.rs~plan order v2",
+  "crates/cake/src/signed.rs~it {}; it cannot close",
   "crates/cake/src/signed.rs~numbers",
   "crates/cake/tests/signed.rs~fn stacked_on_github",
   "crates/cake/tests/signed.rs~plan order v2",
@@ -144,6 +145,7 @@ take = [
   "crates/cake-core/src/lib.rs",
   "crates/cake/src/main.rs~fridge::entries",
   "crates/cake/src/main.rs~e.line()",
+  "crates/cake/src/main.rs~\"entries\": entries",
   "crates/cake/tests/cake.rs~no record says why it is held",
   "docs/reference.md~state:draft-next",
 ]
