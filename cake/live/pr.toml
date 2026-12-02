@@ -217,6 +217,19 @@ take = [
   "crates/cake/tests/cake.rs~fn crumbs_propose",
 ]
 
+# red draft, green draft, ready: derived from checks and records. A report; nothing is gated on it yet. Appended; derived.
+[[slice]]
+id = "draft-state"
+base = "main"
+title = "cake status: each slice is a red draft, a green draft or ready, derived from its checks and records"
+take = [
+  "crates/cake-gh/src/phase.rs",
+  "crates/cake-gh/src/lib.rs~pub mod phase",
+  "crates/cake/src/main.rs~cake_gh::phase::phase",
+  "crates/cake/src/main.rs~\"phases\": phases",
+  "crates/cake/tests/cake.rs~[\"phases\"]",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"

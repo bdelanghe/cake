@@ -17,6 +17,7 @@ pub mod client;
 #[cfg(feature = "fake")]
 pub mod fakehub;
 pub mod land;
+pub mod phase;
 pub mod read;
 pub mod shop;
 // written by cake-gh-gen (prettyplease); rustfmt would make it differ from what the generator writes
