@@ -1301,8 +1301,12 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
     // the intent is the title; the claim is a plain sentence, with no record id or ref
     assert_eq!(two["title"], "Add the new file");
     let body = two["body"].as_str().unwrap();
-    assert!(body.starts_with("## Why\n\n"), "{body}");
-    assert!(body.contains("- Proven: S2 checked.\n"), "{body}");
+    assert!(body.contains("Proven: S2 checked. (["), "{body}");
+    // each sentence links to the code it is about, at a commit; nothing else is said
+    assert!(body.contains("](https://github.com/o/r/blob/"), "{body}");
+    for said in ["#", "file, +", "test added", "No claim", "after “", "before “"] {
+        assert!(!body.contains(said), "{said}: {body}");
+    }
     assert!(!body.contains("pass9") && !body.contains("sha256") && !body.contains("<!--"), "{body}");
     assert!(!body.contains("First thing") && !body.contains("Because."), "{body}");
 }

@@ -50,11 +50,35 @@ pub struct Facts {
 pub struct Place {
     pub into: String,
     pub above: Option<String>,
-    /// the stack's name (its slices' one cycle goal), empty without one
-    pub stack: String,
-    /// the titles of the slices below and above
-    pub below: Option<String>,
-    pub above_title: Option<String>,
+    /// where each of the slice's files is on GitHub, at a fixed commit
+    pub link: std::collections::BTreeMap<String, String>,
+}
+
+/// Where each file of the slice that the wip still has is on GitHub repo `on`, at the last commit of
+/// the wip that changed it: it moves only when the file does. Empty without a repo.
+pub fn links(
+    repo: &Path,
+    wip: &str,
+    on: &str,
+    f: &Facts,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for s in f.files.iter().filter(|_| !on.is_empty()) {
+        let p = &s.path;
+        if git(repo, &["cat-file", "-e", &format!("{wip}:{p}")], &[], None).is_err() {
+            continue;
+        }
+        let last = git(repo, &["log", "-1", "--format=%H", wip, "--", p], &[], None);
+        let commit = last.unwrap_or_default().trim().to_string();
+        if !commit.is_empty() {
+            let mut path = p.replace('%', "%25");
+            for (c, code) in [(" ", "%20"), ("(", "%28"), (")", "%29"), ("#", "%23"), ("?", "%3F")] {
+                path = path.replace(c, code);
+            }
+            out.insert(p.clone(), format!("https://github.com/{on}/blob/{commit}/{path}"));
+        }
+    }
+    out
 }
 
 fn numstat(repo: &Path, from: &str, to: &str) -> Result<Vec<FileStat>> {

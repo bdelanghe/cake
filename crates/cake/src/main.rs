@@ -162,36 +162,18 @@ fn derived_wants(
         .map(|s| (s.owner.clone(), s.tree.clone()))
         .collect();
     let facts = derive::facts(repo, base, wip, &steps)?;
-    // each slice's title and cycle goal; a stack's name is the one goal all its slices serve
-    let names: Vec<Option<(String, String)>> = ws
-        .list
-        .iter()
-        .map(|w| {
-            let f = facts.iter().find(|f| f.slice == w.slice)?;
-            cake_core::qual::name(&w.slice, f, &records)
-        })
-        .collect();
-    let mut places = vec![derive::Place::default(); ws.list.len()];
-    for chain in &ws.chains {
-        let goal = |i: usize| names[i].as_ref().map_or("", |n| n.1.as_str());
-        let one = chain.iter().all(|&i| goal(i) == goal(chain[0]));
-        for (k, &i) in chain.iter().enumerate() {
-            let title = |j: usize| names[j].as_ref().map(|n| n.0.clone());
-            places[i] = derive::Place {
-                into: ws.list[i].base.clone(),
-                above: ws.list[i].above.clone(),
-                stack: if one { goal(i).to_string() } else { String::new() },
-                below: k.checked_sub(1).and_then(|b| title(chain[b])),
-                above_title: chain.get(k + 1).and_then(|&a| title(a)),
-            };
-        }
-    }
-    for (w, place) in ws.list.iter_mut().zip(&places) {
+    let on = arg(args, "--github-repo", "");
+    for w in &mut ws.list {
         let mut f = facts
             .iter()
             .find(|f| f.slice == w.slice)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("{}: no slice tree in the lock", w.slice))?;
+        let place = &derive::Place {
+            into: w.base.clone(),
+            above: w.above.clone(),
+            link: derive::links(repo, wip, &on, &f),
+        };
         let s = cut
             .slices
             .iter()
@@ -213,6 +195,12 @@ fn derived_wants(
             w.title = r.title;
             w.body = r.body;
             w.labels = Some(r.labels);
+            // what no record says is not in the body; a dry run's reader is told
+            if args.iter().any(|a| a == "--dry-run") {
+                for m in r.missing {
+                    eprintln!("{}: {m}", w.slice);
+                }
+            }
             if pins.get(&w.slice).is_some() {
                 w.draft = false;
             }
