@@ -8,14 +8,31 @@ base = "origin/main"
 trunk = "main"
 branch = "stack/{n}-{slug}"
 
-# First, on main: GITHUB_TOKEN cannot push a commit that changes .github/workflows/, so this slice's branch was
-# first pushed by hand; the job's later pushes of it change no workflow file against that tip. No outcome or prose:
-# its PR text is what cake derives. CI adds `draft = true` to every slice, so none is written here.
+# The two CI slices: GITHUB_TOKEN cannot push a commit that changes .github/workflows/, so their branches were first
+# pushed by hand; the job's later pushes change no workflow file against those tips. No outcome or prose: their PR
+# text is what cake derives. CI adds `draft = true` to every slice, so none is written here.
+# Static merge gate first (Bobby, 2026-12-02: "the pr merge ci should be fast and no build"): every check.yml hunk
+# but the eat job's.
+[[slice]]
+id = "ci-pr-static"
+base = "main"
+title = "ci: the merge gate is static (cargo check, flake eval, cake ice); tests and the nix build run after a push"
+take = [
+  ".github/workflows/check.yml#ada9516407ab",
+  ".github/workflows/check.yml#5fbc7130c0ba",
+  ".github/workflows/check.yml#7f2082304a28",
+  ".github/workflows/check.yml#6af9493d3932",
+  ".github/workflows/check.yml#da5de653d749",
+  ".github/workflows/check.yml#17df857f5051",
+  ".github/workflows/check.yml#cc81b1025fd7",
+]
+
+# The eat job needs the `unit` job the slice above adds, so it stacks on it.
 [[slice]]
 id = "ci-eat-wip"
-base = "main"
+base = "ci-pr-static"
 title = "ci: cake eats its own wip; draft slice PRs on every green wip push"
-take = [".github/workflows/check.yml"]
+take = [".github/workflows/check.yml#71bb3d6a086a"]
 
 # The serve gate (86ca066) and `--derived-only`, which `cake watch` passes so one hand-typed slice holds back only
 # itself. The main.rs hunks are moved here by id (the shop slice takes the rest of main.rs).
