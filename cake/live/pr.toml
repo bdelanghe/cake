@@ -80,6 +80,7 @@ take = ["crates/cake/tests/watch.rs"]
 
 [[slice]]
 id = "bake-gate-stderr-tail"
+head = "stack/5-bake-gate-quotes" # older branches of this slice are still on the remote
 base = "main"
 title = "cake bake: a failed gate quotes its last 40 stderr lines, not its first 8"
 outcome = "Bake gate quotes stderr's end"
@@ -96,6 +97,7 @@ take = ["crates/cake-core/src/cargo.rs"]
 # main, so both empty slices left the plan (what `cake sync` does) and this one is on main now.
 [[slice]]
 id = "sign-wordmark-shop"
+head = "stack/6-signwordmarkshop" # as above
 base = "main"
 title = "serve ui: the sign's name is the README wordmark with shop in the same lettering, bursting out of the sign"
 take = [
@@ -116,6 +118,7 @@ take = [
 # workspace crates; phobos load hit 85 recompiling jj-lib, gix and syn on every change. No outcome or prose: derived.
 [[slice]]
 id = "nix-crane-deps"
+head = "stack/7-nixcranedeps" # as above
 base = "main"
 title = "nix: build with crane; the Rust dependencies are their own derivation, so a code change rebuilds only cake's crates"
 take = ["flake.nix", "flake.lock"]
@@ -228,6 +231,18 @@ take = [
   "crates/cake/src/main.rs~cake_gh::phase::phase",
   "crates/cake/src/main.rs~\"phases\": phases",
   "crates/cake/tests/cake.rs~[\"phases\"]",
+]
+
+# a slice taken out by hand renumbered the ones after it, and eat opened second PRs. Appended; derived.
+[[slice]]
+id = "keep-branch"
+base = "main"
+title = "cake watch: a slice whose number changes keeps its branch and PR"
+take = [
+  "crates/cake/src/heads.rs",
+  "crates/cake/src/main.rs~mod heads;",
+  "crates/cake/src/watch.rs~heads::keep",
+  "crates/cake/tests/watch.rs~fn a_slice_whose_number_changes",
 ]
 
 [fridge]

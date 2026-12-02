@@ -140,10 +140,14 @@ fn a_moved_wip_is_baked_pushed_and_served_once() {
         &["for-each-ref", "--format=%(refname)", "refs/heads/stack"],
     );
     assert_eq!(pushed, "refs/heads/stack/1-one\nrefs/heads/stack/2-two");
-    // the top slice branch is the wip's tree without the records, which are never served
+    // the top slice branch is the wip's tree without the records, which are never served: the same
+    // mode and blob for every other path, and no `.qual` at all
+    let listed = git(&w.origin, &["ls-tree", "-r", "wip/x"]);
+    let served: Vec<&str> = listed.lines().filter(|l| !l.ends_with("\t.qual")).collect();
+    assert_eq!(served.len() + 1, listed.lines().count(), "{listed}");
     assert_eq!(
-        git(&w.origin, &["diff", "--name-only", "stack/2-two", "wip/x"]),
-        ".qual"
+        git(&w.origin, &["ls-tree", "-r", "stack/2-two"]),
+        served.join("\n")
     );
     assert_eq!(
         calls(&w).matches("-X POST repos/o/r/pulls").count(),
@@ -156,6 +160,29 @@ fn a_moved_wip_is_baked_pushed_and_served_once() {
     let v = watch(&w, &t);
     assert_eq!(v[0]["state"], "unchanged", "{v}");
     assert_eq!(calls(&w).len(), before);
+}
+
+/// A slice leaves the plan by hand, with no lock or state kept (a CI run starts like that): the one
+/// after it, now first, is still pushed to its own branch, and no second branch appears.
+#[test]
+fn a_slice_whose_number_changes_keeps_its_branch() {
+    let w = world();
+    let t = targets(&w, "o/r", true);
+    assert_eq!(watch(&w, &t)[0]["state"], "served");
+    let first = git(&w.origin, &["rev-parse", "stack/2-two"]);
+    let dir = w.root.join("cake-x");
+    let two = PLAN[PLAN.find("[[slice]]\nid='two'").unwrap()..].replace("take=[]", "take=['a.txt']");
+    let meta = &PLAN[..PLAN.find("[[slice]]").unwrap()];
+    std::fs::write(dir.join("plan.toml"), format!("{meta}{two}")).unwrap();
+    std::fs::remove_file(dir.join("cake.lock")).unwrap();
+    std::fs::remove_dir_all(w.root.join("state")).unwrap();
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["state"], "served", "{v}");
+    assert_eq!(
+        git(&w.origin, &["for-each-ref", "--format=%(refname)", "refs/heads/stack"]),
+        "refs/heads/stack/1-one\nrefs/heads/stack/2-two"
+    );
+    assert_ne!(git(&w.origin, &["rev-parse", "stack/2-two"]), first);
 }
 
 #[test]
