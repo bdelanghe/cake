@@ -418,10 +418,10 @@ fn signed_orders_prints_the_lines_to_queue_with_the_hash_signed_serve_checks() {
     let out = String::from_utf8(o.stdout).unwrap();
     // above each line, what signing it does: the push, then everything it sends
     let commits = baked_commits(&w);
-    for (n, c) in [(1, &commits[0]), (2, &commits[1])] {
+    for (n, c, base) in [(1, &commits[0], "main"), (2, &commits[1], "cake/pr/1")] {
         assert!(
             out.contains(&format!(
-                "# o/r pr/{n}: branch cake/pr/{n}, origin has none, pushed as {c}: created\n# o/r pr/{n}: opens a new pull request ready for review, base \"main\", title "
+                "# o/r pr/{n}: branch cake/pr/{n}, origin has none, pushed as {c}: created\n# o/r pr/{n}: opens a new pull request ready for review, base \"{base}\", title "
             )),
             "{out}"
         );
@@ -492,10 +492,12 @@ fn an_order_shows_every_person_and_label_and_a_draft_asks_nobody() {
         for line in [
             "# o/r pr/1: the new pull request: asks for review: ann, bo\n",
             "# o/r pr/1: the new pull request: assigns: cy\n",
-            "# o/r pr/1: the new pull request: labels become exactly: l1\n",
+            // labels are derived, so the plan's typed one is neither sent nor shown
+            "# o/r pr/1: the new pull request: labels become exactly: cake\n",
         ] {
             assert!(out.contains(line), "{line}: {out}");
         }
+        assert!(!out.contains("l1\n"), "{out}");
     }
     // a draft: nobody is asked, whatever the plan names; what is sent is what was shown
     let w = world();
@@ -901,7 +903,16 @@ fn signed_orders_plan_order_prints_one_line_that_signed_serve_accepts() {
         .filter(|l| l.contains(": opens a new pull request "))
         .collect();
     assert_eq!(does.len(), 2, "{out}");
-    let lines: Vec<&str> = lines.into_iter().filter(|l| !does.contains(l)).collect();
+    let labels: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.ends_with(": the new pull request: labels become exactly: cake"))
+        .collect();
+    assert_eq!(labels.len(), 2, "{out}");
+    let lines: Vec<&str> = lines
+        .into_iter()
+        .filter(|l| !does.contains(l) && !labels.contains(l))
+        .collect();
     assert_eq!(lines.len(), 6, "{out}");
     // what the signature causes, as comments: never an order
     assert!(

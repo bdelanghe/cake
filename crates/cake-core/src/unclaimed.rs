@@ -118,7 +118,7 @@ mod tests {
         crate::qual::parse(&lines.join("\n"))
     }
 
-    const PLAN: &str = "[[slice]]\nid='old'\ntitle='Old'\ntake=['a.rs#1']\n";
+    const PLAN: &str = "[fridge]\ntake=[]\n[[slice]]\nid='old'\ntitle='Old'\ntake=['a.rs#1']\n";
 
     #[test]
     fn unclaimed_hunks_become_one_draft_slice_per_intent_and_the_plan_then_resolves() {
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn two_intents_under_one_slice_id_are_not_merged() {
-        let cut = Cut::parse("").unwrap();
+        let cut = Cut::parse("[fridge]\ntake=[]\n").unwrap();
         let units = [unit("a.rs", "1"), unit("b.rs", "2")];
         let recs = records(&[
             intent("1", "a.rs", "One", &["slice:s"]),

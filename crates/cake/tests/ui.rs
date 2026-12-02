@@ -867,7 +867,8 @@ fn a_page_is_cached_until_its_plan_changes() {
         PLAN.replace("outcome='Adds A'", "outcome='Adds Alpha'"),
     )
     .unwrap();
-    assert!(get(&s, "/t/0/s/one").contains("1/2 Adds Alpha"));
+    let b = get(&s, "/t/0/s/one");
+    assert!(b.contains("Adds Alpha") && !b.contains("1/2 Adds A"), "{b}");
 }
 
 #[test]

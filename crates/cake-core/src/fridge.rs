@@ -136,8 +136,10 @@ mod tests {
         crate::shelf::parse_date("2026-12-03").unwrap()
     }
 
-    fn record(at: &str,summary: &str, tags: &[&str]) -> String {
-        serde_json::json!({"type": "annotation", "subject": "a.txt", "id": at, "created_at": at,
+    fn record(at: &str, summary: &str, tags: &[&str]) -> String {
+        // an id of its own: records of one day are not one record
+        let id = format!("{at} {}", tags.join(" "));
+        serde_json::json!({"type": "annotation", "subject": "a.txt", "id": id, "created_at": at,
             "body": {"kind": "fridge", "summary": summary, "tags": tags}})
         .to_string()
     }

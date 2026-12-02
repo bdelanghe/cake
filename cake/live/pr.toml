@@ -68,6 +68,7 @@ take = [
   "crates/cake-gh/src/lib.rs~moved",
   "crates/cake-gh/src/lib.rs~requests: reqs",
   "crates/cake-gh/src/lib.rs~part of a stack",
+  "crates/cake-gh/tests/openapi.rs",
   "crates/cake-gh/tests/serve_update.rs",
 ]
 
