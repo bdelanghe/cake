@@ -108,6 +108,23 @@ base = "main"
 title = "nix: build with crane; the Rust dependencies are their own derivation, so a code change rebuilds only cake's crates"
 take = ["flake.nix", "flake.lock"]
 
+# a signed whole-plan order hashed the stack requests and sent none. On the slice whose files it extends. Appended;
+# no outcome or prose: derived.
+[[slice]]
+id = "signed-serve-stacks"
+base = "signed-serve-intents"
+title = "cake signed-serve: a whole-plan order takes a stack apart first and makes it last"
+take = [
+  "crates/cake/src/signed.rs~StackRequests",
+  "crates/cake/src/signed.rs~stacks",
+  "crates/cake/src/signed.rs~plan order v2",
+  "crates/cake/src/signed.rs~numbers",
+  "crates/cake/tests/signed.rs~stack",
+  "crates/cake/tests/signed.rs~plan order v2",
+  "docs/signing.md~plan order v2",
+  "docs/signing.md~Stacks",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"
