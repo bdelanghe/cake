@@ -448,6 +448,16 @@ take = [
   "assets/verb-*.svg",
 ]
 
+# cake's site is linked from cake's PRs only. Stands on the slice that adds [meta.site]. Appended; derived.
+[[slice]]
+id = "site-guard"
+base = "human-pr-text"
+title = "plan: only bdelanghe/cake links cake.place"
+take = [
+  "crates/cake-core/src/cut.rs~only bdelanghe/cake links it",
+  "crates/cake-core/tests/site.rs",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"
