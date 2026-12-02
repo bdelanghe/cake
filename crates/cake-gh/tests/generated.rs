@@ -41,6 +41,15 @@ fn recorded_pull_requests_and_stacks_deserialize_into_the_generated_types() {
     assert_eq!((short.position, short.size), (Some(2), Some(2)));
 }
 
+/// A label made without a description comes back with `description: null` (the description says a
+/// required string): the reply to the eat job's PR #134, which `cake watch` could not read.
+#[test]
+fn a_pull_request_whose_label_has_no_description_is_read() {
+    let v = golden("github/cake/pulls-134-label.json");
+    let pr = cake_gh::Pr::from_github(&v).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((pr.number, pr.labels.as_slice()), (134, &["cake".to_string()][..]));
+}
+
 /// Every request body cake builds is a value of the generated request type for its operation.
 #[test]
 fn every_request_body_cake_builds_is_a_generated_request_type() {
