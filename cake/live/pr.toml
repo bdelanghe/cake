@@ -8,6 +8,13 @@ base = "origin/main"
 trunk = "main"
 branch = "stack/{n}-{slug}"
 
+# the public shop, linked in this repo's PR bodies once it answers (2026-12-02 10:45: it did not resolve)
+[meta.site]
+repo = "bdelanghe/cake"
+url = "https://cake.place"
+text = "Visit the cake shop"
+live = false
+
 # The CI slice (check.yml: hosted runners, the static merge gate, eat) landed as #133 (30cd0be) and left the plan.
 # A slice that changes .github/workflows/ needs its branch pushed by hand first: GITHUB_TOKEN cannot push it.
 # CI adds `draft = true` to every slice, so none is written here.
@@ -20,7 +27,6 @@ id = "human-pr-text"
 base = "main"
 title = "cake serve pr: short titles and plain bodies; a draft requests no reviewers or assignees"
 take = [
-  "README.md",
   "crates/cake-core/src/cut.rs",
   "crates/cake-core/src/derive.rs",
   "crates/cake-core/src/qual.rs",
@@ -329,6 +335,20 @@ take = [
   "crates/cake/src/main.rs~pr-slice --wip COMMIT",
   "crates/cake/tests/pr_slice.rs",
 ]
+
+# the README, from the draft the princess session wrote. Appended; derived.
+[[slice]]
+id = "readme"
+base = "main"
+title = "README: the whole cake on one screen, louder"
+take = ["README.md"]
+
+# the usage text said one merge of a run's top PR; land merges the bottom PR, one at a time. Appended; derived.
+[[slice]]
+id = "land-usage"
+base = "main"
+title = "cake land: its usage text says what it sends"
+take = ["crates/cake/src/main.rs~one squash merge-async per PR"]
 
 [fridge]
 take = []

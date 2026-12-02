@@ -59,6 +59,7 @@ Every key:
 | | `head_prefix` | branch name prefix (default `cake/`) |
 | | `branch` | branch name template: `{n}` place, `{id}`, `{slug}` (first three words of `outcome`) |
 | | `title_words` | most words in an `outcome` (default 6; `ice` fails a longer one) |
+| `[meta.site]` | `repo`, `url`, `text`, `live` | a site to link in the PR bodies of that one `repo`; no link unless `live = true` |
 | `[[slice]]` | `id`, `title` | required |
 | | `take` | what it owns: path globs, `path#id` for one hunk |
 | | `base` | the earlier slice it stands on, or the trunk; absent = the previous slice |

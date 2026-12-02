@@ -52,6 +52,19 @@ pub struct Place {
     pub above: Option<String>,
     /// where each of the slice's files is on GitHub, at a fixed commit
     pub link: std::collections::BTreeMap<String, String>,
+    /// the titles of the slice below and of those above, each linked to its PR where there is a repo
+    pub below: Option<String>,
+    pub carries: Vec<String>,
+    /// the link to the repo's own site, when its plan declares one that is live
+    pub site: Option<String>,
+}
+
+/// `title`, linked to the PR of branch `head` on GitHub repo `on` (by branch: a new PR has no number yet).
+pub fn pr_link(on: &str, head: &str, title: &str) -> String {
+    match on {
+        "" => title.to_string(),
+        on => format!("[{title}](https://github.com/{on}/pulls?q=is%3Apr+head%3A{head})"),
+    }
 }
 
 /// Where each file of the slice that the wip still has is on GitHub repo `on`, at the last commit of

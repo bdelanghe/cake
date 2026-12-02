@@ -1345,6 +1345,54 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
 }
 
 #[test]
+fn a_body_shows_its_stack_in_one_sentence_and_links_the_site_in_the_one_repo_that_has_it() {
+    let d = repo();
+    let p = d.path();
+    let records = [
+        intent("int11111", "a.txt", "Add the bottom"),
+        intent("int22222", "new.txt", "Add the top"),
+    ]
+    .join("\n");
+    std::fs::write(p.join(".qual"), records + "\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "intents"]);
+    let slices = "[[slice]]\nid='pr/1'\nhead='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\nhead='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n";
+    let body = |site: &str, on: &str, slice: &str| {
+        std::fs::write(p.join("plan.toml"), format!("{site}{slices}")).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .args(["serve", "pr", "--wip", "wip", "--plan", "plan.toml", "--dry-run", "--json"])
+            .args(["--github-repo", on])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let out: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let all = out["bodies"].as_array().unwrap().clone();
+        let one = all.iter().find(|b| b["slice"] == slice).expect("the slice's fields");
+        one["body"].as_str().unwrap().to_string()
+    };
+    let pr = |b: &str| format!("https://github.com/o/r/pulls?q=is%3Apr+head%3A{b}");
+    let bottom = body("", "o/r", "pr/1");
+    let top = body("", "o/r", "pr/2");
+    let carries = format!("Carries [Add the top]({}).", pr("pr/2"));
+    let stands = format!("Stands on [Add the bottom]({}).", pr("pr/1"));
+    assert!(bottom.contains(&carries), "{bottom}");
+    assert!(top.contains(&stands), "{top}");
+    for b in [&bottom, &top] {
+        assert!(!b.contains('#') && !b.contains("example.test"), "{b}");
+    }
+    let site = |live: &str| format!("[meta.site]\nrepo='o/r'\nurl='https://example.test'\ntext='See the shop'\n{live}");
+    // declared and live: in that repo, and in no other
+    let link = "[See the shop](https://example.test)";
+    assert!(body(&site("live=true\n"), "o/r", "pr/1").contains(link));
+    assert!(!body(&site("live=true\n"), "o/other", "pr/1").contains("example.test"));
+    // live is declared, never looked up; without it there is no link
+    for off in ["", "live=false\n"] {
+        assert!(!body(&site(off), "o/r", "pr/1").contains("example.test"));
+    }
+}
+
+#[test]
 fn ice_check_fails_when_github_drifted_from_what_the_cake_derives() {
     let d = repo();
     let p = d.path();

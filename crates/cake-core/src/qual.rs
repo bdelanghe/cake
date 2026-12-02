@@ -18,7 +18,8 @@
 //! Title and body are for people (Bobby, 2026-12-02: "readable in a minute tops"): at most
 //! [`MAX_WORDS`] words, and text with a hash, an HTML comment or a record id in it is left out and
 //! counted, never printed. No headers: each sentence is one record's, and ends with links to the files
-//! it is about, at a fixed commit. No record, no sentence: cake's own output says so. The hash of every input ([`Fields::inputs`]) stays out of both: a stale
+//! it is about, at a fixed commit. No record, no sentence: cake's own output says so. Then one sentence
+//! for the stack, and the repo's site when its plan declares one that is live. The hash of every input ([`Fields::inputs`]) stays out of both: a stale
 //! PR is one whose text differs from the text rendered now, which is what `--update` compares.
 
 use std::path::Path;
@@ -315,6 +316,24 @@ fn plural(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
+/// The PR title of `slice`, or `None` when it is held.
+pub fn title(slice: &str, f: &Facts, records: &[Record]) -> Option<String> {
+    let files: Vec<String> = f.files.iter().map(|s| s.path.clone()).collect();
+    let first = for_slice(slice, &files, records).0.first()?.summary.clone();
+    let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+    human(&first, &ids).then_some(first)
+}
+
+/// Where the slice is in its stack, in one sentence; empty when it stands alone.
+fn stack(place: &Place) -> String {
+    match (&place.below, place.carries.join(" and ")) {
+        (None, up) if up.is_empty() => String::new(),
+        (None, up) => format!("Carries {up}."),
+        (Some(b), up) if up.is_empty() => format!("Stands on {b}."),
+        (Some(b), up) => format!("Stands on {b}, carries {up}."),
+    }
+}
+
 /// The PR fields of `slice`, or `None` when it has no intent record (it is held).
 /// `take` is the slice's selectors, `f` what they resolve to (its files and added tests).
 pub fn render(
@@ -334,6 +353,8 @@ pub fn render(
             "take": take,
             "into": place.into,
             "links": place.link,
+            "stack": stack(place),
+            "site": place.site,
             "files": f.files,
             "tests": f.tests,
             "intents": intents,
@@ -398,6 +419,11 @@ pub fn render(
     if left_out > 0 {
         missing.push(format!("{} not shown", plural(left_out, "sentence")));
     }
+    for line in [stack(place), place.site.clone().unwrap_or_default()] {
+        if !line.is_empty() {
+            b = if b.is_empty() { line + "\n" } else { format!("{b}\n{line}\n") };
+        }
+    }
     let mut labels = vec!["cake".to_string()];
     for k in LABELLED {
         if claims.iter().any(|r| r.kind == k) {
@@ -449,6 +475,7 @@ mod tests {
             into: "main".into(),
             above: None,
             link: [("a.rs".to_string(), "https://h/a.rs".to_string())].into(),
+            ..Place::default()
         }
     }
 

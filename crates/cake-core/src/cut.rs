@@ -31,6 +31,20 @@ pub struct Meta {
     pub branch: Option<String>,
     /// The most words a slice's `outcome` may have (default 6); `ice` fails a longer one.
     pub title_words: Option<usize>,
+    /// A public site to link in the PR bodies of one repo. Absent = no link.
+    pub site: Option<Site>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Site {
+    /// The only repo (`owner/name`) whose PR bodies have the link.
+    pub repo: String,
+    pub url: String,
+    /// What the link says.
+    pub text: String,
+    /// Declared, never looked up: the link is in no body until this is true.
+    #[serde(default)]
+    pub live: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]

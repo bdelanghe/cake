@@ -65,7 +65,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
   land ... --merge-approval <chitin msg id>   empathic/*: cake merges nothing there unless Bobby's key- or passkey-verified approval names `<repo>#<n>` and the head sha it lands
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
-  land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
+  land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom, one squash merge-async per PR (expected head sha); a dry run unless --apply
   pr-slice --wip COMMIT --pr-base REF --head REF [--plan PATH] [--base REF]   is a pull request exactly one planned slice, with its intent recorded? the plan (PATH, default cake/live/pr.toml) and the records are read from the pinned wip commit, never from the pull request: an extra or missing hunk, a need of a later slice, no intent record or a wrong one fails; reads only
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
@@ -185,6 +185,19 @@ fn derived_wants(
         .collect();
     let facts = derive::facts(repo, base, wip, &steps)?;
     let on = arg(args, "--github-repo", "");
+    // each slice's branch, the branch below it, and its title linked to its PR (none when it is held)
+    let stack: Vec<(String, String, Option<String>)> = ws
+        .list
+        .iter()
+        .map(|w| {
+            let f = facts.iter().find(|f| f.slice == w.slice);
+            let title = f.and_then(|f| cake_core::qual::title(&w.slice, f, &records));
+            let link = title.map(|t| derive::pr_link(&on, &w.head, &t));
+            (w.head.clone(), w.base.clone(), link)
+        })
+        .collect();
+    let site = cut.meta.site.as_ref().filter(|s| s.live && s.repo == on);
+    let site = site.map(|s| format!("[{}]({})", s.text, s.url));
     for w in &mut ws.list {
         let mut f = facts
             .iter()
@@ -195,6 +208,9 @@ fn derived_wants(
             into: w.base.clone(),
             above: w.above.clone(),
             link: derive::links(repo, wip, &on, &f),
+            below: stack.iter().find(|s| s.0 == w.base).and_then(|s| s.2.clone()),
+            carries: stack.iter().filter(|s| s.1 == w.head).filter_map(|s| s.2.clone()).collect(),
+            site: site.clone(),
         };
         let s = cut
             .slices
