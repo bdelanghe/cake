@@ -132,7 +132,19 @@ pub fn send_gh(gh: &str, req: &Request) -> Result<(u16, Value)> {
     c.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| anyhow::anyhow!("run {gh}: {e}"))?;
+    // ETXTBSY ("Text file busy", os error 26): a program just written is still open for writing in a
+    // child that another thread forked before closing it, until that child execs. It clears in
+    // moments, so spawn again a few times (as Go's os/exec does). Seen on CI: run 46813029079.
+    let mut tries = 0;
+    let mut child = loop {
+        match c.spawn() {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10 * tries));
+            }
+            r => break r.map_err(|e| anyhow::anyhow!("run {gh}: {e}"))?,
+        }
+    };
     {
         let mut i = child.stdin.take().expect("piped");
         if let Some(b) = &body {
