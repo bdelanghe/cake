@@ -75,6 +75,22 @@ base = "main"
 title = "nix: build with crane; the Rust dependencies are their own derivation, so a code change rebuilds only cake's crates"
 take = ["flake.nix", "flake.lock"]
 
+# main's unit test failed with "Text file busy" (run 46813029079) and eat could not read its own PR #134 back (run
+# 46813525759). Appended; no outcome or prose: derived.
+[[slice]]
+id = "github-replies-read"
+base = "main"
+title = "cake-gh: spawn gh again when it is busy, and read a label with no description"
+take = [
+  "crates/cake-gh-gen/src/lib.rs",
+  "crates/cake-gh/spec/github-subset.json",
+  "crates/cake-gh/src/client.rs",
+  "crates/cake-gh/src/generated.rs",
+  "crates/cake-gh/tests/generated.rs",
+  "crates/cake-gh/tests/golden/github/cake/RECORDED.md",
+  "crates/cake-gh/tests/golden/github/cake/pulls-134-label.json",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"
