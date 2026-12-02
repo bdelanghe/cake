@@ -211,6 +211,26 @@ fn derived_wants(
     Ok(ws)
 }
 
+/// The slices to be served (all, or those named by `--only`) whose PR title or body would come
+/// from hand-written text in the cut, each with the raw fields it holds.
+fn hand_typed(cut: &Cut, only: &[String]) -> Vec<(String, Vec<&'static str>)> {
+    cut.slices
+        .iter()
+        .filter(|s| only.is_empty() || only.contains(&s.id))
+        .filter_map(|s| {
+            let f: Vec<&'static str> = [
+                ("outcome", s.outcome.is_some()),
+                ("prose", s.prose.is_some()),
+                ("body", s.body.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(n, has)| has.then_some(n))
+            .collect();
+            (!f.is_empty()).then(|| (s.id.clone(), f))
+        })
+        .collect()
+}
+
 /// The first sentence of the prose's `## Why` section (else of its first paragraph).
 fn why_sentence(prose: &str) -> Option<String> {
     let mut lines = prose.lines();
@@ -1832,6 +1852,22 @@ fn main() -> Result<()> {
             for o in &only {
                 if !cut.slices.iter().any(|s| &s.id == o) {
                     bail!("--only {o}: not a slice of {plan}");
+                }
+            }
+            // PR titles and bodies are never hand-typed (Bobby, 2026-12-01): a served slice whose
+            // title or body would come from the cut's raw `outcome`, `prose` or `body` is refused
+            // until serve derives them from the slice's inputs. A dry run shows it and says so.
+            let typed = hand_typed(&cut, &only);
+            if !typed.is_empty() {
+                let why = format!(
+                    "PR titles and bodies are derived, never hand-typed: {} would serve hand-written text from the cut ({}); serve waits until they are derived from the slice's intent, selector and qualifier records",
+                    typed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(", "),
+                    typed.iter().map(|(id, f)| format!("{id}: {}", f.join("/"))).collect::<Vec<_>>().join("; "),
+                );
+                if dry {
+                    eprintln!("refused when sent: {why}");
+                } else {
+                    bail!("{why}; nothing was sent");
                 }
             }
             let (requests, differences) = if only.is_empty() {

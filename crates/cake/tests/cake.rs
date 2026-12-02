@@ -1152,6 +1152,51 @@ fn serve_pr_to_github_sends_nothing_until_every_slice_branch_is_pushed() {
 }
 
 #[test]
+fn serve_pr_refuses_hand_typed_titles_and_bodies_and_sends_nothing() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\nprose=\"## Why\\nBecause.\"\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    let log = p.join("gh.log");
+    let gh = p.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncat > /dev/null\nprintf 'HTTP/2.0 200 OK\\n\\n[]'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let serve = |extra: &[&str]| {
+        let mut a = vec!["serve", "pr", "--wip", "wip", "--plan", "plan.toml", "--github-repo", "o/r"];
+        a.extend_from_slice(extra);
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .env("CAKE_GH", &gh)
+            .args(&a)
+            .output()
+            .unwrap()
+    };
+    // sending: refused, naming the slice and its raw fields, before any call to GitHub
+    let o = serve(&["--github", "gh"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("never hand-typed"), "{err}");
+    assert!(err.contains("pr/1: outcome/prose"), "{err}");
+    assert!(!err.contains("pr/2:"), "a slice with no raw text is not named: {err}");
+    assert!(err.contains("nothing was sent"), "{err}");
+    assert!(!log.exists(), "GitHub was called");
+    // a dry run still prints the requests, and says the send would be refused
+    let o = serve(&["--dry-run"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("refused when sent"));
+    // --only a slice with no raw text is not held back by another slice's
+    let o = serve(&["--only", "pr/2", "--dry-run"]);
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("refused when sent"));
+}
+
+#[test]
 fn ice_check_fails_when_github_drifted_from_what_the_cake_derives() {
     let d = repo();
     let p = d.path();

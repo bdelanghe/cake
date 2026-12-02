@@ -63,7 +63,7 @@ fn world() -> World {
     let plan = root.join("plan.toml");
     std::fs::write(
         &plan,
-        "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\noutcome='A is longer'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\n",
+        "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\n",
     )
     .unwrap();
     let targets = root.join("targets.toml");
