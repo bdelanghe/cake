@@ -467,6 +467,9 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     assert!(b.contains("querySelectorAll('time[data-local]')") && b.contains("toLocaleDateString"), "{b}");
     // the cake of the day is not on the shelf too
     assert!(!b.contains("<span class=\"cake-name\">gamma</span>"), "{b}");
+    // it wears a loud name, and a screen reader hears the drawing in words
+    assert!(b.contains("<span class=\"day-loud\">THE "), "{b}");
+    assert!(b.contains("a five-tier cake on a stand, wearing a crown, with a heart, an eyeball, a lightning bolt, a flag, a crescent moon and a lollipop"), "{b}");
     // both bakers have a door on the sign, each a drawn baker and the name
     assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"true\"><svg class=\"baker-art\""), "{b}");
     assert!(b.contains("<a href=\"/?baker=p\"><svg class=\"baker-art\""), "{b}");
