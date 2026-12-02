@@ -889,6 +889,50 @@ fn a_malformed_plan_order_is_not_an_order_and_a_slice_named_all_is_a_slice_order
 }
 
 #[test]
+fn a_queued_order_carries_its_printed_lines_as_the_effect_bobby_reads() {
+    let w = world();
+    let listing = String::from_utf8(orders(&w, &[]).stdout).unwrap();
+    let o = orders(&w, &["--queue"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), listing);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    let said: Vec<&str> = calls.lines().filter(|l| l.starts_with("chitin say")).collect();
+    assert_eq!(said.len(), 2, "one per slice: {calls}");
+    for (slice, call) in ["pr/1", "pr/2"].iter().zip(&said) {
+        let of = format!("# o/r {slice}: ");
+        let does: Vec<&str> = listing.lines().filter(|l| l.starts_with(&of)).map(|l| &l[2..]).collect();
+        assert!(does.len() > 1 && does[0].contains("created"), "{listing}");
+        let start = format!("cake serve o/r {slice} plan ");
+        let order = listing.lines().find(|l| l.starts_with(&start)).unwrap();
+        let head = format!("chitin say --as bobby --queue --ask cake serve o/r {slice} --why ");
+        assert!(call.starts_with(&head), "{call}");
+        assert!(call.contains(&format!(" --effect {} --undo partly --undo-how ", does.join("; "))), "{call}");
+        assert!(call.ends_with(&format!(" cake-serve {order}")), "{call}");
+    }
+}
+
+#[test]
+fn an_order_whose_lines_chitin_would_cut_queues_nothing() {
+    let w = world();
+    // a whole plan's lines are longer than chitin keeps
+    let o = orders(&w, &["--plan-order", "--queue"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("nothing was queued"), "{err}");
+    // and one slice that does not fit leaves the one that does unqueued
+    let file = w.work.join("cake/live/pr.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let long = format!("title='two'\nassignees=['{}']", "t".repeat(300));
+    std::fs::write(&file, text.replace("title='two'", &long)).unwrap();
+    let o = orders(&w, &["--queue"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("cake serve o/r pr/2") && err.contains("nothing was queued"), "{err}");
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!calls.contains("chitin say"), "{calls}");
+}
+
+#[test]
 fn a_sender_outside_senders_is_ignored_for_a_plan_order_too() {
     let w = world();
     let sha = plan_order_sha(&w);
