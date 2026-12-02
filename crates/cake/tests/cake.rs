@@ -1909,6 +1909,39 @@ fn list_query_picks_hunks_with_the_hunk_query_language() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("a.txt#"));
 }
 
+/// `cake list` diffs against the plan's `[meta] base`, as show, move and ice do, so its hunk ids
+/// are the plan's; `--base` still wins.
+#[test]
+fn list_diffs_against_the_plans_base() {
+    let d = repo();
+    let p = d.path();
+    // mid: main plus new.txt, so against mid the wip has no new.txt hunk
+    git(p, &["checkout", "-q", "-b", "mid", "main"]);
+    std::fs::write(p.join("new.txt"), "n\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "mid"]);
+    git(p, &["checkout", "-q", "wip"]);
+    std::fs::write(
+        p.join("plan.toml"),
+        "[meta]\nbase = \"mid\"\n\n[fridge]\ntake = []\n",
+    )
+    .unwrap();
+    let paths = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (ok, v) = cake_json(p, &["list"]);
+    assert!(ok, "{v}");
+    assert!(!paths(&v).contains(&"new.txt".to_string()), "{v}");
+    assert!(paths(&v).contains(&"a.txt".to_string()), "{v}");
+    let (ok, v) = cake_json(p, &["list", "--base", "main"]);
+    assert!(ok, "{v}");
+    assert!(paths(&v).contains(&"new.txt".to_string()), "{v}");
+}
+
 /// `cake serve pr` sends a branch GitHub has as the PR base (never `origin/main`), and refuses a
 /// slice that has no changes.
 #[test]
