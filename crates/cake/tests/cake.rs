@@ -1037,7 +1037,7 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         v["requests"][0]["body"]["body"]
             .as_str()
             .unwrap()
-            .contains("1 of 2 · into `main` · under `cake/pr/2`")
+            .contains("Into `main` · under `cake/pr/2`")
     );
     assert_eq!(v["requests"][1]["body"]["base"], "cake/pr/1");
     assert_eq!(
