@@ -169,6 +169,7 @@ pub fn report(repo: &Path, targets: &[PathBuf]) -> Result<Report> {
         .map(|s| Path::new(&s.dir).join("plan.toml"))
         .collect();
     candidates.push(top.join("cake/live/pr.toml"));
+    candidates.push(top.join("cake/slice/cut.toml"));
     candidates.push(top.join("cake/slice/pr.toml"));
     let plan = candidates.into_iter().find(|p| p.is_file());
 
@@ -238,7 +239,7 @@ pub fn report(repo: &Path, targets: &[PathBuf]) -> Result<Report> {
         },
         (Some(w), None, _, _) => (
             format!("cake plan --wip {}", quoted(w)),
-            "no plan yet: this prints a draft (one slice per top-level directory) to save as cake/slice/pr.toml"
+            "no cut yet: this prints a draft (one slice per top-level directory) to save as cake/slice/cut.toml"
                 .to_string(),
         ),
         (Some(w), Some(p), None, _) => (

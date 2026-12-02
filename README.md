@@ -25,7 +25,7 @@ Build once: `cargo build -p cake`, and the binary is `target/debug/cake`. Then, 
 
 ```sh
 mkdir -p cake/slice
-cake plan > cake/slice/pr.toml     # sketch the cake: one slice per top-level directory
+cake plan > cake/slice/cut.toml    # sketch the cake: one slice per top-level directory
 cake show                          # admire every slice with its hunks, and whether it is iced
 cake move <path#id> fridge         # tuck one hunk in the fridge (take <path#id> from `cake show`)
 cake ice                           # prove the cut lossless; writes cake.lock
@@ -98,7 +98,7 @@ There is nothing to undo in your work. The slicing verbs never rewrite your comm
 ## The four magic words ✨
 
 - **wip**: the one commit (the tip of the branch you cut; `--wip`, default `HEAD`).
-- **plan**: a TOML file, default `cake/slice/pr.toml`, that says which files or hunks each slice owns.
+- **plan**: the cut, a TOML file, default `cake/slice/cut.toml` (`pr.toml`, its first name, is still read), that says which files or hunks each slice owns.
 - **cake.lock**: the proof `cake ice` writes: each slice's tree, and that together they rebuild the wip. CI fails if it no longer matches.
 - **fridge**: hunks you hold back on purpose, with a reason. Slices plus fridge rebuild the wip, so held-back code is accounted for, never silently dropped. A cut is **iced** when that holds.
 

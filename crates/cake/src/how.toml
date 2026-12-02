@@ -1,0 +1,50 @@
+# How cake works: the steps of the `/how` page, in order, as data. `verb` is the cake verb
+# that does the step (a test checks each one is in cake's usage), `doing` is the step as a
+# cake maker's callout says it ("Ferris is icing lemon-drizzle"), `says` is the one sentence shown. A step with no
+# `verb` is not built yet, and says so with `not_yet`. The cut step is `cake bake --apply` until
+# the design note's rename to `cake cut` lands.
+
+# what the callouts on /how call the cake, since no one cake is meant there
+cake = "your cake"
+# the word before a verb's first name, as in "cake cut (also cake plan)"
+also = "also"
+# what a step with no verb says in its verb's place
+not_yet = "No cake verb does this yet: the batter bake is not built."
+# the heading over who the cake makers are, and one line of it
+credits = "Who the cake makers are"
+credit = "{name}, for {nod}: {licence}"
+
+[[step]]
+name = "batter"
+verb = "stand"
+doing = "mixing the batter for"
+says = "One commit on wip/<you> holds everything in flight, stood on the newest base."
+
+[[step]]
+name = "bake"
+doing = "baking"
+says = "The batter goes in the oven: it builds and passes its tests before anything is cut."
+
+[[step]]
+name = "ice"
+verb = "ice"
+doing = "icing"
+says = "Every change gets a home: a slice or the fridge. Nothing is lost."
+
+[[step]]
+name = "cut"
+verb = "bake --apply"
+doing = "cutting"
+says = "The cake is cut into slices by intent, as cake/slice/cut.toml says, one branch per slice."
+
+[[step]]
+name = "plate"
+verb = "plate"
+doing = "plating"
+says = "A plated slice is done changing: it is held still and its pull request is marked ready."
+
+[[step]]
+name = "serve"
+verb = "serve"
+doing = "serving"
+says = "Each slice becomes one pull request on GitHub, stacked in order, ready to review."
