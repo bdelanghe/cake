@@ -87,3 +87,64 @@ jobs:
       # gate again, this time by the store's cake instead of `cargo run`.
       - name: the built cake runs (cake/self by the nix-built binary)
         run: ./result/bin/cake ice --check --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949
+
+  # cake eats its own wip (Bobby, 2026-12-01: "make sure cake is always caking"). After both gates pass on a push to
+  # wip/bdelanghe, one `cake watch` pass over this checkout: ice the live plan, bake one commit per slice, push the
+  # stack/* branches with a lease, `cake serve pr --update` through gh. No second pipeline: watch is the verb the
+  # serving host runs (crates/cake/src/watch.rs); this job only gives it a checkout, a token and an empty state dir.
+  #
+  # DRAFTS ONLY, and no auto-merge, until PR fields are derived. Today a slice's PR title and body come from the plan's
+  # hand-typed title, outcome and prose; Bobby's rule (2026-12-02) is that every PR field is derived from the slice's
+  # qualifier records and selectors. So the job serves a copy of the plan with `draft = true` on every slice (a slice
+  # that already says `draft` is a duplicate key, and the job fails closed), and pins nothing: an unpinned slice is
+  # never marked ready, and `cake land` lands only pinned, ready slices. Arming auto-merge is the next stage, not this.
+  #
+  # The token: the run's own GITHUB_TOKEN, contents and pull-requests write, for this job only and only on a push to
+  # the wip (Bobby's own pushes; a pull_request run never reaches this job). Same runner as above (exe-cake-pr, the
+  # repo's one runner). Known limits of that token: GitHub raises no workflow event for its pushes or PRs, so `check`
+  # does not run on the slice PRs it opens; and it cannot push a branch whose commits change .github/workflows/.
+  eat:
+    needs: [ test, nix ]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/wip/bdelanghe'
+    runs-on: [ self-hosted, linux-x64, pr-untrusted ]
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      NIX_CONFIG: extra-experimental-features = nix-command flakes
+    steps:
+      # actions/checkout v7.0.1; the whole history (the plan's base and the wip), and the token kept for `git push`
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: a live plan is on this wip
+        id: plan
+        run: |
+          if [ -f cake/live/pr.toml ]; then echo "found=yes" >> "$GITHUB_OUTPUT"; else echo "no cake/live/pr.toml on this wip: nothing to eat"; fi
+      # The same derivation the nix job just built (a store hit), and gh from the flake's own nixpkgs
+      - name: cake and gh
+        if: steps.plan.outputs.found == 'yes'
+        run: |
+          nix build --print-build-logs .#default -o "$RUNNER_TEMP/cake"
+          nix build --inputs-from . nixpkgs#gh -o "$RUNNER_TEMP/gh"
+          echo "$RUNNER_TEMP/gh/bin" >> "$GITHUB_PATH"
+      - name: the plan, every slice a draft
+        if: steps.plan.outputs.found == 'yes'
+        run: |
+          mkdir -p "$RUNNER_TEMP/eat/state"
+          awk '{ print } $0 == "[[slice]]" { print "draft = true" }' cake/live/pr.toml > "$RUNNER_TEMP/eat/plan.toml"
+          printf '[[wip]]\nrepo = "%s"\nclone = "%s"\nbranch = "%s"\ndir = "%s"\n' \
+            "$GITHUB_REPOSITORY" "$GITHUB_WORKSPACE" "$GITHUB_REF_NAME" "$RUNNER_TEMP/eat" > "$RUNNER_TEMP/eat/targets.toml"
+      - name: cake watch (ice, bake, push stack/*, serve pr --update; no --land)
+        if: steps.plan.outputs.found == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # bake loads each slice's workspace with `cargo metadata --offline`: the toolchain and registry the test job
+          # left in this runner user's home
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          out=$("$RUNNER_TEMP/cake/bin/cake" watch --targets "$RUNNER_TEMP/eat/targets.toml" --state "$RUNNER_TEMP/eat/state")
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -qE '^(served|unchanged) ' || { echo "cake watch did not serve this wip"; exit 1; }

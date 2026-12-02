@@ -8,6 +8,15 @@ base = "origin/main"
 trunk = "main"
 branch = "stack/{n}-{slug}"
 
+# First, on main: GITHUB_TOKEN cannot push a commit that changes .github/workflows/, so this slice's branch was
+# first pushed by hand; the job's later pushes of it change no workflow file against that tip. No outcome or prose:
+# its PR text is what cake derives. CI adds `draft = true` to every slice, so none is written here.
+[[slice]]
+id = "ci-eat-wip"
+base = "main"
+title = "ci: cake eats its own wip; draft slice PRs on every green wip push"
+take = [".github/workflows/check.yml"]
+
 [[slice]]
 id = "signing-doc-generic"
 base = "main"
