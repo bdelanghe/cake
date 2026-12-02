@@ -307,6 +307,20 @@ take = [
   "docs/signing.md~one line each",
 ]
 
+# an order's effect was typed by whoever queued it, so it could differ from the listing. Appended; derived.
+[[slice]]
+id = "queue-with-effect"
+base = "stack-request-lines"
+title = "cake signed-orders --queue: the printed lines are the effect an order is queued with"
+take = [
+  "crates/cake/src/signed_queue.rs",
+  "crates/cake/src/signed.rs~pub mod queue;",
+  "crates/cake/src/main.rs~signed::queue::queue",
+  "crates/cake/src/main.rs~[--queue [--as",
+  "crates/cake/tests/signed.rs~fn a_queued_order_carries",
+  "docs/signing.md~signed-orders … --queue",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"
