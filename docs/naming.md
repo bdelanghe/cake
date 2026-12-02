@@ -12,15 +12,26 @@
   `POST /repos/{o}/{r}/branches/{branch}/rename` (201) left the PR's head at the old name and CLOSED the PR (throwaway PR #16).
   So the head of an open PR is pinned (`head`), and only new stacks follow the naming rule.
 
-## Phases: draft, then pin, then continue
+## The shop's words
+- **batter:** the wip, the one commit everything in flight is mixed into.
+- **cut:** the file that slices the batter, `cake/slice/cut.toml` (first named `pr.toml`); `cake plan` drafts it. Cutting the
+  slices into branches is `cake bake --apply` today; the design note renames that step `cake cut`.
+- **bake:** in the shop's flow, the batter bake: the whole wip builds and passes its tests before anything is cut. Not built yet.
+- **plated:** a slice done planning (below); `cake plate` and `cake unplate`, first named `pin` and `unpin`.
+- **torte:** layers stacked and merged one by one (`cake torte`, `refs/cake/torte/<name>/…`; docs/torte.md where it has landed).
+- **bakehouse:** an owner whose repositories the cake shop shows; its bakers are the wips there, and its head baker is the
+  operator's pick (`CAKE_HEAD_BAKERS="owner=claxbot"`).
+
+## Phases: draft, then plate, then continue
 "There is a time for planning and then there is what already happened." Every derived PR body opens with a glance:
 
     > **1/15 · Agents run from pinned binaries · planning**
     > <the first sentence of the slice's ## Why>
 
 - **planning:** the slice's PR is a draft and free to change.
-- **pinned:** `cake pin <slice>` records the slice's tree and the sha256 of its PR body in `cake.pins`. `cake serve pr` then marks
-  its PR ready for review, and `cake ice --check` fails if the slice's tree or PR body moves, until `cake unpin <slice>`.
-- **ready:** a slice with `draft = false` that is not pinned.
+- **plated:** `cake plate <slice>` records the slice's tree and the sha256 of its PR body in `cake.pins`. `cake serve pr` then marks
+  its PR ready for review, and `cake ice --check` fails if the slice's tree or PR body moves, until `cake unplate <slice>`. The
+  glance still prints this phase as `pinned`: changing the word changes every plated body, so it waits for a re-plate.
+- **ready:** a slice with `draft = false` that is not plated.
 - **merged:** GitHub's state; nothing for cake to hold.
 CI status is not in the glance. It is GitHub's to show and it changes after the body is written.
