@@ -72,13 +72,6 @@ take = [
   "crates/cake-gh/tests/serve_update.rs",
 ]
 
-# main's unit failed on 5985a9b (run 46815928145): the watch test still compared whole trees. Appended; derived.
-[[slice]]
-id = "watch-test-records"
-base = "main"
-title = "cake watch test: the top slice is the wip without its records"
-take = ["crates/cake/tests/watch.rs"]
-
 [[slice]]
 id = "bake-gate-stderr-tail"
 head = "stack/5-bake-gate-quotes" # older branches of this slice are still on the remote
