@@ -25,6 +25,9 @@
           inherit deps;
           default = craneLib.buildPackage (common // {
             cargoArtifacts = deps;
+            # crane's dummy manifests drop `required-features`, so the deps carry an empty stand-in `fakehub`. Cargo
+            # does not rebuild it here (feature `fake` is off), and tests/cake.rs would run it instead of skipping.
+            preBuild = "rm -f target/release/fakehub";
             nativeCheckInputs = [ pkgs.git ];
           });
         };
