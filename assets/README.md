@@ -5,20 +5,20 @@ Cut from the sticker sheet `cake-stickers-2026-11-12.png` (1536x1024, the calm s
 | file | alt text | used in |
 |---|---|---|
 | `wordmark.svg`, `wordmark-dark.svg` | cake: a slice of rainbow layer cake with sprinkles beside the word cake | README header (light and dark; the dark file differs only in the word's colour). Drawn, not cropped: the slice is `mark.svg` unchanged, placed by one transform; added are the word (Nunito Black, SIL OFL, set on an arc and converted to outlines, so no font is needed to show it), the rainbow underline and three rays. Fitted to the sticker's wordmark with a pixel diff (RMSE 0.186). |
-| `tagline.png` | one commit. many PRs. nothing lost. | docs/reference.md |
-| `mascot.png` | the cake mascot, a smiling slice of rainbow layer cake with its arms up | not used yet |
-| `verb-show.png` | cake show: the cake mascot reading a map of a branching diagram | docs/reference.md |
-| `verb-move.png` | cake move: the cake mascot pushing a purple block marked with a right arrow | docs/reference.md |
-| `verb-ice.png` | cake ice: the cake mascot in sunglasses among ice crystals, with a green check mark | docs/reference.md |
-| `verb-bake.png` | cake bake: the cake mascot in a chef's hat holding a spatula beside an oven baking three slices | docs/reference.md |
-| `verb-serve-pr.png` | cake serve pr: the cake mascot in headphones at a laptop beside three pull requests, two with green checks and one with a heart | docs/reference.md |
-| `verb-fridge.png` | cake fridge: the cake mascot resting beside an open fridge holding two slices | docs/reference.md |
+| `tagline.png` | one commit. many PRs. nothing lost. | README header, docs/reference.md |
+| `mascot.png` | the cake mascot, a smiling slice of rainbow layer cake with its arms up | README |
+| `verb-show.png` | cake show: the cake mascot reading a map of a branching diagram | README, docs/reference.md |
+| `verb-move.png` | cake move: the cake mascot pushing a purple block marked with a right arrow | README, docs/reference.md |
+| `verb-ice.png` | cake ice: the cake mascot in sunglasses among ice crystals, with a green check mark | README, docs/reference.md |
+| `verb-bake.png` | cake bake: the cake mascot in a chef's hat holding a spatula beside an oven baking three slices | README, docs/reference.md |
+| `verb-serve-pr.png` | cake serve pr: the cake mascot in headphones at a laptop beside three pull requests, two with green checks and one with a heart | README, docs/reference.md |
+| `verb-fridge.png` | cake fridge: the cake mascot resting beside an open fridge holding two slices | README, docs/reference.md |
 | `favicon-32.png`, `apple-touch-icon.png` | (a page icon: no alt text) the cake slice icon at 32 and 180 pixels | `cake serve ui` `<link rel="icon">` |
 | `mark-iced.png` | check mark icon (beside the word "iced") | `cake serve ui` |
 | `mark-pinned.png` | lock icon (beside the word "pinned") | `cake serve ui` |
 | `mark-fridge.png` | snowflake icon (beside the link "fridge") | `cake serve ui` |
 | `icon-slice.png`, `icon-branch.png`, `icon-check.png`, `icon-lock.png`, `icon-snowflake.png`, `icon-oven.png` | the full-size icons from the sheet's bottom row: a cake slice, a git branch, a green check, a yellow padlock, a snowflake tile, an oven | source for the marks |
-| `mark.svg` | cake: a slice of rainbow layer cake with white icing and sprinkles | the cake shop page (`/`), `<link rel="icon" type="image/svg+xml">` |
+| `mark.svg` | cake: a slice of rainbow layer cake with white icing and sprinkles | README footer, the cake shop page (`/`), `<link rel="icon" type="image/svg+xml">` |
 | `mark-sticker.svg` | (source only, not served) the fitted drawing with its sticker backing, one shared icing fill plus its ink line | input to `make-marks.ts` |
 | `mark-chocolate.svg` | cake: a slice of chocolate layer cake with dark icing and rainbow sprinkles | not used in the UI yet; the same paths as `mark.svg`, a chocolate palette |
 | `make-marks.ts` | (a script, not an image) | writes `mark.svg` from `mark-sticker.svg` (backing removed) and `mark-chocolate.svg` (same paths, chocolate palette); run with `bun make-marks.ts` |
