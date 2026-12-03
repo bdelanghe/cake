@@ -46,7 +46,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   hook pre-tool-use [--log FILE]   log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input
   where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
-  ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock)
+  ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
   plate <slice> / unplate <slice>   a plated slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unplated (cake.pins); pin and unpin are the same verbs
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent
@@ -80,7 +80,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   serve pr ... --only SLICE   serve just that slice of the whole plan (repeatable); it keeps its n/m place
   serve pr ... --derived-only   serve only the slices whose title and body are derived (no outcome, prose or body in the cut) and name the ones held back, instead of refusing the whole plan; `cake watch` passes it
   serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R] [--bodies]   onto what is already open: keep each slice's open PR (PATCH what differs), name every difference; --remote compares each slice's tree with R/<branch>; titles and bodies are derived from the commits and the cut
-  show    the whole cake: every owner with its hunks, and whether it is iced
+  show    the whole cake: every owner with its hunks, each selecting slice's pressure against the lock, and whether it is iced
   move <path#id> <owner|fridge>   send one hunk elsewhere; re-ices, and leaves the plan alone if it would not be iced
   show --foryou | --fridge   the stale slices (oldest first, with land / fridge / toss), or the fridge and how long it has been there
   toss <slice|fridge> [--apply]   throw a slice away on purpose: a dry run says what goes; --apply takes it out of the plan and logs it (cake.oplog)
@@ -181,6 +181,23 @@ fn derived_wants(
         .map(|s| (s.owner.clone(), s.tree.clone()))
         .collect();
     let facts = derive::facts(repo, base, wip, &steps)?;
+    // a slice that selects shows its selectors and what changed since the last serve: the
+    // pressure against the lock on disk (`--lock`), the last iced state
+    let (cut, pressure) = if cut.slices.iter().any(|s| !s.selects.is_empty()) {
+        let last = std::fs::read_to_string(arg(args, "--lock", "cake.lock"))
+            .ok()
+            .and_then(|t| lock::Lock::parse(&t).ok());
+        let us = tree::units(repo, base, wip)?;
+        let cut = selector::attached(cut, repo, base, wip, Some(&us), last.as_ref())?;
+        let p = cake_core::pressure::of(&us, &cut, last.as_ref());
+        (cut, p)
+    } else {
+        (
+            std::borrow::Cow::Borrowed(cut),
+            cake_core::pressure::Pressure::default(),
+        )
+    };
+    let cut: &Cut = &cut;
     for w in &mut ws.list {
         let mut f = facts
             .iter()
@@ -210,7 +227,22 @@ fn derived_wants(
             into: w.base.clone(),
             above: w.above.clone(),
         };
-        if let Some(r) = cake_core::qual::render(&w.slice, &s.take, f, &place, &records) {
+        let mut sel = cake_core::qual::Selected {
+            selectors: vec![],
+            pressure: pressure
+                .rows
+                .iter()
+                .filter(|r| r.slice == w.slice)
+                .cloned()
+                .collect(),
+        };
+        for n in &s.selects {
+            if let Some(x) = cut.selections.get(n) {
+                let file = selector::Selector::load(&selector::dir(repo), n)?;
+                sel.selectors.push((file, x.resolution.clone()));
+            }
+        }
+        if let Some(r) = cake_core::qual::render(&w.slice, &s.take, &sel, f, &place, &records) {
             w.title = r.title;
             w.body = r.body;
             w.labels = Some(r.labels);
@@ -543,19 +575,44 @@ fn main() -> Result<()> {
             // named selectors: re-iced, a resolution whose inputs did not change reuses the lock's
             // record; the --check gate re-resolves every one and compares
             let prev = if check { None } else { prev_lock() };
-            let iced = selector::attached(&cut, &repo, &base, &wip, None, prev.as_ref())
+            // the pressure, when a slice selects: each selection against the lock on disk (under
+            // --check too); information, except overlap, which resolve refuses as a contest
+            let selects = cut.slices.iter().any(|s| !s.selects.is_empty());
+            let us = if selects {
+                tree::units(&repo, &base, &wip).ok()
+            } else {
+                None
+            };
+            let attached =
+                selector::attached(&cut, &repo, &base, &wip, us.as_deref(), prev.as_ref());
+            let pressure = match (&us, &attached) {
+                (Some(us), Ok(c)) => Some(cake_core::pressure::of(us, c, prev_lock().as_ref())),
+                _ => None,
+            };
+            // a refusal: the pressure on stdout and the reasons on stderr, or one JSON object
+            let refused = |why: &Vec<String>| {
+                if as_json {
+                    let mut v = json!({"iced": false, "reasons": why, "written": false});
+                    if let Some(p) = &pressure {
+                        v["pressure"] = json!(p.rows);
+                    }
+                    show(v);
+                } else {
+                    if let Some(p) = &pressure {
+                        print!("{}", p.table());
+                    }
+                    for x in why {
+                        eprintln!("{x}");
+                    }
+                }
+            };
+            let iced = attached
                 .map_err(|e| vec![format!("{e:#}")])
                 .and_then(|c| lock::ice(&repo, &base, &wip, &text, &c).map(|l| (c, l)));
             let (cut, now) = match iced {
                 Ok(x) => x,
                 Err(why) => {
-                    if as_json {
-                        show(json!({"iced": false, "reasons": why, "written": false}));
-                    } else {
-                        for x in &why {
-                            eprintln!("{x}");
-                        }
-                    }
+                    refused(&why);
                     bail!("not iced: {} problem(s) (see `cake crumbs`)", why.len());
                 }
             };
@@ -568,13 +625,7 @@ fn main() -> Result<()> {
                     Err(e) => vec![e.to_string()],
                 };
                 if !why.is_empty() {
-                    if as_json {
-                        show(json!({"iced": false, "reasons": why, "written": false}));
-                    } else {
-                        for x in &why {
-                            eprintln!("{x}");
-                        }
-                    }
+                    refused(&why);
                     bail!("not iced: {lock_path} is stale or missing (run `cake ice` to re-ice)");
                 }
                 // pinned slices hold still: same tree, same PR body, until unpinned
@@ -645,11 +696,17 @@ fn main() -> Result<()> {
                 if !now.selectors.is_empty() {
                     v["selectors"] = json!(now.selectors);
                 }
+                if let Some(p) = &pressure {
+                    v["pressure"] = json!(p.rows);
+                }
                 show(v);
             } else {
                 // each selection, an empty one shown red
                 for (name, s) in &cut.selections {
                     println!("selector {name}: {}; {}", s.summary(), s.how());
+                }
+                if let Some(p) = &pressure {
+                    print!("{}", p.table());
                 }
                 println!(
                     "iced: {} steps (slices + fridge); tree identical to {wip}; {lock_path} {}",
@@ -2547,11 +2604,25 @@ fn main() -> Result<()> {
                     None,
                 ),
             };
+            // each slice's pressure against the lock, when a slice selects
+            let pressure = cut
+                .slices
+                .iter()
+                .any(|s| !s.selects.is_empty())
+                .then(|| cake_core::pressure::of(&us, &cut, prev_lock().as_ref()));
+            let with_pressure = |mut v: serde_json::Value| {
+                if let Some(p) = &pressure {
+                    v["pressure"] = json!(p.by_slice(&cut));
+                }
+                v
+            };
             match (&shown, as_json) {
-                (Ok(owners), true) => show(
+                (Ok(owners), true) => show(with_pressure(
                     json!({"iced": iced.is_none(), "reasons": iced.unwrap_or_default(), "owners": owners, "shelf": shelf}),
-                ),
-                (Err(why), true) => show(json!({"iced": false, "reasons": why, "owners": []})),
+                )),
+                (Err(why), true) => show(with_pressure(
+                    json!({"iced": false, "reasons": why, "owners": []}),
+                )),
                 (Ok(owners), false) => {
                     for o in owners {
                         println!("{} ({} hunks)", o.owner, o.hunks.len());
@@ -2563,12 +2634,18 @@ fn main() -> Result<()> {
                             }
                         }
                     }
+                    if let Some(p) = &pressure {
+                        print!("{}", p.sections(&cut));
+                    }
                     println!("{}", if iced.is_none() { "iced" } else { "not iced" });
                     for f in &shelf.foryou {
                         println!("stale: {}  [{}]", f.line, f.choices.join(" / "));
                     }
                 }
                 (Err(why), false) => {
+                    if let Some(p) = &pressure {
+                        print!("{}", p.sections(&cut));
+                    }
                     for x in why {
                         eprintln!("{x}");
                     }

@@ -2255,3 +2255,166 @@ fn cake_select_prints_a_selection_and_ice_records_and_reuses_it() {
     let (ok, _, err) = cake(&["ice", "--check"]);
     assert!(!ok && err.contains("selector retry"), "{err}");
 }
+
+/// The pressure (docs/selectors.md, "## Pressure"): `cake ice` prints the table against the lock
+/// on disk, `cake show` a section per slice (text and JSON); only overlap refuses `ice`, and a plan
+/// that selects nothing prints none.
+#[test]
+fn cake_ice_and_show_print_the_pressure() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let g = |a: &[&str]| git(p, &[&["-c", "commit.gpgsign=false"][..], a].concat());
+    g(&["init", "-q", "-b", "main"]);
+    g(&["config", "user.email", "t@t"]);
+    g(&["config", "user.name", "t"]);
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    let lib =
+        "pub fn keep() -> u32 {\n    1\n}\n\npub fn retry_budget(n: u32) -> u32 {\n    n * 2\n}\n";
+    std::fs::write(p.join("src/lib.rs"), lib).unwrap();
+    g(&["add", "-A"]);
+    g(&["commit", "-qm", "base"]);
+    g(&["checkout", "-q", "-b", "wip"]);
+    let lib = lib
+        .replace("    1\n", "    10\n")
+        .replace("n * 2", "n.min(5)");
+    std::fs::write(p.join("src/lib.rs"), &lib).unwrap();
+    // an intent record, so the slices' PR fields render
+    std::fs::write(
+        p.join(".qual"),
+        intent("i1", "src/lib.rs", "Bound retries") + "\n",
+    )
+    .unwrap();
+    g(&["add", ".qual"]);
+    g(&["commit", "-qam", "wip"]);
+    std::fs::create_dir_all(p.join("cake/selectors")).unwrap();
+    let record = "ab".repeat(32);
+    for (name, item) in [("retry", "retry_budget"), ("later", "not_written_yet")] {
+        std::fs::write(
+            p.join(format!("cake/selectors/{name}.toml")),
+            format!(
+                "name = \"{name}\"\nrecord = \"{record}\"\n\n[[find]]\nengine = \"tree-sitter\"\nlang = \"rust\"\nquery = '''(function_item name: (identifier) @n (#eq? @n \"{item}\")) @item'''\n"
+            ),
+        )
+        .unwrap();
+    }
+    let plan = |s2_take: &str| {
+        std::fs::write(
+            p.join("plan.toml"),
+            format!("[[slice]]\nid = \"s1\"\ntitle = \"retry\"\nselects = [\"retry\", \"later\"]\n\n[[slice]]\nid = \"s2\"\ntitle = \"rest\"\ntake = [{s2_take}]\n\n[fridge]\ntake = []\nnever = [\".qual\"]\n"),
+        )
+        .unwrap()
+    };
+    plan("\"src/**\"");
+    let cake = |a: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .args(a)
+            .args(["--repo", ".", "--wip", "wip", "--plan", "plan.toml"])
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let empty = "no changed line inside its 0 spans yet (red: work to do)";
+
+    // no lock yet: `later` is red, `retry` a first resolution; both information
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains(&format!("pressure\n  empty later in s1: {empty}\n  first retry in s1: 2 changed lines in 2 spans: src/lib.rs:-6 src/lib.rs:+6; the lock has no earlier resolution to compare with\niced: ")),
+        "{out}"
+    );
+    // nothing changed since: only the red one is left
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains(&format!("pressure\n  empty later in s1: {empty}\niced: ")),
+        "{out}"
+    );
+
+    // retry_budget grows a line
+    std::fs::write(
+        p.join("src/lib.rs"),
+        lib.replace("    n.min(5)\n", "    let _m = 5;\n    n.min(5)\n"),
+    )
+    .unwrap();
+    g(&["commit", "-qam", "more"]);
+    let grew = "grew retry: +1 changed line src/lib.rs:+6, in span src/lib.rs:+5-8";
+    let (ok, out, err) = cake(&["show"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains(&format!(
+            "pressure\n  s1\n    empty later: {empty}\n    {grew}\niced\n"
+        )),
+        "{out}"
+    );
+    let (ok, out, err) = cake(&["show", "--json"]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["pressure"][0]["slice"], "s1");
+    assert_eq!(v["pressure"][0]["rows"][1]["signal"], "grew");
+    assert_eq!(
+        v["pressure"][0]["rows"][1]["lines"],
+        serde_json::json!(["src/lib.rs:+6"])
+    );
+    // the gate fails for the stale lock, and shows what moved
+    let (ok, out, err) = cake(&["ice", "--check"]);
+    assert!(!ok && err.contains("wip moved"), "{err}");
+    assert!(out.contains("  grew retry in s1: +1 changed line"), "{out}");
+    // s1's PR body: each selector, and what changed since the lock (the last serve)
+    let (ok, out, err) = cake(&["serve", "pr", "--github-repo", "o/r", "--dry-run", "--json"]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let bodies: Vec<&str> = v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["body"]["body"].as_str())
+        .collect();
+    let s1 = bodies
+        .iter()
+        .find(|b| b.contains("### `retry`"))
+        .unwrap_or_else(|| panic!("{bodies:?}"));
+    for want in [
+        "## Selectors\n\n### `retry`\n\nRecord `abababababab` · side both · 3 changed lines in 2 spans: `src/lib.rs:-5-7` `src/lib.rs:+5-8`\n",
+        "### `later`\n\nRecord `abababababab` · side both · empty (red: no changed line inside its 0 spans yet)\n",
+        "## Since the last serve\n\n- **grew** `retry`: +1 changed line `src/lib.rs:+6`, in span `src/lib.rs:+5-8`\n",
+    ] {
+        assert!(s1.contains(want), "{want:?} not in:\n{s1}");
+    }
+    // s2 only takes: no section of its own
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains("## Selectors\n\n- `src/**`\n") && !b.contains("Since the last serve")),
+        "{bodies:?}"
+    );
+    let (ok, out, err) = cake(&["ice", "--json"]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["iced"], true);
+    assert_eq!(v["pressure"][1]["signal"], "grew");
+
+    // a line of retry's that s2 also takes: overlap, and ice refuses
+    plan("\"src/lib.rs:+6\", \"src/**\"");
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("  overlap retry in s1: src/lib.rs:+6 also claimed by take in s2; ice refuses until one narrows\n"),
+        "{out}"
+    );
+    assert!(err.contains("contested: src/lib.rs:+6 in src/lib.rs#"), "{err}");
+
+    // a plan that selects nothing has no pressure
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid = \"s1\"\ntitle = \"all\"\ntake = [\"src/**\"]\n\n[fridge]\ntake = []\nnever = [\".qual\"]\n",
+    )
+    .unwrap();
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(ok, "{err}");
+    assert!(!out.contains("pressure"), "{out}");
+}

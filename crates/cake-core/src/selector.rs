@@ -414,6 +414,31 @@ pub struct Record {
     pub lines: usize,
     /// sha256 over each selected line as `path:+N<TAB>text<LF>` (or `path:-N`), in diff order
     pub selected_sha256: String,
+    /// Each selected line as `<key> path:+N` (or `path:-N`), in diff order; the key is
+    /// [`text_key`] of its text. The pressure ([`crate::pressure`]) compares these by path, side
+    /// and key, not by number, so a line that only moved (a rebase onto a newer base) is the same
+    /// line. `None` in a lock written before this field: no previous resolution to compare with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<Vec<String>>,
+}
+
+impl Record {
+    /// How much it holds, or that it is empty (red).
+    pub fn summary(&self) -> String {
+        let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        let spans = count(self.spans.len(), "span");
+        if self.lines == 0 {
+            format!("empty (red: no changed line inside its {spans} yet)")
+        } else {
+            format!("{} in {spans}", count(self.lines, "changed line"))
+        }
+    }
+}
+
+/// What a selected line is compared by, besides its path and side: the first 16 hex digits of the
+/// sha256 of its text.
+pub fn text_key(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))[..16].to_string()
 }
 
 /// One changed line a selection holds: `path:+N` (added, wip line N) or `path:-N` (removed, base
@@ -469,15 +494,9 @@ impl Selection {
         self.atoms.is_empty()
     }
 
-    /// How much it holds, or that it is empty (red).
+    /// How much it holds, or that it is empty (red): its resolution's [`Record::summary`].
     pub fn summary(&self) -> String {
-        let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
-        let spans = count(self.resolution.spans.len(), "span");
-        if self.is_empty() {
-            format!("empty (red: no changed line inside its {spans} yet)")
-        } else {
-            format!("{} in {spans}", count(self.atoms.len(), "changed line"))
-        }
+        self.resolution.summary()
     }
 
     /// Where its spans came from.
@@ -761,6 +780,12 @@ fn select(
             spans: spans.iter().map(|x| x.to_string()).collect(),
             lines: atoms.len(),
             selected_sha256: format!("{:x}", h.finalize()),
+            selected: Some(
+                atoms
+                    .iter()
+                    .map(|a| format!("{} {a}", text_key(&a.text)))
+                    .collect(),
+            ),
         },
         cached,
         atoms,

@@ -9,6 +9,7 @@ pub mod fix;
 pub mod lock;
 pub mod pins;
 pub mod plan;
+pub mod pressure;
 pub mod qual;
 pub mod records;
 pub mod resolve;
