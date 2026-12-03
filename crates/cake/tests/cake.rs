@@ -2112,6 +2112,7 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
     let o = cake(&["status", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["slices"][0]["state"], "none");
+    assert_eq!(v["phases"][0]["phase"]["state"], "no-pr");
     // every call was a GET of a pulls list for the slice's own head branch
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(
