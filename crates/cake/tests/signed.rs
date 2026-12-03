@@ -1246,6 +1246,50 @@ fn the_plan_order_hash_changes_with_a_slices_content_when_every_title_and_body_i
 }
 
 #[test]
+fn an_order_that_changes_a_pull_request_already_ready_calls_it_out() {
+    let w = world();
+    stacked_on_github(&w);
+    // #7 is ready, #8 is a draft
+    let f = w.state.parent().unwrap().join("pull-8.json");
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    v[0]["draft"] = serde_json::json!(true);
+    std::fs::write(&f, v.to_string()).unwrap();
+    for extra in [&[][..], &["--plan-order"][..]] {
+        let out = String::from_utf8(orders(&w, extra).stdout).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("# o/r pr/1: branch "))
+            .unwrap();
+        assert_eq!(
+            lines[at + 1],
+            "# o/r pr/1: ALREADY READY FOR REVIEW: #7 is not a draft, and this changes it",
+            "{out}"
+        );
+        assert_eq!(out.matches("ALREADY READY").count(), 1, "{out}");
+        assert!(out.contains("# o/r pr/2: makes its pull request ready for review"), "{out}");
+        assert_eq!(lines.last().unwrap().split(' ').next(), Some("cake"), "{out}");
+    }
+    // the hash covers it: an order signed while #7 was a draft sends nothing once it is ready
+    let f = w.state.parent().unwrap().join("pull-7.json");
+    let text = std::fs::read_to_string(&f).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    v[0]["draft"] = serde_json::json!(true);
+    std::fs::write(&f, v.to_string()).unwrap();
+    let sha = plan_sha(&w);
+    std::fs::write(&f, text).unwrap();
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("the plan changed since it was approved"), "{calls}");
+    assert!(!calls.contains("-X PATCH"), "{calls}");
+}
+
+#[test]
 fn a_plan_that_cannot_be_served_whole_gets_no_plan_order() {
     let w = world();
     let sha = whole_plan_sha(&w);

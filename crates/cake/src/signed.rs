@@ -35,6 +35,9 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
+#[path = "signed_ready.rs"]
+pub mod ready;
+
 #[derive(Debug, Deserialize)]
 pub struct Target {
     /// `owner/name` on GitHub
