@@ -9,7 +9,8 @@
 //! - one `<name>.<state>.html` file per [`Part`] in [`parts`];
 //! - `parts.json`: the same list as JSON (`name`, `state`, `file`, `description`), the one file
 //!   `design/storybook/`'s story generator reads;
-//! - `generator.json`: the recipe's layers, moods and rules, for the Recipe and Rules pages.
+//! - `generator.json`: the recipe's layers, moods and rules, for the Recipe and Rules pages;
+//! - `guide.json`: when to use each component, and what to do and not do with it.
 //!
 //! This verb is left out of `main.rs`'s `USAGE` string on purpose: it is a tool for the design
 //! build, not part of the day-to-day verb list. `docs/reference.md` documents it.
@@ -98,6 +99,150 @@ fn recipe() -> Value {
         "moods": art::MOODS.iter().map(|(name, when, does)| json!({"name": name, "when": when, "does": does})).collect::<Vec<_>>(),
         "rules": art::RULES.iter().map(|r| json!({"name": r.name, "says": r.says, "kept_by": {"file": r.kept_by.0, "test": r.kept_by.1}})).collect::<Vec<_>>(),
     })
+}
+
+/// One line of guidance for a component.
+struct Line {
+    kind: &'static str,
+    says: &'static str,
+    /// a file, and what it says or the name of the test in it that holds the line; `tests/parts.rs`
+    /// fails when the file no longer has those words
+    from: (&'static str, &'static str),
+    /// the source does not say this in so many words: it follows from what it says
+    derived: bool,
+}
+
+const WHEN: &str = "when to use";
+const DO: &str = "do";
+const DONT: &str = "don't";
+const ART: &str = "crates/cake/src/ui/art.rs";
+const UI: &str = "crates/cake/src/ui.rs";
+const UI_TESTS: &str = "crates/cake/tests/ui.rs";
+
+const fn says(kind: &'static str, says: &'static str, file: &'static str, words: &'static str) -> Line {
+    Line { kind, says, from: (file, words), derived: false }
+}
+
+const fn derived(kind: &'static str, says: &'static str, file: &'static str, words: &'static str) -> Line {
+    Line { kind, says, from: (file, words), derived: true }
+}
+
+/// When to use each component, and what to do and not do with it: only what a rule or the code
+/// already holds.
+const GUIDE: [(&str, &[Line]); 13] = [
+    (
+        "cake",
+        &[
+            derived(WHEN, "To show one repository, and where its slices stand.", ART, "A cake is really sliced. Every served slice is a piece gone from the top tier"),
+            says(DO, "Put the words beside it. They carry every fact; the drawing is hidden from a screen reader.", ART, "Every drawing is decoration (`aria-hidden`): the words beside it, seen or only heard, carry"),
+            says(DONT, "Pick a part by hand, or draw one for one project.", ART, "Nobody picks, and nothing is drawn for one project."),
+            says(DONT, "Give a drawing a colour of its own. It names tokens.", ART, "a_cake_holds_no_colour_of_its_own_only_names"),
+        ],
+    ),
+    (
+        "cake-of-the-day",
+        &[
+            says(WHEN, "Once, for the first thing that needs attention.", UI, "The cake of the day: the first thing that needs him"),
+            says(DO, "Keep it the repository's own cake. Only the crown, the sparkles and the empty hands are new.", ART, "the_cake_of_the_day_is_the_same_cake_with_a_crown_and_sparkles"),
+            says(DONT, "Crown any other cake.", ART, "Only the cake of the day is crowned."),
+        ],
+    ),
+    (
+        "slice",
+        &[
+            derived(WHEN, "For one slice of a plan, in the list on its cake's screen.", UI_TESTS, "a_cake_screen_lists_as_many_slices_as_the_budget_leaves_each_drawn_and_a_link"),
+            says(DO, "Show its state as a shape, not only a colour.", ART, "a_slice_is_drawn_by_its_state_in_shape_not_only_colour"),
+            says(DONT, "Put a planned slice on a plate. It has not left the cake.", ART, "plate, because it has not left the cake."),
+        ],
+    ),
+    (
+        "baker",
+        &[
+            says(WHEN, "On a baker's door, beside the name.", UI, "drawn as a face under a chef's hat beside the name"),
+            derived(DO, "Give the door words: every link has some.", UI_TESTS, "a link with no words"),
+            says(DONT, "Add a door past the limit. One door leads to all the bakers.", UI, "one door to all the bakers when there are more"),
+        ],
+    ),
+    (
+        "lettering",
+        &[
+            derived(WHEN, "For a baker's name on a door.", UI, "a name with a drawn sign shows the sign, and keeps its real text for a screen reader"),
+            says(DO, "Keep the name beside it as text.", ART, "a drawing, so the page keeps the name beside it as text for a screen reader."),
+            says(DONT, "Pipe a name it has no letter for, or one too long. That name is set in plain type.", ART, "a_name_is_piped_on_a_sign_or_left_to_plain_type"),
+        ],
+    ),
+    (
+        "rotary",
+        &[
+            says(WHEN, "When there is more than one screen. With one, there is no rotary.", UI, "Nothing at all when there is"),
+            says(DO, "Name what turns, for a screen reader.", UI, "names what turns"),
+            says(DONT, "Say how many more there are.", UI, "Always more, never how many."),
+            derived(DONT, "Link past the last screen. It is not found.", UI_TESTS, "a_screen_past_the_end_of_a_rotary_is_not_found"),
+        ],
+    ),
+    (
+        "day",
+        &[
+            derived(WHEN, "First in the window, before the shelf.", UI_TESTS, "the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen"),
+            says(DO, "Make the whole of it one link, named by the full sentence for a screen reader.", UI, "that says everything, and that link's name for a screen reader is the full sentence, with the"),
+            says(DONT, "Link it when nothing needs you. It is a cake and three words.", UI, "drawing told in words. With nothing that needs him, a cake and three words, and no link."),
+        ],
+    ),
+    (
+        "difference",
+        &[
+            says(WHEN, "On a slice's page, for one difference from GitHub, in full.", UI, "The same difference, in full, for the slice page"),
+            says(DO, "State both sides in words.", UI, "anything else states both sides in words."),
+            says(DONT, "Cut a body short. Both texts are whole.", UI, "(never truncated)"),
+            says(DONT, "Show the raw JSON value.", UI, "One side of a difference, in words: never the raw JSON value."),
+        ],
+    ),
+    (
+        "changeling-diff",
+        &[
+            says(WHEN, "To link to the diff of a branch.", UI, "A link to the diff of `branch` in Changeling"),
+            says(DO, "Name the repository in the link's text, so a list of them reads apart.", UI, "The link text names the repository, so a list of them reads apart."),
+            derived(DONT, "Make up a base. With none known, it is the default branch.", UI, "the repository's default branch (Changeling's compare with the base left out)."),
+        ],
+    ),
+    (
+        "plain-error",
+        &[
+            says(WHEN, "When a cake command fails for a target.", UI, "What a page says when a cake command fails for a target"),
+            says(DO, "Say one plain sentence that names the missing part.", UI, "one plain sentence naming the part that is"),
+            says(DONT, "Put the command's own output on the page.", UI_TESTS, "a_target_that_cannot_be_read_says_so_in_a_sentence_not_in_command_output"),
+        ],
+    ),
+    (
+        "status-mark",
+        &[
+            says(WHEN, "Beside the word for pinned, iced or fridge.", UI, "the status marks (lock = pinned, check = iced, snowflake = fridge)"),
+            says(DO, "Say what the picture is; the word beside it says what it means.", UI, "A status mark with its own alt text (a screen reader says what the picture is; the word beside"),
+            derived(DONT, "Leave its alt text empty.", UI_TESTS, "the_favicon_and_status_marks_are_served_and_every_image_has_alt_text"),
+        ],
+    ),
+    (
+        "mark",
+        &[
+            derived(WHEN, "Where cake shows itself, as an image.", "design/storybook/stories/docs/mark.stories.js", "the rainbow palette used everywhere cake shows itself"),
+            says(DO, "Say what the picture is, except beside the shop's name, where it is decoration.", UI_TESTS, "the_favicon_and_status_marks_are_served_and_every_image_has_alt_text"),
+            says(DONT, "Inline two marks on one page. Their ids collide.", "design/storybook/stories/docs/mark.stories.js", "inlining both SVGs on one page would make those ids"),
+        ],
+    ),
+    (
+        "generator",
+        &[
+            says(WHEN, "To show the parts in the design system. In the shop, nobody picks.", ART, "The shop never calls this: there, nobody picks."),
+            says(DO, "Add a part as a word in its list and a shape, or a colour rule, of the same name.", ART, "Adding a part is adding a word here and a"),
+            says(DONT, "Change the recipe's name, except to reshuffle every cake on purpose.", ART, "Change it only to reshuffle every cake"),
+        ],
+    ),
+];
+
+/// [`GUIDE`] as data: what `guide.json` holds.
+fn guide() -> Value {
+    let line = |l: &Line| json!({"kind": l.kind, "says": l.says, "derived": l.derived, "from": {"file": l.from.0, "words": l.from.1}});
+    GUIDE.iter().map(|(name, lines)| json!({"name": name, "lines": lines.iter().map(line).collect::<Vec<_>>()})).collect()
 }
 
 /// Every part `cake ui parts` writes.
@@ -292,5 +437,7 @@ pub fn write(out: &Path) -> Result<Vec<Part>> {
         .with_context(|| format!("writing {out:?}/parts.json"))?;
     fs::write(out.join("generator.json"), format!("{}\n", serde_json::to_string_pretty(&recipe())?))
         .with_context(|| format!("writing {out:?}/generator.json"))?;
+    fs::write(out.join("guide.json"), format!("{}\n", serde_json::to_string_pretty(&guide())?))
+        .with_context(|| format!("writing {out:?}/guide.json"))?;
     Ok(ps)
 }

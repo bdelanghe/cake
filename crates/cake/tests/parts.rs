@@ -121,6 +121,32 @@ fn generator_json_lists_every_layer_and_each_part_of_it_is_drawn() {
     }
 }
 
+#[test]
+fn every_component_has_guidance_and_every_line_of_it_has_its_source() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("parts");
+    run(&out);
+    let guide: Value = serde_json::from_str(&std::fs::read_to_string(out.join("guide.json")).unwrap()).unwrap();
+    let guide = guide.as_array().unwrap();
+    let of: HashSet<String> = index(&out).iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
+    let guided: HashSet<String> = guide.iter().map(|g| g["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(of, guided, "a component with no guidance, or guidance for none");
+    for g in guide {
+        let lines = g["lines"].as_array().unwrap();
+        for kind in ["when to use", "do", "don't"] {
+            assert!(lines.iter().any(|l| l["kind"] == kind), "{}: no {kind}", g["name"]);
+        }
+        for l in lines {
+            let (file, words) = (l["from"]["file"].as_str().unwrap(), l["from"]["words"].as_str().unwrap());
+            let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(file)).unwrap();
+            assert!(text.contains(words), "{file} no longer says {words:?}");
+            if !words.contains(' ') {
+                assert_test_is_there(file, words);
+            }
+        }
+    }
+}
+
 /// A rule names the test that holds it: that test is in that file, as a test.
 fn assert_test_is_there(file: &str, test: &str) {
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(file)).unwrap();

@@ -30,6 +30,10 @@ Hosted at **https://design.tail556f5b.ts.net/cake/** (the server that mounts thi
   `crates/cake/src/ui/art.rs`, in the lists the drawings are made with. `cake ui parts` writes them
   to `parts/generator.json`, which `recipe.stories.js` and `rules.stories.js` read, and draws every
   part of every layer as a fragment (Components/Generator). None of it is copied.
+- **Guidance**: when to use each component, and what to do and not do with it, is in `parts.rs`
+  beside the components, and is written to `parts/guide.json`. Each line names the file, and the
+  words or the test there, that it comes from; a `cargo test` fails when those are gone. A line that
+  only follows from its source is marked derived.
 - **Voice and Rules**: wording transcribed from a hand-made design doc (`gen-ds.ts`, a one-off
   scratchpad script written before this Storybook existed, outside this repo and not part of the
   build). The transcription is the source now: `storybook/stories/docs/voice.stories.js` and
