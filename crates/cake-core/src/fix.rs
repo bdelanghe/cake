@@ -22,6 +22,13 @@
 //!
 //! Never proposes a move into or out of the fridge: [`crate::cut::Hold::never`] is the plan
 //! author's word, not something a failing check gets to override.
+//!
+//! A candidate is always a whole hunk (`path#id`), and a `cake move` only changes `take`. A plan
+//! owns changed lines, so a hunk can be split between owners (each holding some of its lines),
+//! and a slice can hold lines through `selects`. A candidate whose hunk is split, or whose lines
+//! its owner holds through `selects`, is skipped, never tried: it is reported in
+//! [`Report::tried`] as `skipped: <why>`, naming who holds which lines, for a person to move the
+//! lines (`cake move path:+N-M <slice>`) or edit the selector. `fix` never proposes a line move.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -32,7 +39,7 @@ use anyhow::Result;
 use crate::bake::{Baked, bake_report};
 use crate::check;
 use crate::cut::Cut;
-use crate::diff::Unit;
+use crate::diff::{Unit, lines};
 use crate::lock;
 use crate::plan::move_hunk;
 use crate::tree::{self, Owned};
@@ -70,7 +77,9 @@ pub struct Report {
     /// Every candidate move tried on the round `fix` got stuck on (single moves, then each
     /// same-destination group, then the union of all of them), with why it did not verify: "not
     /// iced", "does not build", "no progress: first failure <slice>", or "no progress: destination
-    /// <slice> fails its own check after the move". Empty when `fixed`.
+    /// <slice> fails its own check after the move". A candidate `fix` skipped without trying it (a
+    /// hunk split between owners, or lines its owner holds through `selects`) comes first, as
+    /// "skipped: <why>". Empty when `fixed`.
     pub tried: Vec<(Move, String)>,
     /// true when the round this report comes from ran no check at all: the plan declares no
     /// `[meta] check` and no slice overrides one, or `--only` matched no slice that has one.
@@ -84,35 +93,52 @@ fn branch_of(id: &str) -> String {
     format!("cake-fix/{id}")
 }
 
-fn owner_of_vec(units: &[Unit], owned: &Owned) -> Vec<String> {
-    let mut owner_of = vec!["fridge".to_string(); units.len()];
-    for (o, ix) in owned {
+/// Every owner that holds changed lines of each unit, in `units` order: one, unless the unit is
+/// split between owners. A unit nobody holds counts as the fridge's.
+fn owners_vec(units: &[Unit], owned: &Owned) -> Vec<Vec<String>> {
+    let mut owners = vec![vec![]; units.len()];
+    for (o, ix) in owned.iter() {
         for &i in ix {
-            owner_of[i] = o.clone();
+            owners[i].push(o.clone());
         }
     }
-    owner_of
+    for os in &mut owners {
+        if os.is_empty() {
+            os.push("fridge".to_string());
+        }
+    }
+    owners
+}
+
+/// The unit a hunk selector `path#id` names.
+fn unit_of(units: &[Unit], selector: &str) -> Option<usize> {
+    let (path, id) = selector.split_once('#')?;
+    units.iter().position(|u| u.path == path && u.id == id)
 }
 
 /// A `[meta] check_provides` value (a hunk selector `path#id`, or a slice id / `fridge`) to the
-/// owner it names. `None` when a selector matches nothing in the diff.
-fn resolve_owner(cut: &Cut, units: &[Unit], owner_of: &[String], sel: &str) -> Option<String> {
-    if let Some((path, id)) = sel.split_once('#') {
-        units
-            .iter()
-            .position(|u| u.path == path && u.id == id)
-            .map(|i| owner_of[i].clone())
+/// owners it names: every owner of the hunk's changed lines, or the slice / `fridge` itself.
+/// `None` when a selector matches nothing in the diff.
+fn provided_by(
+    cut: &Cut,
+    units: &[Unit],
+    owners: &[Vec<String>],
+    sel: &str,
+) -> Option<Vec<String>> {
+    if sel.contains('#') {
+        unit_of(units, sel).map(|i| owners[i].clone())
     } else if sel == "fridge" || cut.slices.iter().any(|s| s.id == sel) {
-        Some(sel.to_string())
+        Some(vec![sel.to_string()])
     } else {
         None
     }
 }
 
 /// Every slice's hidden-tool list ([`check::run`]'s `hidden`): the `[meta] check_provides` tools
-/// whose declared owner is not in that slice's chain. Empty units/owner_of (a by-commit plan, or
-/// no `check_provides`) gives every slice an empty list.
-fn hidden_map(cut: &Cut, units: &[Unit], owner_of: &[String]) -> BTreeMap<String, Vec<String>> {
+/// whose declared owner is not in that slice's chain (for a split hunk, any of its owners: the
+/// tool is there only once all of its lines are). Empty units/owners (a by-commit plan, or no
+/// `check_provides`) gives every slice an empty list.
+fn hidden_map(cut: &Cut, units: &[Unit], owners: &[Vec<String>]) -> BTreeMap<String, Vec<String>> {
     cut.slices
         .iter()
         .map(|s| {
@@ -121,13 +147,60 @@ fn hidden_map(cut: &Cut, units: &[Unit], owner_of: &[String]) -> BTreeMap<String
                 .check_provides
                 .iter()
                 .filter_map(|(tool, sel)| {
-                    let owner = resolve_owner(cut, units, owner_of, sel)?;
-                    (!cut.sees(&s.id, &owner)).then(|| tool.clone())
+                    let by = provided_by(cut, units, owners, sel)?;
+                    (!by.iter().all(|o| cut.sees(&s.id, o))).then(|| tool.clone())
                 })
                 .collect();
             (s.id.clone(), hidden)
         })
         .collect()
+}
+
+/// Why `fix` cannot try `m` (a move of a whole hunk, `path#id`, by changing `take`), or `None`
+/// when it can: the hunk is split between owners, and a move of all of it would take or contest
+/// the lines each other owner holds; or its owner holds lines of it through `selects`, which a
+/// `cake move` never edits (the moved `path#id` would contest the selector's lines).
+fn unmovable(
+    cut: &Cut,
+    units: &[Unit],
+    owned: &Owned,
+    owners: &[Vec<String>],
+    m: &Move,
+) -> Option<String> {
+    let i = unit_of(units, &m.selector)?;
+    let u = &units[i];
+    if owners[i].len() > 1 {
+        let held: Vec<String> = owners[i]
+            .iter()
+            .map(|o| format!("{o} holds {}", owned.held(u, i, o)))
+            .collect();
+        return Some(format!(
+            "{} is split between owners ({}); fix moves only a hunk one owner holds whole",
+            m.selector,
+            held.join(", ")
+        ));
+    }
+    let from = &owners[i][0];
+    let s = cut.slices.iter().find(|s| &s.id == from)?;
+    let ls = lines(u);
+    let names: Vec<String> = s
+        .selects
+        .iter()
+        .filter(|n| {
+            cut.selections
+                .get(n.as_str())
+                .is_some_and(|sel| ls.iter().any(|l| sel.holds(&u.path, l)))
+        })
+        .map(|n| format!("{n:?}"))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{from} holds {} through selects = [{}]; a cake move changes take, never a selector file",
+        m.selector,
+        names.join(", ")
+    ))
 }
 
 fn added_lines(u: &Unit) -> impl Iterator<Item = &str> {
@@ -161,7 +234,7 @@ fn literals(line: &str) -> Vec<String> {
 fn config_read_candidates(
     cut: &Cut,
     units: &[Unit],
-    owner_of: &[String],
+    owners: &[Vec<String>],
     failing: &str,
 ) -> Vec<Move> {
     let mut out = vec![];
@@ -173,7 +246,7 @@ fn config_read_candidates(
                 continue;
             }
             any = true;
-            if owner_of[i] != "fridge" && !cut.sees(failing, &owner_of[i]) {
+            if owners[i].iter().any(|o| o != "fridge" && !cut.sees(failing, o)) {
                 missing.push(i);
             }
         }
@@ -198,7 +271,7 @@ fn config_read_candidates(
 fn tool_provide_candidates(
     cut: &Cut,
     units: &[Unit],
-    owner_of: &[String],
+    owners: &[Vec<String>],
     failing: &str,
     hidden: &[String],
 ) -> Vec<Move> {
@@ -210,14 +283,18 @@ fn tool_provide_candidates(
         let Some(sel) = cut.meta.check_provides.get(tool) else {
             continue;
         };
-        let Some(owner) = resolve_owner(cut, units, owner_of, sel) else {
+        let Some(by) = provided_by(cut, units, owners, sel) else {
+            continue;
+        };
+        // a providing hunk split between owners has no one owner to move the naming hunk to
+        let [owner] = by.as_slice() else {
             continue;
         };
         if owner == "fridge" || owner == failing {
             continue;
         }
         for (i, u) in units.iter().enumerate() {
-            if owner_of[i] != failing || !u.path.ends_with(".rs") {
+            if !owners[i].iter().any(|o| o == failing) || !u.path.ends_with(".rs") {
                 continue;
             }
             let count = added_lines(u).filter(|l| l.contains(tool.as_str())).count();
@@ -277,13 +354,13 @@ fn resolved_against(referencing_path: &str, lit: &str) -> Vec<String> {
 fn path_literal_candidates(
     cut: &Cut,
     units: &[Unit],
-    owner_of: &[String],
+    owners: &[Vec<String>],
     failing: &str,
 ) -> Vec<Move> {
     let all_paths: BTreeSet<&str> = units.iter().map(|u| u.path.as_str()).collect();
     let mut out = vec![];
     for (i, u) in units.iter().enumerate() {
-        if owner_of[i] != failing || !u.path.ends_with(".rs") {
+        if !owners[i].iter().any(|o| o == failing) || !u.path.ends_with(".rs") {
             continue;
         }
         let mut lits: Vec<String> = vec![];
@@ -308,11 +385,12 @@ fn path_literal_candidates(
                         if u2.path != *p {
                             continue;
                         }
-                        let o = owner_of[j].as_str();
-                        if o == "fridge" || cut.sees(failing, o) {
-                            continue;
+                        for o in &owners[j] {
+                            if o == "fridge" || cut.sees(failing, o) {
+                                continue;
+                            }
+                            *tally.entry(o.as_str()).or_default() += 1;
                         }
-                        *tally.entry(o).or_default() += 1;
                     }
                 }
                 let Some((best, _)) = tally.into_iter().max_by_key(|(_, c)| *c) else {
@@ -337,7 +415,7 @@ fn path_literal_candidates(
 fn bisect_candidates(
     cut: &Cut,
     units: &[Unit],
-    owner_of: &[String],
+    owners: &[Vec<String>],
     failing: &str,
     cap: usize,
 ) -> Vec<Move> {
@@ -350,7 +428,7 @@ fn bisect_candidates(
     units
         .iter()
         .enumerate()
-        .filter(|(i, _)| owner_of[*i] == failing)
+        .filter(|(i, _)| owners[*i].iter().any(|o| o == failing))
         .take(cap)
         .map(|(_, u)| Move {
             selector: format!("{}#{}", u.path, u.id),
@@ -419,11 +497,15 @@ fn run_all(
     Ok((checks, failing))
 }
 
-fn resolve_units(repo: &Path, base: &str, wip: &str, cut: &Cut) -> Result<(Vec<Unit>, Owned)> {
+/// The diff's units, who owns each changed line, and `cut` with its named selectors' selections
+/// attached ([`crate::selector::attached`]; [`unmovable`] reads them).
+fn resolve_units(repo: &Path, base: &str, wip: &str, cut: &Cut) -> Result<(Vec<Unit>, Owned, Cut)> {
     if cut.by_commit() {
-        return Ok((vec![], Owned::default()));
+        return Ok((vec![], Owned::default(), cut.clone()));
     }
-    tree::resolved(repo, base, wip, cut)
+    let cut = crate::selector::attached(cut, repo, base, wip, None, None)?.into_owned();
+    let (units, owned) = tree::resolved(repo, base, wip, &cut)?;
+    Ok((units, owned, cut))
 }
 
 /// Place hunks so every slice's check passes, trying up to `max_rounds` moves. Pure: `fix` reads
@@ -468,9 +550,9 @@ pub fn fix(
             );
         }
 
-        let (units, owned) = resolve_units(repo, base, wip, &cut)?;
-        let owner_of = owner_of_vec(&units, &owned);
-        let hidden = hidden_map(&cut, &units, &owner_of);
+        let (units, owned, attached) = resolve_units(repo, base, wip, &cut)?;
+        let owners = owners_vec(&units, &owned);
+        let hidden = hidden_map(&cut, &units, &owners);
 
         let (checks, failing) = run_all(repo, &cut, &baked, &hidden, cache_dir, only, timeout)?;
         let any_checked = checks.iter().any(|c| c.ok.is_some());
@@ -509,38 +591,48 @@ pub fn fix(
 
         let empty = vec![];
         let failing_hidden = hidden.get(&failing_id).unwrap_or(&empty);
-        let mut candidates = config_read_candidates(&cut, &units, &owner_of, &failing_id);
+        let mut candidates = config_read_candidates(&cut, &units, &owners, &failing_id);
         candidates.extend(tool_provide_candidates(
             &cut,
             &units,
-            &owner_of,
+            &owners,
             &failing_id,
             failing_hidden,
         ));
         candidates.extend(path_literal_candidates(
             &cut,
             &units,
-            &owner_of,
+            &owners,
             &failing_id,
         ));
         if candidates.is_empty() {
-            candidates = bisect_candidates(&cut, &units, &owner_of, &failing_id, 5);
+            candidates = bisect_candidates(&cut, &units, &owners, &failing_id, 5);
         }
-        // never a move into the fridge, or of a hunk the fridge already holds: `[fridge]` is the
-        // plan author's word, not something a failing check gets to override.
+        // never a move into the fridge, or of a hunk the fridge holds any line of: `[fridge]` is
+        // the plan author's word, not something a failing check gets to override.
         candidates.retain(|m| {
             m.to != "fridge"
-                && owner_of_of_selector(&units, &owner_of, &m.selector).as_deref() != Some("fridge")
+                && !unit_of(&units, &m.selector)
+                    .is_some_and(|i| owners[i].iter().any(|o| o == "fridge"))
         });
         // dedup by selector alone (one hunk cannot go to two places in the same batch), keep the
-        // heuristics' priority order, cap how many expensive re-ice/re-bake/re-check round trips
-        // one failing slice can cost.
+        // heuristics' priority order.
         let mut seen: BTreeSet<String> = BTreeSet::new();
         candidates.retain(|m| seen.insert(m.selector.clone()));
+        // a whole-hunk move that cannot place what it means to (a split hunk, lines held through
+        // `selects`) is skipped with why, before the cap: it costs no round trip.
+        let mut tried: Vec<(Move, String)> = vec![];
+        candidates.retain(|m| match unmovable(&attached, &units, &owned, &owners, m) {
+            Some(why) => {
+                tried.push((m.clone(), format!("skipped: {why}")));
+                false
+            }
+            None => true,
+        });
+        // cap how many expensive re-ice/re-bake/re-check round trips one failing slice can cost.
         const MAX_CANDIDATES_PER_FAILURE: usize = 6;
         candidates.truncate(MAX_CANDIDATES_PER_FAILURE);
 
-        let mut tried: Vec<(Move, String)> = vec![];
         let mut accepted: Option<(String, Vec<Move>)> = None;
 
         // 1. each candidate alone — the common case, and the cheapest.
@@ -691,14 +783,6 @@ pub fn fix(
     })
 }
 
-fn owner_of_of_selector(units: &[Unit], owner_of: &[String], selector: &str) -> Option<String> {
-    let (path, id) = selector.split_once('#')?;
-    units
-        .iter()
-        .position(|u| u.path == path && u.id == id)
-        .map(|i| owner_of[i].clone())
-}
-
 /// `batch` already verifies (`verified_plan` is its result); try dropping each member in turn
 /// (never below one) and keep the drop when the smaller batch still verifies, so a batch that
 /// carries a correct move alongside a false lead (an H1 literal that also happens to match some
@@ -774,9 +858,9 @@ fn verify_batch(
     if !broken.is_empty() {
         return Ok((None, "does not build".to_string()));
     }
-    let (units, owned) = resolve_units(repo, base, wip, &new_cut)?;
-    let owner_of = owner_of_vec(&units, &owned);
-    let hidden = hidden_map(&new_cut, &units, &owner_of);
+    let (units, owned, _) = resolve_units(repo, base, wip, &new_cut)?;
+    let owners = owners_vec(&units, &owned);
+    let hidden = hidden_map(&new_cut, &units, &owners);
     let (_checks, failing) = run_all(repo, &new_cut, &baked, &hidden, cache_dir, only, timeout)?;
     let failing_pos = cut.slices.iter().position(|s| s.id == failing_id);
     let progress = match &failing {
