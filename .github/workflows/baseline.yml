@@ -21,4 +21,4 @@ jobs:
   baseline:
     permissions:
       contents: read
-    uses: bounded-systems/ci-workflows/.github/workflows/baseline.yml@478d5944a1c9fe420707424f984a0acc247f0707 # personal-baseline (ci-workflows#93, head)
+    uses: bounded-systems/ci-workflows/.github/workflows/baseline.yml@ee5f3911d98e5631e24cb866d2da6b5b59ff6a32 # baseline.yml (ci-workflows#93, merged)
