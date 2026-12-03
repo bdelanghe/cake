@@ -40,6 +40,15 @@ fn blob(d: &Path, tree: &str, path: &str) -> Option<Vec<u8>> {
     o.status.success().then_some(o.stdout)
 }
 
+/// The mode of `path` in `tree`; empty when the tree has no such file.
+fn mode(d: &Path, tree: &str, path: &str) -> String {
+    git(d, &["ls-tree", tree, "--", path])
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// A file: its path, its content in the base and in the wip (`None`: no such file there).
 type File<'a> = (&'a str, Option<&'a [u8]>, Option<&'a [u8]>);
 
@@ -220,6 +229,67 @@ fn a_change_of_the_final_newline_alone() {
     assert_eq!(got.as_deref(), Some(&b"a\nb\nb"[..]));
     let got = after_s1(Some(b"a\nb\n"), Some(b"a\nb"), &["f.txt:-2"], &["f.txt:+2"]);
     assert_eq!(got.as_deref(), Some(&b"a\n"[..]));
+}
+
+#[test]
+fn a_file_takes_the_wips_path_and_mode_with_its_first_applied_line() {
+    // old.txt becomes new.txt with lines 2 and 9 changed: one rename, two hunks
+    let text = |two: &str, nine: &str| -> Vec<u8> {
+        let line = |n: usize| match n {
+            2 => format!("line {two}\n"),
+            9 => format!("line {nine}\n"),
+            n => format!("line {n}\n"),
+        };
+        (1..=10).map(line).collect::<String>().into_bytes()
+    };
+    let base = text("2", "9");
+    let d = repo(&[
+        ("old.txt", Some(&base), None),
+        ("new.txt", None, Some(&text("TWO", "NINE"))),
+        ("g.txt", Some(b"g\n"), Some(b"G\n")),
+    ]);
+    let p = d.path();
+    let us = units(p, "main", "wip").unwrap();
+    let hunks: Vec<String> = us
+        .iter()
+        .filter(|u| u.path == "new.txt" && !u.whole_file)
+        .map(|u| format!("new.txt#{}", u.id))
+        .collect();
+    assert_eq!(hunks.len(), 2, "a rename with two hunks: {us:?}");
+    // none of its lines in s1: the base's file at the base's path
+    let lock = iced(p, &plan(&[&["g.txt"], &["new.txt"]], &[]));
+    assert_eq!(blob(p, &lock.steps[0].tree, "old.txt"), Some(base));
+    assert_eq!(blob(p, &lock.steps[0].tree, "new.txt"), None);
+    assert_eq!(lock.final_tree, wip_tree(p));
+    // its first hunk in s1, by hunk or by lines: s1 has it at the new path, the old one gone
+    let ways: [&[&str]; 2] = [&[hunks[0].as_str()], &["new.txt:-2", "new.txt:+2"]];
+    for s1 in ways {
+        let lock = iced(p, &plan(&[s1, &["g.txt", "new.txt"]], &[]));
+        assert_eq!(blob(p, &lock.steps[0].tree, "old.txt"), None, "{s1:?}");
+        assert_eq!(
+            blob(p, &lock.steps[0].tree, "new.txt"),
+            Some(text("TWO", "9")),
+            "{s1:?}"
+        );
+        assert_eq!(lock.final_tree, wip_tree(p), "{s1:?}");
+    }
+
+    // f.txt becomes executable, with one hunk: -2 `b`, +2 `B`, +3 `c`
+    let d = repo(&[
+        ("f.txt", Some(b"a\nb\n"), Some(b"a\nB\nc\n")),
+        ("g.txt", Some(b"g\n"), Some(b"G\n")),
+    ]);
+    let p = d.path();
+    git(p, &["update-index", "--chmod=+x", "f.txt"]);
+    git(p, &["commit", "-q", "--amend", "--no-edit"]);
+    let lock = iced(p, &plan(&[&["g.txt"], &["f.txt:+3"], &["f.txt"]], &[]));
+    assert_eq!(mode(p, &lock.steps[0].tree, "f.txt"), "100644");
+    assert_eq!(mode(p, &lock.steps[1].tree, "f.txt"), "100755");
+    assert_eq!(
+        blob(p, &lock.steps[1].tree, "f.txt").as_deref(),
+        Some(&b"a\nb\nc\n"[..])
+    );
+    assert_eq!(lock.final_tree, wip_tree(p));
 }
 
 #[test]
