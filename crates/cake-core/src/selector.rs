@@ -115,6 +115,22 @@ impl Lang {
             .is_some_and(|(_, ext)| self.extensions().contains(&ext))
     }
 
+    /// The language of the file at `path`, by its extension.
+    pub fn of(path: &str) -> Option<Lang> {
+        Lang::ALL.into_iter().find(|l| l.has(path))
+    }
+
+    /// The tags query (tree-sitter `tags.scm`) its grammar crate ships: Rust, Python and
+    /// TypeScript do; the Nix, Markdown and TOML crates ship none.
+    pub fn tags(self) -> Option<&'static str> {
+        match self {
+            Lang::Rust => Some(tree_sitter_rust::TAGS_QUERY),
+            Lang::Python => Some(tree_sitter_python::TAGS_QUERY),
+            Lang::TypeScript | Lang::Tsx => Some(tree_sitter_typescript::TAGS_QUERY),
+            Lang::Nix | Lang::Markdown | Lang::Toml => None,
+        }
+    }
+
     /// Its grammar crate, as [`VERSIONS`] names it.
     fn grammar(self) -> &'static str {
         match self {
@@ -313,17 +329,115 @@ impl Selector {
 
     /// `<dir>/<name>.toml`.
     pub fn load(dir: &Path, name: &str) -> Result<Selector> {
-        let ok = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
-        if name.is_empty() || name.starts_with('.') || !name.bytes().all(ok) {
-            bail!(
-                "selector {name:?}: a name is letters, digits, '-', '_' and '.' (it names {DIR}/<name>.toml)"
-            );
-        }
+        check_name(name)?;
         let path = dir.join(format!("{name}.toml"));
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("selector {name}: cannot read {}", path.display()))?;
         Selector::parse(name, &text)
     }
+}
+
+/// A selector's name is letters, digits, '-', '_' and '.', not starting with '.': it names
+/// `<DIR>/<name>.toml`.
+pub fn check_name(name: &str) -> Result<()> {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+    if name.is_empty() || name.starts_with('.') || !name.bytes().all(ok) {
+        bail!(
+            "selector {name:?}: a name is letters, digits, '-', '_' and '.' (it names {DIR}/<name>.toml)"
+        );
+    }
+    Ok(())
+}
+
+/// A definition the grammar's tags query names (tree-sitter `tags.scm`, a `@definition.*` capture)
+/// whose `@name` is one of its fields: what "the item at a location" is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// Its node kind, `function_item`.
+    pub kind: String,
+    /// The field its name is in, `name`, and the name's node kind, `identifier`.
+    pub field: String,
+    pub name_kind: String,
+    /// Its name, `retry_budget`.
+    pub name: String,
+    /// Its lines, 1-based and inclusive, as a span counts them.
+    pub lines: (usize, usize),
+}
+
+impl Item {
+    /// The tree-sitter query that finds it again: its kind with this name.
+    pub fn query(&self) -> String {
+        format!(
+            r#"({} {}: ({}) @name (#eq? @name "{}")) @item"#,
+            self.kind, self.field, self.name_kind, self.name
+        )
+    }
+}
+
+/// The innermost item of `src` whose lines hold `from..=to`, when `lang` ships a tags query. An
+/// item whose name a query string cannot hold as it is (a quote, a backslash) is passed over.
+pub fn item_at(lang: Lang, src: &str, from: usize, to: usize) -> Result<Option<Item>> {
+    let Some(tags) = lang.tags() else {
+        return Ok(None);
+    };
+    let q = tree_sitter::Query::new(&lang.get_ts_language(), tags)
+        .map_err(|e| anyhow!("the {} tags query does not compile: {e}", lang.name()))?;
+    let doc = parse(lang, src)?;
+    let names = q.capture_names();
+    let mut cursor = tree_sitter::QueryCursor::new();
+    let mut ms = cursor.matches(&q, doc.tree.root_node(), src.as_bytes());
+    let mut best: Option<Item> = None;
+    while let Some(m) = ms.next() {
+        let (mut def, mut name) = (None, None);
+        for c in m.captures() {
+            match names[c.index as usize] {
+                "name" => name = Some(c.node),
+                n if n.starts_with("definition.") => def = Some(c.node),
+                _ => {}
+            }
+        }
+        let (Some(d), Some(n)) = (def, name) else {
+            continue;
+        };
+        // its lines as a span counts them ([`items`])
+        let (s, e) = (d.start_position(), d.end_position());
+        let end = if e.column == 0 && e.row > s.row {
+            e.row
+        } else {
+            e.row + 1
+        };
+        let lines = (s.row + 1, end);
+        if lines.0 > from || to > lines.1 {
+            continue;
+        }
+        // its name is one of its own fields
+        let Some(field) = (0..d.child_count())
+            .find(|&i| d.child(i) == Some(n))
+            .and_then(|i| d.field_name_for_child(i))
+        else {
+            continue;
+        };
+        let Ok(text) = n.utf8_text(src.as_bytes()) else {
+            continue;
+        };
+        if text.contains(['"', '\\']) {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_some_and(|b| b.lines.1 - b.lines.0 <= lines.1 - lines.0)
+        {
+            continue;
+        }
+        best = Some(Item {
+            kind: d.kind().to_string(),
+            field: field.to_string(),
+            name_kind: n.kind().to_string(),
+            name: text.to_string(),
+            lines,
+        });
+    }
+    Ok(best)
 }
 
 /// A find's query, compiled for its language.

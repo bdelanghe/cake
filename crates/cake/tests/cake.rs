@@ -2418,3 +2418,145 @@ fn cake_ice_and_show_print_the_pressure() {
     assert!(ok, "{err}");
     assert!(!out.contains("pressure"), "{out}");
 }
+
+#[test]
+fn cake_red_commits_the_record_and_its_selector_onto_the_base_and_pushes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let g = |a: &[&str]| git(p, &[&["-c", "commit.gpgsign=false"][..], a].concat());
+    let read = |a: &[&str]| {
+        let o = Command::new("git").arg("-C").arg(p).args(a).output().unwrap();
+        assert!(o.status.success(), "{a:?}");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    g(&["init", "-q", "-b", "main"]);
+    g(&["config", "user.email", "t@t"]);
+    g(&["config", "user.name", "t"]);
+    g(&["config", "commit.gpgsign", "false"]);
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    let lib =
+        "pub fn keep() -> u32 {\n    1\n}\n\npub fn retry_budget(n: u32) -> u32 {\n    n * 2\n}\n";
+    std::fs::write(p.join("src/lib.rs"), lib).unwrap();
+    g(&["add", "-A"]);
+    g(&["commit", "-qm", "base"]);
+    g(&["branch", "trunk"]);
+    g(&["checkout", "-q", "-b", "wip"]);
+    std::fs::write(p.join("src/lib.rs"), lib.replace("n * 2", "n.min(5)")).unwrap();
+    g(&["commit", "-qam", "wip"]);
+    let base = read(&["rev-parse", "main"]);
+
+    // a stand-in for the qualifier CLI, first on PATH: it logs its arguments, appends a record to
+    // the .qual beside the file and prints it
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("calls.log");
+    let id = "c0ffee0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let prog = bin.path().join("qualifier");
+    std::fs::write(
+        &prog,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\npath=${{3%%:*}}\nline='{{\"id\":\"{id}\"}}'\nprintf '%s\\n' \"$line\" >> \"$(dirname \"$path\")/.qual\"\nprintf '%s\\n' \"$line\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let cake = |a: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .env("PATH", &path)
+            .args(a)
+            .args(["--repo", "."])
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let calls = || {
+        std::fs::read_to_string(&log)
+            .map(|t| t.lines().map(str::to_string).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let worktrees = || {
+        read(&["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|l| l.starts_with("worktree "))
+            .count()
+    };
+
+    // three words, and --selector takes a name; a refusal runs no qualifier
+    let usage = "usage: cake red <kind> <loc> <msg> [--selector <name>]";
+    let (ok, _, err) = cake(&["red", "blocker", "src/lib.rs:6"]);
+    assert!(!ok && err.contains(usage), "{err}");
+    let (ok, _, err) = cake(&["red", "blocker", "src/lib.rs:6", "bounded", "--selector"]);
+    assert!(!ok && err.contains("--selector takes a name"), "{err}");
+    let (ok, _, err) = cake(&["red", "blocker", "src/lib.rs:6", "bounded", "--base", "wip"]);
+    assert!(!ok && err.contains("has wip checked out"), "{err}");
+    assert!(calls().is_empty());
+    assert_eq!(read(&["rev-parse", "main"]), base);
+
+    // the base defaults to main: one commit onto it, holding the .qual and the selector
+    let (ok, out, err) = cake(&[
+        "red",
+        "blocker",
+        "src/lib.rs:6",
+        "retry budget is bounded",
+        "--selector",
+        "retry-bounded",
+    ]);
+    assert!(ok, "{err}");
+    let now = read(&["rev-parse", "main"]);
+    assert_eq!(
+        out,
+        format!(
+            "recorded blocker at src/lib.rs:6 in a worktree of main: record c0ffee012345\n  src/.qual\n  cake/selectors/retry-bounded.toml: finds function_item retry_budget in src/lib.rs (lines 5-7 at the base); empty until the wip changes it (red)\ncommitted {} onto main (was {}); nothing pushed\n",
+            &now[..12],
+            &base[..12]
+        )
+    );
+    assert_eq!(
+        calls(),
+        ["record blocker src/lib.rs:6 retry budget is bounded --format json"]
+    );
+    assert_eq!(read(&["rev-parse", "main~1"]), base);
+    assert_eq!(
+        read(&["diff", "--name-only", &base, "main"]),
+        "cake/selectors/retry-bounded.toml\nsrc/.qual"
+    );
+    let toml = read(&["show", "main:cake/selectors/retry-bounded.toml"]);
+    assert!(toml.contains(&format!("record = \"{id}\"")), "{toml}");
+    assert!(toml.contains("(#eq? @name \"retry_budget\")) @item"), "{toml}");
+    assert_eq!(read(&["rev-parse", "--abbrev-ref", "HEAD"]), "wip");
+    assert_eq!(read(&["status", "--porcelain"]), "");
+    assert_eq!(worktrees(), 1);
+
+    // --base names another branch; --json is the same struct
+    let (ok, out, err) = cake(&[
+        "red",
+        "guarantee",
+        "src/lib.rs:1",
+        "keep stays one",
+        "--base",
+        "trunk",
+        "--json",
+    ]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["branch"], "trunk");
+    assert_eq!(v["was"], base);
+    assert_eq!(v["commit"], read(&["rev-parse", "trunk"]));
+    assert_eq!(v["record"], id);
+    assert_eq!(v["files"], serde_json::json!(["src/.qual"]));
+    assert!(v["selector"].is_null(), "{v}");
+    assert_eq!(read(&["rev-parse", "main"]), now);
+    assert_eq!(calls().len(), 2);
+    assert_eq!(worktrees(), 1);
+}

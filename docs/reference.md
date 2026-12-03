@@ -129,6 +129,23 @@ src/lib.rs:-6	    n * 2
 src/lib.rs:+6	    n.min(5)
 ```
 
+#### Writing a selector with `cake red`
+
+`cake red <kind> <loc> <msg> --selector <name>` (docs/selectors.md, build step 2) records the qualifier record in a temporary worktree of the base branch and writes `cake/selectors/<name>.toml` beside it, in the one commit that holds the `.qual` (`crates/cake-core/src/red.rs`). Its one find is the item at `<loc>` (`path:N` or `path:N:M`) in the base: the innermost definition the grammar's own tags query (`tags.scm`, its `@definition.*` captures) finds whose lines hold the location, written as that definition's kind and name, with `paths` the file and `side` the default:
+
+```toml
+name = "retry-bounded"
+record = "<the record's 64-hex id>"
+
+[[find]]
+engine = "tree-sitter"
+lang = "rust"
+query = '''(function_item name: (identifier) @name (#eq? @name "retry_budget")) @item'''
+paths = "src/lib.rs"
+```
+
+At the base its selection is empty (red). Once the wip stands on the new base and changes that item, the selection holds those lines. The Rust, Python, TypeScript and TSX grammars ship a tags query; the Nix, Markdown and TOML ones do not. There, as for a location without a line, a file the base lacks, a line no item holds or a name the base already has, `cake red` refuses before it records anything: record without `--selector` and write the selector by hand. The base must be a local branch that no checkout has; the commit stays local.
+
 ### Pressure
 
 When a slice selects, every resolve compares each selection with its record in the lock on disk (`--lock`, default `cake.lock`), as docs/selectors.md ("Pressure") lays out (`crates/cake-core/src/pressure.rs`):
@@ -163,6 +180,7 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | <img src="../assets/verb-move.png" alt="cake move: the cake mascot pushing a purple block marked with a right arrow" width="110"><br>`move <path#id> <slice\|fridge>` | send one hunk elsewhere; re-ices, leaves the plan alone if the result is not iced (comments in the plan are not kept) | built |
 | `deps` | what a slice needs from a later one, and the `move` that fixes it | built |
 | `select <name>` | read-only: a named selector's spans, then each changed line inside them (`path:-N`, `path:+N`) with its text; an empty selection is shown and exits 0 (see "Named selectors") | built |
+| `red <kind> <loc> <msg> [--selector <name>]` | record what must become true before the code exists (qualifier.md): `qualifier record` in a temporary worktree of the base branch (`--base`, else the plan's `[meta] base`, else `main`), then one local commit onto it holding the `.qual` alone; `--selector` writes `cake/selectors/<name>.toml` into the same commit, empty at the base (see "Writing a selector with `cake red`"). Never pushes | in review |
 | `fix [--apply] [--cache-dir D] [--no-cache] [--max-rounds N] [--only SLICE] [--check-timeout SECS]` | place hunks so every slice's own `[meta] check` passes (see "Placing hunks dynamically") | built |
 | `pin`, `unpin` | mark a slice done planning / planning again (`cake.pins`) | built |
 | <img src="../assets/verb-bake.png" alt="cake bake: the cake mascot in a chef's hat holding a spatula beside an oven baking three slices" width="110"><br>`bake [--apply] [--only SLICE]` | the slice branches from the wip (see "Baking") | built |

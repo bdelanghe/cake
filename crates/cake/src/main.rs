@@ -70,6 +70,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   select <name>   read-only: what the named selector cake/selectors/<name>.toml selects over base..wip: its spans, then each changed line inside them (path:+N on the wip, path:-N on the base) with its text; empty is red (shown, exit 0); reuses cake.lock's resolution when nothing it came from changed
+  red <kind> <loc> <msg> [--selector <name>]   record what must become true before the code exists: `qualifier record <kind> <loc> <msg>` in a temporary worktree of the base branch (--base, else the plan's [meta] base, else main; a local branch no checkout has), then ONE local commit onto it holding the .qual alone; --selector also writes cake/selectors/<name>.toml into that commit, finding the item at <loc> (path:N or path:N:M; the innermost definition of the grammar's tags query), so its selection is empty at the base (red); refused, nothing recorded, when it cannot name that item; never pushes
   fridge  list the hunks held back in the fridge with the plan's reason
   list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
@@ -778,6 +779,33 @@ fn main() -> Result<()> {
                 }));
             } else {
                 print!("{}", selector::render(&s, &sel));
+            }
+        }
+        Some("red") => {
+            // record on the base, in a worktree of the base branch: one local commit holding the
+            // .qual alone (and, with --selector, the selector beside it); nothing is pushed
+            let usage = "usage: cake red <kind> <loc> <msg> [--selector <name>]";
+            let (kind, loc, msg) = match args.get(1..4) {
+                Some([k, l, m]) if ![k, l, m].iter().any(|a| a.starts_with("--")) => (k, l, m),
+                _ => bail!("{usage}"),
+            };
+            let sel = match args.iter().position(|a| a == "--selector") {
+                Some(i) => match args.get(i + 1) {
+                    Some(n) if !n.starts_with("--") => Some(n.as_str()),
+                    _ => bail!("{usage}: --selector takes a name"),
+                },
+                None => None,
+            };
+            let base = if std::path::Path::new(&plan).exists() {
+                base_of(&load()?)
+            } else {
+                arg(&args, "--base", "main")
+            };
+            let r = cake_core::red::red(&repo, &base, kind, loc, msg, sel, "qualifier")?;
+            if as_json {
+                show(json!(r));
+            } else {
+                print!("{}", r.text());
             }
         }
         Some("fridge") => {
