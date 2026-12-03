@@ -39,6 +39,7 @@ fn writes_ui_css_and_parts_json_plus_every_part_file() {
         "cake-of-the-day",
         "slice",
         "baker",
+        "lettering",
         "rotary",
         "day",
         "difference",

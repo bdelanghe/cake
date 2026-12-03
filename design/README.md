@@ -7,6 +7,12 @@ Hosted at **https://design.tail556f5b.ts.net/cake/** (the server that mounts thi
 
 - **Tokens**: `tokens.json` (W3C Design Tokens Community Group format — `$value`, `$type`,
   `$description`). Colour, radius, border width, size (tap, gap, text), shadow and font-family tokens live here, once.
+  Colour comes in two tiers: `palette` holds the only literal colours, and `text`, `surface`,
+  `state` and `cake` each give a palette colour a meaning, for the light theme and for the dark.
+  Only the colours with a meaning are written out, so nothing can use a paint directly. State
+  colours mark states and nothing else; a cake picks the names of cake parts. `gen-tokens.test.ts`
+  checks the contrast, the distance between a cake part and a state, and that no raw colour is
+  written outside `tokens.json`.
   `gen-tokens.ts` renders it to `tokens.css` (a `:root` block, a `prefers-color-scheme: dark`
   block guarded against an explicit `data-theme="light"`, and a `[data-theme="dark"]` override for
   a manual switch). `crates/cake/src/ui.rs` `include_str!`s `tokens.css` directly — it holds no

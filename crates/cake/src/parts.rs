@@ -59,25 +59,25 @@ pub fn parts() -> Vec<Part> {
         part(
             "cake",
             "whole",
-            "A cake with no plan: whole, nothing scored on its icing.",
+            "A cake with no plan: whole, nothing scored on its icing, its face fast asleep.",
             art::cake_svg(&slices(0, 0), &look, "cake-art"),
         ),
         part(
             "cake",
             "scored",
-            "A cake with five planned slices and none served: whole, scored with dashed lines.",
+            "A cake with five planned slices and none served: whole, scored with dashed lines, wide awake with both arms up.",
             art::cake_svg(&slices(0, 5), &look, "cake-art"),
         ),
         part(
             "cake",
             "open",
-            "A cake with two of five slices served: a piece gone, the rainbow layers showing on the cut.",
+            "A cake with two of five slices served: a piece gone, the rainbow layers showing on the cut, its face winking.",
             art::cake_svg(&slices(2, 3), &look, "cake-art"),
         ),
         part(
             "cake",
             "nearly-gone",
-            "A cake with every slice served: most of it gone.",
+            "A cake with every slice served: most of it gone, its face beaming.",
             art::cake_svg(&slices(5, 0), &look, "cake-art"),
         ),
         part(
@@ -90,25 +90,32 @@ pub fn parts() -> Vec<Part> {
         part(
             "cake-of-the-day",
             "default",
-            "The cake of the day: five tiers on a stand, a crown, a heart, odd toppings and sparkles.",
+            "The cake of the day: the same cake, wearing a crown, with sparkles around it.",
             art::cake_svg(&slices(1, 4), &Look::epic("empathic/toolpath"), "cake-art epic"),
         ),
         // slice: its state is a shape
         part(
             "slice",
             "served",
-            "A served slice: on a plate with a fork beside it, a solid outline.",
+            "A served slice: happy on a plate, holding a fork, a solid outline.",
             art::slice_svg(SliceState::Served, &look),
         ),
         part(
             "slice",
             "planned",
-            "A planned slice: no plate, a dashed outline; it has not left the cake.",
+            "A planned slice: peeking out and waiting, no plate, a dashed outline; it has not left the cake.",
             art::slice_svg(SliceState::Planned, &look),
         ),
         // baker: a face under a chef's hat, from a hash of the baker's name
         part("baker", "empathic", "The baker empathic.", art::baker_svg("empathic")),
         part("baker", "bdelanghe", "The baker bdelanghe.", art::baker_svg("bdelanghe")),
+        // lettering: a baker's name, drawn as a bakehouse sign
+        part(
+            "lettering",
+            "oven",
+            "A baker's name piped in icing on a bakehouse sign.",
+            art::lettering_svg("oven").unwrap_or_default(),
+        ),
         // rotary: always more, never how many
         part(
             "rotary",
