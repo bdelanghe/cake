@@ -10,6 +10,7 @@ pub mod plan;
 pub mod qual;
 pub mod records;
 pub mod resolve;
+pub mod selector;
 pub mod shelf;
 pub mod stand;
 pub mod sync;

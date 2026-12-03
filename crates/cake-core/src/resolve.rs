@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use crate::cut::Cut;
 use crate::diff::{Line, Unit, lines};
+use crate::selector::Selection;
 
 /// How strongly a selector claims a line: a hunk id (or a line selector) beats an exact path beats
 /// a glob.
@@ -53,6 +54,9 @@ pub enum Problem {
         id: String,
         never: String,
     },
+    /// A slice `selects` a named selector the cut carries no selection of: it was not resolved
+    /// ([`crate::selector::attached`]) before the plan was.
+    UnresolvedSelector { slice: String, selector: String },
 }
 
 /// The lines of `path#id` a problem names: `path:-N path:+N in path#id`, or `path#id` for all of
@@ -114,6 +118,11 @@ impl std::fmt::Display for Problem {
             } => write!(
                 f,
                 "{slice}: carries {path}#{id}, which no slice may serve ([fridge] never: {never})"
+            ),
+            Problem::UnresolvedSelector { slice, selector } => write!(
+                f,
+                "{slice}: selector {selector} was not resolved over the diff ({}/{selector}.toml)",
+                crate::selector::DIR
             ),
         }
     }
@@ -189,6 +198,15 @@ fn claim(selector: &str, u: &Unit, line: Option<&Line>) -> Option<Strength> {
     } else {
         None
     }
+}
+
+/// Whether one of an owner's named selections holds `line` of `u`, ranked as a line selector. A
+/// unit that is one atom (`None`) is never selected: it goes by `take`.
+fn selected(sels: &[&Selection], u: &Unit, line: Option<&Line>) -> Option<Strength> {
+    let l = line?;
+    sels.iter()
+        .any(|s| s.holds(&u.path, l))
+        .then_some(Strength::Hunk)
 }
 
 /// Whether `selector` claims any of `u`.
@@ -314,13 +332,31 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<Owned, Vec<Problem>> {
             }
         }
     }
-    let owners: Vec<(&str, &Vec<String>)> = cut
+    for s in &cut.slices {
+        for name in &s.selects {
+            if !cut.selections.contains_key(name) {
+                problems.push(Problem::UnresolvedSelector {
+                    slice: s.id.clone(),
+                    selector: name.clone(),
+                });
+            }
+        }
+    }
+    // each owner's `take` and the selections of the named selectors it `selects` (the fridge none)
+    let owners: Vec<(&str, &Vec<String>, Vec<&Selection>)> = cut
         .slices
         .iter()
-        .map(|s| (s.id.as_str(), &s.take))
-        .chain(std::iter::once(("fridge", &cut.fridge.take)))
+        .map(|s| {
+            let sels = s
+                .selects
+                .iter()
+                .filter_map(|n| cut.selections.get(n))
+                .collect();
+            (s.id.as_str(), &s.take, sels)
+        })
+        .chain(std::iter::once(("fridge", &cut.fridge.take, vec![])))
         .collect();
-    for (owner, takes) in &owners {
+    for (owner, takes, _) in &owners {
         for t in takes.iter() {
             if (t.contains('#') || line_selector(t).is_some())
                 && !units.iter().any(|u| claims(t, u))
@@ -349,8 +385,10 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<Owned, Vec<Problem>> {
         for (j, &l) in atoms.iter().enumerate() {
             // never served: the fridge's, whoever else names it; a slice that does is a problem
             if let Some(never) = cut.fridge.never.iter().find(|n| claim(n, u, l).is_some()) {
-                for (owner, takes) in owners.iter().filter(|(o, _)| *o != "fridge") {
-                    if !carried.contains(owner) && takes.iter().any(|t| claim(t, u, l).is_some()) {
+                for (owner, takes, sels) in owners.iter().filter(|(o, _, _)| *o != "fridge") {
+                    let claimed = takes.iter().any(|t| claim(t, u, l).is_some())
+                        || selected(sels, u, l).is_some();
+                    if !carried.contains(owner) && claimed {
                         carried.push(owner);
                         problems.push(Problem::NeverServed {
                             slice: owner.to_string(),
@@ -365,8 +403,12 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<Owned, Vec<Problem>> {
             }
             let mut best: Option<Strength> = None;
             let mut who: Vec<&str> = Vec::new();
-            for (owner, takes) in &owners {
-                let s = takes.iter().filter_map(|t| claim(t, u, l)).max();
+            for (owner, takes, sels) in &owners {
+                let s = takes
+                    .iter()
+                    .filter_map(|t| claim(t, u, l))
+                    .chain(selected(sels, u, l))
+                    .max();
                 if let Some(s) = s {
                     if best.is_none_or(|b| s > b) {
                         best = Some(s);

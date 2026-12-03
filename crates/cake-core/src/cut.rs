@@ -11,6 +11,10 @@ pub struct Cut {
     /// The fridge: hunks held back, with a reason (`[fridge]`; the old `[box]` and `[hold]` are accepted).
     #[serde(alias = "box", alias = "hold", rename = "fridge")]
     pub fridge: Hold,
+    /// The selection of each named selector the slices `selects`, by name: not in the plan's
+    /// text, but resolved over the diff by [`crate::selector::attached`] before `resolve` reads it.
+    #[serde(skip)]
+    pub selections: std::collections::BTreeMap<String, crate::selector::Selection>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -62,6 +66,10 @@ pub struct Slice {
     pub head: Option<String>,
     #[serde(default)]
     pub take: Vec<String>,
+    /// Named selectors (`cake/selectors/<name>.toml`): the slice holds the changed lines inside
+    /// what they find, ranked as a line selector in `take` is. Beside `take`, or instead of it.
+    #[serde(default)]
+    pub selects: Vec<String>,
     /// A slice that is a whole commit of the wip's history: its tree is that commit's tree. A plan
     /// whose slices are commits is one chain in commit order (each on the one before), and needs
     /// no `take`: ordered commits that edit the same lines again cannot be cut from the final

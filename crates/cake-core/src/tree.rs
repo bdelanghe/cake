@@ -276,13 +276,13 @@ impl Ownership for BTreeMap<String, Vec<usize>> {
 
 /// A file the diff changes line by line: rebuilt from its base content and the changed lines
 /// applied so far ([`Build::content`]).
-struct TextFile {
+pub(crate) struct TextFile {
     /// its path in the base (a rename's source) and in the wip
-    old: String,
-    new: String,
+    pub(crate) old: String,
+    pub(crate) new: String,
     /// the base has no such file; the wip has none
-    created: bool,
-    deleted: bool,
+    pub(crate) created: bool,
+    pub(crate) deleted: bool,
     /// its mode in the base and in the wip
     old_mode: String,
     new_mode: String,
@@ -292,7 +292,7 @@ struct TextFile {
 
 impl TextFile {
     /// The file a hunk's header describes.
-    fn of(u: &Unit) -> TextFile {
+    pub(crate) fn of(u: &Unit) -> TextFile {
         let mut f = TextFile {
             old: u.path.clone(),
             new: u.path.clone(),
@@ -635,10 +635,11 @@ pub fn slice(
 }
 
 /// The units of `base..wip` and who owns each; every other function here has a `_with` form that
-/// takes this, so a verb resolves once.
+/// takes this, so a verb resolves once. The slices' named selectors are resolved here too.
 pub fn resolved(repo: &Path, base: &str, wip: &str, cut: &Cut) -> Result<(Vec<Unit>, Owned)> {
     let us = units(repo, base, wip)?;
-    let owned = resolve(&us, cut).map_err(|p| {
+    let cut = crate::selector::attached(cut, repo, base, wip, Some(&us), None)?;
+    let owned = resolve(&us, &cut).map_err(|p| {
         anyhow::anyhow!(
             p.iter()
                 .map(|x| x.to_string())

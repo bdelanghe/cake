@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cut::Cut;
 use crate::resolve::resolve;
-use crate::tree;
+use crate::{selector, tree};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
@@ -29,6 +29,9 @@ pub struct Lock {
     pub wip: String,
     pub final_tree: String,
     pub steps: Vec<Step>,
+    /// Each named selector's resolution, by name (none written when no slice `selects` one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selectors: Vec<selector::Record>,
 }
 
 impl Lock {
@@ -40,7 +43,8 @@ impl Lock {
     }
 }
 
-/// Ice the cake: `Ok(lock)` when iced; `Err(reasons)` (the crumbs and problems) when not.
+/// Ice the cake: `Ok(lock)` when iced; `Err(reasons)` (the crumbs and problems) when not. The
+/// slices' named selectors are resolved over the diff first, unless `cut` already carries them.
 pub fn ice(
     repo: &Path,
     base: &str,
@@ -53,6 +57,9 @@ pub fn ice(
         return ice_by_commit(repo, base, wip, plan_text, cut);
     }
     let us = tree::units(repo, base, wip).map_err(fail)?;
+    let attached = selector::attached(cut, repo, base, wip, Some(&us), None)
+        .map_err(|e| vec![format!("{e:#}")])?;
+    let cut: &Cut = &attached;
     match resolve(&us, cut) {
         Err(p) => Err(p.iter().map(|x| x.to_string()).collect()),
         Ok(owned) => {
@@ -154,6 +161,7 @@ fn ice_by_commit(
         wip: w,
         final_tree,
         steps,
+        selectors: vec![],
     })
 }
 
@@ -291,6 +299,11 @@ pub fn ice_with(
                 baked: None,
             })
             .collect(),
+        selectors: cut
+            .selections
+            .values()
+            .map(|s| s.resolution.clone())
+            .collect(),
     })
 }
 
@@ -314,6 +327,46 @@ pub fn stale(on_disk: &Lock, now: &Lock) -> Vec<String> {
     };
     if trees(on_disk) != trees(now) {
         why.push("the step trees differ".to_string());
+    }
+    // each named selector's resolution: its file, versions, inputs, spans and selected lines
+    let names: std::collections::BTreeSet<&str> = on_disk
+        .selectors
+        .iter()
+        .chain(&now.selectors)
+        .map(|r| r.name.as_str())
+        .collect();
+    for n in names {
+        let of = |l: &'_ Lock| l.selectors.iter().find(|r| r.name == n).cloned();
+        match (of(on_disk), of(now)) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => {
+                let mut what = vec![];
+                if a.file_sha256 != b.file_sha256 {
+                    what.push("its file".to_string());
+                }
+                if a.versions != b.versions {
+                    what.push("the engine versions".to_string());
+                }
+                if a.spans != b.spans {
+                    what.push(format!(
+                        "spans [{}] -> [{}]",
+                        a.spans.join(" "),
+                        b.spans.join(" ")
+                    ));
+                }
+                if a.lines != b.lines || a.selected_sha256 != b.selected_sha256 {
+                    what.push(format!("selected lines {} -> {}", a.lines, b.lines));
+                }
+                if what.is_empty() {
+                    what.push("its inputs".to_string());
+                }
+                why.push(format!("selector {n}: {} changed", what.join(", ")));
+            }
+            (None, _) => why.push(format!("selector {n}: not in the lock")),
+            (_, None) => why.push(format!(
+                "selector {n}: in the lock, but no slice selects it"
+            )),
+        }
     }
     why
 }

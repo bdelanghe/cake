@@ -2121,3 +2121,137 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
         "{calls}"
     );
 }
+
+/// `cake select <name>` prints a named selector's spans and each changed line it owns (text and
+/// JSON); an empty selection is red, not an error. `cake ice` names each selection and writes its
+/// resolution into cake.lock; a second run with nothing changed reuses it, and an edited selector
+/// makes `ice --check` fail.
+#[test]
+fn cake_select_prints_a_selection_and_ice_records_and_reuses_it() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let g = |a: &[&str]| git(p, &[&["-c", "commit.gpgsign=false"][..], a].concat());
+    g(&["init", "-q", "-b", "main"]);
+    g(&["config", "user.email", "t@t"]);
+    g(&["config", "user.name", "t"]);
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    let lib =
+        "pub fn keep() -> u32 {\n    1\n}\n\npub fn retry_budget(n: u32) -> u32 {\n    n * 2\n}\n";
+    std::fs::write(p.join("src/lib.rs"), lib).unwrap();
+    g(&["add", "-A"]);
+    g(&["commit", "-qm", "base"]);
+    g(&["checkout", "-q", "-b", "wip"]);
+    let lib = lib
+        .replace("    1\n", "    10\n")
+        .replace("n * 2", "n.min(5)");
+    std::fs::write(p.join("src/lib.rs"), lib).unwrap();
+    g(&["commit", "-qam", "wip"]);
+    // selector files are read from the checkout, beside the plan
+    std::fs::create_dir_all(p.join("cake/selectors")).unwrap();
+    let record = "ab".repeat(32);
+    let sel = |name: &str, item: &str| {
+        format!(
+            "name = \"{name}\"\nrecord = \"{record}\"\n\n[[find]]\nengine = \"tree-sitter\"\nlang = \"rust\"\nquery = '''(function_item name: (identifier) @n (#eq? @n \"{item}\")) @item'''\n"
+        )
+    };
+    std::fs::write(
+        p.join("cake/selectors/retry.toml"),
+        sel("retry", "retry_budget"),
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("cake/selectors/later.toml"),
+        sel("later", "not_written_yet"),
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid = \"s1\"\ntitle = \"retry\"\nselects = [\"retry\", \"later\"]\n\n[[slice]]\nid = \"s2\"\ntitle = \"rest\"\ntake = [\"src/**\"]\n\n[fridge]\ntake = []\n",
+    )
+    .unwrap();
+    let cake = |a: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .args(a)
+            .args(["--repo", ".", "--wip", "wip", "--plan", "plan.toml"])
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+
+    let (ok, out, err) = cake(&["select", "retry"]);
+    assert!(ok, "{err}");
+    let got: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        got,
+        [
+            "retry: 2 changed lines in 2 spans; record abababababab, side both, resolved",
+            "span src/lib.rs:-5-7",
+            "span src/lib.rs:+5-7",
+            "src/lib.rs:-6\t    n * 2",
+            "src/lib.rs:+6\t    n.min(5)",
+        ]
+    );
+    // nothing found yet: red, shown, and not an error
+    let (ok, out, err) = cake(&["select", "later"]);
+    assert!(ok, "{err}");
+    assert!(out.starts_with("later: empty"), "{out}");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let (ok, out, _) = cake(&["select", "retry", "--json"]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["name"], "retry");
+    assert_eq!(v["empty"], false);
+    assert_eq!(v["cached"], false);
+    assert_eq!(
+        v["spans"],
+        serde_json::json!(["src/lib.rs:-5-7", "src/lib.rs:+5-7"])
+    );
+    assert_eq!(
+        v["lines"],
+        serde_json::json!(["src/lib.rs:-6", "src/lib.rs:+6"])
+    );
+    assert_eq!(
+        v["atoms"][1],
+        serde_json::json!({"line": "src/lib.rs:+6", "text": "    n.min(5)"})
+    );
+    assert_eq!(v["resolution"]["lines"], 2);
+    let (ok, _, err) = cake(&["select", "nope"]);
+    assert!(!ok && err.contains("nope.toml"), "{err}");
+
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("selector later: empty"), "{out}");
+    assert!(
+        out.contains("selector retry: 2 changed lines in 2 spans; resolved"),
+        "{out}"
+    );
+    let lock = std::fs::read_to_string(p.join("cake.lock")).unwrap();
+    assert!(
+        lock.contains("[[selectors]]") && lock.contains("name = \"retry\""),
+        "{lock}"
+    );
+    // nothing changed: the lock's resolutions are reused
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("selector retry: 2 changed lines in 2 spans; lock record reused"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read_to_string(p.join("cake.lock")).unwrap(), lock);
+    let (ok, out, _) = cake(&["select", "retry"]);
+    assert!(
+        ok && out.lines().next().unwrap().ends_with("lock record reused"),
+        "{out}"
+    );
+    let (ok, _, err) = cake(&["ice", "--check"]);
+    assert!(ok, "{err}");
+    // an edited selector re-resolves, and the lock no longer matches
+    std::fs::write(p.join("cake/selectors/retry.toml"), sel("retry", "keep")).unwrap();
+    let (ok, _, err) = cake(&["ice", "--check"]);
+    assert!(!ok && err.contains("selector retry"), "{err}");
+}

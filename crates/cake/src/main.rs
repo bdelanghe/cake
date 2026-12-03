@@ -18,7 +18,7 @@ use cake_core::{
     cut::Cut,
     lock,
     resolve::{Problem, resolve},
-    tree,
+    selector, tree,
 };
 use serde_json::json;
 
@@ -68,6 +68,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
+  select <name>   read-only: what the named selector cake/selectors/<name>.toml selects over base..wip: its spans, then each changed line inside them (path:+N on the wip, path:-N on the base) with its text; empty is red (shown, exit 0); reuses cake.lock's resolution when nothing it came from changed
   fridge  list the hunks held back in the fridge with the plan's reason
   list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
@@ -538,8 +539,14 @@ fn main() -> Result<()> {
             let base = base_of(&cut);
             let check = args.iter().any(|a| a == "--check");
             let lock_path = arg(&args, "--lock", "cake.lock");
-            let now = match lock::ice(&repo, &base, &wip, &text, &cut) {
-                Ok(l) => l,
+            // named selectors: re-iced, a resolution whose inputs did not change reuses the lock's
+            // record; the --check gate re-resolves every one and compares
+            let prev = if check { None } else { prev_lock() };
+            let iced = selector::attached(&cut, &repo, &base, &wip, None, prev.as_ref())
+                .map_err(|e| vec![format!("{e:#}")])
+                .and_then(|c| lock::ice(&repo, &base, &wip, &text, &c).map(|l| (c, l)));
+            let (cut, now) = match iced {
+                Ok(x) => x,
                 Err(why) => {
                     if as_json {
                         show(json!({"iced": false, "reasons": why, "written": false}));
@@ -627,14 +634,22 @@ fn main() -> Result<()> {
                 std::fs::write(&lock_path, stamped.to_toml())?;
             }
             if as_json {
-                show(json!({
+                let mut v = json!({
                     "iced": true,
                     "written": !check,
                     "lock": lock_path,
                     "steps": now.steps,
                     "final_tree": now.final_tree,
-                }));
+                });
+                if !now.selectors.is_empty() {
+                    v["selectors"] = json!(now.selectors);
+                }
+                show(v);
             } else {
+                // each selection, an empty one shown red
+                for (name, s) in &cut.selections {
+                    println!("selector {name}: {}; {}", s.summary(), s.how());
+                }
                 println!(
                     "iced: {} steps (slices + fridge); tree identical to {wip}; {lock_path} {}",
                     now.steps.len(),
@@ -644,7 +659,10 @@ fn main() -> Result<()> {
         }
         Some("crumbs") => {
             let cut = load()?;
-            let us = tree::units(&repo, &base_of(&cut), &wip)?;
+            let base = base_of(&cut);
+            let us = tree::units(&repo, &base, &wip)?;
+            let cut =
+                selector::attached(&cut, &repo, &base, &wip, Some(&us), prev_lock().as_ref())?;
             let probs = resolve(&us, &cut).err().unwrap_or_default();
             let crumbs: Vec<String> = probs
                 .iter()
@@ -663,6 +681,45 @@ fn main() -> Result<()> {
             }
             if !as_json {
                 println!("no crumbs");
+            }
+        }
+        Some("select") => {
+            // read-only: what one named selector selects over base..wip; empty is red, not an error
+            let name = match args.get(1) {
+                Some(n) if !n.starts_with("--") => n,
+                _ => bail!("usage: cake select <name>"),
+            };
+            let base = if std::path::Path::new(&plan).exists() {
+                base_of(&load()?)
+            } else {
+                arg(&args, "--base", "main")
+            };
+            let s = selector::Selector::load(&selector::dir(&repo), name)?;
+            let us = tree::units(&repo, &base, &wip)?;
+            let prev = prev_lock();
+            let rec = prev
+                .as_ref()
+                .and_then(|l| l.selectors.iter().find(|r| r.name == s.name));
+            let sel = selector::resolve(&repo, &base, &wip, &us, &s, rec)?;
+            if as_json {
+                let atoms: Vec<_> = sel
+                    .atoms
+                    .iter()
+                    .map(|a| json!({"line": a.to_string(), "text": a.text}))
+                    .collect();
+                show(json!({
+                    "name": s.name,
+                    "record": s.record,
+                    "side": s.side.name(),
+                    "empty": sel.is_empty(),
+                    "cached": sel.cached,
+                    "spans": sel.resolution.spans,
+                    "lines": sel.lines(),
+                    "atoms": atoms,
+                    "resolution": sel.resolution,
+                }));
+            } else {
+                print!("{}", selector::render(&s, &sel));
             }
         }
         Some("fridge") => {
@@ -1129,6 +1186,8 @@ fn main() -> Result<()> {
             let cut = load()?;
             let base = base_of(&cut);
             let us = tree::units(&repo, &base, &wip)?;
+            let cut =
+                selector::attached(&cut, &repo, &base, &wip, Some(&us), prev_lock().as_ref())?;
             let owned = match resolve(&us, &cut) {
                 Ok(o) => o,
                 Err(p) => {
@@ -2313,12 +2372,15 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             // one diff and one resolve for the owners and for the iced check
-            let us = tree::units(&repo, &base_of(&cut), &wip)?;
+            let base = base_of(&cut);
+            let us = tree::units(&repo, &base, &wip)?;
+            let cut =
+                selector::attached(&cut, &repo, &base, &wip, Some(&us), prev_lock().as_ref())?;
             let resolved = resolve(&us, &cut);
             let (shown, iced) = match &resolved {
                 Ok(owned) => (
                     Ok(cake_core::plan::owners_of(&us, owned, &cut)),
-                    lock::ice_with(&repo, &base_of(&cut), &wip, &text, &cut, &us, owned).err(),
+                    lock::ice_with(&repo, &base, &wip, &text, &cut, &us, owned).err(),
                 ),
                 Err(p) => (
                     Err(p.iter().map(|x| x.to_string()).collect::<Vec<_>>()),
