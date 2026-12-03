@@ -9,10 +9,9 @@ import "./story-chrome.css";
 
 const preview: Preview = {
   parameters: {
-    // addon-a11y audits the story currently open on its Accessibility panel. "todo" surfaces
-    // violations there (and in a CI run of `test-storybook`, were one set up) without failing
-    // this static build; "error" would throw instead.
-    a11y: { test: "todo" },
+    // addon-a11y audits the story currently open on its Accessibility panel, and a violation is an
+    // error. The gate itself is design/a11y.ts, which CI runs: this build never audits a story.
+    a11y: { test: "error" },
     backgrounds: { disable: true }, // the page's own --page token already sets a real background
   },
   decorators: [
