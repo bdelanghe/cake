@@ -1,13 +1,16 @@
 //! Git side: the diff, and the tree property (slices then the fridge rebuild wip's tree exactly).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::cut::Cut;
-use crate::diff::{Unit, parse};
+use crate::diff::{Line, Unit, gitlink, hunk_range, parse};
 use crate::resolve::resolve;
+
+pub use crate::resolve::Owned;
 
 pub(crate) fn git(
     repo: &Path,
@@ -15,6 +18,17 @@ pub(crate) fn git(
     envs: &[(&str, &str)],
     stdin: Option<&str>,
 ) -> Result<String> {
+    let out = git_bytes(repo, args, envs, stdin.map(str::as_bytes))?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// [`git`] with bytes in and out (a blob is not always text).
+fn git_bytes(
+    repo: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     use std::io::Write;
     use std::process::Stdio;
     let mut c = Command::new("git");
@@ -30,10 +44,21 @@ pub(crate) fn git(
         c.stdin(Stdio::piped());
     }
     let mut child = c.spawn().context("run git")?;
-    if let (Some(s), Some(mut i)) = (stdin, child.stdin.take()) {
-        i.write_all(s.as_bytes())?;
-    }
-    let o = child.wait_with_output()?;
+    let input = child.stdin.take();
+    // stdin is fed from its own thread: git may write a full pipe before it has read all of it
+    let (o, fed) = std::thread::scope(|s| {
+        let feed = match (stdin, input) {
+            (Some(b), Some(mut i)) => Some(s.spawn(move || i.write_all(b))),
+            _ => None,
+        };
+        let o = child.wait_with_output();
+        let fed = feed.map(|f| {
+            f.join()
+                .map_err(|_| anyhow!("git stdin: the writer panicked"))
+        });
+        (o, fed)
+    });
+    let o = o?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -41,7 +66,10 @@ pub(crate) fn git(
             String::from_utf8_lossy(&o.stderr)
         );
     }
-    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    if let Some(fed) = fed {
+        fed??;
+    }
+    Ok(o.stdout)
 }
 
 /// The commit id a ref resolves to.
@@ -219,82 +247,378 @@ pub fn units(repo: &Path, base: &str, wip: &str) -> Result<Vec<Unit>> {
     Ok(parse(&d))
 }
 
-/// Apply units `ix` to the scratch index (which already has `applied`), then count them applied.
-fn apply(
-    repo: &Path,
-    env: &[(&str, &str)],
-    us: &[Unit],
-    ix: &[usize],
-    applied: &mut Vec<usize>,
-) -> Result<()> {
-    git(
-        repo,
-        &["apply", "--cached", "--unidiff-zero", "--binary", "-"],
-        env,
-        Some(&patch_at(us, ix, applied)),
-    )?;
-    applied.extend_from_slice(ix);
-    Ok(())
+/// What a tree is built from: [`Owned`] as `resolve` found it, or a plain map owner -> units,
+/// every unit whole.
+pub trait Ownership {
+    /// The units `owner` holds lines of, in diff order.
+    fn units_of(&self, owner: &str) -> Option<&[usize]>;
+    /// The owner of each changed line of unit `i`, when they are not all one owner's.
+    fn split_of(&self, i: usize) -> Option<&[String]>;
 }
 
-/// `@@ -a[,k] +b[,m] @@<rest>` -> (a, k, m, rest).
-fn hunk_header(line: &str) -> Option<(i64, i64, i64, &str)> {
-    let s = line.strip_prefix("@@ -")?;
-    let (ranges, rest) = s.split_once(" @@")?;
-    let (old, new) = ranges.split_once(" +")?;
-    let range = |r: &str| -> Option<(i64, i64)> {
-        match r.split_once(',') {
-            Some((a, n)) => Some((a.parse().ok()?, n.parse().ok()?)),
-            None => Some((r.parse().ok()?, 1)),
-        }
-    };
-    let (a, k) = range(old)?;
-    let (_, m) = range(new)?;
-    Some((a, k, m, rest))
-}
-
-/// The patch for units `ix` (in diff order) onto a tree that already has units `applied`. The units
-/// come from one `base..wip` diff, so their `+` line numbers are wip's; with `-U0` an insert has no
-/// context and `git apply` places it by that number. Each header is renumbered for the tree it
-/// lands on: the old side shifted by the `applied` hunks above it in the file, the new side also by
-/// the hunks above it in this patch.
-fn patch_at(us: &[Unit], ix: &[usize], applied: &[usize]) -> String {
-    let delta = |j: usize, path: &str, a: i64| -> i64 {
-        let u = &us[j];
-        match (u.path == path, u.body.lines().next().and_then(hunk_header)) {
-            (true, Some((aj, kj, mj, _))) if aj < a => mj - kj,
-            _ => 0,
-        }
-    };
-    let mut out = String::new();
-    let mut last = "";
-    for (n, &i) in ix.iter().enumerate() {
-        let u = &us[i];
-        if u.header != last {
-            out.push_str(&u.header);
-            last = &u.header;
-        }
-        if u.body.is_empty() {
-            continue;
-        }
-        let (first, lines) = u.body.split_once('\n').unwrap_or((&u.body, ""));
-        match hunk_header(first) {
-            Some((a, k, m, rest)) => {
-                let prev: i64 = applied.iter().map(|&j| delta(j, &u.path, a)).sum();
-                let here: i64 = ix[..n].iter().map(|&j| delta(j, &u.path, a)).sum();
-                let old = a + prev;
-                let new = old + here + i64::from(k == 0) - i64::from(m == 0);
-                out.push_str(&format!("@@ -{old},{k} +{new},{m} @@{rest}"));
-            }
-            None => out.push_str(first),
-        }
-        out.push('\n');
-        if !lines.is_empty() {
-            out.push_str(lines);
-            out.push('\n');
-        }
+impl Ownership for Owned {
+    fn units_of(&self, owner: &str) -> Option<&[usize]> {
+        self.get(owner).map(Vec::as_slice)
     }
-    out
+    fn split_of(&self, i: usize) -> Option<&[String]> {
+        self.split(i)
+    }
+}
+
+impl Ownership for BTreeMap<String, Vec<usize>> {
+    fn units_of(&self, owner: &str) -> Option<&[usize]> {
+        self.get(owner).map(Vec::as_slice)
+    }
+    fn split_of(&self, _: usize) -> Option<&[String]> {
+        None
+    }
+}
+
+/// A file the diff changes line by line: rebuilt from its base content and the changed lines
+/// applied so far ([`Build::content`]).
+struct TextFile {
+    /// its path in the base (a rename's source) and in the wip
+    old: String,
+    new: String,
+    /// the base has no such file; the wip has none
+    created: bool,
+    deleted: bool,
+    /// its mode in the base and in the wip
+    old_mode: String,
+    new_mode: String,
+    /// its hunks (unit indices), in order
+    units: Vec<usize>,
+}
+
+impl TextFile {
+    /// The file a hunk's header describes.
+    fn of(u: &Unit) -> TextFile {
+        let mut f = TextFile {
+            old: u.path.clone(),
+            new: u.path.clone(),
+            created: false,
+            deleted: false,
+            old_mode: String::new(),
+            new_mode: String::new(),
+            units: vec![],
+        };
+        for l in u.header.lines() {
+            if let Some(m) = l.strip_prefix("new file mode ") {
+                f.created = true;
+                f.new_mode = m.into();
+            } else if let Some(m) = l.strip_prefix("deleted file mode ") {
+                f.deleted = true;
+                f.old_mode = m.into();
+            } else if let Some(m) = l.strip_prefix("old mode ") {
+                f.old_mode = m.into();
+            } else if let Some(m) = l.strip_prefix("new mode ") {
+                f.new_mode = m.into();
+            } else if let Some(p) = l.strip_prefix("rename from ") {
+                f.old = crate::diff::name(p);
+            } else if let Some((_, m)) = l.strip_prefix("index ").and_then(|r| r.split_once(' ')) {
+                // `index a..b 100644`: the mode, when it did not change
+                for x in [&mut f.old_mode, &mut f.new_mode] {
+                    if x.is_empty() {
+                        *x = m.into();
+                    }
+                }
+            }
+        }
+        f
+    }
+}
+
+/// A scratch index on `base` that owners' changed lines are applied to, one owner at a time
+/// ([`Build::step`]). A whole-file unit (and a submodule change) goes through `git apply`; a file
+/// changed line by line is written whole from its base content and the lines applied so far
+/// ([`Build::content`]), so any subset of its lines builds, and all of them give the wip's file.
+struct Build<'a> {
+    repo: &'a Path,
+    /// the base's tree
+    base: String,
+    us: &'a [Unit],
+    owned: &'a dyn Ownership,
+    // a scratch index in its own directory: a temp file removed and re-used as an index could be
+    // handed to another process meanwhile, and two gits on one index collide on its .lock
+    dir: tempfile::TempDir,
+    index: String,
+    /// each unit's changed lines, and which of them are applied
+    lines: Vec<Vec<Line>>,
+    applied: Vec<Vec<bool>>,
+    /// the file each unit is a hunk of; `None`: the unit is applied whole, by `git apply`
+    file_of: Vec<Option<usize>>,
+    files: Vec<TextFile>,
+    /// an object id of zeros, which removes an index entry
+    zero: String,
+}
+
+impl<'a> Build<'a> {
+    fn new(repo: &'a Path, base: &str, us: &'a [Unit], owned: &'a dyn Ownership) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let index = dir
+            .path()
+            .join("index")
+            .to_str()
+            .context("temp dir is not UTF-8")?
+            .to_string();
+        let tree = git(
+            repo,
+            &["rev-parse", "--verify", &format!("{base}^{{tree}}")],
+            &[],
+            None,
+        )?
+        .trim()
+        .to_string();
+        git(
+            repo,
+            &["read-tree", &tree],
+            &[("GIT_INDEX_FILE", &index)],
+            None,
+        )?;
+        let lines: Vec<Vec<Line>> = us.iter().map(crate::diff::lines).collect();
+        let mut files: Vec<TextFile> = vec![];
+        let mut file_of = vec![None; us.len()];
+        for (i, u) in us.iter().enumerate() {
+            if u.whole_file || gitlink(&u.header) {
+                continue;
+            }
+            // a file's hunks are next to each other in the diff, under its one header
+            if !(i > 0 && file_of[i - 1].is_some() && us[i - 1].header == u.header) {
+                files.push(TextFile::of(u));
+            }
+            let f = files.len() - 1;
+            files[f].units.push(i);
+            file_of[i] = Some(f);
+        }
+        Ok(Build {
+            repo,
+            zero: "0".repeat(tree.len()),
+            base: tree,
+            us,
+            owned,
+            dir,
+            index,
+            applied: lines.iter().map(|l| vec![false; l.len()]).collect(),
+            lines,
+            file_of,
+            files,
+        })
+    }
+
+    fn env(&self) -> [(&str, &str); 1] {
+        [("GIT_INDEX_FILE", self.index.as_str())]
+    }
+
+    fn tree(&self) -> Result<String> {
+        Ok(git(self.repo, &["write-tree"], &self.env(), None)?
+            .trim()
+            .to_string())
+    }
+
+    /// Apply what `owner` holds: its whole units with `git apply`, its lines by rewriting their
+    /// files, in diff order (a path deleted and created again stays in that order).
+    fn step(&mut self, owner: &str) -> Result<()> {
+        let (us, owned) = (self.us, self.owned);
+        let Some(ix) = owned.units_of(owner) else {
+            return Ok(());
+        };
+        let mut patch = String::new();
+        let mut header = "";
+        let mut touched: Vec<usize> = vec![];
+        for &i in ix {
+            let u = &us[i];
+            match self.file_of[i] {
+                None => {
+                    self.write(&std::mem::take(&mut touched))?;
+                    if u.header != header {
+                        patch.push_str(&u.header);
+                        header = u.header.as_str();
+                    }
+                    if !u.body.is_empty() {
+                        patch.push_str(&u.body);
+                        patch.push('\n');
+                    }
+                }
+                Some(f) => {
+                    self.apply(&std::mem::take(&mut patch))?;
+                    header = "";
+                    let split = owned.split_of(i);
+                    for (j, a) in self.applied[i].iter_mut().enumerate() {
+                        if split.is_none_or(|os| os[j] == owner) {
+                            *a = true;
+                        }
+                    }
+                    if touched.last() != Some(&f) {
+                        touched.push(f);
+                    }
+                }
+            }
+        }
+        self.apply(&patch)?;
+        self.write(&touched)
+    }
+
+    /// `git apply` whole units to the scratch index.
+    fn apply(&self, patch: &str) -> Result<()> {
+        if !patch.is_empty() {
+            git(
+                self.repo,
+                &["apply", "--cached", "--unidiff-zero", "--binary", "-"],
+                &self.env(),
+                Some(patch),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Write files `fs` to the scratch index as their applied lines make them. Until one of its
+    /// lines is applied a file is the base's; from then on it has the wip's path and mode (a
+    /// partly deleted file keeps the base's), and a deleted file goes when all its lines are.
+    fn write(&self, fs: &[usize]) -> Result<()> {
+        let mut gone: Vec<&str> = vec![];
+        // (mode, path, temp file with the content)
+        let mut put: Vec<(&str, &str, String)> = vec![];
+        for &f in fs {
+            let file = &self.files[f];
+            let applied = file.units.iter().flat_map(|&i| self.applied[i].iter());
+            if !applied.clone().any(|&a| a) {
+                continue;
+            }
+            if file.old != file.new && !file.created {
+                gone.push(&file.old);
+            }
+            if file.deleted && applied.clone().all(|&a| a) {
+                gone.push(&file.old);
+                continue;
+            }
+            let at = self.dir.path().join(format!("blob{}", put.len()));
+            std::fs::write(&at, self.content(f)?)?;
+            let at = at.to_str().context("temp dir is not UTF-8")?.to_string();
+            match file.deleted {
+                true => put.push((&file.old_mode, &file.old, at)),
+                false => put.push((&file.new_mode, &file.new, at)),
+            }
+        }
+        if gone.is_empty() && put.is_empty() {
+            return Ok(());
+        }
+        let paths: String = put.iter().map(|(_, _, at)| format!("{at}\n")).collect();
+        let ids = match put.is_empty() {
+            true => String::new(),
+            false => git(
+                self.repo,
+                &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+                &[],
+                Some(&paths),
+            )?,
+        };
+        if ids.lines().count() != put.len() {
+            bail!(
+                "git hash-object gave {} ids for {} files",
+                ids.lines().count(),
+                put.len()
+            );
+        }
+        let mut info = String::new();
+        for p in gone {
+            info.push_str(&format!("0 {}\t{p}\0", self.zero));
+        }
+        for ((mode, p, _), id) in put.iter().zip(ids.lines()) {
+            let mode = if mode.is_empty() { "100644" } else { mode };
+            info.push_str(&format!("{mode} {id}\t{p}\0"));
+        }
+        git(
+            self.repo,
+            &["update-index", "-z", "--index-info"],
+            &self.env(),
+            Some(&info),
+        )?;
+        Ok(())
+    }
+
+    /// File `f` as its applied lines make it. Outside its hunks: the base's lines. In each hunk's
+    /// place: the base lines it removes that are not removed yet, in base order, then the lines
+    /// it adds that are applied, in wip order. A line with no newline that is not the file's last
+    /// gets one (the base's last line, kept while lines are added after it). With every line
+    /// applied this is the wip's file.
+    fn content(&self, f: usize) -> Result<Vec<u8>> {
+        let file = &self.files[f];
+        let base = match file.created {
+            true => vec![],
+            false => git_bytes(
+                self.repo,
+                &["cat-file", "blob", &format!("{}:{}", self.base, file.old)],
+                &[],
+                None,
+            )?,
+        };
+        let old: Vec<&[u8]> = base.split_inclusive(|&c| c == b'\n').collect();
+        let mut out: Vec<u8> = Vec::with_capacity(base.len());
+        let push = |out: &mut Vec<u8>, l: &[u8]| {
+            if out.last().is_some_and(|&c| c != b'\n') {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(l);
+        };
+        let mut pos = 0;
+        for &i in &file.units {
+            let u = &self.us[i];
+            let (a, k, _, _) = u
+                .body
+                .split('\n')
+                .next()
+                .and_then(hunk_range)
+                .with_context(|| format!("{}#{}: no hunk header", u.path, u.id))?;
+            // where its removed lines start (an insert: after line `a`), 0-based
+            let start = match (k, a) {
+                (0, a) => a,
+                (_, 0) => bail!("{}#{}: removes lines from line 0", u.path, u.id),
+                (_, a) => a - 1,
+            };
+            if start < pos || start + k > old.len() {
+                bail!("{}#{}: does not fit the base's {}", u.path, u.id, file.old);
+            }
+            for l in &old[pos..start] {
+                push(&mut out, l);
+            }
+            for (l, &a) in self.lines[i].iter().zip(&self.applied[i]) {
+                if l.added || a {
+                    continue;
+                }
+                let b = old[l.n - 1];
+                if String::from_utf8_lossy(b.strip_suffix(b"\n").unwrap_or(b)) != l.text {
+                    bail!(
+                        "{}: base line {} is not the line the diff removes",
+                        file.old,
+                        l.n
+                    );
+                }
+                push(&mut out, b);
+            }
+            for (l, &a) in self.lines[i].iter().zip(&self.applied[i]) {
+                if l.added && a {
+                    push(&mut out, l.text.as_bytes());
+                    if l.eol {
+                        out.push(b'\n');
+                    }
+                }
+            }
+            pos = start + k;
+        }
+        for l in &old[pos..] {
+            push(&mut out, l);
+        }
+        Ok(out)
+    }
+}
+
+/// The owners in the order they are applied: each slice in plan order, then the fridge.
+fn order(cut: &Cut) -> Vec<String> {
+    cut.slices
+        .iter()
+        .map(|s| s.id.clone())
+        .chain(["fridge".to_string()])
+        .collect()
 }
 
 /// `cake slice`: apply each slice then the fridge in order onto `base`; for each write
@@ -325,8 +649,6 @@ pub fn resolved(repo: &Path, base: &str, wip: &str, cut: &Cut) -> Result<(Vec<Un
     Ok((us, owned))
 }
 
-pub type Owned = std::collections::BTreeMap<String, Vec<usize>>;
-
 pub fn slice_with(
     repo: &Path,
     base: &str,
@@ -335,26 +657,12 @@ pub fn slice_with(
     us: &[Unit],
     owned: &Owned,
 ) -> Result<Vec<(String, String)>> {
-    // a scratch index in its own directory: a temp file removed and re-used as an index could be
-    // handed to another process meanwhile, and two gits on one index collide on its .lock
-    let idx = tempfile::tempdir()?;
-    let idx_path = idx.path().join("index").to_str().unwrap().to_string();
-    let env = [("GIT_INDEX_FILE", idx_path.as_str())];
-    git(repo, &["read-tree", base], &env, None)?;
-    let mut prev = git(repo, &["write-tree"], &env, None)?.trim().to_string();
+    let mut b = Build::new(repo, base, us, owned)?;
+    let mut prev = b.tree()?;
     let mut made = Vec::new();
-    let mut applied = Vec::new();
-    let order: Vec<String> = cut
-        .slices
-        .iter()
-        .map(|s| s.id.clone())
-        .chain(["fridge".to_string()])
-        .collect();
-    for o in order {
-        if let Some(ix) = owned.get(&o) {
-            apply(repo, &env, us, ix, &mut applied).with_context(|| format!("apply {o}"))?;
-        }
-        let tree = git(repo, &["write-tree"], &env, None)?.trim().to_string();
+    for o in order(cut) {
+        b.step(&o).with_context(|| format!("apply {o}"))?;
+        let tree = b.tree()?;
         let patch = git(
             repo,
             &["diff-tree", "-p", "--binary", &prev, &tree],
@@ -371,28 +679,20 @@ pub fn slice_with(
     Ok(made)
 }
 
-/// The tree of `owners`' hunks alone on `base` (applied in the order given): a slice's own tree is
+/// The tree of `owners`' lines alone on `base` (applied in the order given): a slice's own tree is
 /// its chain's owners, bottom first. For a plan that is one chain it equals the cumulative step tree.
 pub fn tree_of_owners(
     repo: &Path,
     base: &str,
     us: &[Unit],
-    owned: &Owned,
+    owned: &impl Ownership,
     owners: &[&str],
 ) -> Result<String> {
-    // a scratch index in its own directory: a temp file removed and re-used as an index could be
-    // handed to another process meanwhile, and two gits on one index collide on its .lock
-    let idx = tempfile::tempdir()?;
-    let idx_path = idx.path().join("index").to_str().unwrap().to_string();
-    let env = [("GIT_INDEX_FILE", idx_path.as_str())];
-    git(repo, &["read-tree", base], &env, None)?;
-    let mut applied = Vec::new();
+    let mut b = Build::new(repo, base, us, owned)?;
     for o in owners {
-        if let Some(ix) = owned.get(*o) {
-            apply(repo, &env, us, ix, &mut applied).with_context(|| format!("apply {o}"))?;
-        }
+        b.step(o).with_context(|| format!("apply {o}"))?;
     }
-    Ok(git(repo, &["write-tree"], &env, None)?.trim().to_string())
+    b.tree()
 }
 
 /// Apply each slice in order, then the fridge, on a scratch index starting at `base`; the result must be
@@ -410,24 +710,11 @@ pub fn tree_check_with(
     us: &[Unit],
     owned: &Owned,
 ) -> Result<()> {
-    // a scratch index in its own directory: a temp file removed and re-used as an index could be
-    // handed to another process meanwhile, and two gits on one index collide on its .lock
-    let idx = tempfile::tempdir()?;
-    let idx_path = idx.path().join("index").to_str().unwrap().to_string();
-    let env = [("GIT_INDEX_FILE", idx_path.as_str())];
-    git(repo, &["read-tree", base], &env, None)?;
-    let order: Vec<String> = cut
-        .slices
-        .iter()
-        .map(|s| s.id.clone())
-        .chain(["fridge".to_string()])
-        .collect();
-    let mut applied = Vec::new();
-    for o in &order {
-        let Some(ix) = owned.get(o) else { continue };
-        apply(repo, &env, us, ix, &mut applied).with_context(|| format!("apply {o}"))?;
+    let mut b = Build::new(repo, base, us, owned)?;
+    for o in order(cut) {
+        b.step(&o).with_context(|| format!("apply {o}"))?;
     }
-    let got = git(repo, &["write-tree"], &env, None)?;
+    let got = b.tree()?;
     let want = git(repo, &["rev-parse", &format!("{wip}^{{tree}}")], &[], None)?;
     if got.trim() != want.trim() {
         bail!(
@@ -440,7 +727,7 @@ pub fn tree_check_with(
 }
 
 /// The tree `base` becomes when every owner EXCEPT `skip` is applied: wip without that owner's
-/// hunks. Writes nothing but a scratch index; returns the tree id.
+/// lines. Writes nothing but a scratch index; returns the tree id.
 pub fn tree_without(
     repo: &Path,
     base: &str,
@@ -449,22 +736,9 @@ pub fn tree_without(
     owned: &Owned,
     skip: &str,
 ) -> Result<String> {
-    // a scratch index in its own directory: a temp file removed and re-used as an index could be
-    // handed to another process meanwhile, and two gits on one index collide on its .lock
-    let idx = tempfile::tempdir()?;
-    let idx_path = idx.path().join("index").to_str().unwrap().to_string();
-    let env = [("GIT_INDEX_FILE", idx_path.as_str())];
-    git(repo, &["read-tree", base], &env, None)?;
-    let order: Vec<String> = cut
-        .slices
-        .iter()
-        .map(|s| s.id.clone())
-        .chain(["fridge".to_string()])
-        .collect();
-    let mut applied = Vec::new();
-    for o in order.iter().filter(|o| *o != skip) {
-        let Some(ix) = owned.get(o) else { continue };
-        apply(repo, &env, us, ix, &mut applied).with_context(|| format!("apply {o}"))?;
+    let mut b = Build::new(repo, base, us, owned)?;
+    for o in order(cut).iter().filter(|o| *o != skip) {
+        b.step(o).with_context(|| format!("apply {o}"))?;
     }
-    Ok(git(repo, &["write-tree"], &env, None)?.trim().to_string())
+    b.tree()
 }

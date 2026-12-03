@@ -71,7 +71,26 @@ Every key:
 | `[fridge]` | `take`, `why`, `since` | held-back hunks, the reason, the date they were put there |
 | | `never` | selectors no slice may serve (`path~text` matches hunks of `path` whose changed lines contain `text`) |
 
-(`[box]` and `[hold]` still parse as `[fridge]`.) The **owner** of a hunk is the slice, or the fridge, whose `take` claims it.
+(`[box]` and `[hold]` still parse as `[fridge]`.) The **owner** of a changed line is the slice, or the fridge, whose `take` claims it (below).
+
+### What a plan owns: changed lines
+
+The atom is a **changed line** of `git diff -U0 base wip`: a removed line, named by its line number in the base (`path:-N`), or an added line, named by its line number in the wip (`path:+N`). A change with no lines of its own (a binary file, a rename or mode change alone, an empty file created or deleted, a submodule) is one atom, named `path#id`. Each atom has exactly one owner: the one whose selector claims it most strongly. A hunk or line selector beats an exact path, which beats a glob. Two owners that claim a line equally contest it, and plan order never settles that.
+
+| selector | claims |
+|---|---|
+| `dir/**`, `*.rs` | every changed line of the files the glob matches |
+| `path` | every changed line of the file |
+| `path#id` | every changed line of one hunk |
+| `path~text` | every changed line of each hunk of `path` whose changed lines contain `text` |
+| `path:+N`, `path:+N-M` | the added lines with those wip line numbers |
+| `path:-N`, `path:-N-M` | the removed lines with those base line numbers |
+
+Line selectors are for tests and tools. `cake deps` names a split hunk's lines with them, and `cake move` takes them. `crumbs`, `ice` and `show` name lines nobody claimed, lines two owners contest, and lines an owner holds of a split hunk, as `path:-N path:+N-M in path#id`. When the lines are the whole hunk, they name it `path#id`, as before.
+
+**How a step's tree is built.** The slices and then the fridge apply in order on the base. A file changed line by line is rewritten whole at each step, from its base content and the changed lines applied so far. Outside its hunks the file is the base's. In each hunk's place it holds **the old lines not yet removed, in base order, followed by the added lines applied so far, in wip order**. A slice that holds a replace hunk's added lines but not its removed ones therefore shows both, old above new. A slice that holds only the removed lines deletes them. A line with no final newline (`\ No newline at end of file`) gets one while another line follows it: the base's last line, kept while lines are added after it. With every line applied the file is the wip's, byte for byte (CRLF included).
+
+A file keeps its base path and mode until one of its lines is applied. From then on it has the wip's path (a rename) and mode. A deleted file stays at its base path and mode, holding the lines not yet removed, until its last line is removed. A created file appears with its first applied line. Whole-file atoms and submodule changes are applied with `git apply`.
 
 ## Verbs
 

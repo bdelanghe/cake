@@ -2334,7 +2334,11 @@ fn main() -> Result<()> {
                     for o in owners {
                         println!("{} ({} hunks)", o.owner, o.hunks.len());
                         for h in &o.hunks {
-                            println!("  {}#{}", h.path, h.id);
+                            if h.lines.is_empty() {
+                                println!("  {}#{}", h.path, h.id);
+                            } else {
+                                println!("  {} in {}#{}", h.lines.join(" "), h.path, h.id);
+                            }
                         }
                     }
                     println!("{}", if iced.is_none() { "iced" } else { "not iced" });
@@ -2391,11 +2395,7 @@ fn main() -> Result<()> {
             let (us, owned) = tree::resolved(&repo, &base, &wip, &cut)?;
             let hunks: Vec<String> = owned
                 .get(&id)
-                .map(|ix| {
-                    ix.iter()
-                        .map(|&i| format!("{}#{}", us[i].path, us[i].id))
-                        .collect()
-                })
+                .map(|ix| ix.iter().map(|&i| owned.held(&us[i], i, &id)).collect())
                 .unwrap_or_default();
             let without = tree::tree_without(&repo, &base, &cut, &us, &owned, &id)?;
             if apply {

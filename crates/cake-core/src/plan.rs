@@ -73,6 +73,10 @@ fn draft_on(units: &[Unit], trunk: &str) -> String {
 pub struct HunkRef {
     pub path: String,
     pub id: String,
+    /// The lines of the hunk the owner holds (`path:-N`, `path:+N-M`) when its lines are split
+    /// among owners; empty when the owner holds all of it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -102,6 +106,7 @@ pub fn owners_of(units: &[Unit], owned: &crate::tree::Owned, cut: &Cut) -> Vec<O
                         .map(|&i| HunkRef {
                             path: units[i].path.clone(),
                             id: units[i].id.clone(),
+                            lines: owned.lines_held(&units[i], i, &o),
                         })
                         .collect()
                 })
@@ -111,11 +116,12 @@ pub fn owners_of(units: &[Unit], owned: &crate::tree::Owned, cut: &Cut) -> Vec<O
         .collect()
 }
 
-/// Send the hunk `path#id` to `owner` (a slice id or `fridge`): drop the selector from wherever it
-/// was named and add it to the target. A hunk selector outranks any path or glob, so it wins.
+/// Send the hunk `path#id` (or the lines `path:+N-M` / `path:-N-M`, as `cake deps` names a split
+/// hunk's) to `owner` (a slice id or `fridge`): drop the selector from wherever it was named and
+/// add it to the target. A hunk or line selector outranks any path or glob, so it wins.
 /// Comments in the file are not kept.
 pub fn move_hunk(plan: &str, selector: &str, owner: &str) -> Result<String> {
-    if !selector.contains('#') {
+    if !selector.contains('#') && crate::resolve::line_selector(selector).is_none() {
         bail!("move takes a hunk selector path#id (see `cake list`), got {selector:?}");
     }
     let mut t: toml::Table = toml::from_str(plan)?;
