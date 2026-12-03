@@ -122,6 +122,80 @@ pub fn parts() -> Vec<Part> {
             "The rotary between screens: an arrow back and an arrow on.",
             ui::rotary("/?baker=empathic", 2, true, "cakes by <empathic>"),
         ),
+        // day: the cake of the day as the first screen shows it, with something that needs him and
+        // with nothing
+        part(
+            "day",
+            "a-need",
+            "The cake of the day with something that needs you: the cake, its loud name, a few words, one link to what needs you.",
+            ui::day_html(Some(&ui::Need {
+                rule: 2,
+                repo: "empathic/toolpath".to_string(),
+                name: "toolpath".to_string(),
+                href: "/c/empathic/toolpath".to_string(),
+                slices: slices(1, 4),
+                short: "behind main".to_string(),
+                what: "The wip of empathic/toolpath is 3 commits behind main, so no slice can be served. Next: run cake stand, which moves the wip onto main.".to_string(),
+            })),
+        ),
+        part(
+            "day",
+            "nothing-needs-you",
+            "The cake of the day when nothing needs you: a cake and three words, no link.",
+            ui::day_html(None),
+        ),
+        // difference: one difference from GitHub, in full, as the slice page shows it
+        part(
+            "difference",
+            "field",
+            "A difference in a plain field: both sides stated in words.",
+            ui::diff_detail(&json!({"slice": "pr/core", "field": "title", "cake": "feat: <ids>", "github": "feat: ids & more"})),
+        ),
+        part(
+            "difference",
+            "body",
+            "A body difference: both whole texts, cake's then GitHub's, never truncated.",
+            ui::diff_detail(&json!({"slice": "pr/core", "field": "body", "cake": "a short body", "github": "a longer body on GitHub, with <notes> & edits"})),
+        ),
+        // changeling-diff: the one link out to a wip's diff
+        part(
+            "changeling-diff",
+            "with-base",
+            "The link to a wip's diff in Changeling, against a known base.",
+            ui::changeling_diff("empathic/toolpath", Some("main"), "wip/empathic"),
+        ),
+        part(
+            "changeling-diff",
+            "default-branch",
+            "The link to a wip's diff in Changeling when no base is known: against the default branch.",
+            ui::changeling_diff("empathic/toolpath", None, "wip/empathic"),
+        ),
+        // plain-error: a verb that fails is one plain sentence, never its output
+        part(
+            "plain-error",
+            "missing-file",
+            "A part of a page that cannot be shown, said in one plain sentence.",
+            ui::plain_error("The plan", &"No such file or directory (os error 2)"),
+        ),
+        // status-mark: the small marks beside a state's word
+        part(
+            "status-mark",
+            "pinned",
+            "The pinned mark: a lock.",
+            ui::mark("mark-pinned.png", "lock icon"),
+        ),
+        part(
+            "status-mark",
+            "iced",
+            "The iced mark: a check mark.",
+            ui::mark("mark-iced.png", "check mark icon"),
+        ),
+        part(
+            "status-mark",
+            "fridge",
+            "The fridge mark: a snowflake.",
+            ui::mark("mark-fridge.png", "snowflake icon"),
+        ),
         // mark: the brand image, at the shop window's size and inline beside a word
         part(
             "mark",

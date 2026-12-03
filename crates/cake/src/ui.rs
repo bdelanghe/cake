@@ -112,7 +112,7 @@ pub(crate) fn esc(s: &str) -> String {
 /// missing and, where the cause is one a person can act on, that cause. The command's own output (a git
 /// error, a path, a stack of contexts) is never put on the page: it goes to this server's stderr, the
 /// service's log, for whoever keeps it.
-fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
+pub(crate) fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
     let text = format!("{e:#}");
     eprintln!("{what}: {text}");
     let why = if text.contains("bad object") || text.contains("unknown revision") {
@@ -148,7 +148,7 @@ fn ref_path(r: &str) -> String {
 /// A link to the diff of `branch` in Changeling: against `base` when one is known, else against
 /// the repository's default branch (Changeling's compare with the base left out). `repo` is
 /// `owner/name`. The link text names the repository, so a list of them reads apart.
-fn changeling_diff(repo: &str, base: Option<&str>, branch: &str) -> String {
+pub(crate) fn changeling_diff(repo: &str, base: Option<&str>, branch: &str) -> String {
     let spec = match base {
         Some(b) => format!("{}...{}", ref_path(b), ref_path(branch)),
         None => ref_path(branch),
@@ -174,7 +174,7 @@ fn diff_word(v: &Value) -> String {
 
 /// The same difference, in full, for the slice page: a `body` difference shows both whole texts
 /// (never truncated), anything else states both sides in words.
-fn diff_detail(d: &Value) -> String {
+pub(crate) fn diff_detail(d: &Value) -> String {
     let field = d["field"].as_str().unwrap_or("?");
     if field == "body" {
         return format!(
@@ -233,7 +233,7 @@ pub(crate) fn mark_img(class: &str, file: &str, alt: &str) -> String {
 
 /// A status mark with its own alt text (a screen reader says what the picture is; the word beside
 /// it says what it means).
-fn mark(file: &str, alt: &str) -> String {
+pub(crate) fn mark(file: &str, alt: &str) -> String {
     mark_img("mark", file, alt)
 }
 
@@ -319,17 +319,17 @@ struct Cake {
 }
 
 /// One thing that needs him, about one cake.
-struct Need {
+pub(crate) struct Need {
     /// which rule found it: the lower, the more urgent
-    rule: u8,
-    repo: String,
-    name: String,
-    href: String,
-    slices: Vec<SliceState>,
+    pub(crate) rule: u8,
+    pub(crate) repo: String,
+    pub(crate) name: String,
+    pub(crate) href: String,
+    pub(crate) slices: Vec<SliceState>,
     /// a few words for the first screen
-    short: String,
+    pub(crate) short: String,
     /// the whole of it: what is wrong, and the next step
-    what: String,
+    pub(crate) what: String,
 }
 
 /// Every cake of one baker, what of it needs him, and how the baker was read.
@@ -469,7 +469,7 @@ fn day_look() -> String {
 /// other words to see: the cake's name and a few words. The whole of it is one link to the screen
 /// that says everything, and that link's name for a screen reader is the full sentence, with the
 /// drawing told in words. With nothing that needs him, a cake and three words, and no link.
-fn day_html(need: Option<&Need>) -> String {
+pub(crate) fn day_html(need: Option<&Need>) -> String {
     let mut s = String::from(
         "<section class=\"day\" aria-labelledby=\"day\"><h2 id=\"day\" class=\"vh\">Cake of the day</h2>",
     );

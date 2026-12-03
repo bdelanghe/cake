@@ -34,7 +34,19 @@ fn writes_ui_css_and_parts_json_plus_every_part_file() {
     let index = index(&out);
     assert!(!index.is_empty(), "no parts");
     let names: HashSet<&str> = index.iter().map(|p| p["name"].as_str().unwrap()).collect();
-    for want in ["cake", "cake-of-the-day", "slice", "baker", "rotary", "mark"] {
+    for want in [
+        "cake",
+        "cake-of-the-day",
+        "slice",
+        "baker",
+        "rotary",
+        "day",
+        "difference",
+        "changeling-diff",
+        "plain-error",
+        "status-mark",
+        "mark",
+    ] {
         assert!(names.contains(want), "no part named {want:?} in parts.json: {names:?}");
     }
 
@@ -49,7 +61,10 @@ fn writes_ui_css_and_parts_json_plus_every_part_file() {
         let html = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?} missing: {e}"));
         assert!(!html.trim().is_empty(), "{file}: fragment is empty");
         // the rotary's fixture names a baker "<empathic>" to prove escaping survives the round trip
-        assert!(!html.contains("<empathic>"), "{file}: unescaped fixture markup: {html}");
+        // and the difference fixtures carry "<ids>" and "<notes>" for the same reason
+        for raw in ["<empathic>", "<ids>", "<notes>"] {
+            assert!(!html.contains(raw), "{file}: unescaped fixture markup {raw}: {html}");
+        }
         // every literal "<" in the fragment opens a real tag or closes one, never bare fixture text
         for (i, _) in html.match_indices('<') {
             let rest = &html[i..];
