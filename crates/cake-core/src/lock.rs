@@ -337,7 +337,16 @@ pub fn stale(on_disk: &Lock, now: &Lock) -> Vec<String> {
         .collect();
     for n in names {
         let of = |l: &'_ Lock| l.selectors.iter().find(|r| r.name == n).cloned();
-        match (of(on_disk), of(now)) {
+        let (a, b) = (of(on_disk), of(now));
+        // a lock written before records kept their `selected` lines is compared without them
+        let b = match (&a, b) {
+            (Some(a), Some(b)) if a.selected.is_none() => Some(selector::Record {
+                selected: None,
+                ..b
+            }),
+            (_, b) => b,
+        };
+        match (a, b) {
             (Some(a), Some(b)) if a == b => {}
             (Some(a), Some(b)) => {
                 let mut what = vec![];

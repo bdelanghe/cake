@@ -267,11 +267,47 @@ fn short(id: &str) -> &str {
     &id[..id.len().min(12)]
 }
 
+/// The named selectors a slice `selects`, as its PR shows them: each selector's file with its
+/// resolution (the lock's record), and the slice's pressure rows ([`crate::pressure`]).
+#[derive(Debug, Clone, Default)]
+pub struct Selected {
+    pub selectors: Vec<(crate::selector::Selector, crate::selector::Record)>,
+    pub pressure: Vec<crate::pressure::Row>,
+}
+
+/// What it contains: one named selector's name, record, side, the spans it resolved to and its
+/// queries.
+fn selector_section(s: &crate::selector::Selector, r: &crate::selector::Record) -> String {
+    let mut out = format!(
+        "### `{}`\n\nRecord `{}` · side {} · {}",
+        s.name,
+        short(&s.record),
+        s.side.name(),
+        r.summary()
+    );
+    if !r.spans.is_empty() {
+        let spans: Vec<String> = r.spans.iter().map(|x| format!("`{x}`")).collect();
+        out += &format!(": {}", spans.join(" "));
+    }
+    out += "\n\n";
+    for x in &s.finds {
+        out += &format!("{}, {}", x.engine, x.lang.name());
+        if !x.paths.is_empty() {
+            let paths: Vec<String> = x.paths.iter().map(|p| format!("`{p}`")).collect();
+            out += &format!(", paths {}", paths.join(" "));
+        }
+        out += &format!(":\n\n```\n{}\n```\n\n", x.query.trim_end());
+    }
+    out
+}
+
 /// The PR fields of `slice`, or `None` when it has no intent record (it is held).
-/// `take` is the slice's selectors, `f` what they resolve to (its files and added tests).
+/// `take` is the slice's selectors, `sel` its named selectors, `f` what they resolve to (its files
+/// and added tests).
 pub fn render(
     slice: &str,
     take: &[String],
+    sel: &Selected,
     f: &Facts,
     place: &Place,
     records: &[Record],
@@ -279,21 +315,38 @@ pub fn render(
     let files: Vec<String> = f.files.iter().map(|s| s.path.clone()).collect();
     let (intents, claims) = for_slice(slice, &files, records);
     let first = intents.first()?;
-    let inputs = crate::pins::sha256(
-        &serde_json::json!({
-            "renderer": RENDERER,
-            "slice": slice,
-            "take": take,
-            "place": [place.n, place.m],
-            "into": place.into,
-            "above": place.above,
-            "files": f.files,
-            "tests": f.tests,
-            "intents": intents,
-            "claims": claims,
-        })
-        .to_string(),
-    );
+    // what changed since the last serve: grew, shrank, vanished, overlap
+    let since: Vec<&crate::pressure::Row> =
+        sel.pressure.iter().filter(|r| r.signal.since()).collect();
+    let mut inputs = serde_json::json!({
+        "renderer": RENDERER,
+        "slice": slice,
+        "take": take,
+        "place": [place.n, place.m],
+        "into": place.into,
+        "above": place.above,
+        "files": f.files,
+        "tests": f.tests,
+        "intents": intents,
+        "claims": claims,
+    });
+    // a slice that selects also renders from its selector files, their resolutions (the lock's
+    // entries) and its pressure; one that only takes hashes as before
+    if !sel.selectors.is_empty() {
+        inputs["selectors"] = serde_json::json!(
+            sel.selectors
+                .iter()
+                .map(|(s, r)| serde_json::json!({
+                    "name": s.name,
+                    "file_sha256": s.file_sha256,
+                    "spans": r.spans,
+                    "lines": r.lines,
+                }))
+                .collect::<Vec<_>>()
+        );
+        inputs["since"] = serde_json::json!(since);
+    }
+    let inputs = crate::pins::sha256(&inputs.to_string());
     let mut b = String::from("## Why\n\n");
     for r in &intents {
         b += &format!("{}\n\n", r.summary);
@@ -330,8 +383,28 @@ pub fn render(
         }
     }
     b += "\n## Selectors\n\n";
-    for t in take {
-        b += &format!("- `{t}`\n");
+    if sel.selectors.is_empty() {
+        for t in take {
+            b += &format!("- `{t}`\n");
+        }
+    } else {
+        for (s, r) in &sel.selectors {
+            b += &selector_section(s, r);
+        }
+        if !take.is_empty() {
+            b += "### take\n\n";
+            for t in take {
+                b += &format!("- `{t}`\n");
+            }
+            b += "\n";
+        }
+        b += "## Since the last serve\n\n";
+        if since.is_empty() {
+            b += "Nothing grew, shrank, vanished or overlapped since the last iced lock.\n";
+        }
+        for r in &since {
+            b += &format!("{}\n", r.markdown());
+        }
     }
     b += &crate::derive::sections(f, place);
     b += &format!(
@@ -382,6 +455,11 @@ mod tests {
         }
     }
 
+    /// No named selectors: a slice that only `take`s.
+    fn none() -> Selected {
+        Selected::default()
+    }
+
     fn place() -> Place {
         Place {
             n: 1,
@@ -424,7 +502,7 @@ mod tests {
     #[test]
     fn a_slice_without_an_intent_is_not_rendered() {
         let rs = parse(&line("cccc333", "a.rs", "pass", "fast", ""));
-        assert!(render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).is_none());
+        assert!(render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).is_none());
     }
 
     #[test]
@@ -444,7 +522,7 @@ mod tests {
             ]
             .join("\n"),
         );
-        let f = render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).unwrap();
+        let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).unwrap();
         assert_eq!(f.title, "Parse faster");
         assert!(
             f.body.starts_with("## Why\n\nParse faster\n\nBobby asked."),
@@ -474,8 +552,8 @@ mod tests {
             "For t",
             r#","tags":["slice:t"]"#,
         ));
-        assert!(render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).is_none());
-        assert!(render("t", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).is_some());
+        assert!(render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).is_none());
+        assert!(render("t", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).is_some());
     }
 
     #[test]
@@ -483,7 +561,7 @@ mod tests {
         let a = parse(&line("int1", "a.rs", "intent", "One", ""));
         let b = parse(&line("int1", "a.rs", "intent", "Two", ""));
         let r =
-            |rs: &[Record]| render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), rs).unwrap();
+            |rs: &[Record]| render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), rs).unwrap();
         assert_eq!(r(&a), r(&a));
         assert_ne!(r(&a).inputs, r(&b).inputs);
     }
@@ -499,7 +577,7 @@ mod tests {
         let rs = from_cycle_map(MAP, "o/r").unwrap();
         assert_eq!(rs.len(), 1, "the other repo's slice is not this repo's");
         // no file in the slice carries the record: it is about the slice itself
-        let f = render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).unwrap();
+        let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).unwrap();
         assert_eq!(f.title, "Isolated testing");
         assert!(f.body.starts_with("## Why\n\nIsolated testing\n\nLand the setup.\n\ncycle goal: Isolated testing setup · week: cycle-2026-11-30 · owner: R\n"), "{}", f.body);
         assert!(
@@ -512,7 +590,7 @@ mod tests {
             !f.body.contains("file://"),
             "local paths stay out of the PR"
         );
-        assert!(render("u", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).is_none());
+        assert!(render("u", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).is_none());
         assert_eq!(from_cycle_map(MAP, "").unwrap().len(), 2);
     }
 }

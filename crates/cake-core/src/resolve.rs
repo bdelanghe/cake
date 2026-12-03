@@ -222,30 +222,32 @@ pub fn claims(selector: &str, u: &Unit) -> bool {
 /// Lines `js` of `u` (indices into `ls`, its [`lines`]) as selectors: removed lines first, and a
 /// run of consecutive line numbers as one range (`path:-N-M`, `path:+N-M`).
 pub fn line_selectors(u: &Unit, ls: &[Line], js: &[usize]) -> Vec<String> {
-    let mut out = vec![];
-    for (added, sign) in [(false, '-'), (true, '+')] {
-        let mut ns: Vec<usize> = js
-            .iter()
-            .map(|&j| &ls[j])
-            .filter(|l| l.added == added)
-            .map(|l| l.n)
-            .collect();
-        ns.sort_unstable();
-        let mut k = 0;
-        while k < ns.len() {
-            let mut e = k;
-            while e + 1 < ns.len() && ns[e + 1] == ns[e] + 1 {
-                e += 1;
-            }
-            out.push(if e == k {
-                format!("{}:{sign}{}", u.path, ns[k])
-            } else {
-                format!("{}:{sign}{}-{}", u.path, ns[k], ns[e])
-            });
-            k = e + 1;
+    let mut at: Vec<(bool, usize)> = js.iter().map(|&j| (ls[j].added, ls[j].n)).collect();
+    // removed lines first, each side by number
+    at.sort_unstable();
+    runs(at.into_iter().map(|(added, n)| (u.path.as_str(), added, n)))
+}
+
+/// Changed lines `(path, added, n)` as selectors, in the order given: lines of one path and side
+/// with consecutive numbers are one range (`path:-N-M`, `path:+N-M`).
+pub fn runs<'a>(lines: impl IntoIterator<Item = (&'a str, bool, usize)>) -> Vec<String> {
+    let mut out: Vec<(&str, bool, usize, usize)> = vec![];
+    for (path, added, n) in lines {
+        match out.last_mut() {
+            Some((p, a, _, to)) if *p == path && *a == added && *to + 1 == n => *to = n,
+            _ => out.push((path, added, n, n)),
         }
     }
-    out
+    out.into_iter()
+        .map(|(path, added, from, to)| {
+            let sign = if added { '+' } else { '-' };
+            if from == to {
+                format!("{path}:{sign}{from}")
+            } else {
+                format!("{path}:{sign}{from}-{to}")
+            }
+        })
+        .collect()
 }
 
 /// Who owns what: each owner (a slice id or `fridge`) with the units it holds lines of, in diff

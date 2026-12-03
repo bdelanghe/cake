@@ -119,7 +119,7 @@ A slice can name selectors beside `take`, or instead of it: `selects = ["retry-b
 
 The **selection** is the base..wip changed lines inside the spans. An empty selection, the red state of code not written yet, is not an error: `cake select` and `ice` show it, and nothing fails. A selected line ranks as a line selector. It beats an exact path and a glob, in a slice or in the fridge. It contests another owner's line selector, hunk id or selector on the same line; one slice claiming a line twice is no contest. `[fridge] never` still refuses a slice what it names. Whole-file atoms (`path#id`) are never selected: `take` claims them.
 
-`cake.lock` records each resolution under `[[selectors]]`: `name`, `file_sha256`, `engine`, `versions` (ast-grep-core, tree-sitter and each grammar used), `inputs_sha256` (over the file hash, the versions and each searched file's blob), `spans`, `lines` and `selected_sha256`. `cake ice`, `show`, `crumbs`, `deps` and `select` reuse a record whose `inputs_sha256` still matches, without parsing. `ice --check` re-resolves every selector and fails when a record differs, naming the selector and what changed. `ice` prints one line per selector, for example `selector retry: 2 changed lines in 2 spans; lock record reused`. `cake select <name>` prints:
+`cake.lock` records each resolution under `[[selectors]]`: `name`, `file_sha256`, `engine`, `versions` (ast-grep-core, tree-sitter and each grammar used), `inputs_sha256` (over the file hash, the versions and each searched file's blob), `spans`, `lines`, `selected_sha256` and `selected` (each selected line as `<key> path:+N`, the key the first 16 hex digits of the sha256 of its text; a lock written before this field still reads). `cake ice`, `show`, `crumbs`, `deps` and `select` reuse a record whose `inputs_sha256` still matches, without parsing. `ice --check` re-resolves every selector and fails when a record differs, naming the selector and what changed. `ice` prints one line per selector, for example `selector retry: 2 changed lines in 2 spans; lock record reused`. `cake select <name>` prints:
 
 ```
 retry: 2 changed lines in 2 spans; record abababababab, side both, resolved
@@ -128,6 +128,26 @@ span src/lib.rs:+5-7
 src/lib.rs:-6	    n * 2
 src/lib.rs:+6	    n.min(5)
 ```
+
+### Pressure
+
+When a slice selects, every resolve compares each selection with its record in the lock on disk (`--lock`, default `cake.lock`), as docs/selectors.md ("Pressure") lays out (`crates/cake-core/src/pressure.rs`):
+
+| Signal | When | Lines |
+|---|---|---|
+| **vanished** | the lock's record held lines and the selection holds none | as the lock numbered them; shown first |
+| **empty** | the selection holds no line (red, work to do) | none |
+| **first** | it holds lines and the lock has no record with `selected` to compare with | as the diff numbers them |
+| **grew** | lines it holds that the record did not, with the spans they are in | as the diff numbers them |
+| **shrank** | lines the record held that it does not; no witness verdict (witnesses are build step 4) | as the lock numbered them |
+| **overlap** | a contest on lines a selection holds, with the other claims (`<selector> in <slice>`, `take in <slice>`) | as the diff numbers them |
+| **crumbs** | lines a selecting slice holds only through `take`; and lines no owner claims (`cake crumbs`) | as the diff numbers them |
+
+Lines are compared by path, side and text key, never by number: a rebase that only moves lines is no change, an edited line is one line gone and one new, and a renamed file reads as grew and shrank. Only overlap refuses `ice` (it is resolve's contest); a line no owner claims still refuses it, as before; every other signal is information. A plan with no `selects` has no pressure.
+
+- `ice` prints the table after its `selector` lines (`pressure: none` when there is nothing to say), on a refusal too; `--json` adds `pressure`, the rows.
+- `show` prints a `pressure` section with each slice's rows (and `no owner`); `--json` adds `pressure`, a list of `{slice, rows}`.
+- A selecting slice's PR body lists each selector under `## Selectors` (name, record, side, line count, spans, and each find's engine, language, paths and query), its `take` under `### take`, and `## Since the last serve`: its grew, shrank, vanished and overlap rows against the lock on disk. The `cake-pr/1 inputs sha256` covers the selector files, their spans and line counts, and those rows; a slice that only takes renders and hashes as before.
 
 ## Verbs
 
