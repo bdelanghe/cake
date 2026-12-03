@@ -77,9 +77,11 @@ jobs:
           nix shell --inputs-from . nixpkgs#bun -c bun test design/gen-tokens.test.ts design/a11y.test.ts
       # every part the debug cake above writes, and every docs story, light and dark, in the image's own Chrome: any
       # axe violation fails. axe-core is the one Storybook's lockfile pins; no package's install script runs.
-      - name: accessibility (axe, every rule on; a violation fails)
+      # SUMMARY.md is checked against the same parts.
+      - name: design summary and accessibility (axe, every rule on; a violation fails)
         run: |
           cargo run --locked -q -p cake -- ui parts --out design/parts
+          nix shell --inputs-from . nixpkgs#bun -c bun test design/gen-summary.test.ts
           npm ci --ignore-scripts --no-audit --no-fund --prefix design/storybook
           nix shell --inputs-from . nixpkgs#bun -c bun design/a11y.ts
 

@@ -14,6 +14,14 @@ tokens-check:
 design-parts cake="cake":
     {{cake}} ui parts --out design/parts
 
+# design/SUMMARY.md from the tokens and the parts (commit the result)
+summary cake="cake": (design-parts cake)
+    bun design/gen-summary.ts
+
+# its drift gate
+summary-check cake="cake": (design-parts cake)
+    bun test design/gen-summary.test.ts
+
 # the accessibility gate: axe over every part and docs story; needs a Chrome (CHROME=path names one)
 a11y cake="cake": (design-parts cake)
     bun test design/a11y.test.ts
