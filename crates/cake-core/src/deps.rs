@@ -146,7 +146,7 @@ fn init_field(line: &str) -> Option<&str> {
 }
 
 /// The crate a path is in: what comes before its `src/`, `tests/`, `benches/` or `examples/`.
-fn crate_of(path: &str) -> &str {
+pub(crate) fn crate_of(path: &str) -> &str {
     ["src/", "tests/", "benches/", "examples/"]
         .iter()
         .filter_map(|d| {

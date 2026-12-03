@@ -72,6 +72,21 @@ fn git_bytes(
     Ok(o.stdout)
 }
 
+/// `repo`'s own `.git` (or, in a worktree, the main one): where cake-managed state that is not
+/// part of the working tree belongs (a check cache, a shared build target), so it is never
+/// mistaken for a stray hunk by `git add -A` and is never a path inside someone else's checkout.
+/// Resolves a relative answer (git prints one relative to `-C`, not to the caller's cwd) against
+/// `repo`.
+pub fn git_common_dir(repo: &Path) -> Result<std::path::PathBuf> {
+    let out = git(repo, &["rev-parse", "--git-common-dir"], &[], None)?;
+    let p = Path::new(out.trim());
+    Ok(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        repo.join(p)
+    })
+}
+
 /// The commit id a ref resolves to.
 pub fn rev(repo: &Path, r: &str) -> Result<String> {
     Ok(
