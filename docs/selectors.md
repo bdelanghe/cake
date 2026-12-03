@@ -129,15 +129,54 @@ Overlap is not settled by plan order. Order-based ownership would make a slice's
 meaning positional, and the selector is printed in the PR body, so it has to stand
 alone.
 
-## PR fields
+## The PR is generated from the same records
 
-As before, PR fields are derived, never typed:
-- The title is the record's summary.
-- The body holds the record's detail, each selector's query, its resolved spans,
-  the witness result before and after, and the pressure since the last serve.
+The records and selectors that cut the slice also write its PR. Nothing in a PR is
+typed by hand (`docs/reference.md`, "Where a PR's title and body come from"):
+
+| PR field | Comes from |
+|---|---|
+| **title** | the record's summary |
+| **why** | the record's detail |
+| **what it contains** | each selector's name and query, and the spans it resolved to |
+| **proof** | the witness result before and after; `ice`'s line count for the slice |
+| **what changed since the last serve** | the pressure signals: grew, shrank, vanished, overlap |
+| **inputs hash** | `cake-pr/<version> inputs sha256:` over the records, the selector files and the lock entries, so any change re-renders the body |
 
 A reviewer reads what the slice must do and the query that found it, not a list of
-hunks.
+hunks. A slice whose record is missing is held, as `qual.rs` already does for a
+slice with no `intent`.
+
+## Prior art and tools to build on
+
+- **dev-contracts** (bounded-systems/dev-contracts, 2025). Bobby's earlier version of
+  the same idea for project structure. `contracts.toml` declares what should exist,
+  each entry with a `purpose`. Its tools validate the repo against the contract,
+  generate files from it, extract from existing files, and lock the resolved state
+  in `contracts.toml.lock`. Here the declaration is the record, the selector is the
+  entry, validate is resolve plus pressure, generate is the PR body, extract is
+  `cake classify`, and the lock is `cake.lock`.
+- **ast-grep.** Named structural rules (`id`, `message`, `rule`) over tree-sitter,
+  with a Rust library (`ast-grep-core`). This is the closest ready-made engine for
+  a selector's `find`, and it is in cake's language.
+- **Rule metadata in Semgrep and CodeQL.** Semgrep rules carry `id` and `message`;
+  CodeQL queries carry `@name`, `@description` and `@id`. Both precedents say a
+  query is a named, documented artifact. cake follows that shape, without either
+  engine.
+- **tree-sitter `tags.scm`.** Per-grammar definition and reference queries, already
+  written for most languages. These can be the default "this item" selector.
+- **GritQL** (Biome). A query and rewrite language; a candidate for the `rewrite`
+  engine.
+- **difftastic and GumTree.** Syntax-aware diffs. GumTree's move detection tells
+  "shrank" apart from "moved", so the pressure signal is honest.
+- **mergiraf.** A syntax-aware merge driver. It makes rebases of the one commit
+  conflict less, so selectors re-resolve over cleaner trees.
+- **SCIP** (`rust-analyzer scip`). The `symbol` engine, shared with ci-workflows'
+  code-graph.
+- **cargo-semver-checks.** The witness for a "preserve" slice, where the public API
+  is unchanged.
+- **jj-hunk** (already ported into `jj-verbs`). Its query language is replaced
+  here, but its hunk model stays useful for the line-level apply.
 
 ## Build order
 
