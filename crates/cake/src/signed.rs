@@ -245,6 +245,82 @@ fn plan_hash(cake: &str, t: &Target, repo: &str, only: Option<&str>) -> Result<S
     })
 }
 
+/// The whole-plan dry run's request hash, with its stack requests: the ones that take a stack apart
+/// and the ones that make or extend one. A request's slice is `None` only for a stack request. Read
+/// from one dry run, so the hash covers exactly the requests returned; sends nothing.
+fn whole_plan(cake: &str, t: &Target, repo: &str) -> Result<(String, StackRequests)> {
+    check_base(t)?;
+    let shared = t.serve_args(repo);
+    let mut a: Vec<&str> = shared.iter().map(String::as_str).collect();
+    a.extend(["--dry-run", "--json"]);
+    let v: Value = serde_json::from_str(&run(&t.clone, cake, &a)?)?;
+    let sha = v["plan_sha256"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("the whole plan: the dry run printed no plan sha256"))?;
+    let mut stacks = StackRequests::default();
+    for r in v["requests"].as_array().into_iter().flatten() {
+        if !r["slice"].is_null() {
+            continue;
+        }
+        let req = cake_gh::Request {
+            method: r["method"].as_str().unwrap_or("").to_string(),
+            path: r["path"].as_str().unwrap_or("").to_string(),
+            body: r["body"].clone(),
+            slice: None,
+        };
+        let at = format!("/repos/{repo}/stacks");
+        let rest = req.path.strip_prefix(&at).filter(|_| req.method == "POST");
+        match rest {
+            Some(p) if p.ends_with("/unstack") => stacks.apart.push(req),
+            Some(p) if p.is_empty() || p.ends_with("/add") => stacks.made.push(req),
+            _ => bail!(
+                "{} {}: a request of no slice that is not a stack request, so there is no plan order",
+                req.method,
+                req.path
+            ),
+        }
+    }
+    Ok((sha.to_string(), stacks))
+}
+
+/// A plan order's stack requests, exactly as its whole-plan request hash covers them.
+#[derive(Debug, Default)]
+pub struct StackRequests {
+    /// sent before the first slice: GitHub refuses a base change on a stacked pull request
+    pub apart: Vec<cake_gh::Request>,
+    /// sent after the last slice, once every pull request has a number
+    pub made: Vec<cake_gh::Request>,
+}
+
+impl StackRequests {
+    /// What the signature does to stacks, for the signer.
+    fn effect(&self) -> String {
+        let number = |r: &cake_gh::Request| {
+            let mut p = r.path.rsplit('/');
+            p.next();
+            format!("#{}", p.next().unwrap_or(""))
+        };
+        let mut does: Vec<String> = self
+            .apart
+            .iter()
+            .map(|r| format!("takes stack {} apart before the first slice", number(r)))
+            .collect();
+        for r in &self.made {
+            let n = r.body["pull_requests"].as_array().map_or(0, Vec::len);
+            does.push(if r.path.ends_with("/add") {
+                format!("adds {n} pull requests to stack {} after the last slice", number(r))
+            } else {
+                format!("makes a stack of {n} pull requests after the last slice")
+            });
+        }
+        if does.is_empty() {
+            "changes no stack".into()
+        } else {
+            does.join(", ")
+        }
+    }
+}
+
 /// Only these branch names are ever pushed.
 fn is_slice_branch(branch: &str) -> bool {
     branch.starts_with("pr/") || branch.starts_with("stack/") || branch.starts_with("cake/")
@@ -271,11 +347,13 @@ pub struct Branch {
 pub struct PlanScope {
     pub branches: Vec<Branch>,
     pub requests_sha256: String,
+    pub stacks: StackRequests,
     pub order_sha256: String,
 }
 
-/// The first line of a plan order's canonical text: the format's name and version.
-pub const PLAN_ORDER_FORMAT: &str = "cake plan order v1";
+/// The first line of a plan order's canonical text: the format's name and version. v2: the plan's
+/// stack requests are sent (v1 hashed them and sent none), so no order signed as v1 matches.
+pub const PLAN_ORDER_FORMAT: &str = "cake plan order v2";
 
 /// The canonical text a plan order's hash is taken over (docs/signing.md): the format line, the
 /// whole-plan request hash, then one line per slice in plan order,
@@ -395,11 +473,12 @@ pub fn plan_scope(cake: &str, t: &Target, repo: &str) -> Result<PlanScope> {
             requests_sha256,
         });
     }
-    let requests_sha256 = plan_hash(cake, t, repo, None)?;
+    let (requests_sha256, stacks) = whole_plan(cake, t, repo)?;
     let order_sha256 = plan_order_hash(&requests_sha256, &branches);
     Ok(PlanScope {
         branches,
         requests_sha256,
+        stacks,
         order_sha256,
     })
 }
@@ -485,9 +564,10 @@ pub fn plan_orders(
             )));
         }
         lines.push(comment(&format!(
-            "{}: this one signature force-pushes {n} branches to origin of {} ({new} created, {unchanged} unchanged, {replaced} replaced) and, for each of the {n} slices, may create its pull request or change that pull request's title, body and base, flip it between draft and ready, and add or remove its reviewers, assignees and labels; it cannot close, merge or delete a pull request or a branch; it is refused, with nothing sent, if the wip pin, the plan, any commit listed above (on origin or pushed) or any request has changed when it is carried out",
+            "{}: this one signature force-pushes {n} branches to origin of {} ({new} created, {unchanged} unchanged, {replaced} replaced) and, for each of the {n} slices, may create its pull request or change that pull request's title, body and base, flip it between draft and ready, and add or remove its reviewers, assignees and labels; it {}; it cannot close, merge or delete a pull request or a branch; it is refused, with nothing sent, if the wip pin, the plan, any commit listed above (on origin or pushed) or any request has changed when it is carried out",
             t.repo,
-            t.clone.display()
+            t.clone.display(),
+            scope.stacks.effect()
         )));
         lines.push(comment(&format!(
             "{}: the sha256 below is of the text `{PLAN_ORDER_FORMAT}`, the whole-plan request hash {}, and one line per slice (docs/signing.md)",
@@ -602,6 +682,18 @@ fn carry_out_plan(
     // kept commit is what must bake now and what is pushed, the kept origin commit is the lease
     let mut served: Vec<String> = vec![];
     let mut failed: Option<String> = None;
+    let mut numbers: Vec<(String, u64)> = vec![];
+    // the kept stack requests, never ones computed again: apart first, made once every slice is served
+    for (i, r) in scope.stacks.apart.iter().enumerate() {
+        if let Err(e) = cake_gh::client::run_plan("gh", std::slice::from_ref(r)) {
+            let why: String = reason_first(&e).chars().take(300).collect();
+            // not an `Err`: that reads as "nothing was sent"
+            return Ok(vec![format!(
+                "{repo}: stopped: 0 of {slices} slices served (plan sha256 {signed}): a stack did not come apart ({i} of {} did before it): {why}; no branch was pushed and no pull request was changed",
+                scope.stacks.apart.len()
+            )]);
+        }
+    }
     for b in &scope.branches {
         let mut pushed = false;
         match send_slice(
@@ -617,7 +709,11 @@ fn carry_out_plan(
                 "{}: served; GitHub already matched the plan",
                 b.slice
             )),
-            Ok(prs) => served.push(format!("{}: served {}", b.slice, prs.join(" "))),
+            Ok(prs) => {
+                let n = prs.last().and_then(|l| l.rsplit('/').next()?.parse().ok());
+                numbers.extend(n.map(|n| (b.slice.clone(), n)));
+                served.push(format!("{}: served {}", b.slice, prs.join(" ")));
+            }
             Err(e) => {
                 // the reason first: a reply is cut, and a failed command's line is long
                 let why: String = reason_first(&e).chars().take(300).collect();
@@ -656,6 +752,22 @@ fn carry_out_plan(
         if !rest.is_empty() {
             lines.push(format!("not sent: {}", rest.join(", ")));
         }
+        if !scope.stacks.apart.is_empty() {
+            lines.push("stack: taken apart and not made again; a new order makes it".into());
+        }
+        return Ok(lines);
+    }
+    for r in &scope.stacks.made {
+        let mut r = r.clone();
+        let sent = cake_gh::substitute(&mut r.body, &numbers)
+            .and_then(|()| cake_gh::client::run_plan("gh", std::slice::from_ref(&r)));
+        lines.push(match sent {
+            Ok(_) => "stack: made".into(),
+            Err(e) => {
+                let why: String = reason_first(&e).chars().take(300).collect();
+                format!("stack: failed: {why}; every slice above was served; a new order makes it")
+            }
+        });
     }
     Ok(lines)
 }
@@ -928,7 +1040,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "cake plan order v1\n{}\npr/1 cake/pr/1 none c1 {b}\npr/2 cake/pr/2 c0 c2 {b}\n",
+                "cake plan order v2\n{}\npr/1 cake/pr/1 none c1 {b}\npr/2 cake/pr/2 c0 c2 {b}\n",
                 sha(),
                 b = "b".repeat(64)
             )
