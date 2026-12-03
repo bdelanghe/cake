@@ -254,7 +254,7 @@ pub fn parts() -> Vec<Part> {
 
 /// The components the pages are made of.
 fn components() -> Vec<Part> {
-    let look = Look::of("empathic/toolpath");
+    let look = Look::of("sugarplum/teacake");
     vec![
         // cake: one drawing function, four states of being sliced
         part(
@@ -292,7 +292,7 @@ fn components() -> Vec<Part> {
             "cake-of-the-day",
             "default",
             "The cake of the day: the same cake, wearing a crown, with sparkles around it.",
-            art::cake_svg(&slices(1, 4), &Look::epic("empathic/toolpath"), "cake-art epic"),
+            art::cake_svg(&slices(1, 4), &Look::epic("sugarplum/teacake"), "cake-art epic"),
         ),
         // slice: its state is a shape
         part(
@@ -308,7 +308,7 @@ fn components() -> Vec<Part> {
             art::slice_svg(SliceState::Planned, &look),
         ),
         // baker: a face under a chef's hat, from a hash of the baker's name
-        part("baker", "empathic", "The baker empathic.", art::baker_svg("empathic")),
+        part("baker", "sugarplum", "The baker sugarplum.", art::baker_svg("sugarplum")),
         part("baker", "bdelanghe", "The baker bdelanghe.", art::baker_svg("bdelanghe")),
         // lettering: a baker's name, drawn as a bakehouse sign
         part(
@@ -322,13 +322,13 @@ fn components() -> Vec<Part> {
             "rotary",
             "first-screen",
             "The rotary on a first screen: one round arrow, on to more.",
-            ui::rotary("/?baker=empathic", 1, true, "cakes by <empathic>"),
+            ui::rotary("/?baker=sugarplum", 1, true, "cakes by <sugarplum>"),
         ),
         part(
             "rotary",
             "middle-screen",
             "The rotary between screens: an arrow back and an arrow on.",
-            ui::rotary("/?baker=empathic", 2, true, "cakes by <empathic>"),
+            ui::rotary("/?baker=sugarplum", 2, true, "cakes by <sugarplum>"),
         ),
         // day: the cake of the day as the first screen shows it, with something that needs him and
         // with nothing
@@ -338,12 +338,12 @@ fn components() -> Vec<Part> {
             "The cake of the day with something that needs you: the cake, its loud name, a few words, one link to what needs you.",
             ui::day_html(Some(&ui::Need {
                 rule: 2,
-                repo: "empathic/toolpath".to_string(),
-                name: "toolpath".to_string(),
-                href: "/c/empathic/toolpath".to_string(),
+                repo: "sugarplum/teacake".to_string(),
+                name: "teacake".to_string(),
+                href: "/c/sugarplum/teacake".to_string(),
                 slices: slices(1, 4),
                 short: "behind main".to_string(),
-                what: "The wip of empathic/toolpath is 3 commits behind main, so no slice can be served. Next: run cake stand, which moves the wip onto main.".to_string(),
+                what: "The wip of sugarplum/teacake is 3 commits behind main, so no slice can be served. Next: run cake stand, which moves the wip onto main.".to_string(),
             })),
         ),
         part(
@@ -370,13 +370,13 @@ fn components() -> Vec<Part> {
             "changeling-diff",
             "with-base",
             "The link to a wip's diff in Changeling, against a known base.",
-            ui::changeling_diff("empathic/toolpath", Some("main"), "wip/empathic"),
+            ui::changeling_diff("sugarplum/teacake", Some("main"), "wip/sugarplum"),
         ),
         part(
             "changeling-diff",
             "default-branch",
             "The link to a wip's diff in Changeling when no base is known: against the default branch.",
-            ui::changeling_diff("empathic/toolpath", None, "wip/empathic"),
+            ui::changeling_diff("sugarplum/teacake", None, "wip/sugarplum"),
         ),
         // plain-error: a verb that fails is one plain sentence, never its output
         part(

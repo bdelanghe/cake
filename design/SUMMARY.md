@@ -44,7 +44,7 @@ States: served, planned.
 
 ### baker
 
-States: empathic, bdelanghe.
+States: sugarplum, bdelanghe.
 
 - When to use: On a baker's door, beside the name.
 - Do: Give the door words: every link has some. (derived)
