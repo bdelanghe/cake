@@ -1,6 +1,7 @@
 mod accept;
 mod approvers;
 mod bakehouses;
+mod heads;
 mod hook;
 mod locate;
 // the cake makers and /how; ui.rs places them (until then only their tests use all of it)
