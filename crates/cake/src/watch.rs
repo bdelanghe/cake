@@ -96,7 +96,8 @@ pub fn watch_once(cake: &str, t: &Targets, state: &Path, land: bool) -> Result<V
 }
 
 fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
-    if w.repo.starts_with("empathic/") {
+    // the owner as GitHub compares it: `Empathic/x` is empathic's too
+    if cake_gh::repo_owner(&w.repo)?.eq_ignore_ascii_case("empathic") {
         bail!(
             "{}: empathic is never watched (its PRs are Bobby's)",
             w.repo
