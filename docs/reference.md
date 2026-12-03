@@ -61,6 +61,7 @@ Every key:
 | | `title_words` | most words in an `outcome` (default 6; `ice` fails a longer one) |
 | `[[slice]]` | `id`, `title` | required |
 | | `take` | what it owns: path globs, `path#id` for one hunk |
+| | `selects` | named selectors (`cake/selectors/<name>.toml`): it owns the changed lines inside what they find; beside `take` or instead of it (see "Named selectors") |
 | | `base` | the earlier slice it stands on, or the trunk; absent = the previous slice |
 | | `commit` | the slice is a whole commit of the wip's history (its tree is that commit's tree) |
 | | `outcome`, `prose`, `proves` | PR title, baked commit body, the claims it proves |
@@ -71,11 +72,11 @@ Every key:
 | `[fridge]` | `take`, `why`, `since` | held-back hunks, the reason, the date they were put there |
 | | `never` | selectors no slice may serve (`path~text` matches hunks of `path` whose changed lines contain `text`) |
 
-(`[box]` and `[hold]` still parse as `[fridge]`.) The **owner** of a changed line is the slice, or the fridge, whose `take` claims it (below).
+(`[box]` and `[hold]` still parse as `[fridge]`.) The **owner** of a changed line is the slice, or the fridge, whose `take` (or a slice's `selects`) claims it (below).
 
 ### What a plan owns: changed lines
 
-The atom is a **changed line** of `git diff -U0 base wip`: a removed line, named by its line number in the base (`path:-N`), or an added line, named by its line number in the wip (`path:+N`). A change with no lines of its own (a binary file, a rename or mode change alone, an empty file created or deleted, a submodule) is one atom, named `path#id`. Each atom has exactly one owner: the one whose selector claims it most strongly. A hunk or line selector beats an exact path, which beats a glob. Two owners that claim a line equally contest it, and plan order never settles that.
+The atom is a **changed line** of `git diff -U0 base wip`: a removed line, named by its line number in the base (`path:-N`), or an added line, named by its line number in the wip (`path:+N`). A change with no lines of its own (a binary file, a rename or mode change alone, an empty file created or deleted, a submodule) is one atom, named `path#id`. Each atom has exactly one owner: the one whose selector claims it most strongly. A hunk or line selector, or a line a named selector selects, beats an exact path, which beats a glob. Two owners that claim a line equally contest it, and plan order never settles that.
 
 | selector | claims |
 |---|---|
@@ -92,6 +93,32 @@ Line selectors are for tests and tools. `cake deps` names a split hunk's lines w
 
 A file keeps its base path and mode until one of its lines is applied. From then on it has the wip's path (a rename) and mode. A deleted file stays at its base path and mode, holding the lines not yet removed, until its last line is removed. A created file appears with its first applied line. Whole-file atoms and submodule changes are applied with `git apply`.
 
+### Named selectors (`selects`)
+
+A slice can name selectors beside `take`, or instead of it: `selects = ["retry-budget"]`. Each is one file, `cake/selectors/<name>.toml`, read from the checkout (docs/selectors.md, "A selector"):
+
+| key | meaning |
+|---|---|
+| `name` | the file's name, without `.toml` |
+| `record` | required: the 64-hex origin id of the qualifier record the selector must find |
+| `side` | `after` (added lines), `before` (removed lines) or `both` (the default) |
+| `[[find]]` | one or more, ORed: `engine = "tree-sitter"`, `lang`, `query`, and optional `paths` (a glob, or a list of globs) |
+| `[witness]` | `run`: the command that will prove it (parsed; not run yet) |
+
+`lang` is `rust`, `typescript`, `tsx`, `python`, `nix`, `markdown` or `toml`. `query` is a tree-sitter query. Its `@item` capture is what it selects; other captures serve text predicates such as `#eq?` and `#match?`. A find searches each changed text file of its language (by extension) that its `paths` match: the wip's content for added lines, the base's for removed lines. Each `@item` node is a span of whole lines. A match in a file the diff creates (or deletes) spans the whole file.
+
+The **selection** is the base..wip changed lines inside the spans. An empty selection, the red state of code not written yet, is not an error: `cake select` and `ice` show it, and nothing fails. A selected line ranks as a line selector. It beats an exact path and a glob, in a slice or in the fridge. It contests another owner's line selector, hunk id or selector on the same line; one slice claiming a line twice is no contest. `[fridge] never` still refuses a slice what it names. Whole-file atoms (`path#id`) are never selected: `take` claims them.
+
+`cake.lock` records each resolution under `[[selectors]]`: `name`, `file_sha256`, `engine`, `versions` (ast-grep-core, tree-sitter and each grammar used), `inputs_sha256` (over the file hash, the versions and each searched file's blob), `spans`, `lines` and `selected_sha256`. `cake ice`, `show`, `crumbs`, `deps` and `select` reuse a record whose `inputs_sha256` still matches, without parsing. `ice --check` re-resolves every selector and fails when a record differs, naming the selector and what changed. `ice` prints one line per selector, for example `selector retry: 2 changed lines in 2 spans; lock record reused`. `cake select <name>` prints:
+
+```
+retry: 2 changed lines in 2 spans; record abababababab, side both, resolved
+span src/lib.rs:-5-7
+span src/lib.rs:+5-7
+src/lib.rs:-6	    n * 2
+src/lib.rs:+6	    n.min(5)
+```
+
 ## Verbs
 
 Every verb takes `--json` (one JSON value on stdout, the same data the text shows). Status: **built** (on main, tested), **partial**, **in review**, **not built**.
@@ -105,6 +132,7 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | <img src="../assets/verb-show.png" alt="cake show: the cake mascot reading a map of a branching diagram" width="110"> <img src="../assets/verb-fridge.png" alt="cake fridge: the cake mascot resting beside an open fridge holding two slices" width="110"><br>`crumbs`, `fridge`, `list`, `show` | unclaimed hunks; the fridge and why; every hunk with its id; the whole cake | built |
 | <img src="../assets/verb-move.png" alt="cake move: the cake mascot pushing a purple block marked with a right arrow" width="110"><br>`move <path#id> <slice\|fridge>` | send one hunk elsewhere; re-ices, leaves the plan alone if the result is not iced (comments in the plan are not kept) | built |
 | `deps` | what a slice needs from a later one, and the `move` that fixes it | built |
+| `select <name>` | read-only: a named selector's spans, then each changed line inside them (`path:-N`, `path:+N`) with its text; an empty selection is shown and exits 0 (see "Named selectors") | built |
 | `pin`, `unpin` | mark a slice done planning / planning again (`cake.pins`) | built |
 | <img src="../assets/verb-bake.png" alt="cake bake: the cake mascot in a chef's hat holding a spatula beside an oven baking three slices" width="110"><br>`bake [--apply] [--only SLICE]` | the slice branches from the wip (see "Baking") | built |
 | <img src="../assets/verb-serve-pr.png" alt="cake serve pr: the cake mascot in headphones at a laptop beside three pull requests, two with green checks and one with a heart" width="110"><br>`serve pr` | PRs and Stacks: `--dry-run`, `--github gh`, `--github http://127.0.0.1:PORT` (a local fakehub), `--update`, `--expect-plan SHA256`, `--only SLICE`, `--remote R`, `--bodies` | built |
