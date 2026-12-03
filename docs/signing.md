@@ -66,6 +66,11 @@ the requests, and is one input to this one.
 Origin is read with `git ls-remote origin` in the target's clone when the lines are printed, not from the clone's remote-tracking
 refs. If origin cannot be read there is a `#` line saying so and no order.
 
+### Where the plan is read from
+Only the target's pinned wip commit: `plan` in the targets file is a path in the repository (`cake/live/pr.toml` when it is left out),
+read with `git show <wip>:<plan>` once per run, for both forms of order. An absolute path, a path with `..`, a wip that is not a full
+commit id, or a plan that is not in that commit gets no order and nothing is sent. A plan file on the host is never read.
+
 ### The plan order's hash
 `<sha256>` is the sha256 of this text, every line ending in one newline (`\n`), fields separated by one space:
 1. the line `cake plan order v2` (v1 hashed the stack requests and sent none of them; no order signed as v1 matches);
@@ -120,7 +125,7 @@ order, is then held to the kept values rather than to ones computed again:
 - the kept commit id is what is pushed, with the kept old commit as the lease;
 - it is served with `--expect-plan` of its kept request hash, so a request that changed since the check is refused by `serve pr`.
 
-So a change made after the first check, to the plan file, the clone or GitHub, stops the order at the first slice it touches
+So a change made after the first check, to the clone or GitHub, stops the order at the first slice it touches
 instead of being carried out. The first slice that fails stops the rest. The reply names every slice served, with its link; the
 slice that failed, the reason first, and whether its branch had already been pushed; and the slices not sent. A slice can fail
 after its branch was pushed and before its pull request was made: the reply says so, and that branch stays on origin at the
