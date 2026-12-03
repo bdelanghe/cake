@@ -8,7 +8,8 @@
 //! - `ui.css`: [`ui::CSS`] verbatim;
 //! - one `<name>.<state>.html` file per [`Part`] in [`parts`];
 //! - `parts.json`: the same list as JSON (`name`, `state`, `file`, `description`), the one file
-//!   `design/storybook/`'s story generator reads.
+//!   `design/storybook/`'s story generator reads;
+//! - `generator.json`: the recipe's layers, moods and rules, for the Recipe and Rules pages.
 //!
 //! This verb is left out of `main.rs`'s `USAGE` string on purpose: it is a tool for the design
 //! build, not part of the day-to-day verb list. `docs/reference.md` documents it.
@@ -51,8 +52,63 @@ fn slices(served: usize, planned: usize) -> Vec<SliceState> {
     v
 }
 
+/// A list of drawings, each with the word it shows.
+fn shown(items: impl Iterator<Item = (String, String)>) -> String {
+    let items: String = items.map(|(svg, word)| format!("<li>{svg}<span>{word}</span></li>")).collect();
+    format!("<ul class=\"cake-parts\" role=\"list\">{items}</ul>")
+}
+
+/// The parts the generator picks from: one fragment a layer, every part of its list drawn on one
+/// made-up cake, and one of the moods.
+fn generator() -> Vec<Part> {
+    const NAME: &str = "bakery/sample";
+    let mut v: Vec<Part> = art::LAYERS
+        .iter()
+        .map(|l| {
+            let clash = if l.clash.is_empty() { String::new() } else { format!(" Clash: {}.", l.clash) };
+            part(
+                "generator",
+                l.name,
+                &format!("The layer {}: {}. Its parts: {}.{clash}", l.name, l.says, l.parts.join(", ")),
+                shown(l.parts.iter().filter_map(|p| {
+                    let look = Look::of(NAME).showing(l.name, p)?;
+                    Some((art::cake_svg(&slices(0, 3), &look, "cake-art"), (*p).to_string()))
+                })),
+            )
+        })
+        .collect();
+    let moods = [slices(0, 0), slices(0, 3), slices(1, 2), slices(3, 0)];
+    let told: Vec<String> = art::MOODS.iter().map(|(m, when, does)| format!("{m}: {when}, {does}")).collect();
+    v.push(part(
+        "generator",
+        "mood",
+        &format!("The same cake in each mood. A mood comes from its slices, never from the hash. {}.", told.join("; ")),
+        shown(art::MOODS.iter().zip(&moods).map(|((m, ..), s)| {
+            (art::cake_svg(s, &Look::of(NAME), "cake-art"), (*m).to_string())
+        })),
+    ));
+    v
+}
+
+/// The recipe as data, from the lists the drawings are made with: what `generator.json` holds.
+fn recipe() -> Value {
+    json!({
+        "recipe": art::RECIPE,
+        "layers": art::LAYERS.iter().map(|l| json!({"name": l.name, "says": l.says, "clash": l.clash, "parts": l.parts})).collect::<Vec<_>>(),
+        "moods": art::MOODS.iter().map(|(name, when, does)| json!({"name": name, "when": when, "does": does})).collect::<Vec<_>>(),
+        "rules": art::RULES.iter().map(|r| json!({"name": r.name, "says": r.says, "kept_by": {"file": r.kept_by.0, "test": r.kept_by.1}})).collect::<Vec<_>>(),
+    })
+}
+
 /// Every part `cake ui parts` writes.
 pub fn parts() -> Vec<Part> {
+    let mut v = components();
+    v.extend(generator());
+    v
+}
+
+/// The components the pages are made of.
+fn components() -> Vec<Part> {
     let look = Look::of("empathic/toolpath");
     vec![
         // cake: one drawing function, four states of being sliced
@@ -219,7 +275,7 @@ pub fn parts() -> Vec<Part> {
     ]
 }
 
-/// Writes `ui.css`, one fragment file per [`Part`], and `parts.json` under `out`; returns the
+/// Writes `ui.css`, one fragment file per [`Part`], `parts.json` and `generator.json` under `out`; returns the
 /// parts written (so the caller can report a count without re-reading the directory).
 pub fn write(out: &Path) -> Result<Vec<Part>> {
     fs::create_dir_all(out).with_context(|| format!("creating {out:?}"))?;
@@ -234,5 +290,7 @@ pub fn write(out: &Path) -> Result<Vec<Part>> {
         .collect();
     fs::write(out.join("parts.json"), format!("{}\n", serde_json::to_string_pretty(&index)?))
         .with_context(|| format!("writing {out:?}/parts.json"))?;
+    fs::write(out.join("generator.json"), format!("{}\n", serde_json::to_string_pretty(&recipe())?))
+        .with_context(|| format!("writing {out:?}/generator.json"))?;
     Ok(ps)
 }

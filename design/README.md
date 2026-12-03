@@ -26,6 +26,10 @@ Hosted at **https://design.tail556f5b.ts.net/cake/** (the server that mounts thi
   Storybook reads. The parts are the ones `parts.rs` names: the cake in each state of being sliced, the cake of
   the day, a served and a planned slice, a baker, the rotary, the mark. A page that gains a
   component adds its part there.
+- **Generator**: the layers, parts, clashes, moods and rules a cake is made by live in
+  `crates/cake/src/ui/art.rs`, in the lists the drawings are made with. `cake ui parts` writes them
+  to `parts/generator.json`, which `recipe.stories.js` and `rules.stories.js` read, and draws every
+  part of every layer as a fragment (Components/Generator). None of it is copied.
 - **Voice and Rules**: wording transcribed from a hand-made design doc (`gen-ds.ts`, a one-off
   scratchpad script written before this Storybook existed, outside this repo and not part of the
   build). The transcription is the source now: `storybook/stories/docs/voice.stories.js` and
@@ -50,7 +54,7 @@ design/
     .storybook/preview.ts             # loads ../../parts/ui.css, the theme-switch decorator
     .storybook/manager.ts             # enableShortcuts: false (screen-reader chrome note below)
     scripts/generate-stories.mjs      # parts.json -> stories/components/*.stories.js (generated)
-    stories/docs/                     # hand-written: Tokens, Mark, Voice, Rules
+    stories/docs/                     # hand-written: Tokens, Mark, Voice, Rules, Recipe
     stories/components/               # generated, gitignored
   storybook-static/                   # the static build; gitignored
 ```

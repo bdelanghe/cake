@@ -127,6 +127,112 @@ const ACCENTS: [&str; 7] = ["cherry", "leaf", "gold", "honey", "berry", "sky", "
 /// The toppers too wide or tall to share a cake with something held up beside it.
 const BIG_TOPPERS: [&str; 3] = ["candles", "rainbow", "flag"];
 
+/// One layer of the recipe, for the design system to list (`cake ui parts`): the stream it rolls,
+/// the parts it picks from (the very lists [`Look::of`] rolls), and where it is drawn.
+pub struct Layer {
+    pub name: &'static str,
+    pub parts: &'static [&'static str],
+    pub says: &'static str,
+    /// what moves a roll on, or sets it aside; empty when nothing does
+    pub clash: &'static str,
+}
+
+const SPONGE_CLASH: &str = "steps on past a flavour another sponge of the cake already has";
+const NOT_A_SPONGE: &str = "steps on past the flavour of any of the cake's sponges";
+
+/// Every layer a cake rolls, bottom to top.
+pub const LAYERS: [Layer; 19] = [
+    Layer { name: "plate", parts: &PLATES, says: "what the cake stands on", clash: "" },
+    Layer { name: "feet", parts: &FEET, says: "its two feet, over the edge of the plate", clash: "" },
+    Layer { name: "tiers", parts: &["2", "3"], says: "how many tiers are stacked; the bottom one is always the same", clash: "" },
+    Layer { name: "sponge-1", parts: &FLAVOURS, says: "the flavour of the bottom tier; its cheeks follow it", clash: "" },
+    Layer { name: "sponge-2", parts: &FLAVOURS, says: "the flavour of the second tier", clash: SPONGE_CLASH },
+    Layer { name: "sponge-3", parts: &FLAVOURS, says: "the flavour of the third tier, when there is one", clash: SPONGE_CLASH },
+    Layer { name: "pattern", parts: &PATTERNS, says: "the marks on the sponge", clash: "" },
+    Layer { name: "filling", parts: &FILLINGS, says: "the line of filling round each tier", clash: NOT_A_SPONGE },
+    Layer { name: "frosting", parts: &FROSTINGS, says: "the icing on each tier; the drip takes its colour", clash: NOT_A_SPONGE },
+    Layer { name: "drip", parts: &DRIPS, says: "the shape of the icing that hangs over the edge", clash: "" },
+    Layer { name: "piping", parts: &PIPINGS, says: "the piping round the foot of every tier that stands on another", clash: "" },
+    Layer { name: "sprinkles", parts: &SPRINKLINGS, says: "the sprinkles on the sponge", clash: "" },
+    Layer { name: "topper", parts: &TOPPERS, says: "what sits on top; the cake of the day wears a crown instead", clash: "" },
+    Layer { name: "accessory", parts: &ACCESSORIES, says: "what the face wears", clash: "" },
+    Layer { name: "gloves", parts: &GLOVES, says: "the colour of its arms and mittens", clash: "" },
+    Layer { name: "prop", parts: &PROPS, says: "what its left hand holds", clash: "none under a topper too big to share with: candles, rainbow, flag; none on the cake of the day" },
+    Layer { name: "trim", parts: &ACCENTS, says: "the colour of a star, heart, flower or flag on top, and of the bow", clash: "" },
+    Layer { name: "hold", parts: &ACCENTS, says: "the colour of a balloon, lollipop, wand or pennant", clash: "" },
+    Layer { name: "shoes", parts: &ACCENTS, says: "the colour of shoes and boots", clash: "" },
+];
+
+/// The four moods, each with slices that give it and what it does: live state, never the hash.
+pub const MOODS: [(&str, &str, &str); 4] = [
+    ("asleep", "no slices", "fast asleep, arms down"),
+    ("eager", "every slice planned, none served", "wide awake, both arms up"),
+    ("cheeky", "some slices served", "a wink and a wave"),
+    ("proud", "every slice served", "beaming, both arms up"),
+];
+
+/// A rule the generator keeps, and the test that fails when it does not.
+pub struct Rule {
+    pub name: &'static str,
+    pub says: &'static str,
+    /// the file and the test's own name
+    pub kept_by: (&'static str, &'static str),
+}
+
+/// The rules of a cake that a test holds. `crates/cake/tests/parts.rs` checks each test is there.
+pub const RULES: [Rule; 10] = [
+    Rule {
+        name: "Same name, same cake",
+        says: "the hash of the recipe, the layer and the name picks each part; nobody picks",
+        kept_by: ("crates/cake/src/ui/art.rs", "the_same_name_always_gives_the_same_cake"),
+    },
+    Rule {
+        name: "Hash or live state",
+        says: "the hash decides who a cake is; its slices decide its mood, its cut and its scores",
+        kept_by: ("crates/cake/src/ui/art.rs", "live_state_changes_the_pose_and_the_cut_and_never_who_the_cake_is"),
+    },
+    Rule {
+        name: "A layer on its own",
+        says: "each layer rolls its own stream; only a clash moves a roll on",
+        kept_by: ("crates/cake/src/ui/art.rs", "every_listed_layer_is_the_one_a_cake_rolls"),
+    },
+    Rule {
+        name: "Clashes",
+        says: "three different sponges; frosting and filling are no sponge's flavour; a big topper leaves the hand empty",
+        kept_by: ("crates/cake/src/ui/art.rs", "every_generated_cake_keeps_the_rules"),
+    },
+    Rule {
+        name: "Contrast",
+        says: "the ink keeps 4.5 to 1 on every part's colour",
+        kept_by: ("crates/cake/src/ui/art.rs", "every_colour_part_has_a_rule_and_the_ink_shows_on_it"),
+    },
+    Rule {
+        name: "Never a state's colour",
+        says: "no part is a state's colour, and a sponge, the biggest part, is at least 0.08 from one in OKLab; the sign's lettering is left out",
+        kept_by: ("design/gen-tokens.test.ts", "no part of a cake is a state's colour, and a sponge, the biggest part, is well away from one"),
+    },
+    Rule {
+        name: "Face zone",
+        says: "the face has its own place on the bottom tier; no pattern or sprinkle is strewn on it, and it has a least size",
+        kept_by: ("crates/cake/src/ui/art.rs", "the_face_is_whole_on_the_bottom_tier_and_nothing_is_strewn_on_it"),
+    },
+    Rule {
+        name: "The cut never takes the face",
+        says: "a served slice is a piece of the top tier; the face is on the bottom one, so it is always whole",
+        kept_by: ("crates/cake/src/ui/art.rs", "the_face_is_whole_on_the_bottom_tier_and_nothing_is_strewn_on_it"),
+    },
+    Rule {
+        name: "Names, not colours",
+        says: "a drawing holds the names of tokens and no colour of its own",
+        kept_by: ("crates/cake/src/ui/art.rs", "a_cake_holds_no_colour_of_its_own_only_names"),
+    },
+    Rule {
+        name: "Any number on a page",
+        says: "a drawing has no id and no style of its own, so cakes on one page cannot collide",
+        kept_by: ("crates/cake/src/ui/art.rs", "several_cakes_on_a_page_cannot_collide"),
+    },
+];
+
 /// What one cake looks like, apart from its slices: the part each layer got.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Look {
@@ -198,6 +304,96 @@ impl Look {
             epic: true,
             ..Look::of(name)
         }
+    }
+
+    /// The same cake with one layer's part set, for the design system to show each part of a list.
+    /// The shop never calls this: there, nobody picks. The part must be one of the layer's own, and
+    /// a shown part may clash with the cake it is shown on, so what it clashes with steps aside.
+    pub fn showing(mut self, layer: &str, part: &str) -> Option<Look> {
+        let part = LAYERS.iter().find(|l| l.name == layer)?.parts.iter().find(|p| **p == part)?;
+        // another part of `list` that is none of the cake's sponges
+        let other = |list: &'static [&'static str], sponge: [&str; 3]| list.iter().find(|p| !sponge.contains(p)).copied();
+        match layer {
+            "plate" => self.plate = part,
+            "feet" => self.feet = part,
+            "tiers" => self.tiers = part.parse().ok()?,
+            "sponge-1" | "sponge-2" | "sponge-3" => {
+                let at = usize::from(layer.as_bytes()[7] - b'1');
+                let was = std::mem::replace(&mut self.sponge[at], part);
+                // the sponge that had this flavour takes the one it replaced
+                if let Some(i) = (0..3).find(|i| *i != at && self.sponge[*i] == *part) {
+                    self.sponge[i] = was;
+                }
+            }
+            "pattern" => self.pattern = part,
+            "filling" => self.filling = part,
+            "frosting" => self.frosting = part,
+            "drip" => self.drip = part,
+            "piping" => self.piping = part,
+            "sprinkles" => self.sprinkles = part,
+            "topper" => self.topper = part,
+            "accessory" => self.accessory = part,
+            "gloves" => self.gloves = part,
+            "prop" => self.prop = part,
+            "trim" => (self.trim, self.topper) = (part, "star"),
+            "hold" => (self.hold, self.prop) = (part, "balloon"),
+            "shoes" => (self.shoes, self.feet) = (part, "shoes"),
+            _ => return None,
+        }
+        if layer == "filling" || layer == "frosting" {
+            // a sponge of this flavour moves to one no sponge, filling or frosting of the cake has
+            for i in 0..3 {
+                if self.sponge[i] == *part {
+                    let taken = [self.sponge[0], self.sponge[1], self.sponge[2], self.filling, self.frosting];
+                    self.sponge[i] = FLAVOURS.into_iter().find(|f| !taken.contains(f))?;
+                }
+            }
+        }
+        if layer != "filling" && self.sponge.contains(&self.filling) {
+            self.filling = other(&FILLINGS, self.sponge)?;
+        }
+        if layer != "frosting" && self.sponge.contains(&self.frosting) {
+            self.frosting = other(&FROSTINGS, self.sponge)?;
+        }
+        if BIG_TOPPERS.contains(&self.topper) {
+            if matches!(layer, "prop" | "hold") {
+                self.topper = "cherry";
+            } else {
+                self.prop = "none";
+            }
+        }
+        // the third sponge shows only on a third tier
+        if layer == "sponge-3" {
+            self.tiers = 3;
+        }
+        Some(self)
+    }
+
+    /// The part of one layer of [`LAYERS`].
+    #[cfg(test)]
+    fn part(&self, layer: &str) -> Option<&'static str> {
+        Some(match layer {
+            "plate" => self.plate,
+            "feet" => self.feet,
+            "tiers" => if self.tiers == 2 { "2" } else { "3" },
+            "sponge-1" => self.sponge[0],
+            "sponge-2" => self.sponge[1],
+            "sponge-3" => self.sponge[2],
+            "pattern" => self.pattern,
+            "filling" => self.filling,
+            "frosting" => self.frosting,
+            "drip" => self.drip,
+            "piping" => self.piping,
+            "sprinkles" => self.sprinkles,
+            "topper" => self.topper,
+            "accessory" => self.accessory,
+            "gloves" => self.gloves,
+            "prop" => self.prop,
+            "trim" => self.trim,
+            "hold" => self.hold,
+            "shoes" => self.shoes,
+            _ => return None,
+        })
     }
 
     /// The parts as attributes of the svg: `ui.css` hangs the colours, the patterns' strength and
@@ -1553,6 +1749,63 @@ mod tests {
         ];
         for (seen, list) in met.iter().zip(lists) {
             assert_eq!(seen.len(), list.len(), "parts never drawn: {list:?} met {seen:?}");
+        }
+    }
+
+    #[test]
+    fn every_listed_layer_is_the_one_a_cake_rolls() {
+        for name in many().take(500) {
+            let look = Look::of(&name);
+            for l in &LAYERS {
+                let part = look.part(l.name).unwrap_or_else(|| panic!("{}: no such layer", l.name));
+                let rolled = l.parts[roll(&name, l.name, l.parts.len())];
+                assert!(l.parts.contains(&part), "{name}: {} {part}", l.name);
+                // a layer with no clash is its own roll, always; one with a clash only steps on
+                if l.clash.is_empty() {
+                    assert_eq!(part, rolled, "{name}: {}", l.name);
+                } else if l.name == "prop" {
+                    assert!(part == rolled || (part == "none" && BIG_TOPPERS.contains(&look.topper)), "{name}: {part}");
+                } else {
+                    let others: Vec<&str> = ["sponge-1", "sponge-2", "sponge-3"]
+                        .into_iter()
+                        .filter(|s| *s != l.name)
+                        .filter_map(|s| look.part(s))
+                        .collect();
+                    assert!(part == rolled || others.contains(&rolled), "{name}: {} {part}, rolled {rolled}", l.name);
+                }
+            }
+            // every part the svg says is one of the listed ones, and nothing is left off the list
+            assert_eq!(look.data().matches("data-").count(), 13, "{name}");
+        }
+        let said = LAYERS.iter().find(|l| l.name == "prop").map(|l| l.clash).unwrap_or_default();
+        for big in BIG_TOPPERS {
+            assert!(said.contains(big), "the prop's clash does not name {big}");
+        }
+    }
+
+    #[test]
+    fn a_shown_part_is_drawn_and_the_cake_round_it_keeps_the_rules() {
+        for l in &LAYERS {
+            for part in l.parts {
+                for name in ["bakery/one", "bakery/two", "bakery/three", "bakery/four"] {
+                    let look = Look::of(name).showing(l.name, part).unwrap_or_else(|| panic!("{} {part}", l.name));
+                    assert_eq!(look.part(l.name), Some(*part), "{name}: {} {part}", l.name);
+                    let [a, b, c] = look.sponge;
+                    assert!(a != b && b != c && a != c, "{name}: {} {part}: {:?}", l.name, look.sponge);
+                    assert!(!look.sponge.contains(&look.frosting) && !look.sponge.contains(&look.filling), "{name}: {} {part}", l.name);
+                    assert!(!BIG_TOPPERS.contains(&look.topper) || look.prop == "none", "{name}: {} {part}", l.name);
+                }
+            }
+        }
+        assert!(Look::of("bakery/one").showing("plate", "no such part").is_none());
+        assert!(Look::of("bakery/one").showing("no such layer", "plate").is_none());
+    }
+
+    #[test]
+    fn the_listed_moods_are_the_ones_a_cake_has() {
+        let drawn = [cake(0, 0, &Look::of("a/b")), cake(0, 3, &Look::of("a/b")), cake(1, 2, &Look::of("a/b")), cake(3, 0, &Look::of("a/b"))];
+        for ((mood, ..), svg) in MOODS.iter().zip(drawn) {
+            assert!(svg.contains(&format!("data-mood=\"{mood}\"")), "{mood}");
         }
     }
 

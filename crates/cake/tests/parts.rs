@@ -91,6 +91,48 @@ fn parts_json_files_are_unique_and_every_one_exists() {
 }
 
 #[test]
+fn generator_json_lists_every_layer_and_each_part_of_it_is_drawn() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("parts");
+    run(&out);
+    let recipe: Value = serde_json::from_str(&std::fs::read_to_string(out.join("generator.json")).unwrap()).unwrap();
+    assert_eq!(recipe["recipe"], "cake-v1");
+    let layers = recipe["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 19);
+    for l in layers {
+        let (name, parts) = (l["name"].as_str().unwrap(), l["parts"].as_array().unwrap());
+        let html = std::fs::read_to_string(out.join(format!("generator.{name}.html"))).unwrap();
+        assert_eq!(html.matches("<svg ").count(), parts.len(), "{name}: a part is not drawn");
+        for p in parts {
+            assert!(html.contains(&format!("<span>{}</span>", p.as_str().unwrap())), "{name}: no word {p}");
+        }
+        let drawings: HashSet<&str> = html.split("<li>").skip(1).map(|li| li.split("<span>").next().unwrap()).collect();
+        assert_eq!(drawings.len(), parts.len(), "{name}: two parts are drawn alike");
+    }
+    let moods = std::fs::read_to_string(out.join("generator.mood.html")).unwrap();
+    for m in recipe["moods"].as_array().unwrap() {
+        assert!(moods.contains(&format!("data-mood=\"{}\"", m["name"].as_str().unwrap())), "{m}");
+    }
+    let rules = recipe["rules"].as_array().unwrap();
+    assert!(!rules.is_empty());
+    for r in rules {
+        let by = &r["kept_by"];
+        assert_test_is_there(by["file"].as_str().unwrap(), by["test"].as_str().unwrap());
+    }
+}
+
+/// A rule names the test that holds it: that test is in that file, as a test.
+fn assert_test_is_there(file: &str, test: &str) {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(file)).unwrap();
+    let written = if file.ends_with(".rs") {
+        text.contains(&format!("#[test]\nfn {test}(")) || text.contains(&format!("#[test]\n    fn {test}("))
+    } else {
+        text.contains(&format!("test(\"{test}\""))
+    };
+    assert!(written, "{file} has no test {test:?}");
+}
+
+#[test]
 fn the_pages_carry_the_generated_tokens_byte_for_byte() {
     // design/tokens.css is generated from design/tokens.json (bun design/gen-tokens.ts); the pages
     // and Storybook read that one file. What `cake ui parts` writes as ui.css starts with it.
