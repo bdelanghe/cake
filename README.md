@@ -139,6 +139,7 @@ Pick something else if you write in layers and the stack itself is your source o
 - [docs/reference.md](docs/reference.md): the pipeline in order, the plan file with every key, every verb with its status, how PR titles and bodies are derived, baking, serving, reading GitHub (`cake fetch`, `cake status`).
 - [docs/landing.md](docs/landing.md): the part that merges and pushes (`cake land`, approvals and `--accept-failed`, `cake watch`). Read this before enabling any of it.
 - [docs/naming.md](docs/naming.md), [docs/signing.md](docs/signing.md), [docs/qualifier.md](docs/qualifier.md).
+- [docs/selectors.md](docs/selectors.md): the planned replacement for `take`. Named semantic selectors, each answering to a qualifier record, select what goes in a slice; a record comes first and its selector starts empty (design, not built).
 - [assets/README.md](assets/README.md): the sticker sheet, and the alt text every image here uses.
 
 ## License
