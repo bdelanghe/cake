@@ -322,6 +322,12 @@ fn heart(x: f64, y: f64, r: f64, fill: &str) -> String {
     )
 }
 
+/// A cream rim, to draw under a `shape` outlined in ink: the ink is dark on both pages, so it is the
+/// rim that shows the shape's edge on the dark one.
+fn cream_rim(shape: &str, width: f64) -> String {
+    format!("<{shape} fill=\"{CREAM}\" stroke=\"{CREAM}\" stroke-width=\"{}\" stroke-linejoin=\"round\"/>", n(width))
+}
+
 /// What sits on top, standing on (`CX`, `y`).
 fn topping(kind: &str, y: f64) -> String {
     match kind {
@@ -333,12 +339,12 @@ fn topping(kind: &str, y: f64) -> String {
         "candles" => {
             let mut s = String::new();
             for dx in [-9.0, 0.0, 9.0] {
+                let stick = format!("rect x=\"{}\" y=\"{}\" width=\"3\" height=\"10\"", n(CX + dx - 1.5), n(y - 11.0));
+                let flame = format!("circle cx=\"{}\" cy=\"{}\" r=\"2.5\"", n(CX + dx), n(y - 14.0));
+                s += &cream_rim(&stick, 4.0);
+                s += &cream_rim(&flame, 4.0);
                 s += &format!(
-                    "<rect x=\"{}\" y=\"{}\" width=\"3\" height=\"10\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.5\"/><circle cx=\"{}\" cy=\"{}\" r=\"2.5\" fill=\"var(--accent-honey)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
-                    n(CX + dx - 1.5),
-                    n(y - 11.0),
-                    n(CX + dx),
-                    n(y - 14.0)
+                    "<{stick} fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.5\"/><{flame} fill=\"var(--accent-honey)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>"
                 );
             }
             s
@@ -1123,27 +1129,35 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
 
 /// What the cake stands on.
 fn plate(kind: &str) -> String {
-    let dish = format!(
-        "<ellipse cx=\"60\" cy=\"96\" rx=\"57\" ry=\"15\" fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>"
-    );
+    const DISH: &str = "ellipse cx=\"60\" cy=\"96\" rx=\"57\" ry=\"15\"";
+    const LEG: &str = "path d=\"M50 100 L43 117 H77 L70 100 Z\"";
+    let dish = format!("<{DISH} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>");
+    // every rim is under every shape, so none cuts into a neighbour
+    let under = cream_rim(DISH, 5.5);
     match kind {
         "stand" => format!(
-            "<path d=\"M50 100 L43 117 H77 L70 100 Z\" fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>{dish}"
+            "{under}{}<{LEG} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>{dish}",
+            cream_rim(LEG, 5.5)
         ),
         "doily" => {
-            let lace: String = (0..=12)
+            let lace: Vec<String> = (0..=12)
                 .map(|k| {
                     let a = PI * f64::from(k) / 12.0;
                     format!(
-                        "<circle cx=\"{}\" cy=\"{}\" r=\"4.6\" fill=\"var(--doily)\" stroke=\"{INK}\" stroke-width=\"1.6\"/>",
+                        "circle cx=\"{}\" cy=\"{}\" r=\"4.6\"",
                         n(CX + 53.0 * a.cos()),
                         n(96.0 + 14.0 * a.sin())
                     )
                 })
                 .collect();
-            lace + &dish
+            let rims: String = lace.iter().map(|c| cream_rim(c, 4.0)).collect();
+            let holes: String = lace
+                .iter()
+                .map(|c| format!("<{c} fill=\"var(--doily)\" stroke=\"{INK}\" stroke-width=\"1.6\"/>"))
+                .collect();
+            under + &rims + &holes + &dish
         }
-        _ => dish,
+        _ => under + &dish,
     }
 }
 
@@ -1157,9 +1171,10 @@ pub fn slice_svg(state: SliceState, look: &Look) -> String {
     );
     let dash = if state == SliceState::Served { "" } else { " stroke-dasharray=\"4 3\"" };
     if state == SliceState::Served {
-        s += &format!(
-            "<ellipse cx=\"31\" cy=\"47\" rx=\"30\" ry=\"7\" fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>"
-        );
+        // a little inside the picture's edge, so the rim is whole
+        const DISH: &str = "ellipse cx=\"31\" cy=\"47\" rx=\"28.5\" ry=\"6.5\"";
+        s += &cream_rim(DISH, 5.0);
+        s += &format!("<{DISH} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>");
         // the fork: drawn twice, a cream edge under the ink, so it shows on the dark page too
         for (colour, width) in [(CREAM, "5"), (INK, "2.2")] {
             s += &format!(
@@ -1616,6 +1631,23 @@ mod tests {
                 assert!(!look.sponge.contains(&part), "{name}: {layer} {part}");
             }
         }
+    }
+
+    #[test]
+    fn the_candles_and_every_plate_have_a_cream_rim_under_their_ink() {
+        for s in [topping("candles", 40.0), plate("plate"), plate("stand"), plate("doily")] {
+            let mut inked = 0;
+            for (shape, rest) in s.split('<').filter_map(|e| e.split_once(" fill=")) {
+                if rest.contains(INK) {
+                    inked += 1;
+                    let under = s.find(&format!("<{shape} ")).unwrap();
+                    assert!(s[under..].starts_with(&format!("<{shape} fill=\"{CREAM}\" stroke=\"{CREAM}\"")), "{shape} in {s}");
+                }
+            }
+            assert!(inked > 0, "{s}");
+        }
+        let slice = slice_svg(SliceState::Served, &Look::of("a/b"));
+        assert!(slice.matches(&format!("fill=\"{CREAM}\" stroke=\"{CREAM}\"")).count() == 1, "{slice}");
     }
 
     /// The circles of a layer, as (x, y, r).

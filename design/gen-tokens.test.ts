@@ -101,6 +101,11 @@ function distance(a: string, b: string): number {
   return Math.hypot(...p.map((v, i) => v - q[i]));
 }
 
+// art.rs rims the candles and the plates in cream, and their ink is dark on both pages.
+test("a cream rim shows on the dark page", () => {
+  expect(contrast(named.cream.dark, named.page.dark)).toBeGreaterThanOrEqual(4.5);
+});
+
 // The sign's lettering keeps the colours it was drawn with, which are two states' paints.
 const SIGN = ["sign-board", "sign-icing"];
 
