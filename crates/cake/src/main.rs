@@ -1321,6 +1321,19 @@ fn main() -> Result<()> {
             };
             let accepting = approved.clone().filter(|_| !accept_name.is_empty());
             let accept_check = accepting.as_ref().map(|_| accept::ACCEPTABLE);
+            // the checks the trunk's rules require: one with no run on a head is not in that head's
+            // check runs at all, so it is read here and held against every head (land.rs
+            // `Checks::requiring`). Unreadable rules land nothing.
+            let required = cake_gh::read::required_checks(&serde_json::Value::Array(
+                cake_gh::read::get_all(
+                    &mut |p| get(p.to_string()),
+                    &format!(
+                        "/repos/{gh_repo}/rules/branches/{}",
+                        cake_gh::read::enc(&trunk)
+                    ),
+                    None,
+                )?,
+            ));
             let mut runs_of: std::collections::BTreeMap<String, Vec<cake_gh::land::Run>> =
                 Default::default();
             // --landed SLICE (repeatable): this run already merged it (one PR at a time, below)
@@ -1341,7 +1354,8 @@ fn main() -> Result<()> {
                         &format!("/repos/{gh_repo}/commits/{sha}/check-runs"),
                     )?;
                     runs_of.insert(sha.to_string(), cake_gh::land::runs(&v)?);
-                    cake_gh::land::Checks::from_github_accepting(&v, accept_check)
+                    cake_gh::land::Checks::from_github_accepting(&v, accept_check)?
+                        .requiring(&v, &required)
                 },
                 &landed,
             )?;
