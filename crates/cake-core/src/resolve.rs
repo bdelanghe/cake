@@ -1,11 +1,16 @@
-//! Resolving selectors to units, and the cake invariant.
+//! Resolving selectors to changed lines, and the cake invariant.
+//!
+//! The atom a plan owns is a changed line ([`crate::diff::lines`]): one removed line, named by its
+//! base line number, or one added line, named by its wip line number. A unit with no lines of its
+//! own (binary, rename-only, mode-only, an empty file, a submodule) is one atom.
 
 use std::collections::BTreeMap;
 
 use crate::cut::Cut;
-use crate::diff::Unit;
+use crate::diff::{Line, Unit, lines};
 
-/// How strongly a selector claims a unit: a hunk id beats an exact path beats a glob.
+/// How strongly a selector claims a line: a hunk id (or a line selector) beats an exact path beats
+/// a glob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Strength {
     Glob = 1,
@@ -15,17 +20,25 @@ enum Strength {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Problem {
-    /// No slice and not the fridge claims the unit.
-    Unassigned { path: String, id: String },
-    /// Two owners claim it with the same strength.
+    /// No slice and not the fridge claims these changed lines of the unit `path#id`. `lines`
+    /// names them as `path:-N` / `path:+N` selectors when they are only some of its lines; it is
+    /// empty when they are all of them (or the unit is one atom), and `path#id` names them.
+    Unassigned {
+        path: String,
+        id: String,
+        lines: Vec<String>,
+    },
+    /// Two owners claim these changed lines of `path#id` with the same strength (`lines` as for
+    /// `Unassigned`).
     Contested {
         path: String,
         id: String,
         owners: Vec<String>,
+        lines: Vec<String>,
     },
     /// A slice's `base` is not an earlier slice.
     BadBase { slice: String, base: String },
-    /// A `path#id` selector names a hunk the diff does not have.
+    /// A `path#id` (or `path:+N`, `path:-N`) selector names nothing the diff has.
     VanishedHunk { owner: String, selector: String },
     /// A slice's `outcome` has more words than `[meta] title_words` allows.
     TitleOverBudget {
@@ -42,12 +55,34 @@ pub enum Problem {
     },
 }
 
+/// The lines of `path#id` a problem names: `path:-N path:+N in path#id`, or `path#id` for all of
+/// them.
+fn at(path: &str, id: &str, lines: &[String]) -> String {
+    if lines.is_empty() {
+        format!("{path}#{id}")
+    } else {
+        format!("{} in {path}#{id}", lines.join(" "))
+    }
+}
+
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Problem::Unassigned { path, id } => write!(f, "unassigned: {path}#{id}"),
-            Problem::Contested { path, id, owners } => {
-                write!(f, "contested: {path}#{id} claimed by {}", owners.join(", "))
+            Problem::Unassigned { path, id, lines } => {
+                write!(f, "unassigned: {}", at(path, id, lines))
+            }
+            Problem::Contested {
+                path,
+                id,
+                owners,
+                lines,
+            } => {
+                write!(
+                    f,
+                    "contested: {} claimed by {}",
+                    at(path, id, lines),
+                    owners.join(", ")
+                )
             }
             Problem::BadBase { slice, base } => {
                 write!(f, "{slice}: base {base} is not an earlier slice")
@@ -55,7 +90,12 @@ impl std::fmt::Display for Problem {
             Problem::VanishedHunk { owner, selector } => {
                 write!(
                     f,
-                    "{owner}: hunk selector {selector} matches nothing in the diff"
+                    "{owner}: {} selector {selector} matches nothing in the diff",
+                    if selector.contains('#') {
+                        "hunk"
+                    } else {
+                        "line"
+                    }
                 )
             }
             Problem::TitleOverBudget {
@@ -99,9 +139,33 @@ pub fn glob(pattern: &str, path: &str) -> bool {
     go(pattern.as_bytes(), path.as_bytes())
 }
 
-/// Whether `selector` claims `u`, and how strongly. `path#id` is one hunk; `path~text` is every hunk
-/// of `path` whose changed lines contain `text`; a path is the file; a pattern with `*` a glob.
-fn claim(selector: &str, u: &Unit) -> Option<Strength> {
+/// A line selector: `path:+N`, `path:+N-M` (added lines, by wip line number) or `path:-N`,
+/// `path:-N-M` (removed lines, by base line number) -> (path, added, N, M).
+pub(crate) fn line_selector(s: &str) -> Option<(&str, bool, usize, usize)> {
+    let (path, r) = s.rsplit_once(':')?;
+    let (added, r) = match r.as_bytes().first()? {
+        b'+' => (true, &r[1..]),
+        b'-' => (false, &r[1..]),
+        _ => return None,
+    };
+    let (from, to) = r.split_once('-').unwrap_or((r, r));
+    let num = |x: &str| -> Option<usize> {
+        x.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| x.parse().ok())
+            .flatten()
+            .filter(|&n| n > 0)
+    };
+    let (from, to) = (num(from)?, num(to)?);
+    (!path.is_empty() && from <= to).then_some((path, added, from, to))
+}
+
+/// Whether `selector` claims `line` of `u` (`None`: `u` is one atom), and how strongly. `path#id`
+/// is every line of one hunk; `path~text` every line of each hunk of `path` whose changed lines
+/// contain `text`; `path:+N[-M]` the added lines with those wip line numbers and `path:-N[-M]` the
+/// removed lines with those base line numbers (ranked as a hunk); a path is the file; a pattern
+/// with `*` a glob.
+fn claim(selector: &str, u: &Unit, line: Option<&Line>) -> Option<Strength> {
     if let Some((p, text)) = selector.split_once('~') {
         let changed = u
             .body
@@ -113,6 +177,11 @@ fn claim(selector: &str, u: &Unit) -> Option<Strength> {
     if let Some((p, id)) = selector.split_once('#') {
         return (p == u.path && id == u.id).then_some(Strength::Hunk);
     }
+    if let Some((p, added, from, to)) = line_selector(selector) {
+        return line
+            .filter(|l| p == u.path && l.added == added && (from..=to).contains(&l.n))
+            .map(|_| Strength::Hunk);
+    }
     if selector == u.path {
         Some(Strength::Path)
     } else if selector.contains('*') && glob(selector, &u.path) {
@@ -122,13 +191,103 @@ fn claim(selector: &str, u: &Unit) -> Option<Strength> {
     }
 }
 
-/// Whether `selector` claims `u` at all.
+/// Whether `selector` claims any of `u`.
 pub fn claims(selector: &str, u: &Unit) -> bool {
-    claim(selector, u).is_some()
+    let ls = lines(u);
+    if ls.is_empty() {
+        claim(selector, u, None).is_some()
+    } else {
+        ls.iter().any(|l| claim(selector, u, Some(l)).is_some())
+    }
 }
 
-/// owner name -> the units it owns, or every problem found.
-pub fn resolve(units: &[Unit], cut: &Cut) -> Result<BTreeMap<String, Vec<usize>>, Vec<Problem>> {
+/// Lines `js` of `u` (indices into `ls`, its [`lines`]) as selectors: removed lines first, and a
+/// run of consecutive line numbers as one range (`path:-N-M`, `path:+N-M`).
+pub fn line_selectors(u: &Unit, ls: &[Line], js: &[usize]) -> Vec<String> {
+    let mut out = vec![];
+    for (added, sign) in [(false, '-'), (true, '+')] {
+        let mut ns: Vec<usize> = js
+            .iter()
+            .map(|&j| &ls[j])
+            .filter(|l| l.added == added)
+            .map(|l| l.n)
+            .collect();
+        ns.sort_unstable();
+        let mut k = 0;
+        while k < ns.len() {
+            let mut e = k;
+            while e + 1 < ns.len() && ns[e + 1] == ns[e] + 1 {
+                e += 1;
+            }
+            out.push(if e == k {
+                format!("{}:{sign}{}", u.path, ns[k])
+            } else {
+                format!("{}:{sign}{}-{}", u.path, ns[k], ns[e])
+            });
+            k = e + 1;
+        }
+    }
+    out
+}
+
+/// Who owns what: each owner (a slice id or `fridge`) with the units it holds lines of, in diff
+/// order. It reads as that map (owner -> units). A unit whose changed lines are split among owners
+/// is held by each of them, and [`Owned::split`] gives the owner of each of its lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Owned {
+    units: BTreeMap<String, Vec<usize>>,
+    split: BTreeMap<usize, Vec<String>>,
+}
+
+impl Owned {
+    /// The owner of each changed line of unit `i` (in [`lines`] order), when they are not all
+    /// one owner's.
+    pub fn split(&self, i: usize) -> Option<&[String]> {
+        self.split.get(&i).map(Vec::as_slice)
+    }
+
+    /// The lines of unit `i` (which is `u`) that `owner` holds, as `path:-N` / `path:+N`
+    /// selectors; empty when one owner holds all of it.
+    pub fn lines_held(&self, u: &Unit, i: usize, owner: &str) -> Vec<String> {
+        match self.split.get(&i) {
+            None => vec![],
+            Some(os) => {
+                let js: Vec<usize> = (0..os.len()).filter(|&j| os[j] == owner).collect();
+                line_selectors(u, &lines(u), &js)
+            }
+        }
+    }
+
+    /// What `owner` holds of unit `i` (which is `u`): `path#id` for all of it, else its lines.
+    pub fn held(&self, u: &Unit, i: usize, owner: &str) -> String {
+        let ls = self.lines_held(u, i, owner);
+        if ls.is_empty() {
+            format!("{}#{}", u.path, u.id)
+        } else {
+            ls.join(" ")
+        }
+    }
+}
+
+impl std::ops::Deref for Owned {
+    type Target = BTreeMap<String, Vec<usize>>;
+    fn deref(&self) -> &Self::Target {
+        &self.units
+    }
+}
+
+/// Every unit whole, owner -> units.
+impl From<BTreeMap<String, Vec<usize>>> for Owned {
+    fn from(units: BTreeMap<String, Vec<usize>>) -> Self {
+        Owned {
+            units,
+            split: BTreeMap::new(),
+        }
+    }
+}
+
+/// Who owns each changed line, or every problem found.
+pub fn resolve(units: &[Unit], cut: &Cut) -> Result<Owned, Vec<Problem>> {
     let mut problems = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
     for s in &cut.slices {
@@ -163,7 +322,9 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<BTreeMap<String, Vec<usize>>
         .collect();
     for (owner, takes) in &owners {
         for t in takes.iter() {
-            if t.contains('#') && !units.iter().any(|u| claim(t, u).is_some()) {
+            if (t.contains('#') || line_selector(t).is_some())
+                && !units.iter().any(|u| claims(t, u))
+            {
                 problems.push(Problem::VanishedHunk {
                     owner: owner.to_string(),
                     selector: t.clone(),
@@ -171,47 +332,94 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<BTreeMap<String, Vec<usize>>
             }
         }
     }
-    let mut out: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut out = Owned::default();
     for (i, u) in units.iter().enumerate() {
-        // never served: the fridge's, whoever else names it; a slice that does is a problem
-        if let Some(never) = cut.fridge.never.iter().find(|n| claim(n, u).is_some()) {
-            for (owner, takes) in owners.iter().filter(|(o, _)| *o != "fridge") {
-                if takes.iter().any(|t| claim(t, u).is_some()) {
-                    problems.push(Problem::NeverServed {
-                        slice: owner.to_string(),
-                        path: u.path.clone(),
-                        id: u.id.clone(),
-                        never: never.clone(),
-                    });
+        let ls = lines(u);
+        // the atoms: each changed line, or the unit itself when it is one
+        let atoms: Vec<Option<&Line>> = if ls.is_empty() {
+            vec![None]
+        } else {
+            ls.iter().map(Some).collect()
+        };
+        let mut own: Vec<&str> = Vec::with_capacity(atoms.len());
+        let mut unassigned: Vec<usize> = vec![];
+        let mut contested: Vec<(Vec<&str>, Vec<usize>)> = vec![];
+        // the slices already named for carrying what is never served, once per unit
+        let mut carried: Vec<&str> = vec![];
+        for (j, &l) in atoms.iter().enumerate() {
+            // never served: the fridge's, whoever else names it; a slice that does is a problem
+            if let Some(never) = cut.fridge.never.iter().find(|n| claim(n, u, l).is_some()) {
+                for (owner, takes) in owners.iter().filter(|(o, _)| *o != "fridge") {
+                    if !carried.contains(owner) && takes.iter().any(|t| claim(t, u, l).is_some()) {
+                        carried.push(owner);
+                        problems.push(Problem::NeverServed {
+                            slice: owner.to_string(),
+                            path: u.path.clone(),
+                            id: u.id.clone(),
+                            never: never.clone(),
+                        });
+                    }
+                }
+                own.push("fridge");
+                continue;
+            }
+            let mut best: Option<Strength> = None;
+            let mut who: Vec<&str> = Vec::new();
+            for (owner, takes) in &owners {
+                let s = takes.iter().filter_map(|t| claim(t, u, l)).max();
+                if let Some(s) = s {
+                    if best.is_none_or(|b| s > b) {
+                        best = Some(s);
+                        who = vec![owner];
+                    } else if Some(s) == best {
+                        who.push(owner);
+                    }
                 }
             }
-            out.entry("fridge".to_string()).or_default().push(i);
-            continue;
-        }
-        let mut best: Option<Strength> = None;
-        let mut who: Vec<&str> = Vec::new();
-        for (owner, takes) in &owners {
-            let s = takes.iter().filter_map(|t| claim(t, u)).max();
-            if let Some(s) = s {
-                if best.is_none_or(|b| s > b) {
-                    best = Some(s);
-                    who = vec![owner];
-                } else if Some(s) == best {
-                    who.push(owner);
-                }
+            match who.len() {
+                0 => unassigned.push(j),
+                1 => {}
+                _ => match contested.iter_mut().find(|(w, _)| *w == who) {
+                    Some((_, js)) => js.push(j),
+                    None => contested.push((who.clone(), vec![j])),
+                },
             }
+            own.push(who.first().copied().unwrap_or_default());
         }
-        match who.len() {
-            0 => problems.push(Problem::Unassigned {
+        // all of a unit (or a unit that is one atom) is named by its id alone, as a hunk was
+        let named = |js: &[usize]| {
+            if js.len() == atoms.len() {
+                vec![]
+            } else {
+                line_selectors(u, &ls, js)
+            }
+        };
+        if !unassigned.is_empty() {
+            problems.push(Problem::Unassigned {
                 path: u.path.clone(),
                 id: u.id.clone(),
-            }),
-            1 => out.entry(who[0].to_string()).or_default().push(i),
-            _ => problems.push(Problem::Contested {
+                lines: named(&unassigned),
+            });
+        }
+        for (who, js) in &contested {
+            problems.push(Problem::Contested {
                 path: u.path.clone(),
                 id: u.id.clone(),
                 owners: who.iter().map(|s| s.to_string()).collect(),
-            }),
+                lines: named(js),
+            });
+        }
+        if !unassigned.is_empty() || !contested.is_empty() {
+            continue;
+        }
+        for (k, o) in own.iter().enumerate() {
+            if !own[..k].contains(o) {
+                out.units.entry(o.to_string()).or_default().push(i);
+            }
+        }
+        if own.iter().any(|o| *o != own[0]) {
+            out.split
+                .insert(i, own.iter().map(|o| o.to_string()).collect());
         }
     }
     if problems.is_empty() {

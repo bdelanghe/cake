@@ -191,7 +191,10 @@ fn commit_problems(
             owner_of.push(slice.clone());
         }
     }
-    for mut d in crate::deps::deps(repo, base, wip, &us, &owner_of, &|u, h| cut.sees(u, h))? {
+    let names: Vec<String> = us.iter().map(|u| format!("{}#{}", u.path, u.id)).collect();
+    for mut d in crate::deps::deps(repo, base, wip, &us, &owner_of, &names, &|u, h| {
+        cut.sees(u, h)
+    })? {
         // a commit's hunks do not move: its history does
         d.fix = format!(
             "bring {} into {} or a commit before it",
@@ -202,7 +205,9 @@ fn commit_problems(
     Ok(why)
 }
 
-/// What each owner needs from a later one ([`crate::deps`]), for a resolved cake.
+/// What each owner needs from a later one ([`crate::deps`]), for a resolved cake. A unit whose
+/// lines are split among owners is read as its runs of added lines, each run one owner's and
+/// named by its `path:+N-M` selector.
 pub fn dependencies(
     repo: &Path,
     base: &str,
@@ -211,13 +216,50 @@ pub fn dependencies(
     us: &[crate::diff::Unit],
     owned: &tree::Owned,
 ) -> anyhow::Result<Vec<crate::deps::Dep>> {
-    let mut owner_of = vec![String::from("fridge"); us.len()];
-    for (o, ix) in owned {
+    let mut whole = vec![String::from("fridge"); us.len()];
+    for (o, ix) in owned.iter() {
         for &i in ix {
-            owner_of[i] = o.clone();
+            whole[i] = o.clone();
         }
     }
-    crate::deps::deps(repo, base, wip, us, &owner_of, &|u, h| cut.sees(u, h))
+    let (mut pieces, mut owner_of, mut names) = (vec![], vec![], vec![]);
+    for (i, u) in us.iter().enumerate() {
+        let Some(os) = owned.split(i) else {
+            pieces.push(u.clone());
+            owner_of.push(whole[i].clone());
+            names.push(format!("{}#{}", u.path, u.id));
+            continue;
+        };
+        let ls = crate::diff::lines(u);
+        let mut j = 0;
+        while j < ls.len() {
+            if !ls[j].added {
+                j += 1;
+                continue;
+            }
+            let mut e = j;
+            while e + 1 < ls.len() && ls[e + 1].added && os[e + 1] == os[j] {
+                e += 1;
+            }
+            let added: Vec<String> = ls[j..=e].iter().map(|l| format!("+{}", l.text)).collect();
+            pieces.push(crate::diff::Unit {
+                body: format!(
+                    "@@ -0,0 +{},{} @@\n{}",
+                    ls[j].n,
+                    e - j + 1,
+                    added.join("\n")
+                ),
+                ..u.clone()
+            });
+            owner_of.push(os[j].clone());
+            let run: Vec<usize> = (j..=e).collect();
+            names.push(crate::resolve::line_selectors(u, &ls, &run).join(" "));
+            j = e + 1;
+        }
+    }
+    crate::deps::deps(repo, base, wip, &pieces, &owner_of, &names, &|u, h| {
+        cut.sees(u, h)
+    })
 }
 
 /// `ice` for a caller that already resolved (so a verb diffs and resolves once).
