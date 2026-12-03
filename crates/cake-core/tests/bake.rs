@@ -528,3 +528,169 @@ fn slices_that_are_commits_bake_to_exactly_those_trees_in_order() {
         "{e:?}"
     );
 }
+
+/// A repo whose wip is the given commits on main, each `(files, message)`; their ids in order.
+fn commits_repo(steps: &[&[(&str, &str)]]) -> (tempfile::TempDir, Vec<String>) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    out(p, &["init", "-q", "-b", "main"]);
+    out(p, &["config", "user.email", "me@x"]);
+    out(p, &["config", "user.name", "me"]);
+    std::fs::write(p.join("README"), "r\n").unwrap();
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-qm", "base"]);
+    out(p, &["checkout", "-qb", "wip"]);
+    let mut ids = vec![];
+    for (i, files) in steps.iter().enumerate() {
+        for (f, t) in *files {
+            if let Some(dir) = Path::new(f).parent() {
+                std::fs::create_dir_all(p.join(dir)).unwrap();
+            }
+            std::fs::write(p.join(f), t).unwrap();
+        }
+        out(p, &["add", "-A"]);
+        out(p, &["commit", "-qm", &format!("step {i}")]);
+        ids.push(out(p, &["rev-parse", "HEAD"]));
+    }
+    (d, ids)
+}
+
+fn commit_plan(ids: &[String], fridge: &str) -> String {
+    let mut plan = "[meta]\nbase = 'main'\n".to_string();
+    for (i, c) in ids.iter().enumerate() {
+        plan += &format!("[[slice]]\nid = 's{i}'\ntitle = 's{i}'\ncommit = '{c}'\n");
+    }
+    plan + "[fridge]\ntake = []\n" + fridge
+}
+
+/// `[fridge] never` holds for a plan of commits: a commit that adds what no slice may serve is a
+/// slice that serves it, and the cake is not iced.
+#[test]
+fn a_commit_that_serves_what_the_fridge_never_serves_is_not_iced() {
+    let (d, ids) = commits_repo(&[&[("a.rs", "a\n")], &[("pr/record.md", "why\n")]]);
+    let plan = commit_plan(&ids, "never = ['pr/**']\n");
+    let e = ice(d.path(), "main", "wip", &plan, &Cut::parse(&plan).unwrap()).unwrap_err();
+    assert!(
+        e.iter()
+            .any(|x| x.contains("s1") && x.contains("pr/record.md") && x.contains("pr/**")),
+        "{e:?}"
+    );
+    // without the never it is iced
+    let plan = commit_plan(&ids, "");
+    assert!(ice(d.path(), "main", "wip", &plan, &Cut::parse(&plan).unwrap()).is_ok());
+}
+
+/// A commit that uses a name only a later commit defines does not build on its own: as for a
+/// plan of hunks, `cake deps` finds it and the cake is not iced.
+#[test]
+fn a_commit_that_needs_a_later_commit_is_not_iced() {
+    let (d, ids) = commits_repo(&[
+        &[(
+            "src/lib.rs",
+            "mod util;\npub fn a() { util::helper_from_later(); }\n",
+        )],
+        &[("src/util.rs", "pub fn helper_from_later() {}\n")],
+    ]);
+    let plan = commit_plan(&ids, "");
+    let e = ice(d.path(), "main", "wip", &plan, &Cut::parse(&plan).unwrap()).unwrap_err();
+    assert!(
+        e.iter()
+            .any(|x| x.contains("s0") && x.contains("helper_from_later") && x.contains("s1")),
+        "{e:?}"
+    );
+    // in the other order each commit builds: iced
+    let (d, ids) = commits_repo(&[
+        &[("src/util.rs", "pub fn helper_from_later() {}\n")],
+        &[(
+            "src/lib.rs",
+            "mod util;\npub fn a() { util::helper_from_later(); }\n",
+        )],
+    ]);
+    let plan = commit_plan(&ids, "");
+    let r = ice(d.path(), "main", "wip", &plan, &Cut::parse(&plan).unwrap());
+    assert!(r.is_ok(), "{:?}", r.err());
+}
+
+/// The members array of empathic/clax's root Cargo.toml (2026-11-24), comments and all.
+const CLAX_ROOT: &str = "[workspace]
+members = [
+    \"crates/clax-bot\",
+    # Patched copies of third-party crates, under names of their own
+    # (docs/bazel.md, section Patched third-party crates).
+    \"third_party/clax-rquickjs-sys\",
+    \"third_party/clax-rquickjs-core\",
+    \"crates/clax-embed\",
+    \"crates/clax-fleet\",
+    # The Cloudflare Worker and its SQLite VFS. The Worker ships only for
+    # wasm32-unknown-unknown; natively it builds for its tests and clippy.
+    \"crates/clax-worker\",
+    \"crates/clax-worker/vfs\",
+]
+resolver = \"2\"
+";
+
+const CLAX_MEMBERS: [&str; 7] = [
+    "crates/clax-bot",
+    "third_party/clax-rquickjs-sys",
+    "third_party/clax-rquickjs-core",
+    "crates/clax-embed",
+    "crates/clax-fleet",
+    "crates/clax-worker",
+    "crates/clax-worker/vfs",
+];
+
+fn tree_with(members: &[&str]) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    for m in members {
+        let dir = d.path().join(m);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "").unwrap();
+    }
+    d
+}
+
+#[test]
+fn comment_lines_in_the_members_array_are_never_dropped_when_every_member_is_present() {
+    let d = tree_with(&CLAX_MEMBERS);
+    let (toml, dropped) = cake_core::cargo::prune_members(CLAX_ROOT, d.path());
+    assert!(dropped.is_empty(), "{dropped:?}");
+    assert_eq!(toml, CLAX_ROOT, "the file is byte-identical");
+}
+
+#[test]
+fn only_the_missing_member_goes_and_every_comment_stays() {
+    let present: Vec<&str> = CLAX_MEMBERS
+        .iter()
+        .copied()
+        .filter(|m| *m != "crates/clax-worker/vfs")
+        .collect();
+    let d = tree_with(&present);
+    let (toml, dropped) = cake_core::cargo::prune_members(CLAX_ROOT, d.path());
+    assert_eq!(dropped, ["crates/clax-worker/vfs"]);
+    assert_eq!(toml, CLAX_ROOT.replace("    \"crates/clax-worker/vfs\",\n", ""));
+    assert!(toml.parse::<toml::Table>().is_ok(), "{toml}");
+}
+
+#[test]
+fn a_member_with_a_trailing_comment_is_kept_when_present_and_dropped_by_name_when_not() {
+    let src = "[workspace]\nmembers = [\n    \"crates/a\", # why a\n    \"crates/b\", # why b\n    \"crates/c\"\n]\n";
+    let d = tree_with(&["crates/a", "crates/c"]);
+    let (toml, dropped) = cake_core::cargo::prune_members(src, d.path());
+    assert_eq!(dropped, ["crates/b"]);
+    assert_eq!(
+        toml,
+        "[workspace]\nmembers = [\n    \"crates/a\", # why a\n    \"crates/c\"\n]\n"
+    );
+}
+
+#[test]
+fn blank_lines_and_glob_members_are_kept() {
+    let src = "[workspace]\nmembers = [\n    \"crates/*\",\n\n    # note\n    \"crates/gone\",\n]\n";
+    let d = tree_with(&["crates/a"]);
+    let (toml, dropped) = cake_core::cargo::prune_members(src, d.path());
+    assert_eq!(dropped, ["crates/gone"]);
+    assert_eq!(
+        toml,
+        "[workspace]\nmembers = [\n    \"crates/*\",\n\n    # note\n]\n"
+    );
+}

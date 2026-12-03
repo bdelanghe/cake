@@ -1,0 +1,105 @@
+/* cake shop: the layout and the component rules. Every colour, radius, border, outline, font and
+   size of a thing (text, tap target, arrow, face, cake, gap) here is a token from
+   design/tokens.css (generated from design/tokens.json and served in front of this file). What
+   is typed in here is layout arithmetic only: fractions and multiples of a token, viewport units,
+   grid tracks, the breakpoint, the page's greatest width, line heights, weights, timings, the one
+   pixel of the visually hidden idiom, and the inline mark sized in em to the text beside it. */
+*{box-sizing:border-box}html{background:var(--page)}
+body{background:var(--page);color:var(--ink);font:var(--text-m)/1.4 var(--body);margin:0}
+h1,h2,h3{font-family:var(--round);font-weight:800;line-height:1.2;margin:0}
+h1{font-size:var(--text-l);margin:0 0 calc(var(--gap)/2)}h2{font-size:var(--text-m);margin-top:var(--gap)}
+p{margin:calc(var(--gap)/3) 0}ol,ul{margin:calc(var(--gap)/3) 0;padding-left:calc(var(--gap)*2)}
+a{color:var(--ink);text-decoration:underline;text-underline-offset:var(--line)}
+a:focus-visible{outline:var(--line) solid var(--ink);outline-offset:var(--line);border-radius:var(--r)}
+/* a link in a sentence or on a card is as tall as anything else that can be clicked */
+p>a,li>a,.card>a{display:inline-flex;align-items:center;min-height:var(--tap)}
+code{font-family:var(--mono);font-weight:700;word-break:break-all}
+pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(--r);padding:var(--gap);margin:calc(var(--gap)/2) 0;overflow-x:auto;white-space:pre-wrap;word-break:break-word}
+.muted{color:var(--muted)}.bad{color:var(--bad)}.ok{color:var(--ok)}
+.small{font-size:var(--text-s)}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.mark{height:1.2em;width:auto;vertical-align:-.2em}.mark-lg{width:var(--cake);height:var(--cake);display:block}
+.card{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(--r);box-shadow:var(--drop);padding:calc(var(--gap)/2) var(--gap);margin:calc(var(--gap)/2) 0}
+/* the whole screen, always: the shop is as tall as the window and its middle takes what is left.
+   One screen by budget, not by clipping: each screen renders a fixed few things and a rotary to
+   the rest; when the text is enlarged past the budget the page scrolls, it never hides anything */
+.sprinkles{position:fixed;inset:0;width:100%;height:100%;z-index:0;opacity:.4;pointer-events:none}
+.shop{position:relative;z-index:1;min-height:100svh;display:flex;flex-direction:column;max-width:84rem;margin:0 auto}
+.awning{flex:none;height:var(--gap);background:repeating-linear-gradient(90deg,var(--wip) 0 var(--stripe),var(--cream) var(--stripe) calc(var(--stripe)*2));border-bottom:var(--b) solid var(--ink)}
+.sign{flex:none;display:flex;align-items:center;gap:calc(var(--gap)/2) var(--gap);flex-wrap:wrap;padding:calc(var(--gap)/2) var(--gap)}
+.sign img{height:var(--face);width:auto}
+.name{font:800 var(--text-l)/1.2 var(--round);margin:0}
+.sign nav{margin-left:auto}
+.doors{display:flex;gap:calc(var(--gap)/2);flex-wrap:wrap;list-style:none;padding:0;margin:0}
+.doors a{display:inline-flex;align-items:center;gap:calc(var(--gap)/2);min-height:var(--tap);min-width:var(--tap);padding:0 var(--gap) 0 calc(var(--gap)/2);border:var(--b) solid var(--ink);border-radius:var(--pill);background:var(--icing);font:700 var(--text-m) var(--round);text-decoration:none;white-space:nowrap}
+.doors a[aria-current]{background:var(--ink);color:var(--page)}
+.doors a.how{justify-content:center;padding:0;font-size:var(--text-l)}
+.baker-art{flex:none;width:var(--face);height:var(--face)}
+main{flex:1;min-height:0;display:flex;flex-direction:column;padding:0 var(--gap) var(--gap)}
+.cake-art{flex:none;display:block;width:var(--cake);height:auto}
+/* the window: the cake of the day takes all the room the shelf and the rotary leave */
+.window{flex:1;min-height:0;display:grid;gap:var(--gap);grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto auto}
+.day{min-height:0;display:flex;flex-direction:column}
+.feature{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;text-decoration:none}
+.cake-art.epic{width:auto;height:min(37svh,84vw);max-width:100%}
+.words{display:block}
+.day-loud{display:block;font:900 var(--text-xl)/1.05 var(--round);text-transform:uppercase;letter-spacing:.02em;color:var(--wip);text-shadow:var(--line) var(--line) 0 var(--ink);transform:rotate(-2deg);margin-bottom:var(--gap)}
+.day-name{display:block;font:800 var(--text-xl)/1.1 var(--round)}
+.day-short{display:block;font-weight:700;text-decoration:underline;text-underline-offset:var(--line)}
+div.feature .day-short{text-decoration:none}
+.told{flex-direction:row;gap:var(--gap);text-align:left}
+.shelf{list-style:none;margin:0;padding:0 0 calc(var(--gap)/2);display:grid;gap:var(--gap);grid-template-columns:repeat(3,minmax(0,1fr));align-items:end;border-bottom:var(--plank) solid var(--ink);border-radius:0 0 var(--r) var(--r)}
+.cake{display:flex;flex-direction:column;align-items:center;text-align:center;min-height:var(--tap);text-decoration:none}
+.cake .cake-art{width:min(100%,24svh)}
+.cake-name{display:block;font:800 var(--text-m)/1.2 var(--round);text-decoration:underline;text-underline-offset:var(--line);overflow-wrap:anywhere}
+/* the foot: the rotary's arrows at the two ends, the day the shelf was read between them */
+.foot{position:relative;min-height:var(--arrow)}
+.read{position:absolute;inset:0 calc(var(--arrow) + var(--gap));margin:0;display:flex;align-items:center;justify-content:center;text-align:center}
+.rotary{display:flex;justify-content:space-between;gap:var(--gap)}
+.arrow{display:inline-flex;align-items:center;justify-content:center;width:var(--arrow);height:var(--arrow);border:var(--b) solid var(--ink);border-radius:var(--pill);background:var(--pin);box-shadow:var(--drop)}
+.arrow.next{margin-left:auto}
+.arrow svg{width:calc(var(--arrow)*.55);height:calc(var(--arrow)*.55)}
+/* a cake's own screen: the cake, then its slices, each a drawn slice and a link */
+.stand{flex:1;min-height:0;display:grid;gap:calc(var(--gap)/2) var(--gap);grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);align-items:center;justify-items:center}
+.cake-art.big{width:auto;height:min(21svh,70vw);max-width:100%}
+.slices{list-style:none;margin:0;padding:0;width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--gap)}
+.slice{display:flex;flex-direction:column;align-items:center;text-align:center;min-height:var(--tap);text-decoration:none}
+.slice-art{flex:none;display:block;width:min(var(--cake),60%,15svh);height:auto}
+.slice-name{font-weight:700;line-height:1.2;text-decoration:underline;text-underline-offset:var(--line)}
+.acts{display:flex;flex-wrap:wrap;justify-content:center;gap:0 calc(var(--gap)*2);margin:0}
+.acts a{display:inline-flex;align-items:center;min-height:var(--tap);font-weight:700}
+.facts{margin:0;text-align:center}
+.confetti{position:fixed;inset:0;z-index:2;overflow:hidden;pointer-events:none}
+.confetti i{position:absolute;top:0;left:calc(var(--i)*5.4% + 2%);width:var(--gap);height:calc(var(--gap)*1.3);border-radius:var(--b);opacity:0;background:var(--wip)}
+.confetti i:nth-child(5n+1){background:var(--iced)}.confetti i:nth-child(5n+2){background:var(--fridge)}
+.confetti i:nth-child(5n+3){background:var(--pin)}.confetti i:nth-child(5n+4){background:var(--serve)}
+@media (min-width:900px){
+ .window{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}
+ .day{grid-row:1 / span 2}
+ .cake-art.epic{height:min(62svh,42vw)}
+ .shelf{align-self:end}
+ .told .cake-art.epic{height:min(50svh,34vw)}
+ .stand{grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+ .cake-art.big{height:min(56svh,40vw)}
+ .slice-art{width:min(calc(var(--cake)*1.5),70%,20svh)}
+}
+@media (max-width:899px){
+ .sign{padding:calc(var(--gap)/3) var(--gap)}.sign nav{margin-left:0;width:100%}
+ .told{flex-direction:column;text-align:center}
+}
+/* things move only for a reader who has not asked for stillness */
+@media (prefers-reduced-motion:no-preference){
+ .feature .cake-art{animation:bob 3.2s ease-in-out infinite}
+ .sparkle{transform-box:fill-box;transform-origin:center;animation:twinkle 1.7s ease-in-out infinite}
+ .sparkle:nth-of-type(2n){animation-delay:.6s}
+ .cake:hover .cake-art,.cake:focus-visible .cake-art{animation:wiggle .5s ease-in-out}
+ .slice-art,.arrow,.doors a{transition:translate .15s,rotate .15s}
+ .slice:hover .slice-art,.slice:focus-visible .slice-art{translate:0 calc(var(--gap)/-2);rotate:-6deg}
+ .arrow:hover,.arrow:focus-visible{rotate:-14deg}.arrow.next:hover,.arrow.next:focus-visible{rotate:14deg}
+ .doors a:hover{translate:0 calc(var(--gap)/-4)}
+ .confetti i{animation:fall 2.8s linear both;animation-delay:calc(var(--i)*.08s)}
+}
+@keyframes bob{50%{translate:0 -2%;rotate:1.5deg}}
+@keyframes wiggle{25%{rotate:-6deg}75%{rotate:6deg}}
+@keyframes twinkle{50%{scale:.55;opacity:.6}}
+@keyframes fall{0%{translate:0 -10svh;rotate:0turn;opacity:1}85%{opacity:1}100%{translate:0 105svh;rotate:2turn;opacity:0}}

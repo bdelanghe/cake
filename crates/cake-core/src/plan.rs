@@ -242,7 +242,7 @@ pub struct Tossed {
     pub toml: String,
 }
 
-/// Take slice `id` (or, named, `fridge`) out of the plan. Refuses an unknown id and a slice another
+/// Take slice `id` (or, named, `fridge`: its `take`, keeping `never`) out of the plan. Refuses an unknown id and a slice another
 /// slice names as its `base`. Returns the new plan and what was taken. Comments are not kept.
 pub fn toss_slice(plan: &str, id: &str) -> Result<(String, Tossed)> {
     let mut t: toml::Table = toml::from_str(plan)?;
@@ -254,6 +254,10 @@ pub fn toss_slice(plan: &str, id: &str) -> Result<(String, Tossed)> {
         let old = t.remove(key).expect("found above");
         let mut empty = toml::Table::new();
         empty.insert("take".into(), toml::Value::Array(vec![]));
+        // `never` is what no slice may serve, a protection rather than fridge contents: it stays
+        if let Some(never) = old.get("never") {
+            empty.insert("never".into(), never.clone());
+        }
         t.insert("fridge".into(), toml::Value::Table(empty));
         let taken = Tossed {
             kind: "fridge".into(),
@@ -272,11 +276,17 @@ pub fn toss_slice(plan: &str, id: &str) -> Result<(String, Tossed)> {
     else {
         bail!("no slice {id:?} in the plan");
     };
+    // a slice stands on `id` when its `base` names it, or when it has no `base` and comes right
+    // after it ([`crate::cut::Cut::parents`])
     if let Some(dep) = slices
         .iter()
-        .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(|i| (i, s)))
-        .find(|(_, s)| s.get("base").and_then(|v| v.as_str()) == Some(id))
-        .map(|(i, _)| i.to_string())
+        .enumerate()
+        .filter_map(|(j, s)| s.get("id").and_then(|v| v.as_str()).map(|i| (j, i, s)))
+        .find(|(j, _, s)| match s.get("base").and_then(|v| v.as_str()) {
+            Some(b) => b == id,
+            None => *j == index + 1,
+        })
+        .map(|(_, i, _)| i.to_string())
     {
         bail!("{dep} is based on {id}; toss or re-base {dep} first");
     }

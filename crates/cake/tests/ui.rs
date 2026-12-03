@@ -1,5 +1,6 @@
-//! `cake serve ui` against a fixture plan: every page, the Clax page contract, GET only, and drift
-//! read from a snapshot file (no GitHub calls).
+//! `cake serve ui` against a fixture plan: every page, the rules every page keeps (one layout, a
+//! budget of links, a name for everything, no dead link), the Clax page contract, GET only, and
+//! drift read from a snapshot file (no GitHub calls).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -28,7 +29,10 @@ impl Drop for Server {
     }
 }
 
-fn start() -> Server {
+/// Sets up the fixture plan (repo `o/r`, wip `wip/x`, two slices) and calls `before` with the
+/// targets file's own directory, so a test can write a `shop-<owner>.json` there before the
+/// server starts; `start()` is this with nothing extra.
+fn start_with(before: impl FnOnce(&Path)) -> Server {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().to_path_buf();
     let work = root.join("work");
@@ -63,6 +67,7 @@ fn start() -> Server {
         ),
     )
     .unwrap();
+    before(&root);
     let mut child = Command::new(env!("CARGO_BIN_EXE_cake"))
         .args(["serve", "ui", "--targets"])
         .arg(&t)
@@ -85,6 +90,10 @@ fn start() -> Server {
         _d: d,
         dir,
     }
+}
+
+fn start() -> Server {
+    start_with(|_| {})
 }
 
 fn request(s: &Server, method: &str, path: &str) -> (u16, String) {
@@ -111,38 +120,571 @@ fn get(s: &Server, path: &str) -> String {
     body
 }
 
+/// Every internal address (`href` or `src` starting with `/`) reachable from the front page, with
+/// its status and the page that links to it. The one place that says a cake page may not link to
+/// an address the server does not answer.
+fn crawl(s: &Server) -> Vec<(String, u16, String)> {
+    let mut seen: Vec<(String, u16, String)> = vec![];
+    let mut queue: Vec<(String, String)> = vec![("/".to_string(), "(start)".to_string())];
+    while let Some((path, from)) = queue.pop() {
+        if seen.iter().any(|(p, _, _)| *p == path) {
+            continue;
+        }
+        assert!(seen.len() < 200, "the crawl does not end: {seen:?}");
+        // bytes, not text: the pages link to images, and a PNG is not UTF-8 (`raw` would read it as no reply)
+        let mut c = TcpStream::connect(&s.addr).unwrap();
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut bytes = vec![];
+        let _ = c.read_to_end(&mut bytes);
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        let status: u16 = body
+            .split_whitespace()
+            .nth(1)
+            .and_then(|w| w.parse().ok())
+            .unwrap_or_else(|| panic!("no reply for {path} (linked from {from})"));
+        seen.push((path.clone(), status, from));
+        for attr in ["href=\"", "src=\""] {
+            for piece in body.split(attr).skip(1) {
+                let link = piece.split('"').next().unwrap_or("").replace("&amp;", "&");
+                if link.starts_with('/') && !link.starts_with("//") {
+                    queue.push((link, path.clone()));
+                }
+            }
+        }
+    }
+    seen
+}
+
+fn dead(seen: &[(String, u16, String)]) -> Vec<String> {
+    seen.iter()
+        .filter(|(_, st, _)| *st != 200)
+        .map(|(p, st, from)| format!("{st} {p} (linked from {from})"))
+        .collect()
+}
+
 #[test]
-fn the_targets_page_lists_each_wip() {
+fn no_page_links_to_an_address_the_server_does_not_answer() {
+    let s = start();
+    let seen = crawl(&s);
+    assert_eq!(dead(&seen), Vec::<String>::new());
+    // the crawl really went through the site: the target, both slices, the fridge and the pins
+    for p in ["/t/0", "/t/0/s/one", "/t/0/s/two", "/t/0/fridge", "/t/0/pins"] {
+        assert!(seen.iter().any(|(q, _, _)| q == p), "{p} was not reached: {seen:?}");
+    }
+}
+
+#[test]
+fn a_slice_whose_id_holds_a_slash_has_a_page_and_every_link_to_it_works() {
+    let s = start();
+    // ids as every plan served to GitHub has them: `pr/<name>`
+    std::fs::write(
+        s.dir.join("plan.toml"),
+        PLAN.replace("id='one'", "id='pr/one'").replace("id='two'", "id='pr/two'"),
+    )
+    .unwrap();
+    std::fs::write(
+        s.dir.join("cake.pins"),
+        "[[pin]]\nslice = 'pr/one'\ntree = 'abc123'\nbody_sha256 = 'def456'\n",
+    )
+    .unwrap();
+    let b = get(&s, "/t/0/s/pr/one");
+    assert!(b.contains("feat: one"), "{b}");
+    let seen = crawl(&s);
+    assert_eq!(dead(&seen), Vec::<String>::new());
+    for p in ["/t/0/s/pr/one", "/t/0/s/pr/two"] {
+        assert!(seen.iter().any(|(q, _, _)| q == p), "{p} was not reached: {seen:?}");
+    }
+    // an id that is not a slice of the plan is still not found
+    let (st, _) = request(&s, "GET", "/t/0/s/pr/none");
+    assert_eq!(st, 404);
+    let (st, _) = request(&s, "GET", "/t/0/s/");
+    assert_eq!(st, 404);
+}
+
+/// The links and the text of a page, tags dropped: what is left for a reader of the words.
+fn text_of(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The most links one screen may hold, the sign's doors included (ui.rs `TARGET_BUDGET`).
+const TARGET_BUDGET: usize = 12;
+
+/// The rules every page keeps, whatever its route and whatever its status: what `body` (the page
+/// at `path`) breaks, one sentence each. One shared layout; at most [`TARGET_BUDGET`] links and no
+/// other control; a name for every link, image, drawing and navigation; nothing behind a toggle
+/// and no table.
+fn rules(path: &str, body: &str) -> Vec<String> {
+    let mut broken = vec![];
+    let mut say = |what: String| broken.push(format!("{path}: {what}"));
+    // one shared layout
+    for (part, times) in [
+        ("<div class=\"awning\" aria-hidden=\"true\">", 1),
+        ("<header class=\"sign\">", 1),
+        ("<p class=\"name\">cake shop</p>", 1),
+        ("<main>", 1),
+        ("<h1", 1),
+        ("<title>", 1),
+    ] {
+        let found = body.matches(part).count();
+        if found != times {
+            say(format!("{part} is there {found} time(s), not {times}"));
+        }
+    }
+    // the click budget
+    let links = body.matches("<a ").count();
+    if links > TARGET_BUDGET {
+        say(format!("{links} links, over the budget of {TARGET_BUDGET}"));
+    }
+    for control in ["<button", "<input", "<select", "<textarea", "<details", "<summary", "<table", "onclick"] {
+        if body.contains(control) {
+            say(format!("{control} on the page"));
+        }
+    }
+    // accessible names
+    for piece in body.split("<a ").skip(1) {
+        let tag = piece.split('>').next().unwrap_or("");
+        let inner = piece[tag.len()..].split("</a>").next().unwrap_or("");
+        if !tag.contains("href=\"") {
+            say(format!("a link with no address: <a {tag}>"));
+        }
+        if text_of(inner).trim().is_empty() {
+            say(format!("a link with no words: <a {tag}>"));
+        }
+    }
+    for piece in body.split("<img ").skip(1) {
+        let tag = piece.split('>').next().unwrap_or("");
+        // the mark on the sign is decoration (the shop's name is beside it); every other image says what it is
+        let alt = tag.split("alt=\"").nth(1).and_then(|a| a.split('"').next());
+        let named = alt.is_some_and(|a| !a.trim().is_empty());
+        if alt.is_none() || (!named && !tag.contains("src=\"/assets/mark.svg\"")) {
+            say(format!("an image with no alt text: <img {tag}>"));
+        }
+    }
+    for piece in body.split("<svg ").skip(1) {
+        let tag = piece.split('>').next().unwrap_or("");
+        if !tag.contains("aria-hidden=\"true\"") {
+            say(format!("a drawing a screen reader is not told to skip: <svg {tag}>"));
+        }
+    }
+    for piece in body.split("<nav").skip(1) {
+        let tag = piece.split('>').next().unwrap_or("");
+        if !tag.contains("aria-label=\"") {
+            say(format!("a navigation with no name: <nav{tag}>"));
+        }
+    }
+    broken
+}
+
+/// The fixture with more of everything than one screen holds: baker `o` with a snapshot of five
+/// repositories (one behind its default branch, one with pull requests and no plan, one with
+/// another wip branch: three things that need him), a second baker `p` with no snapshot, and a
+/// plan of nine slices, every one pinned.
+fn start_full() -> Server {
+    start_with(|root| {
+        let repos: Vec<serde_json::Value> = ["alpha", "beta", "gamma", "delta", "r"]
+            .iter()
+            .enumerate()
+            .map(|(n, name)| {
+                let behind = if n == 0 { 3 } else { 0 };
+                // beta: no plan file; delta: a plan with no slices (all in the fridge)
+                let plan = match n {
+                    1 => serde_json::Value::Null,
+                    3 => serde_json::json!(0),
+                    _ => serde_json::json!(3),
+                };
+                let wips: Vec<&str> = if n == 2 { vec!["wip/old"] } else { vec![] };
+                serde_json::json!({
+                    "repo": name,
+                    "default_branch": "main",
+                    "ahead_by": 2,
+                    "behind_by": behind,
+                    "status": "ahead",
+                    "last_commit": "2026-11-20T00:00:00Z",
+                    "prs_ready": 1,
+                    "prs_draft": 0,
+                    "private": false,
+                    "description": "a repo of o",
+                    "language": "Rust",
+                    "pushed_at": "2026-11-21T00:00:00Z",
+                    "plan_slices": plan,
+                    "other_wips": wips,
+                    "other_wips_more": false,
+                })
+            })
+            .collect();
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "observed_at": "2026-11-22T03:10:00Z", "repos": repos });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+        // nine slices, each pinned
+        let (head, fridge) = PLAN.split_once("[fridge]").unwrap();
+        let mut plan = head.to_string();
+        let mut pins = String::from("[[pin]]\nslice = 'one'\ntree = 'abc123'\nbody_sha256 = 'def456'\n[[pin]]\nslice = 'two'\ntree = 'abc123'\nbody_sha256 = 'def456'\n");
+        for n in 3..=9 {
+            plan += &format!("[[slice]]\nid='s{n}'\ntitle='feat: s{n}'\n");
+            pins += &format!("[[pin]]\nslice = 's{n}'\ntree = 'abc123'\nbody_sha256 = 'def456'\n");
+        }
+        plan += "[fridge]";
+        plan += fridge;
+        std::fs::write(root.join("cake-x").join("plan.toml"), plan).unwrap();
+        std::fs::write(root.join("cake-x").join("cake.pins"), pins).unwrap();
+        // a second baker: the same clone served as p/q, with the two-slice plan
+        let q = root.join("cake-q");
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::write(q.join("plan.toml"), PLAN).unwrap();
+        let targets = root.join("targets.toml");
+        let mut t = std::fs::read_to_string(&targets).unwrap();
+        t += &format!(
+            "[[wip]]\nrepo = 'p/q'\nclone = '{}'\nbranch = 'wip/x'\ndir = '{}'\n",
+            root.join("work").display(),
+            q.display()
+        );
+        std::fs::write(&targets, t).unwrap();
+    })
+}
+
+#[test]
+fn every_route_keeps_the_same_rules() {
+    let s = start_full();
+    let seen = crawl(&s);
+    assert_eq!(dead(&seen), Vec::<String>::new());
+    let mut pages: Vec<String> = seen
+        .iter()
+        .map(|(p, _, _)| p.clone())
+        .filter(|p| !p.starts_with("/assets/"))
+        .collect();
+    // the pages no link leads to: what is not there, what cannot be shown, a screen past the end
+    for p in ["/nope", "/t/9", "/?page=0", "/?baker=nobody", "/attention?page=99", "/t/0?page=99", "/bakers"] {
+        pages.push(p.to_string());
+    }
+    let mut broken: Vec<String> = vec![];
+    for p in &pages {
+        let (_, body) = request(&s, "GET", p);
+        broken.extend(rules(p, &body));
+    }
+    // a method that is not allowed, and a request from a foreign Host
+    let (status, body) = request(&s, "POST", "/");
+    assert_eq!(status, 405);
+    broken.extend(rules("POST /", &body));
+    let (status, body) = raw(&s, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+    assert_eq!(status, 403);
+    broken.extend(rules("a foreign Host", &body));
+    assert_eq!(broken, Vec::<String>::new());
+    // the crawl went through every kind of screen, and past the first screen of every rotary
+    for p in [
+        "/?baker=o",
+        "/?baker=p",
+        "/?baker=o&page=2",
+        "/attention",
+        "/attention?page=2",
+        "/attention?page=3",
+        "/how",
+        "/c/o/alpha",
+        "/t/0",
+        "/t/0?page=2",
+        "/t/0?page=3",
+        "/t/0/s/one",
+        "/t/0/s/s9",
+        "/t/0/fridge",
+        "/t/0/pins",
+        "/t/0/pins?page=2",
+        "/t/0/pins?page=3",
+        "/t/1",
+    ] {
+        assert!(seen.iter().any(|(q, _, _)| q == p), "{p} was not reached: {seen:?}");
+    }
+}
+
+#[test]
+fn a_screen_past_the_end_of_a_rotary_is_not_found() {
+    let s = start_full();
+    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/t/0?page=4", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q"] {
+        assert_eq!(request(&s, "GET", p).0, 404, "{p}");
+    }
+}
+
+#[test]
+fn every_repository_shows_once_across_the_window() {
+    let s = start_full();
+    // the cake of the day heads every screen of the window; the shelf runs on across the screens
+    let first = get(&s, "/?baker=o");
+    let mut all = String::new();
+    for page in 1..=5 {
+        let (st, b) = request(&s, "GET", &format!("/?baker=o&page={page}"));
+        if st != 200 {
+            break;
+        }
+        all += &b;
+    }
+    for name in ["alpha", "beta", "gamma", "delta"] {
+        let shown = all.matches(&format!("class=\"cake-name\">{name}<")).count()
+            + first.matches(&format!("class=\"day-name\">{name}<")).count();
+        assert_eq!(shown, 1, "{name} shows {shown} times: {all}");
+    }
+}
+
+#[test]
+fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
+    let s = start_full();
+    let b = get(&s, "/");
+    assert!(b.contains("<title>cake shop: cakes by o</title>"), "{b}");
+    // the heading is there for a screen reader; to the eye the open door on the sign says it
+    assert!(b.contains("<h1 class=\"vh\">Cakes by o</h1>"), "{b}");
+    // attention first: the cake of the day comes before the shelf, and is one link to what needs him
+    let day = b.find("Cake of the day").expect("the cake of the day");
+    let shelf = b.find("<ul class=\"shelf\"").expect("the shelf");
+    assert!(day < shelf, "{b}");
+    assert!(b.contains("<a class=\"feature\" href=\"/attention\">"), "{b}");
+    // the most urgent rule first: another wip branch, before a wip that is behind
+    assert!(b.contains("<span class=\"day-name\">gamma</span>"), "{b}");
+    assert!(b.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{b}");
+    // the cake of the day is the grand one: a crown and sparkles, and confetti when the page opens
+    assert_eq!(b.matches("class=\"sparkle\"").count(), 14, "{b}");
+    assert!(b.contains("<div class=\"confetti\" aria-hidden=\"true\">"), "{b}");
+    // three cakes, each drawn and each one link to its own screen; only its name to see, the
+    // sentence about it in the link's name
+    assert_eq!(b.matches("<a class=\"cake\" ").count(), 3, "{b}");
+    assert!(b.contains("<span class=\"cake-name\">alpha</span><span class=\"vh\">: 3 slices planned in its own tree.</span>"), "{b}");
+    assert!(b.contains("<a class=\"cake\" href=\"/c/o/alpha\"><svg class=\"cake-art\""), "{b}");
+    assert!(b.contains("<a class=\"cake\" href=\"/c/o/beta\"><svg class=\"cake-art\""), "{b}");
+    // always more, never how many
+    assert!(b.contains("<a class=\"arrow next\" href=\"/?baker=o&amp;page=2\"><span class=\"vh\">More cakes by o</span><svg "), "{b}");
+    assert!(!b.contains("Earlier"), "the first screen has nothing before it: {b}");
+    assert!(
+        b.contains("<span class=\"vh\">Read from GitHub on </span><time datetime=\"2026-11-22T03:10:00Z\" data-local>22 November</time>"),
+        "{b}"
+    );
+    // the instant is shown as the viewer's own local day, by the browser
+    assert!(b.contains("querySelectorAll('time[data-local]')") && b.contains("toLocaleDateString"), "{b}");
+    // the cake of the day is not on the shelf too
+    assert!(!b.contains("<span class=\"cake-name\">gamma</span>"), "{b}");
+    // it wears a loud name, and a screen reader hears the drawing in words
+    assert!(b.contains("<span class=\"day-loud\">THE "), "{b}");
+    assert!(b.contains("a five-tier cake on a stand, wearing a crown, with a heart, an eyeball, a lightning bolt, a flag, a crescent moon and a lollipop"), "{b}");
+    // both bakers have a door on the sign, each a drawn baker and the name
+    assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"true\"><svg class=\"baker-art\""), "{b}");
+    assert!(b.contains("<a href=\"/?baker=p\"><svg class=\"baker-art\""), "{b}");
+    // the last screen holds the configured target, and only a way back
+    let last = get(&s, "/?baker=o&page=2");
+    assert!(last.contains("<a class=\"cake\" href=\"/t/0\">"), "{last}");
+    assert!(last.contains("9 slices planned, none served yet."), "{last}");
+    assert!(last.contains("<a class=\"arrow\" href=\"/?baker=o\">") && last.contains("<span class=\"vh\">Earlier cakes by o</span>"), "{last}");
+    assert!(!last.contains("class=\"arrow next\""), "{last}");
+    // a baker with no snapshot says so, and still shows the cake set up here
+    let p = get(&s, "/?baker=p");
+    assert!(p.contains("No reading of p from GitHub yet") && p.contains("href=\"/t/1\""), "{p}");
+}
+
+#[test]
+fn what_needs_him_is_one_thing_a_screen_with_every_word_and_one_action() {
+    let s = start_full();
+    let a = get(&s, "/attention");
+    assert!(a.contains("<h1>What needs you</h1>"), "{a}");
+    assert!(a.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{a}");
+    assert!(a.contains("<a href=\"/c/o/gamma\">Open the gamma cake</a>"), "{a}");
+    let a = get(&s, "/attention?page=2");
+    assert!(a.contains("The wip of o/alpha is 3 commits behind main, so no slice can be served. Next: run cake stand, which moves the wip onto main."), "{a}");
+    let a = get(&s, "/attention?page=3");
+    assert!(a.contains("o/beta has pull requests open but its plan is not in the repository."), "{a}");
+    // a plan that is there but has no slices is not called missing, and its next step is true
+    let a = get(&s, "/attention?page=4");
+    assert!(
+        a.contains("o/delta has 1 pull request open, but the plan on its wip (cake/live/pr.toml) has no slices: the whole wip is in the fridge, so no open pull request is one of its slices."),
+        "{a}"
+    );
+    assert!(!a.contains("not in the repository"), "{a}");
+    assert!(!a.contains("class=\"arrow next\""), "{a}");
+    // nothing needs him: a cake and three words, no link to nowhere
     let s = start();
     let b = get(&s, "/");
-    assert!(b.contains("<title>cake targets</title>"));
-    assert!(b.contains("href=\"/t/0\"") && b.contains("o/r") && b.contains("wip/x"));
+    assert!(b.contains("Nothing needs you.") && !b.contains("href=\"/attention\""), "{b}");
+    assert!(get(&s, "/attention").contains("Nothing needs you."));
+}
+
+#[test]
+fn a_cake_screen_lists_as_many_slices_as_the_budget_leaves_each_drawn_and_a_link() {
+    let s = start_full();
+    // two bakers and how it works on the sign, three fixed links, two arrows: four slices a screen
+    let b = get(&s, "/t/0");
+    assert_eq!(b.matches("<a class=\"slice\" ").count(), 4, "{b}");
+    assert!(b.contains("<a class=\"slice\" href=\"/t/0/s/one\"><svg class=\"slice-art\""), "{b}");
+    // a planned slice: only what it does to see, where it stands in the link's name
+    assert!(b.contains("<span class=\"slice-name\">Adds A</span><span class=\"vh\">: planned, pinned</span>"), "{b}");
+    // the whole cake is drawn scored for every slice, not only this screen's, and nothing is cut yet
+    assert_eq!(b.matches("class=\"score\"").count(), 9, "{b}");
+    assert_eq!(b.matches("class=\"layer\"").count(), 4 * 6, "only the four drawn slices show layers: {b}");
+    assert!(b.contains("<span class=\"vh\">More slices of r</span>"), "{b}");
+    let last = get(&s, "/t/0?page=3");
+    assert_eq!(last.matches("<a class=\"slice\" ").count(), 1, "{last}");
+    assert!(last.contains("href=\"/t/0/s/s9\""), "{last}");
+    // a cake that is not a configured target has a screen here too, from the snapshot alone
+    let c = get(&s, "/c/o/alpha");
+    assert!(c.contains("<h1>The o/alpha cake</h1>"), "{c}");
+    assert!(c.contains("3 slices planned in its own tree."), "{c}");
+    assert!(c.contains("The wip is 2 commits ahead of main and 3 commits behind it."), "{c}");
+    assert!(c.contains("1 open pull request ready for review, 0 still in draft."), "{c}");
+    assert!(
+        c.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/alpha/compare/main...wip/x\"><span class=\"vh\">o/alpha wip/x </span>diff in Changeling</a>"),
+        "{c}"
+    );
+    assert!(get(&s, "/c/o/gamma").contains("Other wip branches: wip/old."));
+}
+
+#[test]
+fn a_cake_whose_plan_is_not_there_yet_still_has_its_screen() {
+    let s = start();
+    std::fs::remove_file(s.dir.join("plan.toml")).unwrap();
+    let b = get(&s, "/");
+    assert!(b.contains("<a class=\"cake\" href=\"/t/0\">") && b.contains("Its plan cannot be read right now."), "{b}");
+    let b = get(&s, "/t/0");
+    assert!(b.contains("<h1>The o/r cake</h1>") && b.contains("The plan cannot be shown right now"), "{b}");
+    assert_eq!(rules("/t/0", &b), Vec::<String>::new());
+    assert_eq!(dead(&crawl(&s)), Vec::<String>::new());
+}
+
+#[test]
+fn the_shop_page_lists_each_configured_cake_with_no_snapshot() {
+    let s = start();
+    let b = get(&s, "/");
+    assert!(b.contains("<title>cake shop: cakes by o</title>"));
+    assert!(b.contains("<h1 class=\"vh\">Cakes by o</h1>"));
+    // no GitHub shop snapshot for owner "o": the configured target still shows, in words
+    assert!(b.contains("<a class=\"cake\" href=\"/t/0\">") && b.contains("<span class=\"cake-name\">r</span>"), "{b}");
+    assert!(b.contains("2 slices planned, none served yet."), "{b}");
+    assert!(b.contains("No reading of o from GitHub yet"), "{b}");
+}
+
+#[test]
+fn a_target_that_cannot_be_read_says_so_in_a_sentence_not_in_command_output() {
+    let s = start();
+    // the plan's base becomes a ref the clone does not have, so `cake show` fails with a git error
+    std::fs::write(
+        s.dir.join("plan.toml"),
+        PLAN.replace("base='main'", "base='no-such-ref'"),
+    )
+    .unwrap();
+    let b = get(&s, "/t/0");
+    assert!(b.contains("The slices cannot be shown right now"), "{b}");
+    for raw in ["fatal:", "Error:", "unknown revision", "bad object", "no-such-ref^"] {
+        assert!(!b.contains(raw), "raw command output {raw:?} on the page: {b}");
+    }
+}
+
+#[test]
+fn how_cake_works_has_its_own_screen_and_no_page_has_commerce_words() {
+    let s = start();
+    let b = get(&s, "/how");
+    assert!(b.contains("<h1>How cake works</h1>"));
+    for step in ["wip", "plan", "ice", "bake", "serve", "Changeling"] {
+        assert!(b.contains(step), "how-it-works step {step:?} missing: {b}");
+    }
+    assert!(
+        b.contains("<a class=\"how\" href=\"/how\" aria-current=\"page\"><span aria-hidden=\"true\">?</span><span class=\"vh\">How it works</span></a>"),
+        "{b}"
+    );
+    // a shop window, never a storefront
+    for p in ["/", "/how", "/attention"] {
+        let lower = get(&s, p).to_ascii_lowercase();
+        for word in ["buy", "price", "cart", "checkout", "sale"] {
+            assert!(!lower.contains(word), "commerce word {word:?} on {p}");
+        }
+    }
+}
+
+#[test]
+fn the_shop_window_reads_its_github_snapshot_file_never_the_network() {
+    let snapshot = serde_json::json!({
+        "owner": "o",
+        "branch": "wip/x",
+        "observed": "2026-11-22",
+        "repos": [{
+            "repo": "other",
+            "default_branch": "main",
+            "ahead_by": 2,
+            "behind_by": 0,
+            "status": "ahead",
+            "last_commit": "2026-11-20T00:00:00Z",
+            "prs_ready": 1,
+            "prs_draft": 2,
+            "private": true,
+            "description": "another repo of o",
+            "language": "Rust",
+            "pushed_at": "2026-11-21T00:00:00Z",
+        }]
+    });
+    let s = start_with(|root| {
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let b = get(&s, "/");
+    assert!(b.contains("<a class=\"cake\" href=\"/c/o/other\">"), "{b}");
+    // a snapshot an older cake shop wrote records no plan: the page does not guess one
+    assert!(b.contains("No cake plan is set up here yet."), "other has no target configured: {b}");
+    assert!(!b.contains("No reading of o"), "a present snapshot is not a missing one: {b}");
+    assert!(
+        b.contains("<a class=\"cake\" href=\"/t/0\">"),
+        "the configured target o/r is not in the snapshot and still gets its cake: {b}"
+    );
+    assert!(b.contains("<time datetime=\"2026-11-22\">22 November</time>"), "the snapshot's day is shown: {b}");
+    let c = get(&s, "/c/o/other");
+    assert!(c.contains("another repo of o"), "{c}");
+    assert!(c.contains("The wip is 2 commits ahead of main."), "{c}");
+    assert!(c.contains("1 open pull request ready for review, 2 still in draft."), "{c}");
+    // each wip links to its diff in Changeling, in Changeling's own address shape
+    // (empathic/changeling docs/remote-relay.md: `<host>/gh/o/r/compare/base...head`, slashes kept)
+    assert!(
+        c.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/other/compare/main...wip/x\"><span class=\"vh\">o/other wip/x </span>diff in Changeling</a>"),
+        "a snapshot repo's wip against its default branch: {c}"
+    );
 }
 
 #[test]
 fn every_page_follows_the_clax_page_contract() {
     let s = start();
-    for p in ["/", "/t/0", "/t/0/s/one", "/t/0/fridge", "/t/0/pins"] {
+    for p in ["/", "/how", "/attention", "/bakers", "/t/0", "/t/0/s/one", "/t/0/fridge", "/t/0/pins"] {
         let b = get(&s, p);
         assert!(b.contains("<title>") && b.contains("</title>"), "{p}: title");
-        assert!(b.contains(":root{--bg:"), "{p}: tokens on :root");
+        assert!(b.contains(":root{--ink:"), "{p}: tokens on :root");
         assert!(b.contains("prefers-color-scheme:dark"), "{p}: dark mode");
-        assert!(b.contains("body{background:var(--bg)"), "{p}: explicit body background");
+        assert!(b.contains("body{background:var(--page)"), "{p}: explicit body background");
         assert!(b.contains("width=device-width"), "{p}: phone width");
     }
 }
 
 #[test]
-fn the_target_page_shows_the_stack_in_order_and_whether_it_is_iced() {
+fn the_cake_screen_has_its_parts_and_no_raw_dump() {
     let s = start();
     let b = get(&s, "/t/0");
-    assert!(b.contains("iced"), "{b}");
-    let one = b.find("1/2 Adds A").expect("slice one in the stack");
-    let two = b.find("2/2 feat: two").expect("slice two in the stack");
+    assert!(b.contains("<title>o/r wip/x</title>"), "the tab names the branch too: {b}");
+    assert!(b.contains("<h1>The o/r cake</h1>"), "{b}");
+    assert!(!b.contains("<pre"), "no raw dump on the cake screen: {b}");
+    assert!(b.contains("<a href=\"/t/0/fridge\"><span class=\"vh\">The r </span>fridge</a>"), "{b}");
+    assert!(b.contains("<a href=\"/t/0/pins\">Pinned<span class=\"vh\"> on r</span></a>"), "{b}");
+    // the wip's diff against the plan's trunk, in Changeling
+    assert!(
+        b.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/r/compare/main...wip/x\"><span class=\"vh\">o/r wip/x </span>diff in Changeling</a>"),
+        "{b}"
+    );
+}
+
+#[test]
+fn the_cake_screen_shows_the_slices_in_order_and_whether_it_is_iced() {
+    let s = start();
+    let b = get(&s, "/t/0");
+    assert!(b.contains("Iced<span class=\"vh\">: every hunk has a home.</span>"), "{b}");
+    let one = b.find("<span class=\"slice-name\">Adds A</span><span class=\"vh\">: planned, pinned</span>").expect("slice one");
+    let two = b.find("<span class=\"slice-name\">feat: two</span><span class=\"vh\">: planned</span>").expect("slice two");
     assert!(one < two);
     assert!(b.contains("href=\"/t/0/s/one\""));
-    assert!(b.contains("pinned"));
-    assert!(b.contains("no GitHub snapshot"));
+    assert!(b.contains("No GitHub snapshot, so drift is unknown."), "{b}");
 }
 
 #[test]
@@ -151,9 +693,10 @@ fn a_slice_page_shows_its_hunks_and_its_derived_pr_body() {
     let b = get(&s, "/t/0/s/one");
     assert!(b.contains("a.txt#"), "hunks: {b}");
     assert!(!b.contains("b.txt#"), "only its own hunks");
-    assert!(b.contains("<h2>derived PR</h2>"));
+    assert!(b.contains("<h2>Pull request text</h2>"));
     assert!(b.contains("1/2 Adds A"), "the derived title: {b}");
-    assert!(b.contains("pinned"));
+    assert!(b.contains("Planned, not served, pinned."), "{b}");
+    assert!(b.contains("<a href=\"/t/0\">Back to the r cake</a>"), "{b}");
 }
 
 #[test]
@@ -172,10 +715,16 @@ fn drift_is_read_from_the_snapshot_not_from_github() {
     pr["number"] = 7.into();
     std::fs::write(s.dir.join("github.pulls.json"), serde_json::json!([pr]).to_string()).unwrap();
     let b = get(&s, "/t/0/s/one");
-    assert!(b.contains("<h2>drift</h2>"));
+    assert!(b.contains("<h2>Differences from GitHub</h2>"));
     assert!(b.contains("a stale title"), "the difference names GitHub's title: {b}");
+    assert!(b.contains("pull request 7 on GitHub</a>"), "{b}");
     let t = get(&s, "/t/0");
-    assert!(t.contains("difference(s) from the GitHub snapshot"), "{t}");
+    assert!(t.contains("from the GitHub snapshot; ") && t.contains("own screen says what"), "{t}");
+    assert!(t.contains("<span class=\"slice-name\">Adds A</span><span class=\"vh\">: served as pull request 7, pinned</span>"), "{t}");
+    // one of two served: the cake is cut open (two cut faces of six layers, and the two drawn slices)
+    assert_eq!(t.matches("class=\"layer\"").count(), 4 * 6, "{t}");
+    // the served slice shows on the first screen too
+    assert!(get(&s, "/").contains("1 of 2 slices served."));
 }
 
 #[test]
@@ -204,7 +753,7 @@ fn page_text_is_escaped() {
     let (st, b) = request(&s, "GET", "/t/0/s/%3Cscript%3E");
     assert_eq!(st, 404);
     assert!(!b.contains("<script>"));
-    // an error page carries the text of the failure, escaped
+    // an error page says what cannot be shown in a sentence, never the request's own text
     let (st, b) = request(&s, "GET", "/t/<script>");
     assert_eq!(st, 500);
     assert!(!b.contains("<script>"));
@@ -314,20 +863,31 @@ fn bytes(s: &Server, method: &str, path: &str) -> Vec<u8> {
 #[test]
 fn the_favicon_and_status_marks_are_served_and_every_image_has_alt_text() {
     let s = start();
-    // every page links the favicon, and every <img> on every page has non-empty alt text
-    for p in ["/", "/t/0", "/t/0/s/one", "/t/0/fridge", "/t/0/pins"] {
+    // every page links the favicon, and every <img> on every page but the sign's mark (decoration
+    // beside the shop's name) has non-empty alt text
+    for p in ["/", "/how", "/t/0", "/t/0/s/one", "/t/0/fridge", "/t/0/pins"] {
         let b = get(&s, p);
         assert!(b.contains("rel=\"icon\"") && b.contains("/assets/favicon-32.png"), "{p}");
+        assert!(
+            b.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/mark.svg\">"),
+            "{p}: svg favicon"
+        );
         for img in b.split("<img ").skip(1) {
             let tag = img.split('>').next().unwrap();
             let alt = tag.split("alt=\"").nth(1).and_then(|a| a.split('"').next());
-            assert!(alt.is_some_and(|a| !a.trim().is_empty()), "{p}: <img {tag}> has no alt text");
+            if tag.contains("src=\"/assets/mark.svg\"") {
+                assert_eq!(alt, Some(""), "{p}: the sign's mark is decoration");
+            } else {
+                assert!(alt.is_some_and(|a| !a.trim().is_empty()), "{p}: <img {tag}> has no alt text");
+            }
         }
     }
-    // the three marks: iced (check) and the fridge link (snowflake) on the target page, pinned (lock)
+    // the three marks: iced (check) on the cake screen, the snowflake on its fridge, the lock on its pins
     let t = get(&s, "/t/0");
     assert!(t.contains("mark-iced.png") && t.contains("check mark icon"), "{t}");
+    let t = get(&s, "/t/0/fridge");
     assert!(t.contains("mark-fridge.png") && t.contains("snowflake icon"), "{t}");
+    let t = get(&s, "/t/0/pins");
     assert!(t.contains("mark-pinned.png") && t.contains("lock icon"), "{t}");
     // each image is a PNG with its length, GET and HEAD alike; /favicon.ico is the favicon
     for path in [
@@ -352,4 +912,15 @@ fn the_favicon_and_status_marks_are_served_and_every_image_has_alt_text() {
     assert_eq!(st, 404);
     let (st, _) = raw(&s, "GET /assets/mark-iced.png HTTP/1.1\r\nHost: evil.example\r\n\r\n");
     assert_eq!(st, 403);
+}
+
+#[test]
+fn the_mark_is_served_as_svg_with_the_right_content_type() {
+    let s = start();
+    let r = bytes(&s, "GET", "/assets/mark.svg");
+    let at = r.windows(4).position(|w| w == b"\r\n\r\n").expect("a header") + 4;
+    let head = String::from_utf8_lossy(&r[..at]).to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("content-type: image/svg+xml"), "{head}");
+    assert!(String::from_utf8_lossy(&r[at..]).trim_start().starts_with("<svg"), "not an svg body");
 }

@@ -2455,7 +2455,8 @@ pub struct PullRequestSimpleLabelsItem {
     pub archived_by: ::std::option::Option<SimpleUser>,
     pub color: ::std::string::String,
     pub default: bool,
-    pub description: ::std::string::String,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub description: ::std::option::Option<::std::string::String>,
     pub id: i64,
     pub name: ::std::string::String,
     pub node_id: ::std::string::String,

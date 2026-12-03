@@ -91,6 +91,22 @@ impl Cut {
         Ok(toml::from_str(text)?)
     }
 
+    /// The branch a PR on the base goes into: `[meta] trunk`, else `[meta] base`, else `main`. The
+    /// one answer for every verb (serve, land, watch, resolve), so they agree on the trunk.
+    pub fn trunk(&self) -> &str {
+        self.meta
+            .trunk
+            .as_deref()
+            .or(self.meta.base.as_deref())
+            .unwrap_or("main")
+    }
+
+    /// Whether `b`, a slice's `base`, names the trunk rather than an earlier slice: the trunk
+    /// branch, the plan's base (`origin/main` for trunk `main`), or `main`.
+    pub fn is_trunk(&self, b: &str) -> bool {
+        b == self.trunk() || Some(b) == self.meta.base.as_deref() || b == "main"
+    }
+
     /// Whether the slices are whole commits ([`Slice::commit`]).
     pub fn by_commit(&self) -> bool {
         self.slices.iter().any(|s| s.commit.is_some())

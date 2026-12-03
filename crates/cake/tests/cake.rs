@@ -59,6 +59,30 @@ fn repo() -> tempfile::TempDir {
     d
 }
 
+/// One qualifier intent record a line, on `file`, for `.qual`.
+fn intent(id: &str, file: &str, summary: &str) -> String {
+    format!(
+        r#"{{"metabox":"1","type":"annotation","subject":"{file}","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"{id}","body":{{"kind":"intent","summary":"{summary}"}}}}"#
+    )
+}
+
+/// [`repo`], with an intent record on every changed file in the wip's `.qual` (which a plan keeps
+/// out with `never = ['.qual']`), so every slice's PR fields render and `serve pr` sends them.
+fn intended() -> tempfile::TempDir {
+    let d = repo();
+    let p = d.path();
+    let q = [
+        intent("i1", "a.txt", "A changes"),
+        intent("i2", "shared.txt", "Shared changes"),
+        intent("i3", "new.txt", "New file"),
+    ]
+    .join("\n");
+    std::fs::write(p.join(".qual"), q + "\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "intents"]);
+    d
+}
+
 #[test]
 fn hunk_id_ignores_context_and_position() {
     assert_eq!(hunk_id(&["-a", "+b"]), hunk_id(&["-a", "+b"]));
@@ -75,6 +99,38 @@ fn a_diff_is_split_into_hunks_with_ids() {
     assert_ne!(shared[0].id, shared[1].id);
     assert_eq!(us.len(), 4);
     assert!(parse("").is_empty());
+}
+
+/// The units (paths, ids, hunks, order) are the same whatever the user's diff config says: a
+/// laptop with diff.noprefix or diff.orderFile and CI cut the same cake.
+#[test]
+fn units_do_not_depend_on_the_users_diff_config() {
+    let d = repo();
+    let p = d.path();
+    // a rename too, so rename detection shows
+    git(p, &["mv", "a.txt", "moved.txt"]);
+    git(p, &["commit", "-qm", "rename"]);
+    let key = |us: Vec<cake_core::diff::Unit>| -> Vec<(String, String, String, bool)> {
+        us.into_iter()
+            .map(|u| (u.path, u.id, u.body, u.whole_file))
+            .collect()
+    };
+    let plain = key(units(p, "main", "wip").unwrap());
+    assert!(plain.iter().all(|(path, ..)| !path.is_empty()), "{plain:?}");
+    std::fs::write(p.join(".order"), "shared.txt\nnew.txt\n").unwrap();
+    for (k, v) in [
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.algorithm", "patience"),
+        ("diff.renames", "false"),
+        ("diff.orderFile", ".order"),
+        ("diff.indentHeuristic", "false"),
+        ("diff.interHunkContext", "10"),
+        ("diff.relative", "true"),
+    ] {
+        git(p, &["config", k, v]);
+    }
+    assert_eq!(key(units(p, "main", "wip").unwrap()), plain);
 }
 
 #[test]
@@ -676,8 +732,9 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
     assert_eq!(v["requests"][0]["body"]["draft"], true);
     // pin: ready for review, and the glance says pinned
     assert!(cake(&["ice"]).status.success());
-    let o = cake(&["pin", "pr/1"]);
+    let o = cake(&["plate", "pr/1"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("pr/1: plated at tree"));
     let v = serve();
     assert!(
         v["requests"][0]["body"]["body"]
@@ -700,7 +757,7 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
     let o = cake(&["ice", "--check"]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("pr/1: pinned, but its PR body changed"));
-    // unpinned, it is free again
+    // unplated (by its first name, unpin), it is free again
     assert!(cake(&["unpin", "pr/1"]).status.success());
     assert!(cake(&["ice", "--check"]).status.success());
     assert!(!p.join("cake.pins").exists(), "no pins, no file");
@@ -1001,11 +1058,11 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
 
 #[test]
 fn a_branch_github_rewrote_with_the_same_tree_is_reconciled_and_a_different_tree_is_not() {
-    let d = repo();
+    let d = intended();
     let p = d.path();
     std::fs::write(
         p.join("plan.toml"),
-        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\n",
+        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
     )
     .unwrap();
     let cake = |a: &[&str], gh: &Path| {
@@ -1046,9 +1103,9 @@ fn a_branch_github_rewrote_with_the_same_tree_is_reconciled_and_a_different_tree
 
 #[test]
 fn serve_pr_stops_when_a_slice_branch_requires_signed_commits() {
-    let d = repo();
+    let d = intended();
     let p = d.path();
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
     // the rules reply is recorded: a bdelanghe/cake branch whose ruleset requires signatures
     let rules = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
         "../cake-gh/tests/golden/github/rules/bdelanghe-cake-golden-required-signatures.json",
@@ -1104,9 +1161,9 @@ fn serve_pr_stops_when_a_slice_branch_requires_signed_commits() {
 
 #[test]
 fn serve_pr_to_github_sends_nothing_until_every_slice_branch_is_pushed() {
-    let d = repo();
+    let d = intended();
     let p = d.path();
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
     // a stand-in gh: every GET answers 404 (no PRs, no branches) and every call is logged
     let log = p.join("gh.log");
     let gh = p.join("gh");
@@ -1149,6 +1206,81 @@ fn serve_pr_to_github_sends_nothing_until_every_slice_branch_is_pushed() {
         calls.lines().all(|l| l.starts_with("api -X GET ")),
         "{calls}"
     );
+}
+
+#[test]
+fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_intent() {
+    let d = repo();
+    let p = d.path();
+    // pr/2's files carry an intent (and a claim); pr/1's (a.txt) carry none, so its plan text
+    // (outcome, prose) is not enough: it is held
+    let q = [
+        intent("int2", "new.txt", "Add the new file"),
+        r#"{"metabox":"1","type":"annotation","subject":"shared.txt:2","issuer":"seat:t","created_at":"2026-12-02T00:00:01Z","id":"pass9","body":{"kind":"pass","summary":"S2 checked","ref":"git:abc"}}"#.to_string(),
+    ]
+    .join("\n");
+    std::fs::write(p.join(".qual"), q + "\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "intents"]);
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\nprose=\"## Why\\nBecause.\"\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
+    let log = p.join("gh.log");
+    let gh = p.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncat > /dev/null\nprintf 'HTTP/2.0 200 OK\\n\\n[]'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let serve = |extra: &[&str]| {
+        let mut a = vec!["serve", "pr", "--wip", "wip", "--plan", "plan.toml", "--github-repo", "o/r"];
+        a.extend_from_slice(extra);
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .env("CAKE_GH", &gh)
+            .args(&a)
+            .output()
+            .unwrap()
+    };
+    // sending: refused, naming the slice with no intent, before any call to GitHub
+    let o = serve(&["--github", "gh"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("never hand-typed"), "{err}");
+    assert!(err.contains("pr/1 has no intent record"), "{err}");
+    assert!(!err.contains("pr/2"), "a rendered slice is not named: {err}");
+    assert!(err.contains("nothing was sent"), "{err}");
+    assert!(!log.exists(), "GitHub was called");
+    // a dry run still prints the requests, and says the send would be refused
+    let o = serve(&["--dry-run"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("refused when sent"));
+    // --only a rendered slice is not held back by another slice
+    let o = serve(&["--only", "pr/2", "--dry-run"]);
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("refused when sent"));
+    // --derived-only: the slice with no intent is held back and named, the other one is served
+    let o = serve(&["--derived-only", "--dry-run", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("held back") && err.contains("pr/1"), "{err}");
+    assert!(!err.contains("refused when sent"), "{err}");
+    let out: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let two = out["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["slice"] == "pr/2")
+        .expect("pr/2's fields");
+    // the intent is the title and the why; the claim carries its record; the inputs are hashed
+    assert_eq!(two["title"], "Add the new file");
+    let body = two["body"].as_str().unwrap();
+    assert!(body.starts_with("## Why\n\nAdd the new file\n"), "{body}");
+    assert!(body.contains("- **pass**: S2 checked · `shared.txt:2` · record `pass9` · git:abc"), "{body}");
+    assert!(body.contains("cake-pr/1 inputs sha256:"), "{body}");
+    assert!(!body.contains("First thing") && !body.contains("Because."), "{body}");
 }
 
 #[test]
@@ -1287,9 +1419,9 @@ fn serve_pr_against_a_spawned_fakehub() {
             std::env::var("CAKE_E2E_PLAN").unwrap(),
         ),
         Err(_) => {
-            fixture = repo();
+            fixture = intended();
             let plan = fixture.path().join("plan.toml");
-            std::fs::write(&plan, "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+            std::fs::write(&plan, "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
             (
                 fixture.path().display().to_string(),
                 "main".into(),
@@ -1545,6 +1677,24 @@ fn toss_refuses_an_unknown_slice_and_a_slice_others_are_based_on_and_never_the_f
     assert!(ok, "{err}");
     assert_eq!(v["slice"], "fridge");
     assert_eq!(v["hunks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn toss_refuses_a_slice_the_next_one_stands_on_without_naming_it() {
+    // pr/2 has no `base`: it stands on pr/1 (the slice before it), as if it said base = 'pr/1'
+    let d = repo();
+    std::fs::write(d.path().join("plan.toml"), TOSS_PLAN).unwrap();
+    let (ok, err, _) = cake_at(d.path(), &["toss", "pr/1", "--apply"], 1);
+    assert!(
+        !ok && err.contains("pr/2") && err.contains("based on"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("plan.toml")).unwrap(),
+        TOSS_PLAN,
+        "refused: unchanged"
+    );
+    assert!(!d.path().join("cake.oplog").exists());
 }
 
 fn pop_repo() -> tempfile::TempDir {
@@ -1807,6 +1957,39 @@ fn list_query_picks_hunks_with_the_hunk_query_language() {
         .unwrap();
     assert!(o.status.success());
     assert!(String::from_utf8_lossy(&o.stdout).contains("a.txt#"));
+}
+
+/// `cake list` diffs against the plan's `[meta] base`, as show, move and ice do, so its hunk ids
+/// are the plan's; `--base` still wins.
+#[test]
+fn list_diffs_against_the_plans_base() {
+    let d = repo();
+    let p = d.path();
+    // mid: main plus new.txt, so against mid the wip has no new.txt hunk
+    git(p, &["checkout", "-q", "-b", "mid", "main"]);
+    std::fs::write(p.join("new.txt"), "n\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "mid"]);
+    git(p, &["checkout", "-q", "wip"]);
+    std::fs::write(
+        p.join("plan.toml"),
+        "[meta]\nbase = \"mid\"\n\n[fridge]\ntake = []\n",
+    )
+    .unwrap();
+    let paths = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (ok, v) = cake_json(p, &["list"]);
+    assert!(ok, "{v}");
+    assert!(!paths(&v).contains(&"new.txt".to_string()), "{v}");
+    assert!(paths(&v).contains(&"a.txt".to_string()), "{v}");
+    let (ok, v) = cake_json(p, &["list", "--base", "main"]);
+    assert!(ok, "{v}");
+    assert!(paths(&v).contains(&"new.txt".to_string()), "{v}");
 }
 
 /// `cake serve pr` sends a branch GitHub has as the PR base (never `origin/main`), and refuses a

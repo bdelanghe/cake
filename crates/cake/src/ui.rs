@@ -1,16 +1,36 @@
 //! `cake serve ui`: a read-mostly HTTP server so a plan can be read, and commented on with the
 //! Clax extension, in a browser (tailnet, Caddy). GET only: there are no write endpoints, writes
-//! stay cake verbs behind signing. It makes no GitHub calls: drift is computed against the last
-//! snapshot of what GitHub holds, `<state>/<repo with / as _>.pulls.json` (GET .../pulls?state=open)
-//! and `.stacks.json` (GET .../stacks), exactly the files `serve pr --update --open/--stacks` reads.
+//! stay cake verbs behind signing.
 //!
-//! Pages: `/` targets; `/t/N` its stacks and slices; `/t/N/s/ID` one slice (hunks, the derived PR
-//! body as `serve pr` would send it, drift); `/t/N/fridge`; `/t/N/pins`.
+//! The pages are a cake shop, and the same rules hold on every one of them (tests/ui.rs holds each
+//! route to them): one shared layout (`shell`: the awning, the sign with its doors, one `<h1>`);
+//! at most `TARGET_BUDGET` links on a screen, the sign's doors included; every link, image,
+//! drawing and navigation named for a screen reader; no link to an address the server does not
+//! answer; always more, never how many: whatever does not fit one screen is one turn of a rotary
+//! away, and nothing is hidden behind a toggle. The owners of the repositories are the bakers.
+//! One page is a document and not a screen: a slice's own page carries the pull request's text,
+//! which is as long as it is, so that page scrolls.
+//!
+//! Pages: `/` (`?baker=<owner>`, `&page=<n>`) the shop window: the cake of the day (the first
+//! thing that needs him, drawn at its grandest, almost no words) and the baker's cakes, each
+//! drawn (`ui/art.rs`: a cake is built from a hash of its name) and each one link to its own
+//! screen; `/attention` what needs him, one thing a screen, every word to see; `/how` how cake
+//! works; `/bakers` every baker; `/c/<owner>/<name>` a cake that is not a configured target,
+//! from the shop snapshot; `/t/N` a configured cake: iced or not, its slices (each drawn, each a
+//! link) and its drift from GitHub; `/t/N/s/ID` one slice (hunks, the pull request text as
+//! `serve pr` would send it, drift); `/t/N/fridge`; `/t/N/pins`.
 //! Every page follows the Clax page contract: a `<title>`, CSS tokens on `:root` with a dark mode,
 //! an explicit body background, phone width.
 //!
-//! Each page is built by running the cake verbs themselves in the wip's clone (`show`, `serve pr
-//! --dry-run`), so the UI can never disagree with them.
+//! Each target page is built by running the cake verbs themselves in the wip's clone (`show`,
+//! `serve pr --dry-run`), so the UI can never disagree with them. It makes no GitHub calls of its
+//! own, for any page, the shop window included: drift is read from the last snapshot of what
+//! GitHub holds, `<plan dir>/github.pulls.json` (GET .../pulls?state=open) and `.stacks.json`
+//! (GET .../stacks), exactly the files `serve pr --update --open/--stacks` read; the shop window
+//! is read from `<targets dir>/shop-<owner>.json`, exactly what `cake shop --owner <owner> --out
+//! shop-<owner>.json` writes (a cron or `cake watch`-style job runs it; this page never does). An
+//! owner with no such file, or one `cake shop` could not fully write, says so in words and still
+//! shows that owner's configured targets.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,11 +47,17 @@ use serde_json::Value;
 
 use crate::watch::{Targets, Wip};
 
+pub(crate) mod art;
+use art::{Look, SliceState};
+
 pub struct Ui {
     pub cake: String,
     pub targets: Targets,
     /// Host header values (lowercased, without port) accepted besides loopback names.
     pub allow_hosts: Vec<String>,
+    /// The targets file's own directory: where `shop-<owner>.json` is looked for. `None` when the
+    /// targets file has no parent to speak of (it was given as a bare filename).
+    pub shop_dir: Option<PathBuf>,
     /// Slice pages by (target, slice) and a digest of everything they are made from.
     cache: Mutex<HashMap<(usize, String), (String, String)>>,
     active: AtomicUsize,
@@ -75,52 +101,396 @@ fn host_ok(host: &str, allow: &[String]) -> bool {
         || allow.iter().any(|a| *a == name)
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
 
-const CSS: &str = ":root{--bg:#fafaf7;--fg:#1d1d1b;--muted:#666;--line:#d8d8d0;--card:#fff;--accent:#0b5cad;--bad:#b3261e;--ok:#1b7a3a}\
-@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#e8e8e3;--muted:#9a9a94;--line:#333;--card:#1f1f1f;--accent:#7ab7ff;--bad:#ff8a80;--ok:#7fd99a}}\
-html{background:var(--bg)}body{background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif;margin:0 auto;padding:12px;max-width:44rem}\
-a{color:var(--accent)}pre{background:var(--card);border:1px solid var(--line);padding:8px;overflow-x:auto;white-space:pre-wrap;word-break:break-word}\
-.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:8px 0}\
-.muted{color:var(--muted)}.bad{color:var(--bad)}.ok{color:var(--ok)}code{word-break:break-all}nav{margin-bottom:8px}\
-.mark{height:1.2em;width:auto;vertical-align:-.2em}";
+/// What a page says when a cake command fails for a target: one plain sentence naming the part that is
+/// missing and, where the cause is one a person can act on, that cause. The command's own output (a git
+/// error, a path, a stack of contexts) is never put on the page: it goes to this server's stderr, the
+/// service's log, for whoever keeps it.
+fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
+    let text = format!("{e:#}");
+    eprintln!("{what}: {text}");
+    let why = if text.contains("bad object") || text.contains("unknown revision") {
+        // a commit the clone has not fetched, or a base the plan misnames: both read the same from here
+        "the plan names a commit or branch this target's clone does not have"
+    } else if text.contains("No such file or directory") {
+        "a file, directory or program this target needs is not where it is expected"
+    } else {
+        "cake could not read this target"
+    };
+    format!(
+        "<p class=\"bad\">{} cannot be shown right now: {why}.</p>",
+        esc(what)
+    )
+}
+
+/// Where Changeling serves GitHub's paths (`github.com/o/r/...` is `<this>/o/r/...`).
+const CHANGELING_GH: &str = "https://changeling.tail556f5b.ts.net/gh";
+
+/// A ref as a URL path: its slashes stay (Changeling and GitHub read `wip/x` as written), every
+/// byte outside the unreserved set is percent-encoded.
+fn ref_path(r: &str) -> String {
+    r.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// A link to the diff of `branch` in Changeling: against `base` when one is known, else against
+/// the repository's default branch (Changeling's compare with the base left out). `repo` is
+/// `owner/name`. The link text names the repository, so a list of them reads apart.
+fn changeling_diff(repo: &str, base: Option<&str>, branch: &str) -> String {
+    let spec = match base {
+        Some(b) => format!("{}...{}", ref_path(b), ref_path(branch)),
+        None => ref_path(branch),
+    };
+    format!(
+        "<a href=\"{CHANGELING_GH}/{}/compare/{spec}\"><span class=\"vh\">{} {} </span>diff in Changeling</a>",
+        ref_path(repo),
+        esc(repo),
+        esc(branch)
+    )
+}
+
+/// One side of a difference, in words: never the raw JSON value.
+fn diff_word(v: &Value) -> String {
+    match v {
+        Value::String(s) if s.is_empty() => "nothing".into(),
+        Value::String(s) => s.clone(),
+        Value::Null => "nothing".into(),
+        Value::Bool(b) => b.to_string(),
+        v => v.to_string(),
+    }
+}
+
+/// The same difference, in full, for the slice page: a `body` difference shows both whole texts
+/// (never truncated), anything else states both sides in words.
+fn diff_detail(d: &Value) -> String {
+    let field = d["field"].as_str().unwrap_or("?");
+    if field == "body" {
+        return format!(
+            "<p>body differs between cake and GitHub.</p><p class=\"muted\">cake's text:</p><pre>{}</pre><p class=\"muted\">GitHub's text:</p><pre>{}</pre>",
+            esc(d["cake"].as_str().unwrap_or("")),
+            esc(d["github"].as_str().unwrap_or(""))
+        );
+    }
+    format!(
+        "<p>{}: cake has {}; GitHub has {}.</p>",
+        esc(field),
+        esc(&diff_word(&d["cake"])),
+        esc(&diff_word(&d["github"]))
+    )
+}
+
+/// The stylesheet every page serves: the design tokens, then the shop's own rules. The tokens live
+/// in `design/tokens.json` (the single source of truth) and are generated to `design/tokens.css`;
+/// `ui.css` beside this file holds the layout and the component rules and types in no colour,
+/// radius, border, tap size, text size or font of its own: every one is a token. Dark mode swaps
+/// only ink, icing, page, muted, bad and ok; a layer colour's own fill, and the dark-ink text and
+/// outlines on it (`--on-layer`), stay the same in both themes, which keeps them at or above WCAG
+/// AA, so text is never white on a layer colour. Sizes are in rem, so the pages follow the
+/// reader's own text size.
+pub(crate) const CSS: &str = concat!(include_str!("../../../design/tokens.css"), include_str!("ui.css"));
 
 /// The brand images the pages use (assets/, cut from the sticker sheet), served from the binary:
-/// the favicon and the status marks (lock = pinned, check = iced, snowflake = fridge).
-const ASSETS: &[(&str, &[u8])] = &[
-    ("favicon-32.png", include_bytes!("../../../assets/favicon-32.png")),
-    ("apple-touch-icon.png", include_bytes!("../../../assets/apple-touch-icon.png")),
-    ("mark-pinned.png", include_bytes!("../../../assets/mark-pinned.png")),
-    ("mark-iced.png", include_bytes!("../../../assets/mark-iced.png")),
-    ("mark-fridge.png", include_bytes!("../../../assets/mark-fridge.png")),
+/// the favicon, the mark, and the status marks (lock = pinned, check = iced, snowflake = fridge).
+const ASSETS: &[(&str, &str, &[u8])] = &[
+    ("favicon-32.png", "image/png", include_bytes!("../../../assets/favicon-32.png")),
+    ("apple-touch-icon.png", "image/png", include_bytes!("../../../assets/apple-touch-icon.png")),
+    ("mark.svg", "image/svg+xml", include_bytes!("../../../assets/mark.svg")),
+    ("mark-pinned.png", "image/png", include_bytes!("../../../assets/mark-pinned.png")),
+    ("mark-iced.png", "image/png", include_bytes!("../../../assets/mark-iced.png")),
+    ("mark-fridge.png", "image/png", include_bytes!("../../../assets/mark-fridge.png")),
 ];
 
-/// The bytes at `path` (`/assets/<name>`, or the `/favicon.ico` browsers ask for unprompted).
-fn asset(path: &str) -> Option<&'static [u8]> {
+/// The bytes and content type at `path` (`/assets/<name>`, or the `/favicon.ico` browsers ask for
+/// unprompted).
+fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     let name = match path {
         "/favicon.ico" => "favicon-32.png",
         p => p.strip_prefix("/assets/")?,
     };
-    ASSETS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+    ASSETS.iter().find(|(n, _, _)| *n == name).map(|(_, ct, b)| (*ct, *b))
+}
+
+/// Alt text for the cake mark where it stands alone (assets/README.md keeps the same text for the
+/// README and docs). On the sign it is decoration: the shop's name is beside it.
+pub(crate) const MARK_ALT: &str = "cake: a slice of rainbow layer cake with white icing and sprinkles";
+
+/// A brand image at some CSS class (`mark`, inline with text, or `mark-lg`), with its own alt text.
+pub(crate) fn mark_img(class: &str, file: &str, alt: &str) -> String {
+    format!("<img class=\"{class}\" src=\"/assets/{file}\" alt=\"{alt}\">")
 }
 
 /// A status mark with its own alt text (a screen reader says what the picture is; the word beside
 /// it says what it means).
 fn mark(file: &str, alt: &str) -> String {
-    format!("<img class=\"mark\" src=\"/assets/{file}\" alt=\"{alt}\">")
+    mark_img("mark", file, alt)
 }
 
-fn page(title: &str, body: &str) -> String {
+/// Every page's `<head>`: the Clax page contract (a `<title>`, the tokens on `:root` with a dark
+/// mode, an explicit body background, phone width) and the favicons.
+fn head(title: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" type=\"image/png\" href=\"/assets/favicon-32.png\"><link rel=\"apple-touch-icon\" href=\"/assets/apple-touch-icon.png\"><title>{}</title><style>{CSS}</style></head><body><nav><a href=\"/\">cake</a></nav><h1>{}</h1>{body}</body></html>",
-        esc(title),
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/mark.svg\"><link rel=\"icon\" type=\"image/png\" href=\"/assets/favicon-32.png\"><link rel=\"apple-touch-icon\" href=\"/assets/apple-touch-icon.png\"><title>{}</title><style>{CSS}</style></head>",
         esc(title)
     )
+}
+
+/// How a page is dressed, beyond the layout every page shares.
+#[derive(Clone, Copy, Default)]
+struct Dress {
+    /// the `<h1>` is there for a screen reader and the outline, but not drawn: the screen says the
+    /// same thing in pictures (the open door on the sign)
+    quiet: bool,
+    /// confetti falls once when the page opens (never for a reader who asked for reduced motion)
+    party: bool,
+}
+
+/// The one layout every page is rendered under, an error included: sprinkles behind everything,
+/// the awning, the sign (the mark, the shop's name, and `doors`, the navigation), then `<main>`
+/// with the page's own `<h1>` and `body`. `title` names the browser tab. The mark is decoration
+/// here (empty alt text): the name beside it says the same thing in words.
+fn shell(title: &str, h1: &str, doors: &str, body: &str, dress: Dress) -> String {
+    let mut confetti = String::new();
+    if dress.party {
+        confetti += "<div class=\"confetti\" aria-hidden=\"true\">";
+        for i in 0..18 {
+            confetti += &format!("<i style=\"--i:{i}\"></i>");
+        }
+        confetti += "</div>";
+    }
+    format!(
+        "{}<body>{}{confetti}<div class=\"shop\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\"><img src=\"/assets/mark.svg\" alt=\"\"><p class=\"name\">cake shop</p>{doors}</header><main><h1{}>{}</h1>{body}</main></div></body></html>",
+        head(title),
+        art::sprinkles_svg(),
+        if dress.quiet { " class=\"vh\"" } else { "" },
+        esc(h1)
+    )
+}
+
+/// A page with no doors on its sign: what a refused request gets, since the doors name the
+/// bakers and a request from a foreign Host is told nothing of what is served here.
+fn bare(title: &str, h1: &str, body: &str) -> String {
+    shell(title, h1, "", body, Dress::default())
+}
+
+/// The most links and buttons any one screen holds, the sign's doors included.
+pub const TARGET_BUDGET: usize = 12;
+/// The most bakers that get a door of their own on the sign; with more, one further door leads to
+/// the screen that lists them all.
+const BAKER_DOORS: usize = 4;
+/// The pins on one screen: each is three lines.
+const PINS: usize = 3;
+/// The selectors on one screen of a fridge.
+const FRIDGE: usize = 8;
+/// The cakes on one screen of the window's shelf.
+const WINDOW: usize = 3;
+
+/// Which door on the sign a page stands behind.
+#[derive(Clone, Copy, PartialEq)]
+enum Door<'a> {
+    Baker(&'a str),
+    Bakers,
+    How,
+    Nowhere,
+}
+
+/// One cake in the window: a repository with the wip branch.
+struct Cake {
+    /// `owner/name`
+    repo: String,
+    name: String,
+    /// its own screen
+    href: String,
+    /// its slices, for the drawing (none: a whole top)
+    slices: Vec<SliceState>,
+    /// one plain sentence on where its slices stand
+    line: String,
+}
+
+/// One thing that needs him, about one cake.
+struct Need {
+    /// which rule found it: the lower, the more urgent
+    rule: u8,
+    repo: String,
+    name: String,
+    href: String,
+    slices: Vec<SliceState>,
+    /// a few words for the first screen
+    short: String,
+    /// the whole of it: what is wrong, and the next step
+    what: String,
+}
+
+/// Every cake of one baker, what of it needs him, and how the baker was read.
+struct Shelf {
+    cakes: Vec<Cake>,
+    needs: Vec<Need>,
+    /// the day the GitHub snapshot was taken, when it records one
+    observed: Option<String>,
+    /// whether there is a GitHub snapshot of this baker at all
+    readable: bool,
+}
+
+/// The value of `key` in a query string (`a=1&b=2`), as written. Nothing here needs decoding: a
+/// baker is matched against the known names, a page is a number.
+fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+/// Which screen of a rotary a query asks for: the first when it names none, `None` for a `page`
+/// that is not a number from 1 up.
+fn page_no(query: &str) -> Option<usize> {
+    match query_value(query, "page") {
+        None => Some(1),
+        Some(v) => v.parse::<usize>().ok().filter(|n| *n >= 1),
+    }
+}
+
+/// `1 slice`, `3 slices`.
+fn count(n: u64, what: &str) -> String {
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
+    }
+}
+
+/// Rewrites each `<time data-local>` as the day it is in the viewer's own time zone (`1 December`).
+const LOCAL_DAY_SCRIPT: &str = "<script>for(const t of document.querySelectorAll('time[data-local]')){const d=new Date(t.dateTime);if(!isNaN(d))t.textContent=d.toLocaleDateString(undefined,{day:'numeric',month:'long'})}</script>";
+
+/// An ISO day (`2026-12-01`) as `1 December`; anything else as it is.
+fn day_words(iso: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let mut it = iso.get(..10).unwrap_or(iso).split('-');
+    let _year = it.next();
+    let month = it.next().and_then(|m| m.parse::<usize>().ok());
+    let day = it.next().and_then(|d| d.parse::<u32>().ok());
+    match (month, day) {
+        (Some(m), Some(d)) if (1..=12).contains(&m) => format!("{d} {}", MONTHS[m - 1]),
+        _ => iso.to_string(),
+    }
+}
+
+/// Where a cake's slices stand, in one sentence.
+fn slices_line(slices: &[SliceState]) -> String {
+    let all = slices.len() as u64;
+    let served = slices.iter().filter(|s| **s == SliceState::Served).count() as u64;
+    if all == 0 {
+        "No slices yet: the whole wip is in the fridge.".to_string()
+    } else if served == 0 {
+        format!("{} planned, none served yet.", count(all, "slice"))
+    } else if served == all && all == 1 {
+        "Its one slice is served.".to_string()
+    } else if served == all {
+        "Every slice is served.".to_string()
+    } else {
+        format!("{served} of {all} slices served.")
+    }
+}
+
+/// The address of screen `p` of the rotary at `base` (an address as it goes in an `href`, with
+/// or without a query). The first screen is `base` itself.
+fn screen(base: &str, p: usize) -> String {
+    if p <= 1 {
+        base.to_string()
+    } else if base.contains('?') {
+        format!("{base}&amp;page={p}")
+    } else {
+        format!("{base}?page={p}")
+    }
+}
+
+/// A rotary's arrows, like the turning cake display at a diner: one on to the next screen when
+/// there is `more`, one back when this is not the first. Always more, never how many. `what`
+/// names what turns (`cakes by empathic`): each arrow is a round button with an arrow drawn on it
+/// and its whole name for a screen reader (`More cakes by empathic`). Nothing at all when there is
+/// one screen.
+pub(crate) fn rotary(base: &str, page_no: usize, more: bool, what: &str) -> String {
+    if page_no <= 1 && !more {
+        return String::new();
+    }
+    let what = esc(what);
+    let mut s = format!("<nav class=\"rotary\" aria-label=\"More {what}\">");
+    if page_no > 1 {
+        s += &format!(
+            "<a class=\"arrow\" href=\"{}\">{}<span class=\"vh\">Earlier {what}</span></a>",
+            screen(base, page_no - 1),
+            art::arrow_svg(false)
+        );
+    }
+    if more {
+        s += &format!(
+            "<a class=\"arrow next\" href=\"{}\"><span class=\"vh\">More {what}</span>{}</a>",
+            screen(base, page_no + 1),
+            art::arrow_svg(true)
+        );
+    }
+    s + "</nav>"
+}
+
+/// The cake of the day in words, for a screen reader: it matches the drawing.
+fn day_look() -> String {
+    format!(
+        "The cake of the day is a five-tier cake on a stand, wearing a crown, with {}, and sparkles all around.",
+        art::ODDITIES
+    )
+}
+
+/// The cake of the day: the first thing that needs him, drawn at its grandest (five tiers, a
+/// crown, odd toppings, sparkles) under a loud name, as big as the screen allows, with almost no
+/// other words to see: the cake's name and a few words. The whole of it is one link to the screen
+/// that says everything, and that link's name for a screen reader is the full sentence, with the
+/// drawing told in words. With nothing that needs him, a cake and three words, and no link.
+fn day_html(need: Option<&Need>) -> String {
+    let mut s = String::from(
+        "<section class=\"day\" aria-labelledby=\"day\"><h2 id=\"day\" class=\"vh\">Cake of the day</h2>",
+    );
+    s += &match need {
+        Some(n) => format!(
+            "<a class=\"feature\" href=\"/attention\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. {} {} Open what needs you.</span></span></a>",
+            art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
+            esc(&art::loud_name(&n.repo)),
+            esc(&n.name),
+            esc(&n.short),
+            esc(&n.what),
+            esc(&day_look())
+        ),
+        None => format!(
+            "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-short\">Nothing needs you.</span><span class=\"vh\"> {}</span></span></div>",
+            art::cake_svg(&[], &Look::epic("cake shop"), "cake-art epic"),
+            esc(&art::loud_name("cake shop")),
+            esc(&day_look())
+        ),
+    };
+    s + "</section>"
 }
 
 fn age(secs: u64) -> String {
@@ -176,7 +546,7 @@ impl Ui {
             None => "no GitHub snapshot (cake fetch writes it)".into(),
         };
         format!(
-            "<p class=\"muted\">wip <code>{}</code> · {}</p>",
+            "wip <code>{}</code> · {}",
             esc(sha.get(..12).unwrap_or("?")),
             esc(&snap)
         )
@@ -244,6 +614,19 @@ impl Ui {
         Pins::load(&w.dir.join("cake.pins").to_string_lossy())
     }
 
+    /// The open PR already recorded for `id`, read from the GitHub snapshot (never a live call):
+    /// its number and `html_url`, matched by the slice's own branch name. `None` when there is no
+    /// snapshot, or no open PR on that branch in it.
+    fn open_pr(&self, w: &Wip, cut: &Cut, id: &str) -> Option<(u64, String)> {
+        let (pulls, _) = self.snapshot(w)?;
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(pulls).ok()?).ok()?;
+        let head = cake_gh::head_of(cut, id);
+        v.as_array()?
+            .iter()
+            .find(|p| p["head"]["ref"].as_str() == Some(head.as_str()) && p["state"].as_str() == Some("open"))
+            .map(|p| (p["number"].as_u64().unwrap_or(0), p["html_url"].as_str().unwrap_or("").to_string()))
+    }
+
     /// A page built from the verbs (seconds): kept until something it is made from changes (the
     /// wip commit, the plan, lock, pins or GitHub snapshot). The snapshot's age is not cached.
     fn cached(
@@ -283,20 +666,32 @@ impl Ui {
         Ok(Some(html.replace(PROVENANCE, &self.provenance(w))))
     }
 
-    fn route(&self, path: &str) -> Result<Option<String>> {
+    /// The page at `path`, with `query` (`baker=`, `page=`); `None` is a 404. A `page` that is not
+    /// a number from 1 up is a 404 on every route.
+    fn route(&self, path: &str, query: &str) -> Result<Option<String>> {
         let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+        let Some(page_no) = page_no(query) else {
+            return Ok(None);
+        };
         Ok(match parts.as_slice() {
-            [""] => Some(self.index()),
+            [""] => self.window(query, page_no),
+            ["attention"] => self.attention(page_no),
+            ["how"] => Some(self.how()),
+            ["bakers"] => self.bakers_page(page_no),
+            ["c", owner, name] => self.repo_page(owner, name),
             ["t", n] => {
                 let i = self.idx(n)?;
-                self.cached(i, "", || Ok(Some(self.target(i)?)))?
+                self.cached(i, &format!("p{page_no}"), || self.target(i, page_no))?
             }
-            ["t", n, "s", id] => {
+            // a slice id may hold slashes (`pr/02-goldens-core`, as every plan served to GitHub has):
+            // everything after `s/` is the id. Matching one segment only made each such link a 404.
+            ["t", n, "s", id @ ..] if !id.is_empty() => {
                 let i = self.idx(n)?;
-                self.cached(i, &format!("s/{id}"), || self.slice(i, id))?
+                let id = id.join("/");
+                self.cached(i, &format!("s/{id}"), || self.slice(i, &id))?
             }
-            ["t", n, "fridge"] => Some(self.fridge(self.idx(n)?)?),
-            ["t", n, "pins"] => Some(self.pins_page(self.idx(n)?)?),
+            ["t", n, "fridge"] => self.fridge(self.idx(n)?, page_no)?,
+            ["t", n, "pins"] => self.pins_page(self.idx(n)?, page_no)?,
             _ => None,
         })
     }
@@ -307,90 +702,615 @@ impl Ui {
         Ok(i)
     }
 
-    fn index(&self) -> String {
-        let mut b = String::new();
-        for (i, w) in self.targets.wips.iter().enumerate() {
-            b += &format!(
-                "<div class=\"card\"><a href=\"/t/{i}\">{}</a> <span class=\"muted\">{}</span></div>",
-                esc(&w.repo),
-                esc(&w.branch)
+    /// The owners of the configured targets (e.g. `bdelanghe`, `empathic`), each repo's `owner`
+    /// before the `/`, deduplicated: the shop window shows every repo of each one with the wip
+    /// branch, not only the targets already set up.
+    fn shop_owners(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .targets
+            .wips
+            .iter()
+            .filter_map(|w| w.repo.split('/').next().map(str::to_string))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// `<shop_dir>/shop-<owner>.json`: exactly what `cake shop --owner <owner> --out
+    /// shop-<owner>.json` writes, never read over the network here. `Err` in words, covering a
+    /// missing `shop_dir`, a missing or unreadable file (no run has written one yet — the same
+    /// shape as `self.snapshot` for a target's GitHub snapshot) and a malformed one.
+    ///
+    /// With the rows comes the snapshot's `observed` day (`None` for a file an older `cake shop`
+    /// wrote, which did not record one) and the `branch` the snapshot looked for in every repo.
+    #[allow(clippy::type_complexity)]
+    fn shop_rows(&self, owner: &str) -> Result<(Vec<Value>, Option<String>, Option<String>), String> {
+        let dir = self
+            .shop_dir
+            .as_ref()
+            .ok_or_else(|| "no GitHub shop snapshot (cake shop --out writes one)".to_string())?;
+        let path = dir.join(format!("shop-{owner}.json"));
+        let text = std::fs::read_to_string(&path)
+            .map_err(|_| "no GitHub shop snapshot (cake shop --out writes one)".to_string())?;
+        let v: Value = serde_json::from_str(&text).map_err(|e| format!("{path:?}: {e}"))?;
+        let rows = v["repos"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| format!("{path:?}: no repos field"))?;
+        Ok((
+            rows,
+            v["observed_at"].as_str().or(v["observed"].as_str()).map(str::to_string),
+            v["branch"].as_str().map(str::to_string),
+        ))
+    }
+
+    /// The doors on the sign, the one navigation every page carries: a door per baker (an owner
+    /// of a configured target, drawn as a face under a chef's hat beside the name) up to
+    /// [`BAKER_DOORS`], one door to all the bakers when there are more, and how cake works (a
+    /// question mark, named in full for a screen reader). `here` marks the door the page stands
+    /// behind.
+    fn doors(&self, here: Door) -> String {
+        let bakers = self.shop_owners();
+        let mut s = String::from("<nav aria-label=\"Bakers\"><ul class=\"doors\" role=\"list\">");
+        for baker in bakers.iter().take(BAKER_DOORS) {
+            let at = if here == Door::Baker(baker.as_str()) { " aria-current=\"true\"" } else { "" };
+            s += &format!(
+                "<li><a href=\"/?baker={}\"{at}>{}{}</a></li>",
+                ref_path(baker),
+                art::baker_svg(baker),
+                esc(baker)
             );
         }
-        if b.is_empty() {
-            b = "<p class=\"muted\">no targets</p>".into();
+        if bakers.len() > BAKER_DOORS {
+            let beyond = matches!(here, Door::Baker(b) if !bakers.iter().take(BAKER_DOORS).any(|x| x.as_str() == b));
+            let at = if here == Door::Bakers || beyond { " aria-current=\"true\"" } else { "" };
+            s += &format!("<li><a class=\"how\" href=\"/bakers\"{at}><span class=\"vh\">More bakers</span><span aria-hidden=\"true\">…</span></a></li>");
         }
-        page("cake targets", &b)
+        let at = if here == Door::How { " aria-current=\"page\"" } else { "" };
+        s + &format!("<li><a class=\"how\" href=\"/how\"{at}><span aria-hidden=\"true\">?</span><span class=\"vh\">How it works</span></a></li></ul></nav>")
     }
 
-    fn target(&self, i: usize) -> Result<String> {
-        let w = self.wip(i)?;
-        let cut = self.cut(w)?;
-        let pins = self.pins(w)?;
-        let shown = self.verb(w, &["show"]);
-        let mut b = format!(
-            "<p class=\"muted\">{} · {}</p>{PROVENANCE}<p><a href=\"/t/{i}/fridge\">{} fridge</a> · <a href=\"/t/{i}/pins\">pins</a></p>",
-            esc(&w.repo),
-            esc(&w.branch),
-            mark("mark-fridge.png", "snowflake icon")
-        );
-        b += &match &shown {
-            Ok(v) if v["iced"] == true => {
-                format!("<p class=\"ok\">{} iced</p>", mark("mark-iced.png", "check mark icon"))
+    /// A page under the shared layout, with the doors on its sign.
+    fn page(&self, title: &str, h1: &str, here: Door, body: &str) -> String {
+        self.dressed(title, h1, here, body, Dress::default())
+    }
+
+    /// A page under the shared layout, dressed (a quiet heading, confetti).
+    fn dressed(&self, title: &str, h1: &str, here: Door, body: &str, dress: Dress) -> String {
+        shell(title, h1, &self.doors(here), body, dress)
+    }
+
+    /// How many links the sign holds: never more than `BAKER_DOORS + 2`.
+    fn door_count(&self) -> usize {
+        let bakers = self.shop_owners().len();
+        bakers.min(BAKER_DOORS) + usize::from(bakers > BAKER_DOORS) + 1
+    }
+
+    /// How many links of its own kind (cakes, slices, pins, bakers) one screen may list: what
+    /// [`TARGET_BUDGET`] leaves after the sign's doors, the screen's `fixed` links and a rotary's
+    /// two arrows. At least 1: the doors, three fixed links and two arrows are at most 11.
+    fn room(&self, fixed: usize) -> usize {
+        TARGET_BUDGET.saturating_sub(self.door_count() + fixed + 2).max(1)
+    }
+
+    /// The slice states of a configured target's own plan (`plan.toml` beside it): served when
+    /// its GitHub snapshot holds an open pull request for the slice, else planned. `None` when
+    /// the plan cannot be read.
+    fn target_slices(&self, w: &Wip) -> Option<Vec<SliceState>> {
+        let cut = self.cut(w).ok()?;
+        Some(
+            cut.slices
+                .iter()
+                .map(|s| {
+                    if self.open_pr(w, &cut, &s.id).is_some() {
+                        SliceState::Served
+                    } else {
+                        SliceState::Planned
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// The cake for one row of a baker's shop snapshot; `None` for a row with no name. A
+    /// configured target's slices come from its own plan here; any other repository's from the
+    /// snapshot's count of the plan committed on its wip (`plan_slices`, absent from a snapshot an
+    /// older `cake shop` wrote).
+    fn row_cake(&self, owner: &str, r: &Value) -> Option<Cake> {
+        let name = r["repo"].as_str().filter(|n| !n.is_empty())?;
+        let repo = format!("{owner}/{name}");
+        let target = self.targets.wips.iter().position(|w| w.repo == repo);
+        let planned = target.and_then(|i| self.target_slices(&self.targets.wips[i]));
+        let (slices, line) = match (planned, r["plan_slices"].as_u64()) {
+            (Some(s), _) => {
+                let line = slices_line(&s);
+                (s, line)
             }
-            Ok(v) => format!(
-                "<p class=\"bad\">not iced: {}</p>",
-                esc(&v["reasons"].to_string())
+            (None, Some(n)) if n > 0 => (
+                vec![SliceState::Planned; (n as usize).min(art::SCORES_MAX)],
+                format!("{} planned in its own tree.", count(n, "slice")),
             ),
-            Err(e) => format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
+            // no plan committed on the wip: a whole cake, nothing scored
+            _ if r.get("plan_slices").is_some() => (vec![], slices_line(&[])),
+            // an older snapshot says nothing of a plan: a whole cake too, and no guess in the words
+            _ => (vec![], "No cake plan is set up here yet.".to_string()),
         };
-        // stacks: each chain bottom first; a slice that stands on the trunk starts one
-        let parents = cut.parents();
-        let m = cut.slices.len();
-        for (top, _) in cut.slices.iter().enumerate() {
-            if parents.iter().any(|p| *p == Some(top)) {
-                continue; // not a top of a chain
+        let href = match target {
+            Some(i) => format!("/t/{i}"),
+            None => format!("/c/{}/{}", ref_path(owner), ref_path(name)),
+        };
+        Some(Cake {
+            repo,
+            name: name.to_string(),
+            href,
+            slices,
+            line,
+        })
+    }
+
+    /// The cake for configured target `i` when its baker's snapshot does not list it: only what
+    /// the target itself says (its plan), nothing about where its wip stands.
+    fn target_cake(&self, i: usize, w: &Wip) -> Cake {
+        let slices = self.target_slices(w);
+        let line = match &slices {
+            Some(s) => slices_line(s),
+            None => "Its plan cannot be read right now.".to_string(),
+        };
+        Cake {
+            repo: w.repo.clone(),
+            name: w.repo.split_once('/').map_or(w.repo.as_str(), |(_, n)| n).to_string(),
+            href: format!("/t/{i}"),
+            slices: slices.unwrap_or_default(),
+            line,
+        }
+    }
+
+    /// What of one snapshot row needs him, each with its rule: (1) the repository has other wip
+    /// branches where one belongs, (2) its wip is behind its default branch, so nothing can be
+    /// served, (3) pull requests are open but the plan is not committed on the wip. Rules 1 and 3
+    /// read fields only a newer `cake shop` writes; an older snapshot simply raises neither.
+    fn row_needs(c: &Cake, branch: Option<&str>, r: &Value) -> Vec<Need> {
+        let need = |rule: u8, short: &str, what: String| Need {
+            rule,
+            repo: c.repo.clone(),
+            name: c.name.clone(),
+            href: c.href.clone(),
+            slices: c.slices.clone(),
+            short: short.to_string(),
+            what,
+        };
+        let mut v = vec![];
+        let base = r["default_branch"]
+            .as_str()
+            .filter(|d| !d.is_empty())
+            .unwrap_or("its default branch");
+        if r["other_wips"].as_array().is_some_and(|a| !a.is_empty()) || r["other_wips_more"] == true {
+            v.push(need(
+                1,
+                "other wip branches",
+                format!(
+                    "{} has other wip branches where one belongs. Next: fold them into {}.",
+                    c.repo,
+                    branch.unwrap_or("the one wip")
+                ),
+            ));
+        }
+        let behind = r["behind_by"].as_u64().unwrap_or(0);
+        if behind > 0 {
+            v.push(need(
+                2,
+                &format!("behind {base}"),
+                format!(
+                    "The wip of {} is {} behind {base}, so no slice can be served. Next: run cake stand, which moves the wip onto {base}.",
+                    c.repo,
+                    count(behind, "commit")
+                ),
+            ));
+        }
+        let prs = r["prs_ready"].as_u64().unwrap_or(0) + r["prs_draft"].as_u64().unwrap_or(0);
+        // `plan_slices`: null when the wip has no cake/live/pr.toml, 0 when it has one with no slices
+        match r.get("plan_slices") {
+            Some(Value::Null) if prs > 0 => v.push(need(
+                3,
+                "plan not in the repository",
+                format!(
+                    "{} has pull requests open but its plan is not in the repository. Next: commit the plan as cake/live/pr.toml on the wip.",
+                    c.repo
+                ),
+            )),
+            Some(p) if prs > 0 && p.as_u64() == Some(0) => v.push(need(
+                3,
+                "plan has no slices",
+                format!(
+                    "{} has {} open, but the plan on its wip (cake/live/pr.toml) has no slices: the whole wip is in the fridge, so no open pull request is one of its slices. Next: when the fridge's paths are ready to serve, cut them into slices in the plan; until then cake serves nothing here.",
+                    c.repo,
+                    count(prs, "pull request")
+                ),
+            )),
+            _ => {}
+        }
+        v
+    }
+
+    /// Every cake of one baker: one per repository the shop snapshot lists, then one per
+    /// configured target the snapshot does not list (so `/t/N` is reachable whatever the snapshot
+    /// holds). A missing or unreadable snapshot is not an error here: the shelf says so
+    /// (`readable`) and still holds the configured targets.
+    fn shelf(&self, owner: &str) -> Shelf {
+        let prefix = format!("{owner}/");
+        let (rows, observed, branch, readable) = match self.shop_rows(owner) {
+            Ok((rows, observed, branch)) => (rows, observed, branch, true),
+            Err(_) => (vec![], None, None, false),
+        };
+        let mut cakes: Vec<Cake> = vec![];
+        let mut needs: Vec<Need> = vec![];
+        for r in &rows {
+            if let Some(c) = self.row_cake(owner, r) {
+                needs.extend(Self::row_needs(&c, branch.as_deref(), r));
+                cakes.push(c);
             }
-            let chain = cut.chain_of(top);
-            b += "<div class=\"card\"><b>stack</b><ol>";
-            for s in chain {
-                let sl = &cut.slices[s];
-                let pinned = if pins.get(&sl.id).is_some() {
-                    format!(
-                        " <span class=\"ok\">{} pinned</span>",
-                        mark("mark-pinned.png", "lock icon")
-                    )
-                } else {
-                    String::new()
-                };
+        }
+        for (i, w) in self.targets.wips.iter().enumerate() {
+            if w.repo.starts_with(&prefix) && !cakes.iter().any(|c| c.repo == w.repo) {
+                cakes.push(self.target_cake(i, w));
+            }
+        }
+        Shelf {
+            cakes,
+            needs,
+            observed,
+            readable,
+        }
+    }
+
+    /// Everything that needs him, most urgent first, from the same data as the window. Within a
+    /// rule, in the order of the bakers and of each baker's shelf.
+    fn needs(&self) -> Vec<Need> {
+        let mut found: Vec<Need> = vec![];
+        for owner in self.shop_owners() {
+            found.extend(self.shelf(&owner).needs);
+        }
+        found.sort_by_key(|n| n.rule);
+        found
+    }
+
+    /// `/`, `/?baker=<owner>` and `&page=<n>`: one screen of the shop window. Attention first: the
+    /// cake of the day (the first thing that needs him, whoever baked it), then at most
+    /// [`WINDOW`] of the baker's cakes, each drawn and each one link to its own screen, in a
+    /// rotary. `None` (a 404) for an unknown baker or a screen past the end.
+    fn window(&self, query: &str, page_no: usize) -> Option<String> {
+        let bakers = self.shop_owners();
+        let owner = match query_value(query, "baker") {
+            Some(v) => Some(bakers.iter().find(|b| b.as_str() == v || ref_path(b.as_str()) == v)?.clone()),
+            None => bakers.first().cloned(),
+        };
+        let needs = self.needs();
+        let day = day_html(needs.first());
+        let Some(owner) = owner else {
+            if page_no > 1 {
+                return None;
+            }
+            return Some(self.dressed(
+                "cake shop",
+                "Cakes",
+                Door::Nowhere,
+                &format!("<div class=\"window\">{day}<p>No target is configured yet, so there is no baker to show.</p></div>"),
+                Dress { quiet: true, party: false },
+            ));
+        };
+        let shelf = self.shelf(&owner);
+        // the cake of the day is not on the shelf too: each repository shows once
+        let day_repo = needs.first().map(|n| n.repo.as_str());
+        let cakes: Vec<&Cake> = shelf.cakes.iter().filter(|c| Some(c.repo.as_str()) != day_repo).collect();
+        let start = (page_no - 1).saturating_mul(WINDOW);
+        if page_no > 1 && start >= cakes.len() {
+            return None;
+        }
+        let who = esc(&owner);
+        let mut b = format!("<div class=\"window\">{day}");
+        if shelf.cakes.is_empty() {
+            b += &format!("<p>No repository of {who} has your wip branch yet.</p>");
+        } else if !cakes.is_empty() {
+            b += "<ul class=\"shelf\" role=\"list\">";
+            for c in cakes.iter().skip(start).take(WINDOW) {
                 b += &format!(
-                    "<li><a href=\"/t/{i}/s/{}\">{}/{m} {}</a>{pinned}</li>",
-                    esc(&sl.id),
-                    s + 1,
-                    esc(sl.outcome.as_deref().unwrap_or(&sl.title))
+                    "<li><a class=\"cake\" href=\"{}\">{}<span class=\"cake-name\">{}</span><span class=\"vh\">: {}</span></a></li>",
+                    c.href,
+                    art::cake_svg(&c.slices, &Look::of(&c.repo), "cake-art"),
+                    esc(&c.name),
+                    esc(&c.line)
                 );
             }
-            b += "</ol></div>";
+            b += "</ul>";
         }
-        // drift summary
-        match self.served(w) {
-            Ok((v, true)) => {
-                let d = v["differences"].as_array().cloned().unwrap_or_default();
-                if d.is_empty() {
-                    b += "<p class=\"ok\">no drift from the GitHub snapshot</p>";
-                } else {
-                    b += &format!(
-                        "<p class=\"bad\">{} difference(s) from the GitHub snapshot</p><pre>{}</pre>",
-                        d.len(),
-                        esc(&serde_json::to_string_pretty(&d)?)
-                    );
-                }
+        // the foot: the rotary's arrows at its two ends, and between them the day the shelf was
+        // read (only the day to see; the sentence around it is for a screen reader)
+        b += "<div class=\"foot\">";
+        b += &rotary(
+            &format!("/?baker={}", ref_path(&owner)),
+            page_no,
+            start.saturating_add(WINDOW) < cakes.len(),
+            &format!("cakes by {owner}"),
+        );
+        b += &match (&shelf.observed, shelf.readable) {
+            // an instant (a newer snapshot's `observed_at`) is shown as the viewer's own local day,
+            // by a line of script; the UTC day stays as the words without it
+            (Some(day), _) if day.contains('T') => format!(
+                "<p class=\"muted small read\"><span class=\"vh\">Read from GitHub on </span><time datetime=\"{}\" data-local>{}</time><span class=\"vh\">.</span></p>{LOCAL_DAY_SCRIPT}",
+                esc(day),
+                esc(&day_words(day))
+            ),
+            (Some(day), _) => format!(
+                "<p class=\"muted small read\"><span class=\"vh\">Read from GitHub on </span><time datetime=\"{}\">{}</time><span class=\"vh\">.</span></p>",
+                esc(day),
+                esc(&day_words(day))
+            ),
+            (None, true) => {
+                "<p class=\"muted small read\"><span class=\"vh\">Read from GitHub on a day its snapshot does not record.</span></p>".to_string()
             }
-            Ok((_, false)) => b += "<p class=\"muted\">no GitHub snapshot: drift unknown</p>",
-            Err(e) => b += &format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
-        }
-        Ok(page(&format!("{} {}", w.repo, w.branch), &b))
+            (None, false) => format!(
+                "<p class=\"muted small read\"><span class=\"vh\">No reading of {who} from GitHub yet: these are the cakes set up here.</span><span aria-hidden=\"true\">not read yet</span></p>"
+            ),
+        };
+        b += "</div></div>";
+        Some(self.dressed(
+            &format!("cake shop: cakes by {owner}"),
+            &format!("Cakes by {owner}"),
+            Door::Baker(&owner),
+            &b,
+            Dress { quiet: true, party: true },
+        ))
     }
 
+    /// `/attention` and `/attention?page=<n>`: one thing that needs him per screen, with every
+    /// word of it to see (the first screen's cake of the day shows only a name and a few words,
+    /// and links here), its one action, and a rotary to the rest. `None` (a 404) past the end.
+    fn attention(&self, page_no: usize) -> Option<String> {
+        let needs = self.needs();
+        if page_no > 1 && page_no > needs.len() {
+            return None;
+        }
+        let b = match needs.get(page_no - 1) {
+            None => day_html(None),
+            Some(n) => format!(
+                "<section class=\"day\"><div class=\"feature told\">{}<div><p class=\"day-name\">{}</p><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
+                art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
+                esc(&n.name),
+                esc(&n.what),
+                n.href,
+                esc(&n.name),
+                rotary("/attention", page_no, page_no < needs.len(), "that needs you")
+            ),
+        };
+        let dress = Dress { quiet: false, party: !needs.is_empty() };
+        Some(self.dressed("cake shop: what needs you", "What needs you", Door::Nowhere, &b, dress))
+    }
+
+    /// `/bakers` and `/bakers?page=<n>`: every baker, as many a screen as the budget leaves, in a
+    /// rotary. The sign links here only when it has more bakers than doors. `None` (a 404) past
+    /// the end.
+    fn bakers_page(&self, page_no: usize) -> Option<String> {
+        let bakers = self.shop_owners();
+        let per = self.room(0);
+        let start = (page_no - 1).saturating_mul(per);
+        if page_no > 1 && start >= bakers.len() {
+            return None;
+        }
+        let mut b = String::new();
+        if bakers.is_empty() {
+            b += "<p>No target is configured yet, so there is no baker to show.</p>";
+        } else {
+            b += "<ul class=\"doors\" role=\"list\">";
+            for baker in bakers.iter().skip(start).take(per) {
+                b += &format!(
+                    "<li><a href=\"/?baker={}\">Cakes by {}</a></li>",
+                    ref_path(baker),
+                    esc(baker)
+                );
+            }
+            b += "</ul>";
+        }
+        b += &rotary("/bakers", page_no, start.saturating_add(per) < bakers.len(), "bakers");
+        Some(self.page("cake shop: bakers", "Bakers", Door::Bakers, &b))
+    }
+
+    /// `/how`: how cake works in five steps plus the handoff to Changeling. No prices, carts or
+    /// sales anywhere: this is a window to look through, not a storefront to buy from.
+    fn how(&self) -> String {
+        let mut b = String::from("<ol>");
+        b += "<li>wip: one commit holds everything in flight, on a branch named wip/&lt;you&gt;.</li>";
+        b += "<li>plan: slices carve that one commit by intent, each named for what it changes.</li>";
+        b += "<li>ice: every hunk gets a home; a plan that leaves one out is not iced.</li>";
+        b += "<li>bake: each slice builds on its own, so a broken slice never ships with the rest.</li>";
+        b += "<li>serve: pull requests open on GitHub, one per slice.</li>";
+        b += "<li>review and land: follow a served slice into <a href=\"https://changeling.tail556f5b.ts.net\">Changeling</a>. cake does not grow its own review screen.</li>";
+        b += "</ol>";
+        self.page("cake shop: how cake works", "How cake works", Door::How, &b)
+    }
+
+    /// `/c/<owner>/<name>`: the screen of a cake that is not a configured target, so a
+    /// repository in the window is rendered here like any other cake instead of being a link out.
+    /// Everything on it is read from the baker's shop snapshot: the cake drawn, where its slices
+    /// and its wip stand, your pull requests there, what of it needs you, and one link to the
+    /// wip's diff in Changeling. `None` (a 404) for a baker or a repository the snapshot does
+    /// not hold.
+    fn repo_page(&self, owner: &str, name: &str) -> Option<String> {
+        if !self.shop_owners().iter().any(|o| o.as_str() == owner) {
+            return None;
+        }
+        let (rows, _, branch) = self.shop_rows(owner).ok()?;
+        let r = rows.iter().find(|r| r["repo"].as_str() == Some(name))?;
+        let c = self.row_cake(owner, r)?;
+        let base = r["default_branch"].as_str().filter(|d| !d.is_empty());
+        let base_name = base.unwrap_or("its default branch");
+        let (ahead, behind) = (r["ahead_by"].as_u64().unwrap_or(0), r["behind_by"].as_u64().unwrap_or(0));
+        let (ready, draft) = (r["prs_ready"].as_u64().unwrap_or(0), r["prs_draft"].as_u64().unwrap_or(0));
+        let mut b = format!(
+            "<div class=\"stand\">{}<div>",
+            art::cake_svg(&c.slices, &Look::of(&c.repo), "cake-art big")
+        );
+        for n in Self::row_needs(&c, branch.as_deref(), r) {
+            b += &format!("<p><strong>{}</strong></p>", esc(&n.what));
+        }
+        if let Some(d) = r["description"].as_str().filter(|d| !d.is_empty()) {
+            b += &format!("<p>{}</p>", esc(d));
+        }
+        b += &format!("<p>{}</p>", esc(&c.line));
+        let stands = match (ahead, behind) {
+            (0, 0) => format!("The wip is level with {base_name}."),
+            (a, 0) => format!("The wip is {} ahead of {base_name}.", count(a, "commit")),
+            (0, n) => format!("The wip is {} behind {base_name}.", count(n, "commit")),
+            (a, n) => format!(
+                "The wip is {} ahead of {base_name} and {} behind it.",
+                count(a, "commit"),
+                count(n, "commit")
+            ),
+        };
+        b += &format!("<p>{}</p>", esc(&stands));
+        b += &match (ready, draft) {
+            (0, 0) => "<p>No pull request of yours is open here.</p>".to_string(),
+            _ => format!(
+                "<p>{} ready for review, {draft} still in draft.</p>",
+                count(ready, "open pull request")
+            ),
+        };
+        let wips: Vec<&str> = r["other_wips"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !wips.is_empty() {
+            let more = if r["other_wips_more"] == true { ", and more" } else { "" };
+            b += &format!("<p>Other wip branches: {}{more}.</p>", esc(&wips.join(", ")));
+        }
+        b += "</div></div>";
+        if let Some(branch) = branch.as_deref() {
+            b += &format!("<p class=\"acts\">{}</p>", changeling_diff(&c.repo, base, branch));
+        }
+        Some(self.page(
+            &format!("cake shop: {}", c.repo),
+            &format!("The {} cake", c.repo),
+            Door::Baker(owner),
+            &b,
+        ))
+    }
+
+    /// `/t/N` and `/t/N?page=<n>`: one configured cake's own screen. Whether it is iced, the cake
+    /// drawn with every slice a wedge, then the slices of this screen: each a drawn slice and one
+    /// link to that slice, named by what it does and where it stands. As many slices a screen as
+    /// the budget leaves ([`Ui::room`]), in a rotary. Then drift in one sentence and one link each
+    /// to the wip's diff, the fridge and the pins. `None` (a 404) past the end. No command's
+    /// output is ever printed here: a verb that fails is one plain sentence.
+    fn target(&self, i: usize, page_no: usize) -> Result<Option<String>> {
+        let w = self.wip(i)?;
+        let (owner, name) = w.repo.split_once('/').unwrap_or(("", w.repo.as_str()));
+        let look = Look::of(&w.repo);
+        // a cake whose plan is not there yet (a target set up before its directory) still has its
+        // screen, so the window's link to it is never a dead one: the cake, and one plain sentence
+        let cut = match self.cut(w) {
+            Ok(cut) => cut,
+            Err(e) if page_no == 1 => {
+                return Ok(Some(self.page(
+                    &format!("{} {}", w.repo, w.branch),
+                    &format!("The {} cake", w.repo),
+                    Door::Baker(owner),
+                    &format!(
+                        "<div class=\"stand\">{}<div>{}</div></div>",
+                        art::cake_svg(&[], &look, "cake-art big"),
+                        plain_error("The plan", &e)
+                    ),
+                )));
+            }
+            Err(_) => return Ok(None),
+        };
+        let pins = self.pins(w)?;
+        let per = self.room(3);
+        let start = (page_no - 1).saturating_mul(per);
+        if page_no > 1 && start >= cut.slices.len() {
+            return Ok(None);
+        }
+        // iced is small print at the foot; not iced, or unreadable, is said first and in full
+        let (mut b, iced) = match self.verb(w, &["show"]) {
+            Ok(v) if v["iced"] == true => (
+                String::new(),
+                format!(
+                    "<span class=\"ok\">{} Iced<span class=\"vh\">: every hunk has a home.</span></span> · ",
+                    mark("mark-iced.png", "check mark icon")
+                ),
+            ),
+            Ok(_) => (
+                "<p><strong>This cake is not iced: a hunk of the wip has no home in the plan. Next: run cake show, which names it.</strong></p>".to_string(),
+                String::new(),
+            ),
+            Err(e) => (plain_error("The slices", &e), String::new()),
+        };
+        let prs: Vec<Option<(u64, String)>> = cut.slices.iter().map(|s| self.open_pr(w, &cut, &s.id)).collect();
+        let states: Vec<SliceState> = prs
+            .iter()
+            .map(|pr| if pr.is_some() { SliceState::Served } else { SliceState::Planned })
+            .collect();
+        b += &format!(
+            "<div class=\"stand\">{}",
+            art::cake_svg(&states, &look, "cake-art big")
+        );
+        if cut.slices.is_empty() {
+            b += "<p>No slices yet: the whole wip is in the fridge.</p>";
+        } else {
+            b += "<ul class=\"slices\" role=\"list\">";
+            for (n, sl) in cut.slices.iter().enumerate().skip(start).take(per) {
+                let mut stands = match &prs[n] {
+                    Some((number, _)) => format!("served as pull request {number}"),
+                    None => "planned".to_string(),
+                };
+                if pins.get(&sl.id).is_some() {
+                    stands += ", pinned";
+                }
+                b += &format!(
+                    "<li><a class=\"slice\" href=\"/t/{i}/s/{}\">{}<span class=\"slice-name\">{}</span><span class=\"vh\">: {}</span></a></li>",
+                    esc(&sl.id),
+                    art::slice_svg(states[n], &look),
+                    esc(sl.outcome.as_deref().unwrap_or(&sl.title)),
+                    esc(&stands)
+                );
+            }
+            b += "</ul>";
+        }
+        b += "</div>";
+        b += &rotary(
+            &format!("/t/{i}"),
+            page_no,
+            start.saturating_add(per) < cut.slices.len(),
+            &format!("slices of {name}"),
+        );
+        // drift in one sentence, never the raw JSON: each slice's own screen has its differences
+        b += &match self.served(w) {
+            Ok((v, true)) => match v["differences"].as_array().map_or(0, Vec::len) {
+                0 => "<p class=\"vh\">No drift from the GitHub snapshot.</p>".to_string(),
+                1 => "<p><strong>1 difference from the GitHub snapshot; the slice's own screen says what.</strong></p>".to_string(),
+                d => format!("<p><strong>{d} differences from the GitHub snapshot; each slice's own screen says what.</strong></p>"),
+            },
+            Ok((_, false)) => "<p class=\"vh\">No GitHub snapshot, so drift is unknown.</p>".to_string(),
+            Err(e) => plain_error("The differences from GitHub", &e),
+        };
+        b += &format!(
+            "<p class=\"acts\">{} <a href=\"/t/{i}/fridge\"><span class=\"vh\">The {} </span>fridge</a> <a href=\"/t/{i}/pins\">Pinned<span class=\"vh\"> on {}</span></a></p><p class=\"muted small facts\">{iced}{PROVENANCE}</p>",
+            changeling_diff(&w.repo, cut.meta.trunk.as_deref(), &w.branch),
+            esc(name),
+            esc(name)
+        );
+        Ok(Some(self.page(
+            &format!("{} {}", w.repo, w.branch),
+            &format!("The {} cake", w.repo),
+            Door::Baker(owner),
+            &b,
+        )))
+    }
+
+    /// `/t/N/s/ID`: one slice. Where it stands, its hunks, the pull request text as `serve pr`
+    /// would send it, and its differences from GitHub in full. This is the one page that is a
+    /// document, not a screen: a pull request's text is as long as it is, so the page scrolls.
     fn slice(&self, i: usize, id: &str) -> Result<Option<String>> {
         let w = self.wip(i)?;
         let cut = self.cut(w)?;
@@ -399,15 +1319,23 @@ impl Ui {
         };
         let sl = &cut.slices[pos];
         let pins = self.pins(w)?;
+        let (owner, name) = w.repo.split_once('/').unwrap_or(("", w.repo.as_str()));
+        let mut stands = match self.open_pr(w, &cut, id) {
+            Some((number, url)) => format!(
+                "Served as <a href=\"{}\">pull request {number} on GitHub</a>",
+                esc(&url)
+            ),
+            None => "Planned, not served".to_string(),
+        };
+        if pins.get(id).is_some() {
+            stands += ", pinned";
+        }
         let mut b = format!(
-            "<p class=\"muted\"><a href=\"/t/{i}\">{}</a> · slice {}/{} · {}</p>",
-            esc(&w.branch),
-            pos + 1,
-            cut.slices.len(),
-            if pins.get(id).is_some() { "pinned" } else { "planning" }
-        ) + PROVENANCE;
+            "<p>{stands}. <a href=\"/t/{i}\">Back to the {} cake</a></p><p class=\"muted small\">{PROVENANCE}</p>",
+            esc(name)
+        );
         // hunks
-        b += "<h2>hunks</h2>";
+        b += "<h2>Hunks</h2>";
         match self.verb(w, &["show"]) {
             Ok(v) => {
                 let owner = v["owners"]
@@ -429,7 +1357,7 @@ impl Ui {
                 }
                 b += "</div>";
             }
-            Err(e) => b += &format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
+            Err(e) => b += &plain_error("This slice's hunks", &e),
         }
         // derived body and drift
         match self.served(w) {
@@ -439,7 +1367,7 @@ impl Ui {
                     .into_iter()
                     .flatten()
                     .find(|x| x["slice"] == id);
-                b += "<h2>derived PR</h2>";
+                b += "<h2>Pull request text</h2>";
                 if let Some(x) = want {
                     b += &format!(
                         "<p><b>{}</b></p><pre>{}</pre>",
@@ -447,9 +1375,9 @@ impl Ui {
                         esc(x["body"].as_str().unwrap_or(""))
                     );
                 }
-                b += "<h2>drift</h2>";
+                b += "<h2>Differences from GitHub</h2>";
                 if !snap {
-                    b += "<p class=\"muted\">no GitHub snapshot: drift unknown</p>";
+                    b += "<p class=\"muted\">No GitHub snapshot, so drift is unknown.</p>";
                 } else {
                     let d: Vec<&Value> = v["differences"]
                         .as_array()
@@ -458,57 +1386,111 @@ impl Ui {
                         .filter(|d| d["slice"] == id)
                         .collect();
                     if d.is_empty() {
-                        b += "<p class=\"ok\">matches the GitHub snapshot</p>";
+                        b += "<p class=\"ok\">Matches the GitHub snapshot.</p>";
                     } else {
                         for x in d {
-                            b += &format!(
-                                "<pre>{}</pre>",
-                                esc(&serde_json::to_string_pretty(x)?)
-                            );
+                            b += &diff_detail(x);
                         }
                     }
                 }
             }
-            Err(e) => b += &format!("<p class=\"bad\">{}</p>", esc(&format!("{e:#}"))),
+            Err(e) => b += &plain_error("This slice's pull request text", &e),
         }
-        Ok(Some(page(&format!("{id}: {}", sl.title), &b)))
+        Ok(Some(self.page(
+            &format!("{id}: {}", sl.title),
+            &sl.title,
+            Door::Baker(owner),
+            &b,
+        )))
     }
 
-    fn fridge(&self, i: usize) -> Result<String> {
+    /// `/t/N/fridge` and `/t/N/fridge?page=<n>`: what the plan holds back on purpose, and why,
+    /// [`FRIDGE`] selectors a screen, in a rotary. `None` (a 404) past the end.
+    fn fridge(&self, i: usize, page_no: usize) -> Result<Option<String>> {
         let w = self.wip(i)?;
         let cut = self.cut(w)?;
+        let start = (page_no - 1).saturating_mul(FRIDGE);
+        if page_no > 1 && start >= cut.fridge.take.len() {
+            return Ok(None);
+        }
+        let (owner, name) = w.repo.split_once('/').unwrap_or(("", w.repo.as_str()));
         let mut b = format!(
-            "<p>why: {}</p>",
-            esc(cut.fridge.why.as_deref().unwrap_or("(none given)"))
+            "<p>{} Hunks held back on purpose, nothing lost. Why: {}</p>",
+            mark("mark-fridge.png", "snowflake icon"),
+            esc(cut.fridge.why.as_deref().unwrap_or("no reason given"))
         );
         b += "<div class=\"card\">";
-        for t in &cut.fridge.take {
+        for t in cut.fridge.take.iter().skip(start).take(FRIDGE) {
             b += &format!("<div><code>{}</code></div>", esc(t));
         }
         b += "</div>";
+        b += &rotary(
+            &format!("/t/{i}/fridge"),
+            page_no,
+            start.saturating_add(FRIDGE) < cut.fridge.take.len(),
+            &format!("of the {name} fridge"),
+        );
         if let Some(s) = &cut.fridge.since {
-            b += &format!("<p class=\"muted\">since {}</p>", esc(s));
+            b += &format!("<p class=\"muted\">Since {}.</p>", esc(s));
         }
-        Ok(page(&format!("fridge: {}", w.branch), &b))
+        b += &format!(
+            "<p class=\"acts\"><a href=\"/t/{i}\">Back to the {} cake</a></p>",
+            esc(name)
+        );
+        Ok(Some(self.page(
+            &format!("fridge: {}", w.repo),
+            &format!("The {} fridge", w.repo),
+            Door::Baker(owner),
+            &b,
+        )))
     }
 
-    fn pins_page(&self, i: usize) -> Result<String> {
+    /// `/t/N/pins` and `/t/N/pins?page=<n>`: the slices whose tree and body are locked in, each a
+    /// link to its slice, as many a screen as the budget leaves, in a rotary. `None` (a 404) past
+    /// the end.
+    fn pins_page(&self, i: usize, page_no: usize) -> Result<Option<String>> {
         let w = self.wip(i)?;
         let pins = self.pins(w)?;
-        let mut b = String::new();
-        for p in &pins.pins {
+        // a pin is three lines (the slice, then the first twelve characters of its tree and of its
+        // body's hash, as the provenance line shortens a commit): three fit a screen
+        let per = self.room(1).min(PINS);
+        let start = (page_no - 1).saturating_mul(per);
+        if page_no > 1 && start >= pins.pins.len() {
+            return Ok(None);
+        }
+        let (owner, name) = w.repo.split_once('/').unwrap_or(("", w.repo.as_str()));
+        let mut b = format!(
+            "<p>{} Slices whose tree and body are locked in and will not move.</p>",
+            mark("mark-pinned.png", "lock icon")
+        );
+        if pins.pins.is_empty() {
+            b += "<p class=\"muted\">Nothing is pinned.</p>";
+        }
+        for p in pins.pins.iter().skip(start).take(per) {
             b += &format!(
                 "<div class=\"card\"><a href=\"/t/{i}/s/{}\">{}</a><br><span class=\"muted\">tree <code>{}</code><br>body sha256 <code>{}</code></span></div>",
                 esc(&p.slice),
                 esc(&p.slice),
-                esc(&p.tree),
-                esc(&p.body_sha256)
+                esc(p.tree.get(..12).unwrap_or(p.tree.as_str())),
+                esc(p.body_sha256.get(..12).unwrap_or(p.body_sha256.as_str()))
             );
         }
-        if b.is_empty() {
-            b = "<p class=\"muted\">nothing is pinned</p>".into();
-        }
-        Ok(page(&format!("pins: {}", w.branch), &b))
+        b += &rotary(
+            &format!("/t/{i}/pins"),
+            page_no,
+            start.saturating_add(per) < pins.pins.len(),
+            &format!("pins on {name}"),
+        );
+        b += &format!(
+            "<p class=\"acts\"><a href=\"/t/{i}\">Back to the {} cake</a></p>",
+            esc(name)
+        );
+        Ok(Some(self.page(
+            &format!("pins: {}", w.repo),
+            &format!("Pinned on {}", w.repo),
+            Door::Baker(owner),
+            &b,
+        )))
     }
 
     /// The request line and the Host header, read within MAX_REQUEST_BYTES; `Err(status)` for a
@@ -545,7 +1527,7 @@ impl Ui {
 
     fn handle(&self, mut s: TcpStream) -> Result<()> {
         let refuse = |s: &mut TcpStream, status: &str| -> Result<()> {
-            let body = page(status, "<p>refused</p>");
+            let body = bare(status, status, "<p>Refused.</p>");
             write!(
                 s,
                 "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -560,35 +1542,57 @@ impl Ui {
         };
         let mut it = line.split_whitespace();
         let (method, target) = (it.next().unwrap_or(""), it.next().unwrap_or("/"));
-        let path = target.split(['?', '#']).next().unwrap_or("/");
+        let target = target.split('#').next().unwrap_or("/");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
         // DNS rebinding: a page on another name that resolves to 127.0.0.1 sends its own Host
         if !host_ok(&host, &self.allow_hosts) {
             return refuse(&mut s, "403 Forbidden");
         }
         // the brand images: bytes from the binary, GET and HEAD like everything else here
         if (method == "GET" || method == "HEAD")
-            && let Some(png) = asset(path)
+            && let Some((content_type, bytes)) = asset(path)
         {
             let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
-                png.len()
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
+                bytes.len()
             );
             s.write_all(head.as_bytes())?;
             if method != "HEAD" {
-                s.write_all(png)?;
+                s.write_all(bytes)?;
             }
             drain(&mut s);
             return Ok(());
         }
         let (status, body) = if method != "GET" && method != "HEAD" {
-            ("405 Method Not Allowed", page("405", "<p>read-only: GET only</p>"))
+            (
+                "405 Method Not Allowed",
+                self.page(
+                    "cake shop: read only",
+                    "Read only",
+                    Door::Nowhere,
+                    "<p>The cake shop is for reading: it answers GET only.</p>",
+                ),
+            )
         } else {
-            match self.route(path) {
+            match self.route(path, query) {
                 Ok(Some(b)) => ("200 OK", b),
-                Ok(None) => ("404 Not Found", page("404", "<p>not found</p>")),
+                Ok(None) => (
+                    "404 Not Found",
+                    self.page(
+                        "cake shop: not on the shelf",
+                        "Not on the shelf",
+                        Door::Nowhere,
+                        "<p>There is no such screen in the cake shop. The doors on the sign lead back in.</p>",
+                    ),
+                ),
                 Err(e) => (
                     "500 Internal Server Error",
-                    page("error", &format!("<pre>{}</pre>", esc(&format!("{e:#}")))),
+                    self.page(
+                        "cake shop: cannot be shown",
+                        "Cannot be shown",
+                        Door::Nowhere,
+                        &plain_error("This page", &e),
+                    ),
                 ),
             }
         };
@@ -641,11 +1645,12 @@ impl Ui {
         Ok(())
     }
 
-    pub fn new(cake: String, targets: Targets, allow_hosts: Vec<String>) -> Ui {
+    pub fn new(cake: String, targets: Targets, allow_hosts: Vec<String>, shop_dir: Option<PathBuf>) -> Ui {
         Ui {
             cake,
             targets,
             allow_hosts: allow_hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect(),
+            shop_dir,
             cache: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
         }

@@ -105,6 +105,11 @@ pub const OPERATIONS: &[(&str, &str, &str, &str)] = &[
 /// the property schema, the reply that shows it). Each becomes `[type, null]` and leaves `required`.
 pub const DEVIATIONS: &[(&str, &[&str], &str)] = &[
     (
+        "pull-request-simple",
+        &["properties", "labels", "items", "properties", "description"],
+        "a label made without a description is null (crates/cake-gh/tests/golden/github/cake/pulls-134-label.json)",
+    ),
+    (
         "pull-request-stack",
         &["properties", "base", "properties", "sha"],
         "a closed PR's stack base sha is null (crates/cake-gh/tests/golden/github/cake/pulls-3-stacked.json)",

@@ -3659,7 +3659,11 @@
                 "type": "boolean"
               },
               "description": {
-                "type": "string"
+                "$comment": "nullable: a label made without a description is null (crates/cake-gh/tests/golden/github/cake/pulls-134-label.json)",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "id": {
                 "format": "int64",
@@ -3680,7 +3684,6 @@
               "node_id",
               "url",
               "name",
-              "description",
               "color",
               "default",
               "archived_at",

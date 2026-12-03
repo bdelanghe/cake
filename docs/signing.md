@@ -33,11 +33,93 @@ run. A dry run names any branch that requires signed commits. A send stops befor
 ## Send on Bobby's signature (`cake signed-serve`)
 This is for Bobby, who can't run a shell from an iPad. cake never sends on its own. `cake signed-serve --targets T --state D --as cake-serve`
 reads the chitin inbox of the `cake-serve` seat. chitin admits only verified senders: a Secure Enclave or passkey signature for `bobby`.
-signed-serve acts only on a message from `bobby` whose text is exactly `cake serve <owner/repo> <slice> plan <sha256>`.
-The sha256 is the one that `cake serve pr --only <slice> --dry-run` printed, for a repo listed in the targets file. For that one slice it:
-1. re-runs the dry run with `--expect-plan` (a changed plan stops here);
+signed-serve acts only on a message from a sender the targets file's top-level `senders` lists (default `["bobby"]`) whose text is
+exactly `cake serve <owner/repo> <slice> plan <sha256>`. The sha256 is that one slice's: the plan sha256 of
+`cake serve pr --update --github gh --only <slice> --dry-run`, which differs per slice and from the whole-plan dry run;
+`cake signed-orders --targets T` prints the exact lines. The repo must be listed in the targets file. For that one slice it:
+1. computes that hash again and stops if it differs from the signed one (a changed plan stops here);
 2. bakes the slice's branch from the target's pinned wip and pushes it (`pr/*`, `stack/*` or `cake/*` only; the repo's pre-push hook still applies);
 3. serves it with `--expect-plan`;
-4. replies to bobby with the PR link, acks the message, and records its id, so a message is never acted on twice.
-Any other text, sender or repo is answered (or, from anyone but bobby, only acked) and nothing is sent.
+4. replies to the sender with the PR link, acks the message, and records its id, so a message is never acted on twice.
+Any other text or repo is answered, a sender not in `senders` is only acked, and nothing is sent.
 The fleet only queues the request (`chitin say --as bobby --queue cake-serve "cake serve …"`). His approval on /approve is the "y".
+
+## One signature for a whole plan
+A plan of thirteen slices would need thirteen signatures. One order can cover the plan instead. Its text is exactly
+`cake serve <owner/repo> all <N> slices plan <sha256>`, where `<N>` is the plan's slice count (decimal, at least 1, no leading zero)
+and `<sha256>` is the plan order's hash, defined below. It is not the hash `cake serve pr --dry-run` prints: that one covers only
+the requests, and is one input to this one.
+`cake signed-orders --targets T --plan-order` prints the order line for each target. Above it are `#` lines, which are never an order:
+- one per slice: its branch, the commit origin holds for that branch now (or `none`), the commit it will be pushed as, and whether
+  that creates the branch, leaves it unchanged or force-pushes over what origin has;
+- one saying what the signature can do, what it cannot do and what voids it;
+- one giving the whole-plan request hash.
+Origin is read with `git ls-remote origin` in the target's clone when the lines are printed, not from the clone's remote-tracking
+refs. If origin cannot be read there is a `#` line saying so and no order.
+
+### The plan order's hash
+`<sha256>` is the sha256 of this text, every line ending in one newline (`\n`), fields separated by one space:
+1. the line `cake plan order v1`;
+2. the whole-plan request hash: the `plan sha256` of `cake serve pr --update --github gh --dry-run` with no `--only`;
+3. one line per slice, in plan order: `<slice id> <branch> <old commit> <new commit> <slice request hash>`.
+
+In a slice's line, `<branch>` is the branch `cake bake` names for the slice. `<old commit>` is the full commit id origin holds for
+that branch, or the word `none`. `<new commit>` is the full commit id `cake bake` makes for the slice from the pinned wip.
+`<slice request hash>` is the `plan sha256` of the same dry run with `--only <slice id>`: the hash a per-slice order names.
+No field holds whitespace; a plan with a slice id that does is given no plan order.
+
+For a plan of two slices, neither branch yet on origin, the text is four lines:
+
+    cake plan order v1
+    <whole-plan request hash>
+    pr/1 cake/pr/1 none <commit baked for pr/1> <request hash of pr/1>
+    pr/2 cake/pr/2 none <commit baked for pr/2> <request hash of pr/2>
+
+One function, `plan_order_hash` in `crates/cake/src/signed.rs`, computes it, for `signed-orders --plan-order` and for `signed-serve`.
+Bake is deterministic: author, committer and dates are the wip commit's and nothing is signed, so the same wip, plan and base
+commit give the same commit ids wherever and whenever they are baked. So the hash covers the code that is pushed, not only the
+requests. A plan whose pull requests all already match has no requests, and its request hash is the constant sha256 of `[]`;
+its order's hash is still its own, through the commit lines.
+
+### What a plan-wide signature authorises, and nothing more
+- **Which repository:** the one named in the order, and only if it is in the targets file. Branches go to `origin` of that target's clone.
+- **How many branches, each force-pushed:** exactly `<N>`, one per slice, each named `pr/*`, `stack/*` or `cake/*`. Each is pushed
+  with `--force-with-lease`, to exactly the `<new commit>` in its line. The lease expects exactly the `<old commit>` in its line
+  (no branch, for `none`). So a branch is replaced only when origin still holds the commit the `#` line showed; a branch that
+  moved, appeared or went away after the order was listed is refused, not overwritten.
+- **Pull requests, one per slice.** For each slice it can: create the pull request; change an open one's title, body and base
+  (the base change retargets it); flip it between draft and ready; add or remove its reviewers, assignees and labels, where the
+  plan sets them. These are the requests a per-slice order sends.
+- **What it cannot do:** close or merge a pull request, delete a pull request or a branch, or push a branch outside the three
+  prefixes. The plan's stack requests are in the whole-plan request hash but are not sent, as with per-slice orders.
+- **What voids it.** signed-serve recomputes the whole text before anything is sent and refuses, with both hashes and nothing
+  sent, when the result is not `<sha256>`. That happens when any of these changed since the order was listed:
+  - the wip pin in the targets file, or the commit the plan's base names in the clone (either changes the baked commits);
+  - the plan (a slice added, removed, renamed, reordered, or its title, prose or files changed);
+  - any slice's baked commit;
+  - what origin holds for any slice branch;
+  - GitHub state that changes any request (a pull request opened, closed or edited, or a reviewer, assignee or label changed).
+  A different `<N>` than the plan's slice count is refused too, as is a plan with any slice that cannot be served alone.
+
+### Carrying it out
+The count and the hash are checked once, before anything is sent. Every value the hash covers is kept, and each slice, in plan
+order, is then held to the kept values rather than to ones computed again:
+- its branch is baked again, and unless bake makes the kept branch at the kept commit nothing is pushed;
+- the kept commit id is what is pushed, with the kept old commit as the lease;
+- it is served with `--expect-plan` of its kept request hash, so a request that changed since the check is refused by `serve pr`.
+
+So a change made after the first check, to the plan file, the clone or GitHub, stops the order at the first slice it touches
+instead of being carried out. The first slice that fails stops the rest. The reply names every slice served, with its link; the
+slice that failed, the reason first, and whether its branch had already been pushed; and the slices not sent. A slice can fail
+after its branch was pushed and before its pull request was made: the reply says so, and that branch stays on origin at the
+signed commit. Who may order is unchanged: the `senders` list covers both forms.
+
+A per-slice order and a plan order for the same plan may both be queued. Each message is still answered once. Whichever is carried
+out second is checked against origin and GitHub as they then are. Serving a slice pushes its branch and opens its pull request,
+which changes that slice's line and requests and so both its own hash and the plan order's: the second order no longer matches and
+is refused with both hashes, nothing sent. So a per-slice order carried out first voids a queued plan order for the same plan, and
+the other way round. Only when the first sent nothing (it was refused, or failed before its branch was pushed) is the second
+carried out as signed.
+
+After a plan order stops part way, the same message is not acted on again (its id is recorded) and its hash no longer matches.
+`cake signed-orders --plan-order` prints a new line for the plan as it then stands.

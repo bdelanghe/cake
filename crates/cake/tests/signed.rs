@@ -51,6 +51,17 @@ fn world() -> World {
     git(&work, &["checkout", "-qb", "wip"]);
     std::fs::write(work.join("a.txt"), "a\nA\n").unwrap();
     std::fs::write(work.join("b.txt"), "b\n").unwrap();
+    // an intent record on each slice's file, so their PR fields render (the plan keeps .qual out)
+    let intent = |id: &str, file: &str, why: &str| {
+        format!(
+            r#"{{"metabox":"1","type":"annotation","subject":"{file}","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"{id}","body":{{"kind":"intent","summary":"{why}"}}}}"#
+        )
+    };
+    std::fs::write(
+        work.join(".qual"),
+        format!("{}\n{}\n", intent("i1", "a.txt", "A grows"), intent("i2", "b.txt", "B arrives")),
+    )
+    .unwrap();
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-qm", "wip: all"]);
     let wip = git(&work, &["rev-parse", "wip"]);
@@ -63,7 +74,7 @@ fn world() -> World {
     let plan = root.join("plan.toml");
     std::fs::write(
         &plan,
-        "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\noutcome='A is longer'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\n",
+        "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
     )
     .unwrap();
     let targets = root.join("targets.toml");
@@ -126,7 +137,8 @@ fn cake(w: &World, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-fn plan_sha(w: &World) -> String {
+/// The plan sha256 a dry run prints: one slice's with `only`, the whole plan's without.
+fn dry_run_sha(w: &World, only: Option<&str>) -> String {
     let t = std::fs::read_to_string(&w.targets).unwrap();
     let field = |k: &str| {
         t.lines()
@@ -137,29 +149,130 @@ fn plan_sha(w: &World) -> String {
             .unwrap()
             .to_string()
     };
-    let o = cake(
-        w,
-        &[
-            "serve",
-            "pr",
-            "--github-repo",
-            "o/r",
-            "--update",
-            "--github",
-            "gh",
-            "--plan",
-            &field("plan"),
-            "--wip",
-            &field("wip"),
-            "--only",
-            "pr/1",
-            "--dry-run",
-            "--json",
-        ],
-    );
+    let (plan, wip) = (field("plan"), field("wip"));
+    let mut a: Vec<&str> = vec![
+        "serve",
+        "pr",
+        "--github-repo",
+        "o/r",
+        "--update",
+        "--github",
+        "gh",
+        "--plan",
+        plan.as_str(),
+        "--wip",
+        wip.as_str(),
+    ];
+    if let Some(slice) = only {
+        a.extend(["--only", slice]);
+    }
+    a.extend(["--dry-run", "--json"]);
+    let o = cake(w, &a);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     v["plan_sha256"].as_str().unwrap().to_string()
+}
+
+fn plan_sha(w: &World) -> String {
+    dry_run_sha(w, Some("pr/1"))
+}
+
+fn whole_plan_sha(w: &World) -> String {
+    dry_run_sha(w, None)
+}
+
+/// Make the stand-in gh number the pull requests it creates 7, 8, ... (it answers 7 to every
+/// create otherwise), so a reply's links can be told apart. Shell builtins only.
+fn number_the_pulls(w: &World) {
+    let count = w.state.parent().unwrap().join("pulls.count");
+    let c = count.display().to_string();
+    let old = "*) printf 'HTTP/2.0 201 Created\\n\\n{\"number\":7}' ;;";
+    let new = [
+        "*-X\\ POST\\ repos/o/r/pulls\\ *) n=6; [ -f '",
+        c.as_str(),
+        "' ] && read n < '",
+        c.as_str(),
+        "'; n=$((n+1)); echo $n > '",
+        c.as_str(),
+        "'; printf 'HTTP/2.0 201 Created\\n\\n{\"number\":%s}' \"$n\" ;;\n*) n=7; [ -f '",
+        c.as_str(),
+        "' ] && read n < '",
+        c.as_str(),
+        "'; printf 'HTTP/2.0 201 Created\\n\\n{\"number\":%s}' \"$n\" ;;",
+    ]
+    .concat();
+    let body = std::fs::read_to_string(&w.gh).unwrap();
+    assert!(body.contains(old), "{body}");
+    script(&w.gh, &body.replace(old, &new));
+}
+
+/// One quoted field of the targets file (`plan`, `wip`).
+fn target_field(w: &World, key: &str) -> String {
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    t.lines()
+        .find(|l| l.starts_with(key))
+        .unwrap()
+        .split('\'')
+        .nth(1)
+        .unwrap()
+        .to_string()
+}
+
+/// What `signed-orders --plan-order` prints.
+fn plan_order_listing(w: &World) -> String {
+    let o = orders(w, &["--plan-order"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// The sha256 the plan order names: the last word of the one line that is not a comment.
+fn plan_order_sha(w: &World) -> String {
+    let out = plan_order_listing(w);
+    let line = out.lines().last().unwrap();
+    assert!(line.starts_with("cake serve o/r all 2 slices plan "), "{out}");
+    line.rsplit(' ').next().unwrap().to_string()
+}
+
+/// The commit `cake bake` makes for each slice's branch, in plan order (a dry bake).
+fn baked_commits(w: &World) -> Vec<String> {
+    let (plan, wip) = (target_field(w, "plan"), target_field(w, "wip"));
+    let o = cake(
+        w,
+        &["bake", "--plan", plan.as_str(), "--wip", wip.as_str(), "--json"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    v["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["commit"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Make the stand-in gh replace the plan file with one whose second slice has another title,
+/// the moment the first pull request is created: a plan changed after slice 1 was sent.
+fn change_the_plan_when_the_first_pull_is_created(w: &World) {
+    let plan = target_field(w, "plan");
+    let changed = w.state.parent().unwrap().join("plan.changed.toml");
+    let text = std::fs::read_to_string(&plan).unwrap();
+    assert!(text.contains("title='two'"), "{text}");
+    std::fs::write(&changed, text.replace("title='two'", "title='two, changed'")).unwrap();
+    let old = "*) printf 'HTTP/2.0 201 Created\\n\\n{\"number\":7}' ;;";
+    let new = format!(
+        "*-X\\ POST\\ repos/o/r/pulls*) cp '{}' '{plan}'; printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n{old}",
+        changed.display()
+    );
+    let body = std::fs::read_to_string(&w.gh).unwrap();
+    assert!(body.contains(old), "{body}");
+    script(&w.gh, &body.replace(old, &new));
+}
+
+fn cake_branches_on_origin(w: &World) -> String {
+    git(
+        &w.origin,
+        &["for-each-ref", "--format=%(refname)", "refs/heads/cake"],
+    )
 }
 
 fn inbox(w: &World, lines: &[serde_json::Value]) {
@@ -393,4 +506,442 @@ fn a_listed_fleet_sender_may_order_and_gets_the_reply() {
         "{calls}"
     );
     assert!(!calls.contains("say --as cake-serve someone"), "{calls}");
+}
+
+#[test]
+fn one_plan_order_serves_every_slice_in_plan_order_and_replies_with_every_link() {
+    let w = world();
+    number_the_pulls(&w);
+    let sha = plan_order_sha(&w);
+    // the plan order's hash is its own: neither a slice's request hash nor the whole plan's
+    assert_ne!(sha, plan_sha(&w));
+    assert_ne!(sha, whole_plan_sha(&w));
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r all 2 slices plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    // pushed: both baked branches, and only them
+    assert_eq!(
+        cake_branches_on_origin(&w),
+        "refs/heads/cake/pr/1\nrefs/heads/cake/pr/2",
+        "{calls}"
+    );
+    // served: one create per slice, pr/1 before pr/2
+    assert_eq!(
+        calls.matches("gh api -X POST repos/o/r/pulls").count(),
+        2,
+        "{calls}"
+    );
+    // one reply: the plan, then every slice with its link
+    assert!(
+        calls.contains(&format!(
+            "chitin say --as cake-serve bobby o/r: all 2 slices served (plan sha256 {sha})\npr/1: served https://github.com/o/r/pull/7\npr/2: served https://github.com/o/r/pull/8"
+        )),
+        "{calls}"
+    );
+    assert_eq!(calls.matches("chitin say").count(), 1, "{calls}");
+    assert!(calls.contains("chitin ack m1 done"), "{calls}");
+    // a second run answers nothing again and creates nothing
+    let before = calls.len();
+    serve(&w);
+    let after = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!after[before..].contains("chitin say"), "{after}");
+    assert!(!after[before..].contains("-X POST"), "{after}");
+}
+
+#[test]
+fn a_plan_order_with_the_wrong_count_sends_nothing_and_names_both_counts() {
+    let w = world();
+    let sha = plan_order_sha(&w);
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r all 3 slices plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+    assert!(
+        calls.contains(
+            "chitin say --as cake-serve bobby o/r: nothing was sent: the order names 3 slices and the plan has 2: signed 3, signed-serve counted 2 for o/r"
+        ),
+        "{calls}"
+    );
+}
+
+#[test]
+fn a_plan_order_with_the_wrong_hash_sends_nothing_and_names_both_hashes() {
+    let w = world();
+    let real = plan_order_sha(&w);
+    // a slice's own request hash is not the plan order's, and neither is the whole-plan request
+    // hash (the dry run's): signing either orders no plan
+    for (id, wrong) in [
+        ("m1", "0".repeat(64)),
+        ("m2", plan_sha(&w)),
+        ("m3", whole_plan_sha(&w)),
+    ] {
+        inbox(
+            &w,
+            &[serde_json::json!({"msg_id": id, "from": "bobby", "text": format!("cake serve o/r all 2 slices plan {wrong}")})],
+        );
+        serve(&w);
+        let calls = std::fs::read_to_string(&w.log).unwrap();
+        assert!(!calls.contains("-X POST"), "{calls}");
+        assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+        assert!(
+            calls.contains(&format!(
+                "signed {wrong}, signed-serve computed {real} for o/r all 2 slices; nothing was sent"
+            )),
+            "{calls}"
+        );
+    }
+}
+
+#[test]
+fn a_malformed_plan_order_is_not_an_order_and_a_slice_named_all_is_a_slice_order() {
+    let w = world();
+    let sha = plan_order_sha(&w);
+    let malformed = [
+        format!("cake serve o/r all 02 slices plan {sha}"),
+        format!("cake serve o/r all 0 slices plan {sha}"),
+        format!("cake serve o/r all 2 slices plan {}", sha.to_uppercase()),
+        format!("cake serve o/r all 2 slices plan {sha} now"),
+        format!("cake serve o/r all 2 slices of the plan {sha}"),
+        format!("# cake serve o/r all 2 slices plan {sha}"),
+    ];
+    let mut msgs: Vec<serde_json::Value> = malformed
+        .iter()
+        .enumerate()
+        .map(|(i, text)| serde_json::json!({"msg_id": format!("m{i}"), "from": "bobby", "text": text}))
+        .collect();
+    // six words: `all` is the slice's name here, and the plan has no such slice
+    msgs.push(
+        serde_json::json!({"msg_id": "all", "from": "bobby", "text": format!("cake serve o/r all plan {sha}")}),
+    );
+    inbox(&w, &msgs);
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert_eq!(
+        calls
+            .matches("chitin say --as cake-serve bobby not an order")
+            .count(),
+        malformed.len(),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("chitin say --as cake-serve bobby all: nothing was sent"),
+        "{calls}"
+    );
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+}
+
+#[test]
+fn a_sender_outside_senders_is_ignored_for_a_plan_order_too() {
+    let w = world();
+    let sha = plan_order_sha(&w);
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "someone", "text": format!("cake serve o/r all 2 slices plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!calls.contains("chitin say"), "{calls}");
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+    assert!(calls.contains("chitin ack m1 done"), "{calls}");
+}
+
+#[test]
+fn signed_orders_plan_order_prints_one_line_that_signed_serve_accepts() {
+    let w = world();
+    let o = orders(&w, &["--plan-order"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8(o.stdout).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 6, "{out}");
+    // what the signature causes, as comments: never an order
+    assert!(
+        lines[0].starts_with("# o/r: one signature serves all 2 slices of "),
+        "{out}"
+    );
+    // each slice: its branch, what origin holds for it (asked of origin), what it is pushed as
+    let commits = baked_commits(&w);
+    assert_eq!(commits.len(), 2, "{commits:?}");
+    assert_eq!(
+        lines[1],
+        format!(
+            "# o/r pr/1: branch cake/pr/1, origin has none, pushed as {}: created",
+            commits[0]
+        )
+    );
+    assert_eq!(
+        lines[2],
+        format!(
+            "# o/r pr/2: branch cake/pr/2, origin has none, pushed as {}: created",
+            commits[1]
+        )
+    );
+    // what one signature does, what it cannot do, what voids it
+    assert!(
+        lines[3].starts_with("# o/r: this one signature force-pushes 2 branches to origin of "),
+        "{out}"
+    );
+    for words in [
+        "(2 created, 0 unchanged, 0 replaced)",
+        "may create its pull request or change that pull request's title, body and base",
+        "flip it between draft and ready",
+        "add or remove its reviewers, assignees and labels",
+        "it cannot close, merge or delete a pull request or a branch",
+        "it is refused, with nothing sent, if the wip pin, the plan, any commit listed above (on origin or pushed) or any request has changed",
+    ] {
+        assert!(lines[3].contains(words), "{words}: {out}");
+    }
+    let requests = whole_plan_sha(&w);
+    assert!(
+        lines[4].starts_with("# o/r: the sha256 below is of the text `cake plan order v1`")
+            && lines[4].contains(&requests),
+        "{out}"
+    );
+    // then the one order: the slice count and the hash of the canonical text (docs/signing.md),
+    // made here by hand from the dry runs and the bake
+    let text = format!(
+        "cake plan order v1\n{requests}\npr/1 cake/pr/1 none {} {}\npr/2 cake/pr/2 none {} {}\n",
+        commits[0],
+        dry_run_sha(&w, Some("pr/1")),
+        commits[1],
+        dry_run_sha(&w, Some("pr/2")),
+    );
+    let sha = cake_core::pins::sha256(&text);
+    assert_eq!(lines[5], format!("cake serve o/r all 2 slices plan {sha}"));
+    // --repo narrows it; --slice does not go with it
+    let mine = orders(&w, &["--plan-order", "--repo", "o/r"]);
+    assert_eq!(String::from_utf8(mine.stdout).unwrap(), out);
+    let other = orders(&w, &["--plan-order", "--repo", "x/y"]);
+    assert!(other.status.success());
+    assert!(other.stdout.is_empty());
+    assert!(!orders(&w, &["--plan-order", "--slice", "pr/1"]).status.success());
+    // the comment lines are not orders, and the printed line is accepted as it stands
+    inbox(
+        &w,
+        &[
+            serde_json::json!({"msg_id": "m1", "from": "bobby", "text": lines[3]}),
+            serde_json::json!({"msg_id": "m2", "from": "bobby", "text": lines[5]}),
+        ],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert_eq!(calls.matches("bobby not an order").count(), 1, "{calls}");
+    assert!(
+        calls.contains(&format!(
+            "chitin say --as cake-serve bobby o/r: all 2 slices served (plan sha256 {sha})"
+        )),
+        "{calls}"
+    );
+    assert_eq!(
+        cake_branches_on_origin(&w),
+        "refs/heads/cake/pr/1\nrefs/heads/cake/pr/2",
+        "{calls}"
+    );
+    // origin now has the baked commits, and the listing, which asks origin, says so
+    let again = plan_order_listing(&w);
+    assert!(
+        again.contains(&format!(
+            "# o/r pr/1: branch cake/pr/1, origin has {c1}, pushed as {c1}: unchanged\n# o/r pr/2: branch cake/pr/2, origin has {c2}, pushed as {c2}: unchanged\n",
+            c1 = commits[0],
+            c2 = commits[1]
+        )),
+        "{again}"
+    );
+    // what origin holds is in the hash: the order just carried out is not the plan's order now
+    assert_ne!(again.lines().last().unwrap(), lines[5], "{again}");
+}
+
+#[test]
+fn the_listing_reads_origin_itself_so_a_branch_the_clone_never_fetched_is_not_called_new() {
+    let w = world();
+    // someone else pushed cake/pr/2 to origin; the clone has no remote-tracking ref for it
+    let main = git(&w.work, &["rev-parse", "main"]);
+    git(
+        &w.work,
+        &["push", "-q", "origin", &format!("{main}:refs/heads/cake/pr/2")],
+    );
+    git(&w.work, &["update-ref", "-d", "refs/remotes/origin/cake/pr/2"]);
+    let commits = baked_commits(&w);
+    let out = plan_order_listing(&w);
+    assert!(
+        out.contains(&format!(
+            "# o/r pr/2: branch cake/pr/2, origin has {main}, pushed as {}: force-pushed, replacing what origin has\n",
+            commits[1]
+        )),
+        "{out}"
+    );
+    assert!(out.contains("(1 created, 0 unchanged, 1 replaced)"), "{out}");
+    // signed as listed, it replaces exactly that commit
+    let line = out.lines().last().unwrap().to_string();
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("bobby o/r: all 2 slices served"), "{calls}");
+    assert_eq!(
+        git(&w.origin, &["rev-parse", "refs/heads/cake/pr/2"]),
+        commits[1],
+        "{calls}"
+    );
+}
+
+#[test]
+fn a_branch_that_moved_on_origin_after_the_order_was_listed_is_refused_not_overwritten() {
+    let w = world();
+    let line = plan_order_listing(&w).lines().last().unwrap().to_string();
+    // after the listing, cake/pr/2 appears on origin
+    let main = git(&w.work, &["rev-parse", "main"]);
+    git(
+        &w.work,
+        &["push", "-q", "origin", &format!("{main}:refs/heads/cake/pr/2")],
+    );
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert!(calls.contains("bobby o/r: nothing was sent: "), "{calls}");
+    // nothing was pushed: pr/1 is not on origin and pr/2 is what the other push left
+    assert_eq!(cake_branches_on_origin(&w), "refs/heads/cake/pr/2", "{calls}");
+    assert_eq!(
+        git(&w.origin, &["rev-parse", "refs/heads/cake/pr/2"]),
+        main,
+        "{calls}"
+    );
+}
+
+#[test]
+fn a_plan_changed_after_the_first_slice_was_sent_stops_the_second_and_does_not_push_it() {
+    let w = world();
+    let sha = plan_order_sha(&w);
+    change_the_plan_when_the_first_pull_is_created(&w);
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r all 2 slices plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    // the plan file did change under the order
+    assert!(
+        std::fs::read_to_string(target_field(&w, "plan"))
+            .unwrap()
+            .contains("title='two, changed'"),
+        "{calls}"
+    );
+    // slice 1 went out as signed; slice 2 was refused: its branch is not on origin, no pull request
+    assert_eq!(cake_branches_on_origin(&w), "refs/heads/cake/pr/1", "{calls}");
+    assert_eq!(
+        calls.matches("gh api -X POST repos/o/r/pulls").count(),
+        1,
+        "{calls}"
+    );
+    assert!(
+        calls.contains(&format!(
+            "chitin say --as cake-serve bobby o/r: stopped: 1 of 2 slices served (plan sha256 {sha})\npr/1: served https://github.com/o/r/pull/7\npr/2: failed: "
+        )),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("its branch cake/pr/2 was not pushed; the slices after it were not tried"),
+        "{calls}"
+    );
+}
+
+#[test]
+fn the_plan_order_hash_changes_with_a_slices_content_when_every_title_and_body_is_the_same() {
+    let w = world();
+    let before = plan_order_listing(&w);
+    let requests = whole_plan_sha(&w);
+    let commits = baked_commits(&w);
+    // the same wip commit but for the content of pr/2's file: same paths, same line counts, same
+    // message, same author and committer and dates, so every title and body is the same
+    let wip = git(&w.work, &["rev-parse", "wip"]);
+    let date = git(&w.work, &["log", "-1", "--format=%cd", "--date=raw", "wip"]);
+    std::fs::write(w.work.join("b.txt"), "c\n").unwrap();
+    git(&w.work, &["add", "-A"]);
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(&w.work)
+        .env("GIT_COMMITTER_DATE", &date)
+        .args(["commit", "-q", "--amend", "--no-edit"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let wip2 = git(&w.work, &["rev-parse", "wip"]);
+    assert_ne!(wip, wip2);
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, t.replace(&wip, &wip2)).unwrap();
+    // the requests are byte for byte the same: the request hash alone cannot tell the two apart
+    assert_eq!(whole_plan_sha(&w), requests);
+    // pr/1 bakes to the same commit, pr/2 to another, and the order's hash is another
+    let after = plan_order_listing(&w);
+    let commits2 = baked_commits(&w);
+    assert_eq!(commits2[0], commits[0]);
+    assert_ne!(commits2[1], commits[1]);
+    let (old, new) = (
+        before.lines().last().unwrap().to_string(),
+        after.lines().last().unwrap().to_string(),
+    );
+    assert!(new.starts_with("cake serve o/r all 2 slices plan "), "{after}");
+    assert_ne!(old, new);
+    // and the order signed for the other content sends nothing
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": old})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+    assert!(calls.contains("bobby o/r: nothing was sent: "), "{calls}");
+}
+
+#[test]
+fn a_plan_that_cannot_be_served_whole_gets_no_plan_order() {
+    let w = world();
+    let sha = whole_plan_sha(&w);
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    let plan = t
+        .lines()
+        .find(|l| l.starts_with("plan"))
+        .unwrap()
+        .split('\'')
+        .nth(1)
+        .unwrap()
+        .to_string();
+    let text = std::fs::read_to_string(&plan).unwrap();
+    std::fs::write(&plan, text.replace("base='main'", "base='gh/main'")).unwrap();
+    let o = orders(&w, &["--plan-order"]);
+    assert!(!o.status.success());
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        out.starts_with("# o/r: the plan's base `gh/main` does not resolve in the serving clone"),
+        "{out}"
+    );
+    assert!(out.lines().all(|l| l.starts_with('#')), "no line to queue: {out}");
+    // and a signed plan order for it sends nothing, saying why
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r all 2 slices plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+    assert!(
+        calls.contains("chitin say --as cake-serve bobby o/r: nothing was sent: the plan's base `gh/main` does not resolve"),
+        "{calls}"
+    );
 }

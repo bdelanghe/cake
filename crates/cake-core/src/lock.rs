@@ -73,7 +73,9 @@ pub fn ice(
 /// Ice a plan whose slices are commits: every slice names a commit, the commits are one line of
 /// history from the base to the wip in plan order (each the first-parent descendant of the one
 /// before, the first of the base), and the last one's tree is the wip's. Each step is its commit's
-/// tree; there is no fridge to cut (an empty step closes the lock as for any cake).
+/// tree; there is no fridge to cut (an empty step closes the lock as for any cake). A commit
+/// serves every hunk it makes, so `[fridge] never` and [`dependencies`] hold over each commit's
+/// own hunks, as they do over a slice's.
 fn ice_by_commit(
     repo: &Path,
     base: &str,
@@ -85,6 +87,8 @@ fn ice_by_commit(
     let id = |r: &str| tree::rev(repo, r).map_err(fail);
     let mut why = vec![];
     let mut steps = vec![];
+    // (slice, the commit below it, its commit)
+    let mut spans: Vec<(String, String, String)> = vec![];
     let mut below = id(base)?;
     for s in &cut.slices {
         let Some(c) = &s.commit else {
@@ -121,6 +125,7 @@ fn ice_by_commit(
             tree: t,
             baked: None,
         });
+        spans.push((s.id.clone(), below, c.clone()));
         below = c;
     }
     let w = id(wip)?;
@@ -130,6 +135,9 @@ fn ice_by_commit(
             &below[..12.min(below.len())],
             &w[..12]
         ));
+    }
+    if why.is_empty() {
+        why = commit_problems(repo, base, wip, cut, &spans).map_err(fail)?;
     }
     if !why.is_empty() {
         return Err(why);
@@ -147,6 +155,51 @@ fn ice_by_commit(
         final_tree,
         steps,
     })
+}
+
+/// For a plan of commits (`spans`: each slice, the commit below it, its commit): every hunk a
+/// commit makes that `[fridge] never` names, and what a commit needs from a later one.
+fn commit_problems(
+    repo: &Path,
+    base: &str,
+    wip: &str,
+    cut: &Cut,
+    spans: &[(String, String, String)],
+) -> anyhow::Result<Vec<String>> {
+    let mut why = vec![];
+    let mut us = vec![];
+    let mut owner_of = vec![];
+    for (slice, below, c) in spans {
+        for u in tree::units(repo, below, c)? {
+            if let Some(n) = cut
+                .fridge
+                .never
+                .iter()
+                .find(|n| crate::resolve::claims(n, &u))
+            {
+                why.push(
+                    crate::resolve::Problem::NeverServed {
+                        slice: slice.clone(),
+                        path: u.path.clone(),
+                        id: u.id.clone(),
+                        never: n.clone(),
+                    }
+                    .to_string(),
+                );
+            }
+            us.push(u);
+            owner_of.push(slice.clone());
+        }
+    }
+    for mut d in crate::deps::deps(repo, base, wip, &us, &owner_of, &|u, h| cut.sees(u, h))? {
+        // a commit's hunks do not move: its history does
+        d.fix = format!(
+            "bring {} into {} or a commit before it",
+            d.has_hunk, d.needs
+        );
+        why.push(d.to_string());
+    }
+    Ok(why)
 }
 
 /// What each owner needs from a later one ([`crate::deps`]), for a resolved cake.

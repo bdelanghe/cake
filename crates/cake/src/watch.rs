@@ -1,14 +1,18 @@
 //! `cake watch`: serve every wip branch that moved, so nobody has to ask. For each wip in the
 //! targets file it fetches the branch and, when its head is not the one last served:
 //! 1. `cake sync --apply` onto the trunk: slices the trunk already has leave the plan (once the
-//!    author has rebased the wip; cake never rewrites it);
+//!    author has rebased the wip; `watch` never rewrites it; only `cake stand --apply` does);
 //! 2. `cake ice` on the new head: a plan that no longer cuts the wip is reported, nothing is sent;
 //! 3. a pinned slice whose tree moved is unpinned: changed content goes back to planning (its PR
 //!    to draft) until it is pinned again;
 //! 4. `cake bake --apply`, gated by the plan's `[meta] gate` when it has one: a slice that does
 //!    not build is reported, nothing is sent;
 //! 5. each slice branch (stack/*, pr/*, cake/* only) is pushed with a lease on what was there;
-//! 6. `cake serve pr --update` through gh; the head is recorded as served.
+//! 6. `cake serve pr --update --derived-only` through gh, with `--intents` when the cake's
+//!    directory has an `intents.json` or the wip has `cake/live/intents.json` (a slice with no
+//!    intent, from its cycle node or a qualifier
+//!    record on its files, is held back and named, the rest are served); the head is recorded as
+//!    served.
 //!
 //! With `--land` it then runs `cake land --apply`, which lands only pinned, ready, green slices.
 //! Never for empathic/*. A run is one pass: launchd (or the lander) starts it.
@@ -123,7 +127,7 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
     }
     let text = std::fs::read_to_string(&plan)?;
     let cut = cake_core::cut::Cut::parse(&text)?;
-    let trunk = cut.meta.trunk.clone().unwrap_or_else(|| "main".into());
+    let trunk = cut.trunk().to_string();
     run(c, "git", &["fetch", "-q", "origin", &trunk])?;
     let s = |p: &Path| p.to_string_lossy().to_string();
     let (lock, pins) = (s(&w.dir.join("cake.lock")), s(&w.dir.join("cake.pins")));
@@ -213,8 +217,18 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
             ],
         )?;
     }
-    // 6. serve; then, asked to, land what is ready
-    call(with(&[
+    // 6. serve; then, asked to, land what is ready. The slice-to-cycle map (`intents.json` in the
+    // cake's directory, else `cake/live/intents.json` in the wip being served) gives each slice its
+    // intent from its cycle node.
+    let mut intents = s(&w.dir.join("intents.json"));
+    if !Path::new(&intents).is_file() {
+        if let Ok(map) = run(c, "git", &["show", &format!("{head}:cake/live/intents.json")]) {
+            let at = served_file(state, w).with_extension("intents.json");
+            std::fs::write(&at, map)?;
+            intents = s(&at);
+        }
+    }
+    let mut serve = vec![
         "serve",
         "pr",
         "--github-repo",
@@ -222,7 +236,12 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         "--github",
         "gh",
         "--update",
-    ]))?;
+        "--derived-only",
+    ];
+    if Path::new(&intents).is_file() {
+        serve.extend(["--intents", &intents]);
+    }
+    call(with(&serve))?;
     let mut detail = format!("served {}", w.repo);
     if !moved.is_empty() {
         detail += &format!("; unpinned (content moved): {}", moved.join(", "));
