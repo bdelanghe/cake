@@ -31,7 +31,7 @@ jobs:
   # THE MERGE GATE: fast static checks only, no test run and no nix build (Bobby, 2026-12-02: "the pr merge ci should
   # be fast and no build just static aganysis"). Named `test` because that is the context main's ruleset requires
   # (bdelanghe/infra github-admin/rulesets-cake.tf); renaming it would lock main. Type-check, the flake evaluates,
-  # and the cake gates. The gates need the cake binary, so `cargo run` makes an incremental debug build of the one
+  # the cake gates, and the design system's two (tokens, accessibility). The gates need the cake binary, so `cargo run` makes an incremental debug build of the one
   # crate (the runner keeps its target dir); that is the only compile here. `cargo fmt --check` is not a step yet:
   # 214 diffs in 20 files on 2026-12-02, so it needs one reformat slice first.
   # The tests and the nix build run on main after a merge, in `unit` and `nix` below, and never block a merge.
@@ -70,6 +70,20 @@ jobs:
         run: >-
           cargo run --locked -q -p cake --
           ice --plan cake/live/pr.toml --lock "$RUNNER_TEMP/cake-live.lock" --base origin/main --wip HEAD
+      # bun from the nixpkgs flake.lock pins, so it is no new action and no unpinned download
+      - name: design tokens (tokens.css is what tokens.json renders, and the token tests)
+        run: |
+          nix shell --inputs-from . nixpkgs#bun -c bun design/gen-tokens.ts --check
+          nix shell --inputs-from . nixpkgs#bun -c bun test design/gen-tokens.test.ts design/a11y.test.ts
+      # every part the debug cake above writes, and every docs story, light and dark, in the image's own Chrome: any
+      # axe violation fails. axe-core is the one Storybook's lockfile pins; no package's install script runs.
+      # SUMMARY.md is checked against the same parts.
+      - name: design summary and accessibility (axe, every rule on; a violation fails)
+        run: |
+          cargo run --locked -q -p cake -- ui parts --out design/parts
+          nix shell --inputs-from . nixpkgs#bun -c bun test design/gen-summary.test.ts
+          npm ci --ignore-scripts --no-audit --no-fund --prefix design/storybook
+          nix shell --inputs-from . nixpkgs#bun -c bun design/a11y.ts
 
   # The workspace tests, on main after a merge: off the merge path, and off the wip (a wip push runs only `test` and
   # `eat`, so the newest wip is eaten in minutes).

@@ -1,13 +1,24 @@
 //! The drawings of the cake shop pages: cakes, slices, bakers, arrows and the sprinkles behind
-//! everything. A cake is built from a hash of its name, the way a game builds a character: how
-//! many tiers, the colour of each sponge, the filling, what sits on top, a plate or a stand, where
-//! the sprinkles fall. The same name always gives the same cake, and every cake is one family:
-//! the same outline, the same icing, the same rainbow inside.
+//! everything. A cake is built from a hash of its name, the way a game builds a character, layer by
+//! layer: plate, feet, tiers, sponges, pattern, filling, frosting, drip, piping, sprinkles, topper,
+//! gloves, what it wears and what it holds. Nobody picks, and nothing is drawn for one project.
+//! Each layer is one roll of its own stream ([`roll`]: recipe, layer, name), so a part added to one
+//! list leaves the other layers alone. The same name always gives the same cake, until [`RECIPE`]
+//! changes.
+//!
+//! The geometry of each part is drawn here, to shared anchors, so any two parts fit. Its colour and
+//! its motion are the stylesheet's: the svg carries `data-sponge`, `data-frosting` and so on, every
+//! layer is a `<g class="l-…" data-part="…">`, and `ui.css` sets `--c-…` from them. No drawing has
+//! an id, so any number share a page.
 //!
 //! A cake is really sliced. Every served slice is a piece gone from the top tier: the cut goes
 //! through the cake, and the two cut faces show the rainbow layers of the cake mark. The slices
 //! still in the cake are scored on the icing with dashed lines. So a cake nobody has cut is
 //! whole, a cake with a plan is scored, and a cake being served is open.
+//!
+//! Every cake, slice and baker is a character: a face, and on a cake two arms and two shoes. The
+//! face says what the slices say. A cake with no slices is asleep, a planned one is wide awake with
+//! its arms up, one being served winks and waves, and one all served beams.
 //!
 //! Every drawing is decoration (`aria-hidden`): the words beside it, seen or only heard, carry
 //! every fact, and a state is a shape (a gap, a dashed line, a plate and a fork) before it is a
@@ -27,30 +38,32 @@ pub enum SliceState {
 
 const INK: &str = "var(--on-layer)";
 const CREAM: &str = "var(--cream)";
-const SPONGE: [&str; 6] = [
-    "var(--sponge)",
-    "var(--bake)",
-    "var(--wip)",
-    "var(--serve)",
-    "var(--fridge)",
-    "var(--iced)",
-];
-const FILLING: [&str; 4] = ["var(--wip)", "var(--cream)", "var(--bad-chip)", "var(--serve)"];
+const PLATE: &str = "var(--plate)";
+const DRIP: &str = "var(--c-drip)";
+/// A cake's own colours: custom properties `ui.css` sets from the svg's data attributes.
+const SPONGE: [&str; 3] = ["var(--c-sponge)", "var(--c-sponge-2)", "var(--c-sponge-3)"];
+const ICING: &str = "var(--c-frosting)";
+const FILLING: &str = "var(--c-filling)";
+const GLOVE: &str = "var(--c-gloves)";
+/// The bright colours a cake rolls: what sits on top and the bow, what it holds, and its shoes.
+const TRIM: &str = "var(--c-trim)";
+const HOLD: &str = "var(--c-hold)";
+const SHOES: &str = "var(--c-shoes)";
 const SPRINKLE: [&str; 5] = [
-    "var(--wip)",
-    "var(--iced)",
-    "var(--fridge)",
-    "var(--pin)",
-    "var(--serve)",
+    "var(--sprinkle-berry)",
+    "var(--sprinkle-mint)",
+    "var(--sprinkle-sky)",
+    "var(--sprinkle-gold)",
+    "var(--sprinkle-grape)",
 ];
-/// The layers inside every cake, top to bottom: the cake mark's own rainbow.
+/// The layers inside every cake, top to bottom: the cake mark's own rainbow, in sponge.
 const RAINBOW: [&str; 6] = [
-    "var(--wip)",
-    "var(--bake)",
-    "var(--pin)",
-    "var(--iced)",
-    "var(--fridge)",
-    "var(--serve)",
+    "var(--sponge-berry)",
+    "var(--sponge-honey)",
+    "var(--sponge-lemon)",
+    "var(--sponge-mint)",
+    "var(--sponge-sky)",
+    "var(--sponge-grape)",
 ];
 
 /// The most score lines drawn on a top: past this they are too close to tell apart, and the
@@ -73,44 +86,344 @@ pub(crate) fn hash(name: &str) -> u64 {
     h
 }
 
-/// What one cake looks like, apart from its slices.
+/// The version of the recipe. It is part of every hash, so a later recipe can be told from this
+/// one, and it is written on every drawing (`data-recipe`). Change it only to reshuffle every cake
+/// on purpose: a part added to one layer's list moves that layer, for some cakes, and no other.
+pub const RECIPE: &str = "cake-v1";
+
+/// One roll of one layer's own stream: which of `n` parts the layer `layer` of `name`'s cake gets.
+/// Each layer hashes its own name with the cake's, so no two layers share bits.
+fn roll(name: &str, layer: &str, n: usize) -> usize {
+    (hash(&format!("{RECIPE}/{layer}/{name}")) % n as u64) as usize
+}
+
+/// [`roll`], stepped on past the parts `bad` refuses (the ones that clash with a layer already
+/// chosen). The roll itself never depends on another layer: only a clash moves it.
+fn roll_but(name: &str, layer: &str, list: &'static [&'static str], bad: impl Fn(&str) -> bool) -> &'static str {
+    let r = roll(name, layer, list.len());
+    let ok = (0..list.len()).map(|k| list[(r + k) % list.len()]).find(|p| !bad(p));
+    ok.unwrap_or(list[r])
+}
+
+/// The parts of each layer, bottom of the cake to top. Adding a part is adding a word here and a
+/// shape (or, for a colour, a rule in `ui.css`) of the same name.
+const PLATES: [&str; 3] = ["plate", "stand", "doily"];
+const FEET: [&str; 3] = ["shoes", "boots", "paws"];
+const FLAVOURS: [&str; 6] = ["lemon", "honey", "berry", "grape", "sky", "mint"];
+const PATTERNS: [&str; 4] = ["plain", "stripes", "dots", "checks"];
+const FILLINGS: [&str; 4] = ["berry", "cream", "cherry", "grape"];
+const FROSTINGS: [&str; 5] = ["cream", "berry", "lemon", "sky", "grape"];
+const DRIPS: [&str; 3] = ["scallops", "drops", "ruffle"];
+const PIPINGS: [&str; 4] = ["none", "beads", "shells", "rope"];
+const SPRINKLINGS: [&str; 4] = ["none", "capsules", "pearls", "stars"];
+const TOPPERS: [&str; 8] = ["cherry", "candles", "strawberry", "star", "heart", "flower", "rainbow", "flag"];
+const ACCESSORIES: [&str; 6] = ["bow", "glasses", "freckles", "moustache", "lashes", "none"];
+const GLOVES: [&str; 4] = ["cream", "cherry", "lemon", "sky"];
+const PROPS: [&str; 6] = ["none", "balloon", "spoon", "lollipop", "wand", "pennant"];
+/// The names of the bright tokens (`--accent-…`). A cherry, a strawberry, a flame, a rainbow and a
+/// wooden spoon keep the colour they have in life.
+const ACCENTS: [&str; 7] = ["cherry", "leaf", "gold", "honey", "berry", "sky", "grape"];
+
+/// The toppers too wide or tall to share a cake with something held up beside it.
+const BIG_TOPPERS: [&str; 3] = ["candles", "rainbow", "flag"];
+
+/// One layer of the recipe, for the design system to list (`cake ui parts`): the stream it rolls,
+/// the parts it picks from (the very lists [`Look::of`] rolls), and where it is drawn.
+pub struct Layer {
+    pub name: &'static str,
+    pub parts: &'static [&'static str],
+    pub says: &'static str,
+    /// what moves a roll on, or sets it aside; empty when nothing does
+    pub clash: &'static str,
+}
+
+const SPONGE_CLASH: &str = "steps on past a flavour another sponge of the cake already has";
+const NOT_A_SPONGE: &str = "steps on past the flavour of any of the cake's sponges";
+
+/// Every layer a cake rolls, bottom to top.
+pub const LAYERS: [Layer; 19] = [
+    Layer { name: "plate", parts: &PLATES, says: "what the cake stands on", clash: "" },
+    Layer { name: "feet", parts: &FEET, says: "its two feet, over the edge of the plate", clash: "" },
+    Layer { name: "tiers", parts: &["2", "3"], says: "how many tiers are stacked; the bottom one is always the same", clash: "" },
+    Layer { name: "sponge-1", parts: &FLAVOURS, says: "the flavour of the bottom tier; its cheeks follow it", clash: "" },
+    Layer { name: "sponge-2", parts: &FLAVOURS, says: "the flavour of the second tier", clash: SPONGE_CLASH },
+    Layer { name: "sponge-3", parts: &FLAVOURS, says: "the flavour of the third tier, when there is one", clash: SPONGE_CLASH },
+    Layer { name: "pattern", parts: &PATTERNS, says: "the marks on the sponge", clash: "" },
+    Layer { name: "filling", parts: &FILLINGS, says: "the line of filling round each tier", clash: NOT_A_SPONGE },
+    Layer { name: "frosting", parts: &FROSTINGS, says: "the icing on each tier; the drip takes its colour", clash: NOT_A_SPONGE },
+    Layer { name: "drip", parts: &DRIPS, says: "the shape of the icing that hangs over the edge", clash: "" },
+    Layer { name: "piping", parts: &PIPINGS, says: "the piping round the foot of every tier that stands on another", clash: "" },
+    Layer { name: "sprinkles", parts: &SPRINKLINGS, says: "the sprinkles on the sponge", clash: "" },
+    Layer { name: "topper", parts: &TOPPERS, says: "what sits on top; the cake of the day wears a crown instead", clash: "" },
+    Layer { name: "accessory", parts: &ACCESSORIES, says: "what the face wears", clash: "" },
+    Layer { name: "gloves", parts: &GLOVES, says: "the colour of its arms and mittens", clash: "" },
+    Layer { name: "prop", parts: &PROPS, says: "what its left hand holds", clash: "none under a topper too big to share with: candles, rainbow, flag; none on the cake of the day" },
+    Layer { name: "trim", parts: &ACCENTS, says: "the colour of a star, heart, flower or flag on top, and of the bow", clash: "" },
+    Layer { name: "hold", parts: &ACCENTS, says: "the colour of a balloon, lollipop, wand or pennant", clash: "" },
+    Layer { name: "shoes", parts: &ACCENTS, says: "the colour of shoes and boots", clash: "" },
+];
+
+/// The four moods, each with slices that give it and what it does: live state, never the hash.
+pub const MOODS: [(&str, &str, &str); 4] = [
+    ("asleep", "no slices", "fast asleep, arms down"),
+    ("eager", "every slice planned, none served", "wide awake, both arms up"),
+    ("cheeky", "some slices served", "a wink and a wave"),
+    ("proud", "every slice served", "beaming, both arms up"),
+];
+
+/// A rule the generator keeps, and the test that fails when it does not.
+pub struct Rule {
+    pub name: &'static str,
+    pub says: &'static str,
+    /// the file and the test's own name
+    pub kept_by: (&'static str, &'static str),
+}
+
+/// The rules of a cake that a test holds. `crates/cake/tests/parts.rs` checks each test is there.
+pub const RULES: [Rule; 10] = [
+    Rule {
+        name: "Same name, same cake",
+        says: "the hash of the recipe, the layer and the name picks each part; nobody picks",
+        kept_by: ("crates/cake/src/ui/art.rs", "the_same_name_always_gives_the_same_cake"),
+    },
+    Rule {
+        name: "Hash or live state",
+        says: "the hash decides who a cake is; its slices decide its mood, its cut and its scores",
+        kept_by: ("crates/cake/src/ui/art.rs", "live_state_changes_the_pose_and_the_cut_and_never_who_the_cake_is"),
+    },
+    Rule {
+        name: "A layer on its own",
+        says: "each layer rolls its own stream; only a clash moves a roll on",
+        kept_by: ("crates/cake/src/ui/art.rs", "every_listed_layer_is_the_one_a_cake_rolls"),
+    },
+    Rule {
+        name: "Clashes",
+        says: "three different sponges; frosting and filling are no sponge's flavour; a big topper leaves the hand empty",
+        kept_by: ("crates/cake/src/ui/art.rs", "every_generated_cake_keeps_the_rules"),
+    },
+    Rule {
+        name: "Contrast",
+        says: "the ink keeps 4.5 to 1 on every part's colour",
+        kept_by: ("crates/cake/src/ui/art.rs", "every_colour_part_has_a_rule_and_the_ink_shows_on_it"),
+    },
+    Rule {
+        name: "Never a state's colour",
+        says: "no part is a state's colour, and a sponge, the biggest part, is at least 0.08 from one in OKLab; the sign's lettering is left out",
+        kept_by: ("design/gen-tokens.test.ts", "no part of a cake is a state's colour, and a sponge, the biggest part, is well away from one"),
+    },
+    Rule {
+        name: "Face zone",
+        says: "the face has its own place on the bottom tier; no pattern or sprinkle is strewn on it, and it has a least size",
+        kept_by: ("crates/cake/src/ui/art.rs", "the_face_is_whole_on_the_bottom_tier_and_nothing_is_strewn_on_it"),
+    },
+    Rule {
+        name: "The cut never takes the face",
+        says: "a served slice is a piece of the top tier; the face is on the bottom one, so it is always whole",
+        kept_by: ("crates/cake/src/ui/art.rs", "the_face_is_whole_on_the_bottom_tier_and_nothing_is_strewn_on_it"),
+    },
+    Rule {
+        name: "Names, not colours",
+        says: "a drawing holds the names of tokens and no colour of its own",
+        kept_by: ("crates/cake/src/ui/art.rs", "a_cake_holds_no_colour_of_its_own_only_names"),
+    },
+    Rule {
+        name: "Any number on a page",
+        says: "a drawing has no id and no style of its own, so cakes on one page cannot collide",
+        kept_by: ("crates/cake/src/ui/art.rs", "several_cakes_on_a_page_cannot_collide"),
+    },
+];
+
+/// What one cake looks like, apart from its slices: the part each layer got.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Look {
+    name: String,
+    plate: &'static str,
+    feet: &'static str,
     tiers: usize,
     sponge: [&'static str; 3],
+    pattern: &'static str,
     filling: &'static str,
-    topping: u64,
-    stand: bool,
-    seed: u64,
+    frosting: &'static str,
+    drip: &'static str,
+    piping: &'static str,
+    sprinkles: &'static str,
+    topper: &'static str,
+    accessory: &'static str,
+    gloves: &'static str,
+    prop: &'static str,
+    trim: &'static str,
+    hold: &'static str,
+    shoes: &'static str,
     epic: bool,
 }
 
 impl Look {
-    /// The cake of `name` (a repository, `owner/name`): one or two tiers.
+    /// The cake of `name` (a repository, `owner/name`). The same name gives the same cake, always.
     pub fn of(name: &str) -> Look {
-        let h = hash(name);
-        let pick = |shift: u32, n: u64| ((h >> shift) % n) as usize;
+        let of = |layer: &str, list: &[&'static str]| list[roll(name, layer, list.len())];
+        // three flavours, never the same one twice
+        let first = of("sponge-1", &FLAVOURS);
+        let second = roll_but(name, "sponge-2", &FLAVOURS, |p| p == first);
+        let third = roll_but(name, "sponge-3", &FLAVOURS, |p| p == first || p == second);
+        let sponge = [first, second, third];
+        // the icing and the line of filling must show against every sponge they touch
+        let frosting = roll_but(name, "frosting", &FROSTINGS, |p| sponge.contains(&p));
+        let filling = roll_but(name, "filling", &FILLINGS, |p| sponge.contains(&p));
+        let topper = of("topper", &TOPPERS);
+        // one big thing a cake: a big topper leaves the hand empty
+        let prop = if BIG_TOPPERS.contains(&topper) { "none" } else { of("prop", &PROPS) };
         Look {
-            tiers: 1 + pick(0, 2),
-            sponge: [SPONGE[pick(8, 6)], SPONGE[pick(16, 6)], SPONGE[pick(24, 6)]],
-            filling: FILLING[pick(32, 4)],
-            topping: (h >> 40) % 5,
-            stand: pick(48, 2) == 1,
-            seed: h,
+            name: name.to_string(),
+            plate: of("plate", &PLATES),
+            feet: of("feet", &FEET),
+            tiers: 2 + roll(name, "tiers", 2),
+            sponge,
+            pattern: of("pattern", &PATTERNS),
+            filling,
+            frosting,
+            drip: of("drip", &DRIPS),
+            piping: of("piping", &PIPINGS),
+            sprinkles: of("sprinkles", &SPRINKLINGS),
+            topper,
+            accessory: of("accessory", &ACCESSORIES),
+            gloves: of("gloves", &GLOVES),
+            prop,
+            trim: of("trim", &ACCENTS),
+            hold: of("hold", &ACCENTS),
+            shoes: of("shoes", &ACCENTS),
             epic: false,
         }
     }
 
-    /// The same cake at its grandest, for the cake of the day: three tiers on a stand, a crown on
-    /// top, a heart on its middle tier and sparkles all around. Only the cake of the day gets
-    /// the crown.
+    /// The same cake, crowned, for the cake of the day: the crown takes the topper's place and the
+    /// hands are empty. Every other layer is the cake's own. Only the cake of the day is crowned.
     pub fn epic(name: &str) -> Look {
         Look {
-            tiers: 5,
-            stand: true,
+            topper: "crown",
+            prop: "none",
             epic: true,
             ..Look::of(name)
         }
     }
+
+    /// The same cake with one layer's part set, for the design system to show each part of a list.
+    /// The shop never calls this: there, nobody picks. The part must be one of the layer's own, and
+    /// a shown part may clash with the cake it is shown on, so what it clashes with steps aside.
+    pub fn showing(mut self, layer: &str, part: &str) -> Option<Look> {
+        let part = LAYERS.iter().find(|l| l.name == layer)?.parts.iter().find(|p| **p == part)?;
+        // another part of `list` that is none of the cake's sponges
+        let other = |list: &'static [&'static str], sponge: [&str; 3]| list.iter().find(|p| !sponge.contains(p)).copied();
+        match layer {
+            "plate" => self.plate = part,
+            "feet" => self.feet = part,
+            "tiers" => self.tiers = part.parse().ok()?,
+            "sponge-1" | "sponge-2" | "sponge-3" => {
+                let at = usize::from(layer.as_bytes()[7] - b'1');
+                let was = std::mem::replace(&mut self.sponge[at], part);
+                // the sponge that had this flavour takes the one it replaced
+                if let Some(i) = (0..3).find(|i| *i != at && self.sponge[*i] == *part) {
+                    self.sponge[i] = was;
+                }
+            }
+            "pattern" => self.pattern = part,
+            "filling" => self.filling = part,
+            "frosting" => self.frosting = part,
+            "drip" => self.drip = part,
+            "piping" => self.piping = part,
+            "sprinkles" => self.sprinkles = part,
+            "topper" => self.topper = part,
+            "accessory" => self.accessory = part,
+            "gloves" => self.gloves = part,
+            "prop" => self.prop = part,
+            "trim" => (self.trim, self.topper) = (part, "star"),
+            "hold" => (self.hold, self.prop) = (part, "balloon"),
+            "shoes" => (self.shoes, self.feet) = (part, "shoes"),
+            _ => return None,
+        }
+        if layer == "filling" || layer == "frosting" {
+            // a sponge of this flavour moves to one no sponge, filling or frosting of the cake has
+            for i in 0..3 {
+                if self.sponge[i] == *part {
+                    let taken = [self.sponge[0], self.sponge[1], self.sponge[2], self.filling, self.frosting];
+                    self.sponge[i] = FLAVOURS.into_iter().find(|f| !taken.contains(f))?;
+                }
+            }
+        }
+        if layer != "filling" && self.sponge.contains(&self.filling) {
+            self.filling = other(&FILLINGS, self.sponge)?;
+        }
+        if layer != "frosting" && self.sponge.contains(&self.frosting) {
+            self.frosting = other(&FROSTINGS, self.sponge)?;
+        }
+        if BIG_TOPPERS.contains(&self.topper) {
+            if matches!(layer, "prop" | "hold") {
+                self.topper = "cherry";
+            } else {
+                self.prop = "none";
+            }
+        }
+        // the third sponge shows only on a third tier
+        if layer == "sponge-3" {
+            self.tiers = 3;
+        }
+        Some(self)
+    }
+
+    /// The part of one layer of [`LAYERS`].
+    #[cfg(test)]
+    fn part(&self, layer: &str) -> Option<&'static str> {
+        Some(match layer {
+            "plate" => self.plate,
+            "feet" => self.feet,
+            "tiers" => if self.tiers == 2 { "2" } else { "3" },
+            "sponge-1" => self.sponge[0],
+            "sponge-2" => self.sponge[1],
+            "sponge-3" => self.sponge[2],
+            "pattern" => self.pattern,
+            "filling" => self.filling,
+            "frosting" => self.frosting,
+            "drip" => self.drip,
+            "piping" => self.piping,
+            "sprinkles" => self.sprinkles,
+            "topper" => self.topper,
+            "accessory" => self.accessory,
+            "gloves" => self.gloves,
+            "prop" => self.prop,
+            "trim" => self.trim,
+            "hold" => self.hold,
+            "shoes" => self.shoes,
+            _ => return None,
+        })
+    }
+
+    /// The parts as attributes of the svg: `ui.css` hangs the colours, the patterns' strength and
+    /// the motion on these. Every value is one of the words above, never text from outside.
+    fn data(&self) -> String {
+        format!(
+            " data-recipe=\"{RECIPE}\" data-sponge=\"{}\" data-sponge-2=\"{}\" data-sponge-3=\"{}\" data-pattern=\"{}\" data-filling=\"{}\" data-frosting=\"{}\" data-gloves=\"{}\" data-topper=\"{}\" data-prop=\"{}\" data-trim=\"{}\" data-hold=\"{}\" data-shoes=\"{}\"",
+            self.sponge[0],
+            self.sponge[1],
+            self.sponge[2],
+            self.pattern,
+            self.filling,
+            self.frosting,
+            self.gloves,
+            self.topper,
+            self.prop,
+            self.trim,
+            self.hold,
+            self.shoes
+        )
+    }
+}
+
+/// One named layer of a drawing: the group `ui.css` hooks on, and the part it holds. Nothing has an
+/// `id`, so any number of cakes share a page.
+fn layer(name: &str, part: &str, body: &str) -> String {
+    if body.is_empty() {
+        return String::new();
+    }
+    format!("<g class=\"l-{name}\" data-part=\"{part}\">{body}</g>")
 }
 
 /// One tier: the half-widths of its top, and the height of its top and of its foot.
@@ -121,76 +434,20 @@ struct Tier {
     bot: f64,
 }
 
-/// The tiers of a cake, bottom first. All stand on the plate at the same place.
+/// The tiers of a cake, bottom first. Every cake has the same bottom tier, tall enough for a whole
+/// face between its icing and its filling; what differs is what is stacked on it. The cut is always
+/// in the top tier, so a served slice never takes a piece of the face.
 fn tiers(n: usize) -> Vec<Tier> {
     let t = |rx: f64, ry: f64, top: f64, bot: f64| Tier { rx, ry, top, bot };
+    let base = t(50.0, 13.0, 55.0, 92.0);
     match n {
-        1 => vec![t(50.0, 14.0, 52.0, 90.0)],
-        2 => vec![t(50.0, 14.0, 66.0, 90.0), t(36.0, 11.0, 42.0, 64.0)],
-        3 => vec![
-            t(50.0, 14.0, 70.0, 90.0),
-            t(37.0, 11.0, 50.0, 68.0),
-            t(25.0, 8.0, 31.0, 48.0),
-        ],
-        _ => vec![
-            t(50.0, 14.0, 76.0, 92.0),
-            t(43.0, 12.0, 62.0, 78.0),
-            t(35.0, 10.0, 48.0, 64.0),
-            t(27.0, 8.0, 36.0, 50.0),
-            t(18.0, 6.0, 25.0, 38.0),
-        ],
+        2 => vec![base, t(34.0, 10.0, 29.0, 54.0)],
+        _ => vec![base, t(37.0, 10.0, 41.0, 54.0), t(25.0, 8.0, 24.0, 39.0)],
     }
 }
 
-/// The odd things stuck on the cake of the day, in the words the page's text description uses.
-pub const ODDITIES: &str = "a heart, an eyeball, a lightning bolt, a flag, a crescent moon and a lollipop";
-
-/// The oddities of the cake of the day (the heart is drawn with the tiers): all at fixed places
-/// round the five tiers, so they never cover the crown or the cut. Nothing for fewer tiers.
-fn oddities(all: &[Tier]) -> String {
-    let mut s = String::new();
-    if all.len() < 5 {
-        return s;
-    }
-    // an eyeball on the front of the middle tier
-    let m = &all[2];
-    let (ex, ey) = (CX, m.top + m.ry + 5.0);
-    s += &format!(
-        "<circle cx=\"{}\" cy=\"{}\" r=\"6.5\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2\"/><circle cx=\"{}\" cy=\"{}\" r=\"3\" fill=\"var(--fridge)\" stroke=\"{INK}\" stroke-width=\"1.5\"/><circle cx=\"{}\" cy=\"{}\" r=\"1.3\" fill=\"{INK}\"/>",
-        n(ex),
-        n(ey),
-        n(ex + 1.5),
-        n(ey + 0.5),
-        n(ex + 2.0),
-        n(ey + 0.8)
-    );
-    // a lightning bolt beside the cake, left
-    s += &format!(
-        "<polygon points=\"14,52 6,74 13,74 9,92 24,66 16,66 21,52\" fill=\"var(--pin)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
-    );
-    // a flag on a pole, right
-    s += &format!(
-        "<path d=\"M108 40 V92\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><path d=\"M108 42 L119 47 L108 53 Z\" fill=\"var(--bad-chip)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
-    );
-    // a crescent moon, top left
-    s += &format!(
-        "<path d=\"M26 5 A10 10 0 1 0 34 21 A12 12 0 0 1 26 5 Z\" fill=\"var(--serve)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
-    );
-    // a lollipop in the second tier from the top, leaning right
-    let p = &all[3];
-    s += &format!(
-        "<path d=\"M{} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><circle cx=\"{}\" cy=\"{}\" r=\"6\" fill=\"var(--wip)\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M{} {} a3 3 0 1 1 3 3 a1.5 1.5 0 1 1 -1.5 -1.5\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"1.4\" stroke-linecap=\"round\"/>",
-        n(CX + p.rx * 0.5),
-        n(p.top + p.ry + 2.0),
-        n(CX + p.rx * 0.5 + 6.0),
-        n(p.top - 4.0),
-        n(CX + p.rx * 0.5 + 6.0),
-        n(p.top - 8.0),
-        n(CX + p.rx * 0.5 + 3.0),
-        n(p.top - 8.0)
-    );
-    s
-}
+/// The face zone of the bottom tier, left, top, right, bottom: nothing but the face is drawn here.
+const FACE_ZONE: (f64, f64, f64, f64) = (34.0, 74.5, 86.0, 98.5);
 
 const LOUD_A: [&str; 8] = ["THE COSMIC", "THE FERAL", "THE MOLTEN", "THE ILLEGAL", "THE HAUNTED", "THE UNHINGED", "THE SCREAMING", "THE GLORIOUS"];
 const LOUD_B: [&str; 8] = ["VELVET", "NEON", "THUNDER", "WOBBLY", "CRIMSON", "TURBO", "MIDNIGHT", "GLITTER"];
@@ -220,7 +477,7 @@ fn rim(t: &Tier, a: f64, down: f64) -> (f64, f64) {
 fn sparkle(x: f64, y: f64, r: f64) -> String {
     let k = r * 0.3;
     format!(
-        "<path class=\"sparkle\" d=\"M{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} Z\" fill=\"var(--pin)\" stroke=\"{INK}\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/>",
+        "<path class=\"sparkle\" d=\"M{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} Z\" fill=\"var(--accent-gold)\" stroke=\"{INK}\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/>",
         n(x),
         n(y - r),
         n(x + k),
@@ -261,29 +518,35 @@ fn heart(x: f64, y: f64, r: f64, fill: &str) -> String {
     )
 }
 
+/// A cream rim, to draw under a `shape` outlined in ink: the ink is dark on both pages, so it is the
+/// rim that shows the shape's edge on the dark one.
+fn cream_rim(shape: &str, width: f64) -> String {
+    format!("<{shape} fill=\"{CREAM}\" stroke=\"{CREAM}\" stroke-width=\"{}\" stroke-linejoin=\"round\"/>", n(width))
+}
+
 /// What sits on top, standing on (`CX`, `y`).
-fn topping(kind: u64, y: f64) -> String {
+fn topping(kind: &str, y: f64) -> String {
     match kind {
-        0 => format!(
-            "<path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"4.5\" stroke-linecap=\"round\"/><path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linecap=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"5.5\" fill=\"var(--bad-chip)\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
+        "cherry" => format!(
+            "<path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"4.5\" stroke-linecap=\"round\"/><path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linecap=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"5.5\" fill=\"var(--accent-cherry)\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
             n(y - 4.0),
             y0 = n(y - 9.0)
         ),
-        1 => {
+        "candles" => {
             let mut s = String::new();
             for dx in [-9.0, 0.0, 9.0] {
+                let stick = format!("rect x=\"{}\" y=\"{}\" width=\"3\" height=\"10\"", n(CX + dx - 1.5), n(y - 11.0));
+                let flame = format!("circle cx=\"{}\" cy=\"{}\" r=\"2.5\"", n(CX + dx), n(y - 14.0));
+                s += &cream_rim(&stick, 4.0);
+                s += &cream_rim(&flame, 4.0);
                 s += &format!(
-                    "<rect x=\"{}\" y=\"{}\" width=\"3\" height=\"10\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.5\"/><circle cx=\"{}\" cy=\"{}\" r=\"2.5\" fill=\"var(--bake)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
-                    n(CX + dx - 1.5),
-                    n(y - 11.0),
-                    n(CX + dx),
-                    n(y - 14.0)
+                    "<{stick} fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.5\"/><{flame} fill=\"var(--accent-honey)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>"
                 );
             }
             s
         }
-        2 => format!(
-            "<path d=\"M54 {} Q60 {} 66 {} Q64 {} 60 {} Q56 {} 54 {} Z\" fill=\"var(--bad-chip)\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"2.5\" fill=\"var(--iced)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
+        "strawberry" => format!(
+            "<path d=\"M54 {} Q60 {} 66 {} Q64 {} 60 {} Q56 {} 54 {} Z\" fill=\"var(--accent-cherry)\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"2.5\" fill=\"var(--accent-leaf)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
             n(y - 8.0),
             n(y - 14.0),
             n(y - 8.0),
@@ -293,27 +556,52 @@ fn topping(kind: u64, y: f64) -> String {
             n(y - 8.0),
             n(y - 11.0)
         ),
-        3 => {
-            // a five-pointed star
-            let mut pts = String::new();
-            for i in 0..10 {
-                let r = if i % 2 == 0 { 7.5 } else { 3.2 };
-                let a = PI * (f64::from(i) / 5.0) - PI / 2.0;
-                pts += &format!("{},{} ", n(CX + r * a.cos()), n(y - 6.0 + r * a.sin()));
+        "star" => star(CX, y - 6.0, 7.5, TRIM, 2.0),
+        "flower" => {
+            let mut s = String::new();
+            for i in 0..5 {
+                let a = PI * (f64::from(i) / 2.5) - PI / 2.0;
+                s += &format!(
+                    "<circle cx=\"{}\" cy=\"{}\" r=\"4\" fill=\"{TRIM}\" stroke=\"{INK}\" stroke-width=\"2\"/>",
+                    n(CX + 4.6 * a.cos()),
+                    n(y - 7.0 + 4.6 * a.sin())
+                );
             }
-            format!(
-                "<polygon points=\"{}\" fill=\"var(--pin)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>",
-                pts.trim_end()
-            )
+            s + &format!("<circle cx=\"{CX}\" cy=\"{}\" r=\"3\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.5\"/>", n(y - 7.0))
         }
-        _ => heart(CX, y - 9.0, 4.0, "var(--wip)"),
+        "rainbow" => {
+            let mut s = format!(
+                "<path d=\"M{} {y0} A10.5 10.5 0 0 1 {} {y0}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"12.5\" stroke-linecap=\"butt\"/>",
+                n(CX - 10.5),
+                n(CX + 10.5),
+                y0 = n(y)
+            );
+            for (r, colour) in [(13.5, "var(--accent-cherry)"), (10.5, "var(--accent-gold)"), (7.5, "var(--accent-sky)")] {
+                s += &format!(
+                    "<path d=\"M{} {y0} A{r0} {r0} 0 0 1 {} {y0}\" fill=\"none\" stroke=\"{colour}\" stroke-width=\"3.2\"/>",
+                    n(CX - r),
+                    n(CX + r),
+                    y0 = n(y),
+                    r0 = n(r)
+                );
+            }
+            s
+        }
+        "flag" => format!(
+            "<path d=\"M{CX} {} V{}\" stroke=\"var(--page-line)\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><path d=\"M{CX} {} l13 4.5 l-13 4.5 Z\" fill=\"{TRIM}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>",
+            n(y + 1.0),
+            n(y - 17.0),
+            n(y - 17.0)
+        ),
+        "crown" => crown(y),
+        _ => heart(CX, y - 9.0, 4.0, TRIM),
     }
 }
 
 /// The crown of the cake of the day, standing on (`CX`, `y`).
 fn crown(y: f64) -> String {
     let mut s = format!(
-        "<path d=\"M49 {} L47 {} L53.5 {} L60 {} L66.5 {} L73 {} L71 {} Z\" fill=\"var(--pin)\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
+        "<path d=\"M49 {} L47 {} L53.5 {} L60 {} L66.5 {} L73 {} L71 {} Z\" fill=\"var(--crown)\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
         n(y),
         n(y - 12.0),
         n(y - 6.0),
@@ -322,7 +610,7 @@ fn crown(y: f64) -> String {
         n(y - 12.0),
         n(y)
     );
-    for (x, dy, fill) in [(47.0, 12.0, "var(--wip)"), (60.0, 15.0, "var(--fridge)"), (73.0, 12.0, "var(--wip)")] {
+    for (x, dy, fill) in [(47.0, 12.0, "var(--accent-berry)"), (60.0, 15.0, "var(--accent-sky)"), (73.0, 12.0, "var(--accent-berry)")] {
         s += &format!(
             "<circle cx=\"{}\" cy=\"{}\" r=\"2.6\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
             n(x),
@@ -332,37 +620,153 @@ fn crown(y: f64) -> String {
     s
 }
 
-/// The icing that hangs over the front of a tier, from angle `from` round the front to `to`
-/// (both between 0 and a half turn): scallops along the rim.
-fn drips(t: &Tier, from: f64, to: f64) -> String {
+/// The icing that hangs over the front of a tier, from angle `from` round the front to `to` (both
+/// between 0 and a half turn). Every kind ends where the next tier's would, and over the face none
+/// hangs lower than the top of the face zone.
+fn drips(t: &Tier, from: f64, to: f64, kind: &str) -> String {
     let span = to - from;
     if span < 0.2 {
         return String::new();
     }
-    let steps = ((span / (PI / 7.0)).round() as usize).max(1);
+    let per = if kind == "ruffle" { PI / 13.0 } else { PI / 8.0 };
+    let steps = ((span / per).round() as usize).max(1);
     let (x0, y0) = rim(t, to, 0.0);
     let mut d = format!("M{} {}", n(x0), n(y0));
     for k in 1..=steps {
-        // from the left end back to the right, each scallop hanging below the rim
+        // from the left end back to the right, each one hanging below the rim
         let a = to - span * (k as f64) / (steps as f64);
         let (x, y) = rim(t, a, 0.0);
-        let r = t.rx * (span / (steps as f64)) * 0.55;
-        d += &format!(" A{} {} 0 0 0 {} {}", n(r), n(r * 1.25), n(x), n(y));
+        let mid = rim(t, a + span / (steps as f64) / 2.0, 0.0);
+        let hang = match kind {
+            "drops" if k % 2 == 0 => 2.5,
+            "drops" => 5.5,
+            "ruffle" => 4.0,
+            _ => 5.5,
+        };
+        // a quadratic curve reaches half way to its control point
+        d += &format!(" Q{} {} {} {}", n(mid.0), n(mid.1 + hang * 2.0), n(x), n(y));
     }
     d += &format!(" A{} {} 0 0 1 {} {} Z", n(t.rx), n(t.ry), n(x0), n(y0));
-    format!("<path d=\"{d}\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>")
+    format!("<path d=\"{d}\" fill=\"{DRIP}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>")
 }
 
-/// The front of a tier from angle `from` to `to` (both between 0 and a half turn): its sponge,
-/// its line of filling, its sprinkles.
-fn side(t: &Tier, from: f64, to: f64, sponge: &str, filling: &str, seed: u64) -> String {
+/// A spot on the front of a tier at angle `a`, `down` below its top, if the tier is whole there
+/// (between `from` and `to`) and, on the bottom tier, it is clear of the face.
+fn spot(t: &Tier, a: f64, down: f64, from: f64, to: f64) -> Option<(f64, f64)> {
+    let (x, y) = rim(t, a, down);
+    let (l, u, r, b) = FACE_ZONE;
+    let on_face = x > l - 3.0 && x < r + 3.0 && y > u - 3.0 && y < b + 3.0;
+    (a > from + 0.14 && a < to - 0.14 && !on_face).then_some((x, y))
+}
+
+/// The marks on a tier's sponge, all in one colour whose strength is `ui.css`'s to set.
+fn pattern(t: &Tier, from: f64, to: f64, kind: &str) -> String {
+    let h = t.bot - t.top;
+    let mut s = String::new();
+    let cols = if t.rx > 40.0 { 15 } else { 10 };
+    for c in 1..cols {
+        let a = PI * f64::from(c) / f64::from(cols);
+        if kind == "stripes" {
+            if let (Some((x, y)), Some(_)) = (spot(t, a, 6.0, from, to), spot(t, a, h * 0.5, from, to)) {
+                s += &format!("<path d=\"M{} {} V{}\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"3\"/>", n(x), n(y), n(y + h - 7.0));
+            }
+            continue;
+        }
+        let rows = if h > 30.0 { 4 } else { 2 };
+        for r in 0..rows {
+            if (c + r) % 2 == 0 {
+                continue;
+            }
+            let down = 9.0 + (h - 14.0) * f64::from(r) / f64::from(rows - 1).max(1.0);
+            let Some((x, y)) = spot(t, a, down, from, to) else {
+                continue;
+            };
+            s += &match kind {
+                "dots" => format!("<circle cx=\"{}\" cy=\"{}\" r=\"1.9\" fill=\"{CREAM}\"/>", n(x), n(y)),
+                _ => format!("<rect x=\"{}\" y=\"{}\" width=\"4.4\" height=\"4.4\" fill=\"{CREAM}\"/>", n(x - 2.2), n(y - 2.2)),
+            };
+        }
+    }
+    s
+}
+
+/// The sprinkles on a tier: where they fall and their colours come from their own stream.
+fn sprinkling(t: &Tier, from: f64, to: f64, look: &Look, tier: usize) -> String {
+    let h = t.bot - t.top;
+    let mut s = String::new();
+    if look.sprinkles == "none" {
+        return s;
+    }
+    let count = if tier == 0 { 8 } else { 5 };
+    for k in 0..count {
+        let bits = hash(&format!("{RECIPE}/sprinkles/{tier}/{k}/{}", look.name));
+        let a = PI * (0.08 + 0.84 * (k as f64) / f64::from(count - 1));
+        let down = h * (0.42 + 0.1 * (bits % 4) as f64);
+        let Some((x, y)) = spot(t, a, down, from, to) else {
+            continue;
+        };
+        let fill = SPRINKLE[(bits >> 8) as usize % 5];
+        s += &match look.sprinkles {
+            "capsules" => {
+                let tilt = if bits >> 16 & 1 == 0 { 1.6 } else { -1.6 };
+                format!(
+                    "<path d=\"M{} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"4\" stroke-linecap=\"round\"/><path d=\"M{} {} L{} {}\" stroke=\"{fill}\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>",
+                    n(x - 1.8),
+                    n(y - tilt),
+                    n(x + 1.8),
+                    n(y + tilt),
+                    n(x - 1.8),
+                    n(y - tilt),
+                    n(x + 1.8),
+                    n(y + tilt)
+                )
+            }
+            "pearls" => format!("<circle cx=\"{}\" cy=\"{}\" r=\"2\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"1\"/>", n(x), n(y)),
+            _ => star(x, y, 3.4, fill, 1.0),
+        };
+    }
+    s
+}
+
+/// The piping round the foot of a tier that stands on another, from the left round to the right.
+fn piping(t: &Tier, from: f64, to: f64, kind: &str) -> String {
+    let h = t.bot - t.top;
+    let mut s = String::new();
+    if kind == "none" || to - from < 0.3 {
+        return s;
+    }
+    let steps = ((to - from) * t.rx / 6.0).round().max(2.0) as usize;
+    for k in 0..=steps {
+        let a = from + (to - from) * (k as f64) / (steps as f64);
+        let (x, y) = rim(t, a, h);
+        s += &match kind {
+            "beads" => format!("<circle cx=\"{}\" cy=\"{}\" r=\"2.6\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.3\"/>", n(x), n(y)),
+            "shells" => format!(
+                "<path d=\"M{} {} q3.2 -6.4 6.4 0 q-3.2 3 -6.4 0 Z\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.3\" stroke-linejoin=\"round\"/>",
+                n(x - 3.2),
+                n(y + 1.0)
+            ),
+            _ => format!(
+                "<ellipse cx=\"{x}\" cy=\"{y}\" rx=\"3.6\" ry=\"2.1\" transform=\"rotate(-30 {x} {y})\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.3\"/>",
+                x = n(x),
+                y = n(y)
+            ),
+        };
+    }
+    s
+}
+
+/// The front of a tier from angle `from` to `to` (both between 0 and a half turn): its sponge, its
+/// pattern, its line of filling and its sprinkles, each its own layer.
+fn side(t: &Tier, from: f64, to: f64, look: &Look, tier: usize) -> String {
     if to - from < 0.02 {
         return String::new();
     }
     let h = t.bot - t.top;
     let (ax, ay) = rim(t, from, 0.0);
     let (bx, by) = rim(t, to, 0.0);
-    let mut s = format!(
+    let sponge = SPONGE[tier];
+    let body = format!(
         "<path d=\"M{} {} A{} {} 0 0 1 {} {} V{} A{} {} 0 0 0 {} {} Z\" fill=\"{sponge}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
         n(ax),
         n(ay),
@@ -377,10 +781,12 @@ fn side(t: &Tier, from: f64, to: f64, sponge: &str, filling: &str, seed: u64) ->
         n(ay + h)
     );
     let inset = 0.04_f64.min((to - from) / 4.0);
-    let (fx, fy) = rim(t, from + inset, h * 0.55);
-    let (gx, gy) = rim(t, to - inset, h * 0.55);
-    s += &format!(
-        "<path d=\"M{} {} A{} {} 0 0 1 {} {}\" fill=\"none\" stroke=\"{filling}\" stroke-width=\"4\"/>",
+    // on the bottom tier the filling runs under the face, near the foot
+    let low = if tier == 0 { h - 3.6 } else { h * 0.72 };
+    let (fx, fy) = rim(t, from + inset, low);
+    let (gx, gy) = rim(t, to - inset, low);
+    let filling = format!(
+        "<path d=\"M{} {} A{} {} 0 0 1 {} {}\" fill=\"none\" stroke=\"{FILLING}\" stroke-width=\"3.4\"/>",
         n(fx),
         n(fy),
         n(t.rx),
@@ -388,26 +794,26 @@ fn side(t: &Tier, from: f64, to: f64, sponge: &str, filling: &str, seed: u64) ->
         n(gx),
         n(gy)
     );
-    // capsule sprinkles, where the hash lets them fall
-    for k in 0..5u32 {
-        let bits = seed >> (k * 5);
-        let a = PI * (0.12 + 0.19 * f64::from(k));
-        if a < from + 0.12 || a > to - 0.12 {
-            continue;
-        }
-        let down = if bits & 1 == 0 { h * 0.28 } else { h * 0.8 };
-        let (x, y) = rim(t, a, down);
-        let tilt = if bits & 2 == 0 { 1.6 } else { -1.6 };
-        s += &format!(
-            "<path d=\"M{} {} L{} {}\" stroke=\"{}\" stroke-width=\"2.4\" stroke-linecap=\"round\"/>",
-            n(x - 1.8),
-            n(y - tilt),
-            n(x + 1.8),
-            n(y + tilt),
-            SPRINKLE[((bits >> 2) % 5) as usize]
-        );
+    let marks = if look.pattern == "plain" { String::new() } else { pattern(t, from, to, look.pattern) };
+    layer("sponge", look.sponge[tier], &body)
+        + &layer("pattern", look.pattern, &marks)
+        + &layer("filling", look.filling, &filling)
+        + &layer("sprinkles", look.sprinkles, &sprinkling(t, from, to, look, tier))
+}
+
+/// A five-pointed star round (`x`, `y`).
+fn star(x: f64, y: f64, r: f64, fill: &str, edge: f64) -> String {
+    let mut pts = String::new();
+    for i in 0..10 {
+        let r = if i % 2 == 0 { r } else { r * 0.43 };
+        let a = PI * (f64::from(i) / 5.0) - PI / 2.0;
+        pts += &format!("{},{} ", n(x + r * a.cos()), n(y + r * a.sin()));
     }
-    s
+    format!(
+        "<polygon points=\"{}\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"{}\" stroke-linejoin=\"round\"/>",
+        pts.trim_end(),
+        n(edge)
+    )
 }
 
 /// One cut face of a tier, from its centre out to the rim at angle `a`: the rainbow inside.
@@ -440,59 +846,404 @@ fn cut_face(t: &Tier, a: f64) -> String {
     )
 }
 
+/// How a cake feels: where its slices stand, as a face.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mood {
+    /// no slices: fast asleep
+    Asleep,
+    /// every slice planned, none served: wide awake, arms up
+    Eager,
+    /// some served: a wink and a wave
+    Cheeky,
+    /// all served: beaming
+    Proud,
+}
+
+impl Mood {
+    /// The `data-mood` of a drawing, which the stylesheet's motion reads.
+    fn name(self) -> &'static str {
+        match self {
+            Mood::Asleep => "asleep",
+            Mood::Eager => "eager",
+            Mood::Cheeky => "cheeky",
+            Mood::Proud => "proud",
+        }
+    }
+}
+
+fn mood(slices: &[SliceState]) -> Mood {
+    let served = slices.iter().filter(|x| **x == SliceState::Served).count();
+    match (served, slices.len()) {
+        (_, 0) => Mood::Asleep,
+        (0, _) => Mood::Eager,
+        (s, n) if s == n => Mood::Proud,
+        _ => Mood::Cheeky,
+    }
+}
+
+/// A part in words, for a screen reader; nothing for a part that is not there.
+fn part_told(part: &str) -> Option<&'static str> {
+    Some(match part {
+        "bow" => "a bow",
+        "glasses" => "round glasses",
+        "freckles" => "freckles",
+        "moustache" => "a curly moustache",
+        "lashes" => "long eyelashes",
+        "balloon" => "a balloon",
+        "spoon" => "a spoon",
+        "lollipop" => "a lollipop",
+        "wand" => "a star wand",
+        "pennant" => "a little flag",
+        "crown" => "a crown",
+        _ => return None,
+    })
+}
+
+/// The mascot in words, for a screen reader: it matches the drawing.
+pub fn cake_told(slices: &[SliceState], look: &Look) -> String {
+    let who = if look.epic {
+        "a cake with a face, a crown"
+    } else {
+        "a cake with a face"
+    };
+    let mut with = String::new();
+    if let Some(wears) = part_told(look.accessory) {
+        with += &format!(" and {wears}");
+    }
+    if let Some(holds) = part_told(look.prop) {
+        with += &format!(", holding {holds}");
+    }
+    let does = match mood(slices) {
+        Mood::Asleep => "fast asleep",
+        Mood::Eager => "wide awake, ready to be sliced",
+        Mood::Cheeky => "winking and grinning, with slices gone",
+        Mood::Proud => "beaming, with every slice served",
+    };
+    format!("The drawing: {who}{with}, {does}.")
+}
+
+/// A slice's mascot in words, for a screen reader.
+pub fn slice_told(state: SliceState) -> &'static str {
+    match state {
+        SliceState::Served => "The drawing: a happy slice on a plate, holding a fork.",
+        SliceState::Planned => "The drawing: a slice with a dashed outline, peeking out and waiting.",
+    }
+}
+
+/// One open eye: cream with an ink edge, a pupil and a shine. Circles only.
+fn eye(x: f64, y: f64, r: f64) -> String {
+    format!(
+        "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.8\"/><circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{INK}\"/><circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{CREAM}\"/>",
+        n(x),
+        n(y),
+        n(r),
+        n(x + r * 0.1),
+        n(y + r * 0.1),
+        n(r * 0.64),
+        n(x - r * 0.15),
+        n(y - r * 0.2),
+        n(r * 0.25)
+    )
+}
+
+/// A line drawn twice, a cream edge under the ink, so it shows on any sponge and on the dark page.
+fn edged(d: &str, width: f64) -> String {
+    format!(
+        "<path d=\"{d}\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"{d}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>",
+        n(width + 2.6),
+        n(width)
+    )
+}
+
+/// A closed eye: a lid curving up (glad) or down (asleep).
+fn lid(x: f64, y: f64, r: f64, up: bool) -> String {
+    let dip = if up { -r * 1.5 } else { r * 1.2 };
+    edged(
+        &format!("M{} {} q{} {} {} 0", n(x - r), n(y - dip * 0.25), n(r), n(dip), n(r * 2.0)),
+        2.2,
+    )
+}
+
+/// A grinning mouth with a tongue, its top lip centred on (`x`, `y`), `w` its half-width.
+fn grin(x: f64, y: f64, w: f64) -> String {
+    format!(
+        "<path d=\"M{} {} Q{} {} {} {} Q{} {} {} {} Z\" fill=\"{INK}\" stroke=\"{CREAM}\" stroke-width=\"3\" paint-order=\"stroke\" stroke-linejoin=\"round\"/><path d=\"M{} {} q{} {} {} 0 q{} {} {} 0 Z\" fill=\"var(--tongue)\"/>",
+        n(x - w),
+        n(y),
+        n(x),
+        n(y + w * 0.35),
+        n(x + w),
+        n(y),
+        n(x),
+        n(y + w * 2.3),
+        n(x - w),
+        n(y),
+        n(x - w * 0.45),
+        n(y + w * 0.85),
+        n(w * 0.45),
+        n(-w * 0.35),
+        n(w * 0.9),
+        n(-w * 0.45),
+        n(w * 0.5),
+        n(-w * 0.9)
+    )
+}
+
+/// The face of a cake, its eyes on the line `y` either side of `x`.
+struct Face {
+    x: f64,
+    y: f64,
+    /// from the middle to each eye
+    gap: f64,
+    /// an eye's radius
+    r: f64,
+    /// from the eyes down to the mouth
+    drop: f64,
+}
+
+fn face(f: &Face, mood: Mood, wears: &str) -> String {
+    let (l, r, m) = (f.x - f.gap, f.x + f.gap, f.y + f.drop);
+    let mut s = String::new();
+    for x in [l - f.r * 0.9, r + f.r * 0.9] {
+        s += &format!(
+            "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"var(--c-cheeks)\" stroke=\"{CREAM}\" stroke-width=\"1\"/>",
+            n(x),
+            n(f.y + f.r * 1.45),
+            n(f.r * 0.5)
+        );
+    }
+    // the lenses of round glasses, behind the eyes
+    if wears == "glasses" {
+        for x in [l, r] {
+            s += &format!(
+                "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.8\"/>",
+                n(x),
+                n(f.y),
+                n(f.r * 1.55)
+            );
+        }
+    }
+    s += "<g class=\"eyes\">";
+    s += &match mood {
+        Mood::Asleep => lid(l, f.y, f.r * 0.9, false) + &lid(r, f.y, f.r * 0.9, false),
+        Mood::Eager => eye(l, f.y, f.r * 1.1) + &eye(r, f.y, f.r * 1.1),
+        Mood::Cheeky => eye(l, f.y, f.r) + &lid(r, f.y, f.r * 0.9, true),
+        Mood::Proud => lid(l, f.y, f.r, true) + &lid(r, f.y, f.r, true),
+    };
+    s += "</g>";
+    match wears {
+        // a bow, beside the left eye
+        "bow" => {
+            let (x, y) = (l - f.r * 2.0, f.y - f.r * 1.6);
+            s += &format!(
+                "<path d=\"M{x0} {y0} l-7 -4.6 v9.2 Z M{x0} {y0} l7 -4.6 v9.2 Z\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"4.2\" stroke-linejoin=\"round\"/><path d=\"M{x0} {y0} l-7 -4.6 v9.2 Z M{x0} {y0} l7 -4.6 v9.2 Z\" fill=\"{TRIM}\" stroke=\"{INK}\" stroke-width=\"1.8\" stroke-linejoin=\"round\"/><circle cx=\"{x0}\" cy=\"{y0}\" r=\"2.3\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.4\"/>",
+                x0 = n(x),
+                y0 = n(y)
+            );
+        }
+        // the bridge of the glasses
+        "glasses" => {
+            s += &format!(
+                "<path d=\"M{} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"1.6\"/>",
+                n(l + f.r * 1.55),
+                n(f.y),
+                n(r - f.r * 1.55),
+                n(f.y)
+            );
+        }
+        // freckles
+        "freckles" => {
+            for x in [l - f.r * 0.9, r + f.r * 0.9] {
+                for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, 1.8)] {
+                    s += &format!(
+                        "<circle cx=\"{}\" cy=\"{}\" r=\"0.7\" fill=\"{INK}\"/>",
+                        n(x + dx),
+                        n(f.y + f.r * 1.4 + dy)
+                    );
+                }
+            }
+        }
+        // long eyelashes: three on the outside of each eye
+        "lashes" => {
+            for (x, side) in [(l, -1.0), (r, 1.0)] {
+                for (dx, dy) in [(0.45, -1.0), (0.85, -0.7), (1.05, -0.25)] {
+                    s += &format!(
+                        "<path d=\"M{} {} l{} {}\" stroke=\"{INK}\" stroke-width=\"1.5\" stroke-linecap=\"round\"/>",
+                        n(x + side * dx * f.r),
+                        n(f.y + dy * f.r),
+                        n(side * dx * 2.6),
+                        n(dy * 2.6)
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    s += &match mood {
+        Mood::Asleep => format!(
+            "<circle cx=\"{}\" cy=\"{}\" r=\"2\" fill=\"{INK}\" stroke=\"{CREAM}\" stroke-width=\"1.2\"/>",
+            n(f.x),
+            n(m + 1.5)
+        ),
+        Mood::Eager => grin(f.x, m - 1.5, 5.0),
+        Mood::Cheeky => edged(&format!("M{} {} q7 7.5 13 -2", n(f.x - 6.5), n(m - 1.0)), 2.6),
+        Mood::Proud => grin(f.x, m - 2.5, 7.0),
+    };
+    if wears == "moustache" {
+        s += &format!(
+            "<path d=\"M{x} {y} c-2 -3 -6 -2.5 -7 0 c-1 1.5 -3 1 -3.5 -.5 c-.5 4 6 5 10.5 2 c4.5 3 11 2 10.5 -2 c-.5 1.5 -2.5 2 -3.5 .5 c-1 -2.5 -5 -3 -7 0 Z\" fill=\"{INK}\" stroke=\"{CREAM}\" stroke-width=\"0.8\" stroke-linejoin=\"round\"/>",
+            x = n(f.x),
+            y = n(m - 4.6)
+        );
+    }
+    s
+}
+
+/// One arm, from the cake's side out to a mitten.
+fn arm(x: f64, y: f64, dx: f64, dy: f64, class: &str) -> String {
+    let d = format!("M{} {} q{} {} {} {}", n(x), n(y), n(dx), n(dy * 0.2), n(dx), n(dy));
+    format!(
+        "<g{class}><path d=\"{d}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"6\" stroke-linecap=\"round\"/><path d=\"{d}\" fill=\"none\" stroke=\"{GLOVE}\" stroke-width=\"2.8\" stroke-linecap=\"round\"/><circle cx=\"{}\" cy=\"{}\" r=\"3.6\" fill=\"{GLOVE}\" stroke=\"{INK}\" stroke-width=\"1.8\"/></g>",
+        n(x + dx),
+        n(y + dy)
+    )
+}
+
+/// Where every face goes: the side of the bottom tier, inside [`FACE_ZONE`].
+const FACE: Face = Face { x: 60.0, y: 82.0, gap: 14.0, r: 6.5, drop: 10.5 };
+
+/// Two little feet over the edge of the plate.
+fn feet(kind: &str) -> String {
+    let mut s = String::new();
+    for x in [38.0, 82.0] {
+        s += &match kind {
+            "boots" => format!(
+                "<path d=\"M{} 102 h9 v7 q4 .5 4 6.5 h-13 Z\" fill=\"{SHOES}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>",
+                n(x - 6.5)
+            ),
+            "paws" => format!(
+                "<ellipse cx=\"{}\" cy=\"111\" rx=\"7\" ry=\"4.8\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M{} 112 v3 M{} 112 v3\" stroke=\"{INK}\" stroke-width=\"1.4\" stroke-linecap=\"round\"/>",
+                n(x),
+                n(x - 2.2),
+                n(x + 2.2)
+            ),
+            _ => format!(
+                "<rect x=\"{}\" y=\"107\" width=\"13\" height=\"8.5\" rx=\"4.2\" fill=\"{SHOES}\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M{} 110 h4\" stroke=\"{CREAM}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/>",
+                n(x - 6.5),
+                n(x - 2.0)
+            ),
+        };
+    }
+    s
+}
+
+/// What the left hand, at (x, y), holds: thin, and above the hand, so it never crosses the face.
+fn prop(kind: &str, x: f64, y: f64) -> String {
+    if kind == "none" {
+        return String::new();
+    }
+    let (tx, ty) = (x + 4.0, y - 17.0);
+    if kind == "balloon" {
+        let top = ty.min(40.0);
+        let string = format!("M{} {} Q{} {} 9.5 {}", n(x), n(y), n(x - 3.0), n((y + top) / 2.0), n(top));
+        // the string is cream edged with ink, as a stick is, so it shows on a light and a dark page
+        return format!(
+            "<path d=\"{string}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"3\" stroke-linecap=\"round\"/><path d=\"{string}\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"1.2\" stroke-linecap=\"round\"/><ellipse cx=\"9.5\" cy=\"{}\" rx=\"7\" ry=\"8.5\" fill=\"{HOLD}\" stroke=\"{INK}\" stroke-width=\"1.8\"/>",
+            n(top - 8.5)
+        );
+    }
+    let stick = format!("M{} {} L{} {}", n(x - 1.0), n(y + 5.0), n(tx), n(ty));
+    let head = match kind {
+        "spoon" => format!(
+            "<ellipse cx=\"{}\" cy=\"{}\" rx=\"4\" ry=\"5.5\" fill=\"var(--accent-honey)\" stroke=\"{INK}\" stroke-width=\"1.8\"/>",
+            n(tx),
+            n(ty - 3.0)
+        ),
+        "lollipop" => format!(
+            "<circle cx=\"{x}\" cy=\"{y}\" r=\"6\" fill=\"{HOLD}\" stroke=\"{INK}\" stroke-width=\"1.8\"/><path d=\"M{x} {y} q3 -3 0 -4.4 q-4.6 0 -4 5\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/>",
+            x = n(tx),
+            y = n(ty - 4.0)
+        ),
+        "wand" => star(tx, ty - 3.0, 6.0, HOLD, 1.6),
+        _ => format!(
+            "<path d=\"M{} {} l11 4.5 l-9.5 5 Z\" fill=\"{HOLD}\" stroke=\"{INK}\" stroke-width=\"1.8\" stroke-linejoin=\"round\"/>",
+            n(tx),
+            n(ty)
+        ),
+    };
+    format!(
+        "<path d=\"{stick}\" stroke=\"{INK}\" stroke-width=\"3.4\" stroke-linecap=\"round\"/><path d=\"{stick}\" stroke=\"{CREAM}\" stroke-width=\"1.2\" stroke-linecap=\"round\"/>{head}"
+    )
+}
+
+/// What makes a cake a character: feet, two arms, what one hand holds, a face, what the face
+/// wears, and what floats round its mood. Parts come from `look`, pose and expression from `mood`.
+fn mascot(look: &Look, base: &Tier, mood: Mood) -> String {
+    let (dl, dr) = match mood {
+        Mood::Asleep => (9.0, 9.0),
+        Mood::Eager => (-17.0, -17.0),
+        Mood::Cheeky => (9.0, -18.0),
+        Mood::Proud => (-18.0, -18.0),
+    };
+    let y = base.top + (base.bot - base.top) * 0.6;
+    let (left, right) = (CX - base.rx, CX + base.rx);
+    let wave = if mood == Mood::Asleep { "" } else { " class=\"wave\"" };
+    let mut s = layer("feet", look.feet, &feet(look.feet));
+    s += &layer("props", look.prop, &prop(look.prop, left - 5.5, y + dl));
+    s += &layer("arms", look.gloves, &(arm(left, y, -5.5, dl, "") + &arm(right, y, 5.5, dr, wave)));
+    s += &layer("face", mood.name(), &face(&FACE, mood, look.accessory));
+    let floats: String = match mood {
+        Mood::Asleep => [(88.0, 34.0, 5.0), (97.0, 23.0, 6.5), (108.0, 9.0, 8.0)]
+            .iter()
+            .map(|(x, y, k)| edged(&format!("M{} {} h{k} l-{k} {k} h{k}", n(*x), n(*y)), 2.0))
+            .collect(),
+        Mood::Proud if !look.epic => [(106.0, 26.0, 4.6), (24.0, 16.0, 2.8), (14.0, 30.0, 4.0)]
+            .iter()
+            // the third would sit where the left hand's prop is
+            .take(if look.prop == "none" { 3 } else { 2 })
+            .map(|(x, y, r)| heart(*x, *y, *r, "var(--accent-berry)"))
+            .collect(),
+        _ => String::new(),
+    };
+    s + &layer("mood", mood.name(), &floats)
+}
+
 /// A cake with `look`, sliced as `slices` says: every served slice is a piece gone from the top
 /// tier (at most seven tenths of it, so there is always cake left), and the planned ones are
 /// scored on the icing. No slices at all is a whole, unscored cake. `class` is the drawing's CSS
 /// class.
 pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
+    let mood = mood(slices);
     let mut s = format!(
-        "<svg class=\"{class}\" viewBox=\"0 0 120 120\" aria-hidden=\"true\" focusable=\"false\">"
+        "<svg class=\"{class}\" viewBox=\"0 0 120 120\"{} data-mood=\"{}\" aria-hidden=\"true\" focusable=\"false\">",
+        look.data(),
+        mood.name()
     );
     if look.epic {
-        for (x, y, r) in [
-            (9.0, 26.0, 6.0),
-            (110.0, 16.0, 5.0),
-            (116.0, 70.0, 3.0),
-            (108.0, 56.0, 6.0),
-            (4.0, 40.0, 3.5),
-            (94.0, 34.0, 3.5),
-            (30.0, 44.0, 3.0),
-            (100.0, 78.0, 4.0),
-            (40.0, 12.0, 3.0),
-            (82.0, 12.0, 4.5),
-            (114.0, 90.0, 3.5),
-            (4.0, 100.0, 4.0),
-            (92.0, 54.0, 3.0),
-            (70.0, 4.0, 3.0),
-        ] {
-            s += &sparkle(x, y, r);
-        }
+        let sparkles: String = [(9.0, 26.0, 6.0), (110.0, 16.0, 5.0), (108.0, 50.0, 6.0), (96.0, 34.0, 3.5)]
+            .iter()
+            .map(|(x, y, r)| sparkle(*x, *y, *r))
+            .collect();
+        s += &layer("sparkles", "day", &sparkles);
     }
-    if look.stand {
-        s += &format!(
-            "<path d=\"M50 100 L43 117 H77 L70 100 Z\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>"
-        );
-    }
-    s += &format!(
-        "<ellipse cx=\"60\" cy=\"96\" rx=\"57\" ry=\"15\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>"
-    );
+    s += &layer("plate", look.plate, &plate(look.plate));
     let all = tiers(look.tiers);
     let last = all.len() - 1;
-    // three sponges, cycled up a cake of more tiers
-    let sponge = |i: usize| look.sponge[i % 3];
-    let filling_of = |i: usize| if look.filling == sponge(i) { CREAM } else { look.filling };
-    // the tiers under the top one: whole
-    for (i, t) in all.iter().enumerate().take(last) {
-        s += &side(t, 0.0, PI, sponge(i), filling_of(i), look.seed >> (i * 11));
-        s += &format!(
-            "<ellipse cx=\"{CX}\" cy=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
+    let icing = |t: &Tier| {
+        format!(
+            "<ellipse cx=\"{CX}\" cy=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
             n(t.top),
             n(t.rx),
             n(t.ry)
-        );
-        s += &drips(t, 0.0, PI);
-        if look.epic && i == 1 {
-            s += &heart(CX, t.top + t.ry + 4.0, 3.2, "var(--bad-chip)");
+        )
+    };
+    // the tiers under the top one: whole
+    for (i, t) in all.iter().enumerate().take(last) {
+        s += &side(t, 0.0, PI, look, i);
+        s += &layer("frosting", look.frosting, &icing(t));
+        s += &layer("drip", look.drip, &drips(t, 0.0, PI, look.drip));
+        if i > 0 {
+            s += &layer("piping", look.piping, &piping(t, 0.0, PI, look.piping));
         }
     }
     // the top tier: sliced
@@ -508,30 +1259,27 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
     let centre = PI * 0.42;
     let (a0, a1) = (centre - half, centre + half);
     if half == 0.0 {
-        s += &side(t, 0.0, PI, sponge(last), filling_of(last), look.seed >> (last * 11));
-        s += &format!(
-            "<ellipse cx=\"{CX}\" cy=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
-            n(t.top),
-            n(t.rx),
-            n(t.ry)
-        );
-        s += &drips(t, 0.0, PI);
+        s += &side(t, 0.0, PI, look, last);
+        s += &layer("frosting", look.frosting, &icing(t));
+        s += &layer("drip", look.drip, &drips(t, 0.0, PI, look.drip));
+        s += &layer("piping", look.piping, &piping(t, 0.0, PI, look.piping));
     } else {
         // the two cut faces, the one further back first, then what is left of the front
         let mut faces = [a0, a1];
         if a0.sin() > a1.sin() {
             faces.swap(0, 1);
         }
-        for a in faces {
-            s += &cut_face(t, a);
+        let faces: String = faces.iter().map(|a| cut_face(t, *a)).collect();
+        s += &layer("cut", "rainbow", &faces);
+        let left = [(0.0, a0.min(PI)), (a1.max(0.0), PI)];
+        for (from, to) in left {
+            s += &side(t, from, to, look, last);
         }
-        s += &side(t, 0.0, a0.min(PI), sponge(last), filling_of(last), look.seed >> (last * 11));
-        s += &side(t, a1.max(0.0), PI, sponge(last), filling_of(last), look.seed >> (last * 11 + 7));
         let (x0, y0) = rim(t, a0, 0.0);
         let (x1, y1) = rim(t, a1, 0.0);
         let large = if 2.0 * PI - 2.0 * half > PI { 1 } else { 0 };
-        s += &format!(
-            "<path d=\"M{CX} {} L{} {} A{} {} 0 {large} 1 {} {} Z\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
+        let top = format!(
+            "<path d=\"M{CX} {} L{} {} A{} {} 0 {large} 1 {} {} Z\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
             n(t.top),
             n(x1),
             n(y1),
@@ -540,14 +1288,18 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
             n(x0),
             n(y0)
         );
-        s += &drips(t, 0.0, a0.min(PI));
-        s += &drips(t, a1.max(0.0), PI);
+        s += &layer("frosting", look.frosting, &top);
+        for (from, to) in left {
+            s += &layer("drip", look.drip, &drips(t, from, to, look.drip));
+            s += &layer("piping", look.piping, &piping(t, from, to, look.piping));
+        }
     }
     // the slices still in the cake: scored on the icing, a dashed line between each two
     let planned = (total - served).min(SCORES_MAX);
     if planned > 1 {
         let left = 2.0 * PI - 2.0 * half;
         let cuts = if half == 0.0 { planned } else { planned - 1 };
+        let mut lines = String::new();
         for k in 0..cuts {
             let a = if half == 0.0 {
                 left * (k as f64) / (planned as f64) - PI / 2.0
@@ -555,35 +1307,70 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
                 a1 + left * ((k + 1) as f64) / (planned as f64)
             };
             let (x, y) = rim(t, a, 0.0);
-            s += &format!(
+            lines += &format!(
                 "<path class=\"score\" d=\"M{CX} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"1.5\" stroke-dasharray=\"3 2.5\" stroke-linecap=\"round\"/>",
                 n(t.top),
                 n(x),
                 n(y)
             );
         }
+        s += &layer("scores", "dashes", &lines);
     }
     // what sits on top: on the icing at the back, clear of the gap
     let y = t.top - t.ry * 0.35;
-    if look.epic {
-        s += &oddities(&all);
-    }
-    s += &if look.epic { crown(y) } else { topping(look.topping, y) };
+    s += &layer("topper", look.topper, &topping(look.topper, y));
+    s += &mascot(look, &all[0], mood);
     s + "</svg>"
+}
+
+/// What the cake stands on.
+fn plate(kind: &str) -> String {
+    const DISH: &str = "ellipse cx=\"60\" cy=\"96\" rx=\"57\" ry=\"15\"";
+    const LEG: &str = "path d=\"M50 100 L43 117 H77 L70 100 Z\"";
+    let dish = format!("<{DISH} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>");
+    // every rim is under every shape, so none cuts into a neighbour
+    let under = cream_rim(DISH, 5.5);
+    match kind {
+        "stand" => format!(
+            "{under}{}<{LEG} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>{dish}",
+            cream_rim(LEG, 5.5)
+        ),
+        "doily" => {
+            let lace: Vec<String> = (0..=12)
+                .map(|k| {
+                    let a = PI * f64::from(k) / 12.0;
+                    format!(
+                        "circle cx=\"{}\" cy=\"{}\" r=\"4.6\"",
+                        n(CX + 53.0 * a.cos()),
+                        n(96.0 + 14.0 * a.sin())
+                    )
+                })
+                .collect();
+            let rims: String = lace.iter().map(|c| cream_rim(c, 4.0)).collect();
+            let holes: String = lace
+                .iter()
+                .map(|c| format!("<{c} fill=\"var(--doily)\" stroke=\"{INK}\" stroke-width=\"1.6\"/>"))
+                .collect();
+            under + &rims + &holes + &dish
+        }
+        _ => under + &dish,
+    }
 }
 
 /// One slice of the cake with `look`, cut and seen from the side with its rainbow inside. A
 /// served slice is on a plate with a fork beside it; a planned one has a dashed outline and no
 /// plate, because it has not left the cake.
 pub fn slice_svg(state: SliceState, look: &Look) -> String {
-    let mut s = String::from(
-        "<svg class=\"slice-art\" viewBox=\"0 0 72 56\" aria-hidden=\"true\" focusable=\"false\">",
+    let mut s = format!(
+        "<svg class=\"slice-art\" viewBox=\"0 0 72 56\"{} aria-hidden=\"true\" focusable=\"false\">",
+        look.data()
     );
     let dash = if state == SliceState::Served { "" } else { " stroke-dasharray=\"4 3\"" };
     if state == SliceState::Served {
-        s += &format!(
-            "<ellipse cx=\"31\" cy=\"47\" rx=\"30\" ry=\"7\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>"
-        );
+        // a little inside the picture's edge, so the rim is whole
+        const DISH: &str = "ellipse cx=\"31\" cy=\"47\" rx=\"28.5\" ry=\"6.5\"";
+        s += &cream_rim(DISH, 5.0);
+        s += &format!("<{DISH} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>");
         // the fork: drawn twice, a cream edge under the ink, so it shows on the dark page too
         for (colour, width) in [(CREAM, "5"), (INK, "2.2")] {
             s += &format!(
@@ -608,20 +1395,131 @@ pub fn slice_svg(state: SliceState, look: &Look) -> String {
     );
     // the icing on top, in the cake's own sponge colour at its edge
     s += &format!(
-        "<path d=\"M6 24 L36 8 L54 17 Z\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"{dash}/><circle cx=\"34\" cy=\"15\" r=\"3.2\" fill=\"{}\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
-        look.sponge[0]
+        "<path d=\"M6 24 L36 8 L54 17 Z\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"{dash}/><circle cx=\"34\" cy=\"15\" r=\"3.2\" fill=\"{}\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
+        SPONGE[0]
     );
+    // the face: a served slice beams and holds its fork; a planned one peeks out and waits
+    let cheeks = format!(
+        "<circle cx=\"18.5\" cy=\"34.5\" r=\"2\" fill=\"var(--cheek)\" stroke=\"{CREAM}\" stroke-width=\"0.8\"/><circle cx=\"43\" cy=\"31.5\" r=\"2\" fill=\"var(--cheek)\" stroke=\"{CREAM}\" stroke-width=\"0.8\"/>"
+    );
+    s += &cheeks;
+    match state {
+        SliceState::Served => {
+            s += &format!("<g class=\"eyes\">{}{}</g>", eye(23.0, 29.0, 4.2), eye(38.0, 27.0, 4.2));
+            s += &grin(31.0, 33.5, 3.8);
+            s += &arm(54.0, 33.0, 11.5, 2.5, "");
+        }
+        SliceState::Planned => {
+            s += &format!("<g class=\"eyes\">{}{}</g>", eye(23.0, 28.0, 4.0), eye(38.0, 26.0, 4.0));
+            s += &format!(
+                "<circle cx=\"31\" cy=\"36\" r=\"1.9\" fill=\"{INK}\" stroke=\"{CREAM}\" stroke-width=\"1\"/>"
+            );
+        }
+    }
     s + "</svg>"
 }
 
 /// A baker: a round face under a chef's hat, its colour from a hash of the baker's name.
 pub fn baker_svg(name: &str) -> String {
+    const FACES: [&str; 6] = [
+        "var(--sponge-lemon)",
+        "var(--sponge-honey)",
+        "var(--sponge-berry)",
+        "var(--sponge-grape)",
+        "var(--sponge-sky)",
+        "var(--sponge-mint)",
+    ];
     let h = hash(name);
-    let face = SPONGE[(h % 6) as usize];
-    let cheeks = if (h >> 8) % 2 == 0 { "var(--wip)" } else { "var(--bad-chip)" };
+    let face = FACES[(h % 6) as usize];
+    let cheeks = if (h >> 8) % 2 == 0 { "var(--cheek)" } else { "var(--cheek-red)" };
     format!(
-        "<svg class=\"baker-art\" viewBox=\"0 0 32 32\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"16\" cy=\"21\" r=\"9\" fill=\"{face}\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M9 13 Q5 12 6 8 Q7 4 11 5 Q13 1 17 2.5 Q21 1 22.5 5 Q27 4.5 26.5 9 Q26.5 12.5 23 13 Z\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/><circle cx=\"12.6\" cy=\"20\" r=\"1.3\" fill=\"{INK}\"/><circle cx=\"19.4\" cy=\"20\" r=\"1.3\" fill=\"{INK}\"/><circle cx=\"10.5\" cy=\"23.5\" r=\"1.6\" fill=\"{cheeks}\"/><circle cx=\"21.5\" cy=\"23.5\" r=\"1.6\" fill=\"{cheeks}\"/><path d=\"M13 24.5 Q16 27.5 19 24.5\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></svg>"
+        "<svg class=\"baker-art\" viewBox=\"0 0 32 32\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"16\" cy=\"21\" r=\"9\" fill=\"{face}\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M9 13 Q5 12 6 8 Q7 4 11 5 Q13 1 17 2.5 Q21 1 22.5 5 Q27 4.5 26.5 9 Q26.5 12.5 23 13 Z\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/><g class=\"eyes\"><circle cx=\"12.6\" cy=\"20\" r=\"1.9\" fill=\"{INK}\"/><circle cx=\"19.4\" cy=\"20\" r=\"1.9\" fill=\"{INK}\"/><circle cx=\"12.2\" cy=\"19.4\" r=\"0.7\" fill=\"{CREAM}\"/><circle cx=\"19\" cy=\"19.4\" r=\"0.7\" fill=\"{CREAM}\"/></g><circle cx=\"10.5\" cy=\"23.5\" r=\"1.6\" fill=\"{cheeks}\"/><circle cx=\"21.5\" cy=\"23.5\" r=\"1.6\" fill=\"{cheeks}\"/><path d=\"M13 24.5 Q16 27.5 19 24.5\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></svg>"
     )
+}
+
+/// The piped alphabet: each letter's strokes and how far it carries the bag along. Every letter
+/// starts and ends at height 22 (the baseline is 26, small letters reach 14), so they join up.
+fn piped(c: char) -> Option<(f64, &'static str)> {
+    Some(match c {
+        'a' => (20.0, "M0 22 L3 21 M13 16 C9 12 3 15 3 21 C3 27 10 27 13 19 L14 14 C13 20 13 26 16 26 C18 26 19 24 20 22"),
+        'b' => (18.0, "M0 22 C6 17 10 8 8.5 4.5 C7 2 4.5 8 4.5 16 C4.5 28 14 28 14 19 C14 15 11 15 11.5 18 C12 21 16 21 18 22"),
+        'c' => (14.0, "M0 22 L3 21 M12 16.5 C10 12 3 14 3 20.5 C3 27 10 28 14 22"),
+        'd' => (20.0, "M0 22 L3 21 M13 16 C9 12 3 15 3 21 C3 27 10 27 13 19 L15 4 C14 14 13 26 16.5 26 C18.5 26 19 24 20 22"),
+        'e' => (14.0, "M0 22 C5 22 10 19 9 15.5 C8 12.5 3 14 3 20 C3 27 10 28 14 22"),
+        'f' => (14.0, "M0 22 C7 17 12 8 10 4.5 C8 2 6 8 6 14 L5 34 C5 38 9 36 8 32 C8 28 6 25 6 25 C10 26 12 24 14 22"),
+        'g' => (19.0, "M0 22 L3 21 M13 16 C9 12 3 15 3 21 C3 27 10 27 13 19 L14 14 L13 32 C13 38 4 37 5 32 C6 29 14 26 19 22"),
+        'h' => (18.0, "M0 22 C6 17 11 8 9 4.5 C7 2 5 8 4.5 14 L4 26 C5 19 8 14 11 14 C14 14 12.5 20 12.5 23 C12.5 27 16 26 18 22"),
+        'i' => (11.0, "M0 22 C2 20 4 16 4.5 14 C4 20 4 26 7 26 C9 26 10 24 11 22 M5.5 7 L5.6 7"),
+        'j' => (11.0, "M0 22 C2 20 4 16 5 14 L4 32 C3 37 -4 36 -3 32 C-2 29 6 26 11 22 M6 7 L6.1 7"),
+        'k' => (17.0, "M0 22 C6 17 10 8 8.5 4.5 C7 2 5 8 4.5 14 L4 26 M13 14 C11 18 8 19 5 20 C9 20 10 26 13 26 C15 26 16 24 17 22"),
+        'l' => (12.0, "M0 22 C6 17 10 8 8.5 4.5 C7 2 5 8 5 16 C5 24 6 26 8 26 C10 26 11 24 12 22"),
+        'm' => (24.0, "M0 22 C2 20 3 14 4 14 C6 14 5 20 5 26 C5 19 8 14 10.5 14 C13 14 12 20 12 26 C12 19 15 14 17.5 14 C20 14 19 20 19 23 C19 27 22 26 24 22"),
+        'n' => (17.0, "M0 22 C2 20 3 14 4 14 C6 14 5 20 5 26 C5 19 8 14 10.5 14 C13 14 12 20 12 23 C12 27 15 26 17 22"),
+        'o' => (18.0, "M0 22 L3 21 M9 14 C4 13 2.5 18 3 21 C4 28 14 27 14 19 C14 14 10 13 9 14 C9 18 14 19 18 22"),
+        'p' => (19.0, "M0 22 C2 20 4 15 5 13 L4 36 M4.5 20 C6 13 14 12 14.5 19 C15 26 8 28 4.5 24.5 M13 24 C15 26 17 25 19 22"),
+        'q' => (19.0, "M0 22 L3 21 M13 16 C9 12 3 15 3 21 C3 27 10 27 13 19 L14 14 L13 36 C15 36 17 30 17 28 M13 25 C16 26 18 24 19 22"),
+        'r' => (16.0, "M0 22 C2 20 3 14 4.5 13 C5 16 9 16 12 14.5 C10 18 9 26 12 26 C14 26 15 24 16 22"),
+        's' => (16.0, "M0 22 C4 20 7 16 8 13 C8 17 13 20 12 23.5 C11 27 6 27 4 24.5 M12 24 C14 24 15 23 16 22"),
+        't' => (14.0, "M0 22 C4 18 7 10 8 5 C7 14 6 26 10 26 C12 26 13 24 14 22 M3 12.5 L13 11.5"),
+        'u' => (20.0, "M0 22 C2 20 4 16 4.5 14 C4 20 4 26 7.5 26 C11 26 13 20 13.5 14 C13 20 13 26 16 26 C18 26 19 24 20 22"),
+        'v' => (18.0, "M0 22 C2 18 3 14 5 14 C7 14 6 26 9 26 C13 26 14 19 13.5 14 C14 18 16 20 18 22"),
+        'w' => (24.0, "M0 22 C2 20 4 16 4.5 14 C4 20 4 26 7.5 26 C11 26 12 20 12 15 C12 20 12 26 15.5 26 C19 26 20 19 19.5 14 C20 18 22 20 24 22"),
+        'x' => (16.0, "M0 22 C2 17 4 14 6 15 C9 17 9 26 12 26 C14 26 15 24 16 22 M13 14 L4 26"),
+        'y' => (19.0, "M0 22 C2 20 4 16 4.5 14 C4 20 4 26 7.5 26 C11 26 13 20 13.5 14 L12.5 32 C12 38 3 37 4 32 C5 29 14 26 19 22"),
+        'z' => (16.0, "M0 22 C2 18 4 14 7 14 C11 14 11 19 6 21 C12 20 13 26 10 31 C8 36 3 36 4 32 C5 28 12 26 16 22"),
+        '0' => (17.0, "M8.5 6 C2 6 2 26 8.5 26 C15 26 15 6 8.5 6 Z"),
+        '1' => (12.0, "M3 10 L7.5 6 V26"),
+        '2' => (17.0, "M3 11 C4 4 14 5 13 12 C12.5 16 6 21 3 26 H14"),
+        '3' => (17.0, "M3 9 C6 4 14 6 13 11 C12.5 14.5 9 15 7 15 C11 15 14.5 17 14 21 C13 27 5 27 2.5 23"),
+        '4' => (17.0, "M11 26 V6 L2.5 20 H15"),
+        '5' => (17.0, "M13.5 6 H5 L4 15 C8 12 14.5 14 14 20 C13.5 27 5 27 2.5 23"),
+        '6' => (17.0, "M12 6 C6 8 3 14 3 20 C3 28 14 28 14 20 C14 13 5 13 3.5 19"),
+        '7' => (16.0, "M2.5 6 H14 C10 12 7 19 6.5 26"),
+        '8' => (17.0, "M8.5 15 C2 12 4 6 8.5 6 C13 6 15 12 8.5 15 C1 18 2 26 8.5 26 C15 26 16 18 8.5 15 Z"),
+        '9' => (17.0, "M13.5 12 C12 19 3 18 3 12 C3 4 14 4 14 12 C14 19 11 24 6 26"),
+        '-' => (14.0, "M3 19 H11"),
+        _ => return None,
+    })
+}
+
+/// The most letters that fit a painted sign: a longer name is set in plain type.
+const SIGN_MAX: usize = 20;
+
+/// `name` piped in icing on a bakehouse sign: a board with icing dripping over its top edge. It is
+/// a drawing, so the page keeps the name beside it as text for a screen reader. `None` for a name
+/// with a character the piping bag has no letter for, or too long for a sign.
+pub fn lettering_svg(name: &str) -> Option<String> {
+    let letters: Vec<(f64, &str)> = name.chars().map(piped).collect::<Option<_>>()?;
+    if letters.is_empty() || letters.len() > SIGN_MAX {
+        return None;
+    }
+    let wide: f64 = letters.iter().map(|l| l.0).sum();
+    let w = wide + 28.0;
+    let mut s = format!(
+        "<svg class=\"lettering\" viewBox=\"0 0 {w0} 50\" aria-hidden=\"true\" focusable=\"false\"><rect x=\"0.5\" y=\"0.5\" width=\"{}\" height=\"49\" rx=\"11\" fill=\"{CREAM}\"/><rect x=\"3\" y=\"3\" width=\"{}\" height=\"44\" rx=\"9\" fill=\"var(--sign-board)\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
+        n(w - 1.0),
+        n(w - 6.0),
+        w0 = n(w)
+    );
+    // the icing: drips of three lengths, left to right
+    let drips = (w / 16.0).round().max(2.0);
+    let step = (w - 8.5) / drips;
+    let mut d = format!("M4.2 11 V10 Q4.2 4.2 10 4.2 H{} Q{x} 4.2 {x} 10 V11", n(w - 10.0), x = n(w - 4.2));
+    for k in 0..drips as usize {
+        let deep = [5.0, 2.0, 3.5][k % 3];
+        d += &format!(" q{} {} {} 0", n(-step / 2.0), n(deep * 2.0), n(-step));
+    }
+    s += &format!("<path d=\"{d} Z\" fill=\"var(--sign-icing)\" stroke=\"{INK}\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/>");
+    for (colour, width) in [(INK, "8"), (CREAM, "3.8")] {
+        s += &format!("<g fill=\"none\" stroke=\"{colour}\" stroke-width=\"{width}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">");
+        let mut x = 14.0;
+        for (adv, d) in &letters {
+            s += &format!("<path transform=\"translate({} 7.5)\" d=\"{d}\"/>", n(x));
+            x += adv;
+        }
+        s += "</g>";
+    }
+    Some(s + "</svg>")
 }
 
 /// The arrow on a rotary's button: pointing on (`next`) or back.
@@ -768,12 +1666,330 @@ mod tests {
     }
 
     #[test]
-    fn only_the_cake_of_the_day_has_a_crown_a_stand_and_sparkles() {
-        let plain = cake(0, 1, &Look::of("o/r"));
-        let epic = cake(0, 1, &Look::epic("o/r"));
+    fn every_mood_has_its_own_face_and_its_own_words() {
+        for look in [Look::of("o/r"), Look::of("bdelanghe/cake"), Look::epic("o/r")] {
+            let (mut words, mut drawn): (Vec<String>, Vec<String>) = (vec![], vec![]);
+            for (served, planned) in [(0, 0), (0, 4), (2, 2), (4, 0)] {
+                let mut slices = vec![SliceState::Served; served];
+                slices.extend(vec![SliceState::Planned; planned]);
+                let told = cake_told(&slices, &look);
+                assert!(!words.contains(&told), "{told}");
+                words.push(told);
+                let svg = cake_svg(&slices, &look, "cake-art");
+                assert_eq!(svg.matches("class=\"eyes\"").count(), 1, "{svg}");
+                let face = svg.split("class=\"eyes\"").nth(1).unwrap_or_default().to_string();
+                assert!(!drawn.contains(&face), "{face}");
+                drawn.push(face);
+            }
+        }
+        assert_ne!(slice_told(SliceState::Served), slice_told(SliceState::Planned));
+    }
+
+    #[test]
+    fn a_name_is_piped_on_a_sign_or_left_to_plain_type() {
+        for name in ["o", "oven", "abcdefghijklmnopqrst", "uvwxyz-0123456789"] {
+            let svg = lettering_svg(name).expect(name);
+            assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"), "{svg}");
+            assert!(svg.contains("aria-hidden=\"true\"") && !svg.contains("<text"), "{svg}");
+            assert_eq!(svg.matches("transform=").count(), name.len() * 2, "{svg}");
+        }
+        for name in ["", "Ünï", "a_b", "a<b", "abcdefghijklmnopqrstu"] {
+            assert_eq!(lettering_svg(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_cake_of_the_day_is_the_same_cake_with_a_crown_and_sparkles() {
+        let (look, day) = (Look::of("o/r"), Look::epic("o/r"));
+        let (plain, epic) = (cake(0, 1, &look), cake(0, 1, &day));
         assert_eq!(plain.matches("class=\"sparkle\"").count(), 0, "{plain}");
-        assert_eq!(epic.matches("class=\"sparkle\"").count(), 14, "{epic}");
-        assert!(epic.contains("M50 100 L43 117"), "the stand: {epic}");
+        assert_eq!(epic.matches("class=\"sparkle\"").count(), 4, "{epic}");
         assert!(epic.contains("M49 ") && !plain.contains("M49 "), "the crown: {epic}");
+        assert_eq!(
+            (day.plate, day.feet, day.tiers, day.sponge, day.pattern, day.filling, day.frosting),
+            (look.plate, look.feet, look.tiers, look.sponge, look.pattern, look.filling, look.frosting)
+        );
+        assert_eq!(
+            (day.drip, day.piping, day.sprinkles, day.accessory, day.gloves),
+            (look.drip, look.piping, look.sprinkles, look.accessory, look.gloves)
+        );
+    }
+
+    /// Made-up names, enough of them to meet every part.
+    fn many() -> impl Iterator<Item = String> {
+        (0..5000).map(|i| format!("bakery-{}/cake-{i}", i % 37))
+    }
+
+    #[test]
+    fn every_generated_cake_keeps_the_rules() {
+        use std::collections::HashSet;
+        let mut met: [HashSet<&str>; 15] = Default::default();
+        for name in many() {
+            let look = Look::of(&name);
+            assert!((2..=3).contains(&look.tiers), "{name}: {} tiers", look.tiers);
+            let [a, b, c] = look.sponge;
+            assert!(a != b && b != c && a != c, "{name}: {:?}", look.sponge);
+            assert!(!look.sponge.contains(&look.frosting), "{name}: frosting is a sponge");
+            assert!(!look.sponge.contains(&look.filling), "{name}: filling is a sponge");
+            if BIG_TOPPERS.contains(&look.topper) {
+                assert_eq!(look.prop, "none", "{name}: a big topper and a prop");
+            }
+            let parts = [
+                look.plate, look.feet, look.pattern, look.filling, look.frosting, look.drip,
+                look.piping, look.sprinkles, look.topper, look.accessory, look.gloves, look.prop,
+                look.trim, look.hold, look.shoes,
+            ];
+            for (seen, part) in met.iter_mut().zip(parts) {
+                seen.insert(part);
+            }
+        }
+        let lists: [&[&str]; 15] = [
+            &PLATES, &FEET, &PATTERNS, &FILLINGS, &FROSTINGS, &DRIPS, &PIPINGS, &SPRINKLINGS,
+            &TOPPERS, &ACCESSORIES, &GLOVES, &PROPS, &ACCENTS, &ACCENTS, &ACCENTS,
+        ];
+        for (seen, list) in met.iter().zip(lists) {
+            assert_eq!(seen.len(), list.len(), "parts never drawn: {list:?} met {seen:?}");
+        }
+    }
+
+    #[test]
+    fn every_listed_layer_is_the_one_a_cake_rolls() {
+        for name in many().take(500) {
+            let look = Look::of(&name);
+            for l in &LAYERS {
+                let part = look.part(l.name).unwrap_or_else(|| panic!("{}: no such layer", l.name));
+                let rolled = l.parts[roll(&name, l.name, l.parts.len())];
+                assert!(l.parts.contains(&part), "{name}: {} {part}", l.name);
+                // a layer with no clash is its own roll, always; one with a clash only steps on
+                if l.clash.is_empty() {
+                    assert_eq!(part, rolled, "{name}: {}", l.name);
+                } else if l.name == "prop" {
+                    assert!(part == rolled || (part == "none" && BIG_TOPPERS.contains(&look.topper)), "{name}: {part}");
+                } else {
+                    let others: Vec<&str> = ["sponge-1", "sponge-2", "sponge-3"]
+                        .into_iter()
+                        .filter(|s| *s != l.name)
+                        .filter_map(|s| look.part(s))
+                        .collect();
+                    assert!(part == rolled || others.contains(&rolled), "{name}: {} {part}, rolled {rolled}", l.name);
+                }
+            }
+            // every part the svg says is one of the listed ones, and nothing is left off the list
+            assert_eq!(look.data().matches("data-").count(), 13, "{name}");
+        }
+        let said = LAYERS.iter().find(|l| l.name == "prop").map(|l| l.clash).unwrap_or_default();
+        for big in BIG_TOPPERS {
+            assert!(said.contains(big), "the prop's clash does not name {big}");
+        }
+    }
+
+    #[test]
+    fn a_shown_part_is_drawn_and_the_cake_round_it_keeps_the_rules() {
+        for l in &LAYERS {
+            for part in l.parts {
+                for name in ["bakery/one", "bakery/two", "bakery/three", "bakery/four"] {
+                    let look = Look::of(name).showing(l.name, part).unwrap_or_else(|| panic!("{} {part}", l.name));
+                    assert_eq!(look.part(l.name), Some(*part), "{name}: {} {part}", l.name);
+                    let [a, b, c] = look.sponge;
+                    assert!(a != b && b != c && a != c, "{name}: {} {part}: {:?}", l.name, look.sponge);
+                    assert!(!look.sponge.contains(&look.frosting) && !look.sponge.contains(&look.filling), "{name}: {} {part}", l.name);
+                    assert!(!BIG_TOPPERS.contains(&look.topper) || look.prop == "none", "{name}: {} {part}", l.name);
+                }
+            }
+        }
+        assert!(Look::of("bakery/one").showing("plate", "no such part").is_none());
+        assert!(Look::of("bakery/one").showing("no such layer", "plate").is_none());
+    }
+
+    #[test]
+    fn the_listed_moods_are_the_ones_a_cake_has() {
+        let drawn = [cake(0, 0, &Look::of("a/b")), cake(0, 3, &Look::of("a/b")), cake(1, 2, &Look::of("a/b")), cake(3, 0, &Look::of("a/b"))];
+        for ((mood, ..), svg) in MOODS.iter().zip(drawn) {
+            assert!(svg.contains(&format!("data-mood=\"{mood}\"")), "{mood}");
+        }
+    }
+
+    #[test]
+    fn a_layer_rolls_on_its_own() {
+        // a layer's choice is a roll of its own stream: what another layer rolls tells nothing of
+        // it, so a part added to one list leaves every other layer as it was
+        for (one, two) in [("plate", "feet"), ("topper", "accessory"), ("drip", "piping")] {
+            let mut pairs = [[0; 3]; 3];
+            for name in many() {
+                pairs[roll(&name, one, 3)][roll(&name, two, 3)] += 1;
+            }
+            for n in pairs.iter().flatten() {
+                assert!((400..720).contains(n), "{one} and {two} move together: {pairs:?}");
+            }
+        }
+        // the recipe is versioned: these change only with a new RECIPE
+        assert_eq!(RECIPE, "cake-v1");
+    }
+
+    /// The token `ui.css` gives a colour part, such as `sponge` `lemon`.
+    fn token_of(layer: &str, part: &str) -> String {
+        let css = include_str!("../ui.css");
+        let rule = format!("svg[data-{layer}=\"{part}\"]{{--c-{layer}:var(--");
+        let at = css.find(&rule).unwrap_or_else(|| panic!("ui.css has no rule {rule}"));
+        css[at + rule.len()..].split(')').next().unwrap_or_default().to_string()
+    }
+
+    /// The relative luminance of a token's colour (WCAG), read from the generated tokens.
+    fn luminance(token: &str) -> f64 {
+        let css = include_str!("../../../../design/tokens.css");
+        let at = css.find(&format!("--{token}:#")).unwrap_or_else(|| panic!("no token {token}"));
+        let hex = css[at..].split('#').nth(1).unwrap_or_default();
+        let part = |i: usize| {
+            let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or_default()) / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * part(0) + 0.7152 * part(2) + 0.0722 * part(4)
+    }
+
+    #[test]
+    fn every_colour_part_has_a_rule_and_the_ink_shows_on_it() {
+        let ink = luminance("on-layer");
+        let lists: [(&str, &[&str]); 9] = [
+            ("trim", &ACCENTS),
+            ("hold", &ACCENTS),
+            ("shoes", &ACCENTS),
+            ("sponge", &FLAVOURS),
+            ("sponge-2", &FLAVOURS),
+            ("sponge-3", &FLAVOURS),
+            ("filling", &FILLINGS),
+            ("frosting", &FROSTINGS),
+            ("gloves", &GLOVES),
+        ];
+        for (layer, list) in lists {
+            for part in list {
+                let token = token_of(layer, part);
+                // the hash picks a word, and the word is the end of the token's own name
+                assert!(token.ends_with(&format!("-{part}")), "{layer} {part} is --{token}");
+                let ratio = (luminance(&token) + 0.05) / (ink + 0.05);
+                assert!(ratio >= 4.5, "{layer} {part}: ink on --{token} is {ratio:.2}");
+            }
+        }
+        // the drip is the frosting's, so it takes its colour in the frosting's own rule
+        for part in FROSTINGS {
+            let css = include_str!("../ui.css");
+            let drip = format!("--c-drip:var(--drip-{part})");
+            assert!(css.contains(&drip), "ui.css has no {drip}");
+            let ratio = (luminance(&format!("drip-{part}")) + 0.05) / (ink + 0.05);
+            assert!(ratio >= 4.5, "drip {part}: ink on it is {ratio:.2}");
+        }
+        // the line of filling and the frosting are never the flavour of a sponge they touch
+        for name in many() {
+            let look = Look::of(&name);
+            for (layer, part) in [("filling", look.filling), ("frosting", look.frosting)] {
+                assert!(!look.sponge.contains(&part), "{name}: {layer} {part}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_candles_and_every_plate_have_a_cream_rim_under_their_ink() {
+        for s in [topping("candles", 40.0), plate("plate"), plate("stand"), plate("doily")] {
+            let mut inked = 0;
+            for (shape, rest) in s.split('<').filter_map(|e| e.split_once(" fill=")) {
+                if rest.contains(INK) {
+                    inked += 1;
+                    let under = s.find(&format!("<{shape} ")).unwrap();
+                    assert!(s[under..].starts_with(&format!("<{shape} fill=\"{CREAM}\" stroke=\"{CREAM}\"")), "{shape} in {s}");
+                }
+            }
+            assert!(inked > 0, "{s}");
+        }
+        let slice = slice_svg(SliceState::Served, &Look::of("a/b"));
+        assert!(slice.matches(&format!("fill=\"{CREAM}\" stroke=\"{CREAM}\"")).count() == 1, "{slice}");
+    }
+
+    /// The circles of a layer, as (x, y, r).
+    fn circles(svg: &str, class: &str) -> Vec<(f64, f64, f64)> {
+        let mut found = vec![];
+        for part in svg.split(&format!("<g class=\"l-{class}\"")).skip(1) {
+            let part = part.split("</g>").next().unwrap_or_default();
+            for c in part.split("<circle ").skip(1) {
+                let get = |k: &str| -> f64 {
+                    c.split(&format!("{k}=\"")).nth(1).unwrap().split('"').next().unwrap().parse().unwrap()
+                };
+                found.push((get("cx"), get("cy"), get("r")));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn the_face_is_whole_on_the_bottom_tier_and_nothing_is_strewn_on_it() {
+        let (x0, y0, x1, y1) = FACE_ZONE;
+        for count in [2, 3] {
+            let base = &tiers(count)[0];
+            assert!(y0 > base.top + 4.0 && y1 < base.bot + base.ry, "{count} tiers");
+            assert!(x0 > CX - base.rx && x1 < CX + base.rx, "{count} tiers");
+        }
+        assert!(FACE.x - FACE.gap - FACE.r > x0 && FACE.x + FACE.gap + FACE.r < x1);
+        assert!(FACE.r >= 6.0, "the face has a least size");
+        for name in many().take(1500) {
+            let look = Look::of(&name);
+            for (served, planned) in [(0, 0), (2, 3)] {
+                let svg = cake(served, planned, &look);
+                // the bottom tier is never cut, so a whole face is always there
+                assert_eq!(svg.matches("class=\"eyes\"").count(), 1, "{name}");
+                for class in ["pattern", "sprinkles"] {
+                    for (x, y, r) in circles(&svg, class) {
+                        let on = x + r > x0 && x - r < x1 && y + r > y0 && y - r < y1;
+                        assert!(!on, "{name}: a {class} circle on the face at {x},{y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cake_holds_no_colour_of_its_own_only_names() {
+        for name in many().take(500) {
+            for look in [Look::of(&name), Look::epic(&name)] {
+                for svg in [cake(0, 3, &look), cake(2, 2, &look), slice_svg(SliceState::Served, &look)] {
+                    for at in ["fill=\"", "stroke=\""] {
+                        for value in svg.split(at).skip(1) {
+                            let value = value.split('"').next().unwrap_or_default();
+                            let named = value == "none" || (value.starts_with("var(--") && value.ends_with(')'));
+                            assert!(named, "{name}: {at}{value}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn several_cakes_on_a_page_cannot_collide() {
+        for name in many().take(500) {
+            for look in [Look::of(&name), Look::epic(&name)] {
+                for svg in [cake(1, 3, &look), slice_svg(SliceState::Served, &look)] {
+                    for bad in [" id=", "url(#", "<style", "xlink"] {
+                        assert!(!svg.contains(bad), "{name}: {bad} in {svg}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_state_changes_the_pose_and_the_cut_and_never_who_the_cake_is() {
+        for name in many().take(200) {
+            let look = Look::of(&name);
+            let who = look.data();
+            for (served, planned, mood) in
+                [(0, 0, "asleep"), (0, 4, "eager"), (2, 2, "cheeky"), (4, 0, "proud")]
+            {
+                let svg = cake(served, planned, &look);
+                assert!(svg.contains(&who), "{name}: {svg}");
+                assert!(svg.contains(&format!("data-mood=\"{mood}\"")), "{name}: {svg}");
+                for (class, part) in [("topper", look.topper), ("feet", look.feet), ("plate", look.plate)] {
+                    let tag = format!("<g class=\"l-{class}\" data-part=\"{part}\">");
+                    assert!(svg.contains(&tag), "{name} {mood}: no {tag}");
+                }
+            }
+        }
     }
 }

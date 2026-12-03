@@ -34,7 +34,20 @@ fn writes_ui_css_and_parts_json_plus_every_part_file() {
     let index = index(&out);
     assert!(!index.is_empty(), "no parts");
     let names: HashSet<&str> = index.iter().map(|p| p["name"].as_str().unwrap()).collect();
-    for want in ["cake", "cake-of-the-day", "slice", "baker", "rotary", "mark"] {
+    for want in [
+        "cake",
+        "cake-of-the-day",
+        "slice",
+        "baker",
+        "lettering",
+        "rotary",
+        "day",
+        "difference",
+        "changeling-diff",
+        "plain-error",
+        "status-mark",
+        "mark",
+    ] {
         assert!(names.contains(want), "no part named {want:?} in parts.json: {names:?}");
     }
 
@@ -48,8 +61,14 @@ fn writes_ui_css_and_parts_json_plus_every_part_file() {
         let path = out.join(file);
         let html = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?} missing: {e}"));
         assert!(!html.trim().is_empty(), "{file}: fragment is empty");
-        // the rotary's fixture names a baker "<empathic>" to prove escaping survives the round trip
-        assert!(!html.contains("<empathic>"), "{file}: unescaped fixture markup: {html}");
+        // the rotary's fixture names a baker "<sugarplum>" to prove escaping survives the round trip
+        // and the difference fixtures carry "<ids>" and "<notes>" for the same reason
+        for raw in ["<sugarplum>", "<ids>", "<notes>"] {
+            assert!(!html.contains(raw), "{file}: unescaped fixture markup {raw}: {html}");
+        }
+        if name == "rotary" {
+            assert!(html.contains("&lt;sugarplum&gt;"), "{file}: no escaped baker, so the check above checks nothing");
+        }
         // every literal "<" in the fragment opens a real tag or closes one, never bare fixture text
         for (i, _) in html.match_indices('<') {
             let rest = &html[i..];
@@ -72,6 +91,74 @@ fn parts_json_files_are_unique_and_every_one_exists() {
     for f in &files {
         assert!(out.join(f).is_file(), "{f}: listed in parts.json but not written");
     }
+}
+
+#[test]
+fn generator_json_lists_every_layer_and_each_part_of_it_is_drawn() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("parts");
+    run(&out);
+    let recipe: Value = serde_json::from_str(&std::fs::read_to_string(out.join("generator.json")).unwrap()).unwrap();
+    assert_eq!(recipe["recipe"], "cake-v1");
+    let layers = recipe["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 19);
+    for l in layers {
+        let (name, parts) = (l["name"].as_str().unwrap(), l["parts"].as_array().unwrap());
+        let html = std::fs::read_to_string(out.join(format!("generator.{name}.html"))).unwrap();
+        assert_eq!(html.matches("<svg ").count(), parts.len(), "{name}: a part is not drawn");
+        for p in parts {
+            assert!(html.contains(&format!("<span>{}</span>", p.as_str().unwrap())), "{name}: no word {p}");
+        }
+        let drawings: HashSet<&str> = html.split("<li>").skip(1).map(|li| li.split("<span>").next().unwrap()).collect();
+        assert_eq!(drawings.len(), parts.len(), "{name}: two parts are drawn alike");
+    }
+    let moods = std::fs::read_to_string(out.join("generator.mood.html")).unwrap();
+    for m in recipe["moods"].as_array().unwrap() {
+        assert!(moods.contains(&format!("data-mood=\"{}\"", m["name"].as_str().unwrap())), "{m}");
+    }
+    let rules = recipe["rules"].as_array().unwrap();
+    assert!(!rules.is_empty());
+    for r in rules {
+        let by = &r["kept_by"];
+        assert_test_is_there(by["file"].as_str().unwrap(), by["test"].as_str().unwrap());
+    }
+}
+
+#[test]
+fn every_component_has_guidance_and_every_line_of_it_has_its_source() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("parts");
+    run(&out);
+    let guide: Value = serde_json::from_str(&std::fs::read_to_string(out.join("guide.json")).unwrap()).unwrap();
+    let guide = guide.as_array().unwrap();
+    let of: HashSet<String> = index(&out).iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
+    let guided: HashSet<String> = guide.iter().map(|g| g["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(of, guided, "a component with no guidance, or guidance for none");
+    for g in guide {
+        let lines = g["lines"].as_array().unwrap();
+        for kind in ["when to use", "do", "don't"] {
+            assert!(lines.iter().any(|l| l["kind"] == kind), "{}: no {kind}", g["name"]);
+        }
+        for l in lines {
+            let (file, words) = (l["from"]["file"].as_str().unwrap(), l["from"]["words"].as_str().unwrap());
+            let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(file)).unwrap();
+            assert!(text.contains(words), "{file} no longer says {words:?}");
+            if !words.contains(' ') {
+                assert_test_is_there(file, words);
+            }
+        }
+    }
+}
+
+/// A rule names the test that holds it: that test is in that file, as a test.
+fn assert_test_is_there(file: &str, test: &str) {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(file)).unwrap();
+    let written = if file.ends_with(".rs") {
+        text.contains(&format!("#[test]\nfn {test}(")) || text.contains(&format!("#[test]\n    fn {test}("))
+    } else {
+        text.contains(&format!("test(\"{test}\""))
+    };
+    assert!(written, "{file} has no test {test:?}");
 }
 
 #[test]
