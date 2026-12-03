@@ -10,14 +10,17 @@
 //!   slice with no intent record is not rendered: it is held, and serve names it.
 //!   An intent tagged `slice:<id>` is that slice's only; an untagged one is every slice's that
 //!   changes its file. Several intents: the earliest is the title, all are the why.
-//! - every other kind (`pass`, `fail`, `concern`, `blocker`, …): a claim, listed with its record id
-//!   and `ref`, so each one can be checked against the record that makes it.
+//! - every other kind (`pass`, `fail`, `concern`, `blocker`, …): a claim, one plain sentence.
 //!
 //! Records superseded by a later one (`supersedes`) are gone; a `resolve` closes the one it
 //! supersedes and is not itself a claim.
 //!
-//! The body carries `cake-pr/<version> inputs sha256:<hash>`: the hash of every input the
-//! rendering read, so a changed record or selector renders anew and a stale body shows.
+//! Title and body are for people (Bobby, 2026-12-02: "readable in a minute tops"): at most
+//! [`MAX_WORDS`] words, and text with a hash, an HTML comment or a record id in it is left out and
+//! counted, never printed. No headers: each sentence is one record's, and ends with links to the files
+//! it is about, at a fixed commit. No record, no sentence: cake's own output says so. Then one sentence
+//! for the stack, and the repo's site when its plan declares one that is live. The hash of every input ([`Fields::inputs`]) stays out of both: a stale
+//! PR is one whose text differs from the text rendered now, which is what `--update` compares.
 
 use std::path::Path;
 
@@ -27,8 +30,32 @@ use serde::Serialize;
 use crate::derive::{Facts, Place};
 use crate::tree::git;
 
-/// Bump when the rendering changes, so every body renders anew.
-pub const RENDERER: &str = "cake-pr/1";
+/// Bump when the rendering changes, so every inputs hash changes with it.
+pub const RENDERER: &str = "cake-pr/3";
+
+/// The longest a body gets.
+pub const MAX_WORDS: usize = 150;
+
+fn words(s: &str) -> usize {
+    s.split_whitespace().count()
+}
+
+/// Is `text` for people: no HTML comment, no hash, and none of `ids` (record ids)?
+pub fn human(text: &str, ids: &[&str]) -> bool {
+    if text.contains("<!--") || text.contains("sha256:") {
+        return false;
+    }
+    if ids.iter().any(|i| i.len() >= 6 && text.contains(i)) {
+        return false;
+    }
+    // seven or more hex digits with both a digit and a letter: a commit or content hash
+    !text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        w.len() >= 7
+            && w.chars().all(|c| c.is_ascii_hexdigit())
+            && w.chars().any(|c| c.is_ascii_digit())
+            && w.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Record {
@@ -162,7 +189,7 @@ fn ref_line(refs: &serde_json::Value) -> String {
 /// "goalTitle", "step"}, "refs": [{"url", "label"}]}]}`) gives each mapped slice of `repo` (every
 /// repo's when `repo` is empty) one intent record: the cycle node's title (`nodeTitle`, else its
 /// short `title`) is the PR title, its goal
-/// step the why, its week, owner and refs the context. The record is about the slice, not a file
+/// step the why. The record is about the slice, not a file
 /// (`file` is empty, tagged `slice:<id>`). A slice the map leaves out gets none, so it is held.
 pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
     let v: serde_json::Value = serde_json::from_str(text)?;
@@ -187,22 +214,7 @@ pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
         if slice.is_empty() || node.is_empty() || title.is_empty() {
             continue;
         }
-        let mut detail = str_of(&intent, "step");
-        let context: Vec<String> = [
-            ("cycle goal", str_of(&intent, "goalTitle")),
-            ("week", str_of(s, "week")),
-            ("owner", str_of(s, "owner")),
-        ]
-        .into_iter()
-        .filter(|(_, x)| !x.is_empty())
-        .map(|(k, x)| format!("{k}: {x}"))
-        .collect();
-        if !context.is_empty() {
-            if !detail.is_empty() {
-                detail += "\n\n";
-            }
-            detail += &context.join(" · ");
-        }
+        let detail = str_of(&intent, "step");
         out.push(Record {
             id: format!("{node}#{slice}"),
             file: String::new(),
@@ -258,13 +270,68 @@ pub struct Fields {
     pub labels: Vec<String>,
     /// sha256 of every input read
     pub inputs: String,
+    /// what the body leaves unsaid, for cake's own output: no record says it, or its text cannot be shown
+    pub missing: Vec<String>,
 }
 
 /// Claim kinds that put a label on the PR while open.
 const LABELLED: [&str; 3] = ["blocker", "fail", "concern"];
 
-fn short(id: &str) -> &str {
-    &id[..id.len().min(12)]
+/// How a claim reads, worst first: (kind, the words before its summary).
+const READS: [(&str, &str); 4] = [
+    ("blocker", "Blocked"),
+    ("fail", "Failing"),
+    ("concern", "Open concern"),
+    ("pass", "Proven"),
+];
+
+/// Links to `files`, at the commit `place` fixes each to: by file name, or by path when two share one.
+fn links(files: &[&str], place: &Place) -> String {
+    let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let each: Vec<String> = files
+        .iter()
+        .filter_map(|f| {
+            let same = files.iter().filter(|g| name(g) == name(f)).count() > 1;
+            let shown = if same { f.to_string() } else { name(f) };
+            Some(format!("[{shown}]({})", place.link.get(*f)?))
+        })
+        .collect();
+    if each.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", each.join(", "))
+    }
+}
+
+fn sentence(s: &str) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.ends_with(['.', '!', '?']) {
+        s
+    } else {
+        s + "."
+    }
+}
+
+fn plural(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The PR title of `slice`, or `None` when it is held.
+pub fn title(slice: &str, f: &Facts, records: &[Record]) -> Option<String> {
+    let files: Vec<String> = f.files.iter().map(|s| s.path.clone()).collect();
+    let first = for_slice(slice, &files, records).0.first()?.summary.clone();
+    let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+    human(&first, &ids).then_some(first)
+}
+
+/// Where the slice is in its stack, in one sentence; empty when it stands alone.
+fn stack(place: &Place) -> String {
+    match (&place.below, place.carries.join(" and ")) {
+        (None, up) if up.is_empty() => String::new(),
+        (None, up) => format!("Carries {up}."),
+        (Some(b), up) if up.is_empty() => format!("Stands on {b}."),
+        (Some(b), up) => format!("Stands on {b}, carries {up}."),
+    }
 }
 
 /// The PR fields of `slice`, or `None` when it has no intent record (it is held).
@@ -284,9 +351,10 @@ pub fn render(
             "renderer": RENDERER,
             "slice": slice,
             "take": take,
-            "place": [place.n, place.m],
             "into": place.into,
-            "above": place.above,
+            "links": place.link,
+            "stack": stack(place),
+            "site": place.site,
             "files": f.files,
             "tests": f.tests,
             "intents": intents,
@@ -294,49 +362,68 @@ pub fn render(
         })
         .to_string(),
     );
-    let mut b = String::from("## Why\n\n");
-    for r in &intents {
-        b += &format!("{}\n\n", r.summary);
-        if !r.detail.is_empty() {
-            b += &format!("{}\n\n", r.detail);
-        }
-        b += &format!(
-            "<sub>intent `{}` on `{}`{}</sub>\n\n",
-            short(&r.id),
-            r.subject,
-            if r.r#ref.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", r.r#ref)
-            }
-        );
+    let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+    // a title that is not for people cannot be served: the slice is held like one with no intent
+    if !human(&first.summary, &ids) {
+        return None;
     }
-    b += "## Claims\n\n";
+    let rank = |r: &Record| {
+        READS
+            .iter()
+            .position(|(k, _)| *k == r.kind)
+            .unwrap_or(READS.len())
+    };
+    let mut sorted = claims.clone();
+    sorted.sort_by_key(|r| rank(r));
+    let whys = intents
+        .iter()
+        .filter(|r| !r.detail.is_empty())
+        .map(|r| (sentence(&r.detail), r.file.as_str()));
+    let proofs = sorted.iter().map(|r| {
+        let reads = READS.get(rank(r)).map_or("Noted", |(_, w)| *w);
+        let text = format!("{reads}: {}", sentence(&r.summary));
+        (text, r.file.as_str())
+    });
+    // a sentence several records share is said once, with every file they are about
+    let mut said: Vec<(String, Vec<&str>)> = vec![];
+    for (text, file) in whys.chain(proofs) {
+        let at = said.iter().position(|(t, _)| *t == text);
+        let at = at.unwrap_or_else(|| {
+            said.push((text, vec![]));
+            said.len() - 1
+        });
+        if !file.is_empty() && !said[at].1.contains(&file) {
+            said[at].1.push(file);
+        }
+    }
+    let mut missing = vec![];
+    if intents.iter().all(|r| r.detail.is_empty()) {
+        missing.push("no why is recorded (the detail of an intent record)".to_string());
+    }
     if claims.is_empty() {
-        b += "No qualifier records on this slice's files beyond its intent.\n";
-    } else {
-        for r in &claims {
-            b += &format!(
-                "- **{}**: {} · `{}` · record `{}`",
-                r.kind,
-                r.summary,
-                r.subject,
-                short(&r.id)
-            );
-            if !r.r#ref.is_empty() {
-                b += &format!(" · {}", r.r#ref);
-            }
+        missing.push("no claim is recorded".to_string());
+    }
+    let mut b = String::new();
+    let mut left_out = 0;
+    for (text, files) in &said {
+        let line = format!("{text}{}\n", links(files, place));
+        if !human(text, &ids) || words(&b) + words(&line) > MAX_WORDS {
+            left_out += 1;
+            continue;
+        }
+        if !b.is_empty() {
             b += "\n";
         }
+        b += &line;
     }
-    b += "\n## Selectors\n\n";
-    for t in take {
-        b += &format!("- `{t}`\n");
+    if left_out > 0 {
+        missing.push(format!("{} not shown", plural(left_out, "sentence")));
     }
-    b += &crate::derive::sections(f, place);
-    b += &format!(
-        "\n<!-- {RENDERER} inputs sha256:{inputs}: rendered by cake serve pr from this slice's qualifier records and selectors; change those, not this text -->\n"
-    );
+    for line in [stack(place), place.site.clone().unwrap_or_default()] {
+        if !line.is_empty() {
+            b = if b.is_empty() { line + "\n" } else { format!("{b}\n{line}\n") };
+        }
+    }
     let mut labels = vec!["cake".to_string()];
     for k in LABELLED {
         if claims.iter().any(|r| r.kind == k) {
@@ -348,6 +435,7 @@ pub fn render(
         body: b,
         labels,
         inputs,
+        missing,
     })
 }
 
@@ -384,10 +472,10 @@ mod tests {
 
     fn place() -> Place {
         Place {
-            n: 1,
-            m: 2,
             into: "main".into(),
             above: None,
+            link: [("a.rs".to_string(), "https://h/a.rs".to_string())].into(),
+            ..Place::default()
         }
     }
 
@@ -446,23 +534,103 @@ mod tests {
         );
         let f = render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).unwrap();
         assert_eq!(f.title, "Parse faster");
-        assert!(
-            f.body.starts_with("## Why\n\nParse faster\n\nBobby asked."),
-            "{}",
-            f.body
-        );
-        assert!(
-            f.body
-                .contains("- **pass**: bench 2x · `a.rs` · record `pass22` · git:abc")
-        );
-        assert!(f.body.contains("- **concern**: no fuzzing"));
-        assert!(!f.body.contains("Not mine"));
-        assert!(f.body.contains("- `a.rs`"));
-        assert!(
-            f.body
-                .contains(&format!("{RENDERER} inputs sha256:{}", f.inputs))
+        // the whole body: the title is not repeated, and no file list, test name, counter or ref
+        assert_eq!(
+            f.body,
+            "Bobby asked. ([a.rs](https://h/a.rs))\n\n\
+             Open concern: no fuzzing. ([a.rs](https://h/a.rs))\n\n\
+             Proven: bench 2x. ([a.rs](https://h/a.rs))\n"
         );
         assert_eq!(f.labels, ["cake", "qual:concern"]);
+        assert!(f.missing.is_empty(), "{:?}", f.missing);
+    }
+
+    #[test]
+    fn a_sentence_is_said_once_with_a_link_to_each_file_it_is_about() {
+        let why = r#","detail":"It is slow.""#;
+        let files = ["x/a.rs", "y/a.rs", "t.rs", "gone.rs"];
+        let lines: Vec<String> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| line(&format!("int{}", "0".repeat(i)), f, "intent", "Faster", why))
+            .collect();
+        let mut p = place();
+        p.link = ["x/a.rs", "y/a.rs", "t.rs"]
+            .map(|f| (f.to_string(), format!("https://h/{f}")))
+            .into();
+        let f = render("s", &[], &facts(&files), &p, &parse(&lines.join("\n"))).unwrap();
+        assert_eq!(
+            f.body,
+            "It is slow. ([x/a.rs](https://h/x/a.rs), [y/a.rs](https://h/y/a.rs), [t.rs](https://h/t.rs))\n"
+        );
+        assert_eq!(f.missing, ["no claim is recorded"]);
+    }
+
+    #[test]
+    fn the_title_and_body_are_short_and_hold_nothing_for_machines() {
+        let hash = "f54faf68af8f0724198f2a05a6d533889e65be26";
+        let mut lines = vec![line(
+            "intent001",
+            "a.rs",
+            "intent",
+            "Parse faster",
+            r#","detail":"Parsing is slow.""#,
+        )];
+        for i in 0..60 {
+            let (id, summary) = (format!("record{i:03}"), format!("claim number {i} holds"));
+            lines.push(line(&id, "a.rs", "pass", &summary, ""));
+        }
+        lines.push(line(
+            "rec777",
+            "a.rs",
+            "fail",
+            &format!("broke at {hash}"),
+            "",
+        ));
+        lines.push(line("rec778", "a.rs", "fail", "see record005", ""));
+        lines.push(line("rec779", "a.rs", "fail", "<!-- x -->", ""));
+        let rs = parse(&lines.join("\n"));
+        let f = render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).unwrap();
+        assert!(
+            words(&f.body) <= MAX_WORDS,
+            "{}: {}",
+            words(&f.body),
+            f.body
+        );
+        let ids: Vec<&str> = rs.iter().map(|r| r.id.as_str()).collect();
+        for text in [&f.title, &f.body] {
+            assert!(human(text, &ids), "{text}");
+            assert!(
+                !text.contains("cake-pr/") && !text.contains(&f.inputs),
+                "{text}"
+            );
+        }
+        assert!(!f.body.contains("not shown"), "{}", f.body);
+        assert!(f.missing.iter().any(|m| m.contains("sentences not shown")), "{:?}", f.missing);
+        // plain words that only look like hex are not hashes; a short hash is
+        assert!(human("added a facade, 14 files, 1234567 lines", &[]));
+        assert!(!human("fixed in f54faf6", &[]));
+        // a title with a hash is not served: the slice is held
+        let bad = parse(&line("int1", "a.rs", "intent", &format!("Pin {hash}"), ""));
+        assert!(render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &bad).is_none());
+    }
+
+    #[test]
+    fn an_intent_with_no_short_why_has_no_sentence_and_cake_says_what_is_missing() {
+        let long = "word ".repeat(MAX_WORDS);
+        for detail in ["", long.as_str()] {
+            let rs = parse(&line(
+                "int1",
+                "a.rs",
+                "intent",
+                "One",
+                &format!(r#","detail":"{detail}""#),
+            ));
+            let f = render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).unwrap();
+            assert_eq!(f.body, "");
+            let said = if detail.is_empty() { "no why is recorded" } else { "1 sentence not shown" };
+            assert!(f.missing.iter().any(|m| m.contains(said)), "{:?}", f.missing);
+        }
     }
 
     #[test]
@@ -501,17 +669,11 @@ mod tests {
         // no file in the slice carries the record: it is about the slice itself
         let f = render("s", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).unwrap();
         assert_eq!(f.title, "Isolated testing");
-        assert!(f.body.starts_with("## Why\n\nIsolated testing\n\nLand the setup.\n\ncycle goal: Isolated testing setup · week: cycle-2026-11-30 · owner: R\n"), "{}", f.body);
-        assert!(
-            f.body
-                .contains("intent `goal:g#s` on `goal:g` · [Hub goal page](https://hub/goal/g)"),
-            "{}",
-            f.body
-        );
-        assert!(
-            !f.body.contains("file://"),
-            "local paths stay out of the PR"
-        );
+        // a record about no file has no link
+        assert_eq!(f.body, "Land the setup.\n");
+        for machine in ["file://", "goal:g", "https://", "cycle-2026"] {
+            assert!(!f.body.contains(machine), "{machine}: {}", f.body);
+        }
         assert!(render("u", &["a.rs".into()], &facts(&["a.rs"]), &place(), &rs).is_none());
         assert_eq!(from_cycle_map(MAP, "").unwrap().len(), 2);
     }

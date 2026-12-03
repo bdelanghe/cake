@@ -246,8 +246,8 @@ fn cut_first(prs: &[Pr], first: &str) -> Cut {
 #[test]
 fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_match() {
     let prs = toolpath_open_stack();
-    // #359 is ready with akesling requested (recorded); the plan says draft, no reviewers, bdelanghe
-    // assigned, one label
+    // #359 is ready with akesling requested (recorded); the plan says draft, no reviewers, one label,
+    // and names an assignee, whom a draft does not assign
     let c = cut_first(
         &prs,
         "draft = true\nreviewers = []\nassignees = [\"bdelanghe\"]\nlabels = [\"cake\"]",
@@ -266,7 +266,6 @@ fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_matc
         sent,
         [
             ("POST", "/graphql"),
-            ("POST", "/repos/empathic/toolpath/issues/359/assignees"),
             (
                 "DELETE",
                 "/repos/empathic/toolpath/pulls/359/requested_reviewers"
@@ -284,14 +283,14 @@ fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_matc
             .unwrap()
             .contains("convertPullRequestToDraft(input: {pullRequestId: $id})")
     );
-    assert_eq!(mine[2].body, json!({"reviewers": ["akesling"]}));
+    assert_eq!(mine[1].body, json!({"reviewers": ["akesling"]}));
     let fields: Vec<&str> = u
         .differences
         .iter()
         .filter(|d| d.pr == Some(359))
         .map(|d| d.field.as_str())
         .collect();
-    assert_eq!(fields, ["draft", "assignees", "reviewers", "labels"]);
+    assert_eq!(fields, ["draft", "reviewers", "labels"]);
     for r in mine.iter().filter(|r| r.path != "/graphql") {
         conforms(&spec(), r).unwrap_or_else(|e| panic!("{} {}: {e}", r.method, r.path));
     }
@@ -312,6 +311,41 @@ fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_matc
 }
 
 #[test]
+fn a_draft_asks_nobody_and_a_draft_someone_was_asked_on_keeps_them() {
+    let people = |r: &cake_gh::Request| {
+        r.path.ends_with("/requested_reviewers") || r.path.ends_with("/assignees")
+    };
+    // a new draft: created, nobody asked; its labels are set
+    let mut c = chain(&["a"]);
+    c.slices[0].draft = Some(true);
+    c.slices[0].reviewers = Some(vec!["octo".into()]);
+    c.slices[0].assignees = Some(vec!["octo".into()]);
+    c.slices[0].labels = Some(vec!["cake".into()]);
+    let reqs = plan_pr(&c, "o/r").unwrap();
+    assert_eq!(reqs[0].body["draft"], true);
+    assert!(!reqs.iter().any(people), "{reqs:?}");
+    assert!(reqs.iter().any(|r| r.path.ends_with("/labels")), "{reqs:?}");
+    // an open draft with someone else asked: nobody is added, nobody is removed
+    let mut f = Fake::default();
+    f.run(&reqs).unwrap();
+    let (open, _) = state(&mut f);
+    let n = open[0].number;
+    f.handle(
+        "POST",
+        &format!("/repos/o/r/pulls/{n}/requested_reviewers"),
+        json!({"reviewers": ["someone"]}),
+    )
+    .unwrap();
+    let (open, stacks) = state(&mut f);
+    let u = plan_update(&c, "o/r", &open, &stacks).unwrap();
+    assert!(u.requests.is_empty() && u.differences.is_empty(), "{u:?}");
+    // ready: the people the slice names are asked
+    c.slices[0].draft = Some(false);
+    let u = plan_update(&c, "o/r", &open, &stacks).unwrap();
+    assert_eq!(u.requests.iter().filter(|r| people(r)).count(), 3, "{u:?}");
+}
+
+#[test]
 fn the_draft_mutations_are_the_ones_githubs_graphql_schema_publishes() {
     let schema = common::golden_text("graphql/pull-request-draft.graphql");
     for m in ["convertPullRequestToDraft", "markPullRequestReadyForReview"] {
@@ -326,7 +360,7 @@ fn on_fakehub_a_new_slice_gets_its_state_and_a_drifted_one_is_put_back() {
     c.slices[1].assignees = Some(vec!["bdelanghe".into()]);
     c.slices[1].reviewers = Some(vec!["octo".into()]);
     c.slices[1].labels = Some(vec!["cake".into()]);
-    c.slices[1].draft = Some(true);
+    c.slices[1].draft = Some(false);
     let mut f = Fake::default();
     // the new PR's number is not known yet: its state requests name it {pr:b}
     let reqs = plan_pr(&c, "o/r").unwrap();
@@ -337,7 +371,7 @@ fn on_fakehub_a_new_slice_gets_its_state_and_a_drifted_one_is_put_back() {
     f.run(&reqs).unwrap();
     let (open, stacks) = state(&mut f);
     let b = open.iter().find(|p| p.head == "cake/b").unwrap();
-    assert!(b.draft);
+    assert!(!b.draft);
     assert_eq!(
         (&b.assignees, &b.reviewers, &b.labels),
         (
@@ -352,11 +386,11 @@ fn on_fakehub_a_new_slice_gets_its_state_and_a_drifted_one_is_put_back() {
             .differences
             .is_empty()
     );
-    // someone clicks ready and requests another reviewer on GitHub: drift, and serving puts it back
+    // someone makes it a draft and requests another reviewer on GitHub: drift, and serving puts it back
     f.handle(
         "POST",
         "/graphql",
-        json!({"query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }", "variables": {"id": b.node_id}}),
+        json!({"query": "mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }", "variables": {"id": b.node_id}}),
     )
     .unwrap();
     f.handle(
