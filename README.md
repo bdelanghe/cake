@@ -128,6 +128,15 @@ That is, a PR's title and prose. Today the plan *can*: a slice's `outcome` sets 
 
 Pick something else if you write in layers and the stack itself is your source of truth, if you are not on GitHub, or if you are not on Rust: the cut and `ice` work on any git hunks (the run above cut Rust and Markdown), but the dependency check and `bake`'s workspace handling read Rust and Cargo only.
 
+## With Claude Ship
+
+[Claude Ship](https://code.claude.com/docs/en/claude-ship) (Anthropic's Code Review, PR Steward and Claude Approvals, and the `/ship` command) starts where cake stops. It works on a pull request that already exists; its pages on `/ship`, PR Steward and Claude Approvals describe no way to split a change or build a stack. cake makes the PRs and Ship can review them. This section is from Ship's docs as read on 2026-11-23 and from cake's code; nobody has run cake on a repository with Ship turned on.
+
+- **A fix goes into the wip, never into a slice.** PR Steward, and `/steward` on a slice's PR, push commits to the PR's branch, and a slice branch is build output. A commit pushed there is not in your commit. `cake serve pr` then refuses (`push the slice branches first: nothing was sent`, because GitHub's tree is no longer the baked one), and the next `cake watch` pass that serves replaces the branch: it reads its lease from origin just before each push (`crates/cake/src/watch.rs`).
+- **Keep PR Steward on Manual** in a repository cake serves, and your own PR Steward setting off "Act on its own". Set to On, it starts when a PR is marked ready for review, which is what serving a pinned slice does. On one PR, `@claude stop` or removing the `claude-pr-steward-watching` label stops it.
+- **`/ship` on the wip branch is the opposite cut**: it pushes that branch and opens one PR for all of it. For a review of the wip before you cut it, `/code-review` is the review alone.
+- **Claude Approvals is not cake's approval.** The first is a GitHub check decided by `.claude/approvals.yml`; the second is a signed message that `cake land` asks for. Read docs/landing.md, "Claude Ship", before you land where Ship is on.
+
 ## The fine print on the cake box
 
 - **Shallow clones: not tested.** cake compares trees, and the only history it reads is `base..wip` (for the fallback prose above), `merge-base --is-ancestor` checks (`sync`, restack) and a `merge-tree` replay between named commits, none of which walks past the base tip. So a depth-1 clone of `main` (a real tip commit, not a synthetic copy) with your one commit on top should work, but nobody has run it. A synthetic copy of main would give the baked branches a parent GitHub does not know.
