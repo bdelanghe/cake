@@ -1216,7 +1216,9 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
     // (outcome, prose) is not enough: it is held
     let q = [
         intent("int2", "new.txt", "Add the new file"),
-        r#"{"metabox":"1","type":"annotation","subject":"shared.txt:2","issuer":"seat:t","created_at":"2026-12-02T00:00:01Z","id":"pass9","body":{"kind":"pass","summary":"S2 checked","ref":"git:abc"}}"#.to_string(),
+        r#"{"metabox":"1","type":"annotation","subject":"shared.txt:2","issuer":"seat:t","created_at":"2026-12-02T00:00:01Z","id":"pass9","body":{"kind":"pass","summary":"S2 checked","ref":"git:abc","tags":["slice:pr/2"]}}"#.to_string(),
+        // on pr/2's file but not tagged for it: an old claim, not this slice's
+        r#"{"metabox":"1","type":"annotation","subject":"shared.txt","issuer":"seat:t","created_at":"2026-12-02T00:00:02Z","id":"old7","body":{"kind":"concern","summary":"an unrelated old worry"}}"#.to_string(),
     ]
     .join("\n");
     std::fs::write(p.join(".qual"), q + "\n").unwrap();
@@ -1274,12 +1276,11 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
         .iter()
         .find(|b| b["slice"] == "pr/2")
         .expect("pr/2's fields");
-    // the intent is the title and the why; the claim carries its record; the inputs are hashed
+    // the intent is the title; the body is the slice's tagged claims alone, with no title again,
+    // record id, ref, hash or stack counter
     assert_eq!(two["title"], "Add the new file");
     let body = two["body"].as_str().unwrap();
-    assert!(body.starts_with("## Why\n\nAdd the new file\n"), "{body}");
-    assert!(body.contains("- **pass**: S2 checked · `shared.txt:2` · record `pass9` · git:abc"), "{body}");
-    assert!(body.contains("cake-pr/1 inputs sha256:"), "{body}");
+    assert_eq!(body, "- Pass: S2 checked\n");
     assert!(!body.contains("First thing") && !body.contains("Because."), "{body}");
 }
 
@@ -2364,7 +2365,8 @@ fn cake_ice_and_show_print_the_pressure() {
     let (ok, out, err) = cake(&["ice", "--check"]);
     assert!(!ok && err.contains("wip moved"), "{err}");
     assert!(out.contains("  grew retry in s1: +1 changed line"), "{out}");
-    // s1's PR body: each selector, and what changed since the lock (the last serve)
+    // the PR bodies are for people: the selectors and the pressure feed the inputs hash
+    // (crates/cake-core/tests/pressure.rs), not the text
     let (ok, out, err) = cake(&["serve", "pr", "--github-repo", "o/r", "--dry-run", "--json"]);
     assert!(ok, "{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -2374,24 +2376,12 @@ fn cake_ice_and_show_print_the_pressure() {
         .iter()
         .filter_map(|r| r["body"]["body"].as_str())
         .collect();
-    let s1 = bodies
-        .iter()
-        .find(|b| b.contains("### `retry`"))
-        .unwrap_or_else(|| panic!("{bodies:?}"));
-    for want in [
-        "## Selectors\n\n### `retry`\n\nRecord `abababababab` · side both · 3 changed lines in 2 spans: `src/lib.rs:-5-7` `src/lib.rs:+5-8`\n",
-        "### `later`\n\nRecord `abababababab` · side both · empty (red: no changed line inside its 0 spans yet)\n",
-        "## Since the last serve\n\n- **grew** `retry`: +1 changed line `src/lib.rs:+6`, in span `src/lib.rs:+5-8`\n",
-    ] {
-        assert!(s1.contains(want), "{want:?} not in:\n{s1}");
+    assert!(!bodies.is_empty(), "{v}");
+    for b in &bodies {
+        for no in ["##", "Record `", "abababababab", "sha256", "<!--"] {
+            assert!(!b.contains(no), "{no:?} in:\n{b}");
+        }
     }
-    // s2 only takes: no section of its own
-    assert!(
-        bodies
-            .iter()
-            .any(|b| b.contains("## Selectors\n\n- `src/**`\n") && !b.contains("Since the last serve")),
-        "{bodies:?}"
-    );
     let (ok, out, err) = cake(&["ice", "--json"]);
     assert!(ok, "{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();

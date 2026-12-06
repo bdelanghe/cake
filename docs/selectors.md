@@ -141,7 +141,7 @@ typed by hand (`docs/reference.md`, "Where a PR's title and body come from"):
 | **what it contains** | each selector's name and query, and the spans it resolved to |
 | **proof** | the witness result before and after; `ice`'s line count for the slice |
 | **what changed since the last serve** | the pressure signals: grew, shrank, vanished, overlap |
-| **inputs hash** | `cake-pr/<version> inputs sha256:` over the records, the selector files and the lock entries, so any change re-renders the body |
+| **inputs hash** | `cake-pr/<version>` sha256 over the records, the selector files and the lock entries, so any change re-renders the body; kept out of the PR text (`qual::Fields::inputs`) |
 
 A reviewer reads what the slice must do and the query that found it, not a list of
 hunks. A slice whose record is missing is held, as `qual.rs` already does for a
