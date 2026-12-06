@@ -164,7 +164,8 @@ Lines are compared by path, side and text key, never by number: a rebase that on
 
 - `ice` prints the table after its `selector` lines (`pressure: none` when there is nothing to say), on a refusal too; `--json` adds `pressure`, the rows.
 - `show` prints a `pressure` section with each slice's rows (and `no owner`); `--json` adds `pressure`, a list of `{slice, rows}`.
-- A selecting slice's PR body lists each selector under `## Selectors` (name, record, side, line count, spans, and each find's engine, language, paths and query), its `take` under `### take`, and `## Since the last serve`: its grew, shrank, vanished and overlap rows against the lock on disk. The `cake-pr/1 inputs sha256` covers the selector files, their spans and line counts, and those rows; a slice that only takes renders and hashes as before.
+- A selecting slice's PR inputs hash (`qual::Fields::inputs`, `cake-pr/2`) covers the selector files, their spans and line counts, and its grew, shrank, vanished and overlap rows against the lock on disk; a slice that only takes hashes as before. Neither the selectors nor the hash are printed in the PR text.
+- A slice's PR body (`crates/cake-core/src/qual.rs`) is for a person reading it in a minute: its intent's detail (the why) first, then one line per claim, at most 150 words. Only records tagged `slice:<id>` are the slice's claims, whatever file they are about; the intent is the one tagged `slice:<id>`, else an untagged intent on a file the slice changes. No headers, no title repeated, no stack counter, no file table or test list, no hashes, record ids or hidden comments.
 
 ## Verbs
 
