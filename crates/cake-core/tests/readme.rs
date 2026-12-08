@@ -17,6 +17,12 @@ fn the_readme_example_plan_parses_with_every_key_it_shows() {
     let c = Cut::parse(&example()).unwrap();
     assert_eq!(c.meta.base.as_deref(), Some("main"));
     assert_eq!(c.meta.gate.as_deref(), Some("cargo test"));
+    assert_eq!(c.meta.check.as_deref(), Some("cargo test {crates}"));
+    assert_eq!(
+        c.meta.check_provides.get("qualifier").map(String::as_str),
+        Some("pr/cli")
+    );
+    assert_eq!(c.meta.check_reads, vec![".gitleaks.toml"]);
     assert_eq!(c.meta.stale_after.as_deref(), Some("14d"));
     assert_eq!(c.slices.len(), 2);
     let core = &c.slices[0];
@@ -29,6 +35,10 @@ fn the_readme_example_plan_parses_with_every_key_it_shows() {
     assert_eq!(cli.base.as_deref(), Some("pr/core"));
     assert_eq!(cli.draft, Some(true));
     assert_eq!(cli.reviewers.as_deref(), Some(&["octocat".to_string()][..]));
+    assert_eq!(
+        cli.check.as_deref(),
+        Some("cargo test {crates} -- --include-ignored")
+    );
     assert_eq!(c.fridge.never, vec![".qual/**"]);
     assert_eq!(c.fridge.why.as_deref(), Some("not for review"));
 }

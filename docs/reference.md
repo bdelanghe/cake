@@ -24,7 +24,12 @@ One file holds the cut. Its default path is `cake/slice/cut.toml` (`--plan`; `ca
 [meta]
 base = "main"                   # what the slices are cut against
 gate = "cargo test"             # `bake --gate` runs it in every slice's tree
+check = "cargo test {crates}"   # `cake fix` runs this in every slice's own tree; {crates} -> -p <name>
+check_reads = [".gitleaks.toml"]  # read from a slice's OWN tree by an external tool, not by `check`
 stale_after = "14d"             # default 7d; a slice may set its own
+
+[meta.check_provides]
+qualifier = "pr/cli"            # a tool only pr/cli's own hunk installs; hidden from PATH elsewhere
 
 [[slice]]                       # slices apply in order
 id = "pr/core"                  # stable name (Cake-Slice trailer); never renamed
@@ -41,6 +46,7 @@ base = "pr/core"                # stands on that slice; omitted = on the one bef
 take = ["crates/cli/**"]
 draft = true                    # PR state lives here: draft, assignees, reviewers, labels
 reviewers = ["octocat"]
+check = "cargo test {crates} -- --include-ignored"  # this slice's own check, not [meta] check
 
 [fridge]
 take = ["notes/**"]
@@ -55,12 +61,16 @@ Every key:
 | `[meta]` | `base` | the ref slices are cut against (default `main`) |
 | | `trunk` | the branch a PR on the base goes into, when `base` is a commit or `origin/main` |
 | | `gate` | command `bake --gate` runs in every slice's tree |
+| | `check` | command `cake fix` runs in every slice's own tree, in plan order, cached by its tree; `{crates}` becomes `-p <name>` for every crate the slice's tree has |
+| | `check_provides` | `tool = "<selector or slice id>"`: a tool the check needs that only that owner's hunk installs; hidden from `PATH` for a slice whose chain lacks it |
+| | `check_reads` | paths an external tool reads from a slice's own pushed tree (gitleaks' `.gitleaks.toml`); `fix` moves a missing one back into the slice that needs it |
 | | `stale_after` | age after which a slice is stale (`7d` default; `45s`, `90m`, `36h`, `2w` also parse) |
 | | `head_prefix` | branch name prefix (default `cake/`) |
 | | `branch` | branch name template: `{n}` place, `{id}`, `{slug}` (first three words of `outcome`) |
 | | `title_words` | most words in an `outcome` (default 6; `ice` fails a longer one) |
 | `[[slice]]` | `id`, `title` | required |
 | | `take` | what it owns: path globs, `path#id` for one hunk |
+| | `selects` | named selectors (`cake/selectors/<name>.toml`): it owns the changed lines inside what they find; beside `take` or instead of it (see "Named selectors") |
 | | `base` | the earlier slice it stands on, or the trunk; absent = the previous slice |
 | | `commit` | the slice is a whole commit of the wip's history (its tree is that commit's tree) |
 | | `outcome`, `prose`, `proves` | PR title, baked commit body, the claims it proves |
@@ -68,10 +78,94 @@ Every key:
 | | `head` | pin the branch name of an already-open PR |
 | | `body` | a body for the PR before derivation; `serve pr` replaces it with the derived one |
 | | `stale_after` | this slice's own threshold |
+| | `check` | this slice's own check, overriding `[meta] check`; `""` means it has none |
 | `[fridge]` | `take`, `why`, `since` | held-back hunks, the reason, the date they were put there |
 | | `never` | selectors no slice may serve (`path~text` matches hunks of `path` whose changed lines contain `text`) |
 
-(`[box]` and `[hold]` still parse as `[fridge]`.) The **owner** of a hunk is the slice, or the fridge, whose `take` claims it.
+(`[box]` and `[hold]` still parse as `[fridge]`.) The **owner** of a changed line is the slice, or the fridge, whose `take` (or a slice's `selects`) claims it (below).
+
+### What a plan owns: changed lines
+
+The atom is a **changed line** of `git diff -U0 base wip`: a removed line, named by its line number in the base (`path:-N`), or an added line, named by its line number in the wip (`path:+N`). A change with no lines of its own (a binary file, a rename or mode change alone, an empty file created or deleted, a submodule) is one atom, named `path#id`. Each atom has exactly one owner: the one whose selector claims it most strongly. A hunk or line selector, or a line a named selector selects, beats an exact path, which beats a glob. Two owners that claim a line equally contest it, and plan order never settles that.
+
+| selector | claims |
+|---|---|
+| `dir/**`, `*.rs` | every changed line of the files the glob matches |
+| `path` | every changed line of the file |
+| `path#id` | every changed line of one hunk |
+| `path~text` | every changed line of each hunk of `path` whose changed lines contain `text` |
+| `path:+N`, `path:+N-M` | the added lines with those wip line numbers |
+| `path:-N`, `path:-N-M` | the removed lines with those base line numbers |
+
+Line selectors are for tests and tools. `cake deps` names a split hunk's lines with them, and `cake move` takes them. `crumbs`, `ice` and `show` name lines nobody claimed, lines two owners contest, and lines an owner holds of a split hunk, as `path:-N path:+N-M in path#id`. When the lines are the whole hunk, they name it `path#id`, as before.
+
+**How a step's tree is built.** The slices and then the fridge apply in order on the base. A file changed line by line is rewritten whole at each step, from its base content and the changed lines applied so far. Outside its hunks the file is the base's. In each hunk's place it holds **the old lines not yet removed, in base order, followed by the added lines applied so far, in wip order**. A slice that holds a replace hunk's added lines but not its removed ones therefore shows both, old above new. A slice that holds only the removed lines deletes them. A line with no final newline (`\ No newline at end of file`) gets one while another line follows it: the base's last line, kept while lines are added after it. With every line applied the file is the wip's, byte for byte (CRLF included).
+
+A file keeps its base path and mode until one of its lines is applied. From then on it has the wip's path (a rename) and mode. A deleted file stays at its base path and mode, holding the lines not yet removed, until its last line is removed. A created file appears with its first applied line. Whole-file atoms and submodule changes are applied with `git apply`.
+
+### Named selectors (`selects`)
+
+A slice can name selectors beside `take`, or instead of it: `selects = ["retry-budget"]`. Each is one file, `cake/selectors/<name>.toml`, read from the checkout (docs/selectors.md, "A selector"):
+
+| key | meaning |
+|---|---|
+| `name` | the file's name, without `.toml` |
+| `record` | required: the 64-hex origin id of the qualifier record the selector must find |
+| `side` | `after` (added lines), `before` (removed lines) or `both` (the default) |
+| `[[find]]` | one or more, ORed: `engine = "tree-sitter"`, `lang`, `query`, and optional `paths` (a glob, or a list of globs) |
+| `[witness]` | `run`: the command that will prove it (parsed; not run yet) |
+
+`lang` is `rust`, `typescript`, `tsx`, `python`, `nix`, `markdown` or `toml`. `query` is a tree-sitter query. Its `@item` capture is what it selects; other captures serve text predicates such as `#eq?` and `#match?`. A find searches each changed text file of its language (by extension) that its `paths` match: the wip's content for added lines, the base's for removed lines. Each `@item` node is a span of whole lines. A match in a file the diff creates (or deletes) spans the whole file.
+
+The **selection** is the base..wip changed lines inside the spans. An empty selection, the red state of code not written yet, is not an error: `cake select` and `ice` show it, and nothing fails. A selected line ranks as a line selector. It beats an exact path and a glob, in a slice or in the fridge. It contests another owner's line selector, hunk id or selector on the same line; one slice claiming a line twice is no contest. `[fridge] never` still refuses a slice what it names. Whole-file atoms (`path#id`) are never selected: `take` claims them.
+
+`cake.lock` records each resolution under `[[selectors]]`: `name`, `file_sha256`, `engine`, `versions` (ast-grep-core, tree-sitter and each grammar used), `inputs_sha256` (over the file hash, the versions and each searched file's blob), `spans`, `lines`, `selected_sha256` and `selected` (each selected line as `<key> path:+N`, the key the first 16 hex digits of the sha256 of its text; a lock written before this field still reads). `cake ice`, `show`, `crumbs`, `deps` and `select` reuse a record whose `inputs_sha256` still matches, without parsing. `ice --check` re-resolves every selector and fails when a record differs, naming the selector and what changed. `ice` prints one line per selector, for example `selector retry: 2 changed lines in 2 spans; lock record reused`. `cake select <name>` prints:
+
+```
+retry: 2 changed lines in 2 spans; record abababababab, side both, resolved
+span src/lib.rs:-5-7
+span src/lib.rs:+5-7
+src/lib.rs:-6	    n * 2
+src/lib.rs:+6	    n.min(5)
+```
+
+#### Writing a selector with `cake red`
+
+`cake red <kind> <loc> <msg> --selector <name>` (docs/selectors.md, build step 2) records the qualifier record in a temporary worktree of the base branch and writes `cake/selectors/<name>.toml` beside it, in the one commit that holds the `.qual` (`crates/cake-core/src/red.rs`). Its one find is the item at `<loc>` (`path:N` or `path:N:M`) in the base: the innermost definition the grammar's own tags query (`tags.scm`, its `@definition.*` captures) finds whose lines hold the location, written as that definition's kind and name, with `paths` the file and `side` the default:
+
+```toml
+name = "retry-bounded"
+record = "<the record's 64-hex id>"
+
+[[find]]
+engine = "tree-sitter"
+lang = "rust"
+query = '''(function_item name: (identifier) @name (#eq? @name "retry_budget")) @item'''
+paths = "src/lib.rs"
+```
+
+At the base its selection is empty (red). Once the wip stands on the new base and changes that item, the selection holds those lines. The Rust, Python, TypeScript and TSX grammars ship a tags query; the Nix, Markdown and TOML ones do not. There, as for a location without a line, a file the base lacks, a line no item holds or a name the base already has, `cake red` refuses before it records anything: record without `--selector` and write the selector by hand. The base must be a local branch that no checkout has; the commit stays local.
+
+### Pressure
+
+When a slice selects, every resolve compares each selection with its record in the lock on disk (`--lock`, default `cake.lock`), as docs/selectors.md ("Pressure") lays out (`crates/cake-core/src/pressure.rs`):
+
+| Signal | When | Lines |
+|---|---|---|
+| **vanished** | the lock's record held lines and the selection holds none | as the lock numbered them; shown first |
+| **empty** | the selection holds no line (red, work to do) | none |
+| **first** | it holds lines and the lock has no record with `selected` to compare with | as the diff numbers them |
+| **grew** | lines it holds that the record did not, with the spans they are in | as the diff numbers them |
+| **shrank** | lines the record held that it does not; no witness verdict (witnesses are build step 4) | as the lock numbered them |
+| **overlap** | a contest on lines a selection holds, with the other claims (`<selector> in <slice>`, `take in <slice>`) | as the diff numbers them |
+| **crumbs** | lines a selecting slice holds only through `take`; and lines no owner claims (`cake crumbs`) | as the diff numbers them |
+
+Lines are compared by path, side and text key, never by number: a rebase that only moves lines is no change, an edited line is one line gone and one new, and a renamed file reads as grew and shrank. Only overlap refuses `ice` (it is resolve's contest); a line no owner claims still refuses it, as before; every other signal is information. A plan with no `selects` has no pressure.
+
+- `ice` prints the table after its `selector` lines (`pressure: none` when there is nothing to say), on a refusal too; `--json` adds `pressure`, the rows.
+- `show` prints a `pressure` section with each slice's rows (and `no owner`); `--json` adds `pressure`, a list of `{slice, rows}`.
+- A selecting slice's PR inputs hash (`qual::Fields::inputs`, `cake-pr/2`) covers the selector files, their spans and line counts, and its grew, shrank, vanished and overlap rows against the lock on disk; a slice that only takes hashes as before. Neither the selectors nor the hash are printed in the PR text.
+- A slice's PR body (`crates/cake-core/src/qual.rs`) is for a person reading it in a minute: its intent's detail (the why) first, then one line per claim, at most 150 words. Only records tagged `slice:<id>` are the slice's claims, whatever file they are about; the intent is the one tagged `slice:<id>`, else an untagged intent on a file the slice changes. No headers, no title repeated, no stack counter, no file table or test list, no hashes, record ids or hidden comments.
 
 ## Verbs
 
@@ -86,6 +180,9 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | <img src="../assets/verb-show.png" alt="cake show: the cake mascot reading a map of a branching diagram" width="110"> <img src="../assets/verb-fridge.png" alt="cake fridge: the cake mascot resting beside an open fridge holding two slices" width="110"><br>`crumbs`, `fridge`, `list`, `show` | unclaimed hunks; the fridge and why; every hunk with its id; the whole cake | built |
 | <img src="../assets/verb-move.png" alt="cake move: the cake mascot pushing a purple block marked with a right arrow" width="110"><br>`move <path#id> <slice\|fridge>` | send one hunk elsewhere; re-ices, leaves the plan alone if the result is not iced (comments in the plan are not kept) | built |
 | `deps` | what a slice needs from a later one, and the `move` that fixes it | built |
+| `select <name>` | read-only: a named selector's spans, then each changed line inside them (`path:-N`, `path:+N`) with its text; an empty selection is shown and exits 0 (see "Named selectors") | built |
+| `red <kind> <loc> <msg> [--selector <name>]` | record what must become true before the code exists (qualifier.md): `qualifier record` in a temporary worktree of the base branch (`--base`, else the plan's `[meta] base`, else `main`), then one local commit onto it holding the `.qual` alone; `--selector` writes `cake/selectors/<name>.toml` into the same commit, empty at the base (see "Writing a selector with `cake red`"). Never pushes (cake#178) | built |
+| `fix [--apply] [--cache-dir D] [--no-cache] [--max-rounds N] [--only SLICE] [--check-timeout SECS]` | place hunks so every slice's own `[meta] check` passes (see "Placing hunks dynamically") | built |
 | `pin`, `unpin` | mark a slice done planning / planning again (`cake.pins`) | built |
 | <img src="../assets/verb-bake.png" alt="cake bake: the cake mascot in a chef's hat holding a spatula beside an oven baking three slices" width="110"><br>`bake [--apply] [--only SLICE]` | the slice branches from the wip (see "Baking") | built |
 | <img src="../assets/verb-serve-pr.png" alt="cake serve pr: the cake mascot in headphones at a laptop beside three pull requests, two with green checks and one with a heart" width="110"><br>`serve pr` | PRs and Stacks: `--dry-run`, `--github gh`, `--github http://127.0.0.1:PORT` (a local fakehub), `--update`, `--expect-plan SHA256`, `--only SLICE`, `--remote R`, `--bodies` | built |
@@ -153,6 +250,30 @@ cake is the one reader of GitHub in the workflow; both verbs go through cake-gh 
 - a `pub` field it adds whose initializers, inside existing `S { … }` literals, sit in later slices or the fridge.
 
 Each dependency comes with the `cake move` that fixes it. `cake ice` refuses a plan that has any (so `ice --check` and `serve` do too). The check is Rust-only (Cargo workspaces).
+
+`cake deps` finds what a slice's own content needs from a later slice's content. It does not find what a slice's own CI run needs from a later slice's CI configuration (a tool only installed by a workflow file that lands later), or what a tool outside the test suite reads from the pushed tree (a secret scanner's allowlist). `cake fix` (below) covers those.
+
+## Placing hunks dynamically (`cake fix`)
+
+Moving a hunk by hand, after CI fails on it, does not scale past a few slices. `cake fix` runs each slice's own `[meta] check` (or its own `check`) against that slice's own extracted tree, in plan order, and on the first failure looks for the `cake move` that fixes it — then re-checks, stopping once every slice passes or it cannot find one.
+
+```
+$ cake fix --plan cake/slice/pr.toml --lock cake.lock
+ok   pr/core
+FAIL pr/cli
+cake move crates/cli/tests/needs_qualifier.rs#3f2a1c9d0b7e pr/118-ci
+  # crates/cli/tests/needs_qualifier.rs#3f2a1c9d0b7e needs `qualifier`, which only pr/118-ci's own hunk provides ([meta] check_provides)
+
+dry run: add --apply to move these hunks and re-ice
+```
+
+- **Caching.** Each slice's check is cached by its own tree (and its parent's, since a check can read the commit's diff), so a re-run after an unrelated move only re-checks the slices whose tree actually changed. Default cache directory: `<git-common-dir>/cake/checks`; `--cache-dir` moves it, `--no-cache` turns it off. Only a PASS is cached — a FAIL always runs again, so a transient or environment-dependent failure (a tool missing on this machine, a flaky test) never sticks around poisoning a later, better-informed run. The key does not cover anything outside the slice's own extracted tree: a check command that reads the repo's own working-tree checkout (`gitleaks git "$CAKE_REPO"` without an explicit `--config`, say, which auto-discovers a config file from wherever the repo's `HEAD` happens to be checked out) can give a stale answer across repo states the key never saw change. Write such a check so it only reads what `CAKE_REPO`/`CAKE_COMMIT`/`CAKE_PARENT` name explicitly.
+- **Timeout.** Each check gets `--check-timeout SECS` (default 600): past it, the whole process group the check started (not just its immediate shell) is killed and the run counts as a failure, with the last lines of its output and a note that it timed out. A check's output is always capped to its last 40 lines in any report.
+- **One build cache.** Unless the environment already sets `CARGO_TARGET_DIR`, every check shares one — `<git-common-dir>/cake/target` — across every slice and round, so a cargo-based check is not a cold build every time.
+- **Candidates, cheapest first:** a `[meta] check_reads` path the slice's chain lacks (moved back into it); a `[meta] check_provides` tool the slice's own hunk names (moved forward to the owner that provides it); a literal path or directory a slice's own `.rs` file names, owned outside its chain (moved to whichever owner holds the most of it); failing those, a bounded try of each of the slice's own hunks moved to the next slice.
+- **Verified, never guessed.** Every candidate is applied to a scratch copy of the plan, re-iced (so a move that breaks `cake deps` is refused the same way `cake ice` would refuse it), re-baked and re-checked before it is reported — including every destination's own check, which always runs whether or not `--only` named it: `--only` narrows which slice `fix` is searching a fix FOR, never which destination a verified move is allowed to leave unchecked. A slice can fail for more than one reason at once; `fix` then tries the matching candidates together, dropping any that turn out not to be needed.
+- **Whole hunks only.** A candidate names a hunk (`path#id`), and a `cake move` changes only `take`. A candidate whose hunk is split between owners (each holding some of its changed lines), or whose lines its owner holds through `selects`, is skipped, never tried: a stuck run lists it as `skipped:`, naming who holds which lines, for a person to move the lines with line selectors (`cake move path:+N-M <slice>`) or to change the selector. A skip costs no check run. `fix` never proposes a line move.
+- **`--apply`** writes the moves to the plan and re-ices (stamping `cake.lock` as `cake ice` would) only when the run is actually `fixed`; a stuck or partial run (including one where nothing had a check to run at all) writes nothing — never a half-moved plan left for someone to notice and undo by hand. Without `--apply`, `fix` only prints the `cake move` lines. **`--only SLICE`** (repeatable) restricts which slices' checks run at all, for a targeted re-check on a large plan; an id the plan does not have is refused up front. `fix` never moves a hunk into, or out of, the fridge. The process exits non-zero whenever it is not `fixed` — stuck on a slice, out of `--max-rounds`, or nothing to check — so a caller can tell from the exit code alone, never by parsing stdout for "every slice's check passes".
 
 ## After a landing (`cake sync`)
 

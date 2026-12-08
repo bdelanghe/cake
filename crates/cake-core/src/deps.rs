@@ -146,7 +146,7 @@ fn init_field(line: &str) -> Option<&str> {
 }
 
 /// The crate a path is in: what comes before its `src/`, `tests/`, `benches/` or `examples/`.
-fn crate_of(path: &str) -> &str {
+pub(crate) fn crate_of(path: &str) -> &str {
     ["src/", "tests/", "benches/", "examples/"]
         .iter()
         .filter_map(|d| {
@@ -189,18 +189,20 @@ fn enclosing(text: &[&str], at: usize) -> Option<(String, usize)> {
     None
 }
 
-/// The dependencies of a resolved cake: `owner_of[i]` names unit i's owner, `sees(user, has)` says
-/// whether `has`'s hunks are in `user`'s tree ([`crate::cut::Cut::sees`]: the owner itself, the
-/// slices it stands on; the fridge sees everything).
+/// The dependencies of a resolved cake: `owner_of[i]` names unit i's owner and `names[i]` its
+/// selector (`path#id`, or `path:+N-M` for one owner's lines of a split hunk), `sees(user, has)`
+/// says whether `has`'s hunks are in `user`'s tree ([`crate::cut::Cut::sees`]: the owner itself,
+/// the slices it stands on; the fridge sees everything).
 pub fn deps(
     repo: &Path,
     base: &str,
     wip: &str,
     units: &[Unit],
     owner_of: &[String],
+    names: &[String],
     sees: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Vec<Dep>> {
-    let sel = |u: &Unit| format!("{}#{}", u.path, u.id);
+    let sel = |i: usize| names[i].clone();
     let mut out = vec![];
     // use before definition
     let mut defs: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -260,10 +262,10 @@ pub fn deps(
                     kind: "use".into(),
                     name: n.into(),
                     needs: owner_of[i].clone(),
-                    needs_hunk: sel(u),
+                    needs_hunk: sel(i),
                     has: owner_of[d].clone(),
-                    has_hunk: sel(&units[d]),
-                    fix: format!("cake move {} {}", sel(&units[d]), owner_of[i]),
+                    has_hunk: sel(d),
+                    fix: format!("cake move {} {}", sel(d), owner_of[i]),
                 });
             }
         }
@@ -321,10 +323,10 @@ pub fn deps(
                     kind: "field".into(),
                     name: format!("{s}.{f}"),
                     needs: owner_of[*d].clone(),
-                    needs_hunk: sel(&units[*d]),
+                    needs_hunk: sel(*d),
                     has: owner_of[i].clone(),
-                    has_hunk: sel(u),
-                    fix: format!("cake move {} {}", sel(u), owner_of[*d]),
+                    has_hunk: sel(i),
+                    fix: format!("cake move {} {}", sel(i), owner_of[*d]),
                 });
             }
         }
