@@ -24,6 +24,7 @@ fn lock(a: Option<u64>, b: Option<u64>) -> Lock {
         wip: "w".into(),
         final_tree: "t".into(),
         steps: vec![step("pr/a", a), step("pr/b", b), step("fridge", None)],
+        selectors: vec![],
     }
 }
 

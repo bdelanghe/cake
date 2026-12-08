@@ -100,8 +100,16 @@ div.feature .day-short{text-decoration:none}
  .sign{padding:calc(var(--gap)/3) var(--gap)}.sign nav{margin-left:0;width:100%}.sign .name{margin-bottom:calc(var(--gap)/2)}
  .told{flex-direction:column;text-align:center}
 }
+/* a served piece, drawn in its place in the cake: at rest it is gone, and the gap shows */
+.piece{opacity:0}
 /* things move only for a reader who has not asked for stillness */
 @media (prefers-reduced-motion:no-preference){
+ /* a cake's own screen: each served piece slides out of the cake, then lands on its plate */
+ .cake-art.big .piece{animation:pull 1s cubic-bezier(.5,0,.3,1) both;animation-delay:calc(.4s + var(--i)*.25s)}
+ .served .wedge,.served .fork,.served .plate{transform-box:fill-box;transform-origin:center}
+ .served .plate{transform-origin:center bottom;animation:squash .35s ease-out both;animation-delay:calc(1.35s + var(--i)*.25s)}
+ .served .wedge{animation:land .6s cubic-bezier(.3,1.5,.5,1) both;animation-delay:calc(1s + var(--i)*.25s)}
+ .served .fork{animation:fork .4s cubic-bezier(.3,1.6,.5,1) both;animation-delay:calc(1.5s + var(--i)*.25s)}
  .feature .cake-art{animation:bob 3.2s ease-in-out infinite}
  .sparkle{transform-box:fill-box;transform-origin:center;animation:twinkle 1.7s ease-in-out infinite}
  .sparkle:nth-of-type(2n){animation-delay:.6s}
@@ -120,3 +128,7 @@ div.feature .day-short{text-decoration:none}
 @keyframes wiggle{25%{rotate:-6deg}75%{rotate:6deg}}
 @keyframes twinkle{50%{scale:.55;opacity:.6}}
 @keyframes fall{0%{translate:0 -10svh;rotate:0turn;opacity:1}85%{opacity:1}100%{translate:0 105svh;rotate:2turn;opacity:0}}
+@keyframes pull{0%{opacity:1;translate:0 0}50%{opacity:1;translate:var(--dx) var(--dy)}100%{opacity:0;translate:calc(var(--dx)*1.7) calc(var(--dy)*1.7)}}
+@keyframes land{0%{opacity:0;translate:-26px -30px;rotate:-14deg}100%{opacity:1;translate:0 0;rotate:0deg}}
+@keyframes squash{40%{scale:1.12 .75}}
+@keyframes fork{0%{opacity:0;translate:8px 0;rotate:30deg}100%{opacity:1;translate:0 0;rotate:0deg}}
