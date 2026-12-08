@@ -60,7 +60,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
-  land ... --merge-approval <chitin msg id>   empathic/*: cake merges nothing there unless Bobby's key- or passkey-verified approval names `<repo>#<n>` and the head sha it lands
+  land ... [--sign auto|touch-id|passkey] [--sign-wait SECONDS]   empathic/*: cake merges nothing there without Bobby's own signature over exactly the merge it sends, `cake land: squash-merge <repo>#<n> into <base> at head <sha>`. cake shows that line and asks for the signature itself: Touch ID on this Mac; if that is cancelled or there is none, ONE https link to sign with a passkey (works from iPhone), then it waits --sign-wait seconds (default 900; 0 prints the link and stops). The gate is cake's own; GitHub does not enforce it. The signature is verified against Bobby's key compiled into cake, recorded in the audit line and named in the squash commit. No chitin message id is involved
+  serve sign --listen LOOPBACK:PORT --login TAILNET_LOGIN [--state D]   the passkey sign page, behind the tailnet proxy at <origin>/cake-sign/<request>: shows the exact line, takes one passkey assertion over it, verifies and stores it for the waiting `cake land`; opens only for that login
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
@@ -1240,6 +1241,47 @@ fn main() -> Result<()> {
                 println!("wrote {}: {} part(s) plus ui.css and parts.json", out.display(), written.len());
             }
         }
+        Some("serve") if args.get(1).map(String::as_str) == Some("sign") => {
+            let (listen, login) = (
+                arg(&args, "--listen", "127.0.0.1:0"),
+                arg(&args, "--login", ""),
+            );
+            if login.is_empty() {
+                bail!(
+                    "usage: cake serve sign --listen 127.0.0.1:PORT --login <tailnet login> [--state D]"
+                );
+            }
+            cake_sign::serve::check_loopback(&listen)?;
+            let l = std::net::TcpListener::bind(&listen)?;
+            println!("listening on http://{}", l.local_addr()?);
+            std::sync::Arc::new(cake_sign::serve::Gate {
+                state: PathBuf::from(arg(
+                    &args,
+                    "--state",
+                    &format!(
+                        "{}/.local/state/cake",
+                        std::env::var("HOME").unwrap_or_default()
+                    ),
+                )),
+                root: cake_sign::root_spki(),
+                cfg: cake_sign::Config::load(),
+                login,
+            })
+            .serve(l)?;
+        }
+        // test builds only: a software key standing in for the Secure Enclave signer
+        #[cfg(feature = "test-signers")]
+        Some("__test-sign") => {
+            use std::io::Read;
+            let mut secret = [0u8; 32];
+            let hex = args.get(1).map(String::as_str).unwrap_or("");
+            for (i, b) in secret.iter_mut().enumerate() {
+                *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2).unwrap_or("00"), 16)?;
+            }
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes)?;
+            println!("{}", cake_sign::testkey::sign(&secret, &bytes));
+        }
         Some("serve") if args.get(1).map(String::as_str) == Some("ui") => {
             // read-mostly HTTP (ui.rs): GET only, no GitHub calls; loopback only, Host-checked
             let t = arg(&args, "--targets", "");
@@ -1484,6 +1526,7 @@ fn main() -> Result<()> {
                         accepted_failed: accepting.as_ref().map(|_| accept::ACCEPTABLE.into()),
                         approval: accepting.as_ref().map(|(ap, _)| ap.clone()),
                         signatures_ruling: None,
+                        merge_signature: None,
                         classes: vec![],
                         slices,
                         landing_pr: Some(top),
@@ -1621,47 +1664,100 @@ fn main() -> Result<()> {
                     r.reason = Some("bypass_rules for unsigned PR commits only (required_signatures); every check green; the squash on main is GitHub-signed".into());
                 }
             }
-            // empathic/*: cake merges nothing there but on Bobby's signed word naming exactly this
-            // merge (`<repo>#<n>` and the head sha it lands), checked like --approval
-            if let (true, Some(req), true) =
-                (apply, &landing.request, gh_repo.starts_with("empathic/"))
-            {
-                let id = arg(&args, "--merge-approval", "");
-                let n = req.path.rsplit('/').nth(1).unwrap_or("");
-                let head = req.body["sha"].as_str().unwrap_or("");
-                let want = format!("{gh_repo}#{n}");
-                if id.is_empty() {
-                    bail!(
-                        "{gh_repo}: cake lands nothing here without Bobby's signed approval naming `{want}` and head {}: --merge-approval <chitin msg id>; nothing was sent",
-                        &head[..12.min(head.len())]
-                    );
-                }
-                let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
-                let chitin_state = std::env::var("CHITIN_STATE_DIR")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| {
-                        PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                            .join(".local/state/chitin")
-                    });
-                let ap = approval(&chitin, &chitin_state, &id, &[approvers::BOBBY])?;
-                if !ap.text.contains(&want) || head.len() < 12 || !ap.text.contains(&head[..12]) {
-                    bail!(
-                        "approval {} does not name `{want}` with head {}; its text: {:?}; nothing was sent",
-                        ap.msg_id,
-                        &head[..12.min(head.len())],
-                        ap.text
-                    );
-                }
-                eprintln!(
-                    "{want}: merging on Bobby's approval {} (verified by {})",
-                    ap.msg_id, ap.verified
-                );
-            }
             if let (true, Some(why), Some(r)) = (apply, &class_refusal, record.as_mut()) {
                 r.status = Some("refused".into());
                 r.reason = Some(why.clone());
                 accept::append_audit(&state_dir, r)?;
                 bail!("{why}; nothing was sent");
+            }
+            // empathic/*: cake merges nothing there but on Bobby's own signature over exactly this
+            // merge (repo, PR number, base branch, head sha, merge method, and whether it bypasses
+            // the branch's rules). cake asks for it itself (Touch ID here, or one passkey link),
+            // verifies it against his compiled-in key, asks GitHub once more whether the pull
+            // request is still what was signed, and only then sends (crates/cake-sign). This gate
+            // is cake's own: it binds what cake sends, not what GitHub accepts from anyone else.
+            //
+            // Whose repository it is, is not taken from the argument alone: GitHub is asked what
+            // it calls the pull request's repository (a renamed or transferred one answers under
+            // its old name), and an argument that is not plainly owner/name is held to the gate.
+            let landing_pr: u64 = landing
+                .request
+                .as_ref()
+                .and_then(|r| r.path.rsplit('/').nth(1))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let seen = match (apply, &landing.request) {
+                (true, Some(_)) => Some(get(format!("/repos/{gh_repo}/pulls/{landing_pr}"))),
+                _ => None,
+            };
+            let empathic = |r: &str| {
+                r.split('/')
+                    .next()
+                    .is_some_and(|o| o.eq_ignore_ascii_case("empathic"))
+            };
+            let gated = empathic(&gh_repo)
+                || cake_sign::repo_name(&gh_repo).is_err()
+                || seen
+                    .as_ref()
+                    .and_then(|s| s.as_ref().ok())
+                    .and_then(|p| p["base"]["repo"]["full_name"].as_str())
+                    .is_some_and(empathic);
+            if let (Some(seen), Some(req), true) = (seen, landing.request.as_mut(), gated) {
+                use anyhow::Context;
+                let no = format!(
+                    "{gh_repo}: cake lands nothing here without Bobby's signature; nothing was sent"
+                );
+                let signed = (|| -> Result<cake_sign::Proof> {
+                    let st = cake_sign::Statement::new(
+                        &gh_repo,
+                        landing_pr,
+                        req.body["sha"].as_str().unwrap_or(""),
+                        req.body["merge_method"].as_str().unwrap_or(""),
+                        &trunk,
+                        req.body["bypass_rules"] == true,
+                    )?;
+                    // before asking for a signature: is this the pull request the line names
+                    st.matches(&seen.context("GitHub did not return the pull request")?)?;
+                    let mode = cake_sign::Mode::parse(&arg(&args, "--sign", "auto"))?;
+                    let wait: u64 = arg(&args, "--sign-wait", "900")
+                        .parse()
+                        .context("--sign-wait takes seconds")?;
+                    let proof = cake_sign::obtain(
+                        &st,
+                        &state_dir,
+                        &cake_sign::Config::load(),
+                        &cake_sign::root_spki(),
+                        mode,
+                        wait,
+                        &mut std::io::stderr(),
+                    )?;
+                    // after it: signing can take minutes, and a base can be edited meanwhile
+                    st.matches(&get(format!("/repos/{gh_repo}/pulls/{landing_pr}"))?)
+                        .context("the pull request changed after it was signed for")?;
+                    Ok(proof)
+                })();
+                let proof = match signed {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if let Some(r) = record.as_mut() {
+                            r.status = Some("refused".into());
+                            r.reason = Some(format!("{e:#}"));
+                            accept::append_audit(&state_dir, r)?;
+                        }
+                        return Err(e.context(no));
+                    }
+                };
+                let line = format!(
+                    "Landed by cake land on Bobby's {} signature {} over `{}`. Audit: <cake state>/land-audit.jsonl.",
+                    proof.by, proof.reference, proof.text
+                );
+                req.body["commit_message"] = json!(match req.body["commit_message"].as_str() {
+                    Some(m) => format!("{m}\n\n{line}"),
+                    None => line,
+                });
+                if let Some(r) = record.as_mut() {
+                    r.merge_signature = Some(proof);
+                }
             }
             if let (true, Some(req)) = (apply, &landing.request) {
                 let (st, v) = cake_gh::client::send(&url, req)?;
