@@ -53,9 +53,20 @@ pub struct Outcome {
 }
 
 fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
+    run_env(dir, prog, args, &[])
+}
+
+/// git reaching `repo`'s remote (fetch, ls-remote, push): as the account a targets file declares
+/// for it, with the token cake got itself (identity.rs); with none declared, as git is set up.
+fn net(dir: &Path, repo: &str, args: &[&str]) -> Result<String> {
+    run_env(dir, "git", args, &crate::identity::git_auth(repo)?)
+}
+
+fn run_env(dir: &Path, prog: &str, args: &[&str], env: &[(String, String)]) -> Result<String> {
     let o = Command::new(prog)
         .current_dir(dir)
         .args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .output()
         .with_context(|| format!("run {prog}"))?;
     if !o.status.success() {
@@ -109,7 +120,7 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         detail,
     };
     let c = &w.clone;
-    run(c, "git", &["fetch", "-q", "origin", &w.branch])?;
+    net(c, &w.repo, &["fetch", "-q", "origin", &w.branch])?;
     let head = run(c, "git", &["rev-parse", "FETCH_HEAD"])?
         .trim()
         .to_string();
@@ -128,7 +139,7 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
     let text = std::fs::read_to_string(&plan)?;
     let cut = cake_core::cut::Cut::parse(&text)?;
     let trunk = cut.trunk().to_string();
-    run(c, "git", &["fetch", "-q", "origin", &trunk])?;
+    net(c, &w.repo, &["fetch", "-q", "origin", &trunk])?;
     let s = |p: &Path| p.to_string_lossy().to_string();
     let (lock, pins) = (s(&w.dir.join("cake.lock")), s(&w.dir.join("cake.pins")));
     let common = [
@@ -199,15 +210,15 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         {
             bail!("{branch}: not a slice branch (stack/*, pr/*, cake/*); nothing pushed");
         }
-        let there = run(
+        let there = net(
             c,
-            "git",
+            &w.repo,
             &["ls-remote", "origin", &format!("refs/heads/{branch}")],
         )?;
         let lease = there.split_whitespace().next().unwrap_or("");
-        run(
+        net(
             c,
-            "git",
+            &w.repo,
             &[
                 "push",
                 "-q",

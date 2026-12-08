@@ -166,3 +166,119 @@ fn a_declared_account_gh_is_not_logged_in_as_stops_the_run() {
     assert!(err.contains("no token for nobody") && err.contains("nothing was sent"), "{err}");
     assert_eq!(calls(&w.log), "");
 }
+
+/// A checkout whose origin is acme/lamp at GitHub by ssh, and a stand-in `git` first on PATH: a
+/// `fetch` is not run but logged, with the token it was given, the address it would reach and
+/// what git's credential lookup for github.com answers in that environment; anything else is git.
+fn checkout(w: &World, owner_repo: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("git"))
+        .find(|p| p.is_file())
+        .expect("git on PATH");
+    let (repo, bin, log) = (w.root.join("repo"), w.root.join("bin"), w.root.join("git.log"));
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    for a in [
+        vec!["init", "-q"],
+        vec!["remote", "add", "origin", &format!("git@github.com:{owner_repo}.git")],
+    ] {
+        assert!(Command::new(&real).current_dir(&repo).args(a).status().unwrap().success());
+    }
+    std::fs::write(
+        bin.join("git"),
+        format!(
+            r#"#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = fetch ]; then
+    {{
+      echo "token=$CAKE_GIT_TOKEN prompt=$GIT_TERMINAL_PROMPT"
+      '{real}' "$1" "$2" ls-remote --get-url origin
+      test -z "$CAKE_GIT_TOKEN" || printf 'protocol=https\nhost=github.com\n\n' | '{real}' credential fill 2>&1
+    }} >> '{log}'
+    exit 0
+  fi
+done
+exec '{real}' "$@"
+"#,
+            real = real.display(),
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    (repo, bin, log)
+}
+
+/// `cake stand --fetch` in that checkout, with the caller's `GH_TOKEN` as given.
+fn stand_fetch(w: &World, repo: &Path, bin: &Path, gh_token: Option<&str>) -> Output {
+    let mut path = vec![bin.to_path_buf()];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
+    c.current_dir(repo)
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .env("CAKE_GH", &w.gh)
+        .env("CAKE_TARGETS", &w.targets)
+        .env("HOME", w.root.join("home"))
+        .env("XDG_STATE_HOME", w.root.join("state"))
+        // no git configuration of the machine's or the user's: only what cake gives
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("XDG_CONFIG_HOME", w.root.join("xdg"))
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .args(["stand", "--fetch", "--plan"])
+        .arg(w.root.join("plan.toml"));
+    if let Some(t) = gh_token {
+        c.env("GH_TOKEN", t);
+    }
+    c.output().unwrap()
+}
+
+#[test]
+fn git_fetches_as_the_declared_account_over_https_with_the_token_cake_got() {
+    let w = world();
+    let (repo, bin, log) = checkout(&w, "acme/lamp");
+    let o = stand_fetch(&w, &repo, &bin, None);
+    let (said, log) = (said(&o), calls(&log));
+    // git was given dana's keyring token, would reach GitHub over https though origin is ssh,
+    // and git's own credential lookup answers with that token; it may not prompt
+    assert!(log.contains("token=tok-dana-keyring prompt=0\n"), "{log}\n{said}");
+    assert!(log.contains("https://github.com/acme/lamp.git\n"), "{log}");
+    assert!(
+        log.contains("username=x-access-token\n") && log.contains("password=tok-dana-keyring\n"),
+        "{log}"
+    );
+    // cake says who, and prints no token
+    assert!(
+        said.contains("github: acme/lamp as dana (") && said.contains("git fetches and pushes as it too"),
+        "{said}"
+    );
+    assert!(!said.contains("tok-"), "{said}");
+}
+
+#[test]
+fn git_is_not_run_with_a_callers_token_of_another_account() {
+    let w = world();
+    let (repo, bin, log) = checkout(&w, "acme/lamp");
+    let o = stand_fetch(&w, &repo, &bin, Some("tok-mallory-env"));
+    let said = said(&o);
+    assert!(!o.status.success(), "{said}");
+    assert!(said.contains("GH_TOKEN is set and acts as mallory"), "{said}");
+    assert_eq!(calls(&log), "", "no fetch ran");
+    assert!(!said.contains("tok-"), "{said}");
+}
+
+#[test]
+fn git_for_a_repository_with_no_declared_account_is_left_as_it_is_set_up() {
+    let w = world();
+    let (repo, bin, log) = checkout(&w, "other/thing");
+    let o = stand_fetch(&w, &repo, &bin, None);
+    let log = calls(&log);
+    // no token, no rewrite: the ssh address and git's own helpers stand
+    assert!(log.contains("token= prompt=\n"), "{log}\n{}", said(&o));
+    assert!(log.contains("git@github.com:other/thing.git\n"), "{log}");
+    assert!(!log.contains("tok-") && !said(&o).contains("github: "), "{log}");
+}

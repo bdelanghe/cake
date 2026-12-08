@@ -58,7 +58,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
   shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE]   every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only. The snapshot also holds the owner's bakehouse (one GraphQL read): every non-archived repo the token sees, ranked by its default branch's last commit, with fork, mirror, push rights (whether cake can serve there), GitHub's language colours and topics, its workspace packages (crates/*, packages/*), its description as GitHub renders it, the take-aways other repos' plans label for it (`take-away:<repo>`), and storefront art seeded from the owner; --no-forks, --no-mirrors and --recent-days N leave repos out of the window and count them; --as LOGIN is whose wip and PRs (default: the token's login)
   shop --targets T [--out-dir DIR]   one shop snapshot per bakehouse: each owner of a [[wip]] target and each [[bakehouse]] table (owner, gh_user, gh_token, no_forks, no_mirrors, recent_days, branch), written as DIR/shop-<owner>.json (DIR defaults to T's directory)
-  the GitHub account: a targets file declares who cake acts as, `gh_user = 'LOGIN'` in a [[wip]] (that repository) or a [[bakehouse]] (every repository of its owner), with an optional `gh_token = 'op://vault/item/field'`; fetch, status, land, serve pr and shop then get that account's token themselves (the 1Password reference when declared, else gh's keyring), check with GitHub that it is that account's, and say `github: REPO as LOGIN (...)`; a GH_TOKEN of another account is refused and nothing is sent; no token is printed; `cake where` names the account
+  the GitHub account: a targets file declares who cake acts as, `gh_user = 'LOGIN'` in a [[wip]] (that repository) or a [[bakehouse]] (every repository of its owner), with an optional `gh_token = 'op://vault/item/field'`; fetch, status, land, serve pr and shop then get that account's token themselves (the 1Password reference when declared, else gh's keyring), check with GitHub that it is that account's, and say `github: REPO as LOGIN (...)`; git fetch, ls-remote and push (watch, signed-serve, land's restack, stand --fetch) act as that account with the same token, given in git's environment only and for github.com alone, over https even for an ssh remote, so no ssh key or credential helper decides; a GH_TOKEN of another account is refused and nothing is sent; no token is printed; `cake where` names the account
   serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
@@ -414,11 +414,19 @@ fn restack_after(
     if above.is_empty() {
         return Ok(0);
     }
+    // the fetch and the pushes act as the account declared for the repository (identity.rs)
+    let gh_repo = arg(args, "--github-repo", "");
+    let auth = if arg(args, "--github", "") == "gh" && !gh_repo.is_empty() {
+        identity::git_auth(&gh_repo)?
+    } else {
+        Vec::new()
+    };
     let git = |a: &[&str]| -> Result<()> {
         let st = std::process::Command::new("git")
             .arg("-C")
             .arg(repo)
             .args(a)
+            .envs(auth.iter().map(|(k, v)| (k, v)))
             .status()?;
         if !st.success() {
             bail!("git {}", a.join(" "));
@@ -595,9 +603,18 @@ fn main() -> Result<()> {
             }
             _ => String::new(),
         };
+        // declarations: every --targets file, then the machine's own (a signed-serve --targets is
+        // another format and declares nothing)
+        let mut files = targets_of(&args);
+        for f in locate::default_targets() {
+            if !files.contains(&f) {
+                files.push(f);
+            }
+        }
+        // git fetches and pushes (watch, signed-serve) resolve theirs per repository, when reached
+        identity::use_files(files.clone());
         let default = if verb == Some("land") { "" } else { "gh" };
         if !target.is_empty() && arg(&args, "--github", default) == "gh" {
-            let files = targets_of(&args);
             if let Some(d) = identity::declared(&target, &files)? {
                 let acting = identity::resolve(&target, &d, &identity::Machine)?;
                 eprintln!("{}", acting.line(&target, &d.by));
@@ -1842,10 +1859,21 @@ fn main() -> Result<()> {
                 .any(|a| a == "--onto")
                 .then(|| arg(&args, "--onto", ""));
             if args.iter().any(|a| a == "--fetch") {
+                // as the account declared for the remote's GitHub repository, when one is
+                let url = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["remote", "get-url", &remote])
+                    .output()?;
+                let auth = match locate::slug(String::from_utf8_lossy(&url.stdout).trim()) {
+                    Some(slug) => identity::git_auth(&slug)?,
+                    None => Vec::new(),
+                };
                 let st = std::process::Command::new("git")
                     .arg("-C")
                     .arg(&repo)
                     .args(["fetch", "--quiet", "--", &remote])
+                    .envs(auth.iter().map(|(k, v)| (k, v)))
                     .status()?;
                 if !st.success() {
                     bail!("git fetch {remote} failed: the remote tips would be stale");

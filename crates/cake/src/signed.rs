@@ -162,9 +162,21 @@ fn reason_first(e: &anyhow::Error) -> String {
 }
 
 fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
+    run_env(dir, prog, args, &[])
+}
+
+/// git reaching the target's remote (ls-remote, push): as the account a targets file declares for
+/// its repository, with the token cake got itself (identity.rs); with none declared, as git is
+/// set up.
+fn net(t: &Target, args: &[&str]) -> Result<String> {
+    run_env(&t.clone, "git", args, &crate::identity::git_auth(&t.repo)?)
+}
+
+fn run_env(dir: &Path, prog: &str, args: &[&str], env: &[(String, String)]) -> Result<String> {
     let o = Command::new(prog)
         .current_dir(dir)
         .args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .output()
         .with_context(|| format!("run {prog}"))?;
     if !o.status.success() {
@@ -303,7 +315,7 @@ fn one_word(s: &str) -> bool {
 /// branch. An origin that cannot be read is an error, never "none".
 fn remote_head(t: &Target, branch: &str) -> Result<Option<String>> {
     let name = format!("refs/heads/{branch}");
-    let out = run(&t.clone, "git", &["ls-remote", "origin", &name])?;
+    let out = net(t, &["ls-remote", "origin", &name])?;
     Ok(out.lines().find_map(|l| {
         let mut w = l.split_whitespace();
         match (w.next(), w.next()) {
@@ -718,9 +730,8 @@ fn send_slice(
             (k.was.clone().unwrap_or_default(), k.commit.clone())
         }
         None => {
-            let there = run(
-                &t.clone,
-                "git",
+            let there = net(
+                t,
                 &["ls-remote", "origin", &format!("refs/heads/{branch}")],
             )?;
             (
@@ -729,9 +740,8 @@ fn send_slice(
             )
         }
     };
-    run(
-        &t.clone,
-        "git",
+    net(
+        t,
         &[
             "push",
             &format!("--force-with-lease={branch}:{lease}"),

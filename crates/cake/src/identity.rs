@@ -383,10 +383,126 @@ impl Sources for Machine {
     }
 }
 
+/// The helper git asks for GitHub's credentials: it answers a `get` from its environment and
+/// stores nothing. The token is in `CAKE_GIT_TOKEN`, never in the helper's text.
+const GIT_HELPER: &str = "!f() { test \"$1\" = get && printf 'username=x-access-token\\npassword=%s\\n' \"$CAKE_GIT_TOKEN\"; }; f";
+
+/// git's GitHub auth for one child, as environment alone (git's `GIT_CONFIG_COUNT` config, after
+/// the `already` entries the caller's environment holds): for `https://github.com` every other
+/// credential helper is dropped and [`GIT_HELPER`] answers with the token; a GitHub ssh remote is
+/// reached over https, so no ssh key decides who pushes; git never prompts. No other host is given
+/// the token, and nothing is written to a file or an argument.
+pub fn git_env(token: &Secret, already: usize) -> Vec<(String, String)> {
+    let config = [
+        ("credential.https://github.com.helper", ""),
+        ("credential.https://github.com.helper", GIT_HELPER),
+        ("url.https://github.com/.insteadOf", "git@github.com:"),
+        ("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
+    ];
+    let mut env = vec![
+        ("CAKE_GIT_TOKEN".to_string(), token.expose().to_string()),
+        ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+        (
+            "GIT_CONFIG_COUNT".to_string(),
+            (already + config.len()).to_string(),
+        ),
+    ];
+    for (i, (k, v)) in config.iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{}", already + i), k.to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{}", already + i), v.to_string()));
+    }
+    env
+}
+
+static FILES: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+
+/// The targets files this process reads declarations from (set once, by `main`).
+pub fn use_files(files: Vec<PathBuf>) {
+    let _ = FILES.set(files);
+}
+
+/// The environment a `git fetch`, `push` or `ls-remote` for `repo` runs with: [`git_env`] with the
+/// declared account's token, resolved once per repository and said on stderr; empty when no
+/// account is declared (git's own credential helper and ssh keys decide, as before). A declared
+/// account whose token cannot be had is an error: nothing is pushed as someone else.
+pub fn git_auth(repo: &str) -> Result<Vec<(String, String)>> {
+    type Seen = Vec<(String, Vec<(String, String)>)>;
+    static SEEN: std::sync::Mutex<Seen> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, env)) = seen.iter().find(|(r, _)| r == repo) {
+        return Ok(env.clone());
+    }
+    let none: &[PathBuf] = &[];
+    let env = match declared(repo, FILES.get().map_or(none, Vec::as_slice))? {
+        Some(d) => {
+            let acting = resolve(repo, &d, &Machine)?;
+            eprintln!("{}; git fetches and pushes as it too", acting.line(repo, &d.by));
+            let already = std::env::var("GIT_CONFIG_COUNT")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            git_env(&acting.token, already)
+        }
+        None => Vec::new(),
+    };
+    seen.push((repo.to_string(), env.clone()));
+    Ok(env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// git itself, given `git_env`: the helper answers for github.com with the token from the
+    /// environment, a GitHub ssh address becomes https, and another host gets nothing.
+    #[test]
+    fn git_is_given_the_token_for_github_alone_and_only_in_its_environment() {
+        let env = git_env(&Secret::new("tok-dana-keyring"), 0);
+        // the token is one variable's value and in no config key or value
+        assert!(
+            env.iter()
+                .all(|(k, v)| (k == "CAKE_GIT_TOKEN") == v.contains("tok-dana")),
+            "{:?}",
+            env.iter().map(|(k, _)| k).collect::<Vec<_>>()
+        );
+        let d = tempfile::tempdir().unwrap();
+        let git = |args: &[&str], stdin: &str| {
+            use std::io::Write;
+            let mut c = Command::new("git")
+                .current_dir(d.path())
+                .args(args)
+                .env("HOME", d.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("XDG_CONFIG_HOME", d.path())
+                .env_remove("GIT_ASKPASS")
+                .env_remove("SSH_ASKPASS")
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            c.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+            String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap()
+        };
+        let got = git(&["credential", "fill"], "protocol=https\nhost=github.com\n\n");
+        assert!(
+            got.contains("username=x-access-token\n") && got.contains("password=tok-dana-keyring\n"),
+            "github.com is answered"
+        );
+        let got = git(&["credential", "fill"], "protocol=https\nhost=example.com\n\n");
+        assert!(!got.contains("tok-dana"), "another host is not given the token");
+        for ssh in ["git@github.com:acme/lamp.git", "ssh://git@github.com/acme/lamp.git"] {
+            let url = git(&["ls-remote", "--get-url", ssh], "");
+            assert_eq!(url.trim(), "https://github.com/acme/lamp.git");
+        }
+        // entries the caller already had are kept: cake's come after them
+        let env = git_env(&Secret::new("t"), 2);
+        assert!(env.contains(&("GIT_CONFIG_COUNT".to_string(), "6".to_string())));
+        assert!(env.iter().any(|(k, _)| k == "GIT_CONFIG_KEY_2"));
+        assert!(!env.iter().any(|(k, _)| k == "GIT_CONFIG_KEY_0"));
+    }
 
     const TARGETS: &str = r#"
 [[wip]]
@@ -603,7 +719,7 @@ owner = "widgets-co"
         let line = a.line("acme/lamp", &dana(None).by);
         assert_eq!(
             line,
-            "github: acme/lamp as dana ([[bakehouse]] owner = \"acme\" in /x/targets.toml; token from gh's keyring; GH_TOKEN is set and is DANA's, the declared account (cake does not need it))"
+            "github: acme/lamp as dana ([[bakehouse]] owner = \"acme\" in /x/targets.toml; token from gh's keyring); GH_TOKEN is set and is DANA's, the declared account (cake does not need it)"
         );
         let shown = format!("{a:?} {line}");
         assert!(shown.contains("Secret(***)") && !shown.contains("tok-"), "{shown}");
