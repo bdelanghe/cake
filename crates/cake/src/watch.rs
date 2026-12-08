@@ -40,6 +40,9 @@ pub struct Wip {
 pub struct Targets {
     #[serde(rename = "wip", default)]
     pub wips: Vec<Wip>,
+    /// where Changeling is, for the shop's links (`cake serve ui`); unset, they are not drawn
+    #[serde(default)]
+    pub changeling: Option<String>,
 }
 
 /// What one pass did for one wip.
