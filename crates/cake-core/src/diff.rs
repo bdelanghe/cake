@@ -1,4 +1,5 @@
-//! Units: the hunks of `git diff -U0 base wip`, each with a stable id.
+//! Units: the hunks of `git diff -U0 base wip`, each with a stable id, and their changed lines
+//! ([`lines`]), the atoms a plan owns.
 
 use sha2::{Digest, Sha256};
 
@@ -14,6 +15,97 @@ pub struct Unit {
     pub body: String,
     /// True for a unit that cannot be split (binary, rename, mode change).
     pub whole_file: bool,
+}
+
+/// One changed line of a hunk: the atom a plan owns. A removed line is named by its line number in
+/// the base (`path:-N`), an added line by its line number in the wip (`path:+N`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// added in the wip (`+`), or removed from the base (`-`)
+    pub added: bool,
+    /// its 1-based line number: in the wip when added, in the base when removed
+    pub n: usize,
+    /// the line without its `+`/`-` and without its newline (a CRLF line keeps its `\r`)
+    pub text: String,
+    /// whether it ends in a newline (`\ No newline at end of file` follows it when not)
+    pub eol: bool,
+}
+
+/// `@@ -a[,k] +b[,m] @@...` -> (a, k, b, m).
+pub fn hunk_range(line: &str) -> Option<(usize, usize, usize, usize)> {
+    let s = line.strip_prefix("@@ -")?;
+    let (ranges, _) = s.split_once(" @@")?;
+    let (old, new) = ranges.split_once(" +")?;
+    let range = |r: &str| -> Option<(usize, usize)> {
+        match r.split_once(',') {
+            Some((a, n)) => Some((a.parse().ok()?, n.parse().ok()?)),
+            None => Some((r.parse().ok()?, 1)),
+        }
+    };
+    let (a, k) = range(old)?;
+    let (b, m) = range(new)?;
+    Some((a, k, b, m))
+}
+
+/// Whether a file's diff header is a submodule's (mode 160000): its "lines" are commit ids that
+/// `git apply` turns into a gitlink, not file content.
+pub fn gitlink(header: &str) -> bool {
+    header.lines().any(|l| {
+        [
+            "new file mode ",
+            "deleted file mode ",
+            "old mode ",
+            "new mode ",
+        ]
+        .iter()
+        .any(|p| l.strip_prefix(p) == Some("160000"))
+            || (l.starts_with("index ") && l.ends_with(" 160000"))
+    })
+}
+
+/// The changed lines of `u`, in the hunk's order (its removed lines, then its added lines). Empty
+/// for a unit that is one atom: a whole-file unit (binary, rename-only, mode-only, an empty file
+/// created or deleted) or a submodule change.
+pub fn lines(u: &Unit) -> Vec<Line> {
+    if u.whole_file || gitlink(&u.header) {
+        return vec![];
+    }
+    let mut it = u.body.split('\n');
+    let Some((a, _, b, _)) = it.next().and_then(hunk_range) else {
+        return vec![];
+    };
+    let (mut old, mut new) = (a, b);
+    let mut out: Vec<Line> = vec![];
+    // the change a `\ No newline at end of file` would follow
+    let mut last: Option<usize> = None;
+    for l in it {
+        let (added, n) = match l.as_bytes().first() {
+            Some(b'-') => (false, &mut old),
+            Some(b'+') => (true, &mut new),
+            Some(b' ') => {
+                old += 1;
+                new += 1;
+                last = None;
+                continue;
+            }
+            Some(b'\\') => {
+                if let Some(j) = last {
+                    out[j].eol = false;
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        out.push(Line {
+            added,
+            n: *n,
+            text: l[1..].to_string(),
+            eol: true,
+        });
+        *n += 1;
+        last = Some(out.len() - 1);
+    }
+    out
 }
 
 pub fn hunk_id(changed_lines: &[&str]) -> String {
@@ -103,6 +195,11 @@ fn unquote(s: &str) -> Option<(String, &str)> {
     None
 }
 
+/// A name in a header line (`rename from P`, `rename to P`): C-quoted or as is.
+pub(crate) fn name(p: &str) -> String {
+    unquote(p).map(|(p, _)| p).unwrap_or_else(|| p.to_string())
+}
+
 /// Parse `git diff -U0` output into units, in file order.
 pub fn parse(diff: &str) -> Vec<Unit> {
     let mut units: Vec<Unit> = Vec::new();
@@ -177,7 +274,7 @@ pub fn parse(diff: &str) -> Vec<Unit> {
         } else if in_header {
             // a rename's new name is the path (its `diff --git` line has two different names)
             if let Some(p) = line.strip_prefix("rename to ") {
-                path = unquote(p).map(|(p, _)| p).unwrap_or_else(|| p.to_string());
+                path = name(p);
             }
             header.push_str(line);
             header.push('\n');
