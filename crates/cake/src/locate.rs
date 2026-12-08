@@ -40,6 +40,11 @@ pub struct Report {
     /// the targets files that were read
     pub targets: Vec<String>,
     pub served: Vec<Served>,
+    /// the GitHub account cake acts as for the repository, when a targets file declares one
+    /// (identity.rs); `None`: gh's own active account, or the caller's `GH_TOKEN`, decides
+    pub github: Option<crate::identity::Declared>,
+    /// a `GH_TOKEN` (or `GITHUB_TOKEN`) is set where this ran; cake does not need one
+    pub gh_token_set: bool,
     /// the plan file, absolute
     pub plan: Option<String>,
     /// the wip branch: the checkout's branch, unless that is the plan's trunk
@@ -161,6 +166,14 @@ pub fn report(repo: &Path, targets: &[PathBuf]) -> Result<Report> {
     }
     // the serving clone first, then the targets for the branch the checkout is on
     served.sort_by_key(|s| (!s.here, Some(&s.branch) != branch.as_ref()));
+    // the account: declared for the repository origin names, else for the one served from here
+    let github = match repository.as_deref().or(served.first().map(|s| s.repo.as_str())) {
+        Some(r) => crate::identity::declared(r, targets)?,
+        None => None,
+    };
+    let gh_token_set = ["GH_TOKEN", "GITHUB_TOKEN"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|t| !t.is_empty()));
 
     // the plan: the serving cake's (for this branch, or for this very clone), else the one in the tree
     let mut candidates: Vec<PathBuf> = served
@@ -266,6 +279,8 @@ pub fn report(repo: &Path, targets: &[PathBuf]) -> Result<Report> {
         branch,
         targets: targets.iter().map(|f| f.display().to_string()).collect(),
         served,
+        github,
+        gh_token_set,
         plan: plan.map(|p| p.display().to_string()),
         wip,
         base,
@@ -308,6 +323,23 @@ impl Report {
                 v.repo, v.branch, v.dir, v.targets
             );
         }
+        s += &match (&self.github, self.gh_token_set) {
+            (Some(g), false) => format!(
+                "github account: {}, token from {} (declared by {})\n",
+                g.account,
+                g.store(),
+                g.by
+            ),
+            (Some(g), true) => format!(
+                "github account: {}, token from {} (declared by {}); GH_TOKEN is set here and is not needed: cake refuses to send unless it is {}'s\n",
+                g.account,
+                g.store(),
+                g.by,
+                g.account
+            ),
+            (None, false) => "github account: not declared (gh's active account decides; declare gh_user in a targets file)\n".to_string(),
+            (None, true) => "github account: not declared (the GH_TOKEN set here decides; declare gh_user in a targets file)\n".to_string(),
+        };
         s += &format!("plan: {}\n", self.plan.as_deref().unwrap_or("none"));
         s += &match (&self.wip, &self.base, self.on_base) {
             (None, _, _) => "wip: none\n".to_string(),

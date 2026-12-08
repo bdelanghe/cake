@@ -2,6 +2,7 @@ mod accept;
 mod approvers;
 mod bakehouses;
 mod hook;
+mod identity;
 mod locate;
 // the cake makers and /how; ui.rs places them (until then only their tests use all of it)
 #[allow(dead_code)]
@@ -56,7 +57,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
   shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE]   every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only. The snapshot also holds the owner's bakehouse (one GraphQL read): every non-archived repo the token sees, ranked by its default branch's last commit, with fork, mirror, push rights (whether cake can serve there), GitHub's language colours and topics, its workspace packages (crates/*, packages/*), its description as GitHub renders it, the take-aways other repos' plans label for it (`take-away:<repo>`), and storefront art seeded from the owner; --no-forks, --no-mirrors and --recent-days N leave repos out of the window and count them; --as LOGIN is whose wip and PRs (default: the token's login)
-  shop --targets T [--out-dir DIR]   one shop snapshot per bakehouse: each owner of a [[wip]] target and each [[bakehouse]] table (owner, gh_user, no_forks, no_mirrors, recent_days, branch), written as DIR/shop-<owner>.json (DIR defaults to T's directory); a bakehouse with gh_user is read with that gh login's token, set for its run alone
+  shop --targets T [--out-dir DIR]   one shop snapshot per bakehouse: each owner of a [[wip]] target and each [[bakehouse]] table (owner, gh_user, gh_token, no_forks, no_mirrors, recent_days, branch), written as DIR/shop-<owner>.json (DIR defaults to T's directory)
+  the GitHub account: a targets file declares who cake acts as, `gh_user = "LOGIN"` in a [[wip]] (that repository) or a [[bakehouse]] (every repository of its owner), with an optional `gh_token = "op://vault/item/field"`; fetch, status, land, serve pr and shop then get that account's token themselves (the 1Password reference when declared, else gh's keyring), check with GitHub that it is that account's, and say `github: REPO as LOGIN (...)`; a GH_TOKEN of another account is refused and nothing is sent; no token is printed; `cake where` names the account
   serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
@@ -113,6 +115,21 @@ fn arg(args: &[String], flag: &str, default: &str) -> String {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| default.to_string())
+}
+
+/// The targets files: every `--targets FILE`, else `$CAKE_TARGETS`, else the serving job's own
+/// file when it exists (locate.rs).
+fn targets_of(args: &[String]) -> Vec<PathBuf> {
+    let given: Vec<PathBuf> = args
+        .windows(2)
+        .filter(|w| w[0] == "--targets")
+        .map(|w| PathBuf::from(&w[1]))
+        .collect();
+    if given.is_empty() {
+        locate::default_targets()
+    } else {
+        given
+    }
 }
 
 /// Append one line to a file (the op log is append-only).
@@ -566,6 +583,28 @@ fn main() -> Result<()> {
     let verb = args
         .first()
         .map(|v| VERB_ALIASES.iter().find(|(a, _)| a == v).map_or(v.as_str(), |(_, to)| to));
+    // the GitHub account (identity.rs): a verb that reaches real GitHub acts as the account a
+    // targets file declares for its repository (or owner), with a token cake gets itself
+    {
+        let target = match (verb, args.get(1).map(String::as_str)) {
+            (Some("fetch" | "status" | "land"), _) | (Some("serve"), Some("pr")) => {
+                arg(&args, "--github-repo", "")
+            }
+            (Some("shop"), _) if !args.iter().any(|a| a == "--targets") => {
+                arg(&args, "--owner", "empathic")
+            }
+            _ => String::new(),
+        };
+        let default = if verb == Some("land") { "" } else { "gh" };
+        if !target.is_empty() && arg(&args, "--github", default) == "gh" {
+            let files = targets_of(&args);
+            if let Some(d) = identity::declared(&target, &files)? {
+                let acting = identity::resolve(&target, &d, &identity::Machine)?;
+                eprintln!("{}", acting.line(&target, &d.by));
+                cake_gh::client::act_as(acting.token.expose());
+            }
+        }
+    }
     match verb {
         Some("ice") => {
             let text = std::fs::read_to_string(&plan)?;
@@ -1046,14 +1085,7 @@ fn main() -> Result<()> {
         }
         Some("where") => {
             // read-only (locate.rs): is this directory served, where is the plan, what is the wip, the next command
-            let mut targets: Vec<PathBuf> = args
-                .windows(2)
-                .filter(|w| w[0] == "--targets")
-                .map(|w| PathBuf::from(&w[1]))
-                .collect();
-            if targets.is_empty() {
-                targets = locate::default_targets();
-            }
+            let targets = targets_of(&args);
             let rep = locate::report(&repo, &targets)?;
             if as_json {
                 show(serde_json::to_value(&rep)?);

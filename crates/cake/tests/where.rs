@@ -60,6 +60,8 @@ fn cake_where(w: &World, dir: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(dir)
         .env_remove("CAKE_TARGETS")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .env("HOME", w.root.join("home"))
         .env("XDG_STATE_HOME", w.root.join("state"))
         .arg("where")
@@ -220,6 +222,53 @@ fn a_targets_file_says_whether_and_from_where_it_is_served() {
     assert!(text.contains("served: no (not named in "), "{text}");
 }
 
+/// The GitHub account: the one a targets file declares for the repository (a `[[wip]]` that names
+/// it, else its owner's `[[bakehouse]]`), with where its token is kept; nothing is read to say so.
+#[test]
+fn it_names_the_github_account_the_repository_acts_as() {
+    let w = world();
+    write_plan(&w);
+    // none declared
+    let v = json(&w, &[]);
+    assert_eq!(v["github"], serde_json::Value::Null);
+    let text = String::from_utf8(cake_where(&w, &w.work, &[]).stdout).unwrap();
+    assert!(text.contains("github account: not declared ("), "{text}");
+    // the owner's
+    let t = w.root.join("accounts.toml");
+    std::fs::write(
+        &t,
+        "[[bakehouse]]\nowner = 'acme'\ngh_user = 'dana'\ngh_token = 'op://Fleet/github-dana/credential'\n",
+    )
+    .unwrap();
+    let v = json(&w, &["--targets", t.to_str().unwrap()]);
+    assert_eq!(v["github"]["account"], "dana");
+    assert_eq!(v["github"]["token_ref"], "op://Fleet/github-dana/credential");
+    let text =
+        String::from_utf8(cake_where(&w, &w.work, &["--targets", t.to_str().unwrap()]).stdout)
+            .unwrap();
+    assert!(
+        text.contains(
+            "github account: dana, token from 1Password, op://Fleet/github-dana/credential (declared by [[bakehouse]] owner = \"acme\" in "
+        ),
+        "{text}"
+    );
+    // the repository's own beats its owner's
+    std::fs::write(
+        &t,
+        "[[bakehouse]]\nowner = 'acme'\ngh_user = 'dana'\n\n[[wip]]\nrepo = 'acme/widget'\nclone = '/x'\nbranch = 'wip/x'\ndir = '/x/cake'\ngh_user = 'widget-bot'\n",
+    )
+    .unwrap();
+    let v = json(&w, &["--targets", t.to_str().unwrap()]);
+    assert_eq!(v["github"]["account"], "widget-bot");
+    let text =
+        String::from_utf8(cake_where(&w, &w.work, &["--targets", t.to_str().unwrap()]).stdout)
+            .unwrap();
+    assert!(
+        text.contains("github account: widget-bot, token from gh's keyring (declared by [[wip]] repo = \"acme/widget\" in "),
+        "{text}"
+    );
+}
+
 #[test]
 fn it_answers_from_a_subdirectory_and_changes_nothing() {
     let w = world();
@@ -255,6 +304,8 @@ fn outside_a_checkout_or_with_a_bad_targets_file_it_fails() {
         .current_dir(&outside)
         .env("GIT_CEILING_DIRECTORIES", &w.root)
         .env_remove("CAKE_TARGETS")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .env("HOME", w.root.join("home"))
         .env("XDG_STATE_HOME", w.root.join("state"))
         .arg("where")

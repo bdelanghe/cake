@@ -1,6 +1,7 @@
 //! A blocking client for `cake serve pr --github <where>`. Two transports:
-//! - `--github gh`: real GitHub through the GitHub CLI (`gh api`). gh reads its own token from its
-//!   keyring at run time; cake never reads, holds, prints or stores a credential.
+//! - `--github gh`: real GitHub through the GitHub CLI (`gh api`). After [`act_as`], gh runs with
+//!   that token as its `GH_TOKEN` (in its environment only: never an argument, never printed);
+//!   without it gh reads its own token from its keyring, or the caller's `GH_TOKEN`.
 //! - `--github http://127.0.0.1:PORT`: plain HTTP/1.1 to a LOOPBACK fakehub; any other URL is
 //!   refused before a socket is opened.
 
@@ -34,12 +35,21 @@ fn loopback_authority(base: &str) -> Result<String> {
     })
 }
 
+static ACT_AS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Every later `--github gh` request of this process is sent with `token` (the first call decides;
+/// a second is ignored). The token is handed to gh as `GH_TOKEN` in its environment, nowhere else.
+pub fn act_as(token: &str) {
+    let _ = ACT_AS.set(token.to_string());
+}
+
 /// Send one request; returns (status, JSON body, `Null` when the body is empty or not JSON).
 pub fn send(base: &str, req: &Request) -> Result<(u16, Value)> {
     if base == "gh" {
-        return send_gh(
+        return send_gh_as(
             &std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
             req,
+            ACT_AS.get().map(String::as_str),
         );
     }
     let addr = loopback_authority(base)?;
@@ -116,8 +126,17 @@ pub fn run_plan(base: &str, reqs: &[Request]) -> Result<Vec<(String, u64)>> {
 /// PATH -i [--input -]`; `/graphql`: `gh api graphql -i --input -`. The status comes from the `-i`
 /// status line, so a 4xx is an answer, not an error.
 pub fn send_gh(gh: &str, req: &Request) -> Result<(u16, Value)> {
+    send_gh_as(gh, req, None)
+}
+
+/// [`send_gh`], with `token` (when given) as gh's `GH_TOKEN`: it beats gh's keyring and the caller's
+/// own `GH_TOKEN` and `GITHUB_TOKEN`, so the request is that token's account's whatever the shell holds.
+pub fn send_gh_as(gh: &str, req: &Request, token: Option<&str>) -> Result<(u16, Value)> {
     use std::process::{Command, Stdio};
     let mut c = Command::new(gh);
+    if let Some(t) = token {
+        c.env("GH_TOKEN", t).env_remove("GITHUB_TOKEN");
+    }
     c.arg("api");
     if req.path == "/graphql" {
         c.arg("graphql");

@@ -192,7 +192,7 @@ Every verb takes `--json` (one JSON value on stdout, the same data the text show
 | `status --github-repo o/r` | per slice: PR, state, draft, mergeable, checks (required or not), review decision | built |
 | `shop [--owner O] [--branch B] [--html FILE]` | every repo of the owner with the branch: ahead/behind its default branch, last commit, your open PRs, the slices in its committed plan, its other `wip/` branches | built |
 | `hook pre-tool-use [--log FILE]` | log-only, run by the Claude Code plugin in `plugin/`: one `PreToolUse` event on stdin; for a `Bash` call, one JSON line per git, gh or jj write verb (tool and verb words, never arguments) appended to `$XDG_STATE_HOME/cake/vcs-writes.jsonl`. Prints nothing, refuses nothing, exits 0 on any input (plugin/README.md) | built |
-| `where [--repo DIR] [--targets FILE]...` | read-only, for the checkout you are in: its top directory, repository and branch; whether a targets file serves it (from this directory, or the same repository from another clone); the plan (the serving cake's `plan.toml`, else `cake/live/pr.toml`, else `cake/slice/pr.toml`); the wip and whether it contains the plan's base; then the next command (run it from the top directory) and why. Targets: `--targets`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists. It writes, fetches and sends nothing | built |
+| `where [--repo DIR] [--targets FILE]...` | read-only, for the checkout you are in: its top directory, repository and branch; whether a targets file serves it (from this directory, or the same repository from another clone); the plan (the serving cake's `plan.toml`, else `cake/live/pr.toml`, else `cake/slice/pr.toml`); the wip and whether it contains the plan's base; the GitHub account a targets file declares for the repository and where its token is kept (or that none is declared), and whether a `GH_TOKEN` is set; then the next command (run it from the top directory) and why. Targets: `--targets`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists. It writes, fetches and sends nothing | built |
 | `land` | merge the ready run (landing.md) | built |
 | `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--flatten] [--resolve REF] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
 | `sync [--onto REF] [--apply]` | drop what landed from the plan | built |
@@ -230,11 +230,35 @@ A **chain** is a run of slices each standing on the one before; a slice whose `b
 ## Serving (`cake serve pr`)
 
 - `--dry-run` prints the GitHub requests and sends nothing. Only an iced cake is served.
-- `--github gh` uses real GitHub through `gh api`; gh reads its own token at run time. State is read per slice branch (`GET …/pulls?head=owner:branch`, then `GET …/stacks?pull_request=N`). Before sending anything, every slice's branch must be on GitHub (`GET …/branches/{b}`) at the same tree as the local baked branch, else nothing is sent (a commit GitHub rewrote with the same tree is reconciled; signing.md). A GraphQL `errors` reply stops the run.
+- `--github gh` uses real GitHub through `gh api`, as the account declared for the repository (see "The GitHub account" below); with none declared, gh reads its own token at run time. State is read per slice branch (`GET …/pulls?head=owner:branch`, then `GET …/stacks?pull_request=N`). Before sending anything, every slice's branch must be on GitHub (`GET …/branches/{b}`) at the same tree as the local baked branch, else nothing is sent (a commit GitHub rewrote with the same tree is reconciled; signing.md). A GraphQL `errors` reply stops the run.
 - `--github http://127.0.0.1:PORT` sends to a local **fakehub** (`cargo build -p cake-gh --features fake --bin fakehub`; binds loopback only, no token, no TLS). It implements the PR, Stack, check-run, review, branch-rule and merge-async routes, `GET /user`, and the two GraphQL draft/ready mutations.
 - `--update [--open pulls.json] [--stacks stacks.json] [--remote R]` serves onto what is already open: a slice whose branch has an open PR keeps it and gets a `PATCH` for each of base, title, body that differs (an app's footer on the body is kept); a missing one is created; the Stack is kept, extended with `add`, or unstacked and made again. Every difference is named (also an open PR on a slice's branch no slice serves). `--remote R` compares each slice's tree with `R/<branch>`.
 - PR state lives in the plan: `draft`, `assignees`, `reviewers`, `labels` per slice (absent = not managed). Serving makes GitHub match (REST for assignees, reviewers, labels; GraphQL `markPullRequestReadyForReview` / `convertPullRequestToDraft` for draft, the one thing REST cannot set).
 - `[fridge] never = [...]` is what no slice may serve; `plan --from-pr-records` writes `pr/**`, `.qual`, `**/.qual`, `CLAUDE.md~qualifier` (or `--never SEL`). (`.qual` files are records of the separate `qualifier` review tool; qualifier.md describes how a slice proves records. It says itself it is a convention no code enforces.)
+
+## The GitHub account
+
+Which GitHub account cake acts as is declared in a targets file, not taken from the caller's shell (`crates/cake/src/identity.rs`):
+
+```toml
+[[bakehouse]]              # every repository of this owner
+owner = "acme"
+gh_user = "dana"
+gh_token = "op://Fleet/github-dana/credential"   # optional: where the token is kept
+
+[[wip]]                    # one repository; beats its owner's bakehouse
+repo = "acme/lamp"
+gh_user = "lamp-bot"
+```
+
+The targets files are every `--targets FILE`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists; the first file that declares an account for the repository wins. `fetch`, `status`, `land`, `serve pr` (by `--github-repo`) and `shop` (by `--owner`) resolve it before their first request, when `--github` is `gh`:
+
+1. A token in the caller's environment (`GH_TOKEN`, else `GITHUB_TOKEN`) is checked first: cake asks GitHub whose it is (`GET /user`). Another account's, or one GitHub will not name, stops the run with nothing sent. The declared account's is noted and not needed.
+2. With `gh_token`, the token is read from 1Password with the `op` CLI (`$CAKE_OP`) as a service account, whose token comes from the file `$CAKE_OP_TOKEN_FILE` or the systemd credential `op-service-account-token` (a regular file, no group or other access) and is given to `op` alone, in a private state directory removed after the read. This is the only store asked: a failed read stops the run, there is no fallback.
+3. Without `gh_token`, gh's keyring is asked for that login (`gh auth token --user`).
+4. Without either, a caller's token that step 1 found to be the declared account's is used.
+
+The token a store gave is checked with `GET /user` as well, so a mislabelled item is refused. cake then prints one line on stderr, `github: acme/lamp as dana ([[bakehouse]] owner = "acme" in FILE; token from gh's keyring)`, and gives the token to each `gh api` child in its environment only: never in an argument, a file, a log or any output. With no account declared for a repository nothing changes: gh's active account decides, as before. `cake where` names the declared account and its store for the checkout you are in, without reading any token. `shop --targets` hands its targets file to each owner's run as `$CAKE_TARGETS`, so each resolves its own account. Not covered yet: `git push` and `git fetch` use git's own credential helper.
 
 ## Reading GitHub (`cake fetch`, `cake status`)
 

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use cake_gh::Request;
-use cake_gh::client::send_gh;
+use cake_gh::client::{send_gh, send_gh_as};
 use serde_json::{Value, json};
 
 /// A stand-in gh in `dir` that writes its argv and stdin there and prints `reply`.
@@ -93,4 +93,32 @@ fn a_404_is_an_answer_and_no_status_line_is_an_error() {
     assert_eq!(st, 404);
     let gh = fake_gh(d.path(), "gh: not logged in");
     assert!(send_gh(gh.to_str().unwrap(), &req("GET", "/user", Value::Null)).is_err());
+}
+
+/// A token to act with reaches gh as its `GH_TOKEN`, with no `GITHUB_TOKEN` beside it, and is
+/// never an argument or part of the body.
+#[test]
+fn a_token_to_act_with_is_in_ghs_environment_only() {
+    let d = tempfile::tempdir().unwrap();
+    let gh = d.path().join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/argv'\ncat > '{d}/stdin'\nprintf '%s|%s' \"$GH_TOKEN\" \"$GITHUB_TOKEN\" > '{d}/env'\nprintf 'HTTP/2.0 200 OK\\n\\n[]'\n",
+            d = d.path().display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (st, _) = send_gh_as(
+        gh.to_str().unwrap(),
+        &req("POST", "/repos/o/r/pulls", json!({"head": "h"})),
+        Some("tok-declared"),
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let read = |f: &str| std::fs::read_to_string(d.path().join(f)).unwrap();
+    assert_eq!(read("env"), "tok-declared|");
+    assert!(!read("argv").contains("tok-declared") && !read("stdin").contains("tok-declared"));
 }

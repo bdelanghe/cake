@@ -7,17 +7,18 @@
 //! ```toml
 //! [[bakehouse]]
 //! owner = "acme"
-//! gh_user = "acme-reader"   # read with this gh login's token (GH_TOKEN from `gh auth token --user`)
+//! gh_user = "acme-reader"   # the GitHub account cake acts as for acme (identity.rs)
+//! gh_token = "op://Fleet/github-acme-reader/credential"   # optional: where its token is kept
 //! no_forks = true
 //! no_mirrors = true
 //! recent_days = 21
 //! branch = "wip/dana"
 //! ```
 //!
-//! A run with `gh_user` is started through `sh`, which sets `GH_TOKEN` from `gh auth token --user
-//! <gh_user>` for that run alone: cake itself never reads, holds or prints the token, and the
-//! active gh account is never switched. The wip branch and the PR author stay the active login's
-//! (`--as`), whichever token reads.
+//! Each run is given the targets file as `$CAKE_TARGETS`, so a bakehouse with `gh_user` is read as
+//! that account, with the token that run gets itself (identity.rs): the active gh account is never
+//! switched. The wip branch and the PR author stay the active login's (`--as`), whichever token
+//! reads.
 
 use std::path::{Path, PathBuf};
 
@@ -43,8 +44,14 @@ pub struct WipRepo {
 #[serde(deny_unknown_fields)]
 pub struct Bakehouse {
     pub owner: String,
+    /// the account and where its token is kept: identity.rs reads both from the same file; they
+    /// are named here so that an unknown key is still refused
     #[serde(default)]
+    #[allow(dead_code)]
     pub gh_user: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub gh_token: Option<String>,
     #[serde(default)]
     pub no_forks: bool,
     #[serde(default)]
@@ -112,10 +119,6 @@ pub fn shop_args(b: &Bakehouse, login: &str, out: &Path, github: &str) -> Vec<St
     a
 }
 
-/// The `sh` script that runs `"$@"` with `GH_TOKEN` from `gh auth token --user "$0"` (`$CAKE_GH`,
-/// default `gh`, as the client runs); a failed token lookup fails the run without starting it.
-pub const WITH_TOKEN: &str = "t=$(\"${CAKE_GH:-gh}\" auth token --user \"$0\") || exit 1; GH_TOKEN=$t; export GH_TOKEN; exec \"$@\"";
-
 /// Runs one `cake shop` per bakehouse of `targets` into `out` (default: the targets file's
 /// directory, where `cake serve ui` looks). Every bakehouse is tried; the ones that failed are
 /// named in the error.
@@ -133,16 +136,11 @@ pub fn run(
     let mut failed = vec![];
     for b in bakehouses(&f) {
         let args = shop_args(&b, login, &dir, github);
-        let status = match &b.gh_user {
-            Some(u) => std::process::Command::new("sh")
-                .arg("-c")
-                .arg(WITH_TOKEN)
-                .arg(u)
-                .arg(cake)
-                .args(&args)
-                .status(),
-            None => std::process::Command::new(cake).args(&args).status(),
-        };
+        // the run finds its owner's account in this same file
+        let status = std::process::Command::new(cake)
+            .args(&args)
+            .env("CAKE_TARGETS", targets)
+            .status();
         match status {
             Ok(s) if s.success() => done.push(b.owner),
             _ => failed.push(b.owner),
@@ -247,36 +245,4 @@ recent_days = 21
         assert!(toml::from_str::<File>("[[bakehouse]]\nowner = \"x\"\nmirror = false\n").is_err());
     }
 
-    #[test]
-    fn the_token_wrapper_runs_the_command_with_the_named_users_token_and_stops_when_there_is_none()
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let gh = dir.path().join("gh");
-        std::fs::write(
-            &gh,
-            "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"auth token --user acme-reader\" ] && echo tok-$4\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let run = |user: &str| {
-            std::process::Command::new("sh")
-                .args([
-                    "-c",
-                    WITH_TOKEN,
-                    user,
-                    "sh",
-                    "-c",
-                    "printf %s \"$GH_TOKEN\"",
-                ])
-                .env("CAKE_GH", &gh)
-                .env_remove("GH_TOKEN")
-                .output()
-                .unwrap()
-        };
-        let ok = run("acme-reader");
-        assert!(ok.status.success());
-        assert_eq!(String::from_utf8_lossy(&ok.stdout), "tok-acme-reader");
-        assert!(!run("someone-else").status.success());
-    }
 }
