@@ -308,7 +308,7 @@ mod tests {
         let creds = dir.join("creds.json");
         let c = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
         std::fs::write(&creds, json!({ "credentials": [c] }).to_string()).unwrap();
-        let st = Statement::new("empathic/toolpath", 360, HEAD, "squash").unwrap();
+        let st = Statement::new("empathic/toolpath", 360, HEAD, "squash", "main", false).unwrap();
         write_request(dir, &st, now()).unwrap();
         let g = Gate {
             state: dir.into(),

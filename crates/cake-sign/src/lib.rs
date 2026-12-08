@@ -46,11 +46,11 @@ pub const BOBBY_SPKI: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEv8FkxMEK0d3GWo
 pub const SE_RECIPIENT: &str = "cake-land";
 /// The domain tag of the passkey challenge.
 pub const PASSKEY_TAG: &str = "cake-land-sign.v1";
-/// A stored passkey signature is used at most this long after it was made. It names one repo, PR
-/// and head, so the worst a late use does is the merge Bobby signed.
-pub const PROOF_MAX_AGE: u64 = 24 * 3600;
 /// The sign page accepts an assertion this long after it issued the challenge.
 pub const CHALLENGE_MAX_AGE: u64 = 5 * 60;
+/// `land` uses a stored passkey signature no later than the page would have accepted it: the
+/// same five minutes from the challenge's issue. This, not the used-list, is what bounds a copy.
+pub const PROOF_MAX_AGE: u64 = CHALLENGE_MAX_AGE;
 
 fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
@@ -77,28 +77,62 @@ pub fn root_spki() -> String {
     BOBBY_SPKI.to_string()
 }
 
-/// What one merge call does: the four things Bobby signs.
+/// `owner/name` exactly as GitHub writes one, lowercased: an owner of letters, digits and inner
+/// hyphens (at most 39), a name of letters, digits, `.`, `_` and `-` (at most 100) that is not
+/// `.` or `..`. Nothing encoded, no extra segment, no space.
+pub fn repo_name(repo: &str) -> Result<String> {
+    let ok = repo.split_once('/').is_some_and(|(o, n)| {
+        !o.is_empty()
+            && o.len() <= 39
+            && o.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            && !o.starts_with('-')
+            && !o.ends_with('-')
+            && !n.is_empty()
+            && n.len() <= 100
+            && n.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            && n != "."
+            && n != ".."
+    });
+    ensure!(ok, "`{repo}` is not a repository's owner/name");
+    Ok(repo.to_ascii_lowercase())
+}
+
+/// What one merge call does: everything about it that Bobby signs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Statement {
     pub repo: String,
     pub pr: u64,
     pub head: String,
     pub method: String,
+    /// the branch the PR merges into
+    pub base: String,
+    /// whether the call asks GitHub to bypass the branch's rules
+    pub bypass: bool,
 }
 
 impl Statement {
     /// Refuses anything that would make the text ambiguous: the repo is `owner/name` in GitHub's
-    /// characters, the head a full lowercase 40-hex sha, the method one of GitHub's three.
-    pub fn new(repo: &str, pr: u64, head: &str, method: &str) -> Result<Statement> {
-        let part = |s: &str| {
-            !s.is_empty()
-                && s.len() <= 100
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        };
+    /// characters, the head a full lowercase 40-hex sha, the method one of GitHub's three, the
+    /// base a plain branch name.
+    pub fn new(
+        repo: &str,
+        pr: u64,
+        head: &str,
+        method: &str,
+        base: &str,
+        bypass: bool,
+    ) -> Result<Statement> {
+        let repo = repo_name(repo).context("cannot sign for it")?;
         ensure!(
-            repo.split_once('/').is_some_and(|(o, n)| part(o) && part(n)),
-            "cannot sign for repo `{repo}`: not owner/name"
+            !base.is_empty()
+                && base.len() <= 100
+                && base
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-/".contains(&c))
+                && !base.contains("..")
+                && !base.starts_with('/')
+                && !base.ends_with('/'),
+            "cannot sign for base branch `{base}`"
         );
         ensure!(pr > 0, "cannot sign for PR number 0");
         ensure!(
@@ -110,20 +144,61 @@ impl Statement {
             "cannot sign for merge method `{method}`"
         );
         Ok(Statement {
-            repo: repo.to_ascii_lowercase(),
+            repo,
             pr,
             head: head.into(),
             method: method.into(),
+            base: base.into(),
+            bypass,
         })
     }
 
     /// The one line that is shown, signed and verified. Short enough for a Touch ID prompt to show
-    /// it whole.
+    /// it whole. A bypass of the branch's rules is said in words, so a signature over a plain
+    /// merge is not one over a bypassing merge.
     pub fn text(&self) -> String {
         format!(
-            "cake land: {}-merge {}#{} at head {}",
-            self.method, self.repo, self.pr, self.head
+            "cake land: {}-merge {}#{} into {} at head {}{}",
+            self.method,
+            self.repo,
+            self.pr,
+            self.base,
+            self.head,
+            if self.bypass { ", bypassing branch rules" } else { "" }
         )
+    }
+
+    /// Whether the pull request GitHub returns (`GET /repos/{repo}/pulls/{n}`) is still the one
+    /// this statement names: open, the same number, in the same repository as GitHub itself names
+    /// it, on the same base branch, at the same head.
+    pub fn matches(&self, pr: &Value) -> Result<()> {
+        let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+        ensure!(
+            pr["number"].as_u64() == Some(self.pr),
+            "GitHub returned pull request {}, not #{}",
+            pr["number"],
+            self.pr
+        );
+        let theirs = s(&pr["base"]["repo"]["full_name"]);
+        ensure!(
+            theirs.eq_ignore_ascii_case(&self.repo),
+            "GitHub names this pull request's repository `{theirs}`, not `{}`",
+            self.repo
+        );
+        ensure!(pr["state"] == "open", "the pull request is {}, not open", pr["state"]);
+        ensure!(
+            s(&pr["base"]["ref"]) == self.base,
+            "the pull request is on base `{}`, not `{}`",
+            s(&pr["base"]["ref"]),
+            self.base
+        );
+        ensure!(
+            s(&pr["head"]["sha"]) == self.head,
+            "the pull request's head is {}, not {}",
+            s(&pr["head"]["sha"]),
+            self.head
+        );
+        Ok(())
     }
 
     /// The name of this statement's signing request: 16 hex of the sha256 of the text.
@@ -604,7 +679,8 @@ pub fn read_request(state: &Path, id: &str) -> Option<Request> {
         &std::fs::read_to_string(dir(state).join(format!("{id}.request.json"))).ok()?,
     )
     .ok()?;
-    let st = Statement::new(&r.statement.repo, r.statement.pr, &r.statement.head, &r.statement.method).ok()?;
+    let s = &r.statement;
+    let st = Statement::new(&s.repo, s.pr, &s.head, &s.method, &s.base, s.bypass).ok()?;
     (st.id() == id && st.text() == r.text).then_some(r)
 }
 
@@ -621,10 +697,44 @@ pub fn read_proof(state: &Path, id: &str) -> Option<PasskeyProof> {
     serde_json::from_str(&std::fs::read_to_string(proof_path(state, id)).ok()?).ok()
 }
 
-/// A stored signature is used once: after a landing took it (or refused it) it is set aside.
+/// A refused stored signature is set aside, for whoever wants to see why.
 fn retire_proof(state: &Path, id: &str, as_what: &str) {
     let p = proof_path(state, id);
     let _ = std::fs::rename(&p, p.with_extension(format!("{as_what}.json")));
+}
+
+fn used_path(state: &Path) -> PathBuf {
+    dir(state).join("used.log")
+}
+
+/// The name a passkey signature goes by in the used-list: the sha256 of the signature itself.
+fn used_name(p: &PasskeyProof) -> String {
+    hex(&sha256(p.assertion.s.as_bytes()))
+}
+
+/// Take a verified passkey signature for one landing: refuse it if the used-list already names
+/// it, else add it to the list (appended and flushed before the landing goes on) and remove the
+/// stored file. Putting the file back, or keeping a copy, does not make it usable again.
+///
+/// The list is a file of the user's, as the rest of cake's state is: a process running as the
+/// same user can delete it. What it cannot do is make a signature older than [`PROOF_MAX_AGE`]
+/// count, or one for another repository, pull request, base or head.
+fn take_once(state: &Path, id: &str, p: &PasskeyProof) -> Result<()> {
+    let name = used_name(p);
+    let list = std::fs::read_to_string(used_path(state)).unwrap_or_default();
+    ensure!(
+        !list.lines().any(|l| l.split_whitespace().next() == Some(name.as_str())),
+        "this passkey signature was already used for a landing"
+    );
+    std::fs::create_dir_all(dir(state))?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(used_path(state))?;
+    writeln!(f, "{name} {id} {}", now())?;
+    f.sync_all()?;
+    let _ = std::fs::remove_file(proof_path(state, id));
+    Ok(())
 }
 
 // ---- The one step `cake land` takes ----------------------------------------------------------
@@ -654,7 +764,7 @@ impl Mode {
 /// 2. Otherwise Touch ID, unless `mode` is `Passkey`.
 /// 3. If Touch ID is cancelled or not available here: write the request, print ONE https link,
 ///    and wait up to `wait` seconds for the sign page to store a passkey signature. With `wait`
-///    0 it stops after printing the link: that is all an agent can do.
+///    0 it stops after printing the link.
 ///
 /// `say` gets the lines a person should read (the text to sign, the link).
 pub fn obtain(
@@ -675,9 +785,9 @@ pub fn obtain(
         match cfg
             .passkeys(root)
             .and_then(|pk| verify_passkey(&pk, &text, &p, now(), PROOF_MAX_AGE))
+            .and_then(|proof| take_once(state, &id, &p).map(|()| proof))
         {
             Ok(proof) => {
-                retire_proof(state, &id, "used");
                 writeln!(say, "signed by passkey ({})", proof.reference)?;
                 Ok(Some(proof))
             }
@@ -827,7 +937,7 @@ mod tests {
     const N: &str = "000102030405060708090a0b0c0d0e0f";
 
     fn st(repo: &str, pr: u64, head: &str) -> Statement {
-        Statement::new(repo, pr, head, "squash").unwrap()
+        Statement::new(repo, pr, head, "squash", "main", false).unwrap()
     }
 
     fn rp() -> Rp {
@@ -839,15 +949,91 @@ mod tests {
         let s = st("Empathic/Toolpath", 360, HEAD);
         assert_eq!(
             s.text(),
-            format!("cake land: squash-merge empathic/toolpath#360 at head {HEAD}")
+            format!("cake land: squash-merge empathic/toolpath#360 into main at head {HEAD}")
         );
         assert!(s.text().chars().count() <= 300, "Touch ID shows it whole");
         assert!(valid_id(&s.id()));
-        assert!(Statement::new("empathic/tool path", 1, HEAD, "squash").is_err());
-        assert!(Statement::new("empathic/x\ny", 1, HEAD, "squash").is_err());
-        assert!(Statement::new("empathic/x", 1, &HEAD[..12], "squash").is_err());
-        assert!(Statement::new("empathic/x", 0, HEAD, "squash").is_err());
-        assert!(Statement::new("empathic/x", 1, HEAD, "force").is_err());
+        let new = |repo, pr, head, method, base| Statement::new(repo, pr, head, method, base, false);
+        assert!(new("empathic/tool path", 1, HEAD, "squash", "main").is_err());
+        assert!(new("empathic/x\ny", 1, HEAD, "squash", "main").is_err());
+        assert!(new("empathic/x", 1, &HEAD[..12], "squash", "main").is_err());
+        assert!(new("empathic/x", 0, HEAD, "squash", "main").is_err());
+        assert!(new("empathic/x", 1, HEAD, "force", "main").is_err());
+        for base in ["", "main at head x", "a..b", "/main", "main\n"] {
+            assert!(new("empathic/x", 1, HEAD, "squash", base).is_err(), "{base:?}");
+        }
+    }
+
+    #[test]
+    fn a_repository_is_owner_name_and_nothing_else() {
+        assert_eq!(repo_name("Empathic/Tool.path_x-1").unwrap(), "empathic/tool.path_x-1");
+        for bad in [
+            "empathic", "empathic/", "/toolpath", "empathic/a/b", "empathic/..", "empathic/.",
+            "empathic%2Ftoolpath", "empathic/tool%2e", "emp athic/x", "-empathic/x", "empathic-/x",
+            "emp.athic/x", "empathic/x?y", "empathic/x#y", " empathic/x", "empathic/x ",
+        ] {
+            assert!(repo_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The base branch and a bypass of the branch's rules are in the signed words: a signature
+    /// over a plain merge into main is not one for another base, nor for a bypassing merge.
+    #[test]
+    fn a_signature_does_not_carry_to_another_base_or_to_a_bypass() {
+        let plain = st("empathic/toolpath", 360, HEAD);
+        let other = Statement::new("empathic/toolpath", 360, HEAD, "squash", "release", false).unwrap();
+        let bypass = Statement::new("empathic/toolpath", 360, HEAD, "squash", "main", true).unwrap();
+        assert!(bypass.text().ends_with(", bypassing branch rules"), "{}", bypass.text());
+        assert!(other.text().contains(" into release at head "));
+        let root = testkey::spki(&ROOT);
+        let sig = testkey::sign(&ROOT, se_input(&plain.text(), N).0.as_bytes());
+        assert!(verify_touch_id(&root, &plain.text(), N, &sig).is_ok());
+        let proof = pass_proof(&plain.text(), 1000, 5);
+        for s in [&other, &bypass] {
+            assert_ne!(s.id(), plain.id());
+            assert!(verify_touch_id(&root, &s.text(), N, &sig).is_err(), "{s:?}");
+            assert!(verify_passkey(&keys(), &s.text(), &proof, 1010, 60).is_err(), "{s:?}");
+        }
+    }
+
+    /// After the signature, GitHub is asked again; anything that moved refuses the landing.
+    #[test]
+    fn a_pull_request_that_is_no_longer_what_was_signed_does_not_match() {
+        let s = st("empathic/toolpath", 360, HEAD);
+        let pr = || {
+            json!({ "number": 360, "state": "open", "head": { "sha": HEAD },
+                "base": { "ref": "main", "repo": { "full_name": "Empathic/Toolpath" } } })
+        };
+        s.matches(&pr()).unwrap();
+        let moved = |f: &dyn Fn(&mut Value)| {
+            let mut p = pr();
+            f(&mut p);
+            s.matches(&p).unwrap_err().to_string()
+        };
+        assert!(moved(&|p| p["base"]["ref"] = "release".into()).contains("base"));
+        assert!(moved(&|p| p["head"]["sha"] = OTHER.into()).contains("head"));
+        assert!(moved(&|p| p["state"] = "closed".into()).contains("not open"));
+        assert!(moved(&|p| p["number"] = 361.into()).contains("#360"));
+        assert!(moved(&|p| p["base"]["repo"]["full_name"] = "empathic/clax".into()).contains("repository"));
+        assert!(moved(&|p| p["base"]["repo"] = Value::Null).contains("repository"));
+        assert!(s.matches(&Value::Null).is_err());
+    }
+
+    /// A passkey signature is taken once. Putting the file back does not make it count again.
+    #[test]
+    fn a_passkey_signature_put_back_after_use_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let s = st("empathic/toolpath", 360, HEAD);
+        let p = pass_proof(&s.text(), now(), 5);
+        write_proof(d.path(), &s.id(), &p).unwrap();
+        take_once(d.path(), &s.id(), &p).unwrap();
+        assert!(read_proof(d.path(), &s.id()).is_none(), "the stored file is gone");
+        write_proof(d.path(), &s.id(), &p).unwrap();
+        let e = take_once(d.path(), &s.id(), &p).unwrap_err();
+        assert!(e.to_string().contains("already used"), "{e}");
+        // and `land` holds a signature to the page's five minutes
+        assert_eq!(PROOF_MAX_AGE, CHALLENGE_MAX_AGE);
+        assert_eq!(PROOF_MAX_AGE, 300);
     }
 
     #[test]
@@ -877,7 +1063,7 @@ mod tests {
             st("empathic/toolpath", 360, OTHER),
             st("empathic/clax", 360, HEAD),
             st("empathic/toolpath", 361, HEAD),
-            Statement::new("empathic/toolpath", 360, HEAD, "merge").unwrap(),
+            Statement::new("empathic/toolpath", 360, HEAD, "merge", "main", false).unwrap(),
         ] {
             assert!(verify_touch_id(&root, &other.text(), N, &sig).is_err(), "{other:?}");
         }

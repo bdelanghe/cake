@@ -22,18 +22,23 @@ Some landings need a signed word. An **approval** is a message on **chitin** (th
 
 On `empathic/*`, `cake land … --apply` is the one step from "pinned, green" to landed. For each PR, just before the merge would be sent, cake:
 
-1. computes the statement from the request it is about to send, `cake land: squash-merge <owner>/<repo>#<n> at head <40-hex sha>`, and prints it;
+1. computes the statement from the request it is about to send, `cake land: squash-merge <owner>/<repo>#<n> into <base branch> at head <40-hex sha>` (ending `, bypassing branch rules` when the request sets `bypass_rules`), checks it against what GitHub says of the pull request (its repository, number, base, head, open), and prints it;
 2. asks for Bobby's signature over exactly that text: Touch ID through the Secure Enclave on this Mac; if that is cancelled or there is no signer here, it prints one https link to the sign page, where a passkey signs the same text (this is the path from an iPhone), and waits for it (`--sign-wait SECONDS`, default 900; `0` prints the link and stops);
-3. verifies the signature against Bobby's public key, which is compiled into cake (`crates/cake-sign`, `BOBBY_SPKI`), and only then sends the merge.
+3. verifies the signature against Bobby's public key, which is compiled into cake (`crates/cake-sign`, `BOBBY_SPKI`);
+4. reads the pull request from GitHub again, refuses if its repository, base, head or state is no longer what was signed, and only then sends the merge.
 
-`--sign auto|touch-id|passkey` picks the path (default `auto`: Touch ID, then the link). A passkey signature is stored by the sign page under `<state>/land-sign/`, is good for 24 hours, and is used once; so "sign from the phone, then run `cake land` again" also works.
+The gate applies when the owner is `empathic` in the `--github-repo` argument or in the `base.repo.full_name` GitHub returns for the pull request (so an old name of a renamed or transferred repository does not step around it), and to any argument that is not plainly `owner/name`.
 
-What makes it Bobby's presence and not an agent's word:
+`--sign auto|touch-id|passkey` picks the path (default `auto`: Touch ID, then the link). A passkey signature is stored by the sign page under `<state>/land-sign/` and is good for five minutes from the tap, the same age the page allows its challenge; so "sign from the phone, then run `cake land` again" works within that time. Once used, its hash is written to `<state>/land-sign/used.log` and the file is removed; the same signature put back is refused.
+
+**What this gate is and is not.** The gate is in cake: it decides what `cake land` sends. GitHub does not enforce it. Anything holding a token that can merge on `empathic/*` can still call GitHub's merge API directly, without cake and without a signature, and the files under `<state>` (the used list included) belong to the same user an agent runs as. Until GitHub itself refuses an unsigned merge there (a ruleset, or a merge credential only the signed path can reach), the signature proves that a landing cake made was Bobby's; it does not prevent a landing made around cake.
+
+What makes a signature cake accepts Bobby's presence and not an agent's word:
 
 - A Touch ID signature is made by the Secure Enclave key, which signs only after Touch ID. The signer program (`chitin-se`, from the `bobby` seat file, or `CAKE_SE_SIGNER`) is not trusted: whatever it prints is verified against the compiled key, and a signature that does not verify is a refusal, never a fall-through.
 - A passkey counts only if the same compiled key endorsed its registration (the file `chitin webauthn register` wrote), and the assertion must have user presence and user verification set, for the sign page's origin, over a challenge that is the sha256 of the statement and its time.
-- The signed bytes name the repository (lowercased), the PR number, the head sha and the merge method. A signature over any other head, PR or repository does not verify for this one. If the head moves, the old signature is worth nothing.
-- Everything else (the request file, the stored signature file, the seat file, the environment variables) is untrusted input: an agent can write all of it and lands nothing. An agent can prepare a landing up to the link; it cannot get past it.
+- The signed bytes name the repository (lowercased), the PR number, the base branch, the head sha, the merge method and whether branch rules are bypassed. A signature over any other head, base, PR or repository, or one without the bypass, does not verify for this one. If the head moves, the old signature is worth nothing.
+- Everything else (the request file, the stored signature file, the seat file, the environment variables) is untrusted input to cake: none of it makes `cake land` send a merge without a signature that verifies.
 
 The record: the audit line in `<state>/land-audit.jsonl` carries `merge_signature` (who, how, the text, a reference, and the signature itself so anyone can re-verify), a refused attempt writes a `refused` line, and the squash commit's message ends with a line naming the signature reference and the text.
 
