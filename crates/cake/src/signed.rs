@@ -53,7 +53,7 @@ pub struct Targets {
     pub targets: Vec<Target>,
     /// the chitin seats whose order moves a slice (default: bobby alone). Bobby, 2026-11-12: "for cake I
     /// don't want to sign everything in chitin it's easy to pull these prs back if we don't like them so we
-    /// should iterate": a served PR is only opened, never merged (merging stays on his `--merge-approval`),
+    /// should iterate": a served PR is only opened, never merged (merging stays on his own signature, which `cake land` asks for),
     /// so a fleet seat he names here may order one. The plan sha check is unchanged for every sender.
     #[serde(default = "default_senders")]
     pub senders: Vec<String>,

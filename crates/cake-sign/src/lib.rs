@@ -1,0 +1,1034 @@
+//! Bobby's signature over ONE landing, obtained and verified by cake itself.
+//!
+//! `cake land` computes the exact call it would send (repo, PR number, head sha, merge method) and
+//! turns it into one line of text, the [`Statement`]. Nothing merges on an `empathic/*` repository
+//! until Bobby has signed exactly that line, and the signature must prove he was there:
+//!
+//! - Touch ID: the Secure Enclave signer (`chitin-se sign bobby`, a P-256 key that needs a finger
+//!   for every signature) signs the line; the prompt shows it. See [`touch_id`].
+//! - A passkey, when he is away from the Mac: one https link shows the line and asks the passkey
+//!   for an assertion whose challenge is derived from it. See [`serve`] and [`verify_passkey`].
+//!
+//! Both are verified here against ONE root, Bobby's public key compiled into this crate
+//! ([`BOBBY_SPKI`]). A passkey counts only if that key endorsed it (the endorsement
+//! `chitin webauthn register` made with Touch ID). The signer program, the credentials file, the
+//! relying party and every file under the state directory are untrusted input: whoever can write
+//! them can make cake refuse, never make it land. An agent can prepare a request and print the
+//! link; it cannot produce the signature.
+//!
+//! The byte formats are chitin's, so the same signer, the same prompt text and the same registered
+//! passkeys work: the Touch ID input is chitin's five canonical lines for a `say`, the endorsement
+//! is chitin's `webauthn_register` statement, and the assertion checks are those of chitin's
+//! `src/webauthn.ts`. The passkey challenge has cake's own domain tag, so an assertion made for a
+//! chitin message can never approve a landing, nor the other way round.
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64U};
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature, VerifyingKey};
+use p256::pkcs8::DecodePublicKey;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub mod serve;
+
+/// Whose signature lands a slice.
+pub const BOBBY: &str = "bobby";
+/// Bobby's Secure Enclave public key (base64 SPKI DER, P-256): the one trust root. It is the
+/// `publicKey` of the `bobby` seat in bdelanghe/home `hosts/chitin-pubkeys.nix`. Rotating the key
+/// means changing this line and releasing cake.
+pub const BOBBY_SPKI: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEv8FkxMEK0d3GWoTGcmz7UdqJmqn9WwoIble5btH/fM1kY9SGphfex9Mw3Idq29QBo4U2kWp0Gho+hEhzgE4nmw==";
+/// The recipient line of the Touch ID input: names what the signature is for in the prompt.
+pub const SE_RECIPIENT: &str = "cake-land";
+/// The domain tag of the passkey challenge.
+pub const PASSKEY_TAG: &str = "cake-land-sign.v1";
+/// A stored passkey signature is used at most this long after it was made. It names one repo, PR
+/// and head, so the worst a late use does is the merge Bobby signed.
+pub const PROOF_MAX_AGE: u64 = 24 * 3600;
+/// The sign page accepts an assertion this long after it issued the challenge.
+pub const CHALLENGE_MAX_AGE: u64 = 5 * 60;
+
+fn sha256(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The root public key. Always [`BOBBY_SPKI`] in a packaged build; a build with the `test-signers`
+/// feature (tests only) takes `CAKE_TEST_ROOT_SPKI` instead when it is set.
+pub fn root_spki() -> String {
+    #[cfg(feature = "test-signers")]
+    if let Ok(k) = std::env::var("CAKE_TEST_ROOT_SPKI") {
+        return k;
+    }
+    BOBBY_SPKI.to_string()
+}
+
+/// What one merge call does: the four things Bobby signs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Statement {
+    pub repo: String,
+    pub pr: u64,
+    pub head: String,
+    pub method: String,
+}
+
+impl Statement {
+    /// Refuses anything that would make the text ambiguous: the repo is `owner/name` in GitHub's
+    /// characters, the head a full lowercase 40-hex sha, the method one of GitHub's three.
+    pub fn new(repo: &str, pr: u64, head: &str, method: &str) -> Result<Statement> {
+        let part = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 100
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        };
+        ensure!(
+            repo.split_once('/').is_some_and(|(o, n)| part(o) && part(n)),
+            "cannot sign for repo `{repo}`: not owner/name"
+        );
+        ensure!(pr > 0, "cannot sign for PR number 0");
+        ensure!(
+            head.len() == 40 && head.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+            "cannot sign for head `{head}`: not a full 40-hex commit sha"
+        );
+        ensure!(
+            matches!(method, "squash" | "merge" | "rebase"),
+            "cannot sign for merge method `{method}`"
+        );
+        Ok(Statement {
+            repo: repo.to_ascii_lowercase(),
+            pr,
+            head: head.into(),
+            method: method.into(),
+        })
+    }
+
+    /// The one line that is shown, signed and verified. Short enough for a Touch ID prompt to show
+    /// it whole.
+    pub fn text(&self) -> String {
+        format!(
+            "cake land: {}-merge {}#{} at head {}",
+            self.method, self.repo, self.pr, self.head
+        )
+    }
+
+    /// The name of this statement's signing request: 16 hex of the sha256 of the text.
+    pub fn id(&self) -> String {
+        hex(&sha256(self.text().as_bytes()))[..16].to_string()
+    }
+}
+
+/// A verified signature, as it goes into the audit record. `evidence` holds what is needed to
+/// verify it again from the record alone, with nothing but the root public key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Proof {
+    /// `touch-id` or `passkey`
+    pub by: String,
+    pub signer: String,
+    pub text: String,
+    /// short name for the commit message: `touch-id:<16 hex>` or `passkey:<16 hex>`
+    pub reference: String,
+    pub evidence: Value,
+}
+
+fn verify_spki(spki_b64: &str, bytes: &[u8], sig_b64: &str) -> Result<()> {
+    let der = B64.decode(spki_b64.trim()).context("the root public key is not base64")?;
+    let key = VerifyingKey::from_public_key_der(&der)
+        .map_err(|_| anyhow!("the root public key is not a P-256 SPKI key"))?;
+    let sig = B64
+        .decode(sig_b64.trim())
+        .ok()
+        .and_then(|b| Signature::from_der(&b).ok())
+        .ok_or_else(|| anyhow!("not a base64 DER ECDSA signature"))?;
+    key.verify(bytes, &sig)
+        .map_err(|_| anyhow!("the signature does not verify against Bobby's key"))
+}
+
+// ---- Touch ID -------------------------------------------------------------------------------
+
+/// The bytes the Secure Enclave signs and the JSON it shows from: chitin's canonical five lines
+/// for a `say` from bobby to `cake-land` whose only field is the text.
+pub fn se_input(text: &str, nonce: &str) -> (String, String) {
+    let fields = serde_json::to_string(&[text]).expect("a string array");
+    let bytes = format!(
+        "say\n{BOBBY}\n{SE_RECIPIENT}\n{nonce}\n{}",
+        hex(&sha256(fields.as_bytes()))
+    );
+    (bytes, fields)
+}
+
+/// A Touch ID signature over exactly `text`, or the reason it is refused.
+pub fn verify_touch_id(root: &str, text: &str, nonce: &str, sig: &str) -> Result<Proof> {
+    ensure!(
+        nonce.len() >= 16 && nonce.bytes().all(|c| c.is_ascii_hexdigit()),
+        "bad nonce"
+    );
+    let (bytes, _) = se_input(text, nonce);
+    verify_spki(root, bytes.as_bytes(), sig)?;
+    Ok(Proof {
+        by: "touch-id".into(),
+        signer: BOBBY.into(),
+        text: text.into(),
+        reference: format!("touch-id:{}", &hex(&sha256(sig.trim().as_bytes()))[..16]),
+        evidence: json!({ "nonce": nonce, "sig": sig.trim() }),
+    })
+}
+
+pub enum Touch {
+    Signed(Proof),
+    /// Touch ID was shown and not completed (the signer's exit 2)
+    Cancelled(String),
+    /// no signer here, or it failed before asking
+    Unavailable(String),
+}
+
+fn nonce() -> Result<String> {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(hex(&b))
+}
+
+/// Ask the Secure Enclave signer for Bobby's signature over `text` and verify it. The signer is
+/// any program with `chitin-se`'s interface; it is not trusted, its answer is checked against
+/// `root`. An answer that does not verify is an error, not a fall-through to another path.
+pub fn touch_id(signer: &str, root: &str, text: &str) -> Result<Touch> {
+    let n = nonce()?;
+    let (bytes, fields) = se_input(text, &n);
+    let mut child = match std::process::Command::new(signer)
+        .args(["sign", BOBBY])
+        .env("CHITIN_SIGN_FIELDS", &fields)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return Ok(Touch::Unavailable(format!("{signer}: {e}"))),
+    };
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(bytes.as_bytes());
+    }
+    let out = child.wait_with_output()?;
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    match out.status.code() {
+        Some(0) => {
+            let sig = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let p = verify_touch_id(root, text, &n, &sig)
+                .context("the Touch ID signer answered, but not with Bobby's signature over this text")?;
+            Ok(Touch::Signed(p))
+        }
+        Some(2) => Ok(Touch::Cancelled(err)),
+        _ => Ok(Touch::Unavailable(err)),
+    }
+}
+
+// ---- Passkey --------------------------------------------------------------------------------
+
+/// One registered passkey, as `chitin webauthn register` wrote it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Credential {
+    pub id: String,
+    pub cose: String,
+    #[serde(default)]
+    pub label: String,
+    pub added: String,
+    pub nonce: String,
+    pub endorsement: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rp {
+    pub rp_id: String,
+    pub origin: String,
+}
+
+impl Rp {
+    /// The relying party of an https origin: its host.
+    pub fn of_origin(origin: &str) -> Result<Rp> {
+        let host = origin
+            .strip_prefix("https://")
+            .filter(|h| {
+                !h.is_empty()
+                    && h.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(&c))
+            })
+            .ok_or_else(|| anyhow!("the sign page origin must be https://<host>, not `{origin}`"))?;
+        Ok(Rp {
+            rp_id: host.into(),
+            origin: origin.into(),
+        })
+    }
+}
+
+/// The passkeys that count: each endorsed by the root for this relying party.
+pub struct Passkeys {
+    pub rp: Rp,
+    pub keys: Vec<(String, VerifyingKey)>,
+}
+
+fn cbor_head(b: &[u8], p: &mut usize) -> Result<(u8, u64)> {
+    let ib = *b.get(*p).ok_or_else(|| anyhow!("COSE key: truncated"))?;
+    *p += 1;
+    let n = match ib & 31 {
+        i @ 0..=23 => return Ok((ib >> 5, i as u64)),
+        24 => 1,
+        25 => 2,
+        26 => 4,
+        _ => bail!("COSE key: unsupported length"),
+    };
+    let s = b
+        .get(*p..*p + n)
+        .ok_or_else(|| anyhow!("COSE key: truncated"))?;
+    *p += n;
+    Ok((ib >> 5, s.iter().fold(0u64, |a, x| (a << 8) | *x as u64)))
+}
+
+/// The P-256 key in a COSE_Key: kty EC2 (2), alg ES256 (-7), crv P-256 (1), 32-byte x and y.
+/// Anything else is refused.
+pub fn cose_p256(cose: &[u8]) -> Result<VerifyingKey> {
+    let mut p = 0;
+    let (major, n) = cbor_head(cose, &mut p)?;
+    ensure!(major == 5 && n <= 16, "COSE key: not a small map");
+    let (mut kty, mut alg, mut crv, mut x, mut y) = (None, None, None, None, None);
+    let mut seen = std::collections::BTreeSet::new();
+    let int = |major: u8, a: u64| -> Result<i64> {
+        ensure!(a < 1 << 31, "COSE key: integer too large");
+        Ok(if major == 0 { a as i64 } else { -1 - a as i64 })
+    };
+    for _ in 0..n {
+        let (km, ka) = cbor_head(cose, &mut p)?;
+        ensure!(km <= 1, "COSE key: map key must be an integer");
+        let k = int(km, ka)?;
+        ensure!(seen.insert(k), "COSE key: duplicate map key");
+        let (vm, va) = cbor_head(cose, &mut p)?;
+        match vm {
+            0 | 1 => {
+                let v = int(vm, va)?;
+                match k {
+                    1 => kty = Some(v),
+                    3 => alg = Some(v),
+                    -1 => crv = Some(v),
+                    _ => {}
+                }
+            }
+            2 | 3 => {
+                let end = p
+                    .checked_add(va as usize)
+                    .filter(|e| *e <= cose.len())
+                    .ok_or_else(|| anyhow!("COSE key: truncated"))?;
+                if vm == 2 && k == -2 {
+                    x = Some(&cose[p..end]);
+                } else if vm == 2 && k == -3 {
+                    y = Some(&cose[p..end]);
+                }
+                p = end;
+            }
+            _ => bail!("COSE key: unsupported value"),
+        }
+    }
+    ensure!(p == cose.len(), "COSE key: trailing bytes");
+    ensure!(
+        kty == Some(2) && alg == Some(-7) && crv == Some(1),
+        "COSE key: only ES256 on P-256 (kty 2, alg -7, crv 1)"
+    );
+    let (Some(x), Some(y)) = (x, y) else {
+        bail!("COSE key: no x/y")
+    };
+    ensure!(x.len() == 32 && y.len() == 32, "COSE key: bad x/y");
+    let mut sec1 = vec![4u8];
+    sec1.extend_from_slice(x);
+    sec1.extend_from_slice(y);
+    VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| anyhow!("COSE key: not a point on P-256"))
+}
+
+/// The statement the root key signed to register a passkey (chitin `endorsementInput`).
+pub fn endorsement_input(rp: &Rp, c: &Credential) -> String {
+    let fields = serde_json::to_string(&[&c.id, &c.cose, &rp.origin, &c.label, &c.added])
+        .expect("a string array");
+    format!(
+        "webauthn_register\n{BOBBY}\n{}\n{}\n{}",
+        rp.rp_id,
+        c.nonce,
+        hex(&sha256(fields.as_bytes()))
+    )
+}
+
+/// Keep the credentials the root endorsed for `rp`; drop the rest silently (a file anyone can
+/// write grants nothing).
+pub fn passkeys(root: &str, rp: &Rp, creds: &[Credential]) -> Passkeys {
+    let mut keys: Vec<(String, VerifyingKey)> = Vec::new();
+    for c in creds.iter().take(16) {
+        if keys.iter().any(|(id, _)| *id == c.id) {
+            continue;
+        }
+        if verify_spki(root, endorsement_input(rp, c).as_bytes(), &c.endorsement).is_err() {
+            continue;
+        }
+        if let Some(k) = B64U.decode(&c.cose).ok().and_then(|b| cose_p256(&b).ok()) {
+            keys.push((c.id.clone(), k));
+        }
+    }
+    Passkeys {
+        rp: rp.clone(),
+        keys,
+    }
+}
+
+/// The WebAuthn challenge for one statement text issued at `iat` (unix seconds).
+pub fn challenge(text: &str, iat: u64) -> [u8; 32] {
+    sha256(format!("{PASSKEY_TAG}\n{text}\n{iat}").as_bytes())
+}
+
+/// What the browser's `navigator.credentials.get` answered, base64url: the credential id, the
+/// authenticatorData, the clientDataJSON and the signature.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Assertion {
+    pub id: String,
+    pub ad: String,
+    pub cd: String,
+    pub s: String,
+}
+
+pub const FLAG_UP: u8 = 0x01;
+pub const FLAG_UV: u8 = 0x04;
+
+/// chitin's `verifyAssertion`: an endorsed credential, type `webauthn.get`, this challenge, this
+/// origin, this relying party, user present AND verified (Face ID, Touch ID or the device PIN),
+/// and the ES256 signature over `authenticatorData || sha256(clientDataJSON)`.
+pub fn verify_assertion(pk: &Passkeys, challenge: &[u8], a: &Assertion) -> Result<()> {
+    let key = pk
+        .keys
+        .iter()
+        .find(|(id, _)| *id == a.id)
+        .map(|(_, k)| k)
+        .ok_or_else(|| anyhow!("unknown passkey: not one Bobby's key endorsed"))?;
+    let dec = |s: &str| {
+        B64U.decode(s)
+            .map_err(|_| anyhow!("assertion is not base64url"))
+    };
+    let (ad, cd_bytes, s) = (dec(&a.ad)?, dec(&a.cd)?, dec(&a.s)?);
+    let cd: Value =
+        serde_json::from_slice(&cd_bytes).map_err(|_| anyhow!("clientDataJSON is not JSON"))?;
+    ensure!(
+        cd["type"] == "webauthn.get",
+        "clientDataJSON.type is {}, not webauthn.get",
+        cd["type"]
+    );
+    ensure!(
+        cd["challenge"].as_str() == Some(B64U.encode(challenge).as_str()),
+        "the passkey signed a different challenge: not this repo, PR and head"
+    );
+    ensure!(
+        cd["origin"].as_str() == Some(pk.rp.origin.as_str()),
+        "origin {} is not {}",
+        cd["origin"],
+        pk.rp.origin
+    );
+    ensure!(cd["crossOrigin"] != true, "cross-origin assertion");
+    ensure!(ad.len() >= 37, "authenticatorData too short");
+    ensure!(
+        ad[..32] == sha256(pk.rp.rp_id.as_bytes()),
+        "rpId is not {}",
+        pk.rp.rp_id
+    );
+    ensure!(ad[32] & FLAG_UP != 0, "user presence (UP) not set");
+    ensure!(ad[32] & FLAG_UV != 0, "user verification (UV) not set");
+    let mut signed = ad.clone();
+    signed.extend_from_slice(&sha256(&cd_bytes));
+    let sig = Signature::from_der(&s).map_err(|_| anyhow!("bad assertion signature"))?;
+    key.verify(&signed, &sig)
+        .map_err(|_| anyhow!("bad assertion signature"))
+}
+
+/// A passkey signature as the sign page stores it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PasskeyProof {
+    pub iat: u64,
+    pub assertion: Assertion,
+}
+
+/// A passkey signature over exactly `text`, no older than `max_age` seconds at `now`.
+pub fn verify_passkey(
+    pk: &Passkeys,
+    text: &str,
+    p: &PasskeyProof,
+    now: u64,
+    max_age: u64,
+) -> Result<Proof> {
+    ensure!(p.iat <= now + 60, "the passkey signature is dated in the future");
+    ensure!(
+        now.saturating_sub(p.iat) <= max_age,
+        "the passkey signature is older than {max_age} s"
+    );
+    verify_assertion(pk, &challenge(text, p.iat), &p.assertion)?;
+    Ok(Proof {
+        by: "passkey".into(),
+        signer: BOBBY.into(),
+        text: text.into(),
+        reference: format!(
+            "passkey:{}",
+            &hex(&sha256(p.assertion.s.as_bytes()))[..16]
+        ),
+        evidence: json!({ "iat": p.iat, "rpId": pk.rp.rp_id, "assertion": p.assertion }),
+    })
+}
+
+// ---- Where things are on this machine (all of it untrusted) ----------------------------------
+
+/// The signer program, the relying party, the registered passkeys and the sign page's address.
+/// Read from the `bobby` seat file chitin already uses, each overridable by an environment
+/// variable. None of it is trusted: a wrong value makes verification fail.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub signer: Option<String>,
+    pub rp: Option<Rp>,
+    pub credentials: PathBuf,
+    /// the sign page's base URL; a request's link is `<url>/<id>`
+    pub url: Option<String>,
+}
+
+impl Config {
+    pub fn load() -> Config {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let home = env("HOME").unwrap_or_default();
+        let seat: Value = std::fs::read_to_string(
+            env("CAKE_SIGN_SEAT").unwrap_or(format!("{home}/.config/lobby/seats.d/bobby.json")),
+        )
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null);
+        // the overlay is either the seat itself or {"seats": {"bobby": ...}}
+        let seat = if seat["seats"][BOBBY].is_object() {
+            seat["seats"][BOBBY].clone()
+        } else if seat[BOBBY].is_object() {
+            seat[BOBBY].clone()
+        } else {
+            seat
+        };
+        let origin = env("CAKE_SIGN_ORIGIN")
+            .or_else(|| seat["webauthn"]["origin"].as_str().map(String::from));
+        let rp = origin.as_deref().and_then(|o| Rp::of_origin(o).ok());
+        let chitin_state =
+            env("CHITIN_STATE_DIR").unwrap_or(format!("{home}/.local/state/chitin"));
+        Config {
+            signer: env("CAKE_SE_SIGNER").or_else(|| seat["signer"].as_str().map(String::from)),
+            url: env("CAKE_SIGN_URL")
+                .or_else(|| rp.as_ref().map(|r| format!("{}/cake-sign", r.origin))),
+            rp,
+            credentials: env("CAKE_SIGN_CREDENTIALS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(&chitin_state).join(format!("webauthn/{BOBBY}.credentials.json"))
+                }),
+        }
+    }
+
+    /// The passkeys that count here, or why there can be none.
+    pub fn passkeys(&self, root: &str) -> Result<Passkeys> {
+        let rp = self
+            .rp
+            .as_ref()
+            .ok_or_else(|| anyhow!("no passkey sign page is configured on this machine"))?;
+        #[derive(Deserialize)]
+        struct File {
+            credentials: Vec<Credential>,
+        }
+        let creds = std::fs::read_to_string(&self.credentials)
+            .ok()
+            .and_then(|t| serde_json::from_str::<File>(&t).ok())
+            .map(|f| f.credentials)
+            .unwrap_or_default();
+        Ok(passkeys(root, rp, &creds))
+    }
+}
+
+// ---- Requests and stored passkey signatures ---------------------------------------------------
+
+/// A prepared signing request: what the sign page shows. Anyone may write one; it grants nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Request {
+    pub id: String,
+    pub text: String,
+    pub statement: Statement,
+    pub created: u64,
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn dir(state: &Path) -> PathBuf {
+    state.join("land-sign")
+}
+
+fn write_atomic(path: &Path, v: &impl Serialize) -> Result<()> {
+    std::fs::create_dir_all(path.parent().expect("a file path"))?;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn write_request(state: &Path, st: &Statement, now: u64) -> Result<Request> {
+    let r = Request {
+        id: st.id(),
+        text: st.text(),
+        statement: st.clone(),
+        created: now,
+    };
+    write_atomic(&dir(state).join(format!("{}.request.json", r.id)), &r)?;
+    Ok(r)
+}
+
+/// The request `id`, if there is one and its text is the text of its own statement.
+pub fn read_request(state: &Path, id: &str) -> Option<Request> {
+    if !valid_id(id) {
+        return None;
+    }
+    let r: Request = serde_json::from_str(
+        &std::fs::read_to_string(dir(state).join(format!("{id}.request.json"))).ok()?,
+    )
+    .ok()?;
+    let st = Statement::new(&r.statement.repo, r.statement.pr, &r.statement.head, &r.statement.method).ok()?;
+    (st.id() == id && st.text() == r.text).then_some(r)
+}
+
+fn proof_path(state: &Path, id: &str) -> PathBuf {
+    dir(state).join(format!("{id}.passkey.json"))
+}
+
+pub fn write_proof(state: &Path, id: &str, p: &PasskeyProof) -> Result<()> {
+    ensure!(valid_id(id), "bad request id");
+    write_atomic(&proof_path(state, id), p)
+}
+
+pub fn read_proof(state: &Path, id: &str) -> Option<PasskeyProof> {
+    serde_json::from_str(&std::fs::read_to_string(proof_path(state, id)).ok()?).ok()
+}
+
+/// A stored signature is used once: after a landing took it (or refused it) it is set aside.
+fn retire_proof(state: &Path, id: &str, as_what: &str) {
+    let p = proof_path(state, id);
+    let _ = std::fs::rename(&p, p.with_extension(format!("{as_what}.json")));
+}
+
+// ---- The one step `cake land` takes ----------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Touch ID here; if it is cancelled or there is none, the passkey link
+    Auto,
+    TouchId,
+    Passkey,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Result<Mode> {
+        Ok(match s {
+            "" | "auto" => Mode::Auto,
+            "touch-id" => Mode::TouchId,
+            "passkey" => Mode::Passkey,
+            _ => bail!("--sign takes auto, touch-id or passkey, not `{s}`"),
+        })
+    }
+}
+
+/// Obtain and verify Bobby's signature over `st`, or fail with nothing sent.
+///
+/// 1. A stored passkey signature for this exact statement is verified and used (once).
+/// 2. Otherwise Touch ID, unless `mode` is `Passkey`.
+/// 3. If Touch ID is cancelled or not available here: write the request, print ONE https link,
+///    and wait up to `wait` seconds for the sign page to store a passkey signature. With `wait`
+///    0 it stops after printing the link: that is all an agent can do.
+///
+/// `say` gets the lines a person should read (the text to sign, the link).
+pub fn obtain(
+    st: &Statement,
+    state: &Path,
+    cfg: &Config,
+    root: &str,
+    mode: Mode,
+    wait: u64,
+    say: &mut dyn Write,
+) -> Result<Proof> {
+    let (text, id) = (st.text(), st.id());
+    writeln!(say, "cake asks Bobby to sign exactly this: {text}")?;
+    let stored = |say: &mut dyn Write| -> Result<Option<Proof>> {
+        let Some(p) = read_proof(state, &id) else {
+            return Ok(None);
+        };
+        match cfg
+            .passkeys(root)
+            .and_then(|pk| verify_passkey(&pk, &text, &p, now(), PROOF_MAX_AGE))
+        {
+            Ok(proof) => {
+                retire_proof(state, &id, "used");
+                writeln!(say, "signed by passkey ({})", proof.reference)?;
+                Ok(Some(proof))
+            }
+            Err(e) => {
+                retire_proof(state, &id, "refused");
+                Err(e.context(format!(
+                    "the stored passkey signature for `{text}` is refused; nothing was sent"
+                )))
+            }
+        }
+    };
+    if let Some(p) = stored(say)? {
+        return Ok(p);
+    }
+    let mut why = String::new();
+    if mode != Mode::Passkey {
+        match &cfg.signer {
+            None => why = "no Touch ID signer on this machine".into(),
+            Some(s) => match touch_id(s, root, &text)? {
+                Touch::Signed(p) => {
+                    writeln!(say, "signed with Touch ID ({})", p.reference)?;
+                    return Ok(p);
+                }
+                Touch::Cancelled(e) => why = format!("Touch ID was not completed ({e})"),
+                Touch::Unavailable(e) => why = format!("Touch ID is not available ({e})"),
+            },
+        }
+        if mode == Mode::TouchId {
+            bail!("not signed: {why}; nothing was sent");
+        }
+    }
+    let Some(url) = &cfg.url else {
+        bail!("not signed: {why}; no passkey sign page is configured here; nothing was sent");
+    };
+    write_request(state, st, now())?;
+    if !why.is_empty() {
+        writeln!(say, "{why}.")?;
+    }
+    writeln!(say, "Sign with a passkey: {url}/{id}")?;
+    if wait == 0 {
+        bail!("not signed yet: the request is prepared and the link is above; nothing was sent");
+    }
+    writeln!(say, "waiting up to {wait} s for the signature")?;
+    let until = now() + wait;
+    loop {
+        if let Some(p) = stored(say)? {
+            return Ok(p);
+        }
+        if now() >= until {
+            bail!(
+                "not signed within {wait} s; nothing was sent. The link stays good: sign, then run this again"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+// ---- Test keys -------------------------------------------------------------------------------
+
+/// Software P-256 keys standing in for the Secure Enclave and for a passkey. Compiled only into
+/// tests and `test-signers` builds.
+#[cfg(any(test, feature = "test-signers"))]
+pub mod testkey {
+    use super::*;
+    use p256::ecdsa::SigningKey;
+    use p256::ecdsa::signature::Signer;
+
+    fn key(secret: &[u8; 32]) -> SigningKey {
+        SigningKey::from_slice(secret).expect("a P-256 scalar")
+    }
+
+    pub fn spki(secret: &[u8; 32]) -> String {
+        // the fixed SPKI header of an uncompressed P-256 point, then the point
+        let mut der = vec![
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+        ];
+        der.extend_from_slice(key(secret).verifying_key().to_encoded_point(false).as_bytes());
+        B64.encode(der)
+    }
+
+    pub fn sign_der(secret: &[u8; 32], bytes: &[u8]) -> Vec<u8> {
+        let s: Signature = key(secret).sign(bytes);
+        s.to_der().as_bytes().to_vec()
+    }
+
+    /// What `chitin-se sign` prints: base64 DER.
+    pub fn sign(secret: &[u8; 32], bytes: &[u8]) -> String {
+        B64.encode(sign_der(secret, bytes))
+    }
+
+    fn cose(secret: &[u8; 32]) -> Vec<u8> {
+        let p = key(secret).verifying_key().to_encoded_point(false);
+        let mut c = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+        c.extend_from_slice(p.x().expect("x"));
+        c.extend_from_slice(&[0x22, 0x58, 0x20]);
+        c.extend_from_slice(p.y().expect("y"));
+        c
+    }
+
+    /// A passkey `pass` registered as `id` and endorsed by `root`.
+    pub fn credential(root: &[u8; 32], pass: &[u8; 32], rp: &Rp, id: &str) -> Credential {
+        let mut c = Credential {
+            id: id.into(),
+            cose: B64U.encode(cose(pass)),
+            label: "test phone".into(),
+            added: "2026-12-08T00:00:00.000Z".into(),
+            nonce: "00112233445566778899aabbccddeeff".into(),
+            endorsement: String::new(),
+        };
+        c.endorsement = sign(root, endorsement_input(rp, &c).as_bytes());
+        c
+    }
+
+    /// What an authenticator holding `pass` answers for `challenge` on `rp`, with these flags.
+    pub fn assertion(pass: &[u8; 32], rp: &Rp, id: &str, challenge: &[u8], flags: u8) -> Assertion {
+        let mut ad = sha256(rp.rp_id.as_bytes()).to_vec();
+        ad.push(flags);
+        ad.extend_from_slice(&[0, 0, 0, 0]);
+        let cd = serde_json::to_vec(&json!({
+            "type": "webauthn.get",
+            "challenge": B64U.encode(challenge),
+            "origin": rp.origin,
+            "crossOrigin": false,
+        }))
+        .expect("json");
+        let mut signed = ad.clone();
+        signed.extend_from_slice(&sha256(&cd));
+        Assertion {
+            id: id.into(),
+            ad: B64U.encode(&ad),
+            cd: B64U.encode(&cd),
+            s: B64U.encode(sign_der(pass, &signed)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: [u8; 32] = [7; 32];
+    const AGENT: [u8; 32] = [9; 32];
+    const PASS: [u8; 32] = [11; 32];
+    const HEAD: &str = "74690c01725c883ac694a767833d33aa53f230d4";
+    const OTHER: &str = "0000000000000000000000000000000000000001";
+    const N: &str = "000102030405060708090a0b0c0d0e0f";
+
+    fn st(repo: &str, pr: u64, head: &str) -> Statement {
+        Statement::new(repo, pr, head, "squash").unwrap()
+    }
+
+    fn rp() -> Rp {
+        Rp::of_origin("https://sign.example.test").unwrap()
+    }
+
+    #[test]
+    fn the_text_names_repo_pr_head_and_method() {
+        let s = st("Empathic/Toolpath", 360, HEAD);
+        assert_eq!(
+            s.text(),
+            format!("cake land: squash-merge empathic/toolpath#360 at head {HEAD}")
+        );
+        assert!(s.text().chars().count() <= 300, "Touch ID shows it whole");
+        assert!(valid_id(&s.id()));
+        assert!(Statement::new("empathic/tool path", 1, HEAD, "squash").is_err());
+        assert!(Statement::new("empathic/x\ny", 1, HEAD, "squash").is_err());
+        assert!(Statement::new("empathic/x", 1, &HEAD[..12], "squash").is_err());
+        assert!(Statement::new("empathic/x", 0, HEAD, "squash").is_err());
+        assert!(Statement::new("empathic/x", 1, HEAD, "force").is_err());
+    }
+
+    #[test]
+    fn the_compiled_root_is_a_p256_key_and_no_env_replaces_it_without_the_feature() {
+        let der = B64.decode(BOBBY_SPKI).unwrap();
+        VerifyingKey::from_public_key_der(&der).unwrap();
+        if !cfg!(feature = "test-signers") {
+            assert_eq!(root_spki(), BOBBY_SPKI);
+        }
+    }
+
+    #[test]
+    fn touch_id_over_the_same_text_verifies() {
+        let text = st("empathic/toolpath", 360, HEAD).text();
+        let sig = testkey::sign(&ROOT, se_input(&text, N).0.as_bytes());
+        let p = verify_touch_id(&testkey::spki(&ROOT), &text, N, &sig).unwrap();
+        assert_eq!((p.by.as_str(), p.text.as_str()), ("touch-id", text.as_str()));
+        assert!(p.reference.starts_with("touch-id:"));
+    }
+
+    #[test]
+    fn touch_id_over_another_head_repo_or_pr_is_refused() {
+        let signed = st("empathic/toolpath", 360, HEAD).text();
+        let sig = testkey::sign(&ROOT, se_input(&signed, N).0.as_bytes());
+        let root = testkey::spki(&ROOT);
+        for other in [
+            st("empathic/toolpath", 360, OTHER),
+            st("empathic/clax", 360, HEAD),
+            st("empathic/toolpath", 361, HEAD),
+            Statement::new("empathic/toolpath", 360, HEAD, "merge").unwrap(),
+        ] {
+            assert!(verify_touch_id(&root, &other.text(), N, &sig).is_err(), "{other:?}");
+        }
+        // and not under another nonce
+        assert!(verify_touch_id(&root, &signed, "ffffffffffffffffffffffffffffffff", &sig).is_err());
+    }
+
+    #[test]
+    fn a_signature_by_any_other_key_or_none_is_refused() {
+        let text = st("empathic/toolpath", 360, HEAD).text();
+        let root = testkey::spki(&ROOT);
+        let agent = testkey::sign(&AGENT, se_input(&text, N).0.as_bytes());
+        assert!(verify_touch_id(&root, &text, N, &agent).is_err());
+        assert!(verify_touch_id(&root, &text, N, "").is_err());
+        assert!(verify_touch_id(&root, &text, N, "yes").is_err());
+        // the real root refuses the test key too
+        let test = testkey::sign(&ROOT, se_input(&text, N).0.as_bytes());
+        assert!(verify_touch_id(BOBBY_SPKI, &text, N, &test).is_err());
+    }
+
+    fn keys() -> Passkeys {
+        let c = testkey::credential(&ROOT, &PASS, &rp(), "cred-1");
+        passkeys(&testkey::spki(&ROOT), &rp(), &[c])
+    }
+
+    fn pass_proof(text: &str, iat: u64, flags: u8) -> PasskeyProof {
+        PasskeyProof {
+            iat,
+            assertion: testkey::assertion(&PASS, &rp(), "cred-1", &challenge(text, iat), flags),
+        }
+    }
+
+    #[test]
+    fn a_passkey_assertion_over_the_same_text_verifies() {
+        let text = st("empathic/toolpath", 360, HEAD).text();
+        let p = verify_passkey(&keys(), &text, &pass_proof(&text, 1000, 5), 1010, 60).unwrap();
+        assert_eq!(p.by, "passkey");
+    }
+
+    #[test]
+    fn a_passkey_assertion_over_another_head_repo_or_pr_is_refused() {
+        let signed = st("empathic/toolpath", 360, HEAD).text();
+        let proof = pass_proof(&signed, 1000, 5);
+        for other in [
+            st("empathic/toolpath", 360, OTHER),
+            st("empathic/clax", 360, HEAD),
+            st("empathic/toolpath", 361, HEAD),
+        ] {
+            let e = verify_passkey(&keys(), &other.text(), &proof, 1010, 60).unwrap_err();
+            assert!(e.to_string().contains("different challenge"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_passkey_needs_presence_verification_freshness_and_this_origin() {
+        let text = st("empathic/toolpath", 360, HEAD).text();
+        let k = keys();
+        // user present but not verified; neither
+        assert!(verify_passkey(&k, &text, &pass_proof(&text, 1000, 1), 1010, 60).is_err());
+        assert!(verify_passkey(&k, &text, &pass_proof(&text, 1000, 0), 1010, 60).is_err());
+        // too old; from the future; another issue time than the one signed
+        assert!(verify_passkey(&k, &text, &pass_proof(&text, 1000, 5), 2000, 60).is_err());
+        assert!(verify_passkey(&k, &text, &pass_proof(&text, 5000, 5), 1010, 60).is_err());
+        let mut moved = pass_proof(&text, 1000, 5);
+        moved.iat = 1005;
+        assert!(verify_passkey(&k, &text, &moved, 1010, 60).is_err());
+        // made for another site
+        let elsewhere = Rp::of_origin("https://evil.example.test").unwrap();
+        let a = testkey::assertion(&PASS, &elsewhere, "cred-1", &challenge(&text, 1000), 5);
+        assert!(verify_assertion(&k, &challenge(&text, 1000), &a).is_err());
+        // a chitin challenge for the same words is not a cake challenge
+        let chitin = sha256(format!("chitin-webauthn.v1\n{text}\n1000").as_bytes());
+        let a = testkey::assertion(&PASS, &rp(), "cred-1", &chitin, 5);
+        assert!(verify_assertion(&k, &challenge(&text, 1000), &a).is_err());
+    }
+
+    #[test]
+    fn a_passkey_the_root_did_not_endorse_counts_for_nothing() {
+        let text = st("empathic/toolpath", 360, HEAD).text();
+        let root = testkey::spki(&ROOT);
+        // an agent writes its own credential into the file, endorsed by its own key
+        let own = testkey::credential(&AGENT, &AGENT, &rp(), "cred-agent");
+        let pk = passkeys(&root, &rp(), &[own]);
+        assert!(pk.keys.is_empty());
+        let a = testkey::assertion(&AGENT, &rp(), "cred-agent", &challenge(&text, 1000), 5);
+        let e = verify_assertion(&pk, &challenge(&text, 1000), &a).unwrap_err();
+        assert!(e.to_string().contains("unknown passkey"), "{e}");
+        // an endorsed credential whose key was swapped afterwards
+        let mut swapped = testkey::credential(&ROOT, &PASS, &rp(), "cred-1");
+        swapped.cose = testkey::credential(&ROOT, &AGENT, &rp(), "cred-1").cose;
+        assert!(passkeys(&root, &rp(), &[swapped]).keys.is_empty());
+        // an endorsement for another relying party
+        let c = testkey::credential(&ROOT, &PASS, &Rp::of_origin("https://other.example.test").unwrap(), "cred-1");
+        assert!(passkeys(&root, &rp(), &[c]).keys.is_empty());
+    }
+
+    /// On Bobby's Mac only (`cargo test -p cake-sign -- --ignored`): the passkeys chitin
+    /// registered verify under the compiled root with this crate's byte formats.
+    #[test]
+    #[ignore]
+    fn this_machines_registered_passkeys_are_endorsed_by_the_compiled_root() {
+        let c = Config::load();
+        let pk = c.passkeys(BOBBY_SPKI).unwrap();
+        println!("signer: {:?}; sign page: {:?}; endorsed passkeys: {}", c.signer, c.url, pk.keys.len());
+        assert!(!pk.keys.is_empty());
+    }
+
+    fn cfg(dir: &Path, signer: Option<&Path>) -> Config {
+        let creds = dir.join("creds.json");
+        let c = testkey::credential(&ROOT, &PASS, &rp(), "cred-1");
+        std::fs::write(&creds, serde_json::to_vec(&json!({ "credentials": [c] })).unwrap()).unwrap();
+        Config {
+            signer: signer.map(|p| p.to_string_lossy().to_string()),
+            rp: Some(rp()),
+            credentials: creds,
+            url: Some("https://sign.example.test/cake-sign".into()),
+        }
+    }
+
+    #[test]
+    fn with_no_signature_obtain_prints_one_link_and_sends_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let s = st("empathic/toolpath", 360, HEAD);
+        let mut out = Vec::new();
+        let e = obtain(&s, d.path(), &cfg(d.path(), None), &testkey::spki(&ROOT), Mode::Auto, 0, &mut out)
+            .unwrap_err();
+        assert!(e.to_string().contains("not signed yet"), "{e}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(&s.text()), "{out}");
+        assert_eq!(out.matches("https://").count(), 1, "{out}");
+        assert!(out.contains(&format!("https://sign.example.test/cake-sign/{}", s.id())), "{out}");
+        assert_eq!(read_request(d.path(), &s.id()).unwrap().text, s.text());
+    }
+
+    #[test]
+    fn a_stored_passkey_signature_is_used_once_and_only_for_its_own_statement() {
+        let d = tempfile::tempdir().unwrap();
+        let (s, c, root) = (st("empathic/toolpath", 360, HEAD), cfg(d.path(), None), testkey::spki(&ROOT));
+        write_proof(d.path(), &s.id(), &pass_proof(&s.text(), now(), 5)).unwrap();
+        let p = obtain(&s, d.path(), &c, &root, Mode::Auto, 0, &mut Vec::new()).unwrap();
+        assert_eq!(p.by, "passkey");
+        // used: a second landing needs a second signature
+        assert!(obtain(&s, d.path(), &c, &root, Mode::Auto, 0, &mut Vec::new()).is_err());
+        // a signature for another head filed under this statement's id is refused, and set aside
+        let other = st("empathic/toolpath", 360, OTHER);
+        write_proof(d.path(), &s.id(), &pass_proof(&other.text(), now(), 5)).unwrap();
+        let e = obtain(&s, d.path(), &c, &root, Mode::Auto, 0, &mut Vec::new()).unwrap_err();
+        assert!(format!("{e:#}").contains("refused"), "{e:#}");
+        assert!(read_proof(d.path(), &s.id()).is_none());
+        // a file an agent wrote without any passkey
+        std::fs::write(proof_path(d.path(), &s.id()), br#"{"iat":1,"assertion":{"id":"cred-1","ad":"","cd":"","s":""}}"#).unwrap();
+        assert!(obtain(&s, d.path(), &c, &root, Mode::Auto, 0, &mut Vec::new()).is_err());
+    }
+}
