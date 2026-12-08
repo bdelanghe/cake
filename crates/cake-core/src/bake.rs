@@ -3,9 +3,10 @@
 //! Each slice becomes one commit whose tree is the base plus its chain's hunks (the slices it stands
 //! on, then its own), on the commit of the slice it stands on, or on the base when it stands on the
 //! trunk. For a plan that is one chain that is the slice tree `cake ice` proves, so the top slice
-//! plus the fridge is the wip's tree. The message is the slice's title and its `prose`. Author, committer and dates are the wip commit's,
-//! so the same wip and plan give the same commits: a branch moves only when its slice, or a slice
-//! below it, changed.
+//! plus the fridge is the wip's tree. The message is the slice's title and its `prose`. Author and committer are the wip commit's, the
+//! dates are the base commit's: the same wip and plan give the same commits, and a wip commit that
+//! leaves a slice alone leaves its commit alone. A branch moves only when its slice, or a slice
+//! below it, or the base changed.
 
 use std::path::Path;
 
@@ -93,32 +94,25 @@ pub fn bake_report(
     {
         bail!("--only {o}: not a slice of the plan");
     }
-    // who and when: the wip commit's, so baking is a function of the wip and the plan
-    let who = git(
-        repo,
-        &[
-            "log",
-            "-1",
-            "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd",
-            "--date=raw",
-            wip,
-        ],
-        &[],
-        None,
-    )?;
+    // who: the wip commit's author and committer. when: the base commit's date, so a wip commit
+    // that leaves a slice alone gives the same commit. Baking is a function of base, wip and plan
+    let log = |format: &str, c: &str| git(repo, &["log", "-1", format, "--date=raw", c], &[], None);
+    let who = log("--format=%an%x00%ae%x00%cn%x00%ce", wip)?;
     let f: Vec<&str> = who.trim_end().split('\0').collect();
-    if f.len() != 6 {
+    if f.len() != 4 {
         bail!("cannot read the author and committer of {wip}");
     }
+    let base_commit = rev(repo, base)?;
+    let when = log("--format=%cd", &base_commit)?;
+    let when = when.trim();
     let env = [
         ("GIT_AUTHOR_NAME", f[0]),
         ("GIT_AUTHOR_EMAIL", f[1]),
-        ("GIT_AUTHOR_DATE", f[2]),
-        ("GIT_COMMITTER_NAME", f[3]),
-        ("GIT_COMMITTER_EMAIL", f[4]),
-        ("GIT_COMMITTER_DATE", f[5]),
+        ("GIT_AUTHOR_DATE", when),
+        ("GIT_COMMITTER_NAME", f[2]),
+        ("GIT_COMMITTER_EMAIL", f[3]),
+        ("GIT_COMMITTER_DATE", when),
     ];
-    let base_commit = rev(repo, base)?;
     let parents = cut.parents();
     let mut out: Vec<Baked> = vec![];
     // a slice's own tree: the base plus its chain's hunks (one chain: ice's cumulative step tree);

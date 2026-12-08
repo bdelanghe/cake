@@ -5,16 +5,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Tests only, never the packaged binary: the signature root may come from CAKE_TEST_ROOT_SPKI and
+# `cake __test-sign` stands in for the Secure Enclave signer (crates/cake-sign).
+test-signers = ["cake-sign/test-signers"]
+
 [dependencies]
 anyhow.workspace = true
 cake-core = { path = "../cake-core" }
 cake-gh = { path = "../cake-gh" }
+cake-sign = { path = "../cake-sign" }
 jj-verbs = { path = "../jj-verbs" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+cake-sign = { path = "../cake-sign" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
