@@ -1561,6 +1561,7 @@ fn main() -> Result<()> {
                         approval: accepting.as_ref().map(|(ap, _)| ap.clone()),
                         signatures_ruling: None,
                         merge_signature: None,
+                        off_signed_base: None,
                         classes: vec![],
                         slices,
                         landing_pr: Some(top),
@@ -1729,13 +1730,16 @@ fn main() -> Result<()> {
                     .next()
                     .is_some_and(|o| o.eq_ignore_ascii_case("empathic"))
             };
+            // a read that failed, or that does not say whose repository this is, is held to the
+            // gate too: not knowing is not a way around it
             let gated = empathic(&gh_repo)
                 || cake_sign::repo_name(&gh_repo).is_err()
-                || seen
-                    .as_ref()
-                    .and_then(|s| s.as_ref().ok())
-                    .and_then(|p| p["base"]["repo"]["full_name"].as_str())
-                    .is_some_and(empathic);
+                || seen.as_ref().is_some_and(|s| {
+                    s.as_ref()
+                        .ok()
+                        .and_then(|p| p["base"]["repo"]["full_name"].as_str())
+                        .is_none_or(empathic)
+                });
             if let (Some(seen), Some(req), true) = (seen, landing.request.as_mut(), gated) {
                 use anyhow::Context;
                 let no = format!(
@@ -1825,12 +1829,30 @@ fn main() -> Result<()> {
                         ),
                     };
                     if r.status.as_deref() == Some("merged") {
-                        r.merged_at = get(format!(
+                        let after = get(format!(
                             "/repos/{gh_repo}/pulls/{}",
                             r.landing_pr.unwrap_or(0)
                         ))
-                        .ok()
-                        .and_then(|v| v["merged_at"].as_str().map(String::from));
+                        .ok();
+                        r.merged_at = after
+                            .as_ref()
+                            .and_then(|v| v["merged_at"].as_str().map(String::from));
+                        // a signed landing names its base. Between cake's last look and GitHub
+                        // doing the merge the base could still be changed (`sha` pins the head
+                        // only), so look once more: this cannot undo the merge, it can say so
+                        if r.merge_signature.is_some() {
+                            let base = after.as_ref().and_then(|v| v["base"]["ref"].as_str());
+                            if base != Some(trunk.as_str()) {
+                                let on = base.map_or("a base GitHub did not report".to_string(), |b| {
+                                    format!("`{b}`")
+                                });
+                                let why = format!(
+                                    "MERGED OFF THE SIGNED BASE: the signature names `{trunk}`, and after the merge the pull request's base is {on}"
+                                );
+                                eprintln!("{gh_repo} #{}: {why}", r.landing_pr.unwrap_or(0));
+                                r.off_signed_base = Some(why);
+                            }
+                        }
                     }
                     accept::append_audit(&state_dir, r)?;
                     if result["status"] == "merged" && accepting.is_some() {

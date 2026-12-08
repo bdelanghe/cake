@@ -703,35 +703,45 @@ fn retire_proof(state: &Path, id: &str, as_what: &str) {
     let _ = std::fs::rename(&p, p.with_extension(format!("{as_what}.json")));
 }
 
-fn used_path(state: &Path) -> PathBuf {
-    dir(state).join("used.log")
+fn used_dir(state: &Path) -> PathBuf {
+    dir(state).join("used")
 }
 
-/// The name a passkey signature goes by in the used-list: the sha256 of the signature itself.
-fn used_name(p: &PasskeyProof) -> String {
-    hex(&sha256(p.assertion.s.as_bytes()))
+/// The name a passkey signature goes by among the used ones: the challenge it signed, which is
+/// the statement and its time. Not the signature's own bytes: an ECDSA signature has a second
+/// form (`s` replaced by `n - s`) that verifies as well and would go by another name.
+fn used_name(text: &str, p: &PasskeyProof) -> String {
+    hex(&challenge(text, p.iat))
 }
 
-/// Take a verified passkey signature for one landing: refuse it if the used-list already names
-/// it, else add it to the list (appended and flushed before the landing goes on) and remove the
+/// Take a verified passkey signature over `text` for one landing: refuse it if it was taken
+/// before, else mark it taken (written and flushed before the landing goes on) and remove the
 /// stored file. Putting the file back, or keeping a copy, does not make it usable again.
 ///
-/// The list is a file of the user's, as the rest of cake's state is: a process running as the
-/// same user can delete it. What it cannot do is make a signature older than [`PROOF_MAX_AGE`]
-/// count, or one for another repository, pull request, base or head.
-fn take_once(state: &Path, id: &str, p: &PasskeyProof) -> Result<()> {
-    let name = used_name(p);
-    let list = std::fs::read_to_string(used_path(state)).unwrap_or_default();
-    ensure!(
-        !list.lines().any(|l| l.split_whitespace().next() == Some(name.as_str())),
-        "this passkey signature was already used for a landing"
-    );
-    std::fs::create_dir_all(dir(state))?;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(used_path(state))?;
-    writeln!(f, "{name} {id} {}", now())?;
+/// The mark is one file per signature, created so that creating it twice fails: of two runs at
+/// the same moment one takes it and the other is refused, with no lock, and anything that keeps
+/// the mark from being written (an unreadable or unwritable directory) is a refusal too.
+///
+/// The marks are the user's files, as the rest of cake's state is: a process running as the same
+/// user can delete one. What it cannot do is make a signature older than [`PROOF_MAX_AGE`] count,
+/// or one for another repository, pull request, base or head.
+fn take_once(state: &Path, id: &str, text: &str, p: &PasskeyProof) -> Result<()> {
+    let used = used_dir(state);
+    std::fs::create_dir_all(&used).context("cannot record that a passkey signature is used")?;
+    let mut f = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(used.join(used_name(text, p)))
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("this passkey signature was already used for a landing")
+        }
+        Err(e) => {
+            return Err(e).context("cannot record that a passkey signature is used");
+        }
+    };
+    writeln!(f, "{id} {}", now())?;
     f.sync_all()?;
     let _ = std::fs::remove_file(proof_path(state, id));
     Ok(())
@@ -785,7 +795,7 @@ pub fn obtain(
         match cfg
             .passkeys(root)
             .and_then(|pk| verify_passkey(&pk, &text, &p, now(), PROOF_MAX_AGE))
-            .and_then(|proof| take_once(state, &id, &p).map(|()| proof))
+            .and_then(|proof| take_once(state, &id, &text, &p).map(|()| proof))
         {
             Ok(proof) => {
                 writeln!(say, "signed by passkey ({})", proof.reference)?;
@@ -1026,14 +1036,61 @@ mod tests {
         let s = st("empathic/toolpath", 360, HEAD);
         let p = pass_proof(&s.text(), now(), 5);
         write_proof(d.path(), &s.id(), &p).unwrap();
-        take_once(d.path(), &s.id(), &p).unwrap();
+        take_once(d.path(), &s.id(), &s.text(), &p).unwrap();
         assert!(read_proof(d.path(), &s.id()).is_none(), "the stored file is gone");
         write_proof(d.path(), &s.id(), &p).unwrap();
-        let e = take_once(d.path(), &s.id(), &p).unwrap_err();
+        let e = take_once(d.path(), &s.id(), &s.text(), &p).unwrap_err();
         assert!(e.to_string().contains("already used"), "{e}");
+        // a later signature over the same statement is another one, and is not used yet
+        take_once(d.path(), &s.id(), &s.text(), &pass_proof(&s.text(), now() + 1, 5)).unwrap();
         // and `land` holds a signature to the page's five minutes
         assert_eq!(PROOF_MAX_AGE, CHALLENGE_MAX_AGE);
         assert_eq!(PROOF_MAX_AGE, 300);
+    }
+
+    /// An ECDSA signature (r, s) has a twin, (r, n - s), over the same bytes. Whether or not the
+    /// verifier accepts the twin, it is the same signature to the used marks: one tap, one use.
+    #[test]
+    fn the_other_form_of_a_used_signature_is_used_too() {
+        let d = tempfile::tempdir().unwrap();
+        let s = st("empathic/toolpath", 360, HEAD);
+        let p = pass_proof(&s.text(), now(), 5);
+        let sig = Signature::from_der(&B64U.decode(&p.assertion.s).unwrap()).unwrap();
+        let (r, neg) = (sig.r(), -*sig.s());
+        let twin = Signature::from_scalars(r.to_bytes(), neg.to_bytes()).unwrap();
+        let mut q = p.clone();
+        q.assertion.s = B64U.encode(twin.to_der().as_bytes());
+        assert_ne!(q.assertion.s, p.assertion.s);
+        let rp = rp();
+        let c = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
+        let pk = passkeys(&testkey::spki(&ROOT), &rp, &[c]);
+        // recorded, not required: p256 takes both forms today
+        let twin_verifies = verify_passkey(&pk, &s.text(), &q, now(), PROOF_MAX_AGE).is_ok();
+        println!("the n - s form verifies: {twin_verifies}");
+        take_once(d.path(), &s.id(), &s.text(), &p).unwrap();
+        let e = take_once(d.path(), &s.id(), &s.text(), &q).unwrap_err();
+        assert!(e.to_string().contains("already used"), "{e}");
+    }
+
+    /// If the used marks cannot be read or written, nothing is taken: only "no such mark" means
+    /// unused.
+    #[test]
+    fn a_used_record_that_cannot_be_written_refuses() {
+        let d = tempfile::tempdir().unwrap();
+        let s = st("empathic/toolpath", 360, HEAD);
+        let p = pass_proof(&s.text(), now(), 5);
+        // where the marks' directory should be, a plain file
+        std::fs::create_dir_all(dir(d.path())).unwrap();
+        std::fs::write(used_dir(d.path()), b"").unwrap();
+        write_proof(d.path(), &s.id(), &p).unwrap();
+        let e = take_once(d.path(), &s.id(), &s.text(), &p).unwrap_err();
+        assert!(e.to_string().contains("cannot record"), "{e}");
+        assert!(read_proof(d.path(), &s.id()).is_some(), "not taken");
+        // and a mark that exists but cannot be read is still a mark
+        std::fs::remove_file(used_dir(d.path())).unwrap();
+        std::fs::create_dir_all(used_dir(d.path()).join(used_name(&s.text(), &p))).unwrap();
+        let e = take_once(d.path(), &s.id(), &s.text(), &p).unwrap_err();
+        assert!(e.to_string().contains("already used"), "{e}");
     }
 
     #[test]

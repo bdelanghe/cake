@@ -61,7 +61,7 @@ fn world_at(full_name: &str) -> World {
         &gh,
         format!(
             "#!/bin/sh\necho \"$*\" >> '{log}'\ncat > /dev/null\nok() {{ printf 'HTTP/2.0 200 OK\\n\\n'; }}\ncase \"$*\" in\n\
-             *'-X PUT'*merge-async*) printf 'HTTP/2.0 202 Accepted\\n\\n{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\"}}}}' ;;\n\
+             *'-X PUT'*merge-async*) [ -f '{d}/after-merge.json' ] && cp '{d}/after-merge.json' '{d}/pr.json'; printf 'HTTP/2.0 202 Accepted\\n\\n{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\"}}}}' ;;\n\
              *merge-async/u1*) ok; printf '{{\"status\":\"merged\",\"details\":{{\"message\":\"merged\"}}}}' ;;\n\
              *check-runs*) ok; cat '{d}/checks.json' ;;\n\
              *rules/branches/*) ok; printf '[]' ;;\n\
@@ -178,6 +178,32 @@ fn another_name_for_an_empathic_repository_lands_nothing_unsigned() {
         assert!(err.contains("without Bobby's signature"), "{repo}: {err}");
         assert_eq!(merges(&w), 0, "{repo}: a merge was sent");
     }
+}
+
+/// Not knowing whose repository it is, is not a way around the gate: if GitHub's answer for the
+/// pull request cannot be read, or does not name its repository, nothing lands unsigned, even
+/// under an argument that names no gated owner.
+#[test]
+fn a_pull_request_github_does_not_describe_lands_nothing_unsigned() {
+    // the read fails outright
+    let w = world_at("o/r");
+    std::fs::remove_file(w.dir.join("pr.json")).unwrap();
+    let o = land(&w, "o/r");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "landed with the pull request unread");
+    assert!(err.contains("without Bobby's signature"), "{err}");
+    assert_eq!(merges(&w), 0);
+    // the read answers, without saying whose repository it is
+    let w = world_at("o/r");
+    let p = w.dir.join("pr.json");
+    let mut pr: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    pr["base"]["repo"] = serde_json::Value::Null;
+    std::fs::write(&p, pr.to_string()).unwrap();
+    let o = land(&w, "o/r");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "landed with the repository unnamed");
+    assert!(err.contains("without Bobby's signature"), "{err}");
+    assert_eq!(merges(&w), 0);
 }
 
 /// GitHub names a repository without regard to case, so `Empathic/Toolpath` is empathic's: no
@@ -313,6 +339,28 @@ mod signed {
         let a = audit(&w);
         assert!(a.contains("\"merge_signature\"") && a.contains("touch-id:"), "{a}");
         assert!(a.contains("\"status\":\"merged\""), "{a}");
+        assert!(!a.contains("off_signed_base"), "{a}");
+    }
+
+    /// `sha` pins the head, not the base: a base changed in the moment between cake's last look
+    /// and GitHub's merge cannot be refused any more. cake reads the pull request after the
+    /// merge and says, on stderr and in the audit line, that it landed off the signed base.
+    #[test]
+    fn a_merge_that_landed_off_the_signed_base_is_said_so_in_the_audit_line() {
+        let w = world();
+        let mut after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(w.dir.join("pr.json")).unwrap()).unwrap();
+        after["base"]["ref"] = "release".into();
+        after["merged_at"] = "2026-12-08T00:00:00Z".into();
+        // the stand-in GitHub swaps this in as it accepts the merge
+        std::fs::write(w.dir.join("after-merge.json"), after.to_string()).unwrap();
+        let (s, root) = (signer(&w, &ROOT), testkey::spki(&ROOT));
+        let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SE_SIGNER", &s), ("CAKE_TEST_ROOT_SPKI", &root)]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(merges(&w), 1, "{err}");
+        assert!(err.contains("MERGED OFF THE SIGNED BASE"), "{err}");
+        let a = audit(&w);
+        assert!(a.contains("\"off_signed_base\"") && a.contains("`release`"), "{a}");
     }
 
     /// The same signer program holding any other key: refused, nothing sent.

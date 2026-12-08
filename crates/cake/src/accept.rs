@@ -205,6 +205,10 @@ pub struct Record {
     /// enough to verify it again from this line with his public key alone
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_signature: Option<cake_sign::Proof>,
+    /// set when a signed landing merged and the pull request's base, read back after the merge,
+    /// is not the base the signature names
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub off_signed_base: Option<String>,
     /// what the landing touches by approvers.rs class, and so who had to approve it
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub classes: Vec<crate::approvers::Hit>,
