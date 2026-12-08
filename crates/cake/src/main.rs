@@ -1164,10 +1164,26 @@ fn main() -> Result<()> {
             let get = &mut |p: &str| gh_get(&url, p);
             let (open, _) = cake_gh::read::fetch(get, &gh_repo, &heads)?;
             let rows = cake_gh::read::status(get, &gh_repo, &slices, &open)?;
+            // each slice's derived state; without the wip's records no failure counts as expected
+            let records = cake_core::qual::read(&repo, &wip).unwrap_or_else(|e| {
+                eprintln!("cake: the wip's records were not read ({e})");
+                vec![]
+            });
+            let phases: Vec<(&str, cake_gh::phase::Phase)> = rows
+                .iter()
+                .map(|r| (r.slice.as_str(), cake_gh::phase::phase(r, &records)))
+                .collect();
             if as_json {
-                show(json!({"slices": rows}));
+                let phases: Vec<serde_json::Value> = phases
+                    .iter()
+                    .map(|(s, p)| json!({"slice": s, "phase": p, "line": p.line()}))
+                    .collect();
+                show(json!({"slices": rows, "phases": phases}));
             } else {
                 print!("{}", cake_gh::read::render(&rows));
+                for (s, p) in &phases {
+                    println!("{s} is: {}", p.line());
+                }
             }
         }
         Some("shop") if args.iter().any(|a| a == "--targets") => {
