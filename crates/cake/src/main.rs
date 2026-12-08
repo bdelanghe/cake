@@ -8,6 +8,7 @@ mod locate;
 #[allow(dead_code)]
 mod mascots;
 mod parts;
+mod pr_slice;
 mod signed;
 mod ui;
 mod watch;
@@ -66,6 +67,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) one PR at a time from the bottom, each with one squash merge-async (expected head sha); a dry run unless --apply
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
+  pr-slice --wip COMMIT --pr-base REF --head REF [--plan PATH] [--base REF]   is a pull request exactly one planned slice, with its intent recorded? the plan (PATH, default cake/live/pr.toml) and the records are read from the pinned wip commit, never from the pull request: an extra or missing hunk, a need of a later slice, no intent record or a wrong one fails; reads only
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
   fix [--apply] [--cache-dir D] [--no-cache] [--max-rounds N] [--only SLICE]... [--check-timeout SECS] [--gate | --gate-cmd CMD]   each slice's own check ([meta] check / a slice's own), in plan order, cached (PASS only) by its tree in D (default <git-common-dir>/cake/checks): the first failure gets a verified `cake move`, repeated up to N times; prints the move(s) a dry run, or applies them and re-ices with --apply (only when fixed: a stuck or partial run writes nothing). --only (repeatable) narrows which slice fix searches a fix for; a move's destination always gets its own check regardless. --check-timeout (default 600s) kills a check's whole process group past the deadline. Exits non-zero unless fixed. Never moves a hunk into or out of the fridge.
@@ -2090,6 +2092,24 @@ fn main() -> Result<()> {
                     ),
                 }
             }
+        }
+        Some("pr-slice") => {
+            // is a pull request exactly one planned slice (pr_slice.rs)? reads only
+            let (slice, why) = pr_slice::check(&pr_slice::Ask {
+                repo: &repo,
+                wip: &wip,
+                plan: &arg(&args, "--plan", "cake/live/pr.toml"),
+                base: &arg(&args, "--base", ""),
+                pr_base: &arg(&args, "--pr-base", "main"),
+                head: &arg(&args, "--head", "HEAD"),
+            })?;
+            for x in &why {
+                eprintln!("{x}");
+            }
+            if !why.is_empty() {
+                bail!("{slice}: not exactly its slice: {} problem(s)", why.len());
+            }
+            println!("{slice}: is exactly its slice, with its intent recorded");
         }
         Some("bake") => {
             let text = std::fs::read_to_string(&plan)?;
