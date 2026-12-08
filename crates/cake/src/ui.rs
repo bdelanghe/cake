@@ -1265,7 +1265,15 @@ impl Ui {
             b += "<p>No slices yet: the whole wip is in the fridge.</p>";
         } else {
             b += "<ul class=\"slices\" role=\"list\">";
+            // the first few served slices on this page are seen landing on their plates, in turn
+            let mut landing = 0;
             for (n, sl) in cut.slices.iter().enumerate().skip(start).take(per) {
+                let lands = if states[n] == SliceState::Served && landing < art::PIECES_MAX {
+                    landing += 1;
+                    format!(" class=\"served\" style=\"--i:{}\"", landing - 1)
+                } else {
+                    String::new()
+                };
                 let mut stands = match &prs[n] {
                     Some((number, _)) => format!("served as pull request {number}"),
                     None => "planned".to_string(),
@@ -1274,7 +1282,7 @@ impl Ui {
                     stands += ", pinned";
                 }
                 b += &format!(
-                    "<li><a class=\"slice\" href=\"/t/{i}/s/{}\">{}<span class=\"slice-name\">{}</span><span class=\"vh\">: {}</span></a></li>",
+                    "<li{lands}><a class=\"slice\" href=\"/t/{i}/s/{}\">{}<span class=\"slice-name\">{}</span><span class=\"vh\">: {}</span></a></li>",
                     esc(&sl.id),
                     art::slice_svg(states[n], &look),
                     esc(sl.outcome.as_deref().unwrap_or(&sl.title)),
