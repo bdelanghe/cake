@@ -1,4 +1,4 @@
-//! `cake bake`: the slice branches, generated from the one wip commit. The wip is never rewritten.
+//! `cake bake`: the slice branches, generated from the one wip commit. `bake` never rewrites the wip (only `cake stand --apply` does).
 //!
 //! Each slice becomes one commit whose tree is the base plus its chain's hunks (the slices it stands
 //! on, then its own), on the commit of the slice it stands on, or on the base when it stands on the
@@ -49,8 +49,8 @@ pub fn message(title: &str, prose: Option<&str>, slice: &str) -> String {
     }
 }
 
+/// [`bake_report`], then a hard error naming every slice whose tree does not build.
 #[allow(clippy::too_many_arguments)]
-/// Make (in the object store only) each slice's commit; `branch_of` names its branch.
 pub fn bake(
     repo: &Path,
     base: &str,
@@ -61,6 +61,33 @@ pub fn bake(
     gate: Option<&str>,
     only: Option<&str>,
 ) -> Result<Vec<Baked>> {
+    let (out, broken) = bake_report(repo, base, wip, cut, lock, branch_of, gate, only)?;
+    if !broken.is_empty() {
+        bail!(
+            "{} of {} slice(s) do not build:\n{}",
+            broken.len(),
+            cut.slices.len(),
+            broken.join("\n")
+        );
+    }
+    Ok(out)
+}
+
+/// Make (in the object store only) each slice's commit; `branch_of` names its branch. Unlike
+/// [`bake`], a slice whose tree does not build is reported, not a hard error: `cake fix` needs
+/// every other slice's commit (and tree) even when one is broken, to look for the move that fixes
+/// it.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_report(
+    repo: &Path,
+    base: &str,
+    wip: &str,
+    cut: &Cut,
+    lock: &Lock,
+    branch_of: impl Fn(&str) -> String,
+    gate: Option<&str>,
+    only: Option<&str>,
+) -> Result<(Vec<Baked>, Vec<String>)> {
     if let Some(o) = only
         && !cut.slices.iter().any(|s| s.id == o)
     {
@@ -203,15 +230,7 @@ pub fn bake(
             was,
         });
     }
-    if !broken.is_empty() {
-        bail!(
-            "{} of {} slice(s) do not build:\n{}",
-            broken.len(),
-            cut.slices.len(),
-            broken.join("\n")
-        );
-    }
-    Ok(out)
+    Ok((out, broken))
 }
 
 /// Point each branch at its baked commit (local refs only; nothing is pushed).

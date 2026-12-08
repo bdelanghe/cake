@@ -13,10 +13,42 @@ Every chain is its own queue; each pass lands from the first chain with a ready 
 Some landings need a signed word. An **approval** is a message on **chitin** (the signed message bus between Bobby's agents; `--approval <chitin msg id>`), from a signer whose key or passkey chitin verified.
 
 - **Plan sha256** is the sha256 of the requests `serve pr` derives (what is sent to GitHub), not of the plan file. `cake serve pr --dry-run` prints it; `--expect-plan SHA256` makes `serve` refuse if it differs. An approval's text must name it. For approvals the hash is taken with no pins, since pinning changes only the glance in the PR body, not what lands (`crates/cake/src/main.rs`, `cake_core::pins::sha256` over the serialized requests).
-- **Approver classes** (`crates/cake/src/approvers.rs`, `policy/approvers.toml`). Each changed file of the run falls in zero or more classes: `own-pin`, `upstream-pin`, `authority-narrowing`, `secret-ref`, `bobby-only`. A landing that touches a class needs `--approval` naming the plan sha256, from a signer every touched class allows. `bobby` may approve anything; `bobby-only` is never delegable. Unclassified files land on green.
+- **Approver classes** (`crates/cake/src/approvers.rs`, `crates/cake/policy/approvers.toml`). Only for the repos the policy's `repos` lists (today `bdelanghe/home`; any other repo lands as before, without classes), each changed file of the run falls in zero or more classes: `own-pin`, `upstream-pin`, `authority-narrowing`, `secret-ref`, `bobby-only`. A landing that touches a class needs `--approval` naming the plan sha256, from a signer every touched class allows. `bobby` may approve anything; `bobby-only` is never delegable. Unclassified files land on green.
 - **`--accept-failed ci-definition --approval <id> [--state D]`** is the most privileged act: land past exactly one failing check, `ci-definition`, a check a repository's CI is set to fail on any change to its `.github` (cake knows only the name, `accept::ACCEPTABLE`). Required: the approval is from `bobby`, verified by key or passkey (a socket-tier "bobby" is any local process); it names the plan sha256; every slice is pinned and every other check is green. The squash then merges with the rules bypassed (`bypass_rules`). The record is printed, appended to `<D>/land-audit.jsonl` (default `~/.local/state/cake`), commented on the PR and carried in the squash commit's message.
 - **`--signatures-ruling <chitin msg id>`**: for repos the ruling names (bdelanghe/home, bdelanghe/cake), an all-green, pinned landing passes the required-signatures rules for cake's unsigned slice commits (Bobby's standing ruling); each audit line cites it.
-- **`--merge-approval <chitin msg id>`**: on `empathic/*`, cake merges nothing unless Bobby's verified approval names `<repo>#<n>` and the head sha. Those repos' PRs are Bobby's, which is also why `watch` skips them (`crates/cake/src/watch.rs`).
+- **Bobby's signature, on `empathic/*`**: cake merges nothing there unless Bobby signs the landing, and `cake land` asks for that signature itself (next section). There is no flag carrying an approval id, and chitin has no part in it. Those repos' PRs are Bobby's, which is also why `watch` skips them (`crates/cake/src/watch.rs`).
+
+## Signing a landing
+
+On `empathic/*`, `cake land … --apply` is the one step from "pinned, green" to landed. For each PR, just before the merge would be sent, cake:
+
+1. computes the statement from the request it is about to send, `cake land: squash-merge <owner>/<repo>#<n> into <base branch> at head <40-hex sha>` (ending `, bypassing branch rules` when the request sets `bypass_rules`), checks it against what GitHub says of the pull request (its repository, number, base, head, open), and prints it;
+2. asks for Bobby's signature over exactly that text: Touch ID through the Secure Enclave on this Mac; if that is cancelled or there is no signer here, it prints one https link to the sign page, where a passkey signs the same text (this is the path from an iPhone), and waits for it (`--sign-wait SECONDS`, default 900; `0` prints the link and stops);
+3. verifies the signature against Bobby's public key, which is compiled into cake (`crates/cake-sign`, `BOBBY_SPKI`);
+4. reads the pull request from GitHub again, refuses if its repository, base, head or state is no longer what was signed, and only then sends the merge.
+
+The gate applies when the owner is `empathic` in the `--github-repo` argument or in the `base.repo.full_name` GitHub returns for the pull request (so an old name of a renamed or transferred repository does not step around it), and to any argument that is not plainly `owner/name`.
+
+`--sign auto|touch-id|passkey` picks the path (default `auto`: Touch ID, then the link). A passkey signature is stored by the sign page under `<state>/land-sign/` and is good for five minutes from the tap, the same age the page allows its challenge; so "sign from the phone, then run `cake land` again" works within that time. Once used, its hash is written to `<state>/land-sign/used.log` and the file is removed; the same signature put back is refused.
+
+**What this gate is and is not.** The gate is in cake: it decides what `cake land` sends. GitHub does not enforce it. Anything holding a token that can merge on `empathic/*` can still call GitHub's merge API directly, without cake and without a signature, and the files under `<state>` (the used list included) belong to the same user an agent runs as. Until GitHub itself refuses an unsigned merge there (a ruleset, or a merge credential only the signed path can reach), the signature proves that a landing cake made was Bobby's; it does not prevent a landing made around cake.
+
+What makes a signature cake accepts Bobby's presence and not an agent's word:
+
+- A Touch ID signature is made by the Secure Enclave key, which signs only after Touch ID. The signer program (`chitin-se`, from the `bobby` seat file, or `CAKE_SE_SIGNER`) is not trusted: whatever it prints is verified against the compiled key, and a signature that does not verify is a refusal, never a fall-through.
+- A passkey counts only if the same compiled key endorsed its registration (the file `chitin webauthn register` wrote), and the assertion must have user presence and user verification set, for the sign page's origin, over a challenge that is the sha256 of the statement and its time.
+- The signed bytes name the repository (lowercased), the PR number, the base branch, the head sha, the merge method and whether branch rules are bypassed. A signature over any other head, base, PR or repository, or one without the bypass, does not verify for this one. If the head moves, the old signature is worth nothing.
+- Everything else (the request file, the stored signature file, the seat file, the environment variables) is untrusted input to cake: none of it makes `cake land` send a merge without a signature that verifies.
+
+The record: the audit line in `<state>/land-audit.jsonl` carries `merge_signature` (who, how, the text, a reference, and the signature itself so anyone can re-verify), a refused attempt writes a `refused` line, and the squash commit's message ends with a line naming the signature reference and the text.
+
+Each PR of a run needs its own signature, because a later PR's head is only known after the earlier one landed and the stack was rebased.
+
+`cake serve sign --listen 127.0.0.1:PORT --login TAILNET_LOGIN [--state D]` is the sign page. It is loopback only and meant to sit behind the tailnet proxy under the origin the passkeys were registered for, at `/cake-sign`. It shows the text of one request and one button, takes a passkey assertion, verifies it the same way `land` does, and stores it. It sends nothing to GitHub and holds no token.
+
+Environment, all optional: `CAKE_SIGN_SEAT` (seat file; default `~/.config/lobby/seats.d/bobby.json`), `CAKE_SE_SIGNER`, `CAKE_SIGN_ORIGIN`, `CAKE_SIGN_URL`, `CAKE_SIGN_CREDENTIALS`. None of them can widen what counts as a signature.
+
+The other signed words above (`--approval` with `--accept-failed` or approver classes, `--signatures-ruling`) and `signed-serve` / `signed-orders` are still chitin messages. They are different shapes: a standing ruling given once, and orders queued to a service seat that acts later with nobody at the terminal. Moving them is a follow-up, not half of this change: the merge approval has exactly one path.
 
 ## `cake watch`
 
@@ -32,4 +64,14 @@ With `--land`, it then lands the ready run. `empathic/*` is never watched. A sch
 
 ## `cake signed-serve`
 
-`cake signed-serve --targets T --state D [--as cake-serve]` acts only on a Bobby-signed chitin message `cake serve <repo> <slice> plan <sha256>`: it bakes, pushes and serves that one slice, and replies with the link.
+`cake signed-serve --targets T --state D [--as cake-serve]` acts only on a Bobby-signed chitin message `cake serve <repo> <slice> plan <sha256>`: it bakes, pushes and serves that one slice, and replies with the link. One message `cake serve <repo> all <N> slices plan <sha256>` orders every slice of a plan instead (signing.md says exactly what that signature authorises).
+
+## Claude Ship
+
+[Claude Ship](https://code.claude.com/docs/en/claude-ship) is Anthropic's set of agents for GitHub pull requests. This section is from its docs as read on 2026-11-23 and from cake's code; none of it has been run against a repository with Ship turned on. The README ("With Claude Ship") has the part about slice branches.
+
+- **Two things are called approvals.** cake's **approval** is the chitin message above. **Claude Approvals** is a GitHub check named `Claude Approvals`, decided by `.claude/approvals.yml` on the default branch. Neither reads the other: `policy/approvers.toml` classes files for `cake land`, and the policy file's rules match paths for the check.
+- **To `land`, `Claude Approvals` is one more check of the head commit.** `land` counts a check green when it completed as `success`, `neutral` or `skipped` (`Checks::from_github`, `crates/cake-gh/src/land.rs`). In observe mode the check ends neutral, so it is green to `land` as it is to GitHub. While it waits for a person, GitHub lists it as pending and marked "Action required": a run that has not completed makes `land` wait, and one concluded `action_required` counts as failed, so the slice is not ready either way (which of the two GitHub reports has not been observed).
+- **Some slices get no check.** A draft gets none, so a slice in planning has none. In observe mode a PR that targets a branch other than the default gets none either (unless it changes a policy or classifier file), so in a chain only the slice on the trunk is evaluated. The pages read do not say what an enforced policy does with a PR on another branch.
+- **A check that has not reported is not counted.** `land` reads the check runs GitHub lists for the head; a required check with no run yet is not among them (`cake status` shows it as `missing`; `land` does not read that). Without `bypass_rules`, GitHub's own rule still holds the merge. With it (`--signatures-ruling`, `--accept-failed`), GitHub bypasses every rule the signed-in account may bypass, not only the signatures rule (the field's description in `crates/cake-gh/spec/github-subset.json`). Where `Claude Approvals` is required, require it in a ruleset that account cannot bypass.
+- **`land` merges the PR's head as GitHub has it.** It asks that the slice is pinned and that this head's checks are green; it does not compare the head's tree with the pinned slice's tree (`land_chain`, `crates/cake-gh/src/land.rs`). A green commit that PR Steward, or a reviewer, pushed onto a pinned slice's branch would land with the slice, and it is not in the wip. `cake watch --land` lands only in a pass that has just pushed every slice branch again; a bare `cake land --apply` pushes nothing. Before a bare landing, run `cake serve pr --update`: it refuses when GitHub's tree is not the baked one.
