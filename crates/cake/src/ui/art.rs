@@ -57,6 +57,10 @@ const RAINBOW: [&str; 6] = [
 /// words beside the drawing still name every slice.
 pub const SCORES_MAX: usize = 24;
 
+/// The most pieces seen leaving a cake, and the most slices seen landing on their plates: past
+/// this the gap is cut into this many pieces, and the later slices are on their plates already.
+pub const PIECES_MAX: usize = 6;
+
 /// A stable hash of a name (FNV-1a, then a finishing mix so every bit of the result depends on
 /// every byte). Not a digest of anything secret: it only has to give each name its own cake.
 pub(crate) fn hash(name: &str) -> u64 {
@@ -563,6 +567,44 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
             );
         }
     }
+    // the served pieces, each drawn in its place in the gap and hidden at rest. For a reader who
+    // has not asked for stillness the page slides each one out, so the cake is seen being cut;
+    // its way out (`--dx`, `--dy`) and its turn (`--i`) are written on it.
+    if half > 0.0 {
+        let count = served.min(PIECES_MAX);
+        let mut pieces: Vec<(f64, String)> = vec![];
+        for i in 0..count {
+            let q0 = a0 + 2.0 * half * (i as f64) / (count as f64);
+            let q1 = a0 + 2.0 * half * ((i + 1) as f64) / (count as f64);
+            let mid = (q0 + q1) / 2.0;
+            let (f0, f1) = (q0.max(0.0), q1.min(PI));
+            let (x0, y0) = rim(t, q0, 0.0);
+            let (x1, y1) = rim(t, q1, 0.0);
+            let mut p = format!(
+                "<g class=\"piece\" style=\"--i:{i};--dx:{}px;--dy:{}px\">",
+                n(mid.cos() * t.rx * 0.4),
+                n(mid.sin() * t.ry * 0.8 + 8.0)
+            );
+            p += &side(t, f0, f1, sponge(last), filling_of(last), look.seed >> (3 + i * 4));
+            p += &format!(
+                "<path d=\"M{CX} {} L{} {} A{} {} 0 0 1 {} {} Z\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
+                n(t.top),
+                n(x0),
+                n(y0),
+                n(t.rx),
+                n(t.ry),
+                n(x1),
+                n(y1)
+            );
+            p += &drips(t, f0, f1);
+            pieces.push((mid.sin(), p + "</g>"));
+        }
+        // the pieces further back first, so a nearer one covers them
+        pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, p) in pieces {
+            s += &p;
+        }
+    }
     // what sits on top: on the icing at the back, clear of the gap
     let y = t.top - t.ry * 0.35;
     if look.epic {
@@ -582,15 +624,19 @@ pub fn slice_svg(state: SliceState, look: &Look) -> String {
     let dash = if state == SliceState::Served { "" } else { " stroke-dasharray=\"4 3\"" };
     if state == SliceState::Served {
         s += &format!(
-            "<ellipse cx=\"31\" cy=\"47\" rx=\"30\" ry=\"7\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>"
+            "<ellipse class=\"plate\" cx=\"31\" cy=\"47\" rx=\"30\" ry=\"7\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>"
         );
         // the fork: drawn twice, a cream edge under the ink, so it shows on the dark page too
+        s += "<g class=\"fork\">";
         for (colour, width) in [(CREAM, "5"), (INK, "2.2")] {
             s += &format!(
                 "<path d=\"M66 22 V50 M62.5 10 V19 Q62.5 22 66 22 Q69.5 22 69.5 19 V10 M66 10 V19\" fill=\"none\" stroke=\"{colour}\" stroke-width=\"{width}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
             );
         }
+        s += "</g>";
     }
+    // the slice itself, as one group: the page drops a served one onto its plate
+    s += "<g class=\"wedge\">";
     // the cut face: six layers between the top edge (6,24)-(54,17) and the foot (6,45)-(54,41)
     let bands = RAINBOW.len() as f64;
     for (k, colour) in RAINBOW.iter().enumerate() {
@@ -611,7 +657,7 @@ pub fn slice_svg(state: SliceState, look: &Look) -> String {
         "<path d=\"M6 24 L36 8 L54 17 Z\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"{dash}/><circle cx=\"34\" cy=\"15\" r=\"3.2\" fill=\"{}\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
         look.sponge[0]
     );
-    s + "</svg>"
+    s + "</g></svg>"
 }
 
 /// A baker: a round face under a chef's hat, its colour from a hash of the baker's name.
@@ -727,6 +773,36 @@ mod tests {
         assert_eq!(scores(2, 4), 3);
         // never more lines than can be told apart
         assert_eq!(scores(0, SCORES_MAX + 9), SCORES_MAX);
+    }
+
+    #[test]
+    fn every_served_slice_is_a_piece_that_can_leave_the_cake_up_to_a_few() {
+        let look = Look::of("o/r");
+        let pieces = |served: usize, planned: usize| cake(served, planned, &look).matches("class=\"piece\"").count();
+        // nothing served: nothing to cut out
+        assert_eq!(pieces(0, 0), 0);
+        assert_eq!(pieces(0, 5), 0);
+        // one piece for each served slice, each with its turn and its way out
+        assert_eq!(pieces(1, 4), 1);
+        assert_eq!(pieces(3, 2), 3);
+        let svg = cake(2, 3, &look);
+        assert!(svg.contains("style=\"--i:0;--dx:") && svg.contains("style=\"--i:1;--dx:"), "{svg}");
+        // never more pieces than can be watched
+        assert_eq!(pieces(40, 2), PIECES_MAX);
+    }
+
+    #[test]
+    fn a_served_slice_has_the_parts_the_page_moves() {
+        let look = Look::of("o/r");
+        let served = slice_svg(SliceState::Served, &look);
+        let planned = slice_svg(SliceState::Planned, &look);
+        for part in ["class=\"plate\"", "class=\"fork\"", "class=\"wedge\""] {
+            assert_eq!(served.matches(part).count(), 1, "{part}: {served}");
+        }
+        assert!(!planned.contains("class=\"plate\"") && !planned.contains("class=\"fork\""), "{planned}");
+        for svg in [&served, &planned] {
+            assert_eq!(svg.matches("<g").count(), svg.matches("</g>").count(), "{svg}");
+        }
     }
 
     #[test]

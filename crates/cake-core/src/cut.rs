@@ -11,12 +11,32 @@ pub struct Cut {
     /// The fridge: hunks held back, with a reason (`[fridge]`; the old `[box]` and `[hold]` are accepted).
     #[serde(alias = "box", alias = "hold", rename = "fridge")]
     pub fridge: Hold,
+    /// The selection of each named selector the slices `selects`, by name: not in the plan's
+    /// text, but resolved over the diff by [`crate::selector::attached`] before `resolve` reads it.
+    #[serde(skip)]
+    pub selections: std::collections::BTreeMap<String, crate::selector::Selection>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct Meta {
     pub base: Option<String>,
     pub gate: Option<String>,
+    /// The slice check (`cake fix`): a shell command run in each slice's own extracted tree, in
+    /// stack order, cached by the slice's tree. `{crates}` becomes `-p <name>` for every crate the
+    /// slice's derived workspace has (see `crate::cargo::derive`); empty when it has none. A slice
+    /// may override this with its own `check` (below).
+    pub check: Option<String>,
+    /// Tools the check command needs that only a later slice's own hunk provides (a CI workflow
+    /// install step, a vendored binary): `name = "<hunk selector or slice id>"`. A slice whose
+    /// chain does not hold that hunk runs the check with `name` hidden from `PATH`, so a test that
+    /// fails closed without the tool fails the same way `cake fix` would see it fail under CI.
+    #[serde(default)]
+    pub check_provides: std::collections::BTreeMap<String, String>,
+    /// Paths an external tool reads from a slice's own pushed tree (gitleaks' `.gitleaks.toml`):
+    /// when a slice's chain lacks one of these and its check fails, `cake fix` proposes moving the
+    /// path's hunk back into the earliest slice that needs it, instead of only looking forward.
+    #[serde(default)]
+    pub check_reads: Vec<String>,
     /// How long before a slice is stale: `7d` (the default), overridable per slice.
     pub stale_after: Option<String>,
     /// What a slice's branch is called: this prefix, then the slice id. Absent = `cake/`; a plan
@@ -62,6 +82,10 @@ pub struct Slice {
     pub head: Option<String>,
     #[serde(default)]
     pub take: Vec<String>,
+    /// Named selectors (`cake/selectors/<name>.toml`): the slice holds the changed lines inside
+    /// what they find, ranked as a line selector in `take` is. Beside `take`, or instead of it.
+    #[serde(default)]
+    pub selects: Vec<String>,
     /// A slice that is a whole commit of the wip's history: its tree is that commit's tree. A plan
     /// whose slices are commits is one chain in commit order (each on the one before), and needs
     /// no `take`: ordered commits that edit the same lines again cannot be cut from the final
@@ -69,6 +93,9 @@ pub struct Slice {
     pub commit: Option<String>,
     /// This slice's own threshold (`3d`, `2w`); absent = the plan's.
     pub stale_after: Option<String>,
+    /// This slice's own check command; absent = `[meta] check`. `""` means the slice has none even
+    /// when the plan does.
+    pub check: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -137,6 +164,17 @@ impl Cut {
         }
         out.reverse();
         out
+    }
+
+    /// Slice `id`'s own check command: its `check` when given (even `""`, meaning none), else
+    /// `[meta] check`.
+    pub fn check_of(&self, id: &str) -> Option<&str> {
+        let s = self.slices.iter().find(|s| s.id == id)?;
+        match s.check.as_deref() {
+            Some("") => None,
+            Some(c) => Some(c),
+            None => self.meta.check.as_deref(),
+        }
     }
 
     /// Whether owner `user`'s tree holds owner `has`'s hunks: `has` is `user` or a slice `user`
