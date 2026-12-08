@@ -46,10 +46,16 @@ pub fn propose(cut: &Cut, units: &[Unit], records: &[Record]) -> Proposal {
     // slice id, its title, its hunks: in the order the hunks are met
     let mut made: Vec<(&str, &str, Vec<String>)> = vec![];
     for p in resolve(units, cut).err().unwrap_or_default() {
-        let Problem::Unassigned { path, id } = p else {
+        let Problem::Unassigned { path, id, lines } = p else {
             continue;
         };
         let hunk = format!("{path}#{id}");
+        // what a slice has to take: the whole unit, or only the lines of it nobody claims
+        let claim = if lines.is_empty() {
+            vec![hunk.clone()]
+        } else {
+            lines
+        };
         let named = new_slices(cut, &path, records);
         let Some((slice, first)) = named.first().copied() else {
             out.left
@@ -75,9 +81,9 @@ pub fn propose(cut: &Cut, units: &[Unit], records: &[Record]) -> Proposal {
                     ));
                     continue;
                 }
-                hunks.push(hunk);
+                hunks.extend(claim);
             }
-            None => made.push((slice, first.summary.as_str(), vec![hunk])),
+            None => made.push((slice, first.summary.as_str(), claim)),
         }
     }
     for (slice, title, hunks) in made {
