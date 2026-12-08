@@ -60,8 +60,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
-  land ... [--sign auto|touch-id|passkey] [--sign-wait SECONDS]   empathic/*: cake merges nothing there without Bobby's own signature over exactly the merge it sends, `cake land: squash-merge <repo>#<n> into <base> at head <sha>`. cake shows that line and asks for the signature itself: Touch ID on this Mac; if that is cancelled or there is none, ONE https link to sign with a passkey (works from iPhone), then it waits --sign-wait seconds (default 900; 0 prints the link and stops). The gate is cake's own; GitHub does not enforce it. The signature is verified against Bobby's key compiled into cake, recorded in the audit line and named in the squash commit. No chitin message id is involved
-  serve sign --listen LOOPBACK:PORT --login TAILNET_LOGIN [--state D]   the passkey sign page, behind the tailnet proxy at <origin>/cake-sign/<request>: shows the exact line, takes one passkey assertion over it, verifies and stores it for the waiting `cake land`; opens only for that login
+  land ... [--sign auto|touch-id]   empathic/*: cake merges nothing there without Bobby's own signature over exactly the merge it sends, `cake land: squash-merge <repo>#<n> into <base> at head <sha>`. cake shows that line and asks for the signature itself, by Touch ID on Bobby's Mac; if that is cancelled or there is no signer, nothing is sent. (A passkey link, `--sign passkey` and `--sign-wait SECONDS`, exists only in a build with the `passkey` feature; the packaged cake has none and no setting turns it on.) The gate is cake's own; GitHub does not enforce it. The signature is verified against Bobby's key compiled into cake, recorded in the audit line and named in the squash commit. No chitin message id is involved
+  serve sign --listen LOOPBACK:PORT --login TAILNET_LOGIN [--state D]   only in a build with the `passkey` feature (the packaged cake refuses): the passkey sign page, behind the tailnet proxy at <origin>/cake-sign/<request>: shows the exact line, takes one passkey assertion over it, verifies and stores it for the waiting `cake land`; opens only for that login
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
@@ -1246,6 +1246,11 @@ fn main() -> Result<()> {
                 arg(&args, "--listen", "127.0.0.1:0"),
                 arg(&args, "--login", ""),
             );
+            if !cake_sign::PASSKEY {
+                bail!(
+                    "this cake signs a landing with Touch ID only: it is built without the passkey path, so there is no sign page to serve"
+                );
+            }
             if login.is_empty() {
                 bail!(
                     "usage: cake serve sign --listen 127.0.0.1:PORT --login <tailnet login> [--state D]"
@@ -1672,7 +1677,7 @@ fn main() -> Result<()> {
             }
             // empathic/*: cake merges nothing there but on Bobby's own signature over exactly this
             // merge (repo, PR number, base branch, head sha, merge method, and whether it bypasses
-            // the branch's rules). cake asks for it itself (Touch ID here, or one passkey link),
+            // the branch's rules). cake asks for it itself (Touch ID; a passkey link only in a `passkey` build),
             // verifies it against his compiled-in key, asks GitHub once more whether the pull
             // request is still what was signed, and only then sends (crates/cake-sign). This gate
             // is cake's own: it binds what cake sends, not what GitHub accepts from anyone else.

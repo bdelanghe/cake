@@ -739,6 +739,10 @@ fn take_once(state: &Path, id: &str, p: &PasskeyProof) -> Result<()> {
 
 // ---- The one step `cake land` takes ----------------------------------------------------------
 
+/// Whether this build accepts a passkey signature at all. A compile-time fact (the `passkey`
+/// feature, off in the packaged binary): no flag, environment variable or file changes it.
+pub const PASSKEY: bool = cfg!(feature = "passkey");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Touch ID here; if it is cancelled or there is none, the passkey link
@@ -766,6 +770,10 @@ impl Mode {
 ///    and wait up to `wait` seconds for the sign page to store a passkey signature. With `wait`
 ///    0 it stops after printing the link.
 ///
+/// In a build without the `passkey` feature (the packaged one) only step 2 exists: a stored
+/// passkey signature is not read, however valid, and a cancelled or unavailable Touch ID fails
+/// with nothing written and no link.
+///
 /// `say` gets the lines a person should read (the text to sign, the link).
 pub fn obtain(
     st: &Statement,
@@ -778,7 +786,13 @@ pub fn obtain(
 ) -> Result<Proof> {
     let (text, id) = (st.text(), st.id());
     writeln!(say, "cake asks Bobby to sign exactly this: {text}")?;
+    if !PASSKEY && mode == Mode::Passkey {
+        bail!("not signed: this cake signs a landing with Touch ID only (it is built without the passkey path); nothing was sent");
+    }
     let stored = |say: &mut dyn Write| -> Result<Option<Proof>> {
+        if !PASSKEY {
+            return Ok(None);
+        }
         let Some(p) = read_proof(state, &id) else {
             return Ok(None);
         };
@@ -817,6 +831,9 @@ pub fn obtain(
         }
         if mode == Mode::TouchId {
             bail!("not signed: {why}; nothing was sent");
+        }
+        if !PASSKEY {
+            bail!("not signed: {why}. This cake signs a landing with Touch ID only, on Bobby's Mac; nothing was sent");
         }
     }
     let Some(url) = &cfg.url else {
@@ -1183,6 +1200,29 @@ mod tests {
         }
     }
 
+    /// The packaged shape: a passkey signature that is Bobby's, fresh and for exactly this
+    /// statement lands nothing, is not consumed, and no link or request is written.
+    #[cfg(not(feature = "passkey"))]
+    #[test]
+    fn without_the_passkey_feature_a_valid_passkey_signature_counts_for_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (s, c, root) = (st("empathic/toolpath", 360, HEAD), cfg(d.path(), None), testkey::spki(&ROOT));
+        let proof = pass_proof(&s.text(), now(), 5);
+        // it is valid: the same checks `obtain` would run with the feature on accept it
+        verify_passkey(&c.passkeys(&root).unwrap(), &s.text(), &proof, now(), PROOF_MAX_AGE).unwrap();
+        write_proof(d.path(), &s.id(), &proof).unwrap();
+        for mode in [Mode::Auto, Mode::TouchId, Mode::Passkey] {
+            let mut out = Vec::new();
+            let e = obtain(&s, d.path(), &c, &root, mode, 900, &mut out).unwrap_err();
+            let out = String::from_utf8(out).unwrap();
+            assert!(e.to_string().contains("not signed"), "{mode:?}: {e}");
+            assert!(!out.contains("https://"), "{mode:?}: {out}");
+        }
+        assert!(read_proof(d.path(), &s.id()).is_some());
+        assert!(read_request(d.path(), &s.id()).is_none());
+    }
+
+    #[cfg(feature = "passkey")]
     #[test]
     fn with_no_signature_obtain_prints_one_link_and_sends_nothing() {
         let d = tempfile::tempdir().unwrap();
@@ -1198,6 +1238,7 @@ mod tests {
         assert_eq!(read_request(d.path(), &s.id()).unwrap().text, s.text());
     }
 
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_stored_passkey_signature_is_used_once_and_only_for_its_own_statement() {
         let d = tempfile::tempdir().unwrap();

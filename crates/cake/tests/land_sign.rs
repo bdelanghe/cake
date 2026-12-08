@@ -239,8 +239,52 @@ fn a_signer_that_is_not_bobbys_key_lands_nothing() {
     assert_eq!(merges(&w), 0);
 }
 
-/// Touch ID cancelled (the signer's exit 2): cake prints the text and ONE https link to sign with
-/// a passkey, and sends nothing.
+/// The packaged cake signs with Touch ID only. Touch ID cancelled (the signer's exit 2), with a
+/// sign page configured and `--sign passkey` asked for: no link, no request file, nothing sent.
+#[cfg(not(feature = "passkey"))]
+#[test]
+fn a_cancelled_touch_id_fails_closed_with_no_link() {
+    for sign in ["auto", "passkey"] {
+        let w = world();
+        let cancel = script(&w, "cancel-signer", "cat > /dev/null; echo 'not signed: Authentication canceled.' >&2; exit 2");
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(&w.dir)
+            .env("CAKE_GH", &w.gh)
+            .env("CAKE_SIGN_SEAT", w.dir.join("no-seat.json"))
+            .env("CAKE_SIGN_CREDENTIALS", w.dir.join("creds.json"))
+            .env("CAKE_SE_SIGNER", &cancel)
+            .env("CAKE_SIGN_ORIGIN", "https://sign.example.test")
+            .env("CAKE_SIGN_URL", "https://sign.example.test/cake-sign")
+            .env_remove("CAKE_TEST_ROOT_SPKI")
+            .args(["land", "--plan", "plan.toml", "--pins", "cake.pins", "--github", "gh"])
+            .args(["--github-repo", "empathic/toolpath", "--apply", "--sign", sign, "--state"])
+            .arg(w.dir.join("state"))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{sign}");
+        assert!(err.contains("Touch ID only"), "{sign}: {err}");
+        assert!(!err.contains("https://"), "{sign}: {err}");
+        assert!(!w.dir.join("state/land-sign").exists(), "{sign}: a request was written");
+        assert_eq!(merges(&w), 0, "{sign}");
+    }
+}
+
+/// The packaged cake has no sign page to serve.
+#[cfg(not(feature = "passkey"))]
+#[test]
+fn the_sign_page_does_not_start() {
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .args(["serve", "sign", "--listen", "127.0.0.1:0", "--login", "someone@example.test"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Touch ID only"));
+}
+
+/// In a `passkey` build: Touch ID cancelled (the signer's exit 2), cake prints the text and ONE
+/// https link to sign with a passkey, and sends nothing.
+#[cfg(feature = "passkey")]
 #[test]
 fn a_cancelled_touch_id_gives_one_passkey_link_and_sends_nothing() {
     let w = world();
@@ -279,7 +323,9 @@ fn an_agent_written_signature_file_lands_nothing() {
     .unwrap();
     let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SIGN_ORIGIN", "https://sign.example.test")]);
     assert!(!o.status.success());
-    assert!(String::from_utf8_lossy(&o.stderr).contains("refused"));
+    // a passkey build reads the file and refuses it; the packaged one does not read it at all
+    let want = if cfg!(feature = "passkey") { "refused" } else { "not signed" };
+    assert!(String::from_utf8_lossy(&o.stderr).contains(want));
     assert_eq!(merges(&w), 0);
 }
 
@@ -341,7 +387,28 @@ mod signed {
         cake_sign::write_proof(&w.dir.join("state"), &for_st.id(), &cake_sign::PasskeyProof { iat, assertion: a }).unwrap();
     }
 
+    /// The packaged shape, with a test key as the root: a passkey signature that is Bobby's,
+    /// fresh, and over exactly this landing lands nothing, whatever `--sign` says, and is not
+    /// consumed.
+    #[cfg(not(feature = "passkey"))]
+    #[test]
+    fn a_valid_passkey_signature_lands_nothing_without_the_passkey_build() {
+        let (w, rp, root) = passkey_world();
+        let st = statement("empathic/toolpath");
+        store(&w, &rp, &PASS, &st, &st);
+        let file = w.dir.join(format!("state/land-sign/{}.passkey.json", st.id()));
+        let env = [("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", root.as_str())];
+        let o = land_signing(&w, "empathic/toolpath", &env);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "a passkey signature landed in a Touch ID only build");
+        assert!(err.contains("Touch ID only"), "{err}");
+        assert!(!err.contains("https://"), "{err}");
+        assert_eq!(merges(&w), 0);
+        assert!(file.exists());
+    }
+
     /// Away from the Mac: the passkey signature the sign page stored lands it, with no Touch ID.
+    #[cfg(feature = "passkey")]
     #[test]
     fn bobbys_passkey_signature_lands_it_once() {
         let (w, rp, root) = passkey_world();
@@ -360,6 +427,7 @@ mod signed {
 
     /// Used means used: the stored signature put back where the sign page left it (a copy kept,
     /// a rename undone) does not land a second time.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_passkey_signature_put_back_after_use_lands_nothing() {
         let (w, rp, root) = passkey_world();
@@ -379,6 +447,7 @@ mod signed {
 
     /// A passkey signature is good for as long as the page's challenge is, five minutes, and no
     /// longer.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_passkey_signature_older_than_five_minutes_lands_nothing() {
         let (w, rp, root) = passkey_world();
@@ -420,6 +489,7 @@ mod signed {
     /// Bobby's real passkey signature over another head, another repository, another PR, another
     /// base or a bypass of the branch's rules does not land this one, and neither does another
     /// key's over this one.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_passkey_signature_over_anything_else_lands_nothing() {
         let this = statement("empathic/toolpath");

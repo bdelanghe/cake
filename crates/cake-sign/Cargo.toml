@@ -9,6 +9,10 @@ license.workspace = true
 # Test builds only, never the packaged binary (the nix build uses default features): the root key may
 # come from CAKE_TEST_ROOT_SPKI and `testkey` can sign. With it off the root is the compiled constant.
 test-signers = []
+# Off in the packaged binary: with it off `obtain` accepts a Touch ID signature only, reads no
+# stored passkey signature, prints no link, and `cake serve sign` refuses to start. Nothing at run
+# time (flag, environment, file) turns it on. Which passkeys may count is Bobby's to decide first.
+passkey = []
 
 [dependencies]
 anyhow.workspace = true
