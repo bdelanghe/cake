@@ -414,6 +414,18 @@ impl std::fmt::Display for Difference {
 pub struct Update {
     pub requests: Vec<Request>,
     pub differences: Vec<Difference>,
+    /// each stack the requests take apart, with the pull requests in it: what the signer is shown
+    pub unstacked: Vec<Unstacked>,
+}
+
+/// A stack the requests take apart.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Unstacked {
+    pub stack: u64,
+    /// every pull request in it, bottom to top
+    pub members: Vec<u64>,
+    /// the members whose branch no slice of the plan serves: they leave the stack too
+    pub outside: Vec<u64>,
 }
 
 /// Serve the cake onto what is already open on `repo`: a slice whose head has an open PR keeps it
@@ -568,9 +580,24 @@ pub fn plan_update_with(
         })
         .collect();
     requests.extend(reqs);
+    let unstacked = apart
+        .iter()
+        .filter_map(|n| stacks.iter().find(|s| s.number == *n))
+        .map(|s| Unstacked {
+            stack: s.number,
+            members: s.pull_requests.clone(),
+            outside: s
+                .pull_requests
+                .iter()
+                .copied()
+                .filter(|m| !open.iter().any(|p| p.number == *m && ws.iter().any(|w| w.head == p.head)))
+                .collect(),
+        })
+        .collect();
     Ok(Update {
         requests,
         differences: diffs,
+        unstacked,
     })
 }
 
