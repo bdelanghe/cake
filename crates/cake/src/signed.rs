@@ -24,6 +24,13 @@
 //! `--expect-plan`, the kept commit is what is pushed, the kept origin commit is the push's
 //! lease), stopping at the first that fails.
 //!
+//! A target that names its wip `branch` puts the wip in the plan order too: the hash covers the
+//! branch, the commit origin holds for it and the pinned wip. When origin holds another commit
+//! there, the pinned wip is force-pushed to it first, before any stack or slice is touched, leased
+//! on the hashed commit, which the serving clone keeps on a `backup/wip-origin-*` branch, through
+//! `cake_core::trunk::wip_push_args` (never a trunk), and only on bobby's own order; origin moved
+//! since the listing refuses the whole order with nothing sent.
+//!
 //! A top-level `senders = [...]` in the targets file widens who may order (default `["bobby"]`):
 //! serving only opens a PR, which is easy to pull back, and merging still needs Bobby's approval.
 //!
@@ -55,6 +62,10 @@ pub struct Target {
     pub unread: Option<String>,
     /// the wip commit the plan was iced on (pinned: a later wip push changes nothing here)
     pub wip: String,
+    /// the wip's branch on origin (`wip/*`). Named, a plan order also pushes the pinned wip there,
+    /// first, leased on the commit origin held when it was listed (docs/signing.md); absent, no
+    /// order pushes the wip.
+    pub branch: Option<String>,
     /// each slice's intent from the cycles (`serve pr --intents`); absent = the wip's records alone.
     /// An order's hash covers the text rendered from it, so a changed map refuses the order.
     pub intents: Option<PathBuf>,
@@ -414,26 +425,54 @@ pub struct Branch {
     pub effects: Vec<String>,
 }
 
-/// What one plan order covers: every slice, in plan order, the whole-plan request hash, and the
-/// order's hash over all of it (`plan_order_hash`), which is what is signed.
+/// The wip as a plan order covers it: the target's wip branch, what origin holds for it, and the
+/// pinned wip commit. Read once, before anything is sent, and then held to.
+#[derive(Debug, Default)]
+pub struct WipPush {
+    /// the target's `branch`; `None`: the order pushes no wip
+    pub branch: Option<String>,
+    /// the commit origin holds for it (`git ls-remote origin`), `None` when it has none
+    pub was: Option<String>,
+    /// the pinned wip: what is pushed
+    pub commit: String,
+}
+
+impl WipPush {
+    /// Whether carrying out the order pushes the wip: the target names its branch and origin holds
+    /// another commit there. A wip origin does not have is not pushed: its first push is its owner's.
+    pub fn pushes(&self) -> bool {
+        self.branch.is_some() && self.was.is_some() && self.was.as_deref() != Some(&self.commit)
+    }
+}
+
+/// What one plan order covers: every slice, in plan order, the whole-plan request hash, the wip,
+/// and the order's hash over all of it (`plan_order_hash`), which is what is signed.
 #[derive(Debug)]
 pub struct PlanScope {
     pub branches: Vec<Branch>,
     pub requests_sha256: String,
     pub stacks: StackRequests,
+    pub wip: WipPush,
     pub order_sha256: String,
 }
 
 /// The first line of a plan order's canonical text: the format's name and version. v2: the plan's
-/// stack requests are sent (v1 hashed them and sent none), so no order signed as v1 matches.
-pub const PLAN_ORDER_FORMAT: &str = "cake plan order v2";
+/// stack requests are sent (v1 hashed them and sent none). v3: the wip's line is hashed and the
+/// wip may be pushed, so no order signed as v1 or v2 matches.
+pub const PLAN_ORDER_FORMAT: &str = "cake plan order v3";
 
 /// The canonical text a plan order's hash is taken over (docs/signing.md): the format line, the
-/// whole-plan request hash, then one line per slice in plan order,
+/// whole-plan request hash, the wip's line `wip <branch, or none> <commit on origin, or none>
+/// <pinned wip>`, then one line per slice in plan order,
 /// `<slice id> <branch> <commit on origin, or none> <baked commit> <slice request hash>`,
 /// every line ending in a newline. No field holds whitespace (`plan_scope` refuses one that does).
-pub fn plan_order_text(requests_sha256: &str, branches: &[Branch]) -> String {
-    let mut text = format!("{PLAN_ORDER_FORMAT}\n{requests_sha256}\n");
+pub fn plan_order_text(requests_sha256: &str, wip: &WipPush, branches: &[Branch]) -> String {
+    let mut text = format!(
+        "{PLAN_ORDER_FORMAT}\n{requests_sha256}\nwip {} {} {}\n",
+        wip.branch.as_deref().unwrap_or("none"),
+        wip.was.as_deref().unwrap_or("none"),
+        wip.commit
+    );
     for b in branches {
         text.push_str(&format!(
             "{} {} {} {} {}\n",
@@ -449,8 +488,120 @@ pub fn plan_order_text(requests_sha256: &str, branches: &[Branch]) -> String {
 
 /// The sha256 a plan order names: of `plan_order_text`. The one place it is computed, for
 /// `signed-orders --plan-order` and for `signed-serve` alike (both through `plan_scope`).
-pub fn plan_order_hash(requests_sha256: &str, branches: &[Branch]) -> String {
-    cake_core::pins::sha256(&plan_order_text(requests_sha256, branches))
+pub fn plan_order_hash(requests_sha256: &str, wip: &WipPush, branches: &[Branch]) -> String {
+    cake_core::pins::sha256(&plan_order_text(requests_sha256, wip, branches))
+}
+
+/// The wip as an order for `t` covers it: none named, or a `wip/*` branch and what origin holds
+/// for it now. An origin that cannot be read is an error, never "none".
+fn wip_of(t: &Target) -> Result<WipPush> {
+    let Some(branch) = &t.branch else {
+        return Ok(WipPush {
+            branch: None,
+            was: None,
+            commit: t.wip.clone(),
+        });
+    };
+    if !branch.starts_with("wip/") || !one_word(branch) {
+        bail!(
+            "the target's branch `{branch}` is not a wip branch (wip/*), and only a wip is pushed by an order, so there is no plan order"
+        );
+    }
+    let was = remote_head(t, branch).with_context(|| format!("read origin for the wip {branch}"))?;
+    Ok(WipPush {
+        branch: Some(branch.clone()),
+        was,
+        commit: t.wip.clone(),
+    })
+}
+
+/// The `#` line that shows what the order does with the wip, when the target names its branch.
+fn wip_shown(repo: &str, w: &WipPush) -> Option<String> {
+    let b = w.branch.as_deref()?;
+    Some(comment(&match w.was.as_deref() {
+        None => format!(
+            "{repo}: the wip {b}: origin has none, so it is not pushed (the first push of a wip is its owner's)"
+        ),
+        Some(c) if c == w.commit => {
+            format!("{repo}: the wip {b}: origin already has {c}, the pinned wip: not pushed")
+        }
+        Some(c) => format!(
+            "{repo}: the wip {b}: origin has {c}, pushed as {}: force-pushed first, before any slice, with a lease on {c}, which the serving clone keeps on {}; only bobby's own signature pushes it",
+            w.commit,
+            wip_backup(c)
+        ),
+    }))
+}
+
+/// The branch the serving clone keeps origin's old wip commit on before an order replaces it.
+fn wip_backup(was: &str) -> String {
+    format!("backup/wip-origin-{}", &was[..12.min(was.len())])
+}
+
+/// Push the wip as the order hashed it, before anything else is sent. An `Err` sends nothing:
+/// only bobby's own order pushes a wip; origin's commit is fetched, checked against the hashed
+/// one and kept on a backup branch first; the push leases on it and never reaches a trunk.
+fn push_wip(t: &Target, w: &WipPush, default: &str, from: &str) -> Result<String> {
+    let (Some(branch), Some(was)) = (w.branch.as_deref(), w.was.as_deref()) else {
+        bail!("the order pushes no wip");
+    };
+    if from != "bobby" {
+        bail!(
+            "the order pushes the wip {branch}, and only bobby's own signature pushes a wip ({from} may order the slices alone); nothing was sent"
+        );
+    }
+    run(
+        &t.clone,
+        "git",
+        &["fetch", "-q", "origin", &format!("refs/heads/{branch}")],
+    )?;
+    let fetched = run(&t.clone, "git", &["rev-parse", "FETCH_HEAD"])?
+        .trim()
+        .to_string();
+    if fetched != was {
+        bail!(
+            "origin's {branch} is {fetched}, and the order hashed {was}: it moved after the order was listed; nothing was sent"
+        );
+    }
+    // the push, made (and refused, for a trunk) before the backup is written
+    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+        .with_context(|| format!("read plan {}", t.plan.display()))?;
+    let trunks = cake_core::trunk::trunks(&t.clone, "origin", cut.trunk(), default)?;
+    let args = cake_core::trunk::wip_push_args(
+        "signed-serve",
+        &cake_core::trunk::Push {
+            remote: "origin",
+            branch,
+            lease: was,
+            source: &w.commit,
+        },
+        &trunks,
+    )?;
+    let backup = wip_backup(was);
+    let kept = format!("refs/heads/{backup}");
+    match run(&t.clone, "git", &["rev-parse", "-q", "--verify", &kept]) {
+        Ok(c) if c.trim() == was => {}
+        Ok(c) => bail!(
+            "{backup} already holds {}, not {was}; nothing was sent",
+            c.trim()
+        ),
+        Err(_) => {
+            run(
+                &t.clone,
+                "git",
+                &["update-ref", "-m", "cake signed-serve", &kept, was, &"0".repeat(was.len())],
+            )?;
+        }
+    }
+    run(
+        &t.clone,
+        "git",
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
+    Ok(format!(
+        "wip: {branch} pushed, {was} -> {} (origin's old commit is kept on {backup} in the serving clone)",
+        w.commit
+    ))
 }
 
 /// One field of the canonical text: not empty, no whitespace.
@@ -582,11 +733,13 @@ pub fn plan_scope(cake: &str, t: &Target, repo: &str) -> Result<PlanScope> {
         branches.push(branch_of(t, &s.id, &baked, own)?);
     }
     let (requests_sha256, stacks) = whole_plan(cake, t, repo)?;
-    let order_sha256 = plan_order_hash(&requests_sha256, &branches);
+    let wip = wip_of(t)?;
+    let order_sha256 = plan_order_hash(&requests_sha256, &wip, &branches);
     Ok(PlanScope {
         branches,
         requests_sha256,
         stacks,
+        wip,
         order_sha256,
     })
 }
@@ -779,6 +932,7 @@ pub fn plan_orders(
             t.wip,
             t.clone.display()
         )));
+        lines.extend(wip_shown(&t.repo, &scope.wip));
         let (mut new, mut unchanged, mut replaced) = (0usize, 0usize, 0usize);
         for b in &scope.branches {
             match push_of(b) {
@@ -789,14 +943,18 @@ pub fn plan_orders(
             lines.extend(shown(&t.repo, b));
         }
         lines.push(comment(&format!(
-            "{}: this one signature force-pushes {n} branches to origin of {} ({new} created, {unchanged} unchanged, {replaced} replaced) and, for each of the {n} slices, may create its pull request or change that pull request's title, body and base, flip it between draft and ready, and add or remove its reviewers, assignees and labels; it {}; it cannot close, merge or delete a pull request or a branch; it is refused, with nothing sent, if the wip pin, the plan, any commit listed above (on origin or pushed) or any request has changed when it is carried out",
+            "{}: this one signature force-pushes {n} branches to origin of {} ({new} created, {unchanged} unchanged, {replaced} replaced){} and, for each of the {n} slices, may create its pull request or change that pull request's title, body and base, flip it between draft and ready, and add or remove its reviewers, assignees and labels; it {}; it cannot close, merge or delete a pull request or a branch; it is refused, with nothing sent, if the wip pin, the plan, any commit listed above (on origin or pushed) or any request has changed when it is carried out",
             t.repo,
             t.clone.display(),
+            match (scope.wip.pushes(), scope.wip.branch.as_deref()) {
+                (true, Some(b)) => format!(", and before them the wip {b}"),
+                _ => String::new(),
+            },
             scope.stacks.effect()
         )));
         lines.extend(each::lines(&t.repo, &scope));
         lines.push(comment(&format!(
-            "{}: the sha256 below is of the text `{PLAN_ORDER_FORMAT}`, the whole-plan request hash {}, and one line per slice (docs/signing.md)",
+            "{}: the sha256 below is of the text `{PLAN_ORDER_FORMAT}`, the whole-plan request hash {}, the wip's line, and one line per slice (docs/signing.md)",
             t.repo, scope.requests_sha256
         )));
         lines.push(format!(
@@ -905,6 +1063,7 @@ fn carry_out_plan(
     repo: &str,
     slices: usize,
     signed: &str,
+    from: &str,
 ) -> Result<Vec<String>> {
     // 1. is it the approved plan, all of it? The count and the order's hash are computed here
     // (dry runs, a dry bake and ls-remote: read GitHub and origin, send nothing) so a refusal
@@ -929,6 +1088,13 @@ fn carry_out_plan(
     // the trunk as GitHub names it now, read once BEFORE any stack is taken apart: a failed read
     // is an `Err` (nothing was sent), never a stack left apart with nothing pushed
     let default = cake_gh::client::default_branch("gh", repo)?;
+    // the wip first, before any stack comes apart or any slice is pushed: an `Err` here is a
+    // refusal with nothing sent (not bobby's own order, origin moved, a trunk)
+    let wip: Vec<String> = if scope.wip.pushes() {
+        vec![push_wip(t, &scope.wip, &default, from)?]
+    } else {
+        vec![]
+    };
     let mut served: Vec<String> = vec![];
     let mut failed: Option<String> = None;
     let mut numbers: Vec<(String, u64)> = vec![];
@@ -937,10 +1103,12 @@ fn carry_out_plan(
         if let Err(e) = cake_gh::client::run_plan("gh", std::slice::from_ref(r)) {
             let why: String = reason_first(&e).chars().take(300).collect();
             // not an `Err`: that reads as "nothing was sent"
-            return Ok(vec![format!(
-                "{repo}: stopped: 0 of {slices} slices served (plan sha256 {signed}): a stack did not come apart ({i} of {} did before it): {why}; no branch was pushed and no pull request was changed",
+            let mut lines = vec![format!(
+                "{repo}: stopped: 0 of {slices} slices served (plan sha256 {signed}): a stack did not come apart ({i} of {} did before it): {why}; no slice branch was pushed and no pull request was changed",
                 scope.stacks.apart.len()
-            )]);
+            )];
+            lines.extend(wip);
+            return Ok(lines);
         }
     }
     for b in &scope.branches {
@@ -981,6 +1149,7 @@ fn carry_out_plan(
             "{repo}: stopped: {done} of {slices} slices served (plan sha256 {signed})"
         ),
     }];
+    lines.extend(wip);
     lines.extend(served);
     if let Some(f) = failed {
         lines.push(f);
@@ -1181,7 +1350,7 @@ pub fn serve_once(
                             repo,
                             slices,
                             plan_sha256,
-                        } => carry_out_plan(cake, t, repo, *slices, plan_sha256)
+                        } => carry_out_plan(cake, t, repo, *slices, plan_sha256, from)
                             .unwrap_or_else(|e| vec![format!("{repo}: nothing was sent: {e:#}")]),
                     },
                 },
@@ -1275,16 +1444,43 @@ mod tests {
     fn the_plan_order_text_is_the_format_line_the_request_hash_and_one_line_per_slice() {
         let text = plan_order_text(
             &sha(),
+            &WipPush {
+                commit: "w1".into(),
+                ..Default::default()
+            },
             &[branch("pr/1", None, "c1"), branch("pr/2", Some("c0"), "c2")],
         );
         assert_eq!(
             text,
             format!(
-                "cake plan order v2\n{}\npr/1 cake/pr/1 none c1 {b}\npr/2 cake/pr/2 c0 c2 {b}\n",
+                "cake plan order v3\n{}\nwip none none w1\npr/1 cake/pr/1 none c1 {b}\npr/2 cake/pr/2 c0 c2 {b}\n",
                 sha(),
                 b = "b".repeat(64)
             )
         );
+        let pushed = WipPush {
+            branch: Some("wip/x".into()),
+            was: Some("w0".into()),
+            commit: "w1".into(),
+        };
+        assert!(pushed.pushes());
+        assert!(plan_order_text(&sha(), &pushed, &[]).contains("\nwip wip/x w0 w1\n"));
+    }
+
+    #[test]
+    fn the_wip_is_pushed_only_when_origin_holds_another_commit_for_its_branch() {
+        let w = |branch: Option<&str>, was: Option<&str>| WipPush {
+            branch: branch.map(Into::into),
+            was: was.map(Into::into),
+            commit: "w1".into(),
+        };
+        assert!(w(Some("wip/x"), Some("w0")).pushes());
+        // origin already has the pinned wip
+        assert!(!w(Some("wip/x"), Some("w1")).pushes());
+        // origin has no such branch: its first push is its owner's
+        assert!(!w(Some("wip/x"), None).pushes());
+        // the target names no branch
+        assert!(!w(None, Some("w0")).pushes());
     }
 
     #[test]
@@ -1292,7 +1488,11 @@ mod tests {
         // every pull request already matches the plan: there are no requests, so the request
         // hash is the constant sha256 of `[]`. The order's hash is still the plan's own.
         let no_requests = cake_core::pins::sha256("[]");
-        let h = |bs: &[Branch]| plan_order_hash(&no_requests, bs);
+        let none = WipPush {
+            commit: "w1".into(),
+            ..Default::default()
+        };
+        let h = |bs: &[Branch]| plan_order_hash(&no_requests, &none, bs);
         let a = h(&[branch("pr/1", None, "c1"), branch("pr/2", None, "c2")]);
         assert!(is_sha256(&a), "{a}");
         assert_ne!(a, no_requests);
@@ -1320,6 +1520,26 @@ mod tests {
         let mut other = branch("pr/2", None, "c2");
         other.requests_sha256 = "c".repeat(64);
         assert_ne!(a, h(&[branch("pr/1", None, "c1"), other]));
+        // the wip: its pinned commit, its branch, or what origin holds for it changed
+        let bs = [branch("pr/1", None, "c1"), branch("pr/2", None, "c2")];
+        let wip = |branch: Option<&str>, was: Option<&str>, commit: &str| {
+            plan_order_hash(
+                &no_requests,
+                &WipPush {
+                    branch: branch.map(Into::into),
+                    was: was.map(Into::into),
+                    commit: commit.into(),
+                },
+                &bs,
+            )
+        };
+        assert_eq!(a, wip(None, None, "w1"));
+        assert_ne!(a, wip(None, None, "w2"));
+        let named = wip(Some("wip/x"), Some("w0"), "w1");
+        assert_ne!(a, named);
+        assert_ne!(named, wip(Some("wip/y"), Some("w0"), "w1"));
+        assert_ne!(named, wip(Some("wip/x"), Some("w9"), "w1"));
+        assert_ne!(named, wip(Some("wip/x"), None, "w1"));
     }
 
     #[test]

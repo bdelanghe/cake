@@ -74,6 +74,7 @@ mod tests {
                 ],
                 members: vec![(3, vec![10, 11]), (4, vec![12])],
             },
+            wip: Default::default(),
             order_sha256: String::new(),
         };
         assert_eq!(

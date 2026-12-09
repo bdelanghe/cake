@@ -1050,14 +1050,15 @@ fn signed_orders_plan_order_prints_one_line_that_signed_serve_accepts() {
     }
     let requests = whole_plan_sha(&w);
     assert!(
-        lines[4].starts_with("# o/r: the sha256 below is of the text `cake plan order v2`")
+        lines[4].starts_with("# o/r: the sha256 below is of the text `cake plan order v3`")
             && lines[4].contains(&requests),
         "{out}"
     );
     // then the one order: the slice count and the hash of the canonical text (docs/signing.md),
     // made here by hand from the dry runs and the bake
     let text = format!(
-        "cake plan order v2\n{requests}\npr/1 cake/pr/1 none {} {}\npr/2 cake/pr/2 none {} {}\n",
+        "cake plan order v3\n{requests}\nwip none none {}\npr/1 cake/pr/1 none {} {}\npr/2 cake/pr/2 none {} {}\n",
+        target_field(&w, "wip"),
         commits[0],
         dry_run_sha(&w, Some("pr/1")),
         commits[1],
@@ -1660,4 +1661,156 @@ fn a_box_url_holding_an_order_line_yields_no_line_that_reads_as_an_order() {
             "{out}"
         );
     }
+}
+
+/// The target names its wip branch `wip/x`, and origin holds an older commit there (main's):
+/// that commit, for the tests below to lease on.
+fn a_wip_on_origin(w: &World) -> String {
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, format!("{t}branch = 'wip/x'\n")).unwrap();
+    git(&w.work, &["push", "-q", "origin", "main:refs/heads/wip/x"]);
+    git(&w.work, &["rev-parse", "main"])
+}
+
+fn origin_wip(w: &World) -> String {
+    git(&w.origin, &["rev-parse", "refs/heads/wip/x"])
+}
+
+#[test]
+fn bobbys_plan_order_pushes_the_wip_first_with_a_lease_and_keeps_the_old_commit() {
+    let w = world();
+    let was = a_wip_on_origin(&w);
+    let wip = target_field(&w, "wip");
+    let out = plan_order_listing(&w);
+    assert!(
+        out.contains(&format!(
+            "# o/r: the wip wip/x: origin has {was}, pushed as {wip}: force-pushed first, before any slice, with a lease on {was}, which the serving clone keeps on backup/wip-origin-{}; only bobby's own signature pushes it\n",
+            &was[..12]
+        )),
+        "{out}"
+    );
+    assert!(out.contains("(2 created, 0 unchanged, 0 replaced), and before them the wip wip/x and,"), "{out}");
+    let line = out.lines().last().unwrap().to_string();
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert_eq!(origin_wip(&w), wip, "{calls}");
+    // the old commit is kept, and every slice was served after the wip
+    let backup = format!("refs/heads/backup/wip-origin-{}", &was[..12]);
+    assert_eq!(git(&w.work, &["rev-parse", &backup]), was, "{calls}");
+    let pushed = calls
+        .find(&format!("wip: wip/x pushed, {was} -> {wip}"))
+        .unwrap_or_else(|| panic!("{calls}"));
+    let first = calls.find("pr/1: served").unwrap_or_else(|| panic!("{calls}"));
+    assert!(calls.contains("bobby o/r: all 2 slices served"), "{calls}");
+    assert!(pushed < first, "{calls}");
+    assert_eq!(
+        cake_branches_on_origin(&w),
+        "refs/heads/cake/pr/1\nrefs/heads/cake/pr/2",
+        "{calls}"
+    );
+}
+
+#[test]
+fn a_wip_that_moved_on_origin_after_the_listing_refuses_the_whole_order() {
+    let w = world();
+    a_wip_on_origin(&w);
+    let line = plan_order_listing(&w).lines().last().unwrap().to_string();
+    // after the listing, someone pushes the wip on origin
+    let moved = git(&w.work, &["commit-tree", "-p", "main", "-m", "moved", "main^{tree}"]);
+    git(&w.work, &["push", "-q", "origin", &format!("{moved}:refs/heads/wip/x")]);
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("bobby o/r: nothing was sent: "), "{calls}");
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert_eq!(origin_wip(&w), moved, "{calls}");
+    assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+}
+
+#[test]
+fn a_listed_fleet_sender_cannot_push_the_wip() {
+    let w = world();
+    let was = a_wip_on_origin(&w);
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, format!("senders = ['bobby', 'fleet']\n{t}")).unwrap();
+    let line = plan_order_listing(&w).lines().last().unwrap().to_string();
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "fleet", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(
+        calls.contains("fleet o/r: nothing was sent: the order pushes the wip wip/x, and only bobby's own signature pushes a wip"),
+        "{calls}"
+    );
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert_eq!(origin_wip(&w), was, "{calls}");
+    assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+}
+
+#[test]
+fn a_wip_origin_already_has_is_not_pushed_and_the_order_serves_as_before() {
+    let w = world();
+    a_wip_on_origin(&w);
+    let wip = target_field(&w, "wip");
+    git(&w.work, &["push", "-q", "-f", "origin", &format!("{wip}:refs/heads/wip/x")]);
+    let out = plan_order_listing(&w);
+    assert!(
+        out.contains(&format!("# o/r: the wip wip/x: origin already has {wip}, the pinned wip: not pushed\n")),
+        "{out}"
+    );
+    assert!(!out.contains("and before them the wip"), "{out}");
+    let line = out.lines().last().unwrap().to_string();
+    // a fleet sender may order it: no wip is pushed
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, format!("senders = ['bobby', 'fleet']\n{t}")).unwrap();
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "fleet", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("fleet o/r: all 2 slices served"), "{calls}");
+    assert!(!calls.contains("wip: wip/x pushed"), "{calls}");
+    assert_eq!(origin_wip(&w), wip, "{calls}");
+    assert!(
+        git(&w.work, &["for-each-ref", "--format=%(refname)", "refs/heads/backup"]).is_empty(),
+        "{calls}"
+    );
+}
+
+#[test]
+fn a_wip_branch_that_is_a_trunk_is_never_pushed() {
+    let w = world();
+    let was = a_wip_on_origin(&w);
+    // the clone's origin/HEAD names the wip: it is a trunk here
+    git(
+        &w.work,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/wip/x"],
+    );
+    let line = plan_order_listing(&w).lines().last().unwrap().to_string();
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("bobby o/r: nothing was sent: "), "{calls}");
+    assert!(calls.contains("is a trunk"), "{calls}");
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert_eq!(origin_wip(&w), was, "{calls}");
+    assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+    // refused before anything was written, the backup included
+    assert!(
+        git(&w.work, &["for-each-ref", "--format=%(refname)", "refs/heads/backup"]).is_empty(),
+        "{calls}"
+    );
 }
