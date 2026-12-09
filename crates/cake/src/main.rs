@@ -120,6 +120,19 @@ fn arg(args: &[String], flag: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+/// Refuse `flag` given with nothing after it, or with an empty value (`--expect-plan "$SHA"`
+/// with SHA unset). For a flag that gates or narrows a send, [`arg`]'s default is the open
+/// position: no `--expect-plan` is "no gate", no `--only` is "every slice". A flag that is there
+/// but empty must not read as a flag that is not there.
+fn valued(args: &[String], flag: &str) -> Result<()> {
+    for (i, a) in args.iter().enumerate() {
+        if a == flag && args.get(i + 1).is_none_or(|v| v.is_empty()) {
+            bail!("{flag} is given without a value; nothing was done");
+        }
+    }
+    Ok(())
+}
+
 /// Append one line to a file (the op log is append-only).
 fn append_line(path: &str, line: &str) -> Result<()> {
     use std::io::Write;
@@ -2166,6 +2179,7 @@ fn main() -> Result<()> {
             println!("{slice}: is exactly its slice, with its intent recorded");
         }
         Some("bake") => {
+            valued(&args, "--only")?;
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
@@ -2179,6 +2193,7 @@ fn main() -> Result<()> {
                 }
             };
             // --gate: run the plan's gate ([meta] gate) in every slice; --gate-cmd CMD: this one
+            valued(&args, "--gate-cmd")?;
             let gate_cmd = arg(&args, "--gate-cmd", "");
             let gate: Option<String> = if !gate_cmd.is_empty() {
                 Some(gate_cmd)
@@ -2247,6 +2262,8 @@ fn main() -> Result<()> {
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
+            valued(&args, "--gate-cmd")?;
+            valued(&args, "--only")?;
             let gate_cmd = arg(&args, "--gate-cmd", "");
             let gate: Option<String> = if !gate_cmd.is_empty() {
                 Some(gate_cmd)
@@ -2460,6 +2477,7 @@ fn main() -> Result<()> {
             } else {
                 (cake_gh::plan_pr_with(&ws, &gh_repo)?, vec![])
             };
+            valued(&args, "--only")?;
             // --only <slice> (repeatable): serve just those slices of the whole plan, so their titles
             // and bodies keep their place in it (`1/15 …`); stack requests wait for the rest
             let mut only: Vec<String> = args
@@ -2519,6 +2537,7 @@ fn main() -> Result<()> {
             // --json). --expect-plan <sha> refuses, before anything is read or sent, unless the
             // requests about to be served are byte-for-byte the ones that were approved.
             let plan_sha256 = cake_core::pins::sha256(&serde_json::to_string(&requests)?);
+            valued(&args, "--expect-plan")?;
             let expect = arg(&args, "--expect-plan", "");
             if !expect.is_empty() && expect != plan_sha256 {
                 bail!(
