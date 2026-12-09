@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="130" height="130" viewBox="0 0 130 130" role="img" aria-labelledby="icon-check-t icon-check-d">
+  <title id="icon-check-t">green check mark icon</title>
+  <desc id="icon-check-d">A green check mark inside a green ring.</desc>
+  <circle cx="70" cy="61" r="56" fill="#fffdf8"/><circle cx="70" cy="61" r="36.5" fill="none" stroke="#46b244" stroke-width="8"/><path d="M54 61L66 73L86 50" fill="none" stroke="#46b244" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

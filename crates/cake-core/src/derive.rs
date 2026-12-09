@@ -44,54 +44,14 @@ pub struct Facts {
     pub tests: Vec<Test>,
 }
 
-/// Where the slice's PR sits: opened into `into`, with `above` (the next slice's branch) on top of
-/// it. GitHub's native stack numbers the PRs, so there is no counter here.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// Where the slice's PR sits: `n` of `m` in its stack, opened into `into`, with `above` (the next
+/// slice's branch) on top of it.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Place {
+    pub n: usize,
+    pub m: usize,
     pub into: String,
     pub above: Option<String>,
-    /// where each of the slice's files is on GitHub, at a fixed commit
-    pub link: std::collections::BTreeMap<String, String>,
-    /// the titles of the slice below and of those above, each linked to its PR where there is a repo
-    pub below: Option<String>,
-    pub carries: Vec<String>,
-    /// the link to the repo's own site, when its plan declares one that is live
-    pub site: Option<String>,
-}
-
-/// `title`, linked to the PR of branch `head` on GitHub repo `on` (by branch: a new PR has no number yet).
-pub fn pr_link(on: &str, head: &str, title: &str) -> String {
-    match on {
-        "" => title.to_string(),
-        on => format!("[{title}](https://github.com/{on}/pulls?q=is%3Apr+head%3A{head})"),
-    }
-}
-
-/// Where each file of the slice that the wip still has is on GitHub repo `on`, at the last commit of
-/// the wip that changed it: it moves only when the file does. Empty without a repo.
-pub fn links(
-    repo: &Path,
-    wip: &str,
-    on: &str,
-    f: &Facts,
-) -> std::collections::BTreeMap<String, String> {
-    let mut out = std::collections::BTreeMap::new();
-    for s in f.files.iter().filter(|_| !on.is_empty()) {
-        let p = &s.path;
-        if git(repo, &["cat-file", "-e", &format!("{wip}:{p}")], &[], None).is_err() {
-            continue;
-        }
-        let last = git(repo, &["log", "-1", "--format=%H", wip, "--", p], &[], None);
-        let commit = last.unwrap_or_default().trim().to_string();
-        if !commit.is_empty() {
-            let mut path = p.replace('%', "%25");
-            for (c, code) in [(" ", "%20"), ("(", "%28"), (")", "%29"), ("#", "%23"), ("?", "%3F")] {
-                path = path.replace(c, code);
-            }
-            out.insert(p.clone(), format!("https://github.com/{on}/blob/{commit}/{path}"));
-        }
-    }
-    out
 }
 
 fn numstat(repo: &Path, from: &str, to: &str) -> Result<Vec<FileStat>> {
@@ -280,7 +240,10 @@ pub fn body(f: &Facts, place: &Place, proves: &[String]) -> String {
 /// The body's stack, files and tests: what the slice's selectors resolve to.
 pub fn sections(f: &Facts, place: &Place) -> String {
     let mut b = String::new();
-    b += &format!("\n## Stack\n\nInto `{}`", place.into);
+    b += &format!(
+        "\n## Stack\n\n{} of {} · into `{}`",
+        place.n, place.m, place.into
+    );
     if let Some(a) = &place.above {
         b += &format!(" · under `{a}`");
     }
