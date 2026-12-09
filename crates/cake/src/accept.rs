@@ -209,6 +209,10 @@ pub struct Record {
     /// is not the base the signature names
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub off_signed_base: Option<String>,
+    /// set when a signed landing merged and the pull request could not be read back afterwards,
+    /// so its base was not checked against the signature's: not known, which is not "off"
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub signed_base_unchecked: Option<String>,
     /// what the landing touches by approvers.rs class, and so who had to approve it
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub classes: Vec<crate::approvers::Hit>,

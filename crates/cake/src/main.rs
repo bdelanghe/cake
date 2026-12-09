@@ -1562,6 +1562,7 @@ fn main() -> Result<()> {
                         signatures_ruling: None,
                         merge_signature: None,
                         off_signed_base: None,
+                        signed_base_unchecked: None,
                         classes: vec![],
                         slices,
                         landing_pr: Some(top),
@@ -1812,6 +1813,14 @@ fn main() -> Result<()> {
                         }
                         std::thread::sleep(std::time::Duration::from_secs(4));
                     }
+                    // GitHub never said merged or failed: cake stops asking, and says that it did.
+                    // Nothing below looks at the pull request again, so nothing here knows whether
+                    // it landed, or on which base
+                    if result.is_null() {
+                        let why = "GitHub accepted the merge and had not finished it after two minutes; cake stopped asking, so nothing here checked whether it landed or on which base";
+                        eprintln!("{gh_repo} #{landing_pr}: {why}");
+                        result = json!({ "status": "pending", "details": { "message": why } });
+                    }
                 }
                 // the record: the audit line always; the PR comment only on a merge, so a refused
                 // or failed landing never leaves a comment that reads as landed
@@ -1829,28 +1838,41 @@ fn main() -> Result<()> {
                         ),
                     };
                     if r.status.as_deref() == Some("merged") {
-                        let after = get(format!(
+                        let read = get(format!(
                             "/repos/{gh_repo}/pulls/{}",
                             r.landing_pr.unwrap_or(0)
-                        ))
-                        .ok();
-                        r.merged_at = after
-                            .as_ref()
-                            .and_then(|v| v["merged_at"].as_str().map(String::from));
+                        ));
+                        let after = read.as_ref().ok();
+                        r.merged_at =
+                            after.and_then(|v| v["merged_at"].as_str().map(String::from));
                         // a signed landing names its base. Between cake's last look and GitHub
                         // doing the merge the base could still be changed (`sha` pins the head
                         // only), so look once more: this cannot undo the merge, it can say so
+                        // Three answers, kept apart: the base is the signed one (nothing said), it
+                        // is another one, or it could not be read, which is not knowing and is
+                        // not reported as a merge off the base
                         if r.merge_signature.is_some() {
-                            let base = after.as_ref().and_then(|v| v["base"]["ref"].as_str());
-                            if base != Some(trunk.as_str()) {
-                                let on = base.map_or("a base GitHub did not report".to_string(), |b| {
-                                    format!("`{b}`")
-                                });
-                                let why = format!(
-                                    "MERGED OFF THE SIGNED BASE: the signature names `{trunk}`, and after the merge the pull request's base is {on}"
-                                );
-                                eprintln!("{gh_repo} #{}: {why}", r.landing_pr.unwrap_or(0));
-                                r.off_signed_base = Some(why);
+                            let n = r.landing_pr.unwrap_or(0);
+                            match (&read, after.and_then(|v| v["base"]["ref"].as_str())) {
+                                (_, Some(b)) if b == trunk => {}
+                                (_, Some(b)) => {
+                                    let why = format!(
+                                        "MERGED OFF THE SIGNED BASE: the signature names `{trunk}`, and after the merge the pull request's base is `{b}`"
+                                    );
+                                    eprintln!("{gh_repo} #{n}: {why}");
+                                    r.off_signed_base = Some(why);
+                                }
+                                (read, None) => {
+                                    let because = match read {
+                                        Err(e) => format!("the read failed ({e:#})"),
+                                        Ok(_) => "GitHub's answer names no base".to_string(),
+                                    };
+                                    let why = format!(
+                                        "merged, and the pull request's base could not be read afterwards: {because}; it was not checked against the signed base `{trunk}`"
+                                    );
+                                    eprintln!("{gh_repo} #{n}: {why}");
+                                    r.signed_base_unchecked = Some(why);
+                                }
                             }
                         }
                     }
