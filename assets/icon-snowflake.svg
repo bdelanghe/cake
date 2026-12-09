@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="130" viewBox="0 0 120 130" role="img" aria-labelledby="icon-snowflake-t icon-snowflake-d">
+  <title id="icon-snowflake-t">snowflake icon</title>
+  <desc id="icon-snowflake-d">A blue snowflake on a pale blue rounded tile.</desc>
+  <rect x="6" y="9" width="102" height="108" rx="30" fill="#fffdf8"/><rect x="18" y="22" width="78" height="86" rx="17" fill="#ade4ff" stroke="#2a1a4a" stroke-width="8"/><path d="M56 50V87M40 59L72 78M40 78L72 59M52 47L56 51L60 47M52 90L56 86L60 90M40 64L45 62L44 56M72 73L67 75L68 81M40 73L45 75L44 81M72 64L67 62L68 56" fill="none" stroke="#3db6f5" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

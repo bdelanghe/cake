@@ -39,7 +39,7 @@ Baseline, toolpath wip/bdelanghe 95ffa62, 2026-10-29:
 - Over tp-plan8, rules 1 and 2 refuse only pr/14-claims-audit, on blocker ef0a2a8b (RFC.md:303). That is the record pr/14 should claim.
 
 **Next, in code:**
-- `cake red <kind> <loc> <msg>`: the worktree at the base, record, commit the `.qual` alone, remove the worktree.
+- `cake red <kind> <loc> <msg>`: the worktree at the base, record, commit the `.qual` alone, remove the worktree. Built in cake#178; it commits locally and never pushes, and landing that commit waits on the path rule below.
 - The gate gets `CAKE_SLICE_FILES` and `CAKE_PROVES` in its environment.
 - `cake sync --apply` writes the resolves.
 - A path rule, for Bobby to sign, that lets a `*.qual`-only commit (union-merged, parsing under `qualifier review`) land on a protected bdelanghe main.
