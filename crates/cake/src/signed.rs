@@ -281,6 +281,41 @@ fn whole_plan(cake: &str, t: &Target, repo: &str) -> Result<(String, StackReques
             ),
         }
     }
+    // every stack taken apart is shown with its members, and one holding a pull request that no
+    // slice of the plan serves is refused: the signature would pull it out of its stack unseen
+    let nums = |x: &Value| -> Vec<u64> {
+        x.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect()
+    };
+    for r in &stacks.apart {
+        let n: u64 = r
+            .path
+            .rsplit('/')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let Some(info) = v["stacks_apart"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|i| i["stack"].as_u64() == Some(n))
+        else {
+            bail!("stack #{n} is taken apart but the dry run did not say which pull requests are in it, so there is no plan order");
+        };
+        let (members, outside) = (nums(&info["members"]), nums(&info["outside"]));
+        if !outside.is_empty() {
+            let list = |v: &[u64]| v.iter().map(|m| format!("#{m}")).collect::<Vec<_>>().join(", ");
+            bail!(
+                "stack #{n} ({}) would be taken apart, and {} not in this plan would leave it: no plan order",
+                list(&members),
+                list(&outside)
+            );
+        }
+        stacks.members.push((n, members));
+    }
     Ok((sha.to_string(), stacks))
 }
 
@@ -291,6 +326,8 @@ pub struct StackRequests {
     pub apart: Vec<cake_gh::Request>,
     /// sent after the last slice, once every pull request has a number
     pub made: Vec<cake_gh::Request>,
+    /// each stack taken apart and the pull requests in it, all of them the plan's (see `whole_plan`)
+    pub members: Vec<(u64, Vec<u64>)>,
 }
 
 impl StackRequests {
@@ -304,7 +341,18 @@ impl StackRequests {
         let mut does: Vec<String> = self
             .apart
             .iter()
-            .map(|r| format!("takes stack {} apart before the first slice", number(r)))
+            .map(|r| {
+                let n = number(r);
+                let held = self
+                    .members
+                    .iter()
+                    .find(|(s, _)| format!("#{s}") == n)
+                    .map(|(_, m)| {
+                        m.iter().map(|x| format!("#{x}")).collect::<Vec<_>>().join(" ")
+                    })
+                    .unwrap_or_default();
+                format!("takes stack {n} (holding {held}) apart before the first slice")
+            })
             .collect();
         for r in &self.made {
             let n = r.body["pull_requests"].as_array().map_or(0, Vec::len);
