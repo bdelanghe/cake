@@ -94,6 +94,9 @@ fn default_senders() -> Vec<String> {
     vec!["bobby".to_string()]
 }
 
+#[path = "signed_each.rs"]
+mod each;
+
 /// One approval: what bobby signed. Either one slice, or every slice of one plan.
 #[derive(Debug, PartialEq)]
 pub enum Order {
@@ -776,6 +779,7 @@ pub fn plan_orders(
             t.clone.display(),
             scope.stacks.effect()
         )));
+        lines.extend(each::lines(&t.repo, &scope));
         lines.push(comment(&format!(
             "{}: the sha256 below is of the text `{PLAN_ORDER_FORMAT}`, the whole-plan request hash {}, and one line per slice (docs/signing.md)",
             t.repo, scope.requests_sha256
