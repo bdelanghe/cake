@@ -1868,13 +1868,20 @@ fn main() -> Result<()> {
                 } else {
                     // the merge happens in the background: ask until it is merged or failed
                     let uuid = v["details"]["uuid"].as_str().unwrap_or("").to_string();
+                    // 30 asks, 4 s apart. CAKE_LAND_POLL_MS shortens the pause (the tests do); it
+                    // cannot make a pending merge read as merged, only make cake give up sooner,
+                    // and giving up is a non-zero exit
+                    let pause = std::env::var("CAKE_LAND_POLL_MS")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map_or(4000, |ms| ms.min(4000));
                     for _ in 0..30 {
                         let r = get(format!("{}/{uuid}", req.path))?;
                         if r["status"] != "pending" {
                             result = r;
                             break;
                         }
-                        std::thread::sleep(std::time::Duration::from_secs(4));
+                        std::thread::sleep(std::time::Duration::from_millis(pause));
                     }
                     // GitHub never said merged or failed: cake stops asking, and says that it did.
                     // Nothing below looks at the pull request again, so nothing here knows whether
