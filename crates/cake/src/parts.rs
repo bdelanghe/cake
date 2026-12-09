@@ -370,13 +370,15 @@ fn components() -> Vec<Part> {
             "changeling-diff",
             "with-base",
             "The link to a wip's diff in Changeling, against a known base.",
-            ui::changeling_diff("sugarplum/teacake", Some("main"), "wip/sugarplum"),
+            ui::changeling_diff(Some("https://changeling.example"), "sugarplum/teacake", Some("main"), "wip/sugarplum")
+                .unwrap_or_default(),
         ),
         part(
             "changeling-diff",
             "default-branch",
             "The link to a wip's diff in Changeling when no base is known: against the default branch.",
-            ui::changeling_diff("sugarplum/teacake", None, "wip/sugarplum"),
+            ui::changeling_diff(Some("https://changeling.example"), "sugarplum/teacake", None, "wip/sugarplum")
+                .unwrap_or_default(),
         ),
         // plain-error: a verb that fails is one plain sentence, never its output
         part(

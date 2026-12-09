@@ -4,10 +4,11 @@
 //!
 //!     cake serve <owner/repo> <slice> plan <sha256>
 //!
-//! naming one slice and the sha256 of the dry-run plan he approved (`cake serve pr --dry-run`
-//! prints it). For that slice only, and only for a repo in the targets file, it bakes the slice's
-//! branch from the pinned wip, pushes it (`pr/*`, through the repo's pre-push hook), serves it
-//! with `--expect-plan` (so a changed plan is refused, nothing sent) and replies to bobby with the
+//! naming one slice and that slice's plan sha256 (the dry run `serve pr --update --github gh
+//! --only <slice>` prints it; `cake signed-orders` lists the lines). For that slice only, and only
+//! for a repo in the targets file, it bakes the slice's branch from the pinned wip, pushes it
+//! (`pr/*`, `stack/*` or `cake/*`, through the repo's pre-push hook), serves it
+//! with `--expect-plan` (so a changed plan is refused, nothing sent) and replies to the sender with the
 //! PR link. Every message is answered once and acked; processed ids are kept in the state dir.
 //!
 //! One order may cover a whole plan instead of one slice (docs/signing.md):
@@ -35,16 +36,46 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
+#[path = "signed_ready.rs"]
+pub mod ready;
+
 #[derive(Debug, Deserialize)]
 pub struct Target {
     /// `owner/name` on GitHub
     pub repo: String,
     /// a clone of it, with the wip commit present
     pub clone: PathBuf,
-    /// the plan (a cut file)
+    /// the plan (a cut file): its path in the wip; `signed_plan::pin` puts its copy of it here
+    #[serde(default = "crate::signed_plan::live")]
     pub plan: PathBuf,
+    /// the plan's path in the wip, kept for what is shown, and why it could not be read there
+    #[serde(skip)]
+    pub source: String,
+    #[serde(skip)]
+    pub unread: Option<String>,
     /// the wip commit the plan was iced on (pinned: a later wip push changes nothing here)
     pub wip: String,
+    /// each slice's intent from the cycles (`serve pr --intents`); absent = the wip's records alone.
+    /// An order's hash covers the text rendered from it, so a changed map refuses the order.
+    pub intents: Option<PathBuf>,
+}
+
+impl Target {
+    /// The `serve pr` arguments every dry run and send of this target shares, so what is hashed
+    /// and what is sent are rendered from the same inputs.
+    fn serve_args(&self, repo: &str) -> Vec<String> {
+        let mut a: Vec<String> = ["serve", "pr", "--github-repo", repo, "--update"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        a.extend(["--github".into(), "gh".into()]);
+        a.extend(["--plan".into(), self.plan.to_string_lossy().to_string()]);
+        a.extend(["--wip".into(), self.wip.clone()]);
+        if let Some(m) = &self.intents {
+            a.extend(["--intents".into(), m.to_string_lossy().to_string()]);
+        }
+        a
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,7 +84,7 @@ pub struct Targets {
     pub targets: Vec<Target>,
     /// the chitin seats whose order moves a slice (default: bobby alone). Bobby, 2026-11-12: "for cake I
     /// don't want to sign everything in chitin it's easy to pull these prs back if we don't like them so we
-    /// should iterate": a served PR is only opened, never merged (merging stays on his `--merge-approval`),
+    /// should iterate": a served PR is only opened, never merged (merging stays on his own signature, which `cake land` asks for),
     /// so a fleet seat he names here may order one. The plan sha check is unchanged for every sender.
     #[serde(default = "default_senders")]
     pub senders: Vec<String>,
@@ -62,6 +93,9 @@ pub struct Targets {
 fn default_senders() -> Vec<String> {
     vec!["bobby".to_string()]
 }
+
+#[path = "signed_each.rs"]
+mod each;
 
 /// One approval: what bobby signed. Either one slice, or every slice of one plan.
 #[derive(Debug, PartialEq)]
@@ -184,6 +218,9 @@ fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
 /// exists only in the clone the plan was cut in makes every `serve pr` here fail late, after
 /// someone has signed. Checked when orders are listed and again before anything is carried out.
 pub fn check_base(t: &Target) -> Result<()> {
+    if let Some(why) = &t.unread {
+        bail!("{why}");
+    }
     let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     let base = cut.meta.base.as_deref().unwrap_or("main");
@@ -197,43 +234,155 @@ pub fn check_base(t: &Target) -> Result<()> {
     Ok(())
 }
 
-/// The sha256 `signed-serve` will check for `slice` of `t`'s plan: the plan hash of the dry run
-/// `serve pr --update --github gh --only <slice>`, which differs per slice and from the whole-plan
-/// dry run. Reads GitHub (gets only), sends nothing.
-pub fn slice_plan_hash(cake: &str, t: &Target, repo: &str, slice: &str) -> Result<String> {
+/// `slice`'s own request hash, with what those requests do (`effects`), from one dry run:
+/// `serve pr --update --github gh --only <slice>`. Reads GitHub (gets only), sends nothing.
+fn slice_plan_hash(cake: &str, t: &Target, repo: &str, slice: &str) -> Result<(String, Vec<String>)> {
     plan_hash(cake, t, repo, Some(slice))
 }
 
 /// The plan hash of the dry run `serve pr --update --github gh [--only <slice>]` in `t`'s clone:
 /// one slice's requests with `only`, every request the whole plan would send without it. Reads
 /// GitHub (gets only), sends nothing.
-fn plan_hash(cake: &str, t: &Target, repo: &str, only: Option<&str>) -> Result<String> {
+fn plan_hash(cake: &str, t: &Target, repo: &str, only: Option<&str>) -> Result<(String, Vec<String>)> {
     check_base(t)?;
-    let plan = t.plan.to_string_lossy().to_string();
-    let mut a: Vec<&str> = vec![
-        "serve",
-        "pr",
-        "--github-repo",
-        repo,
-        "--update",
-        "--github",
-        "gh",
-        "--plan",
-        plan.as_str(),
-        "--wip",
-        t.wip.as_str(),
-    ];
+    let shared = t.serve_args(repo);
+    let mut a: Vec<&str> = shared.iter().map(String::as_str).collect();
     if let Some(slice) = only {
         a.extend(["--only", slice]);
     }
     a.extend(["--dry-run", "--json"]);
     let v: Value = serde_json::from_str(&run(&t.clone, cake, &a)?)?;
-    v["plan_sha256"].as_str().map(String::from).ok_or_else(|| {
+    let shown = effects(repo, &v["requests"])?;
+    v["plan_sha256"].as_str().map(|sha| (sha.to_string(), shown)).ok_or_else(|| {
         anyhow::anyhow!(
             "{}: the dry run printed no plan sha256",
             only.unwrap_or("the whole plan")
         )
     })
+}
+
+/// The whole-plan dry run's request hash, with its stack requests: the ones that take a stack apart
+/// and the ones that make or extend one. A request's slice is `None` only for a stack request. Read
+/// from one dry run, so the hash covers exactly the requests returned; sends nothing.
+fn whole_plan(cake: &str, t: &Target, repo: &str) -> Result<(String, StackRequests)> {
+    check_base(t)?;
+    let shared = t.serve_args(repo);
+    let mut a: Vec<&str> = shared.iter().map(String::as_str).collect();
+    a.extend(["--dry-run", "--json"]);
+    let v: Value = serde_json::from_str(&run(&t.clone, cake, &a)?)?;
+    let sha = v["plan_sha256"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("the whole plan: the dry run printed no plan sha256"))?;
+    let mut stacks = StackRequests::default();
+    for r in v["requests"].as_array().into_iter().flatten() {
+        if !r["slice"].is_null() {
+            continue;
+        }
+        let req = cake_gh::Request {
+            method: r["method"].as_str().unwrap_or("").to_string(),
+            path: r["path"].as_str().unwrap_or("").to_string(),
+            body: r["body"].clone(),
+            slice: None,
+        };
+        let at = format!("/repos/{repo}/stacks");
+        let rest = req.path.strip_prefix(&at).filter(|_| req.method == "POST");
+        match rest {
+            Some(p) if p.ends_with("/unstack") => stacks.apart.push(req),
+            Some(p) if p.is_empty() || p.ends_with("/add") => stacks.made.push(req),
+            _ => bail!(
+                "{} {}: a request of no slice that is not a stack request, so there is no plan order",
+                req.method,
+                req.path
+            ),
+        }
+    }
+    // every stack taken apart is shown with its members, and one holding a pull request that no
+    // slice of the plan serves is refused: the signature would pull it out of its stack unseen
+    let nums = |x: &Value| -> Vec<u64> {
+        x.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect()
+    };
+    for r in &stacks.apart {
+        let n: u64 = r
+            .path
+            .rsplit('/')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let Some(info) = v["stacks_apart"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|i| i["stack"].as_u64() == Some(n))
+        else {
+            bail!("stack #{n} is taken apart but the dry run did not say which pull requests are in it, so there is no plan order");
+        };
+        let (members, outside) = (nums(&info["members"]), nums(&info["outside"]));
+        if !outside.is_empty() {
+            let list = |v: &[u64]| v.iter().map(|m| format!("#{m}")).collect::<Vec<_>>().join(", ");
+            bail!(
+                "stack #{n} ({}) would be taken apart, and {} not in this plan would leave it: no plan order",
+                list(&members),
+                list(&outside)
+            );
+        }
+        stacks.members.push((n, members));
+    }
+    Ok((sha.to_string(), stacks))
+}
+
+/// A plan order's stack requests, exactly as its whole-plan request hash covers them.
+#[derive(Debug, Default)]
+pub struct StackRequests {
+    /// sent before the first slice: GitHub refuses a base change on a stacked pull request
+    pub apart: Vec<cake_gh::Request>,
+    /// sent after the last slice, once every pull request has a number
+    pub made: Vec<cake_gh::Request>,
+    /// each stack taken apart and the pull requests in it, all of them the plan's (see `whole_plan`)
+    pub members: Vec<(u64, Vec<u64>)>,
+}
+
+impl StackRequests {
+    /// What the signature does to stacks, for the signer.
+    fn effect(&self) -> String {
+        let number = |r: &cake_gh::Request| {
+            let mut p = r.path.rsplit('/');
+            p.next();
+            format!("#{}", p.next().unwrap_or(""))
+        };
+        let mut does: Vec<String> = self
+            .apart
+            .iter()
+            .map(|r| {
+                let n = number(r);
+                let held = self
+                    .members
+                    .iter()
+                    .find(|(s, _)| format!("#{s}") == n)
+                    .map(|(_, m)| {
+                        m.iter().map(|x| format!("#{x}")).collect::<Vec<_>>().join(" ")
+                    })
+                    .unwrap_or_default();
+                format!("takes stack {n} (holding {held}) apart before the first slice")
+            })
+            .collect();
+        for r in &self.made {
+            let n = r.body["pull_requests"].as_array().map_or(0, Vec::len);
+            does.push(if r.path.ends_with("/add") {
+                format!("adds {n} pull requests to stack {} after the last slice", number(r))
+            } else {
+                format!("makes a stack of {n} pull requests after the last slice")
+            });
+        }
+        if does.is_empty() {
+            "changes no stack".into()
+        } else {
+            does.join(", ")
+        }
+    }
 }
 
 /// Only these branch names are ever pushed.
@@ -254,6 +403,8 @@ pub struct Branch {
     pub was: Option<String>,
     /// the slice's own request hash (`slice_plan_hash`): its `--expect-plan` when it is sent
     pub requests_sha256: String,
+    /// what those requests do, for the signer (`effects`)
+    pub effects: Vec<String>,
 }
 
 /// What one plan order covers: every slice, in plan order, the whole-plan request hash, and the
@@ -262,11 +413,13 @@ pub struct Branch {
 pub struct PlanScope {
     pub branches: Vec<Branch>,
     pub requests_sha256: String,
+    pub stacks: StackRequests,
     pub order_sha256: String,
 }
 
-/// The first line of a plan order's canonical text: the format's name and version.
-pub const PLAN_ORDER_FORMAT: &str = "cake plan order v1";
+/// The first line of a plan order's canonical text: the format's name and version. v2: the plan's
+/// stack requests are sent (v1 hashed them and sent none), so no order signed as v1 matches.
+pub const PLAN_ORDER_FORMAT: &str = "cake plan order v2";
 
 /// The canonical text a plan order's hash is taken over (docs/signing.md): the format line, the
 /// whole-plan request hash, then one line per slice in plan order,
@@ -313,6 +466,66 @@ fn remote_head(t: &Target, branch: &str) -> Result<Option<String>> {
     }))
 }
 
+/// `slice`'s branch in what `cake bake --json` printed, with what origin holds for it and its own
+/// requests: everything an order's hash covers about one slice, for both forms of order.
+fn branch_of(t: &Target, slice: &str, baked: &Value, own: (String, Vec<String>)) -> Result<Branch> {
+    let b = baked["branches"]
+        .as_array()
+        .and_then(|l| l.iter().find(|b| b["slice"] == slice))
+        .ok_or_else(|| anyhow::anyhow!("{slice}: bake made no branch"))?;
+    let branch = b["branch"].as_str().unwrap_or("").to_string();
+    if !is_slice_branch(&branch) {
+        bail!(
+            "{slice}: its branch `{branch}` is not a slice branch (pr/*, stack/*, cake/*) and would not be pushed, so there is no order"
+        );
+    }
+    let commit = b["commit"].as_str().unwrap_or("").to_string();
+    if !one_word(slice) || !one_word(&branch) || !one_word(&commit) {
+        bail!(
+            "{slice}: its id, its branch `{branch}` or its baked commit `{commit}` is empty or holds whitespace, so it cannot be named in an order"
+        );
+    }
+    // what origin holds for the branch now: listed for the signer, hashed, and the lease
+    let was = remote_head(t, &branch)
+        .with_context(|| format!("{slice}: read origin for its branch {branch}"))?;
+    let (requests_sha256, effects) = own;
+    Ok(Branch {
+        slice: slice.into(),
+        branch,
+        commit,
+        was,
+        requests_sha256,
+        effects,
+    })
+}
+
+/// The first line of a one-slice order's canonical text. Before it, a one-slice order named the
+/// slice's request hash, which covered no commit; no order signed that way matches.
+pub const SLICE_ORDER_FORMAT: &str = "cake slice order v1";
+
+/// The sha256 a one-slice order names: of the format line and the slice's line as in a plan order's
+/// text (docs/signing.md), so it covers the push as well as the requests.
+pub fn slice_order_hash(b: &Branch) -> String {
+    cake_core::pins::sha256(&format!(
+        "{SLICE_ORDER_FORMAT}\n{} {} {} {} {}\n",
+        b.slice,
+        b.branch,
+        b.was.as_deref().unwrap_or("none"),
+        b.commit,
+        b.requests_sha256
+    ))
+}
+
+/// What a one-slice order for `slice` covers, or why there is none. Reads GitHub and origin, bakes
+/// dry; sends nothing.
+fn slice_scope(cake: &str, t: &Target, repo: &str, slice: &str) -> Result<Branch> {
+    let own = slice_plan_hash(cake, t, repo, slice)?;
+    let plan = t.plan.to_string_lossy().to_string();
+    let a = ["bake", "--plan", &plan, "--wip", &t.wip, "--only", slice, "--json"];
+    let baked: Value = serde_json::from_str(&run(&t.clone, cake, &a)?)?;
+    branch_of(t, slice, &baked, own)
+}
+
 /// What a plan order for `t` covers, or why there is none: the plan's base resolves here, the
 /// plan has a slice, every slice can be served on its own (the per-slice dry run `signed-orders`
 /// lists it by), and every slice bakes to a branch that may be pushed. Reads GitHub (gets only),
@@ -326,7 +539,7 @@ pub fn plan_scope(cake: &str, t: &Target, repo: &str) -> Result<PlanScope> {
         bail!("the plan has no slices, so there is no plan order");
     }
     // every slice's own request hash, kept: it is that slice's `--expect-plan` when it is sent
-    let mut own: Vec<String> = vec![];
+    let mut own: Vec<(String, Vec<String>)> = vec![];
     let mut unservable: Vec<String> = vec![];
     for s in &cut.slices {
         match slice_plan_hash(cake, t, repo, &s.id) {
@@ -356,43 +569,123 @@ pub fn plan_scope(cake: &str, t: &Target, repo: &str) -> Result<PlanScope> {
         ],
     )?)?;
     let mut branches: Vec<Branch> = vec![];
-    for (s, requests_sha256) in cut.slices.iter().zip(own) {
-        let b = baked["branches"]
-            .as_array()
-            .and_then(|l| l.iter().find(|b| b["slice"] == s.id.as_str()))
-            .ok_or_else(|| anyhow::anyhow!("{}: bake made no branch", s.id))?;
-        let branch = b["branch"].as_str().unwrap_or("").to_string();
-        if !is_slice_branch(&branch) {
-            bail!(
-                "{}: its branch `{branch}` is not a slice branch (pr/*, stack/*, cake/*) and would not be pushed, so there is no plan order",
-                s.id
-            );
-        }
-        let commit = b["commit"].as_str().unwrap_or("").to_string();
-        if !one_word(&s.id) || !one_word(&branch) || !one_word(&commit) {
-            bail!(
-                "{}: its id, its branch `{branch}` or its baked commit `{commit}` is empty or holds whitespace, so it cannot be named in a plan order",
-                s.id
-            );
-        }
-        // what origin holds for the branch now: listed for the signer, hashed, and the lease
-        let was = remote_head(t, &branch)
-            .with_context(|| format!("{}: read origin for its branch {branch}", s.id))?;
-        branches.push(Branch {
-            slice: s.id.clone(),
-            branch,
-            commit,
-            was,
-            requests_sha256,
-        });
+    for (s, own) in cut.slices.iter().zip(own) {
+        branches.push(branch_of(t, &s.id, &baked, own)?);
     }
-    let requests_sha256 = plan_hash(cake, t, repo, None)?;
+    let (requests_sha256, stacks) = whole_plan(cake, t, repo)?;
     let order_sha256 = plan_order_hash(&requests_sha256, &branches);
     Ok(PlanScope {
         branches,
         requests_sha256,
+        stacks,
         order_sha256,
     })
+}
+
+/// What carrying out a slice's requests does to its pull request, one line each: every person asked
+/// or removed, label, flip and changed field. A request with no line here is an error, so an order
+/// never sends what its listing did not show.
+fn effects(repo: &str, requests: &Value) -> Result<Vec<String>> {
+    let at = format!("/repos/{repo}/");
+    let mut out: Vec<String> = vec![];
+    for r in requests.as_array().into_iter().flatten() {
+        let (method, path) = (
+            r["method"].as_str().unwrap_or(""),
+            r["path"].as_str().unwrap_or(""),
+        );
+        let unknown = || {
+            anyhow::anyhow!("{method} {path}: a request with no effect line, so there is no order")
+        };
+        let body = r["body"].as_object();
+        // the names in the body's one field: any other field is not shown, so it is refused
+        let names = |key: &str| -> Result<String> {
+            let names: Vec<&str> = body
+                .filter(|b| b.len() == 1)
+                .and_then(|b| b.get(key)?.as_array())
+                .and_then(|l| l.iter().map(Value::as_str).collect())
+                .ok_or_else(unknown)?;
+            Ok(names.join(", "))
+        };
+        let rest = path.strip_prefix(&at).unwrap_or(path);
+        // `pulls/7`, `issues/{pr:pr/1}/labels`: a slice id may hold a `/`
+        let of = |prefix: &str, suffix: &str| -> Option<String> {
+            let n = rest.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            match n.parse::<u64>() {
+                Ok(n) => Some(format!("#{n}")),
+                Err(_) if n.starts_with("{pr:") && n.ends_with('}') => {
+                    Some("the new pull request".into())
+                }
+                Err(_) => None,
+            }
+        };
+        let line = match method {
+            "POST" if rest == "pulls" => {
+                let b = body.ok_or_else(unknown)?;
+                let known = ["title", "head", "base", "body", "draft"];
+                if b.keys().any(|k| !known.contains(&k.as_str())) {
+                    return Err(unknown());
+                }
+                let state = if r["body"]["draft"] == true {
+                    "as a draft"
+                } else {
+                    "ready for review"
+                };
+                format!(
+                    "opens a new pull request {state}, base {}, title {}",
+                    r["body"]["base"], r["body"]["title"]
+                )
+            }
+            "POST" if path == "/graphql" => {
+                let q = r["body"]["query"].as_str().unwrap_or("");
+                if q.contains("convertPullRequestToDraft") {
+                    "makes its pull request a draft".to_string()
+                } else if q.contains("markPullRequestReadyForReview") {
+                    "makes its pull request ready for review".to_string()
+                } else {
+                    return Err(unknown());
+                }
+            }
+            "PATCH" => {
+                let pr = of("pulls/", "").ok_or_else(unknown)?;
+                let mut does: Vec<String> = vec![];
+                for (k, v) in body.ok_or_else(unknown)? {
+                    does.push(match k.as_str() {
+                        "title" | "base" => format!("{k} becomes {v}"),
+                        "body" => "body text changes".into(),
+                        _ => return Err(unknown()),
+                    });
+                }
+                format!("{pr}: {}", does.join(", "))
+            }
+            _ => {
+                let asked = of("pulls/", "/requested_reviewers");
+                let assigned = of("issues/", "/assignees");
+                let labels = of("issues/", "/labels");
+                match (method, asked, assigned, labels) {
+                    ("POST", Some(pr), _, _) => {
+                        format!("{pr}: asks for review: {}", names("reviewers")?)
+                    }
+                    ("DELETE", Some(pr), _, _) => {
+                        format!("{pr}: removes review requests: {}", names("reviewers")?)
+                    }
+                    ("POST", _, Some(pr), _) => format!("{pr}: assigns: {}", names("assignees")?),
+                    ("DELETE", _, Some(pr), _) => {
+                        format!("{pr}: unassigns: {}", names("assignees")?)
+                    }
+                    ("PUT", _, _, Some(pr)) => {
+                        format!("{pr}: labels become exactly: {}", names("labels")?)
+                    }
+                    ("DELETE", _, _, Some(pr)) => format!("{pr}: removes every label"),
+                    _ => return Err(unknown()),
+                }
+            }
+        };
+        out.push(line);
+    }
+    if out.is_empty() {
+        out.push("changes nothing on its pull request".into());
+    }
+    Ok(out)
 }
 
 /// What pushing a baked branch does to origin, from what origin itself answered (`remote_head`):
@@ -416,9 +709,30 @@ fn comment(text: &str) -> String {
     format!("# {}", text.replace(['\n', '\r'], " "))
 }
 
+/// The `#` lines that show one slice's push and everything its requests do, before it is signed.
+fn shown(repo: &str, b: &Branch) -> Vec<String> {
+    let state = match push_of(b) {
+        Push::New => "created",
+        Push::Unchanged => "unchanged",
+        Push::Replaced => "force-pushed, replacing what origin has",
+    };
+    let mut lines = vec![comment(&format!(
+        "{repo} {}: branch {}, origin has {}, pushed as {}: {state}",
+        b.slice,
+        b.branch,
+        b.was.as_deref().unwrap_or("none"),
+        b.commit
+    ))];
+    for e in &b.effects {
+        lines.push(comment(&format!("{repo} {}: {e}", b.slice)));
+    }
+    lines
+}
+
 /// `signed-orders --plan-order`: for every target (or `only_repo`), the one line that orders the
 /// whole plan, after `#` lines listing what that signature causes: each slice's branch, the
-/// commit origin holds for it now (or `none`) and the commit it is pushed as, then what the
+/// commit origin holds for it now (or `none`) and the commit it is pushed as, with what it does to
+/// the slice's pull request (every person, label, flip and field), then what the
 /// signature can and cannot do and what voids it, then the whole-plan request hash. A plan with
 /// any slice that cannot be served, or an origin that cannot be read, gets a `#` line saying why
 /// and no order, and the `bool` is false.
@@ -446,40 +760,26 @@ pub fn plan_orders(
         lines.push(comment(&format!(
             "{}: one signature serves all {n} slices of {} from wip {}, in this order (origin was read just now, by git ls-remote in {}):",
             t.repo,
-            t.plan.display(),
+            t.source,
             t.wip,
             t.clone.display()
         )));
         let (mut new, mut unchanged, mut replaced) = (0usize, 0usize, 0usize);
         for b in &scope.branches {
-            let state = match push_of(b) {
-                Push::New => {
-                    new += 1;
-                    "created"
-                }
-                Push::Unchanged => {
-                    unchanged += 1;
-                    "unchanged"
-                }
-                Push::Replaced => {
-                    replaced += 1;
-                    "force-pushed, replacing what origin has"
-                }
-            };
-            lines.push(comment(&format!(
-                "{} {}: branch {}, origin has {}, pushed as {}: {state}",
-                t.repo,
-                b.slice,
-                b.branch,
-                b.was.as_deref().unwrap_or("none"),
-                b.commit
-            )));
+            match push_of(b) {
+                Push::New => new += 1,
+                Push::Unchanged => unchanged += 1,
+                Push::Replaced => replaced += 1,
+            }
+            lines.extend(shown(&t.repo, b));
         }
         lines.push(comment(&format!(
-            "{}: this one signature force-pushes {n} branches to origin of {} ({new} created, {unchanged} unchanged, {replaced} replaced) and, for each of the {n} slices, may create its pull request or change that pull request's title, body and base, flip it between draft and ready, and add or remove its reviewers, assignees and labels; it cannot close, merge or delete a pull request or a branch; it is refused, with nothing sent, if the wip pin, the plan, any commit listed above (on origin or pushed) or any request has changed when it is carried out",
+            "{}: this one signature force-pushes {n} branches to origin of {} ({new} created, {unchanged} unchanged, {replaced} replaced) and, for each of the {n} slices, may create its pull request or change that pull request's title, body and base, flip it between draft and ready, and add or remove its reviewers, assignees and labels; it {}; it cannot close, merge or delete a pull request or a branch; it is refused, with nothing sent, if the wip pin, the plan, any commit listed above (on origin or pushed) or any request has changed when it is carried out",
             t.repo,
-            t.clone.display()
+            t.clone.display(),
+            scope.stacks.effect()
         )));
+        lines.extend(each::lines(&t.repo, &scope));
         lines.push(comment(&format!(
             "{}: the sha256 below is of the text `{PLAN_ORDER_FORMAT}`, the whole-plan request hash {}, and one line per slice (docs/signing.md)",
             t.repo, scope.requests_sha256
@@ -509,20 +809,24 @@ pub fn orders(
         .iter()
         .filter(|t| only_repo.is_none_or(|r| t.repo == r))
     {
-        let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
-            .with_context(|| format!("read plan {}", t.plan.display()))?;
         if let Err(e) = check_base(t) {
             lines.push(format!("# {}: {e:#}", t.repo));
             all = false;
             continue;
         }
+        let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+            .with_context(|| format!("read plan {}", t.plan.display()))?;
         for s in cut
             .slices
             .iter()
             .filter(|s| only_slice.is_none_or(|x| s.id == x))
         {
-            match slice_plan_hash(cake, t, &t.repo, &s.id) {
-                Ok(h) => lines.push(format!("cake serve {} {} plan {h}", t.repo, s.id)),
+            match slice_scope(cake, t, &t.repo, &s.id) {
+                Ok(b) => {
+                    lines.extend(shown(&t.repo, &b));
+                    let h = slice_order_hash(&b);
+                    lines.push(format!("cake serve {} {} plan {h}", t.repo, s.id));
+                }
                 Err(e) => {
                     lines.push(format!("# {} {}: {e:#}", t.repo, s.id));
                     all = false;
@@ -541,16 +845,32 @@ fn carry_out_slice(
     slice: &str,
     signed: &str,
 ) -> Result<String> {
-    // is it still the approved plan? Compute the hash here (a dry run: reads GitHub, sends
-    // nothing) so a refusal can say which hash was computed and which was signed.
-    let computed = slice_plan_hash(cake, t, repo, slice)?;
+    // is it still what was shown and approved? Compute the hash here (a dry run and a dry bake: read
+    // GitHub and origin, send nothing) so a refusal can say which hash was computed and which was
+    // signed. Everything it covers is kept in `b` and held to below.
+    let b = slice_scope(cake, t, repo, slice)?;
+    let computed = slice_order_hash(&b);
     if computed != signed {
         bail!(
             "the plan changed since it was approved, or the signed hash is not this slice's: signed {signed}, signed-serve computed {computed} for {repo} {slice}; nothing was sent (`cake signed-orders` prints the lines to sign)"
         );
     }
     let mut pushed = false;
-    let prs = send_slice(cake, t, repo, slice, signed, None, &mut pushed)?;
+    // the trunk as GitHub names it now, read before anything is sent: unread, nothing is
+    let default = cake_gh::client::default_branch("gh", repo)?;
+    let prs = match send_slice(cake, t, repo, &b, &default, &mut pushed) {
+        Ok(prs) => prs,
+        // not an `Err`: that reads as "nothing was sent"
+        Err(e) if pushed => {
+            return Ok(format!(
+                "{slice}: failed: {}; its branch {} was already pushed (origin now has {}) and its pull request was not confirmed",
+                reason_first(&e).chars().take(300).collect::<String>(),
+                b.branch,
+                b.commit
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     Ok(if prs.is_empty() {
         format!("{slice}: served; GitHub already matched the plan (plan sha256 {computed})")
     } else {
@@ -591,24 +911,35 @@ fn carry_out_plan(
     // 2. every slice in plan order, each by the one-slice steps, held to what was hashed in
     // step 1: the kept request hash is its `--expect-plan` (never one computed again here), the
     // kept commit is what must bake now and what is pushed, the kept origin commit is the lease
+    // the trunk as GitHub names it now, read once BEFORE any stack is taken apart: a failed read
+    // is an `Err` (nothing was sent), never a stack left apart with nothing pushed
+    let default = cake_gh::client::default_branch("gh", repo)?;
     let mut served: Vec<String> = vec![];
     let mut failed: Option<String> = None;
+    let mut numbers: Vec<(String, u64)> = vec![];
+    // the kept stack requests, never ones computed again: apart first, made once every slice is served
+    for (i, r) in scope.stacks.apart.iter().enumerate() {
+        if let Err(e) = cake_gh::client::run_plan("gh", std::slice::from_ref(r)) {
+            let why: String = reason_first(&e).chars().take(300).collect();
+            // not an `Err`: that reads as "nothing was sent"
+            return Ok(vec![format!(
+                "{repo}: stopped: 0 of {slices} slices served (plan sha256 {signed}): a stack did not come apart ({i} of {} did before it): {why}; no branch was pushed and no pull request was changed",
+                scope.stacks.apart.len()
+            )]);
+        }
+    }
     for b in &scope.branches {
         let mut pushed = false;
-        match send_slice(
-            cake,
-            t,
-            repo,
-            &b.slice,
-            &b.requests_sha256,
-            Some(b),
-            &mut pushed,
-        ) {
+        match send_slice(cake, t, repo, b, &default, &mut pushed) {
             Ok(prs) if prs.is_empty() => served.push(format!(
                 "{}: served; GitHub already matched the plan",
                 b.slice
             )),
-            Ok(prs) => served.push(format!("{}: served {}", b.slice, prs.join(" "))),
+            Ok(prs) => {
+                let n = prs.last().and_then(|l| l.rsplit('/').next()?.parse().ok());
+                numbers.extend(n.map(|n| (b.slice.clone(), n)));
+                served.push(format!("{}: served {}", b.slice, prs.join(" ")));
+            }
             Err(e) => {
                 // the reason first: a reply is cut, and a failed command's line is long
                 let why: String = reason_first(&e).chars().take(300).collect();
@@ -647,17 +978,33 @@ fn carry_out_plan(
         if !rest.is_empty() {
             lines.push(format!("not sent: {}", rest.join(", ")));
         }
+        if !scope.stacks.apart.is_empty() {
+            lines.push("stack: taken apart and not made again; a new order makes it".into());
+        }
+        return Ok(lines);
+    }
+    for r in &scope.stacks.made {
+        let mut r = r.clone();
+        let sent = cake_gh::substitute(&mut r.body, &numbers)
+            .and_then(|()| cake_gh::client::run_plan("gh", std::slice::from_ref(&r)));
+        lines.push(match sent {
+            Ok(_) => "stack: made".into(),
+            Err(e) => {
+                let why: String = reason_first(&e).chars().take(300).collect();
+                format!("stack: failed: {why}; every slice above was served; a new order makes it")
+            }
+        });
     }
     Ok(lines)
 }
 
 /// The one-slice steps: bake the slice's branch from the pinned wip, push it (slice branches
-/// only), serve it with `--expect-plan <expect>`. The links of the PRs it made or changed.
+/// only), serve it with `--expect-plan` of its kept request hash. The links of the PRs it made or
+/// changed.
 ///
-/// `kept` is the slice as a plan order hashed it (`None` for a one-slice order, whose steps are
-/// as they always were). With it, nothing is pushed unless bake now makes the kept branch at the
-/// kept commit; that commit itself is what is pushed, not whatever the local branch holds; and
-/// the push's lease expects the kept origin commit (no branch, when there was none), so a branch
+/// `k` is the slice as its order hashed it. Nothing is pushed unless bake now makes the kept branch
+/// at the kept commit; that commit itself is what is pushed, not whatever the local branch holds;
+/// and the push's lease expects the kept origin commit (no branch, when there was none), so a branch
 /// that moved on origin after the order was listed is refused, not overwritten.
 ///
 /// `pushed` is set once the push has succeeded, so a failure can say which side of it it is on.
@@ -665,11 +1012,11 @@ fn send_slice(
     cake: &str,
     t: &Target,
     repo: &str,
-    slice: &str,
-    expect: &str,
-    kept: Option<&Branch>,
+    k: &Branch,
+    default: &str,
     pushed: &mut bool,
 ) -> Result<Vec<String>> {
+    let slice = k.slice.as_str();
     let plan = t.plan.to_string_lossy().to_string();
     let common = |verb: &[&str]| -> Vec<String> {
         verb.iter()
@@ -684,15 +1031,8 @@ fn send_slice(
     fn args(v: &[String]) -> Vec<&str> {
         v.iter().map(String::as_str).collect()
     }
-    let serve: Vec<String> = common(&[
-        "serve",
-        "pr",
-        "--github-repo",
-        repo,
-        "--update",
-        "--github",
-        "gh",
-    ]);
+    let mut serve = t.serve_args(repo);
+    serve.extend(["--only", slice, "--json"].map(String::from));
     // 1. the slice's branch, baked from the pinned wip, pushed (pr/*, stack/*, cake/* only)
     let baked: Value =
         serde_json::from_str(&run(&t.clone, cake, &args(&common(&["bake", "--apply"])))?)?;
@@ -705,44 +1045,42 @@ fn send_slice(
         bail!("{branch}: not a slice branch (pr/*, stack/*, cake/*); not pushed");
     }
     let commit = b["commit"].as_str().unwrap_or("");
+    if k.branch != branch || k.commit != commit {
+        bail!(
+            "bake now makes {branch} at {commit}, and the order was checked for {} at {}: the plan, the wip or the plan's base changed after the order was checked; not pushed",
+            k.branch,
+            k.commit
+        );
+    }
     // what the push expects origin to hold, and what it pushes
-    let (lease, source): (String, String) = match kept {
-        Some(k) => {
-            if k.branch != branch || k.commit != commit {
-                bail!(
-                    "bake now makes {branch} at {commit}, and the order was checked for {} at {}: the plan, the wip or the plan's base changed after the order was checked; not pushed",
-                    k.branch,
-                    k.commit
-                );
-            }
-            (k.was.clone().unwrap_or_default(), k.commit.clone())
-        }
-        None => {
-            let there = run(
-                &t.clone,
-                "git",
-                &["ls-remote", "origin", &format!("refs/heads/{branch}")],
-            )?;
-            (
-                there.split_whitespace().next().unwrap_or("").to_string(),
-                format!("refs/heads/{branch}"),
-            )
-        }
-    };
+    let (lease, source) = (k.was.as_deref().unwrap_or(""), &k.commit);
+    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+        .with_context(|| format!("read plan {}", t.plan.display()))?;
+    let push = cake_core::trunk::push_args(
+        "signed-serve",
+        &cake_core::trunk::Push {
+            remote: "origin",
+            branch,
+            lease: &lease,
+            source: &source,
+        },
+        // the trunk as GitHub names it now (through gh, as the serve below): unread, not pushed
+        &cake_core::trunk::trunks(
+            &t.clone,
+            "origin",
+            cut.trunk(),
+            default,
+        )?,
+    )?;
     run(
         &t.clone,
         "git",
-        &[
-            "push",
-            &format!("--force-with-lease={branch}:{lease}"),
-            "origin",
-            &format!("{source}:refs/heads/{branch}"),
-        ],
+        &push.iter().map(String::as_str).collect::<Vec<_>>(),
     )?;
     *pushed = true;
     // 2. serve exactly the plan that was checked
     let mut send = serve;
-    send.extend(["--expect-plan", expect].map(String::from));
+    send.extend(["--expect-plan", &k.requests_sha256].map(String::from));
     let out: Value = serde_json::from_str(&run(&t.clone, cake, &args(&send))?)?;
     let mut prs: Vec<String> = out["served"]
         .as_array()
@@ -914,6 +1252,7 @@ mod tests {
             commit: commit.into(),
             was: was.map(String::from),
             requests_sha256: "b".repeat(64),
+            effects: vec![],
         }
     }
 
@@ -926,7 +1265,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "cake plan order v1\n{}\npr/1 cake/pr/1 none c1 {b}\npr/2 cake/pr/2 c0 c2 {b}\n",
+                "cake plan order v2\n{}\npr/1 cake/pr/1 none c1 {b}\npr/2 cake/pr/2 c0 c2 {b}\n",
                 sha(),
                 b = "b".repeat(64)
             )
@@ -966,6 +1305,65 @@ mod tests {
         let mut other = branch("pr/2", None, "c2");
         other.requests_sha256 = "c".repeat(64);
         assert_ne!(a, h(&[branch("pr/1", None, "c1"), other]));
+    }
+
+    #[test]
+    fn every_person_label_flip_and_field_is_shown_and_an_unknown_request_is_no_order() {
+        let req = |method: &str, path: &str, body: Value| serde_json::json!({"method": method, "path": path, "body": body});
+        let flip = |m: &str| serde_json::json!({"query": format!("mutation($id: ID!) {{ {m}(input"), "variables": {"id": "x"}});
+        let shown = effects(
+            "o/r",
+            &serde_json::json!([
+                req("POST", "/repos/o/r/pulls", serde_json::json!({"title": "T", "head": "h", "base": "main", "body": "b", "draft": true})),
+                req("PATCH", "/repos/o/r/pulls/7", serde_json::json!({"title": "U", "base": "dev", "body": "c"})),
+                req("POST", "/graphql", flip("convertPullRequestToDraft")),
+                req("POST", "/graphql", flip("markPullRequestReadyForReview")),
+                req("POST", "/repos/o/r/pulls/{pr:pr/1}/requested_reviewers", serde_json::json!({"reviewers": ["ann", "bo"]})),
+                req("DELETE", "/repos/o/r/pulls/7/requested_reviewers", serde_json::json!({"reviewers": ["cy"]})),
+                req("POST", "/repos/o/r/issues/7/assignees", serde_json::json!({"assignees": ["ann"]})),
+                req("DELETE", "/repos/o/r/issues/7/assignees", serde_json::json!({"assignees": ["bo"]})),
+                req("PUT", "/repos/o/r/issues/7/labels", serde_json::json!({"labels": ["l1", "l2"]})),
+                req("DELETE", "/repos/o/r/issues/7/labels", Value::Null),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            shown,
+            [
+                "opens a new pull request as a draft, base \"main\", title \"T\"",
+                "#7: base becomes \"dev\", body text changes, title becomes \"U\"",
+                "makes its pull request a draft",
+                "makes its pull request ready for review",
+                "the new pull request: asks for review: ann, bo",
+                "#7: removes review requests: cy",
+                "#7: assigns: ann",
+                "#7: unassigns: bo",
+                "#7: labels become exactly: l1, l2",
+                "#7: removes every label",
+            ]
+        );
+        assert_eq!(
+            effects("o/r", &serde_json::json!([])).unwrap(),
+            ["changes nothing on its pull request"]
+        );
+        for r in [
+            req("PUT", "/repos/o/r/pulls/7/merge", Value::Null),
+            req("PATCH", "/repos/o/r/pulls/7", serde_json::json!({"state": "closed"})),
+            req("POST", "/graphql", flip("addComment")),
+            req("POST", "/repos/x/y/pulls/7/requested_reviewers", serde_json::json!({"reviewers": ["ann"]})),
+            req("POST", "/repos/o/r/pulls/7/requested_reviewers", serde_json::json!({"reviewers": ["ann"], "team_reviewers": ["t"]})),
+        ] {
+            let e = effects("o/r", &serde_json::json!([r])).unwrap_err().to_string();
+            assert!(e.contains("no effect line"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_one_slice_order_hash_covers_the_commit_and_what_origin_holds() {
+        let a = slice_order_hash(&branch("pr/1", None, "c1"));
+        assert!(is_sha256(&a), "{a}");
+        assert_ne!(a, slice_order_hash(&branch("pr/1", None, "c2")));
+        assert_ne!(a, slice_order_hash(&branch("pr/1", Some("c0"), "c1")));
     }
 
     #[test]

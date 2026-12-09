@@ -504,6 +504,32 @@ fn a_cake_that_is_not_iced_says_so_in_json_and_exits_nonzero() {
     assert!(!v["crumbs"].as_array().unwrap().is_empty());
 }
 
+/// When the wip moves past its plan, `crumbs --propose` says which draft slices would claim the new
+/// hunks: text only, which ices once someone adds it.
+#[test]
+fn crumbs_propose_prints_draft_slices_and_leaves_the_plan_alone() {
+    let d = repo();
+    let p = d.path();
+    let tagged = intent("i1", "shared.txt", "Shared changes")
+        .replace(r#""kind":"intent""#, r#""kind":"intent","tags":["slice:pr/2"]"#);
+    std::fs::write(p.join(".qual"), tagged + "\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "records"]);
+    let before = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt']\n[fridge]\ntake=['new.txt']\nnever=['.qual']\n";
+    std::fs::write(p.join("plan.toml"), before).unwrap();
+    let (ok, v) = cake_json(p, &["crumbs", "--propose"]);
+    assert!(ok, "{v}");
+    assert_eq!(v["slices"], serde_json::json!(["pr/2"]));
+    assert_eq!(v["left"], serde_json::json!([]));
+    assert_eq!(std::fs::read_to_string(p.join("plan.toml")).unwrap(), before);
+    assert!(!p.join("cake.lock").exists());
+    let text = format!("{before}{}", v["plan"].as_str().unwrap());
+    assert_eq!(cut(&text).slices[1].draft, Some(true));
+    std::fs::write(p.join("plan.toml"), text).unwrap();
+    let (ok, v) = cake_json(p, &["ice"]);
+    assert!(ok, "{v}");
+}
+
 #[test]
 fn plan_drafts_a_plan_that_is_iced_as_written() {
     use cake_core::{lock::ice, plan::draft};
@@ -799,6 +825,57 @@ fn expect_plan_refuses_unless_the_requests_are_the_approved_ones() {
     let o = run(&["--expect-plan", &sha]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("the plan changed since it was approved"));
+}
+
+/// `--expect-plan "$SHA"` with SHA unset is `--expect-plan ""`, and unquoted it is a bare
+/// `--expect-plan`: neither may read as "no gate", and a bare `--only` may not read as "every slice".
+#[test]
+fn a_gate_flag_given_without_a_value_refuses_instead_of_opening_the_gate() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    let run = |verb: &[&str], extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .args(verb)
+            .args(["--wip", "wip", "--plan", "plan.toml", "--json"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let serve = ["serve", "pr", "--github-repo", "o/r", "--dry-run"];
+    assert!(run(&serve, &[]).status.success(), "the plan serves");
+    for extra in [
+        &["--expect-plan", ""][..],
+        &["--expect-plan"][..],
+        &["--only", "pr/1", "--expect-plan"][..],
+        &["--only"][..],
+    ] {
+        let o = run(&serve, extra);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{extra:?} was served: {}", String::from_utf8_lossy(&o.stdout));
+        assert!(err.contains("is given without a value"), "{extra:?}: {err}");
+    }
+    // bake --only with no slice named must not bake (and with --apply, re-point) every branch
+    let o = run(&["bake"], &["--only"]);
+    assert!(!o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--only is given without a value"));
+    // an empty gate command is not "no gate" on bake or fix, and fix --only needs its slice
+    for (verb, extra) in [
+        ("bake", &["--gate-cmd", ""][..]),
+        ("bake", &["--gate-cmd"][..]),
+        ("fix", &["--gate-cmd", ""][..]),
+        ("fix", &["--gate-cmd"][..]),
+        ("fix", &["--only"][..]),
+    ] {
+        let o = run(&[verb], extra);
+        assert!(!o.status.success(), "{verb} {extra:?}: {}", String::from_utf8_lossy(&o.stdout));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("is given without a value"),
+            "{verb} {extra:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
 }
 
 #[test]
@@ -1216,7 +1293,9 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
     // (outcome, prose) is not enough: it is held
     let q = [
         intent("int2", "new.txt", "Add the new file"),
-        r#"{"metabox":"1","type":"annotation","subject":"shared.txt:2","issuer":"seat:t","created_at":"2026-12-02T00:00:01Z","id":"pass9","body":{"kind":"pass","summary":"S2 checked","ref":"git:abc"}}"#.to_string(),
+        r#"{"metabox":"1","type":"annotation","subject":"shared.txt:2","issuer":"seat:t","created_at":"2026-12-02T00:00:01Z","id":"pass9","body":{"kind":"pass","summary":"S2 checked","ref":"git:abc","tags":["slice:pr/2"]}}"#.to_string(),
+        // on pr/2's file but not tagged for it: an old claim, not this slice's
+        r#"{"metabox":"1","type":"annotation","subject":"shared.txt","issuer":"seat:t","created_at":"2026-12-02T00:00:02Z","id":"old7","body":{"kind":"concern","summary":"an unrelated old worry"}}"#.to_string(),
     ]
     .join("\n");
     std::fs::write(p.join(".qual"), q + "\n").unwrap();
@@ -1274,12 +1353,11 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
         .iter()
         .find(|b| b["slice"] == "pr/2")
         .expect("pr/2's fields");
-    // the intent is the title and the why; the claim carries its record; the inputs are hashed
+    // the intent is the title; the body is the slice's tagged claims alone, with no title again,
+    // record id, ref, hash or stack counter
     assert_eq!(two["title"], "Add the new file");
     let body = two["body"].as_str().unwrap();
-    assert!(body.starts_with("## Why\n\nAdd the new file\n"), "{body}");
-    assert!(body.contains("- **pass**: S2 checked · `shared.txt:2` · record `pass9` · git:abc"), "{body}");
-    assert!(body.contains("cake-pr/1 inputs sha256:"), "{body}");
+    assert_eq!(body, "- Pass: S2 checked\n");
     assert!(!body.contains("First thing") && !body.contains("Because."), "{body}");
 }
 
@@ -1578,6 +1656,12 @@ fn show_foryou_and_show_fridge_print_just_those() {
     assert!(list[0]["line"].as_str().unwrap().contains("10 days"));
     let (_, _, v) = cake_at(d.path(), &["show", "--fridge"], 1_792_800_000 + 100 * DAY);
     assert_eq!(v["fridge"]["why"], "waiting on review");
+    // no record says why an entry is held, and `show --fridge` says so for each
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), v["take"].as_array().unwrap().len());
+    for e in entries {
+        assert_eq!(e["problems"][0], "no record says why it is held", "{e}");
+    }
     assert_eq!(
         v["fridge"]["review"]["still_want"], true,
         "filled 2026-08-01, now ~2027: more than 90 days"
@@ -2112,6 +2196,7 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
     let o = cake(&["status", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["slices"][0]["state"], "none");
+    assert_eq!(v["phases"][0]["phase"]["state"], "no-pr");
     // every call was a GET of a pulls list for the slice's own head branch
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(
@@ -2364,7 +2449,8 @@ fn cake_ice_and_show_print_the_pressure() {
     let (ok, out, err) = cake(&["ice", "--check"]);
     assert!(!ok && err.contains("wip moved"), "{err}");
     assert!(out.contains("  grew retry in s1: +1 changed line"), "{out}");
-    // s1's PR body: each selector, and what changed since the lock (the last serve)
+    // the PR bodies are for people: the selectors and the pressure feed the inputs hash
+    // (crates/cake-core/tests/pressure.rs), not the text
     let (ok, out, err) = cake(&["serve", "pr", "--github-repo", "o/r", "--dry-run", "--json"]);
     assert!(ok, "{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -2374,24 +2460,12 @@ fn cake_ice_and_show_print_the_pressure() {
         .iter()
         .filter_map(|r| r["body"]["body"].as_str())
         .collect();
-    let s1 = bodies
-        .iter()
-        .find(|b| b.contains("### `retry`"))
-        .unwrap_or_else(|| panic!("{bodies:?}"));
-    for want in [
-        "## Selectors\n\n### `retry`\n\nRecord `abababababab` · side both · 3 changed lines in 2 spans: `src/lib.rs:-5-7` `src/lib.rs:+5-8`\n",
-        "### `later`\n\nRecord `abababababab` · side both · empty (red: no changed line inside its 0 spans yet)\n",
-        "## Since the last serve\n\n- **grew** `retry`: +1 changed line `src/lib.rs:+6`, in span `src/lib.rs:+5-8`\n",
-    ] {
-        assert!(s1.contains(want), "{want:?} not in:\n{s1}");
+    assert!(!bodies.is_empty(), "{v}");
+    for b in &bodies {
+        for no in ["##", "Record `", "abababababab", "sha256", "<!--"] {
+            assert!(!b.contains(no), "{no:?} in:\n{b}");
+        }
     }
-    // s2 only takes: no section of its own
-    assert!(
-        bodies
-            .iter()
-            .any(|b| b.contains("## Selectors\n\n- `src/**`\n") && !b.contains("Since the last serve")),
-        "{bodies:?}"
-    );
     let (ok, out, err) = cake(&["ice", "--json"]);
     assert!(ok, "{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();

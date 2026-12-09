@@ -4,20 +4,22 @@
 //!
 //! Qualifier records are the `.qual` files (JSONL, one record a line) that `qualifier record` writes
 //! next to the code. They ride on the wip and are never served as files (they are in the fridge's
-//! `never`), so they are read from the wip's tree. A slice's records are the open annotations whose
-//! subject is a file the slice changes. Among them:
+//! `never`), so they are read from the wip's tree. A slice's records are the open annotations
+//! tagged `slice:<id>` ([`for_slice`]). Among them:
 //! - `intent`: why the slice exists. Its summary is the PR title, its detail the body's why. A
 //!   slice with no intent record is not rendered: it is held, and serve names it.
-//!   An intent tagged `slice:<id>` is that slice's only; an untagged one is every slice's that
-//!   changes its file. Several intents: the earliest is the title, all are the why.
-//! - every other kind (`pass`, `fail`, `concern`, `blocker`, …): a claim, listed with its record id
-//!   and `ref`, so each one can be checked against the record that makes it.
+//!   With no intent tagged for the slice, an untagged one on a file it changes is its intent.
+//!   Several intents: the earliest is the title, all are the why.
+//! - every other kind (`pass`, `fail`, `concern`, `blocker`, …): a claim, one line under the why.
 //!
 //! Records superseded by a later one (`supersedes`) are gone; a `resolve` closes the one it
 //! supersedes and is not itself a claim.
 //!
-//! The body carries `cake-pr/<version> inputs sha256:<hash>`: the hash of every input the
-//! rendering read, so a changed record or selector renders anew and a stale body shows.
+//! The body is for a person reading it in a minute (Bobby, 2026-12-02: "readable in a minute
+//! tops", "nothing in the description or title that isn't for human"): the why first, then the
+//! claims, at most [`WORDS`] words, with no headers, no title repeated, no stack counter, no file
+//! table or test list (GitHub shows those), and no hashes, record ids or hidden comments. The hash
+//! of every input the rendering read is [`Fields::inputs`], kept out of the text.
 
 use std::path::Path;
 
@@ -28,7 +30,7 @@ use crate::derive::{Facts, Place};
 use crate::tree::git;
 
 /// Bump when the rendering changes, so every body renders anew.
-pub const RENDERER: &str = "cake-pr/1";
+pub const RENDERER: &str = "cake-pr/2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Record {
@@ -219,34 +221,38 @@ pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
     Ok(out)
 }
 
-/// The records about the files `slice` changes (and the intents about the slice itself): its
-/// intents, then its claims.
+/// The records of `slice`: its intents, then its claims.
+///
+/// A claim is the slice's only when it is tagged `slice:<id>`, whatever file it is about: a record
+/// on a file the slice happens to change is about that file's history, not this slice (on a big
+/// file that is dozens of old, unrelated claims). The intents are the ones tagged `slice:<id>`;
+/// when none is, the untagged intents on the files the slice changes.
 pub fn for_slice<'a>(
     slice: &str,
     files: &[String],
     records: &'a [Record],
 ) -> (Vec<&'a Record>, Vec<&'a Record>) {
     let tag = format!("slice:{slice}");
-    let mine: Vec<&Record> = records
+    let tagged = |r: &Record| r.tags.contains(&tag);
+    let mut intents: Vec<&Record> = records
         .iter()
-        .filter(|r| {
-            if r.file.is_empty() {
-                r.kind == "intent" && r.tags.contains(&tag)
-            } else {
-                files.contains(&r.file)
-            }
-        })
+        .filter(|r| r.kind == "intent" && tagged(r))
         .collect();
-    let intents: Vec<&Record> = mine
+    if intents.is_empty() {
+        intents = records
+            .iter()
+            .filter(|r| {
+                r.kind == "intent"
+                    && !r.file.is_empty()
+                    && files.contains(&r.file)
+                    && !r.tags.iter().any(|t| t.starts_with("slice:"))
+            })
+            .collect();
+    }
+    let claims = records
         .iter()
-        .copied()
-        .filter(|r| r.kind == "intent")
-        .filter(|r| {
-            let tagged: Vec<&String> = r.tags.iter().filter(|t| t.starts_with("slice:")).collect();
-            tagged.is_empty() || tagged.contains(&&tag)
-        })
+        .filter(|r| r.kind != "intent" && tagged(r))
         .collect();
-    let claims = mine.into_iter().filter(|r| r.kind != "intent").collect();
     (intents, claims)
 }
 
@@ -256,54 +262,169 @@ pub struct Fields {
     pub title: String,
     pub body: String,
     pub labels: Vec<String>,
-    /// sha256 of every input read
+    /// sha256 of every input read; never in the title or body
     pub inputs: String,
 }
 
-/// Claim kinds that put a label on the PR while open.
+/// Claim kinds that put a label on the PR while open, and come first in the body, in this order:
+/// what stops the merge first.
 const LABELLED: [&str; 3] = ["blocker", "fail", "concern"];
 
-fn short(id: &str) -> &str {
-    &id[..id.len().min(12)]
-}
+/// The most words a body has: readable in a minute.
+pub const WORDS: usize = 150;
 
-/// The named selectors a slice `selects`, as its PR shows them: each selector's file with its
-/// resolution (the lock's record), and the slice's pressure rows ([`crate::pressure`]).
+/// The named selectors a slice `selects`: each selector's file with its resolution (the lock's
+/// record), and the slice's pressure rows ([`crate::pressure`]). They feed [`Fields::inputs`], so a
+/// changed selector or a new pressure row renders anew; the body does not print them.
 #[derive(Debug, Clone, Default)]
 pub struct Selected {
     pub selectors: Vec<(crate::selector::Selector, crate::selector::Record)>,
     pub pressure: Vec<crate::pressure::Row>,
 }
 
-/// What it contains: one named selector's name, record, side, the spans it resolved to and its
-/// queries.
-fn selector_section(s: &crate::selector::Selector, r: &crate::selector::Record) -> String {
-    let mut out = format!(
-        "### `{}`\n\nRecord `{}` · side {} · {}",
-        s.name,
-        short(&s.record),
-        s.side.name(),
-        r.summary()
-    );
-    if !r.spans.is_empty() {
-        let spans: Vec<String> = r.spans.iter().map(|x| format!("`{x}`")).collect();
-        out += &format!(": {}", spans.join(" "));
-    }
-    out += "\n\n";
-    for x in &s.finds {
-        out += &format!("{}, {}", x.engine, x.lang.name());
-        if !x.paths.is_empty() {
-            let paths: Vec<String> = x.paths.iter().map(|p| format!("`{p}`")).collect();
-            out += &format!(", paths {}", paths.join(" "));
+fn words(s: &str) -> usize {
+    s.split_whitespace().count()
+}
+
+/// `text`'s sentences, each with its end mark: split after `.`, `?` or `!` followed by space.
+fn sentences(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut chars = text.split_whitespace().peekable();
+    while let Some(w) = chars.next() {
+        if !cur.is_empty() {
+            cur.push(' ');
         }
-        out += &format!(":\n\n```\n{}\n```\n\n", x.query.trim_end());
+        cur += w;
+        if w.ends_with(['.', '?', '!']) || chars.peek().is_none() {
+            out.push(std::mem::take(&mut cur));
+        }
     }
     out
 }
 
+/// The first `n` words of `s`, with an ellipsis when it is cut.
+fn first_words(s: &str, n: usize) -> String {
+    let w: Vec<&str> = s.split_whitespace().collect();
+    if w.len() <= n {
+        return w.join(" ");
+    }
+    format!("{}…", w[..n].join(" "))
+}
+
+/// A record's `ref` when a person can follow it: a web link (or the markdown links a cycle map
+/// gives); `git:<sha>` and local paths are not for people.
+fn link(r: &str) -> Option<&str> {
+    let r = r.trim();
+    (r.starts_with("https://") || r.starts_with("http://") || r.contains("](http")).then_some(r)
+}
+
+/// `concern` -> `Concern`.
+fn kind_word(k: &str) -> String {
+    let mut c = k.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// The body: the why (the intents' details, the first one's summary being the title), then one
+/// line per claim, within [`WORDS`].
+fn body(intents: &[&Record], claims: &[&Record]) -> String {
+    // the why's paragraphs: the first intent's detail; a later intent's summary and detail
+    let mut why: Vec<String> = vec![];
+    for (i, r) in intents.iter().enumerate() {
+        let mut p = if i == 0 {
+            String::new()
+        } else {
+            r.summary.clone()
+        };
+        if !r.detail.is_empty() {
+            if !p.is_empty() {
+                p += " ";
+            }
+            p += &r.detail;
+        }
+        why.extend(p.split("\n\n").map(str::trim).filter(|x| !x.is_empty()).map(str::to_string));
+        if let Some(l) = link(&r.r#ref) {
+            why.push(l.to_string());
+        }
+    }
+    let mut ranked: Vec<&Record> = claims.to_vec();
+    ranked.sort_by_key(|r| {
+        LABELLED
+            .iter()
+            .position(|k| *k == r.kind)
+            .unwrap_or(LABELLED.len())
+    });
+    let lines: Vec<String> = ranked
+        .iter()
+        .map(|r| match link(&r.r#ref) {
+            Some(l) => format!("- {}: {} ({l})", kind_word(&r.kind), r.summary),
+            None => format!("- {}: {}", kind_word(&r.kind), r.summary),
+        })
+        .collect();
+    // the why keeps at least half the words when there are claims to make room for
+    let claim_words: usize = lines.iter().map(|l| words(l)).sum();
+    let why_budget = WORDS - claim_words.min(WORDS / 2);
+    let mut used = 0;
+    let mut kept: Vec<String> = vec![];
+    'why: for p in &why {
+        let mut para = String::new();
+        for s in sentences(p) {
+            let n = words(&s);
+            if used + n > why_budget {
+                if used == 0 {
+                    // one sentence longer than the budget: its first words
+                    para = first_words(&s, why_budget);
+                    used = why_budget;
+                }
+                if !para.is_empty() {
+                    kept.push(para);
+                }
+                break 'why;
+            }
+            if !para.is_empty() {
+                para.push(' ');
+            }
+            para += &s;
+            used += n;
+        }
+        if !para.is_empty() {
+            kept.push(para);
+        }
+    }
+    let mut b = kept.join("\n\n");
+    let mut shown = vec![];
+    for (i, l) in lines.iter().enumerate() {
+        let left = lines.len() - i - 1;
+        // room for this line, and for the "more" line when others would be left out
+        let more = if left > 0 { 6 } else { 0 };
+        let n = words(l);
+        if used + n + more > WORDS {
+            break;
+        }
+        shown.push(l.clone());
+        used += n;
+    }
+    let hidden = lines.len() - shown.len();
+    if hidden > 0 {
+        shown.push(format!(
+            "- {hidden} more {} on this slice.",
+            if hidden == 1 { "claim" } else { "claims" }
+        ));
+    }
+    if !shown.is_empty() {
+        if !b.is_empty() {
+            b += "\n\n";
+        }
+        b += &shown.join("\n");
+    }
+    b + "\n"
+}
+
 /// The PR fields of `slice`, or `None` when it has no intent record (it is held).
 /// `take` is the slice's selectors, `sel` its named selectors, `f` what they resolve to (its files
-/// and added tests).
+/// and added tests); with the place, they are hashed into [`Fields::inputs`], not printed.
 pub fn render(
     slice: &str,
     take: &[String],
@@ -330,8 +451,8 @@ pub fn render(
         "intents": intents,
         "claims": claims,
     });
-    // a slice that selects also renders from its selector files, their resolutions (the lock's
-    // entries) and its pressure; one that only takes hashes as before
+    // a slice that selects also hashes its selector files, their resolutions (the lock's entries)
+    // and its pressure; one that only takes hashes as before
     if !sel.selectors.is_empty() {
         inputs["selectors"] = serde_json::json!(
             sel.selectors
@@ -347,69 +468,6 @@ pub fn render(
         inputs["since"] = serde_json::json!(since);
     }
     let inputs = crate::pins::sha256(&inputs.to_string());
-    let mut b = String::from("## Why\n\n");
-    for r in &intents {
-        b += &format!("{}\n\n", r.summary);
-        if !r.detail.is_empty() {
-            b += &format!("{}\n\n", r.detail);
-        }
-        b += &format!(
-            "<sub>intent `{}` on `{}`{}</sub>\n\n",
-            short(&r.id),
-            r.subject,
-            if r.r#ref.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", r.r#ref)
-            }
-        );
-    }
-    b += "## Claims\n\n";
-    if claims.is_empty() {
-        b += "No qualifier records on this slice's files beyond its intent.\n";
-    } else {
-        for r in &claims {
-            b += &format!(
-                "- **{}**: {} · `{}` · record `{}`",
-                r.kind,
-                r.summary,
-                r.subject,
-                short(&r.id)
-            );
-            if !r.r#ref.is_empty() {
-                b += &format!(" · {}", r.r#ref);
-            }
-            b += "\n";
-        }
-    }
-    b += "\n## Selectors\n\n";
-    if sel.selectors.is_empty() {
-        for t in take {
-            b += &format!("- `{t}`\n");
-        }
-    } else {
-        for (s, r) in &sel.selectors {
-            b += &selector_section(s, r);
-        }
-        if !take.is_empty() {
-            b += "### take\n\n";
-            for t in take {
-                b += &format!("- `{t}`\n");
-            }
-            b += "\n";
-        }
-        b += "## Since the last serve\n\n";
-        if since.is_empty() {
-            b += "Nothing grew, shrank, vanished or overlapped since the last iced lock.\n";
-        }
-        for r in &since {
-            b += &format!("{}\n", r.markdown());
-        }
-    }
-    b += &crate::derive::sections(f, place);
-    b += &format!(
-        "\n<!-- {RENDERER} inputs sha256:{inputs}: rendered by cake serve pr from this slice's qualifier records and selectors; change those, not this text -->\n"
-    );
     let mut labels = vec!["cake".to_string()];
     for k in LABELLED {
         if claims.iter().any(|r| r.kind == k) {
@@ -418,7 +476,7 @@ pub fn render(
     }
     Some(Fields {
         title: first.summary.clone(),
-        body: b,
+        body: body(&intents, &claims),
         labels,
         inputs,
     })
@@ -505,8 +563,23 @@ mod tests {
         assert!(render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).is_none());
     }
 
+    /// What a body never carries: the title again, headers, hidden comments, hashes, record ids,
+    /// `git:` refs, a stack counter, a file table or a test list.
+    fn for_people(f: &Fields) {
+        let b = &f.body;
+        for no in ["##", "<!--", "sha256", "git:", " of 2", "1/2", "| File", "it_works", "slice:"] {
+            assert!(!b.contains(no), "{no:?} in:\n{b}");
+        }
+        assert!(
+            !b.lines().any(|l| l.trim_start_matches(['#', '>', '*', ' ']).starts_with(&f.title)),
+            "a line repeats the title in:\n{b}"
+        );
+        assert!(!b.contains(&f.inputs), "the inputs hash is in:\n{b}");
+        assert!(words(b) <= WORDS, "{} words:\n{b}", words(b));
+    }
+
     #[test]
-    fn the_intent_is_the_title_and_why_and_claims_carry_their_record() {
+    fn the_intent_is_the_title_and_its_detail_the_why_then_the_slices_claims() {
         let rs = parse(
             &[
                 line(
@@ -514,33 +587,114 @@ mod tests {
                     "a.rs:1",
                     "intent",
                     "Parse faster",
-                    r#","detail":"Bobby asked.""#,
+                    r#","detail":"Bobby asked.","tags":["slice:s"]"#,
                 ),
-                line("pass22", "a.rs", "pass", "bench 2x", r#","ref":"git:abc""#),
-                line("con333", "a.rs", "concern", "no fuzzing", ""),
+                line(
+                    "pass22",
+                    "a.rs",
+                    "pass",
+                    "bench 2x",
+                    r#","ref":"git:abc","tags":["slice:s"]"#,
+                ),
+                line(
+                    "con333",
+                    "a.rs",
+                    "concern",
+                    "no fuzzing",
+                    r#","ref":"https://x/1","tags":["slice:s"]"#,
+                ),
                 line("other4444", "b.rs", "intent", "Not mine", ""),
             ]
             .join("\n"),
         );
         let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).unwrap();
         assert_eq!(f.title, "Parse faster");
-        assert!(
-            f.body.starts_with("## Why\n\nParse faster\n\nBobby asked."),
-            "{}",
-            f.body
+        // the why first, then the claims, what stops the merge first; a web ref is a link
+        assert_eq!(
+            f.body,
+            "Bobby asked.\n\n- Concern: no fuzzing (https://x/1)\n- Pass: bench 2x\n"
         );
-        assert!(
-            f.body
-                .contains("- **pass**: bench 2x · `a.rs` · record `pass22` · git:abc")
-        );
-        assert!(f.body.contains("- **concern**: no fuzzing"));
-        assert!(!f.body.contains("Not mine"));
-        assert!(f.body.contains("- `a.rs`"));
-        assert!(
-            f.body
-                .contains(&format!("{RENDERER} inputs sha256:{}", f.inputs))
-        );
+        for_people(&f);
+        assert!(!f.body.contains("pass22") && !f.body.contains("con333"));
         assert_eq!(f.labels, ["cake", "qual:concern"]);
+    }
+
+    #[test]
+    fn only_records_tagged_for_the_slice_are_its_claims() {
+        let rs = parse(
+            &[
+                line("int1", "a.rs", "intent", "Do it", r#","detail":"Because.""#),
+                // on a file the slice changes, but about another slice or none: not this body's
+                line("old1", "a.rs", "concern", "an old viewer worry", ""),
+                line("old22", "a.rs", "fail", "queue for slice 7", r#","tags":["slice:7"]"#),
+                line(
+                    "near333",
+                    "a.rs",
+                    "concern",
+                    "a near-miss tag",
+                    r#","tags":["slice:s-old"]"#,
+                ),
+                // tagged for this slice, on a file it does not change: this body's
+                line(
+                    "mine4444",
+                    "elsewhere.rs",
+                    "blocker",
+                    "needs a decision",
+                    r#","tags":["slice:s"]"#,
+                ),
+            ]
+            .join("\n"),
+        );
+        let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).unwrap();
+        assert_eq!(f.body, "Because.\n\n- Blocker: needs a decision\n");
+        assert_eq!(f.labels, ["cake", "qual:blocker"]);
+        for_people(&f);
+    }
+
+    #[test]
+    fn a_tagged_intent_wins_over_untagged_ones_on_the_slices_files() {
+        let rs = parse(
+            &[
+                line("old1", "a.rs", "intent", "An old intent on the file", ""),
+                line("new22", "b.rs", "intent", "This slice", r#","tags":["slice:s"]"#),
+            ]
+            .join("\n"),
+        );
+        let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).unwrap();
+        assert_eq!(f.title, "This slice");
+        assert!(!f.body.contains("old intent"), "{}", f.body);
+    }
+
+    #[test]
+    fn a_long_why_and_many_claims_stay_readable_in_a_minute() {
+        let why = (1..=30)
+            .map(|i| format!("Sentence {i} says why in seven words."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut lines = vec![line(
+            "int1",
+            "a.rs",
+            "intent",
+            "Big",
+            &format!(r#","detail":"{why}","tags":["slice:s"]"#),
+        )];
+        for i in 0..20 {
+            lines.push(line(
+                &format!("c{i:03}"),
+                "a.rs",
+                if i == 19 { "blocker" } else { "pass" },
+                &format!("claim {i} holds for every input we tried"),
+                r#","tags":["slice:s"]"#,
+            ));
+        }
+        let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &parse(&lines.join("\n"))).unwrap();
+        for_people(&f);
+        // the why comes first and ends on a whole sentence
+        assert!(f.body.starts_with("Sentence 1 says why"), "{}", f.body);
+        assert!(f.body.split("\n\n").next().unwrap().ends_with('.'), "{}", f.body);
+        // the blocker is not the one cut, and what was cut is counted
+        assert!(f.body.contains("- Blocker: claim 19"), "{}", f.body);
+        assert!(f.body.contains("more claims on this slice."), "{}", f.body);
     }
 
     #[test]
@@ -579,13 +733,11 @@ mod tests {
         // no file in the slice carries the record: it is about the slice itself
         let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).unwrap();
         assert_eq!(f.title, "Isolated testing");
-        assert!(f.body.starts_with("## Why\n\nIsolated testing\n\nLand the setup.\n\ncycle goal: Isolated testing setup · week: cycle-2026-11-30 · owner: R\n"), "{}", f.body);
-        assert!(
-            f.body
-                .contains("intent `goal:g#s` on `goal:g` · [Hub goal page](https://hub/goal/g)"),
-            "{}",
-            f.body
+        assert_eq!(
+            f.body,
+            "Land the setup.\n\ncycle goal: Isolated testing setup · week: cycle-2026-11-30 · owner: R\n\n[Hub goal page](https://hub/goal/g)\n"
         );
+        for_people(&f);
         assert!(
             !f.body.contains("file://"),
             "local paths stay out of the PR"

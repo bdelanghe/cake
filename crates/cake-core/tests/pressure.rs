@@ -657,7 +657,7 @@ fn body(
 }
 
 #[test]
-fn the_pr_body_lists_each_selector_and_what_changed_since_the_last_serve() {
+fn the_pr_inputs_hash_covers_each_selector_and_what_changed_since_the_last_serve() {
     let d = lib_repo();
     let p = d.path();
     selectors(
@@ -683,26 +683,13 @@ fn the_pr_body_lists_each_selector_and_what_changed_since_the_last_serve() {
         [Signal::Empty, Signal::Grew]
     );
     let out = body(p, &[], &["retry", "later"], &now, changes.clone());
-    // what it contains: each selector's name, record, query and the spans it resolved to
-    for want in [
-        "## Selectors\n\n### `retry`\n\nRecord `0123456789ab` · side both · 4 changed lines in 2 spans: `src/lib.rs:-5-7` `src/lib.rs:+5-9`\n",
-        "tree-sitter, rust:\n\n```\n(function_item name: (identifier) @name (#eq? @name \"retry_budget\")) @item\n```\n",
-        "### `later`\n\nRecord `0123456789ab` · side both · empty (red: no changed line inside its 0 spans yet)\n",
-        // what changed since the last serve: grew, shrank, vanished, overlap (not empty: that is above)
-        "## Since the last serve\n\n- **grew** `retry`: +1 changed line `src/lib.rs:+7`, in span `src/lib.rs:+5-9`\n",
-    ] {
-        assert!(out.body.contains(want), "{want:?} not in:\n{}", out.body);
+    // the selectors and the pressure are inputs, not text: the body is for people
+    for no in ["##", "retry", "Record", "0123456789ab", "tree-sitter", "grew", "sha256"] {
+        assert!(!out.body.contains(no), "{no:?} in:\n{}", out.body);
     }
-    assert!(!out.body.contains("**empty**"), "{}", out.body);
     // the inputs hash covers the pressure: the same slice with nothing changed is another hash
     let calm = body(p, &[], &["retry", "later"], &now, vec![]);
     assert_ne!(calm.inputs, out.inputs);
-    assert!(
-        calm.body
-            .contains("## Since the last serve\n\nNothing grew, shrank, vanished or overlapped since the last iced lock.\n"),
-        "{}",
-        calm.body
-    );
     // ... and the resolution: an edited selector file is another hash
     selectors(p, &[("retry", &sel("retry", "after", "retry_budget"))]);
     let edited = iced(p, &text);
@@ -730,6 +717,5 @@ fn the_pr_body_lists_each_selector_and_what_changed_since_the_last_serve() {
         .to_string(),
     );
     assert_eq!(plain.inputs, before);
-    assert!(plain.body.contains("## Selectors\n\n- `src/**`\n"), "{}", plain.body);
-    assert!(!plain.body.contains("Since the last serve"), "{}", plain.body);
+    assert_eq!(plain.body, out.body, "selectors never change the text");
 }
