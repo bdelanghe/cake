@@ -1,0 +1,22 @@
+[package]
+name = "cake-sign"
+description = "Bobby's presence-proving signature over one cake landing: Touch ID or a passkey, verified here"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Test builds only, never the packaged binary (the nix build uses default features): the root key may
+# come from CAKE_TEST_ROOT_SPKI and `testkey` can sign. With it off the root is the compiled constant.
+test-signers = []
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -241,6 +241,15 @@ fn fakehub_answers_in_the_published_shapes() {
         .handle("GET", "/repos/o/r/pulls?head=o:b&state=open", Value::Null)
         .unwrap();
     assert_eq!(found[0]["number"], 2);
+    // a base in a stack is refused; once the stack has come apart it changes
+    let (st, refused) = f
+        .handle("PATCH", "/repos/o/r/pulls/2", json!({"base": "main"}))
+        .unwrap();
+    assert_eq!(st, 422, "part of a stack: {refused}");
+    let (st, _) = f
+        .handle("POST", "/repos/o/r/stacks/3/unstack", Value::Null)
+        .unwrap();
+    assert_eq!(st, 204);
     let (st, patched) = f
         .handle(
             "PATCH",

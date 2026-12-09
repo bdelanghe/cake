@@ -79,19 +79,14 @@ fn each_slice_is_one_described_commit_stacked_from_main_and_the_wip_is_untouched
         out(p, &["log", "-1", "--format=%B", &b[1].commit]),
         "feat(b): b\n\nCake-Slice: 02-b"
     );
-    // the wip's author and dates
-    assert_eq!(
-        out(
-            p,
-            &[
-                "log",
-                "-1",
-                "--format=%an %ae %ad %cn %ce %cd",
-                &b[1].commit
-            ]
-        ),
-        out(p, &["log", "-1", "--format=%an %ae %ad %cn %ce %cd", "wip"])
-    );
+    // the wip's author and committer, at the base's date
+    let log = |format: &str, c: &str| out(p, &["log", "-1", format, c]);
+    let who = "--format=%an %ae %cn %ce";
+    assert_eq!(log(who, &b[1].commit), log(who, "wip"));
+    let when = "--format=%ad %cd";
+    let base = log("--format=%cd %cd", "main");
+    assert_eq!(log(when, &b[0].commit), base);
+    assert_eq!(log(when, &b[1].commit), base);
     // what each slice adds; the top plus the fridge is the wip
     assert_eq!(
         out(p, &["diff", "--name-only", &b[0].parent, &b[0].commit]),
@@ -130,6 +125,27 @@ fn baking_again_is_the_same_commits_and_a_branch_moves_only_when_its_slice_or_on
         ),
     );
     let states: Vec<&str> = changed.iter().map(|b| b.state()).collect();
+    assert_eq!(states, ["same", "moves"]);
+}
+
+#[test]
+fn a_wip_commit_that_leaves_a_slice_alone_leaves_its_commit_id_alone() {
+    let d = repo();
+    let p = d.path();
+    apply(p, &baked(p, PLAN)).unwrap();
+    // later: the top slice changes, and so does the fridge's file; the bottom slice does not
+    std::fs::write(p.join("b.rs"), "b\nmore\n").unwrap();
+    std::fs::write(p.join("notes.md"), "n\nmore\n").unwrap();
+    out(p, &["add", "-A"]);
+    let o = Command::new("git")
+        .args(["commit", "-q", "--amend", "--no-edit"])
+        .arg("--date=@2000000000 +0000")
+        .current_dir(p)
+        .env("GIT_COMMITTER_DATE", "@2000000000 +0000")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let states: Vec<&str> = baked(p, PLAN).iter().map(|b| b.state()).collect();
     assert_eq!(states, ["same", "moves"]);
 }
 
