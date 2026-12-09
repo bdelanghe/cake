@@ -436,13 +436,17 @@ fn restack_after(
             );
             break;
         };
-        git(&[
-            "push",
-            "-q",
-            &format!("--force-with-lease=refs/heads/{}:{}", p.head, p.head_sha),
-            &remote,
-            &format!("{new}:refs/heads/{}", p.head),
-        ])?;
+        let push = cake_core::trunk::push_args(
+            &format!("restack #{}", p.number),
+            &cake_core::trunk::Push {
+                remote: &remote,
+                branch: &p.head,
+                lease: &p.head_sha,
+                source: &new,
+            },
+            &cake_core::trunk::trunks(repo, &remote, trunk),
+        )?;
+        git(&push.iter().map(String::as_str).collect::<Vec<_>>())?;
         println!(
             "restacked #{} ({}): {} -> {}",
             p.number,

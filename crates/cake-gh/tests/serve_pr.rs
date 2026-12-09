@@ -181,3 +181,22 @@ fn branches_follow_the_plans_naming_rule_and_a_pinned_head_is_kept() {
         "1/15 Agents run from pinned binaries"
     );
 }
+
+/// No pull request is opened from a trunk: a slice whose branch is the plan's trunk, or `main`
+/// under a plan with another trunk, is refused when the plan is read, before any request exists.
+#[test]
+fn a_slice_whose_branch_is_a_trunk_is_refused() {
+    for (meta, head) in [
+        ("base='main'", "main"),
+        ("base='develop'", "develop"),
+        ("base='develop'", "main"),
+        ("base='origin/main'\ntrunk='cake/trunk'", "cake/trunk"),
+    ] {
+        let c = Cut::parse(&format!(
+            "[meta]\n{meta}\n[[slice]]\nid='one'\ntitle='one'\nhead='{head}'\ntake=['a']\n[fridge]\ntake=[]\n"
+        ))
+        .unwrap();
+        let e = plan_pr(&c, "o/r").unwrap_err();
+        assert!(format!("{e}").contains("is a trunk"), "{meta} {head}: {e}");
+    }
+}

@@ -240,3 +240,31 @@ fn a_plan_on_a_trunk_other_than_main_is_watched_on_that_trunk() {
         calls(&w)
     );
 }
+
+/// The trunk guard, end to end: a plan whose trunk carries a slice-branch name, with a slice
+/// whose branch is that trunk, passes the `stack/*` prefix check, and is still not pushed.
+#[test]
+fn a_slice_branch_that_is_the_trunk_is_never_pushed() {
+    let w = world_on("stack/trunk");
+    let before = git(&w.origin, &["rev-parse", "stack/trunk"]);
+    let plan = PLAN
+        .replace("base='main'\ntrunk='main'\n", "base='stack/trunk'\n")
+        .replace("id='one'\n", "id='one'\nhead='stack/trunk'\n");
+    let t = targets_with(&w, "o/r", Some(&plan));
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.work)
+        .env("CAKE_GH", &w.gh)
+        .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
+        .arg(w.root.join("state"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(said.contains("is a trunk"), "{said}");
+    assert_eq!(git(&w.origin, &["rev-parse", "stack/trunk"]), before);
+    assert!(!calls(&w).contains("-X POST"), "{}", calls(&w));
+}
