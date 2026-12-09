@@ -6,6 +6,7 @@ pub mod deps;
 pub mod derive;
 pub mod diff;
 pub mod fix;
+pub mod fridge;
 pub mod lock;
 pub mod pins;
 pub mod plan;

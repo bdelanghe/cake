@@ -1605,6 +1605,12 @@ fn show_foryou_and_show_fridge_print_just_those() {
     assert!(list[0]["line"].as_str().unwrap().contains("10 days"));
     let (_, _, v) = cake_at(d.path(), &["show", "--fridge"], 1_792_800_000 + 100 * DAY);
     assert_eq!(v["fridge"]["why"], "waiting on review");
+    // no record says why an entry is held, and `show --fridge` says so for each
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), v["take"].as_array().unwrap().len());
+    for e in entries {
+        assert_eq!(e["problems"][0], "no record says why it is held", "{e}");
+    }
     assert_eq!(
         v["fridge"]["review"]["still_want"], true,
         "filled 2026-08-01, now ~2027: more than 90 days"
