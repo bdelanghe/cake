@@ -44,6 +44,9 @@ pub const BOBBY: &str = "bobby";
 pub const BOBBY_SPKI: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEv8FkxMEK0d3GWoTGcmz7UdqJmqn9WwoIble5btH/fM1kY9SGphfex9Mw3Idq29QBo4U2kWp0Gho+hEhzgE4nmw==";
 /// The recipient line of the Touch ID input: names what the signature is for in the prompt.
 pub const SE_RECIPIENT: &str = "cake-land";
+/// How a statement's text ends when the merge bypasses the branch's rules, and only then: the
+/// text otherwise ends with the 40 hex digits of the head.
+pub const BYPASS_WORDS: &str = ", bypassing branch rules";
 /// The domain tag of the passkey challenge.
 pub const PASSKEY_TAG: &str = "cake-land-sign.v1";
 /// The sign page accepts an assertion this long after it issued the challenge.
@@ -164,7 +167,7 @@ impl Statement {
             self.pr,
             self.base,
             self.head,
-            if self.bypass { ", bypassing branch rules" } else { "" }
+            if self.bypass { BYPASS_WORDS } else { "" }
         )
     }
 
@@ -476,18 +479,34 @@ pub fn endorsement_input(rp: &Rp, c: &Credential) -> String {
     )
 }
 
+/// The key of `c`, if the root endorsed exactly this credential (id, key, label) for `rp`.
+fn endorsed(root: &str, rp: &Rp, c: &Credential) -> Option<VerifyingKey> {
+    verify_spki(root, endorsement_input(rp, c).as_bytes(), &c.endorsement).ok()?;
+    B64U.decode(&c.cose).ok().and_then(|b| cose_p256(&b).ok())
+}
+
+/// The credentials among `creds` that the root endorsed for `rp`, each as registered, in file
+/// order, the same id and key once.
+pub fn endorsed_credentials(root: &str, rp: &Rp, creds: &[Credential]) -> Vec<Credential> {
+    let mut out: Vec<Credential> = Vec::new();
+    for c in creds {
+        if endorsed(root, rp, c).is_some() && !out.iter().any(|o| o.id == c.id && o.cose == c.cose) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
 /// Keep the credentials the root endorsed for `rp`; drop the rest silently (a file anyone can
-/// write grants nothing).
+/// write grants nothing). This is chitin's registration alone: which of them may approve a
+/// landing is [`granted`].
 pub fn passkeys(root: &str, rp: &Rp, creds: &[Credential]) -> Passkeys {
     let mut keys: Vec<(String, VerifyingKey)> = Vec::new();
     for c in creds.iter().take(16) {
         if keys.iter().any(|(id, _)| *id == c.id) {
             continue;
         }
-        if verify_spki(root, endorsement_input(rp, c).as_bytes(), &c.endorsement).is_err() {
-            continue;
-        }
-        if let Some(k) = B64U.decode(&c.cose).ok().and_then(|b| cose_p256(&b).ok()) {
+        if let Some(k) = endorsed(root, rp, c) {
             keys.push((c.id.clone(), k));
         }
     }
@@ -503,12 +522,31 @@ pub fn passkeys(root: &str, rp: &Rp, creds: &[Credential]) -> Passkeys {
 /// The recipient line of the Touch ID input for a grant: not [`SE_RECIPIENT`], so a signature
 /// that lands a pull request is never one that grants, nor the other way round.
 pub const GRANT_RECIPIENT: &str = "cake-land-passkeys";
-/// A grant with a serial below this counts for nothing. Raising it and releasing cake is the
-/// revocation that nothing on disk undoes: every grant signed before stops counting, whatever
-/// file is put back. Bobby then signs a new grant, which takes the next serial.
-pub const GRANT_FLOOR: u64 = 1;
+/// A grant issued before this moment (unix seconds; 2026-12-09 00:00:00 UTC) counts for nothing.
+/// Raising it to the present and releasing cake is the revocation that nothing on disk undoes:
+/// the issue time is in the text Bobby signed, and a grant dated later than the clock is refused,
+/// so every grant that counted before the raise is below it, whatever file is kept, deleted or
+/// put back. Bobby then signs a new grant.
+pub const GRANT_NOT_BEFORE: u64 = 1_796_774_400;
 /// A grant lasts at most this long from its issue, whatever it says: 90 days.
 pub const GRANT_MAX_LIFE: u64 = 90 * 24 * 60 * 60;
+/// A grant's text is at most this long. The Touch ID signer shows a message whole only up to
+/// 300 characters (chitin-se shows the first 200 and the last 100 of a longer one and hides the
+/// middle), and what Bobby signs here he must be able to read from start to end.
+pub const GRANT_TEXT_MAX: usize = 300;
+/// The label of a passkey as the prompt shows it is at most this long.
+const LABEL_SHOWN: usize = 24;
+
+/// The floor a grant's issue time is held to. Always [`GRANT_NOT_BEFORE`] in a packaged build; a
+/// build with the `test-signers` feature (tests only) takes `CAKE_TEST_GRANT_NOT_BEFORE` instead
+/// when it is set.
+pub fn grant_not_before() -> u64 {
+    #[cfg(feature = "test-signers")]
+    if let Some(t) = std::env::var("CAKE_TEST_GRANT_NOT_BEFORE").ok().and_then(|v| v.parse().ok()) {
+        return t;
+    }
+    GRANT_NOT_BEFORE
+}
 
 /// One passkey a grant names: the credential exactly as chitin registered it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,25 +561,28 @@ pub struct Granted {
 /// when and until when. A passkey chitin registered (for approving queued messages) approves no
 /// landing until a grant names it: registering never said "may merge".
 ///
-/// The file is the user's and anyone can write it; it counts only by its signature. Putting an
-/// older grant back works until that grant expires or [`GRANT_FLOOR`] passes its serial, and no
-/// longer.
+/// The file is the user's and anyone can write it; it counts only by its signature. An older
+/// grant Bobby signed, put back in its place, counts again until it expires or
+/// [`GRANT_NOT_BEFORE`] passes its issue time, and no longer: signing a newer grant does not by
+/// itself end an older one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Grant {
-    pub serial: u64,
     /// unix seconds
     pub issued: u64,
     pub expires: u64,
     pub rp_id: String,
     pub passkeys: Vec<Granted>,
+    /// what changed since the grant before, in words; part of the signed text
+    #[serde(default)]
+    pub note: String,
     #[serde(default)]
     pub nonce: String,
     #[serde(default)]
     pub sig: String,
 }
 
-/// `YYYY-MM-DD` (UTC) of a unix time.
-pub fn date(unix: u64) -> String {
+/// `(year, month, day)` (UTC) of a unix time.
+fn civil(unix: u64) -> (i64, i64, i64) {
     // days since 1970-01-01 to a civil date (Howard Hinnant's algorithm)
     let z = (unix / 86_400) as i64 + 719_468;
     let era = z.div_euclid(146_097);
@@ -551,32 +592,81 @@ pub fn date(unix: u64) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// `YYYY-MM-DD` of a unix time, in UTC.
+pub fn date(unix: u64) -> String {
+    let (y, m, d) = civil(unix);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// `YYYY-MM-DD HH:MM:SS` of a unix time, in UTC. Whoever prints it says "UTC" after it.
+pub fn stamp(unix: u64) -> String {
+    let s = unix % 86_400;
+    format!("{} {:02}:{:02}:{:02}", date(unix), s / 3600, s % 3600 / 60, s % 60)
+}
+
 impl Granted {
-    /// The name read out in the prompt: the label chitin registered (which the root signed), in
-    /// plain characters; a passkey with none goes by the start of its id.
-    pub fn name(&self) -> String {
+    pub fn of(c: &Credential) -> Granted {
+        Granted {
+            id: c.id.clone(),
+            cose: c.cose.clone(),
+            label: c.label.clone(),
+        }
+    }
+
+    /// Eight hex digits that tell this passkey (its id and its key) from another with the same
+    /// label. Shown beside the label wherever cake names a passkey.
+    pub fn hash(&self) -> String {
+        hex(&sha256(format!("{}\n{}", self.id, self.cose).as_bytes()))[..8].to_string()
+    }
+
+    /// The label chitin registered (which the root signed), in plain characters and at most
+    /// [`LABEL_SHOWN`] long; a passkey with none is called `passkey`.
+    pub fn shown_label(&self) -> String {
         let l: String = self
             .label
             .trim()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || " -_.'".contains(c) { c } else { '?' })
-            .take(40)
+            .take(LABEL_SHOWN)
             .collect();
-        if l.is_empty() {
-            format!("passkey {}", self.id.chars().take(8).collect::<String>())
-        } else {
-            l
-        }
+        if l.is_empty() { "passkey".into() } else { l }
+    }
+
+    /// The name read out in the prompt, the notice and the status: the label, then `#` and the
+    /// short hash.
+    pub fn name(&self) -> String {
+        format!("{} #{}", self.shown_label(), self.hash())
     }
 }
 
+/// The passkeys in `list` that share a shown label with another, as one sentence; `None` when
+/// every label is its own.
+fn same_labels(list: &[Granted]) -> Option<String> {
+    let twice: Vec<String> = list
+        .iter()
+        .filter(|p| list.iter().filter(|q| q.shown_label() == p.shown_label()).count() > 1)
+        .map(Granted::name)
+        .collect();
+    (!twice.is_empty()).then(|| {
+        format!(
+            "these passkeys go by the same label and a grant names each passkey unmistakably: {}. Grant only one of them (name it by its hash, as in `--add '#{}'`), or register the other again under another label",
+            twice.join(", "),
+            list.iter()
+                .find(|p| twice.contains(&p.name()))
+                .map(Granted::hash)
+                .unwrap_or_default()
+        )
+    })
+}
+
 impl Grant {
-    /// The one line Touch ID shows and signs. It says in words what the passkeys may do, names
-    /// each by its label, and ends with the exact list (ids and keys) as a digest.
+    /// The one line Touch ID shows and signs. It leads with how many passkeys, says in words
+    /// what they may do, names each by its label and short hash, gives the exact start and end
+    /// in UTC and what changed since the grant before, and ends with a digest of the sign page
+    /// and the exact list (ids, keys and labels).
     pub fn text(&self) -> String {
         let names: Vec<String> = self.passkeys.iter().map(Granted::name).collect();
         let list: Vec<[&str; 3]> = self
@@ -585,23 +675,28 @@ impl Grant {
             .map(|p| [p.id.as_str(), p.cose.as_str(), p.label.as_str()])
             .collect();
         let digest = hex(&sha256(
-            serde_json::to_string(&list).expect("a string array").as_bytes(),
+            serde_json::to_string(&(&self.rp_id, &list))
+                .expect("strings")
+                .as_bytes(),
         ));
         format!(
-            "cake passkeys: {} may approve landing pull requests with cake land, never one that bypasses branch rules. Until {}. Serial {}. ({} {}-{} {})",
+            "cake: {} passkey{} may approve landing pull requests, never one bypassing branch rules: {}. Valid {} to {} UTC. {} ({})",
+            self.passkeys.len(),
+            if self.passkeys.len() == 1 { "" } else { "s" },
             names.join(", "),
-            date(self.expires),
-            self.serial,
-            self.rp_id,
-            self.issued,
-            self.expires,
-            &digest[..32]
+            stamp(self.issued),
+            stamp(self.expires),
+            self.note,
+            &digest[..24]
         )
     }
 
-    /// The grant counts at `now` for `rp`: signed by the root over its own text, not below
-    /// `floor`, issued no later than now, lasting no longer than [`GRANT_MAX_LIFE`], not expired.
-    pub fn verify(&self, root: &str, rp: &Rp, now: u64, floor: u64) -> Result<()> {
+    /// Bobby signed exactly this grant for `rp`, and it is one cake would have proposed: 1 to
+    /// 16 passkeys, each id once and each label once, no longer than [`GRANT_MAX_LIFE`], a text
+    /// the Touch ID prompt shows whole. Says nothing about whether it counts now ([`verify`]).
+    ///
+    /// [`verify`]: Grant::verify
+    pub fn signed(&self, root: &str, rp: &Rp) -> Result<()> {
         ensure!(
             !self.passkeys.is_empty() && self.passkeys.len() <= 16,
             "the passkey grant names {} passkeys (1 to 16 are allowed)",
@@ -614,106 +709,252 @@ impl Grant {
             rp.rp_id
         );
         ensure!(
-            self.serial >= floor,
-            "the passkey grant (serial {}) is revoked: this cake accepts serial {floor} or later",
-            self.serial
+            self.passkeys
+                .iter()
+                .all(|p| self.passkeys.iter().filter(|q| q.id == p.id).count() == 1),
+            "the passkey grant names one passkey id twice"
         );
+        if let Some(e) = same_labels(&self.passkeys) {
+            bail!("{e}");
+        }
         ensure!(
-            self.issued <= now + 60,
-            "the passkey grant is dated in the future"
+            self.note.len() <= 200
+                && self
+                    .note
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " -_.'#:,?".contains(c)),
+            "the passkey grant's note of what changed is not plain text"
         );
         ensure!(
             self.expires > self.issued && self.expires - self.issued <= GRANT_MAX_LIFE,
             "the passkey grant would last longer than {} days",
             GRANT_MAX_LIFE / 86_400
         );
+        let text = self.text();
         ensure!(
-            now < self.expires,
-            "the passkey grant (serial {}) expired on {}",
-            self.serial,
-            date(self.expires)
+            text.chars().count() <= GRANT_TEXT_MAX,
+            "the passkey grant's text is {} characters and the Touch ID prompt shows at most {GRANT_TEXT_MAX} whole: register the passkeys under shorter labels, or grant fewer",
+            text.chars().count()
         );
         ensure!(
             self.nonce.len() >= 16 && self.nonce.bytes().all(|c| c.is_ascii_hexdigit()),
             "the passkey grant is not signed"
         );
-        let (bytes, _) = se_input_to(GRANT_RECIPIENT, &self.text(), &self.nonce);
+        let (bytes, _) = se_input_to(GRANT_RECIPIENT, &text, &self.nonce);
         verify_spki(root, bytes.as_bytes(), &self.sig)
             .context("the passkey grant is not signed by Bobby's key")
+    }
+
+    /// The grant counts at `now` for `rp`: issued no later than now and not before `not_before`,
+    /// not expired, and [`signed`](Grant::signed).
+    pub fn verify(&self, root: &str, rp: &Rp, now: u64, not_before: u64) -> Result<()> {
+        ensure!(
+            self.issued <= now + 60,
+            "the passkey grant is dated in the future"
+        );
+        ensure!(
+            self.issued >= not_before,
+            "the passkey grant (issued {} UTC) is revoked: this cake counts only grants issued from {} UTC on",
+            stamp(self.issued),
+            stamp(not_before)
+        );
+        ensure!(
+            now < self.expires,
+            "the passkey grant expired at {} UTC",
+            stamp(self.expires)
+        );
+        self.signed(root, rp)
     }
 }
 
 /// The grant a set of passkeys counts under, as it goes into the audit record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Under {
-    pub serial: u64,
+    pub issued: u64,
     pub expires: u64,
-    /// credential id -> the name the grant gives it
+    /// credential id -> the name the grant gives it (label and short hash)
     pub names: Vec<(String, String)>,
 }
 
-/// The passkeys that may approve a landing at `now`: those the root endorsed for `rp` (chitin's
-/// registration) AND that a valid grant names with the same key. An error when the grant does
-/// not count; the message says why and what renews it.
+/// The passkeys that may approve a landing at `now`: each one a valid grant names, with the key
+/// the grant names, where chitin's file holds that same id, key and label endorsed by the root
+/// for `rp`. An error when the grant does not count; the message says why and what renews it.
 pub fn granted(
     root: &str,
     rp: &Rp,
     creds: &[Credential],
     grant: Option<&Grant>,
     now: u64,
-    floor: u64,
+    not_before: u64,
 ) -> Result<Passkeys> {
     const RENEW: &str = "no passkey may approve a landing until Bobby signs a new grant with Touch ID (`cake passkeys grant`)";
     let g = grant.ok_or_else(|| anyhow!("there is no passkey grant on this machine; {RENEW}"))?;
-    g.verify(root, rp, now, floor)
+    g.verify(root, rp, now, not_before)
         .map_err(|e| anyhow!("{e:#}; {RENEW}"))?;
-    let mut pk = passkeys(root, rp, creds);
-    pk.keys.retain(|(id, _)| {
-        g.passkeys.iter().any(|p| {
-            p.id == *id && creds.iter().any(|c| c.id == *id && c.cose == p.cose)
-        })
-    });
-    pk.under = Some(Under {
-        serial: g.serial,
-        expires: g.expires,
-        names: g
-            .passkeys
+    let (mut keys, mut names) = (Vec::new(), Vec::new());
+    for p in &g.passkeys {
+        // the key that counts is the one the grant names, and only where that very credential
+        // (not another registered under the same id) is endorsed
+        let key = creds
             .iter()
-            .filter(|p| pk.keys.iter().any(|(id, _)| *id == p.id))
-            .map(|p| (p.id.clone(), p.name()))
-            .collect(),
-    });
-    Ok(pk)
+            .filter(|c| c.id == p.id && c.cose == p.cose && c.label == p.label)
+            .find_map(|c| endorsed(root, rp, c));
+        if let Some(k) = key {
+            keys.push((p.id.clone(), k));
+            names.push((p.id.clone(), p.name()));
+        }
+    }
+    Ok(Passkeys {
+        rp: rp.clone(),
+        keys,
+        under: Some(Under {
+            issued: g.issued,
+            expires: g.expires,
+            names,
+        }),
+    })
 }
 
-/// A grant for `chosen`, ready for Touch ID: serial `serial`, from `now` for `days` days.
-pub fn propose_grant(rp: &Rp, chosen: &[Credential], serial: u64, now: u64, days: u64) -> Result<Grant> {
+/// Which passkeys the next grant names, and the words for what changed.
+#[derive(Clone, Debug)]
+pub struct Choice {
+    pub chosen: Vec<Credential>,
+    pub note: String,
+}
+
+/// Choose the passkeys of the next grant from `registered` (the credentials chitin holds here
+/// that the root endorsed).
+///
+/// With nothing asked, it is the set of `previous` (the last grant Bobby signed that this cake
+/// still takes as a base) and nothing more: a passkey he left out of that grant does not come
+/// back because it is still registered. `add` and `drop` each name one passkey, by its short
+/// hash, its id, or a label that only one passkey has; `all` asks for every registered one. With
+/// no `previous`, something must be asked.
+pub fn choose(
+    registered: &[Credential],
+    previous: Option<&Grant>,
+    all: bool,
+    add: &[String],
+    drop: &[String],
+) -> Result<Choice> {
+    let same = |c: &Credential, p: &Granted| c.id == p.id && c.cose == p.cose && c.label == p.label;
+    let names = |cs: &[Credential]| -> String {
+        if cs.is_empty() {
+            "none".into()
+        } else {
+            cs.iter().map(|c| Granted::of(c).name()).collect::<Vec<_>>().join(", ")
+        }
+    };
+    let pick = |word: &str, pool: &[Credential], of: &str| -> Result<Credential> {
+        let w = word.trim_start_matches('#');
+        let hit: Vec<&Credential> = pool
+            .iter()
+            .filter(|c| {
+                let g = Granted::of(c);
+                c.id == word || g.hash() == w || c.label == word || g.shown_label() == word
+            })
+            .collect();
+        match hit.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => bail!("nothing was asked: `{word}` is none of {of} ({})", names(pool)),
+            many => bail!(
+                "nothing was asked: `{word}` is {} of {of} ({}); name the one you mean by its hash",
+                many.len(),
+                many.iter().map(|c| Granted::of(c).name()).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    };
+    let mut chosen: Vec<Credential> = if all {
+        registered.to_vec()
+    } else {
+        registered
+            .iter()
+            .filter(|c| previous.is_some_and(|g| g.passkeys.iter().any(|p| same(c, p))))
+            .cloned()
+            .collect()
+    };
+    for a in add {
+        let c = pick(a, registered, "the passkeys registered and endorsed here")?;
+        if !chosen.iter().any(|x| x.id == c.id && x.cose == c.cose) {
+            chosen.push(c);
+        }
+    }
+    for d in drop {
+        let c = pick(d, &chosen, "the passkeys this grant would name")?;
+        chosen.retain(|x| !(x.id == c.id && x.cose == c.cose));
+    }
+    if chosen.is_empty() {
+        bail!(
+            "nothing was asked: {}. Registered and endorsed here: {}. Say which may approve a landing: `cake passkeys grant --all` for all of them, or `--add NAME` for each",
+            match previous {
+                None => "no earlier grant Bobby signed counts here, so there is no set to renew".to_string(),
+                Some(_) => "no passkey of the last grant is left in this one".to_string(),
+            },
+            names(registered)
+        );
+    }
+    let note = match previous {
+        None => "No earlier grant counts.".to_string(),
+        Some(g) => {
+            let new: Vec<String> = chosen
+                .iter()
+                .filter(|c| !g.passkeys.iter().any(|p| same(c, p)))
+                .map(|c| Granted::of(c).name())
+                .collect();
+            let gone: Vec<String> = g
+                .passkeys
+                .iter()
+                .filter(|p| !chosen.iter().any(|c| same(c, p)))
+                .map(Granted::name)
+                .collect();
+            let mut parts = Vec::new();
+            if !new.is_empty() {
+                parts.push(format!("New: {}.", new.join(", ")));
+            }
+            if !gone.is_empty() {
+                parts.push(format!("Dropped: {}.", gone.join(", ")));
+            }
+            if parts.is_empty() {
+                "Same as the last grant.".to_string()
+            } else {
+                parts.join(" ")
+            }
+        }
+    };
+    Ok(Choice { chosen, note })
+}
+
+/// A grant for `choice`, ready for Touch ID: from `now` for `days` days. Refused when two of
+/// the passkeys go by one label, or when the text would be longer than the prompt shows whole.
+pub fn propose_grant(rp: &Rp, choice: &Choice, now: u64, days: u64) -> Result<Grant> {
     ensure!(
         (1..=GRANT_MAX_LIFE / 86_400).contains(&days),
         "a passkey grant lasts 1 to {} days, not {days}",
         GRANT_MAX_LIFE / 86_400
     );
     ensure!(
-        !chosen.is_empty() && chosen.len() <= 16,
+        !choice.chosen.is_empty() && choice.chosen.len() <= 16,
         "a passkey grant names 1 to 16 passkeys, not {}",
-        chosen.len()
+        choice.chosen.len()
     );
-    Ok(Grant {
-        serial: serial.max(GRANT_FLOOR),
+    let g = Grant {
         issued: now,
         expires: now + days * 86_400,
         rp_id: rp.rp_id.clone(),
-        passkeys: chosen
-            .iter()
-            .map(|c| Granted {
-                id: c.id.clone(),
-                cose: c.cose.clone(),
-                label: c.label.clone(),
-            })
-            .collect(),
+        passkeys: choice.chosen.iter().map(Granted::of).collect(),
+        note: choice.note.clone(),
         nonce: String::new(),
         sig: String::new(),
-    })
+    };
+    if let Some(e) = same_labels(&g.passkeys) {
+        bail!("nothing was asked: {e}");
+    }
+    let n = g.text().chars().count();
+    ensure!(
+        n <= GRANT_TEXT_MAX,
+        "nothing was asked: the grant's text would be {n} characters and the Touch ID prompt shows at most {GRANT_TEXT_MAX} whole. Register the passkeys under shorter labels, or grant fewer"
+    );
+    Ok(g)
 }
 
 /// Ask Touch ID to sign `g` (ONE prompt for the whole list) and check the answer. Only Touch ID
@@ -723,7 +964,7 @@ pub fn sign_grant(signer: &str, root: &str, rp: &Rp, mut g: Grant) -> Result<Gra
         Se::Signed { nonce, sig } => {
             g.nonce = nonce;
             g.sig = sig;
-            g.verify(root, rp, now(), GRANT_FLOOR)
+            g.verify(root, rp, now(), grant_not_before())
                 .context("the Touch ID signer answered, but not with a grant that counts")?;
             Ok(g)
         }
@@ -821,6 +1062,17 @@ pub fn verify_passkey(
     now: u64,
     max_age: u64,
 ) -> Result<Proof> {
+    // Checked here as well as where a request is made and served: whatever the caller did, a
+    // passkey signature is never proof for a landing that bypasses branch rules.
+    ensure!(
+        !text.ends_with(BYPASS_WORDS),
+        "a landing that bypasses branch rules is signed with Touch ID only, never a passkey"
+    );
+    // and never for a set of passkeys that was not checked against a grant
+    let u = pk
+        .under
+        .as_ref()
+        .ok_or_else(|| anyhow!("no passkey grant was checked: a passkey approves a landing only under a grant"))?;
     ensure!(p.iat <= now + 60, "the passkey signature is dated in the future");
     ensure!(
         now.saturating_sub(p.iat) <= max_age,
@@ -828,22 +1080,18 @@ pub fn verify_passkey(
     );
     verify_assertion(pk, &challenge(text, p.iat), &p.assertion)?;
     let id = &p.assertion.id;
-    let (name, grant, under) = match &pk.under {
-        Some(u) => (
-            u.names
-                .iter()
-                .find(|(i, _)| i == id)
-                .map(|(_, n)| n.clone())
-                .unwrap_or_else(|| format!("passkey {}", id.chars().take(8).collect::<String>())),
-            json!({ "serial": u.serial, "expires": u.expires }),
-            format!("grant serial {}, good until {}", u.serial, date(u.expires)),
-        ),
-        None => (
-            format!("passkey {}", id.chars().take(8).collect::<String>()),
-            Value::Null,
-            "no grant".into(),
-        ),
-    };
+    let name = u
+        .names
+        .iter()
+        .find(|(i, _)| i == id)
+        .map(|(_, n)| n.clone())
+        .ok_or_else(|| anyhow!("unknown passkey: not one the grant names"))?;
+    let grant = json!({ "issued": u.issued, "expires": u.expires });
+    let under = format!(
+        "grant issued {} UTC, good until {} UTC",
+        stamp(u.issued),
+        stamp(u.expires)
+    );
     Ok(Proof {
         by: "passkey".into(),
         signer: BOBBY.into(),
@@ -860,7 +1108,7 @@ pub fn verify_passkey(
             "grant": grant,
         }),
         notice: Some(format!(
-            "NOTICE: a passkey, not Touch ID at this machine, approved this: {text}. Passkey: {name} ({under}). If this was not Bobby, raise the grant floor or sign a new grant without that passkey."
+            "NOTICE: a passkey, not Touch ID at this machine, approved this: {text}. Passkey: {name} ({under}). If this was not Bobby: raise GRANT_NOT_BEFORE in cake-sign to now and release cake, which ends every grant signed so far."
         )),
     })
 }
@@ -948,7 +1196,7 @@ impl Config {
             &self.registered(),
             read_grant(&self.grant).as_ref(),
             now(),
-            GRANT_FLOOR,
+            grant_not_before(),
         )
     }
 }
@@ -1245,10 +1493,15 @@ pub mod testkey {
 
     /// A passkey `pass` registered as `id` and endorsed by `root`.
     pub fn credential(root: &[u8; 32], pass: &[u8; 32], rp: &Rp, id: &str) -> Credential {
+        labelled(root, pass, rp, id, "test phone")
+    }
+
+    /// A passkey `pass` registered as `id` under `label` and endorsed by `root`.
+    pub fn labelled(root: &[u8; 32], pass: &[u8; 32], rp: &Rp, id: &str, label: &str) -> Credential {
         let mut c = Credential {
             id: id.into(),
             cose: B64U.encode(cose(pass)),
-            label: "test phone".into(),
+            label: label.into(),
             added: "2026-12-08T00:00:00.000Z".into(),
             nonce: "00112233445566778899aabbccddeeff".into(),
             endorsement: String::new(),
@@ -1257,24 +1510,27 @@ pub mod testkey {
         c
     }
 
-    /// A grant for `creds` signed by `root`: serial `serial`, from `issued` for `days` days.
-    pub fn grant(root: &[u8; 32], rp: &Rp, creds: &[Credential], serial: u64, issued: u64, days: u64) -> Grant {
-        let mut g = Grant {
-            serial,
-            issued,
-            expires: issued + days * 86_400,
-            rp_id: rp.rp_id.clone(),
-            passkeys: creds
-                .iter()
-                .map(|c| Granted {
-                    id: c.id.clone(),
-                    cose: c.cose.clone(),
-                    label: c.label.clone(),
-                })
-                .collect(),
-            nonce: "0123456789abcdef0123456789abcdef".into(),
-            sig: String::new(),
-        };
+    /// A grant for `creds` signed by `root`, from `issued` for `days` days.
+    pub fn grant(root: &[u8; 32], rp: &Rp, creds: &[Credential], issued: u64, days: u64) -> Grant {
+        resign(
+            root,
+            Grant {
+                issued,
+                expires: issued + days * 86_400,
+                rp_id: rp.rp_id.clone(),
+                passkeys: creds.iter().map(Granted::of).collect(),
+                note: "No earlier grant counts.".into(),
+                nonce: "0123456789abcdef0123456789abcdef".into(),
+                sig: String::new(),
+            },
+        )
+    }
+
+    /// `g` as it is now, signed by `root`.
+    pub fn resign(root: &[u8; 32], mut g: Grant) -> Grant {
+        if g.nonce.is_empty() {
+            g.nonce = "0123456789abcdef0123456789abcdef".into();
+        }
         let (bytes, _) = se_input_to(GRANT_RECIPIENT, &g.text(), &g.nonce);
         g.sig = sign(root, bytes.as_bytes());
         g
@@ -1430,8 +1686,9 @@ mod tests {
         q.assertion.s = B64U.encode(twin.to_der().as_bytes());
         assert_ne!(q.assertion.s, p.assertion.s);
         let rp = rp();
-        let c = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
-        let pk = passkeys(&testkey::spki(&ROOT), &rp, &[c]);
+        let c = [testkey::credential(&ROOT, &PASS, &rp, "cred-1")];
+        let g = testkey::grant(&ROOT, &rp, &c, now() - 10, 90);
+        let pk = granted(&testkey::spki(&ROOT), &rp, &c, Some(&g), now(), 1).unwrap();
         // why the marks are named for what was signed: p256 takes both forms, so marks named
         // for the signature's bytes would let one tap land twice
         assert!(
@@ -1514,7 +1771,7 @@ mod tests {
 
     fn keys() -> Passkeys {
         let c = [testkey::credential(&ROOT, &PASS, &rp(), "cred-1")];
-        let g = testkey::grant(&ROOT, &rp(), &c, 1, 1000, 90);
+        let g = testkey::grant(&ROOT, &rp(), &c, 1000, 90);
         granted(&testkey::spki(&ROOT), &rp(), &c, Some(&g), 2000, 1).unwrap()
     }
 
@@ -1604,7 +1861,7 @@ mod tests {
         let creds = dir.join("creds.json");
         let c = testkey::credential(&ROOT, &PASS, &rp(), "cred-1");
         let grant = dir.join("grant.json");
-        write_grant(&grant, &testkey::grant(&ROOT, &rp(), std::slice::from_ref(&c), 1, now() - 10, 90)).unwrap();
+        write_grant(&grant, &testkey::grant(&ROOT, &rp(), std::slice::from_ref(&c), now() - 10, 90)).unwrap();
         std::fs::write(&creds, serde_json::to_vec(&json!({ "credentials": [c] })).unwrap()).unwrap();
         Config {
             signer: signer.map(|p| p.to_string_lossy().to_string()),
@@ -1656,84 +1913,284 @@ mod tests {
         assert_eq!(date(951_782_400), "2000-02-29");
         assert_eq!(date(1_796_774_399), "2026-12-08");
         assert_eq!(date(1_796_774_400), "2026-12-09");
+        assert_eq!(stamp(1_796_774_399), "2026-12-08 23:59:59");
+        assert_eq!(stamp(1_796_774_400 + 14 * 3600 + 3 * 60 + 7), "2026-12-09 14:03:07");
+        assert_eq!(stamp(GRANT_NOT_BEFORE), "2026-12-09 00:00:00");
+    }
+
+    fn ids(cs: &[Credential]) -> Vec<&str> {
+        cs.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    fn words(w: &[&str]) -> Vec<String> {
+        w.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
-    fn the_grant_text_says_what_is_granted_to_whom_and_until_when() {
+    fn the_grant_text_says_how_many_who_what_and_from_when_until_when_in_utc() {
         let c = [testkey::credential(&ROOT, &PASS, &rp(), "cred-1")];
-        let g = testkey::grant(&ROOT, &rp(), &c, 3, 1_796_774_400, 90);
+        let g = testkey::grant(&ROOT, &rp(), &c, 1_796_774_400, 90);
+        let h = Granted::of(&c[0]).hash();
+        assert_eq!(h.len(), 8);
         let t = g.text();
-        assert!(t.starts_with("cake passkeys: test phone may approve landing pull requests with cake land, never one that bypasses branch rules. Until 2027-03-09. Serial 3. (sign.example.test 1796774400-"), "{t}");
+        assert!(
+            t.starts_with(&format!("cake: 1 passkey may approve landing pull requests, never one bypassing branch rules: test phone #{h}. Valid 2026-12-09 00:00:00 to 2027-03-09 00:00:00 UTC. No earlier grant counts. (")),
+            "{t}"
+        );
+        // the same label on another key or another id reads differently
+        let other_key = testkey::credential(&ROOT, &AGENT, &rp(), "cred-1");
+        let other_id = testkey::credential(&ROOT, &PASS, &rp(), "cred-2");
+        assert_ne!(Granted::of(&other_key).hash(), h);
+        assert_ne!(Granted::of(&other_id).hash(), h);
         // a label cannot put words into the prompt
-        let mut odd = c[0].clone();
-        odd.label = "phone\nand may bypass branch rules; ".into();
-        let g = testkey::grant(&ROOT, &rp(), &[odd], 3, 1000, 90);
-        assert!(g.text().contains("phone?and may bypass branch rules?"), "{}", g.text());
+        let odd = testkey::labelled(&ROOT, &PASS, &rp(), "cred-1", "phone\nmay bypass; ");
+        let g = testkey::grant(&ROOT, &rp(), &[odd], 1000, 90);
+        assert!(g.text().contains("phone?may bypass? #"), "{}", g.text());
         assert!(!g.text().contains('\n'));
     }
 
+    /// The signer shows 300 characters whole and hides the middle of more. Three passkeys with
+    /// labels as long as cake shows fit; what does not fit is not asked and does not count.
     #[test]
-    fn a_grant_counts_only_signed_by_the_root_unchanged_in_date_and_at_the_floor() {
+    fn a_grant_whose_text_the_prompt_would_not_show_whole_is_refused() {
+        let root = testkey::spki(&ROOT);
+        let mk = |n: usize| -> Vec<Credential> {
+            (0..n)
+                .map(|i| testkey::labelled(&ROOT, &PASS, &rp(), &format!("cred-{i}"), &format!("Bobby's iPhone 17 Pro M{i} and more")))
+                .collect()
+        };
+        let three = choose(&mk(3), None, true, &[], &[]).unwrap();
+        let g = propose_grant(&rp(), &three, 1_796_774_400, 90).unwrap();
+        let n = g.text().chars().count();
+        assert!(n <= GRANT_TEXT_MAX && n > GRANT_TEXT_MAX - 20, "{n}: {}", g.text());
+        assert!(g.text().contains("Bobby's iPhone 17 Pro M2 #"), "{}", g.text());
+        let four = choose(&mk(4), None, true, &[], &[]).unwrap();
+        let e = propose_grant(&rp(), &four, 1_796_774_400, 90).unwrap_err().to_string();
+        assert!(e.contains("nothing was asked") && e.contains("shorter labels"), "{e}");
+        // signed all the same (an agent called the signer itself): it does not count
+        let long = testkey::grant(&ROOT, &rp(), &mk(4), 1000, 90);
+        assert!(long.text().chars().count() > GRANT_TEXT_MAX);
+        let e = long.verify(&root, &rp(), 2000, 1).unwrap_err().to_string();
+        assert!(e.contains("shows at most 300 whole"), "{e}");
+        // nor does a note that is not plain words
+        let mut noted = testkey::grant(&ROOT, &rp(), &mk(1), 1000, 90);
+        noted.note = "Same as the last grant.\u{202e}".into();
+        assert!(testkey::resign(&ROOT, noted).verify(&root, &rp(), 2000, 1).is_err());
+    }
+
+    #[test]
+    fn a_grant_counts_only_signed_by_the_root_unchanged_in_date_and_not_before_the_floor() {
         let root = testkey::spki(&ROOT);
         let c = [testkey::credential(&ROOT, &PASS, &rp(), "cred-1")];
-        let g = testkey::grant(&ROOT, &rp(), &c, 2, 1000, 90);
+        let g = testkey::grant(&ROOT, &rp(), &c, 1000, 90);
         let end = 1000 + 90 * 86_400;
         g.verify(&root, &rp(), 1000, 1).unwrap();
-        g.verify(&root, &rp(), end - 1, 2).unwrap();
+        g.verify(&root, &rp(), end - 1, 1000).unwrap();
         let no = |g: &Grant, now: u64, floor: u64| g.verify(&root, &rp(), now, floor).unwrap_err().to_string();
         assert!(no(&g, end, 1).contains("expired"));
         assert!(no(&g, 900, 1).contains("future"));
-        assert!(no(&g, 2000, 3).contains("revoked"));
-        // anything changed after signing: the date, the serial, the list, a label, a key
+        assert!(no(&g, 2000, 1001).contains("revoked"));
+        // anything changed after signing: a date, the list, a label, a key, the note
         let mut later = g.clone();
         later.expires += 86_400;
         assert!(later.verify(&root, &rp(), 2000, 1).is_err());
-        let mut longer = testkey::grant(&ROOT, &rp(), &c, 2, 1000, 91);
+        let mut newer = g.clone();
+        newer.issued += 500;
+        assert!(newer.verify(&root, &rp(), 2000, 1).is_err());
+        let longer = testkey::grant(&ROOT, &rp(), &c, 1000, 91);
         assert!(no(&longer, 2000, 1).contains("longer than 90 days"));
-        longer.serial = 9;
-        assert!(longer.verify(&root, &rp(), 2000, 1).is_err());
-        let mut raised = g.clone();
-        raised.serial = 9;
-        assert!(raised.verify(&root, &rp(), 2000, 1).is_err());
         let mut added = g.clone();
-        added.passkeys.push(Granted { id: "cred-agent".into(), cose: c[0].cose.clone(), label: "test phone".into() });
+        added.passkeys.push(Granted { id: "cred-agent".into(), cose: c[0].cose.clone(), label: "agent".into() });
         assert!(added.verify(&root, &rp(), 2000, 1).is_err());
         let mut swapped = g.clone();
         swapped.passkeys[0].cose = testkey::credential(&ROOT, &AGENT, &rp(), "cred-1").cose;
         assert!(swapped.verify(&root, &rp(), 2000, 1).is_err());
+        let mut relabelled = g.clone();
+        relabelled.passkeys[0].label = "test phone ".into();
+        assert!(relabelled.verify(&root, &rp(), 2000, 1).is_err());
+        let mut noted = g.clone();
+        noted.note = "Same as the last grant.".into();
+        assert!(noted.verify(&root, &rp(), 2000, 1).is_err());
         // an agent's own grant; a grant for another sign page; a landing signature is not a grant
-        assert!(testkey::grant(&AGENT, &rp(), &c, 2, 1000, 90).verify(&root, &rp(), 2000, 1).is_err());
+        assert!(testkey::grant(&AGENT, &rp(), &c, 1000, 90).verify(&root, &rp(), 2000, 1).is_err());
         let other = Rp::of_origin("https://other.example.test").unwrap();
         assert!(g.verify(&root, &other, 2000, 1).is_err());
+        assert!(testkey::grant(&ROOT, &other, &c, 1000, 90).verify(&root, &rp(), 2000, 1).is_err());
         let mut landing = g.clone();
         landing.sig = testkey::sign(&ROOT, se_input(&g.text(), &g.nonce).0.as_bytes());
         assert!(landing.verify(&root, &rp(), 2000, 1).is_err());
+        // one id twice
+        let twice = testkey::grant(&ROOT, &rp(), &[c[0].clone(), testkey::labelled(&ROOT, &AGENT, &rp(), "cred-1", "tablet")], 1000, 90);
+        assert!(no(&twice, 2000, 1).contains("twice"));
+    }
+
+    /// Revoking is raising the floor, and the floor is an issue time: it is in the text Bobby
+    /// signed and it cannot be later than the clock. So a floor raised to the present is above
+    /// every grant signed so far. Nothing is read from the grant file to decide it, so deleting
+    /// the file, or keeping an older grant aside, changes nothing; and there is no number in a
+    /// grant that could be made large to stay above every floor.
+    #[test]
+    fn raising_the_floor_ends_every_grant_signed_before_whatever_is_on_disk() {
+        let root = testkey::spki(&ROOT);
+        let c = [testkey::credential(&ROOT, &PASS, &rp(), "cred-1")];
+        let now = 50_000_000;
+        // the latest issue time that counts at `now` is now (with a minute for clocks)
+        testkey::grant(&ROOT, &rp(), &c, now + 60, 90).verify(&root, &rp(), now, 1).unwrap();
+        let ahead = testkey::grant(&ROOT, &rp(), &c, now + 61, 90);
+        assert!(ahead.verify(&root, &rp(), now, 1).unwrap_err().to_string().contains("future"));
+        // a release whose floor is past that: every grant that counted at `now` is revoked,
+        // the oldest and the newest alike, with no grant file consulted
+        let floor = now + 61;
+        for issued in [now - 80 * 86_400, now - 1, now, now + 60] {
+            let g = testkey::grant(&ROOT, &rp(), &c, issued, 90);
+            g.verify(&root, &rp(), now, 1).unwrap();
+            let e = g.verify(&root, &rp(), floor + 10, floor).unwrap_err().to_string();
+            assert!(e.contains("revoked"), "{issued}: {e}");
+            let e = granted(&root, &rp(), &c, Some(&g), floor + 10, floor).err().unwrap().to_string();
+            assert!(e.contains("revoked") && e.contains("cake passkeys grant"), "{issued}: {e}");
+            // moving its issue time up to the floor breaks Bobby's signature
+            let mut moved = g.clone();
+            moved.issued = floor;
+            assert!(moved.verify(&root, &rp(), floor + 10, floor).unwrap_err().to_string().contains("not signed by Bobby's key"));
+        }
+        // the grant Bobby signs after the raise counts, with no earlier grant anywhere
+        let fresh = testkey::grant(&ROOT, &rp(), &c, floor + 5, 90);
+        assert_eq!(granted(&root, &rp(), &c, Some(&fresh), floor + 10, floor).unwrap().keys.len(), 1);
+        // a grant carries no serial or counter: an old file with one reads as the same grant
+        let old: Grant = serde_json::from_value(json!({
+            "serial": u64::MAX, "issued": fresh.issued, "expires": fresh.expires, "rp_id": fresh.rp_id,
+            "passkeys": fresh.passkeys, "note": fresh.note, "nonce": fresh.nonce, "sig": fresh.sig,
+        }))
+        .unwrap();
+        assert_eq!(old.text(), fresh.text());
+        assert!(!serde_json::to_string(&old).unwrap().contains("serial"));
     }
 
     #[test]
     fn a_passkey_counts_only_while_a_grant_names_it_with_its_own_key() {
         let root = testkey::spki(&ROOT);
         let one = testkey::credential(&ROOT, &PASS, &rp(), "cred-1");
-        let two = testkey::credential(&ROOT, &AGENT, &rp(), "cred-2");
+        let two = testkey::labelled(&ROOT, &AGENT, &rp(), "cred-2", "tablet");
         let both = [one.clone(), two.clone()];
         // no grant: none
         let e = granted(&root, &rp(), &both, None, 2000, 1).err().unwrap().to_string();
         assert!(e.contains("no passkey grant") && e.contains("cake passkeys grant"), "{e}");
         // a grant for one: only that one
-        let g = testkey::grant(&ROOT, &rp(), std::slice::from_ref(&one), 1, 1000, 90);
+        let g = testkey::grant(&ROOT, &rp(), std::slice::from_ref(&one), 1000, 90);
         let pk = granted(&root, &rp(), &both, Some(&g), 2000, 1).unwrap();
         assert_eq!(pk.keys.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(), ["cred-1"]);
-        assert_eq!(pk.under.as_ref().unwrap().serial, 1);
+        assert_eq!(pk.under.as_ref().unwrap().issued, 1000);
         // the granted id re-registered with another key (endorsed or not) does not count
         let mut rekeyed = testkey::credential(&ROOT, &AGENT, &rp(), "cred-1");
         assert!(granted(&root, &rp(), std::slice::from_ref(&rekeyed), Some(&g), 2000, 1).unwrap().keys.is_empty());
         rekeyed.endorsement = "x".into();
         assert!(granted(&root, &rp(), &[rekeyed], Some(&g), 2000, 1).unwrap().keys.is_empty());
+        // the granted passkey in a file where its endorsement is gone does not count
+        let mut bare = one.clone();
+        bare.endorsement = "x".into();
+        assert!(granted(&root, &rp(), &[bare], Some(&g), 2000, 1).unwrap().keys.is_empty());
         // a grant naming a passkey chitin's file does not hold counts for nothing
         assert!(granted(&root, &rp(), &[two], Some(&g), 2000, 1).unwrap().keys.is_empty());
-        // expired, or below the floor: an error that says what renews it
+        // expired, or before the floor: an error that says what renews it
         assert!(granted(&root, &rp(), &both, Some(&g), 1000 + 91 * 86_400, 1).is_err());
-        assert!(granted(&root, &rp(), &both, Some(&g), 2000, 2).is_err());
+        assert!(granted(&root, &rp(), &both, Some(&g), 2000, 1001).is_err());
+    }
+
+    /// Two credentials registered under one id (a passkey registered again): the grant names
+    /// one of them by its key, and that key alone is admitted, whichever comes first in the file.
+    #[test]
+    fn a_grant_admits_the_key_it_names_not_another_registered_under_the_same_id() {
+        let root = testkey::spki(&ROOT);
+        let other = testkey::credential(&ROOT, &AGENT, &rp(), "cred-1");
+        let named = testkey::credential(&ROOT, &PASS, &rp(), "cred-1");
+        let g = testkey::grant(&ROOT, &rp(), std::slice::from_ref(&named), 1000, 90);
+        let text = st("empathic/toolpath", 360, HEAD).text();
+        let by_other = PasskeyProof {
+            iat: 2000,
+            assertion: testkey::assertion(&AGENT, &rp(), "cred-1", &challenge(&text, 2000), 5),
+        };
+        for file in [[other.clone(), named.clone()], [named.clone(), other.clone()]] {
+            let pk = granted(&root, &rp(), &file, Some(&g), 2000, 1).unwrap();
+            assert_eq!(pk.keys.len(), 1);
+            verify_passkey(&pk, &text, &pass_proof(&text, 2000, 5), 2010, 60).unwrap();
+            let e = verify_passkey(&pk, &text, &by_other, 2010, 60).unwrap_err().to_string();
+            assert!(e.contains("bad assertion signature"), "{e}");
+        }
+    }
+
+    /// A routine renewal names the passkeys of the last grant and no other: one Bobby left out
+    /// stays out though chitin still holds it, endorsed. It comes back only when asked for by
+    /// name, and then the text he signs says so.
+    #[test]
+    fn renewing_names_the_last_grants_passkeys_and_a_dropped_one_stays_out() {
+        let phone = testkey::labelled(&ROOT, &PASS, &rp(), "cred-1", "phone");
+        let tablet = testkey::labelled(&ROOT, &PASS, &rp(), "cred-2", "tablet");
+        let laptop = testkey::labelled(&ROOT, &AGENT, &rp(), "cred-3", "laptop");
+        let reg = [phone.clone(), tablet.clone(), laptop.clone()];
+        let name = |c: &Credential| Granted::of(c).name();
+        let sign = |c: &Choice, at: u64| testkey::resign(&ROOT, propose_grant(&rp(), c, at, 90).unwrap());
+        // with no grant to renew, the passkeys must be named
+        let e = choose(&reg, None, false, &[], &[]).unwrap_err().to_string();
+        assert!(e.contains("nothing was asked") && e.contains("--all") && e.contains(&name(&laptop)), "{e}");
+        // Bobby grants the phone and the tablet, not the laptop
+        let first = choose(&reg, None, false, &words(&["phone", "tablet"]), &[]).unwrap();
+        assert_eq!(first.note, "No earlier grant counts.");
+        let g1 = sign(&first, 1000);
+        // renewal, nothing asked: the same two, and the laptop does not come back
+        let again = choose(&reg, Some(&g1), false, &[], &[]).unwrap();
+        assert_eq!(ids(&again.chosen), ["cred-1", "cred-2"]);
+        assert_eq!(again.note, "Same as the last grant.");
+        // he drops the tablet; the next renewals keep it out
+        let less = choose(&reg, Some(&g1), false, &[], &[format!("#{}", Granted::of(&tablet).hash())]).unwrap();
+        assert_eq!(ids(&less.chosen), ["cred-1"]);
+        assert_eq!(less.note, format!("Dropped: {}.", name(&tablet)));
+        let g2 = sign(&less, 2000);
+        assert!(g2.text().contains("cake: 1 passkey may approve") && g2.text().contains("Dropped: tablet #"), "{}", g2.text());
+        let after = choose(&reg, Some(&g2), false, &[], &[]).unwrap();
+        assert_eq!(ids(&after.chosen), ["cred-1"]);
+        assert_eq!(after.note, "Same as the last grant.");
+        // a passkey comes in only by name, and the signed text says which
+        let more = choose(&reg, Some(&g2), false, &words(&["cred-3"]), &[]).unwrap();
+        assert_eq!(ids(&more.chosen), ["cred-1", "cred-3"]);
+        assert_eq!(more.note, format!("New: {}.", name(&laptop)));
+        assert!(sign(&more, 3000).text().contains("cake: 2 passkeys may approve"));
+        // a passkey of the last grant that chitin no longer holds is left out, and that is said
+        let gone = choose(&reg[..1], Some(&g1), false, &[], &[]).unwrap();
+        assert_eq!(gone.note, format!("Dropped: {}.", name(&tablet)));
+        // the same id registered again with another key is not the passkey that was granted
+        let rekeyed = testkey::labelled(&ROOT, &AGENT, &rp(), "cred-2", "tablet");
+        let swapped = choose(&[phone.clone(), rekeyed], Some(&g1), false, &[], &[]).unwrap();
+        assert_eq!(ids(&swapped.chosen), ["cred-1"]);
+        // a word that names nothing, and a grant left with no passkey, ask nothing
+        assert!(choose(&reg, Some(&g1), false, &words(&["watch"]), &[]).is_err());
+        assert!(choose(&reg, Some(&g1), false, &[], &words(&["laptop"])).is_err());
+        assert!(choose(&reg, Some(&g1), false, &[], &words(&["phone", "tablet"])).is_err());
+    }
+
+    #[test]
+    fn two_passkeys_with_one_label_are_never_granted_together() {
+        let root = testkey::spki(&ROOT);
+        let a = testkey::labelled(&ROOT, &PASS, &rp(), "cred-1", "phone");
+        let b = testkey::labelled(&ROOT, &AGENT, &rp(), "cred-2", "phone");
+        let c = testkey::labelled(&ROOT, &PASS, &rp(), "cred-3", "tablet");
+        let reg = [a.clone(), b.clone(), c];
+        // the label names two: nothing is asked
+        let e = choose(&reg, None, false, &words(&["phone"]), &[]).unwrap_err().to_string();
+        assert!(e.contains("`phone` is 2 of") && e.contains("by its hash"), "{e}");
+        // all of them: nothing is asked
+        let all = choose(&reg, None, true, &[], &[]).unwrap();
+        let e = propose_grant(&rp(), &all, 1000, 90).unwrap_err().to_string();
+        assert!(e.contains("nothing was asked") && e.contains("same label"), "{e}");
+        // a grant naming both does not count, whoever signed it
+        let both = testkey::grant(&ROOT, &rp(), &reg[..2], 1000, 90);
+        let e = both.verify(&root, &rp(), 2000, 1).unwrap_err().to_string();
+        assert!(e.contains("same label"), "{e}");
+        assert!(granted(&root, &rp(), &reg, Some(&both), 2000, 1).is_err());
+        // named by its hash, one of them is granted, and only that one counts
+        let one = choose(&reg, None, false, &[format!("#{}", Granted::of(&b).hash())], &words(&[])).unwrap();
+        let g = testkey::resign(&ROOT, propose_grant(&rp(), &one, 1000, 90).unwrap());
+        let pk = granted(&root, &rp(), &reg, Some(&g), 2000, 1).unwrap();
+        assert_eq!(pk.keys.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(), ["cred-2"]);
     }
 
     #[test]
@@ -1741,13 +2198,35 @@ mod tests {
         let text = st("empathic/toolpath", 360, HEAD).text();
         let p = verify_passkey(&keys(), &text, &pass_proof(&text, 1000, 5), 1010, 60).unwrap();
         let n = p.notice.clone().unwrap();
-        assert!(n.starts_with("NOTICE: a passkey") && n.contains(&text) && n.contains("test phone") && n.contains("grant serial 1"), "{n}");
-        assert_eq!(p.evidence["grant"]["serial"], 1);
+        let name = Granted::of(&testkey::credential(&ROOT, &PASS, &rp(), "cred-1")).name();
+        assert!(
+            n.starts_with("NOTICE: a passkey") && n.contains(&text) && n.contains(&name)
+                && n.contains("grant issued 1970-01-01 00:16:40 UTC, good until 1970-04-01 00:16:40 UTC"),
+            "{n}"
+        );
+        assert_eq!(p.evidence["grant"]["issued"], 1000);
+        assert_eq!(p.evidence["passkey"], name);
         assert!(serde_json::to_string(&p).unwrap().contains("\"notice\""));
         // Touch ID carries none, and its record has no such field
         let sig = testkey::sign(&ROOT, se_input(&text, N).0.as_bytes());
         let t = verify_touch_id(&testkey::spki(&ROOT), &text, N, &sig).unwrap();
         assert!(t.notice.is_none() && !serde_json::to_string(&t).unwrap().contains("notice"));
+    }
+
+    /// The check a passkey signature goes through refuses by itself, whatever its caller let
+    /// through: a statement that bypasses branch rules (Bobby's real passkey over exactly it),
+    /// and a set of passkeys that was not checked against a grant.
+    #[test]
+    fn the_passkey_check_itself_refuses_a_bypass_and_passkeys_under_no_grant() {
+        let s = Statement::new("empathic/toolpath", 360, HEAD, "squash", "main", true).unwrap();
+        assert!(s.text().ends_with(BYPASS_WORDS) && !st("empathic/toolpath", 360, HEAD).text().ends_with(BYPASS_WORDS));
+        let e = verify_passkey(&keys(), &s.text(), &pass_proof(&s.text(), 1000, 5), 1010, 60).unwrap_err().to_string();
+        assert!(e.contains("Touch ID only, never a passkey"), "{e}");
+        let plain = st("empathic/toolpath", 360, HEAD).text();
+        let endorsed_only = passkeys(&testkey::spki(&ROOT), &rp(), &[testkey::credential(&ROOT, &PASS, &rp(), "cred-1")]);
+        assert_eq!(endorsed_only.keys.len(), 1);
+        let e = verify_passkey(&endorsed_only, &plain, &pass_proof(&plain, 1000, 5), 1010, 60).unwrap_err().to_string();
+        assert!(e.contains("only under a grant"), "{e}");
     }
 
     /// A landing that bypasses branch rules: Bobby's real, fresh passkey signature over exactly

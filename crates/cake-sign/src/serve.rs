@@ -315,7 +315,7 @@ mod tests {
         let creds = dir.join("creds.json");
         let c = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
         let grant = dir.join("grant.json");
-        crate::write_grant(&grant, &testkey::grant(&ROOT, &rp, std::slice::from_ref(&c), 1, now() - 10, 90)).unwrap();
+        crate::write_grant(&grant, &testkey::grant(&ROOT, &rp, std::slice::from_ref(&c), now() - 10, 90)).unwrap();
         std::fs::write(&creds, json!({ "credentials": [c] }).to_string()).unwrap();
         let st = Statement::new("empathic/toolpath", 360, HEAD, "squash", "main", false).unwrap();
         write_request(dir, &st, now()).unwrap();
