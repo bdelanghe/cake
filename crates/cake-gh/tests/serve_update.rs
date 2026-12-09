@@ -384,3 +384,30 @@ fn on_fakehub_a_new_slice_gets_its_state_and_a_drifted_one_is_put_back() {
             .is_empty()
     );
 }
+
+#[test]
+fn a_second_open_pr_from_a_plan_branch_is_outside_the_plan_though_its_branch_is_in_it() {
+    let prs = toolpath_open_stack();
+    // #999 is open from the same branch as #359, listed after it: the plan serves #359 only
+    let mut open = prs.clone();
+    let mut twin = prs[0].clone();
+    twin.number = 999;
+    open.push(twin);
+    let cut = cut_of(&prs, "");
+    let apart = |members: Vec<u64>| {
+        let stacks = [Stack {
+            number: 900,
+            pull_requests: members,
+        }];
+        plan_update(&cut, "empathic/toolpath", &open, &stacks).unwrap()
+    };
+    // in another order than the plan's, so it is taken apart
+    let u = apart(vec![360, 359, 999]);
+    assert_eq!(u.unstacked.len(), 1, "{:#?}", u.unstacked);
+    assert_eq!(u.unstacked[0].members, [360, 359, 999]);
+    assert_eq!(u.unstacked[0].outside, [999], "{:#?}", u.unstacked);
+    // without the twin, nothing of the stack is outside
+    let u = apart(vec![360, 359]);
+    assert_eq!(u.unstacked.len(), 1, "{:#?}", u.unstacked);
+    assert!(u.unstacked[0].outside.is_empty(), "{:#?}", u.unstacked);
+}
