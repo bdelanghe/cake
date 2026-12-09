@@ -46,6 +46,27 @@ pub struct Target {
     pub plan: PathBuf,
     /// the wip commit the plan was iced on (pinned: a later wip push changes nothing here)
     pub wip: String,
+    /// each slice's intent from the cycles (`serve pr --intents`); absent = the wip's records alone.
+    /// An order's hash covers the text rendered from it, so a changed map refuses the order.
+    pub intents: Option<PathBuf>,
+}
+
+impl Target {
+    /// The `serve pr` arguments every dry run and send of this target shares, so what is hashed
+    /// and what is sent are rendered from the same inputs.
+    fn serve_args(&self, repo: &str) -> Vec<String> {
+        let mut a: Vec<String> = ["serve", "pr", "--github-repo", repo, "--update"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        a.extend(["--github".into(), "gh".into()]);
+        a.extend(["--plan".into(), self.plan.to_string_lossy().to_string()]);
+        a.extend(["--wip".into(), self.wip.clone()]);
+        if let Some(m) = &self.intents {
+            a.extend(["--intents".into(), m.to_string_lossy().to_string()]);
+        }
+        a
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,20 +231,8 @@ pub fn slice_plan_hash(cake: &str, t: &Target, repo: &str, slice: &str) -> Resul
 /// GitHub (gets only), sends nothing.
 fn plan_hash(cake: &str, t: &Target, repo: &str, only: Option<&str>) -> Result<String> {
     check_base(t)?;
-    let plan = t.plan.to_string_lossy().to_string();
-    let mut a: Vec<&str> = vec![
-        "serve",
-        "pr",
-        "--github-repo",
-        repo,
-        "--update",
-        "--github",
-        "gh",
-        "--plan",
-        plan.as_str(),
-        "--wip",
-        t.wip.as_str(),
-    ];
+    let shared = t.serve_args(repo);
+    let mut a: Vec<&str> = shared.iter().map(String::as_str).collect();
     if let Some(slice) = only {
         a.extend(["--only", slice]);
     }
@@ -685,15 +694,8 @@ fn send_slice(
     fn args(v: &[String]) -> Vec<&str> {
         v.iter().map(String::as_str).collect()
     }
-    let serve: Vec<String> = common(&[
-        "serve",
-        "pr",
-        "--github-repo",
-        repo,
-        "--update",
-        "--github",
-        "gh",
-    ]);
+    let mut serve = t.serve_args(repo);
+    serve.extend(["--only", slice, "--json"].map(String::from));
     // 1. the slice's branch, baked from the pinned wip, pushed (pr/*, stack/*, cake/* only)
     let baked: Value =
         serde_json::from_str(&run(&t.clone, cake, &args(&common(&["bake", "--apply"])))?)?;
