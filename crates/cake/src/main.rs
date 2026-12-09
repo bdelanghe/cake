@@ -10,6 +10,7 @@ mod mascots;
 mod parts;
 mod pr_slice;
 mod signed;
+mod signed_plan;
 mod ui;
 mod release;
 mod watch;
@@ -1008,8 +1009,9 @@ fn main() -> Result<()> {
         }
         Some("signed-serve") => {
             // send on Bobby's signature (see signed.rs): --targets <toml> --as <chitin title>
-            let targets: signed::Targets =
+            let mut targets: signed::Targets =
                 toml::from_str(&std::fs::read_to_string(arg(&args, "--targets", ""))?)?;
+            let _plans = signed_plan::pin(&mut targets)?;
             let title = arg(&args, "--as", "cake-serve");
             let state = PathBuf::from(arg(&args, "--state", ""));
             if state.as_os_str().is_empty() {
@@ -1027,7 +1029,8 @@ fn main() -> Result<()> {
                     "usage: cake signed-orders --targets <toml> [--repo owner/name] [--slice ID | --plan-order]"
                 );
             }
-            let targets: signed::Targets = toml::from_str(&std::fs::read_to_string(&t)?)?;
+            let mut targets: signed::Targets = toml::from_str(&std::fs::read_to_string(&t)?)?;
+            let _plans = signed_plan::pin(&mut targets)?;
             let (repo, slice) = (arg(&args, "--repo", ""), arg(&args, "--slice", ""));
             let me = std::env::current_exe()?;
             // --plan-order: one order per target that covers its whole plan, after `#` lines
