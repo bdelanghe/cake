@@ -875,10 +875,13 @@ pub fn choose(
         // by the shortened label the prompt shows: two labels can shorten alike, and whoever
         // can edit the credentials file could then hide one entry so the short form picks the
         // other.
+        // A word that starts with `#` names a hash and nothing else, so an id or a label
+        // registered as `#<another passkey's hash>` is not picked by it.
         let w = word.trim_start_matches('#');
+        let hashed = word.starts_with('#');
         let hit: Vec<&Credential> = pool
             .iter()
-            .filter(|c| c.id == word || Granted::of(c).hash() == w || c.label == word)
+            .filter(|c| Granted::of(c).hash() == w || (!hashed && (c.id == word || c.label == word)))
             .collect();
         let short = pool.iter().find(|c| Granted::of(c).shown_label() == word);
         if let (true, Some(c)) = (hit.is_empty(), short) {
@@ -2298,6 +2301,16 @@ mod tests {
             let g = propose_grant(&rp(), &one, 1000, 90).unwrap();
             assert_eq!(g.passkeys.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["cred-2"]);
         }
+        // a word that starts with `#` is a hash and nothing else: a passkey whose label or id
+        // is `#<the new phone's hash>` is not picked by it, with the new phone there or hidden
+        let word = format!("#{}", n.hash());
+        let by_label = testkey::labelled(&ROOT, &PASS, &rp(), "cred-3", &word);
+        let by_id = testkey::labelled(&ROOT, &PASS, &rp(), &word, "tablet");
+        let one = choose(5000, &[by_label.clone(), by_id.clone(), new.clone()], None, false, &[word.clone()], &[]).unwrap();
+        let g = propose_grant(&rp(), &one, 1000, 90).unwrap();
+        assert_eq!(g.passkeys.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["cred-2"]);
+        let e = choose(5000, &[by_label, by_id], None, false, &[word.clone()], &[]).unwrap_err().to_string();
+        assert!(e.contains("nothing was asked") && e.contains("is none of"), "{e}");
         // labels that still shorten alike, or differ only in spaces the prompt shows as one,
         // are not granted together, and a grant naming both does not count
         for (a, b) in [("Bobby's iPhone 15 Pro", "Bobby's iPad 15 Pro"), ("my  phone", "my phone"), ("abcdefghijklmno", "abcdefghijklmno  x")] {
