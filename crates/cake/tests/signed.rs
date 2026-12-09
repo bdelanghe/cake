@@ -98,6 +98,7 @@ fn world() -> World {
              *rules/branches/*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *repos/o/r/branches/*) b=${{4#repos/o/r/branches/}}; b=${{b%% *}}\n\
                if c=$(git --git-dir='{origin}' rev-parse -q --verify \"refs/heads/$b\"); then t=$(git --git-dir='{origin}' rev-parse \"$c^{{tree}}\"); printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"%s\",\"commit\":{{\"tree\":{{\"sha\":\"%s\"}}}}}}}}' \"$c\" \"$t\"; else printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; fi ;;\n\
+             *\\ repos/o/r\\ -i) printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"main\"}}' ;;\n\
              *-X\\ GET*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n\
              esac\n",
@@ -337,6 +338,47 @@ fn bobbys_signed_order_bakes_pushes_serves_and_replies_with_the_link() {
 }
 
 #[test]
+fn a_targets_intents_map_is_rendered_hashed_and_sent_and_a_changed_map_is_refused() {
+    let w = world();
+    let without = orders(&w, &["--slice", "pr/1"]);
+    let map = w.targets.parent().unwrap().join("intents.json");
+    let write = |title: &str| {
+        let text = serde_json::json!({"generated": "2026-12-02T00:00:00Z", "slices": [
+            {"repo": "o/r", "slice": "pr/1", "node": "item:n",
+             "intent": {"title": title, "nodeTitle": title, "step": title}}]});
+        std::fs::write(&map, text.to_string()).unwrap();
+    };
+    write("From the cycle");
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, format!("{t}intents = '{}'\n", map.display())).unwrap();
+    let with = orders(&w, &["--slice", "pr/1"]);
+    assert!(with.status.success(), "{}", String::from_utf8_lossy(&with.stderr));
+    assert_ne!(without.stdout, with.stdout, "the map is part of what is signed");
+    let with = String::from_utf8(with.stdout).unwrap();
+    let line = with.lines().last().unwrap().to_string();
+    let order = |id: &str| {
+        inbox(
+            &w,
+            &[serde_json::json!({"msg_id": id, "from": "bobby", "text": line})],
+        );
+        serve(&w);
+        std::fs::read_to_string(&w.log).unwrap()
+    };
+    // a map changed after the signature sends nothing
+    write("Changed since");
+    let calls = order("m1");
+    assert!(calls.contains("the plan changed since it was approved"), "{calls}");
+    assert!(!calls.contains("gh api -X POST repos/o/r/pulls"), "{calls}");
+    // the signed map is served: what was hashed is what is sent
+    write("From the cycle");
+    let calls = order("m2");
+    assert!(
+        calls.contains("pr/1: served https://github.com/o/r/pull/7"),
+        "{calls}"
+    );
+}
+
+#[test]
 fn a_plan_that_changed_since_the_signature_sends_nothing() {
     let w = world();
     let stale = "0".repeat(64);
@@ -551,6 +593,131 @@ fn one_plan_order_serves_every_slice_in_plan_order_and_replies_with_every_link()
     assert!(!after[before..].contains("-X POST"), "{after}");
 }
 
+/// Make the stand-in gh answer that each slice's branch has an open pull request (7 and 8) and that
+/// the first is in stack 384 with one the plan does not serve. Recorded replies, fields in place.
+fn stacked_on_github(w: &World) {
+    stacked_on_github_with(w, [8, 7]);
+}
+
+/// The same, with the stack's two members named: in the plan's order they would not come apart, so
+/// they are in the reverse order; `[7, 99]` is a stack holding a pull request the plan does not serve.
+fn stacked_on_github_with(w: &World, members: [u64; 2]) {
+    let root = w.state.parent().unwrap();
+    let mut arms = String::new();
+    let mut answer = |pattern: &str, name: &str, v: serde_json::Value| {
+        let f = root.join(name);
+        std::fs::write(&f, v.to_string()).unwrap();
+        arms.push_str(&format!(
+            "{pattern}) printf 'HTTP/2.0 200 OK\\n\\n'; cat '{}' ;;\n",
+            f.display()
+        ));
+    };
+    for (n, slice) in [(7, "1"), (8, "2")] {
+        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../cake-gh/tests/golden/github/cake/pulls-create-2.json"
+        ))
+        .unwrap();
+        v["number"] = serde_json::json!(n);
+        v["head"]["ref"] = serde_json::json!(format!("cake/pr/{slice}"));
+        answer(
+            &format!("*-X\\ GET\\ repos/o/r/pulls*cake%2Fpr%2F{slice}*"),
+            &format!("pull-{n}.json"),
+            serde_json::json!([v]),
+        );
+    }
+    let mut s: serde_json::Value = serde_json::from_str(include_str!(
+        "../../cake-gh/tests/golden/github/cake/stacks-create-4.json"
+    ))
+    .unwrap();
+    s["number"] = serde_json::json!(384);
+    s["pull_requests"][0]["number"] = serde_json::json!(members[0]);
+    s["pull_requests"][1]["number"] = serde_json::json!(members[1]);
+    answer(
+        "*-X\\ GET\\ repos/o/r/stacks*",
+        "stacks.json",
+        serde_json::json!([s]),
+    );
+    let old = "*-X\\ GET*)";
+    let body = std::fs::read_to_string(&w.gh).unwrap();
+    assert!(body.contains(old), "{body}");
+    script(&w.gh, &body.replacen(old, &format!("{arms}{old}"), 1));
+}
+
+#[test]
+fn a_plan_order_takes_a_stack_apart_before_the_first_slice_and_makes_it_after_the_last() {
+    let w = world();
+    stacked_on_github(&w);
+    // the signer reads it before signing
+    let listing = plan_order_listing(&w);
+    assert!(
+        listing.contains("it takes stack #384 (holding #8 #7) apart before the first slice, makes a stack of 2 pull requests after the last slice; it cannot close"),
+        "{listing}"
+    );
+    let sha = plan_order_sha(&w);
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r all 2 slices plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    let at = |what: &str| calls.find(what).unwrap_or_else(|| panic!("{what}: {calls}"));
+    let apart = at("-X POST repos/o/r/stacks/384/unstack");
+    let first = at("-X PATCH repos/o/r/pulls/7");
+    let last = at("-X PATCH repos/o/r/pulls/8");
+    let made = at("-X POST repos/o/r/stacks -i");
+    assert!(apart < first && first < last && last < made, "{calls}");
+    assert!(calls.contains("\nstack: made"), "{calls}");
+    // a one-slice order leaves stacks alone
+    let w = world();
+    stacked_on_github(&w);
+    let sha = plan_sha(&w);
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("-X PATCH repos/o/r/pulls/7"), "{calls}");
+    assert!(!calls.contains("-X POST repos/o/r/stacks"), "{calls}");
+}
+
+/// Stack 384 holds #99, which no slice serves: taking it apart would pull #99 out unseen, so there
+/// is no plan order at all, and the refusal names the stack and the member.
+#[test]
+fn a_plan_order_that_would_pull_a_foreign_pull_request_out_of_its_stack_is_refused() {
+    let w = world();
+    stacked_on_github_with(&w, [7, 99]);
+    // a plan with no order exits non-zero (as for an unresolved base); the refusal is on stdout
+    let o = orders(&w, &["--plan-order"]);
+    assert!(!o.status.success());
+    let listing = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        listing.contains("stack #384 (#7, #99) would be taken apart, and #99 not in this plan would leave it"),
+        "{listing}"
+    );
+    assert!(!listing.contains("cake serve o/r all 2 slices plan"), "{listing}");
+}
+
+#[test]
+fn a_stack_that_does_not_come_apart_stops_the_order_before_any_branch_is_pushed() {
+    let w = world();
+    stacked_on_github(&w);
+    let sha = plan_order_sha(&w);
+    let old = "*-X\\ GET*)";
+    let body = std::fs::read_to_string(&w.gh).unwrap();
+    let refuse = "*unstack*) printf 'HTTP/2.0 422 Unprocessable Entity\\n\\n{}' ;;\n";
+    script(&w.gh, &body.replacen(old, &format!("{refuse}{old}"), 1));
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r all 2 slices plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("a stack did not come apart (0 of 1 did before it)"), "{calls}");
+    assert!(!calls.contains("-X PATCH"), "{calls}");
+    assert_eq!(cake_branches_on_origin(&w), "", "{calls}");
+}
+
 #[test]
 fn a_plan_order_with_the_wrong_count_sends_nothing_and_names_both_counts() {
     let w = world();
@@ -701,14 +868,14 @@ fn signed_orders_plan_order_prints_one_line_that_signed_serve_accepts() {
     }
     let requests = whole_plan_sha(&w);
     assert!(
-        lines[4].starts_with("# o/r: the sha256 below is of the text `cake plan order v1`")
+        lines[4].starts_with("# o/r: the sha256 below is of the text `cake plan order v2`")
             && lines[4].contains(&requests),
         "{out}"
     );
     // then the one order: the slice count and the hash of the canonical text (docs/signing.md),
     // made here by hand from the dry runs and the bake
     let text = format!(
-        "cake plan order v1\n{requests}\npr/1 cake/pr/1 none {} {}\npr/2 cake/pr/2 none {} {}\n",
+        "cake plan order v2\n{requests}\npr/1 cake/pr/1 none {} {}\npr/2 cake/pr/2 none {} {}\n",
         commits[0],
         dry_run_sha(&w, Some("pr/1")),
         commits[1],

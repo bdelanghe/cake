@@ -95,6 +95,9 @@ pub enum Checks {
     /// nothing proved it: no check ran on it, or none succeeded (every run was skipped or
     /// neutral, as when a path filter or an `if:` turned the whole CI off for this head)
     None,
+    /// checks the trunk's rules require that have no run on it at all (not queued, not started):
+    /// what GitHub lists for the head looks green, but a required check has not reported
+    Missing(Vec<String>),
 }
 
 impl Checks {
@@ -132,6 +135,27 @@ impl Checks {
             Checks::None
         } else {
             Checks::Green
+        })
+    }
+
+    /// These checks, held to the trunk's `required` checks (their names, from the branch's
+    /// `required_status_checks` rules): a head that reads as landable while a required check has
+    /// no run in `v` (the same check-runs reply) is [`Checks::Missing`]. GitHub's own rule would
+    /// hold such a merge, but `bypass_rules` skips it, so cake has to see it too.
+    pub fn requiring(self, v: &Value, required: &[String]) -> anyhow::Result<Checks> {
+        if !matches!(self, Checks::Green | Checks::Accepted(_)) {
+            return Ok(self);
+        }
+        let have = runs(v)?;
+        let missing: Vec<String> = required
+            .iter()
+            .filter(|r| !have.iter().any(|x| x.name == **r))
+            .cloned()
+            .collect();
+        Ok(if missing.is_empty() {
+            self
+        } else {
+            Checks::Missing(missing)
         })
     }
 
@@ -272,6 +296,10 @@ fn land_chain(
                     Checks::Pending => Some("checks are still running".to_string()),
                     Checks::None => Some("no check succeeded on its head (none ran, or every run was skipped or neutral)".to_string()),
                     Checks::Failed(f) => Some(format!("checks failed: {}", f.join(", "))),
+                    Checks::Missing(m) => Some(format!(
+                        "a required check has not reported on its head: {}",
+                        m.join(", ")
+                    )),
                 },
             }
         };

@@ -34,9 +34,10 @@ run. A dry run names any branch that requires signed commits. A send stops befor
 This is for Bobby, who can't run a shell from an iPad. cake never sends on its own. `cake signed-serve --targets T --state D --as cake-serve`
 reads the chitin inbox of the `cake-serve` seat. chitin admits only verified senders: a Secure Enclave or passkey signature for `bobby`.
 signed-serve acts only on a message from a sender the targets file's top-level `senders` lists (default `["bobby"]`) whose text is
-exactly `cake serve <owner/repo> <slice> plan <sha256>`. The sha256 is that one slice's: the plan sha256 of
-`cake serve pr --update --github gh --only <slice> --dry-run`, which differs per slice and from the whole-plan dry run;
-`cake signed-orders --targets T` prints the exact lines. The repo must be listed in the targets file. For that one slice it:
+exactly `cake serve <owner/repo> <slice> plan <sha256>`. The sha256 is that one slice's;
+`cake signed-orders --targets T` prints the exact lines. The repo must be listed in the targets file. A target may name
+`intents`, a cycle map that every dry run and send passes as `--intents`; a changed map changes the hash, so the order is refused.
+For that one slice it:
 1. computes that hash again and stops if it differs from the signed one (a changed plan stops here);
 2. bakes the slice's branch from the target's pinned wip and pushes it (`pr/*`, `stack/*` or `cake/*` only; the repo's pre-push hook still applies);
 3. serves it with `--expect-plan`;
@@ -59,7 +60,7 @@ refs. If origin cannot be read there is a `#` line saying so and no order.
 
 ### The plan order's hash
 `<sha256>` is the sha256 of this text, every line ending in one newline (`\n`), fields separated by one space:
-1. the line `cake plan order v1`;
+1. the line `cake plan order v2` (v1 hashed the stack requests and sent none of them; no order signed as v1 matches);
 2. the whole-plan request hash: the `plan sha256` of `cake serve pr --update --github gh --dry-run` with no `--only`;
 3. one line per slice, in plan order: `<slice id> <branch> <old commit> <new commit> <slice request hash>`.
 
@@ -70,7 +71,7 @@ No field holds whitespace; a plan with a slice id that does is given no plan ord
 
 For a plan of two slices, neither branch yet on origin, the text is four lines:
 
-    cake plan order v1
+    cake plan order v2
     <whole-plan request hash>
     pr/1 cake/pr/1 none <commit baked for pr/1> <request hash of pr/1>
     pr/2 cake/pr/2 none <commit baked for pr/2> <request hash of pr/2>
@@ -91,7 +92,15 @@ its order's hash is still its own, through the commit lines.
   (the base change retargets it); flip it between draft and ready; add or remove its reviewers, assignees and labels, where the
   plan sets them. These are the requests a per-slice order sends.
 - **What it cannot do:** close or merge a pull request, delete a pull request or a branch, or push a branch outside the three
-  prefixes. The plan's stack requests are in the whole-plan request hash but are not sent, as with per-slice orders.
+  prefixes.
+- **Stacks.** The plan's stack requests, exactly as the whole-plan request hash covers them, and named in the `#` line: a stack
+  is taken apart before the first slice, and made or added to after the last. If a slice fails, a stack taken apart stays apart
+  and the reply says so. The `#` line lists every pull request in a stack taken apart by number, and an order whose stack holds a
+  pull request that no slice of the plan serves is refused with nothing signed (it would be pulled out of its stack unseen).
+  The members are shown and checked again when the order is carried out, but they are not in the hash: the hash covers the
+  requests, and a stack's members are not in them. The default branch is read once before any stack is taken apart, so a
+  failed read leaves every stack as it was.
+  A per-slice order sends no stack request.
 - **What voids it.** signed-serve recomputes the whole text before anything is sent and refuses, with both hashes and nothing
   sent, when the result is not `<sha256>`. That happens when any of these changed since the order was listed:
   - the wip pin in the targets file, or the commit the plan's base names in the clone (either changes the baked commits);
