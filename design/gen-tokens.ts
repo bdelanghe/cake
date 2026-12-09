@@ -3,9 +3,10 @@
 // this file's only job beyond the CLI is reading tokens.json and writing tokens.css.
 //
 // tokens.json is the single source of truth (W3C Design Tokens Community Group format: $value,
-// $type, $description). This script renders it to tokens.css: a `:root` block (light values, the
-// six layer colours, the dimensions, shadow and font family), a `prefers-color-scheme: dark`
-// block guarded so an explicit `data-theme="light"` wins over the OS, and an explicit
+// $type, $description). This script renders it to tokens.css: a `:root` block (the light
+// value of every colour with a meaning, the dimensions, shadow and font family; the palette those
+// colours are picked from is not written, so nothing can use a paint directly), a
+// `prefers-color-scheme: dark` block guarded so an explicit `data-theme="light"` wins over the OS, and an explicit
 // `[data-theme="dark"]` override for a manual theme switch (Storybook's).
 //
 // Usage: `bun design/gen-tokens.ts` (or `node` — no Bun-only API is used) writes tokens.css next
