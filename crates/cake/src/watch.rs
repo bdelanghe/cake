@@ -40,6 +40,9 @@ pub struct Wip {
 pub struct Targets {
     #[serde(rename = "wip", default)]
     pub wips: Vec<Wip>,
+    /// where Changeling is, for the shop's links (`cake serve ui`); unset, they are not drawn
+    #[serde(default)]
+    pub changeling: Option<String>,
 }
 
 /// What one pass did for one wip.
@@ -159,6 +162,15 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
             "--onto",
             &format!("origin/{trunk}"),
         ]))?;
+    }
+    // a slice whose number changed keeps its branch, and so its PR
+    let refs = run(c, "git", &["ls-remote", "--heads", "origin"])?;
+    let branches: Vec<String> = refs
+        .lines()
+        .filter_map(|l| l.split_once("refs/heads/").map(|(_, b)| b.to_string()))
+        .collect();
+    if let Some(kept) = crate::heads::keep(&std::fs::read_to_string(&plan)?, &branches)? {
+        std::fs::write(&plan, kept)?;
     }
     // 2. the plan must still cut the wip
     if let Err(e) = call(with(&["ice"])) {

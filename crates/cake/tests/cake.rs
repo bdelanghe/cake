@@ -504,6 +504,32 @@ fn a_cake_that_is_not_iced_says_so_in_json_and_exits_nonzero() {
     assert!(!v["crumbs"].as_array().unwrap().is_empty());
 }
 
+/// When the wip moves past its plan, `crumbs --propose` says which draft slices would claim the new
+/// hunks: text only, which ices once someone adds it.
+#[test]
+fn crumbs_propose_prints_draft_slices_and_leaves_the_plan_alone() {
+    let d = repo();
+    let p = d.path();
+    let tagged = intent("i1", "shared.txt", "Shared changes")
+        .replace(r#""kind":"intent""#, r#""kind":"intent","tags":["slice:pr/2"]"#);
+    std::fs::write(p.join(".qual"), tagged + "\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "records"]);
+    let before = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt']\n[fridge]\ntake=['new.txt']\nnever=['.qual']\n";
+    std::fs::write(p.join("plan.toml"), before).unwrap();
+    let (ok, v) = cake_json(p, &["crumbs", "--propose"]);
+    assert!(ok, "{v}");
+    assert_eq!(v["slices"], serde_json::json!(["pr/2"]));
+    assert_eq!(v["left"], serde_json::json!([]));
+    assert_eq!(std::fs::read_to_string(p.join("plan.toml")).unwrap(), before);
+    assert!(!p.join("cake.lock").exists());
+    let text = format!("{before}{}", v["plan"].as_str().unwrap());
+    assert_eq!(cut(&text).slices[1].draft, Some(true));
+    std::fs::write(p.join("plan.toml"), text).unwrap();
+    let (ok, v) = cake_json(p, &["ice"]);
+    assert!(ok, "{v}");
+}
+
 #[test]
 fn plan_drafts_a_plan_that_is_iced_as_written() {
     use cake_core::{lock::ice, plan::draft};
@@ -2119,6 +2145,7 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
     let o = cake(&["status", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["slices"][0]["state"], "none");
+    assert_eq!(v["phases"][0]["phase"]["state"], "no-pr");
     // every call was a GET of a pulls list for the slice's own head branch
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(
