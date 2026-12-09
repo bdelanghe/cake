@@ -27,7 +27,10 @@ fn ready(cake: &str, t: &Target, slices: &[String]) -> Result<Vec<(String, u64)>
 /// The slice of `repo` a shown push line is of: `# <repo> <slice>: branch …, origin has …`.
 fn slice_of<'a>(repo: &str, line: &'a str) -> Option<&'a str> {
     let rest = line.strip_prefix(&format!("# {repo} "))?;
-    rest.split_once(": branch ").map(|(slice, _)| slice)
+    let (slice, _) = rest.split_once(": branch ")?;
+    // a slice id is one word: a pull request title that holds ": branch " (`# repo 3-x: title "Fix:
+    // branch naming"`) puts spaces in what comes before it, so it is never taken for a slice
+    (!slice.is_empty() && !slice.contains(char::is_whitespace)).then_some(slice)
 }
 
 /// The call-outs to put in: (the line each goes after, its text).
@@ -80,4 +83,23 @@ pub fn call_out(
         }
     }
     (lines, all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slice_of;
+
+    #[test]
+    fn a_push_line_names_its_slice() {
+        let l = "# o/r 3-x: branch stack/3-x, origin has abc";
+        assert_eq!(slice_of("o/r", l), Some("3-x"));
+    }
+
+    #[test]
+    fn a_title_holding_branch_is_not_a_slice() {
+        let l = "# o/r 3-x: title becomes \"Fix: branch naming\"";
+        assert_eq!(slice_of("o/r", l), None);
+        let l = "# o/r 3-x: title \"Fix: branch naming\"";
+        assert_eq!(slice_of("o/r", l), None);
+    }
 }

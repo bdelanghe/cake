@@ -12,6 +12,7 @@ mod pr_slice;
 mod signed;
 mod signed_plan;
 mod ui;
+mod release;
 mod watch;
 
 use std::path::PathBuf;
@@ -65,6 +66,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
   land ... [--sign auto|touch-id|passkey] [--sign-wait SECONDS]   empathic/*: cake merges nothing there without Bobby's own signature over exactly the merge it sends, `cake land: squash-merge <repo>#<n> into <base> at head <sha>`. cake shows that line and asks for the signature itself: Touch ID on this Mac; if that is cancelled or there is none, ONE https link to sign with a passkey (works from iPhone), then it waits --sign-wait seconds (default 900; 0 prints the link and stops). The gate is cake's own; GitHub does not enforce it. The signature is verified against Bobby's key compiled into cake, recorded in the audit line and named in the squash commit. No chitin message id is involved
   serve sign --listen LOOPBACK:PORT --login TAILNET_LOGIN [--state D]   the passkey sign page, behind the tailnet proxy at <origin>/cake-sign/<request>: shows the exact line, takes one passkey assertion over it, verifies and stores it for the waiting `cake land`; opens only for that login
+  passkeys [status] | passkeys grant [--days 1..90] [--all] [--add NAME]... [--drop NAME]...   which passkeys may approve a landing: a passkey chitin registered approves none until a grant names it. grant asks Touch ID ONCE and writes the grant (CAKE_SIGN_GRANT, default ~/.local/state/cake/land-sign/passkeys.grant.json), good for at most 90 days. With nothing after it, it renews the passkeys of the grant in that file and no other (the text names that grant by its start, since an older one could have been put back); --add and --drop each name one passkey by its short hash ('#1a2b3c4d'), its id, or its whole label when only one has it, never by the shortened label shown (after a revocation use the hash); --all names every registered, endorsed one (the first grant needs --all or --add). Two passkeys whose labels would read the same in the prompt are never granted together. The prompt gives the count, each label with a short hash, start (always now) and end in UTC, and which grant it renews or changes: read it in the Touch ID prompt, not in the terminal, and cancel if the start is not this minute. A grant that starts before the time compiled into cake (GRANT_NOT_BEFORE) counts for nothing; raising that time ends every grant that has started, not one signed with a later start. With no word, passkeys reads who may approve and until when. A landing that bypasses branch rules takes Touch ID, never a passkey; every passkey landing prints a NOTICE line and carries it in the audit record and the squash commit message (docs/landing.md)
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) one PR at a time from the bottom, each with one squash merge-async (expected head sha); a dry run unless --apply
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
@@ -78,6 +80,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   select <name>   read-only: what the named selector cake/selectors/<name>.toml selects over base..wip: its spans, then each changed line inside them (path:+N on the wip, path:-N on the base) with its text; empty is red (shown, exit 0); reuses cake.lock's resolution when nothing it came from changed
   red <kind> <loc> <msg> [--selector <name>]   record what must become true before the code exists: `qualifier record <kind> <loc> <msg>` in a temporary worktree of the base branch (--base, else the plan's [meta] base, else main; a local branch no checkout has), then ONE local commit onto it holding the .qual alone; --selector also writes cake/selectors/<name>.toml into that commit, finding the item at <loc> (path:N or path:N:M; the innermost definition of the grammar's tags query), so its selection is empty at the base (red); refused, nothing recorded, when it cannot name that item; never pushes
   fridge  list the hunks held back in the fridge with the plan's reason
+  release-gate --github-repo o/r --sha COMMIT --check NAME... [--on main] [--github gh]   is this exact commit proven for a release? it is on the branch, and the latest GitHub Actions run of every named check on it succeeded: pending, skipped, cancelled or absent is refused; reads only
   list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
   plan    draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written
@@ -119,6 +122,19 @@ fn arg(args: &[String], flag: &str, default: &str) -> String {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| default.to_string())
+}
+
+/// Refuse `flag` given with nothing after it, or with an empty value (`--expect-plan "$SHA"`
+/// with SHA unset). For a flag that gates or narrows a send, [`arg`]'s default is the open
+/// position: no `--expect-plan` is "no gate", no `--only` is "every slice". A flag that is there
+/// but empty must not read as a flag that is not there.
+fn valued(args: &[String], flag: &str) -> Result<()> {
+    for (i, a) in args.iter().enumerate() {
+        if a == flag && args.get(i + 1).is_none_or(|v| v.is_empty()) {
+            bail!("{flag} is given without a value; nothing was done");
+        }
+    }
+    Ok(())
 }
 
 /// Append one line to a file (the op log is append-only).
@@ -424,6 +440,12 @@ fn restack_after(
     fetch.extend(refs.iter().map(String::as_str));
     git(&fetch)?;
     let mut onto = rev(repo, &format!("{remote}/{trunk}"))?;
+    // the trunk as GitHub names it now, read before anything is pushed: unread, nothing is
+    let default = cake_gh::client::default_branch(
+        &arg(args, "--github", ""),
+        &arg(args, "--github-repo", ""),
+    )?;
+    let trunks = cake_core::trunk::trunks(repo, &remote, trunk, &default)?;
     let mut moved = 0;
     for p in above {
         let Some(new) = reparent_onto(repo, &onto, &p.head_sha)? else {
@@ -437,13 +459,17 @@ fn restack_after(
             );
             break;
         };
-        git(&[
-            "push",
-            "-q",
-            &format!("--force-with-lease=refs/heads/{}:{}", p.head, p.head_sha),
-            &remote,
-            &format!("{new}:refs/heads/{}", p.head),
-        ])?;
+        let push = cake_core::trunk::push_args(
+            &format!("restack #{}", p.number),
+            &cake_core::trunk::Push {
+                remote: &remote,
+                branch: &p.head,
+                lease: &p.head_sha,
+                source: &new,
+            },
+            &trunks,
+        )?;
+        git(&push.iter().map(String::as_str).collect::<Vec<_>>())?;
         println!(
             "restacked #{} ({}): {} -> {}",
             p.number,
@@ -1286,6 +1312,89 @@ fn main() -> Result<()> {
                 println!("wrote {}: {} part(s) plus ui.css and parts.json", out.display(), written.len());
             }
         }
+        Some("passkeys") => {
+            // Which passkeys may approve a landing (cake-sign's grant). `grant` asks Touch ID
+            // ONCE for the whole list; with no word after it, this only reads.
+            use anyhow::Context;
+            let (cfg, root) = (cake_sign::Config::load(), cake_sign::root_spki());
+            let rp = cfg.rp()?.clone();
+            let floor = cake_sign::grant_not_before();
+            let registered = cake_sign::endorsed_credentials(&root, &rp, &cfg.registered());
+            let old = cake_sign::read_grant(&cfg.grant);
+            let names = |cs: &[cake_sign::Credential]| {
+                if cs.is_empty() {
+                    "none".to_string()
+                } else {
+                    cs.iter().map(|c| cake_sign::Granted::of(c).name()).collect::<Vec<_>>().join(", ")
+                }
+            };
+            match args.get(1).map(String::as_str).filter(|a| !a.starts_with("--")) {
+                None | Some("status") => {
+                    let now = cake_sign::now();
+                    match cake_sign::granted(&root, &rp, &registered, old.as_ref(), now, floor) {
+                        Ok(pk) => {
+                            let u = pk.under.expect("a checked set names its grant");
+                            let who: Vec<&str> = u.names.iter().map(|(_, n)| n.as_str()).collect();
+                            println!(
+                                "{} passkey(s) may approve a landing until {} UTC ({} days left; grant issued {} UTC): {}.",
+                                who.len(),
+                                cake_sign::stamp(u.expires),
+                                u.expires.saturating_sub(now) / 86_400,
+                                cake_sign::stamp(u.issued),
+                                if who.is_empty() { "none".to_string() } else { who.join(", ") }
+                            );
+                            let named = old.as_ref().map_or(0, |g| g.passkeys.len());
+                            if who.len() < named {
+                                println!(
+                                    "{} passkey(s) the grant names are not registered and endorsed here any more, and approve nothing.",
+                                    named - who.len()
+                                );
+                            }
+                            println!("A landing that bypasses branch rules takes Touch ID at this Mac, never a passkey.");
+                        }
+                        Err(e) => println!("{e:#}."),
+                    }
+                    println!("Registered for {} and endorsed by Bobby's key: {}.", rp.rp_id, names(&registered));
+                }
+                Some("grant") => {
+                    let days: u64 = arg(&args, "--days", "90").parse().context("--days takes a number")?;
+                    let all = args.iter().any(|a| a == "--all");
+                    let list = |flag: &str| -> Vec<String> {
+                        args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].clone()).collect()
+                    };
+                    // The set to renew is that of the grant in the grant file, if Bobby signed it
+                    // and it has started and is not from before the floor. That file is the
+                    // user's, so it may be an older grant put back: cake has no record it could
+                    // trust of which is the newest, and the text Bobby signs names the grant
+                    // renewed by its start, and says when it is expired.
+                    let now = cake_sign::now();
+                    let previous = old.filter(|g| g.signed(&root, &rp).is_ok() && g.issued >= floor && g.issued <= now + 60);
+                    let choice = cake_sign::choose(now, &registered, previous.as_ref(), all, &list("--add"), &list("--drop"))?;
+                    // a grant cake asks for starts now, never later
+                    let g = cake_sign::propose_grant(&rp, &choice, now, days)?;
+                    let Some(signer) = &cfg.signer else {
+                        bail!("not granted: there is no Touch ID signer on this machine; nothing changed");
+                    };
+                    eprintln!(
+                        "cake asks for Touch ID. Read what you sign in the Touch ID prompt itself, not on this line, which any program could have printed. Check three things there: it names {} passkey(s) and each is one you mean; the time after \"From now\" is this minute in UTC ({}); and the grant it says it renews or changes is the last one you signed. The prompt should say this, whole: {}",
+                        g.passkeys.len(),
+                        &cake_sign::stamp(g.issued)[..16],
+                        g.text()
+                    );
+                    let g = cake_sign::sign_grant(signer, &root, &rp, g)?;
+                    cake_sign::write_grant(&cfg.grant, &g)?;
+                    println!(
+                        "Granted: {} passkey(s) may approve a landing until {} UTC: {}. {} Next: `cake passkeys grant` again before then.",
+                        g.passkeys.len(),
+                        cake_sign::stamp(g.expires),
+                        g.passkeys.iter().map(cake_sign::Granted::name).collect::<Vec<_>>().join(", "),
+                        g.note
+                    );
+                }
+                _ => bail!("usage: cake passkeys [status] | cake passkeys grant [--days 1..90] [--all] [--add NAME]... [--drop NAME]..."),
+            }
+        }
+
         Some("serve") if args.get(1).map(String::as_str) == Some("sign") => {
             let (listen, login) = (
                 arg(&args, "--listen", "127.0.0.1:0"),
@@ -1353,6 +1462,30 @@ fn main() -> Result<()> {
             ));
             println!("listening on http://{}", l.local_addr()?);
             ui.serve(l)?;
+        }
+        Some("release-gate") => {
+            // is one exact commit proven for a release (release.rs)? reads only
+            let url = arg(&args, "--github", "gh");
+            let sha = arg(&args, "--sha", "");
+            let need: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--check")
+                .map(|w| w[1].clone())
+                .collect();
+            let why = release::unproven(
+                &mut |p: &str| gh_get(&url, p),
+                &arg(&args, "--github-repo", ""),
+                &sha,
+                &arg(&args, "--on", "main"),
+                &need,
+            )?;
+            for x in &why {
+                eprintln!("{x}");
+            }
+            if !why.is_empty() {
+                bail!("{sha} is not proven: {} problem(s); no release from it", why.len());
+            }
+            println!("{sha} is proven: {}", need.join(", "));
         }
         Some("deps") => {
             // what each slice needs from a later owner, and the move that fixes it
@@ -1493,6 +1626,19 @@ fn main() -> Result<()> {
             };
             let accepting = approved.clone().filter(|_| !accept_name.is_empty());
             let accept_check = accepting.as_ref().map(|_| accept::ACCEPTABLE);
+            // the checks the trunk's rules require: one with no run on a head is not in that head's
+            // check runs at all, so it is read here and held against every head (land.rs
+            // `Checks::requiring`). Unreadable rules land nothing.
+            let required = cake_gh::read::required_checks(&serde_json::Value::Array(
+                cake_gh::read::get_all(
+                    &mut |p| get(p.to_string()),
+                    &format!(
+                        "/repos/{gh_repo}/rules/branches/{}",
+                        cake_gh::read::enc(&trunk)
+                    ),
+                    None,
+                )?,
+            ));
             let mut runs_of: std::collections::BTreeMap<String, Vec<cake_gh::land::Run>> =
                 Default::default();
             // --landed SLICE (repeatable): this run already merged it (one PR at a time, below)
@@ -1513,7 +1659,8 @@ fn main() -> Result<()> {
                         &format!("/repos/{gh_repo}/commits/{sha}/check-runs"),
                     )?;
                     runs_of.insert(sha.to_string(), cake_gh::land::runs(&v)?);
-                    cake_gh::land::Checks::from_github_accepting(&v, accept_check)
+                    cake_gh::land::Checks::from_github_accepting(&v, accept_check)?
+                        .requiring(&v, &required)
                 },
                 &landed,
             )?;
@@ -1801,10 +1948,20 @@ fn main() -> Result<()> {
                     "Landed by cake land on Bobby's {} signature {} over `{}`. Audit: <cake state>/land-audit.jsonl.",
                     proof.by, proof.reference, proof.text
                 );
+                // a passkey landing says so on main too: its notice is the last paragraph of
+                // the squash commit's message
+                let line = match &proof.notice {
+                    Some(n) => format!("{line}\n\n{n}"),
+                    None => line,
+                };
                 req.body["commit_message"] = json!(match req.body["commit_message"].as_str() {
                     Some(m) => format!("{m}\n\n{line}"),
                     None => line,
                 });
+                // A passkey landing carries a notice: `obtain` already wrote it to stderr, it is
+                // in the commit message above, and here it goes into the audit record with the proof. This is where a push
+                // notice to Bobby would hook in (`proof.notice` is `Some` exactly when a passkey
+                // approved); cake sends no message to anyone today.
                 if let Some(r) = record.as_mut() {
                     r.merge_signature = Some(proof);
                 }
@@ -1816,13 +1973,20 @@ fn main() -> Result<()> {
                 } else {
                     // the merge happens in the background: ask until it is merged or failed
                     let uuid = v["details"]["uuid"].as_str().unwrap_or("").to_string();
+                    // 30 asks, 4 s apart. CAKE_LAND_POLL_MS shortens the pause (the tests do); it
+                    // cannot make a pending merge read as merged, only make cake give up sooner,
+                    // and giving up is a non-zero exit
+                    let pause = std::env::var("CAKE_LAND_POLL_MS")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map_or(4000, |ms| ms.min(4000));
                     for _ in 0..30 {
                         let r = get(format!("{}/{uuid}", req.path))?;
                         if r["status"] != "pending" {
                             result = r;
                             break;
                         }
-                        std::thread::sleep(std::time::Duration::from_secs(4));
+                        std::thread::sleep(std::time::Duration::from_millis(pause));
                     }
                     // GitHub never said merged or failed: cake stops asking, and says that it did.
                     // Nothing below looks at the pull request again, so nothing here knows whether
@@ -2167,6 +2331,7 @@ fn main() -> Result<()> {
             println!("{slice}: is exactly its slice, with its intent recorded");
         }
         Some("bake") => {
+            valued(&args, "--only")?;
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
@@ -2180,6 +2345,7 @@ fn main() -> Result<()> {
                 }
             };
             // --gate: run the plan's gate ([meta] gate) in every slice; --gate-cmd CMD: this one
+            valued(&args, "--gate-cmd")?;
             let gate_cmd = arg(&args, "--gate-cmd", "");
             let gate: Option<String> = if !gate_cmd.is_empty() {
                 Some(gate_cmd)
@@ -2248,6 +2414,8 @@ fn main() -> Result<()> {
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
+            valued(&args, "--gate-cmd")?;
+            valued(&args, "--only")?;
             let gate_cmd = arg(&args, "--gate-cmd", "");
             let gate: Option<String> = if !gate_cmd.is_empty() {
                 Some(gate_cmd)
@@ -2451,7 +2619,7 @@ fn main() -> Result<()> {
             let update = args.iter().any(|a| a == "--update");
             // the slices whose pull request is open and ready for review now, for the dry run's reader
             let mut ready: Vec<serde_json::Value> = vec![];
-            let (requests, differences) = if update {
+            let (requests, differences, stacks_apart) = if update {
                 let Some((open, stacks)) = github_state(&args, &url, &gh_repo, &heads_of(&cut))?
                 else {
                     bail!(
@@ -2463,10 +2631,11 @@ fn main() -> Result<()> {
                     ready.extend(open.iter().find(mine).map(|p| json!({"slice": w.slice, "pr": p.number})));
                 }
                 let u = cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?;
-                (u.requests, u.differences)
+                (u.requests, u.differences, u.unstacked)
             } else {
-                (cake_gh::plan_pr_with(&ws, &gh_repo)?, vec![])
+                (cake_gh::plan_pr_with(&ws, &gh_repo)?, vec![], vec![])
             };
+            valued(&args, "--only")?;
             // --only <slice> (repeatable): serve just those slices of the whole plan, so their titles
             // and bodies keep their place in it (`1/15 …`); stack requests wait for the rest
             let mut only: Vec<String> = args
@@ -2526,6 +2695,7 @@ fn main() -> Result<()> {
             // --json). --expect-plan <sha> refuses, before anything is read or sent, unless the
             // requests about to be served are byte-for-byte the ones that were approved.
             let plan_sha256 = cake_core::pins::sha256(&serde_json::to_string(&requests)?);
+            valued(&args, "--expect-plan")?;
             let expect = arg(&args, "--expect-plan", "");
             if !expect.is_empty() && expect != plan_sha256 {
                 bail!(
@@ -2654,7 +2824,7 @@ fn main() -> Result<()> {
             }
             if as_json {
                 show(
-                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies, "ready": ready}),
+                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies, "ready": ready, "stacks_apart": stacks_apart}),
                 );
             } else {
                 // --bodies: each slice's derived title and body first

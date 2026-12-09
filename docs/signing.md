@@ -110,7 +110,12 @@ its order's hash is still its own, through the commit lines.
   prefixes.
 - **Stacks.** The plan's stack requests, exactly as the whole-plan request hash covers them, and named in the `#` line: a stack
   is taken apart before the first slice, and made or added to after the last. If a slice fails, a stack taken apart stays apart
-  and the reply says so. A per-slice order sends no stack request.
+  and the reply says so. The `#` line lists every pull request in a stack taken apart by number, and an order whose stack holds a
+  pull request that no slice of the plan serves is refused with nothing signed (it would be pulled out of its stack unseen).
+  The members are shown and checked again when the order is carried out, but they are not in the hash: the hash covers the
+  requests, and a stack's members are not in them. The default branch is read once before any stack is taken apart, so a
+  failed read leaves every stack as it was.
+  A per-slice order sends no stack request.
 - **What voids it.** signed-serve recomputes the whole text before anything is sent and refuses, with both hashes and nothing
   sent, when the result is not `<sha256>`. That happens when any of these changed since the order was listed:
   - the wip pin in the targets file, or the commit the plan's base names in the clone (either changes the baked commits);

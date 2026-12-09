@@ -19,7 +19,18 @@ pub fn lines(repo: &str, scope: &PlanScope) -> Vec<String> {
     let number = |path: &str| path.rsplit('/').nth(1).unwrap_or("").to_string();
     let mut does: Vec<String> = apart
         .iter()
-        .map(|r| format!("before the first slice: takes stack #{} apart", number(&r.path)))
+        .map(|r| {
+            // every member by number: the signer sees which pull requests leave the stack
+            let n: u64 = number(&r.path).parse().unwrap_or(0);
+            let held = scope
+                .stacks
+                .members
+                .iter()
+                .find(|(s, _)| *s == n)
+                .map(|(_, m)| m.iter().map(|x| format!("#{x}")).collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            format!("before the first slice: takes stack #{n} (holding {held}) apart")
+        })
         .collect();
     does.extend(made.iter().map(|r| {
         let what = if r.path.ends_with("/add") {
@@ -61,14 +72,15 @@ mod tests {
                     req("/repos/o/r/stacks", serde_json::json!({"pull_requests": [7, {"$pr": "pr/2"}]})),
                     req("/repos/o/r/stacks/5/add", serde_json::json!({"pull_requests": [9]})),
                 ],
+                members: vec![(3, vec![10, 11]), (4, vec![12])],
             },
             order_sha256: String::new(),
         };
         assert_eq!(
             lines("o/r", &scope),
             [
-                "# o/r: stack request 1 of 4, before the first slice: takes stack #3 apart",
-                "# o/r: stack request 2 of 4, before the first slice: takes stack #4 apart",
+                "# o/r: stack request 1 of 4, before the first slice: takes stack #3 (holding #10 #11) apart",
+                "# o/r: stack request 2 of 4, before the first slice: takes stack #4 (holding #12) apart",
                 "# o/r: stack request 3 of 4, after the last slice: makes a stack, bottom first: #7, the pull request of pr/2",
                 "# o/r: stack request 4 of 4, after the last slice: adds to stack #5: #9",
             ]

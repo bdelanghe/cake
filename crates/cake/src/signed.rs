@@ -299,6 +299,41 @@ fn whole_plan(cake: &str, t: &Target, repo: &str) -> Result<(String, StackReques
             ),
         }
     }
+    // every stack taken apart is shown with its members, and one holding a pull request that no
+    // slice of the plan serves is refused: the signature would pull it out of its stack unseen
+    let nums = |x: &Value| -> Vec<u64> {
+        x.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect()
+    };
+    for r in &stacks.apart {
+        let n: u64 = r
+            .path
+            .rsplit('/')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let Some(info) = v["stacks_apart"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|i| i["stack"].as_u64() == Some(n))
+        else {
+            bail!("stack #{n} is taken apart but the dry run did not say which pull requests are in it, so there is no plan order");
+        };
+        let (members, outside) = (nums(&info["members"]), nums(&info["outside"]));
+        if !outside.is_empty() {
+            let list = |v: &[u64]| v.iter().map(|m| format!("#{m}")).collect::<Vec<_>>().join(", ");
+            bail!(
+                "stack #{n} ({}) would be taken apart, and {} not in this plan would leave it: no plan order",
+                list(&members),
+                list(&outside)
+            );
+        }
+        stacks.members.push((n, members));
+    }
     Ok((sha.to_string(), stacks))
 }
 
@@ -309,6 +344,8 @@ pub struct StackRequests {
     pub apart: Vec<cake_gh::Request>,
     /// sent after the last slice, once every pull request has a number
     pub made: Vec<cake_gh::Request>,
+    /// each stack taken apart and the pull requests in it, all of them the plan's (see `whole_plan`)
+    pub members: Vec<(u64, Vec<u64>)>,
 }
 
 impl StackRequests {
@@ -322,7 +359,18 @@ impl StackRequests {
         let mut does: Vec<String> = self
             .apart
             .iter()
-            .map(|r| format!("takes stack {} apart before the first slice", number(r)))
+            .map(|r| {
+                let n = number(r);
+                let held = self
+                    .members
+                    .iter()
+                    .find(|(s, _)| format!("#{s}") == n)
+                    .map(|(_, m)| {
+                        m.iter().map(|x| format!("#{x}")).collect::<Vec<_>>().join(" ")
+                    })
+                    .unwrap_or_default();
+                format!("takes stack {n} (holding {held}) apart before the first slice")
+            })
             .collect();
         for r in &self.made {
             let n = r.body["pull_requests"].as_array().map_or(0, Vec::len);
@@ -811,7 +859,9 @@ fn carry_out_slice(
         );
     }
     let mut pushed = false;
-    let prs = match send_slice(cake, t, repo, &b, &mut pushed) {
+    // the trunk as GitHub names it now, read before anything is sent: unread, nothing is
+    let default = cake_gh::client::default_branch("gh", repo)?;
+    let prs = match send_slice(cake, t, repo, &b, &default, &mut pushed) {
         Ok(prs) => prs,
         // not an `Err`: that reads as "nothing was sent"
         Err(e) if pushed => {
@@ -864,6 +914,9 @@ fn carry_out_plan(
     // 2. every slice in plan order, each by the one-slice steps, held to what was hashed in
     // step 1: the kept request hash is its `--expect-plan` (never one computed again here), the
     // kept commit is what must bake now and what is pushed, the kept origin commit is the lease
+    // the trunk as GitHub names it now, read once BEFORE any stack is taken apart: a failed read
+    // is an `Err` (nothing was sent), never a stack left apart with nothing pushed
+    let default = cake_gh::client::default_branch("gh", repo)?;
     let mut served: Vec<String> = vec![];
     let mut failed: Option<String> = None;
     let mut numbers: Vec<(String, u64)> = vec![];
@@ -880,7 +933,7 @@ fn carry_out_plan(
     }
     for b in &scope.branches {
         let mut pushed = false;
-        match send_slice(cake, t, repo, b, &mut pushed) {
+        match send_slice(cake, t, repo, b, &default, &mut pushed) {
             Ok(prs) if prs.is_empty() => served.push(format!(
                 "{}: served; GitHub already matched the plan",
                 b.slice
@@ -963,6 +1016,7 @@ fn send_slice(
     t: &Target,
     repo: &str,
     k: &Branch,
+    default: &str,
     pushed: &mut bool,
 ) -> Result<Vec<String>> {
     let slice = k.slice.as_str();
@@ -1003,15 +1057,28 @@ fn send_slice(
     }
     // what the push expects origin to hold, and what it pushes
     let (lease, source) = (k.was.as_deref().unwrap_or(""), &k.commit);
+    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+        .with_context(|| format!("read plan {}", t.plan.display()))?;
+    let push = cake_core::trunk::push_args(
+        "signed-serve",
+        &cake_core::trunk::Push {
+            remote: "origin",
+            branch,
+            lease: &lease,
+            source: &source,
+        },
+        // the trunk as GitHub names it now (through gh, as the serve below): unread, not pushed
+        &cake_core::trunk::trunks(
+            &t.clone,
+            "origin",
+            cut.trunk(),
+            default,
+        )?,
+    )?;
     run(
         &t.clone,
         "git",
-        &[
-            "push",
-            &format!("--force-with-lease={branch}:{lease}"),
-            "origin",
-            &format!("{source}:refs/heads/{branch}"),
-        ],
+        &push.iter().map(String::as_str).collect::<Vec<_>>(),
     )?;
     *pushed = true;
     // 2. serve exactly the plan that was checked
