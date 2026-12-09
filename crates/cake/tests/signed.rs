@@ -934,6 +934,11 @@ fn signed_orders_plan_order_prints_one_line_that_signed_serve_accepts() {
     let o = orders(&w, &["--plan-order"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = String::from_utf8(o.stdout).unwrap();
+    // its one stack request, above the line on the hash; the rest as listed without it
+    let listed = out;
+    let one = "# o/r: stack request 1 of 1, after the last slice: makes a stack, bottom first: the pull request of pr/1, the pull request of pr/2\n";
+    assert_eq!(listed.matches(one).count(), 1, "{listed}");
+    let out = listed.replace(one, "");
     let lines: Vec<&str> = out.lines().collect();
     // each slice's line is followed by what its requests do; the rest as listed without those
     let does: Vec<&str> = lines
@@ -1009,7 +1014,7 @@ fn signed_orders_plan_order_prints_one_line_that_signed_serve_accepts() {
     assert_eq!(lines[5], format!("cake serve o/r all 2 slices plan {sha}"));
     // --repo narrows it; --slice does not go with it
     let mine = orders(&w, &["--plan-order", "--repo", "o/r"]);
-    assert_eq!(String::from_utf8(mine.stdout).unwrap(), out);
+    assert_eq!(String::from_utf8(mine.stdout).unwrap(), listed);
     let other = orders(&w, &["--plan-order", "--repo", "x/y"]);
     assert!(other.status.success());
     assert!(other.stdout.is_empty());
@@ -1341,4 +1346,22 @@ fn a_plan_that_cannot_be_served_whole_gets_no_plan_order() {
         calls.contains("chitin say --as cake-serve bobby o/r: nothing was sent: the plan's base `gh/main` does not resolve"),
         "{calls}"
     );
+}
+
+#[test]
+fn a_plan_order_lists_every_stack_request_on_its_own_line() {
+    let w = world();
+    stacked_on_github(&w);
+    let out = plan_order_listing(&w);
+    let each: Vec<&str> = out.lines().filter(|l| l.contains("stack request")).collect();
+    assert_eq!(
+        each,
+        [
+            "# o/r: stack request 1 of 2, before the first slice: takes stack #384 (holding #8 #7) apart",
+            "# o/r: stack request 2 of 2, after the last slice: makes a stack, bottom first: #7, #8",
+        ],
+        "{out}"
+    );
+    // above the order
+    assert!(out.lines().last().unwrap().starts_with("cake serve "), "{out}");
 }
