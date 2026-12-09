@@ -702,6 +702,12 @@ fn one_plan_order_serves_every_slice_in_plan_order_and_replies_with_every_link()
 /// Make the stand-in gh answer that each slice's branch has an open pull request (7 and 8) and that
 /// the first is in stack 384 with one the plan does not serve. Recorded replies, fields in place.
 fn stacked_on_github(w: &World) {
+    stacked_on_github_with(w, [8, 7]);
+}
+
+/// The same, with the stack's two members named: in the plan's order they would not come apart, so
+/// they are in the reverse order; `[7, 99]` is a stack holding a pull request the plan does not serve.
+fn stacked_on_github_with(w: &World, members: [u64; 2]) {
     let root = w.state.parent().unwrap();
     let mut arms = String::new();
     let mut answer = |pattern: &str, name: &str, v: serde_json::Value| {
@@ -730,8 +736,8 @@ fn stacked_on_github(w: &World) {
     ))
     .unwrap();
     s["number"] = serde_json::json!(384);
-    s["pull_requests"][0]["number"] = serde_json::json!(7);
-    s["pull_requests"][1]["number"] = serde_json::json!(99);
+    s["pull_requests"][0]["number"] = serde_json::json!(members[0]);
+    s["pull_requests"][1]["number"] = serde_json::json!(members[1]);
     answer(
         "*-X\\ GET\\ repos/o/r/stacks*",
         "stacks.json",
@@ -750,7 +756,7 @@ fn a_plan_order_takes_a_stack_apart_before_the_first_slice_and_makes_it_after_th
     // the signer reads it before signing
     let listing = plan_order_listing(&w);
     assert!(
-        listing.contains("it takes stack #384 apart before the first slice, makes a stack of 2 pull requests after the last slice; it cannot close"),
+        listing.contains("it takes stack #384 (holding #8 #7) apart before the first slice, makes a stack of 2 pull requests after the last slice; it cannot close"),
         "{listing}"
     );
     let sha = plan_order_sha(&w);
@@ -779,6 +785,20 @@ fn a_plan_order_takes_a_stack_apart_before_the_first_slice_and_makes_it_after_th
     let calls = std::fs::read_to_string(&w.log).unwrap();
     assert!(calls.contains("-X PATCH repos/o/r/pulls/7"), "{calls}");
     assert!(!calls.contains("-X POST repos/o/r/stacks"), "{calls}");
+}
+
+/// Stack 384 holds #99, which no slice serves: taking it apart would pull #99 out unseen, so there
+/// is no plan order at all, and the refusal names the stack and the member.
+#[test]
+fn a_plan_order_that_would_pull_a_foreign_pull_request_out_of_its_stack_is_refused() {
+    let w = world();
+    stacked_on_github_with(&w, [7, 99]);
+    let listing = plan_order_listing(&w);
+    assert!(
+        listing.contains("stack #384 (#7, #99) would be taken apart, and #99 not in this plan would leave it"),
+        "{listing}"
+    );
+    assert!(!listing.contains("cake serve o/r all 2 slices plan"), "{listing}");
 }
 
 #[test]
@@ -1377,7 +1397,7 @@ fn a_plan_order_lists_every_stack_request_on_its_own_line() {
     assert_eq!(
         each,
         [
-            "# o/r: stack request 1 of 2, before the first slice: takes stack #384 apart",
+            "# o/r: stack request 1 of 2, before the first slice: takes stack #384 (holding #8 #7) apart",
             "# o/r: stack request 2 of 2, after the last slice: makes a stack, bottom first: #7, #8",
         ],
         "{out}"

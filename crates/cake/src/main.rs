@@ -2451,7 +2451,7 @@ fn main() -> Result<()> {
             let update = args.iter().any(|a| a == "--update");
             // the slices whose pull request is open and ready for review now, for the dry run's reader
             let mut ready: Vec<serde_json::Value> = vec![];
-            let (requests, differences) = if update {
+            let (requests, differences, stacks_apart) = if update {
                 let Some((open, stacks)) = github_state(&args, &url, &gh_repo, &heads_of(&cut))?
                 else {
                     bail!(
@@ -2463,9 +2463,9 @@ fn main() -> Result<()> {
                     ready.extend(open.iter().find(mine).map(|p| json!({"slice": w.slice, "pr": p.number})));
                 }
                 let u = cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?;
-                (u.requests, u.differences)
+                (u.requests, u.differences, u.unstacked)
             } else {
-                (cake_gh::plan_pr_with(&ws, &gh_repo)?, vec![])
+                (cake_gh::plan_pr_with(&ws, &gh_repo)?, vec![], vec![])
             };
             // --only <slice> (repeatable): serve just those slices of the whole plan, so their titles
             // and bodies keep their place in it (`1/15 …`); stack requests wait for the rest
@@ -2654,7 +2654,7 @@ fn main() -> Result<()> {
             }
             if as_json {
                 show(
-                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies, "ready": ready}),
+                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies, "ready": ready, "stacks_apart": stacks_apart}),
                 );
             } else {
                 // --bodies: each slice's derived title and body first
