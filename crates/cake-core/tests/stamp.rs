@@ -15,6 +15,7 @@ fn lock(steps: &[(&str, &str, Option<u64>)]) -> Lock {
                 baked: *b,
             })
             .collect(),
+        selectors: vec![],
     }
 }
 

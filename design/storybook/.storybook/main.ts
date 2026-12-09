@@ -16,7 +16,7 @@ const config: StorybookConfig = {
   // not a copy. Fragments (design/parts/*.html) are written by `cake ui parts`; the story
   // generator (scripts/generate-stories.mjs) rewrites their absolute "/assets/..." src to a
   // relative "./assets/..." before embedding, so the build works mounted at any base path
-  // (https://design.tail556f5b.ts.net/cake/).
+  // (https://design.example/cake/).
   staticDirs: [{ from: join(here, "../../../assets"), to: "assets" }],
   viteFinal: async (cfg) => ({
     ...cfg,
