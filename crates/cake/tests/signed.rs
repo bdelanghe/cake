@@ -62,6 +62,13 @@ fn world() -> World {
         format!("{}\n{}\n", intent("i1", "a.txt", "A grows"), intent("i2", "b.txt", "B arrives")),
     )
     .unwrap();
+    // the plan is committed in the wip, the only place it is read from
+    std::fs::create_dir_all(work.join("cake/live")).unwrap();
+    std::fs::write(
+        work.join(PLAN),
+        "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\nnever=['.qual','cake/live/**']\n",
+    )
+    .unwrap();
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-qm", "wip: all"]);
     let wip = git(&work, &["rev-parse", "wip"]);
@@ -71,19 +78,12 @@ fn world() -> World {
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
     git(&work, &["push", "-q", "origin", "main"]);
-    let plan = root.join("plan.toml");
-    std::fs::write(
-        &plan,
-        "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
-    )
-    .unwrap();
     let targets = root.join("targets.toml");
     std::fs::write(
         &targets,
         format!(
-            "[[target]]\nrepo = 'o/r'\nclone = '{}'\nplan = '{}'\nwip = '{wip}'\n",
-            work.display(),
-            plan.display()
+            "[[target]]\nrepo = 'o/r'\nclone = '{}'\nplan = '{PLAN}'\nwip = '{wip}'\n",
+            work.display()
         ),
     )
     .unwrap();
@@ -128,7 +128,24 @@ fn world() -> World {
     }
 }
 
+/// Where the plan is, in the wip.
+const PLAN: &str = "cake/live/pr.toml";
+
+/// A plan a test edited, committed into the wip the targets pin. `unpinned` (a file) leaves the edit on disk only.
+fn pin_the_plan(w: &World) {
+    let edited = !git(&w.work, &["status", "--porcelain", "--", PLAN]).is_empty();
+    if !edited || w.state.parent().unwrap().join("unpinned").exists() {
+        return;
+    }
+    let old = git(&w.work, &["rev-parse", "wip"]);
+    git(&w.work, &["commit", "-q", "--amend", "--no-edit", "--", PLAN]);
+    let new = git(&w.work, &["rev-parse", "wip"]);
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, t.replace(&old, &new)).unwrap();
+}
+
 fn cake(w: &World, args: &[&str]) -> std::process::Output {
+    pin_the_plan(w);
     Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.work)
         .env("CAKE_GH", &w.gh)
@@ -210,16 +227,20 @@ fn number_the_pulls(w: &World) {
     script(&w.gh, &body.replace(old, &new));
 }
 
-/// One quoted field of the targets file (`plan`, `wip`).
+/// One quoted field of the targets file (`plan`, as the file the work tree has of it, or `wip`).
 fn target_field(w: &World, key: &str) -> String {
     let t = std::fs::read_to_string(&w.targets).unwrap();
-    t.lines()
+    let v = t
+        .lines()
         .find(|l| l.starts_with(key))
         .unwrap()
         .split('\'')
         .nth(1)
-        .unwrap()
-        .to_string()
+        .unwrap();
+    if key == "plan" {
+        return w.work.join(v).display().to_string();
+    }
+    v.to_string()
 }
 
 /// What `signed-orders --plan-order` prints.
@@ -254,18 +275,11 @@ fn baked_commits(w: &World) -> Vec<String> {
         .collect()
 }
 
-/// Make the stand-in gh replace the plan file with one whose second slice has another title,
-/// the moment the first pull request is created: a plan changed after slice 1 was sent.
-fn change_the_plan_when_the_first_pull_is_created(w: &World) {
-    let plan = target_field(w, "plan");
-    let changed = w.state.parent().unwrap().join("plan.changed.toml");
-    let text = std::fs::read_to_string(&plan).unwrap();
-    assert!(text.contains("title='two'"), "{text}");
-    std::fs::write(&changed, text.replace("title='two'", "title='two, changed'")).unwrap();
+/// Make the stand-in gh run this shell command the moment a pull request is created.
+fn when_a_pull_is_created(w: &World, command: &str) {
     let old = "*) printf 'HTTP/2.0 201 Created\\n\\n{\"number\":7}' ;;";
     let new = format!(
-        "*-X\\ POST\\ repos/o/r/pulls*) cp '{}' '{plan}'; printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n{old}",
-        changed.display()
+        "*-X\\ POST\\ repos/o/r/pulls*) {command}; printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n{old}"
     );
     let body = std::fs::read_to_string(&w.gh).unwrap();
     assert!(body.contains(old), "{body}");
@@ -562,6 +576,7 @@ fn a_plan_base_that_is_not_in_the_serving_clone_is_refused_before_anyone_signs()
         .nth(1)
         .unwrap()
         .to_string();
+    let plan = w.work.join(plan);
     let text = std::fs::read_to_string(&plan).unwrap();
     std::fs::write(&plan, text.replace("base='main'", "base='gh/main'")).unwrap();
     let o = orders(&w, &[]);
@@ -1099,23 +1114,24 @@ fn a_branch_that_moved_on_origin_after_the_order_was_listed_is_refused_not_overw
 }
 
 #[test]
-fn a_plan_changed_after_the_first_slice_was_sent_stops_the_second_and_does_not_push_it() {
+fn a_plan_base_moved_after_the_first_slice_was_sent_stops_the_second_and_does_not_push_it() {
     let w = world();
     let sha = plan_order_sha(&w);
-    change_the_plan_when_the_first_pull_is_created(&w);
+    let was = git(&w.work, &["rev-parse", "main"]);
+    let moved = git(&w.work, &["commit-tree", "-p", "main", "-m", "moved", "main^{tree}"]);
+    when_a_pull_is_created(
+        &w,
+        &format!("git -C '{}' update-ref refs/heads/main {moved}", w.work.display()),
+    );
     inbox(
         &w,
         &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r all 2 slices plan {sha}")})],
     );
     serve(&w);
     let calls = std::fs::read_to_string(&w.log).unwrap();
-    // the plan file did change under the order
-    assert!(
-        std::fs::read_to_string(target_field(&w, "plan"))
-            .unwrap()
-            .contains("title='two, changed'"),
-        "{calls}"
-    );
+    // the base did move under the order
+    assert_ne!(was, moved);
+    assert_eq!(git(&w.work, &["rev-parse", "main"]), moved, "{calls}");
     // slice 1 went out as signed; slice 2 was refused: its branch is not on origin, no pull request
     assert_eq!(cake_branches_on_origin(&w), "refs/heads/cake/pr/1", "{calls}");
     assert_eq!(
@@ -1133,6 +1149,75 @@ fn a_plan_changed_after_the_first_slice_was_sent_stops_the_second_and_does_not_p
         calls.contains("its branch cake/pr/2 was not pushed; the slices after it were not tried"),
         "{calls}"
     );
+}
+
+#[test]
+fn the_plan_is_the_one_committed_in_the_pinned_wip_and_no_file_on_disk_changes_it() {
+    let w = world();
+    let plan = target_field(&w, "plan");
+    let before = plan_order_listing(&w);
+    let sha = plan_order_sha(&w);
+    assert!(before.contains("all 2 slices of cake/live/pr.toml from wip "), "{before}");
+    std::fs::write(w.state.parent().unwrap().join("unpinned"), "").unwrap();
+    let text = std::fs::read_to_string(&plan).unwrap();
+    let people = text.replace("title='one'\n", "title='one'\nreviewers=['ann']\n");
+    assert_ne!(people, text);
+    // a plan edited on disk and not committed: the order is the same to the byte, nobody is asked
+    std::fs::write(&plan, &people).unwrap();
+    assert_eq!(plan_order_listing(&w), before);
+    let one = String::from_utf8(orders(&w, &["--slice", "pr/1"]).stdout).unwrap();
+    assert!(!one.contains("ann"), "{one}");
+    // and no plan there at all, while the order is carried out: both slices go out as signed
+    std::fs::write(&plan, &text).unwrap();
+    when_a_pull_is_created(&w, &format!("rm -f '{plan}'"));
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r all 2 slices plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!Path::new(&plan).exists(), "{calls}");
+    assert!(calls.contains("o/r: all 2 slices served"), "{calls}");
+}
+
+#[test]
+fn a_plan_outside_the_pinned_wip_gets_no_order_and_sends_nothing() {
+    let w = world();
+    let targets = std::fs::read_to_string(&w.targets).unwrap();
+    let sha = plan_sha(&w);
+    let wip = target_field(&w, "wip");
+    let host = target_field(&w, "plan");
+    let plan = |p: &str| targets.replace(&format!("plan = '{PLAN}'"), &format!("plan = '{p}'"));
+    for (i, (text, why)) in [
+        (plan(&host), "is not a path inside the wip"),
+        (plan("../work/cake/live/pr.toml"), "is not a path inside the wip"),
+        (plan("cake/live/other.toml"), "cannot be read from the pinned wip"),
+        (targets.replace(&wip, "wip"), "is not a full commit id"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_ne!(text, targets);
+        std::fs::write(&w.targets, &text).unwrap();
+        for extra in [&[][..], &["--plan-order"][..]] {
+            let o = orders(&w, extra);
+            let out = String::from_utf8(o.stdout).unwrap();
+            assert!(!o.status.success() && out.contains(why), "{why}: {out}");
+            assert!(out.lines().all(|l| l.starts_with('#')), "no line to queue: {out}");
+        }
+        inbox(
+            &w,
+            &[serde_json::json!({"msg_id": format!("m{i}"), "from": "bobby", "text": format!("cake serve o/r pr/1 plan {sha}")})],
+        );
+        serve(&w);
+        let calls = std::fs::read_to_string(&w.log).unwrap();
+        assert!(calls.contains("bobby pr/1: nothing was sent: ") && calls.contains(why), "{why}: {calls}");
+        assert!(!calls.contains("-X POST"), "{calls}");
+        assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+    }
+    // a target that names no plan has cake's live one
+    std::fs::write(&w.targets, targets.replace(&format!("plan = '{PLAN}'\n"), "")).unwrap();
+    assert_eq!(plan_sha(&w), sha);
 }
 
 #[test]
@@ -1188,15 +1273,7 @@ fn the_plan_order_hash_changes_with_a_slices_content_when_every_title_and_body_i
 fn a_plan_that_cannot_be_served_whole_gets_no_plan_order() {
     let w = world();
     let sha = whole_plan_sha(&w);
-    let t = std::fs::read_to_string(&w.targets).unwrap();
-    let plan = t
-        .lines()
-        .find(|l| l.starts_with("plan"))
-        .unwrap()
-        .split('\'')
-        .nth(1)
-        .unwrap()
-        .to_string();
+    let plan = target_field(&w, "plan");
     let text = std::fs::read_to_string(&plan).unwrap();
     std::fs::write(&plan, text.replace("base='main'", "base='gh/main'")).unwrap();
     let o = orders(&w, &["--plan-order"]);
