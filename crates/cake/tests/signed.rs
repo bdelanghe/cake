@@ -1353,7 +1353,7 @@ fn a_plan_order_lists_every_stack_request_on_its_own_line() {
     assert_eq!(
         each,
         [
-            "# o/r: stack request 1 of 2, before the first slice: takes stack #384 apart",
+            "# o/r: stack request 1 of 2, before the first slice: takes stack #384 (holding #8 #7) apart",
             "# o/r: stack request 2 of 2, after the last slice: makes a stack, bottom first: #7, #8",
         ],
         "{out}"
