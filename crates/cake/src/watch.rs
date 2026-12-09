@@ -16,6 +16,8 @@
 //!    served.
 //!
 //! With `--land` it then runs `cake land --apply`, which lands only pinned, ready, green slices.
+//! A wip with `push_wip = true` (off by default) first has the clone's stood wip pushed to origin
+//! by `cake stand --push`'s steps (`crate::wip_push`); a refused push serves nothing.
 //! Never for empathic/*. A run is one pass: launchd (or the lander) starts it.
 //!
 //! An entry with `stand = true` is stood first, before anything above: the pass's own fetch sees
@@ -65,6 +67,11 @@ pub struct Wip {
     /// `<dir>/stand.json` when absent. Setting it alone never stands the wip
     #[serde(default)]
     pub stand_record: Option<PathBuf>,
+    /// opt in: push the clone's stood wip to origin first, by `cake stand --push`'s steps
+    /// (`crate::wip_push`: leased, over a kept commit, never a trunk, never Empathic). Off by
+    /// default: watch serves what origin holds and pushes no wip.
+    #[serde(default)]
+    pub push_wip: bool,
 }
 
 fn on() -> bool {
@@ -272,11 +279,47 @@ fn one(cake: &str, w: &Wip, targets: &Path, state: &Path, land: bool) -> Result<
             w.repo
         );
     }
+    // 0. opted in (`push_wip`): the stood wip goes to origin first, so the pass serves it. Unsigned,
+    // so only by cake stand --push's steps, which refuse Empathic too; refused, nothing is served.
+    let pushed = if w.push_wip {
+        let p = crate::wip_push::run(&crate::wip_push::Opts {
+            repo: &w.clone,
+            remote: "origin",
+            wip: &w.branch,
+            github_repo: &w.repo,
+            github: "gh",
+            plan_trunk: None,
+            apply: true,
+            unattended_wip_push: None,
+            expect_source: None,
+            expect_lease: None,
+            audit: None,
+        })
+        .with_context(|| {
+            format!(
+                "{}: push_wip is on and the wip was not pushed, so nothing was served",
+                w.branch
+            )
+        })?;
+        (p.state == "pushed").then(|| {
+            format!(
+                "pushed the wip {} -> {} (lease on it; kept on {})",
+                p.origin,
+                p.local,
+                p.backups.join(", ")
+            )
+        })
+    } else {
+        None
+    };
     let outcome = |head: &str, state: &str, detail: String| Outcome {
         branch: w.branch.clone(),
         head: head.into(),
         state: state.into(),
-        detail,
+        detail: match &pushed {
+            Some(p) => format!("{p}; {detail}"),
+            None => detail,
+        },
         stand: None,
     };
     let c = &w.clone;

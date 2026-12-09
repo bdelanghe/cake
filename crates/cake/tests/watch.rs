@@ -885,3 +885,103 @@ fn a_slice_branch_that_is_the_trunk_is_never_pushed() {
     assert_eq!(git(&w.origin, &["rev-parse", "stack/trunk"]), before);
     assert!(!calls(&w).contains("-X POST"), "{}", calls(&w));
 }
+
+/// The clone's wip/x stood past origin's (a new commit on a.txt, which the plan still cuts), with
+/// origin's commit kept on a backup branch as `cake stand --apply` keeps it. Origin's commit and
+/// the stood one.
+fn stood(w: &World) -> (String, String) {
+    let was = git(&w.work, &["rev-parse", "refs/remotes/origin/wip/x"]);
+    git(&w.work, &["branch", "backup/wip-t", &was]);
+    std::fs::write(w.work.join("a.txt"), "a\nA\nAA\n").unwrap();
+    git(&w.work, &["commit", "-qam", "wip: stood"]);
+    (was, git(&w.work, &["rev-parse", "wip/x"]))
+}
+
+/// The targets file, with `push_wip = true` on its wip.
+fn opted_in(w: &World, repo: &str) -> PathBuf {
+    let t = targets(w, repo, true);
+    let text = std::fs::read_to_string(&t).unwrap();
+    std::fs::write(&t, format!("{text}push_wip = true\n")).unwrap();
+    t
+}
+
+#[test]
+fn an_opted_in_wip_is_pushed_with_a_lease_first_and_the_pushed_head_is_served() {
+    let w = world();
+    let (was, stood) = stood(&w);
+    let v = watch(&w, &opted_in(&w, "o/r"));
+    assert_eq!(v[0]["state"], "served", "{v}");
+    assert_eq!(v[0]["head"], stood.as_str(), "{v}");
+    let detail = v[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(&format!("pushed the wip {was} -> {stood} (lease on it; kept on backup/wip-t)")),
+        "{v}"
+    );
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), stood);
+    // the backup stays
+    assert_eq!(git(&w.work, &["rev-parse", "backup/wip-t"]), was);
+    assert!(calls(&w).contains("-X POST repos/o/r/pulls"), "{}", calls(&w));
+}
+
+#[test]
+fn without_push_wip_watch_pushes_no_wip_and_serves_what_origin_holds() {
+    let w = world();
+    let (was, _) = stood(&w);
+    let v = watch(&w, &targets(&w, "o/r", true));
+    assert_eq!(v[0]["state"], "served", "{v}");
+    assert_eq!(v[0]["head"], was.as_str(), "{v}");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), was);
+}
+
+#[test]
+fn an_opted_in_wip_whose_origin_moved_is_refused_and_nothing_is_served() {
+    let w = world();
+    stood(&w);
+    // someone else moved origin's wip; the clone has not fetched it
+    let theirs = git(&w.origin, &["rev-parse", "main"]);
+    git(&w.origin, &["update-ref", "refs/heads/wip/x", &theirs]);
+    let v = watch(&w, &opted_in(&w, "o/r"));
+    assert_eq!(v[0]["state"], "failed", "{v}");
+    let detail = v[0]["detail"].as_str().unwrap();
+    assert!(detail.contains("push_wip is on and the wip was not pushed"), "{v}");
+    assert!(detail.contains("moved"), "{v}");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), theirs);
+    assert!(git(&w.origin, &["for-each-ref", "refs/heads/stack"]).is_empty());
+    assert!(!calls(&w).contains("-X POST"), "{}", calls(&w));
+}
+
+#[test]
+fn an_opted_in_wip_with_no_backup_or_on_a_trunk_is_not_pushed() {
+    // no backup keeps origin's commit
+    let w = world();
+    let (was, _) = stood(&w);
+    git(&w.work, &["branch", "-D", "backup/wip-t"]);
+    let v = watch(&w, &opted_in(&w, "o/r"));
+    assert_eq!(v[0]["state"], "failed", "{v}");
+    assert!(v[0]["detail"].as_str().unwrap().contains("kept on no backup/wip-* branch"), "{v}");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), was);
+    assert!(!calls(&w).contains("-X POST"), "{}", calls(&w));
+    // the clone's origin/HEAD names the wip: it is a trunk here, and is never pushed
+    let w = world();
+    let (was, _) = stood(&w);
+    git(
+        &w.work,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/wip/x"],
+    );
+    let v = watch(&w, &opted_in(&w, "o/r"));
+    assert_eq!(v[0]["state"], "failed", "{v}");
+    assert!(v[0]["detail"].as_str().unwrap().contains("is a trunk"), "{v}");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), was);
+    assert!(!calls(&w).contains("-X POST"), "{}", calls(&w));
+}
+
+#[test]
+fn an_opted_in_empathic_wip_is_neither_pushed_nor_watched() {
+    let w = world();
+    let (was, _) = stood(&w);
+    let v = watch(&w, &opted_in(&w, "empathic/toolpath"));
+    assert_eq!(v[0]["state"], "failed", "{v}");
+    assert!(v[0]["detail"].as_str().unwrap().contains("never watched"), "{v}");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), was);
+    assert!(calls(&w).is_empty(), "{}", calls(&w));
+}
