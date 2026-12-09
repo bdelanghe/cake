@@ -309,8 +309,8 @@ pub const TARGET_BUDGET: usize = 12;
 const BAKER_DOORS: usize = 4;
 /// The pins on one screen: each is three lines.
 const PINS: usize = 3;
-/// The selectors on one screen of a fridge.
-const FRIDGE: usize = 8;
+/// The entries on one screen of a fridge: each is a selector, its state and its reason.
+const FRIDGE: usize = 4;
 /// The cakes on one screen of the window's shelf.
 const WINDOW: usize = 3;
 
@@ -1452,8 +1452,16 @@ impl Ui {
             esc(cut.fridge.why.as_deref().unwrap_or("no reason given"))
         );
         b += "<div class=\"card\">";
-        for t in cut.fridge.take.iter().skip(start).take(FRIDGE) {
-            b += &format!("<div><code>{}</code></div>", esc(t));
+        // why each is held, its state and its age, from the wip's records: oldest first
+        let records = cake_core::qual::read(&w.clone, &self.rev(w)?)?;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let entries = cake_core::fridge::entries(&cut, &records, now);
+        for e in entries.iter().skip(start).take(FRIDGE) {
+            let line = e.line();
+            let said = line.strip_prefix(e.take.as_str()).unwrap_or(&line);
+            b += &format!("<div><code>{}</code>{}</div>", esc(&e.take), esc(said));
         }
         b += "</div>";
         b += &rotary(
