@@ -61,13 +61,13 @@ fn world_at(full_name: &str) -> World {
         &gh,
         format!(
             "#!/bin/sh\necho \"$*\" >> '{log}'\ncat > /dev/null\nok() {{ printf 'HTTP/2.0 200 OK\\n\\n'; }}\ncase \"$*\" in\n\
-             *'-X PUT'*merge-async*) [ -f '{d}/after-merge.json' ] && cp '{d}/after-merge.json' '{d}/pr.json'; printf 'HTTP/2.0 202 Accepted\\n\\n{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\"}}}}' ;;\n\
+             *'-X PUT'*merge-async*) [ -f '{d}/after-merge.json' ] && cp '{d}/after-merge.json' '{d}/pr.json'; [ -f '{d}/read-fails-after-merge' ] && touch '{d}/read-fails'; printf 'HTTP/2.0 202 Accepted\\n\\n{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\"}}}}' ;;\n\
              *merge-async/u1*) ok; printf '{{\"status\":\"merged\",\"details\":{{\"message\":\"merged\"}}}}' ;;\n\
              *check-runs*) ok; cat '{d}/checks.json' ;;\n\
              *rules/branches/*) ok; printf '[]' ;;\n\
              *stacks*) ok; printf '[]' ;;\n\
              *'pulls?head='*) ok; cat '{d}/pulls.json' ;;\n\
-             *pulls/2*) ok; cat '{d}/pr.json' ;;\n\
+             *pulls/2*) if [ -f '{d}/read-fails' ]; then printf 'HTTP/2.0 500 Internal Server Error\\n\\n{{\"message\":\"Server Error\"}}'; else ok; cat '{d}/pr.json'; fi ;;\n\
              *) printf 'HTTP/2.0 404 Not Found\\n\\n{{\"message\":\"Not Found\"}}' ;;\n\
              esac\n",
             log = log.display(),
@@ -185,12 +185,21 @@ fn another_name_for_an_empathic_repository_lands_nothing_unsigned() {
 /// under an argument that names no gated owner.
 #[test]
 fn a_pull_request_github_does_not_describe_lands_nothing_unsigned() {
-    // the read fails outright
+    // the read fails outright: GitHub answers the pull request with a 500, which is an error to
+    // cake's reader (an answer of 200 with no body is not: that is the next case)
+    let w = world_at("o/r");
+    std::fs::write(w.dir.join("read-fails"), "").unwrap();
+    let o = land(&w, "o/r");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "landed with the pull request unread");
+    assert!(err.contains("without Bobby's signature"), "{err}");
+    assert_eq!(merges(&w), 0);
+    // the read answers with nothing in it
     let w = world_at("o/r");
     std::fs::remove_file(w.dir.join("pr.json")).unwrap();
     let o = land(&w, "o/r");
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(!o.status.success(), "landed with the pull request unread");
+    assert!(!o.status.success(), "landed with an empty answer");
     assert!(err.contains("without Bobby's signature"), "{err}");
     assert_eq!(merges(&w), 0);
     // the read answers, without saying whose repository it is
@@ -361,6 +370,23 @@ mod signed {
         assert!(err.contains("MERGED OFF THE SIGNED BASE"), "{err}");
         let a = audit(&w);
         assert!(a.contains("\"off_signed_base\"") && a.contains("`release`"), "{a}");
+    }
+
+    /// A pull request that cannot be read back after the merge is not reported as merged off the
+    /// signed base: cake does not know, and says that instead, on stderr and in the audit line.
+    #[test]
+    fn a_base_that_cannot_be_read_after_the_merge_is_said_to_be_unchecked_not_off() {
+        let w = world();
+        // the stand-in GitHub answers the pull request with a 500 from the merge on
+        std::fs::write(w.dir.join("read-fails-after-merge"), "").unwrap();
+        let (s, root) = (signer(&w, &ROOT), testkey::spki(&ROOT));
+        let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SE_SIGNER", &s), ("CAKE_TEST_ROOT_SPKI", &root)]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(merges(&w), 1, "{err}");
+        assert!(!err.contains("MERGED OFF THE SIGNED BASE"), "{err}");
+        assert!(err.contains("could not be read afterwards"), "{err}");
+        let a = audit(&w);
+        assert!(a.contains("\"signed_base_unchecked\"") && !a.contains("off_signed_base"), "{a}");
     }
 
     /// The same signer program holding any other key: refused, nothing sent.

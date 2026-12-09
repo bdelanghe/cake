@@ -6,7 +6,7 @@ The README has the idea and a dry-run quick start. This is the rest. Merging, ap
 
 ## The pipeline, in order
 
-1. **Plan.** `cake plan` drafts the **cut** (a TOML file, default `cake/slice/cut.toml`; `cake/slice/pr.toml`, its first name, is read when only it exists) from the wip, the batter: one slice per top-level directory, each standing on the trunk. A slice that needs another is chained onto it (`cake deps`). Edit it; `cake move <path#id> <slice|fridge>` sends one hunk elsewhere. The wip is `--wip` (default `HEAD`), the base `--base` (default `main`, else the plan's `[meta] base`).
+1. **Plan.** `cake plan` drafts the **cut** (a TOML file, default `cake/slice/cut.toml`; `cake/slice/pr.toml`, its first name, is read when only it exists) from the wip, the batter: one slice per top-level directory, each standing on the trunk. A slice that needs another is chained onto it (`cake deps`). Edit it; `cake move <path#id> <slice|fridge>` sends one hunk elsewhere. The wip is `--wip` (default `HEAD`), the base `--base` (default: the plan's `[meta] base`, else `main`).
 2. **Ice.** `cake ice` proves the cut lossless and writes `cake.lock`. `cake crumbs` says which hunks nobody claimed; `cake deps` what a slice needs from a later one. `cake ice --check` is the read-only CI gate.
 3. **Bake.** `cake bake --apply` makes one local branch per slice from the wip (nothing is pushed).
 4. **Push** the slice branches (you, or `cake watch`; `cake serve` never pushes).
@@ -169,12 +169,12 @@ Lines are compared by path, side and text key, never by number: a rebase that on
 
 ## Verbs
 
-Every verb takes `--json` (one JSON value on stdout, the same data the text shows). Status: **built** (on main, tested), **partial**, **in review**, **not built**.
+Every verb but `unpin`, `signed-serve` and `serve ui` takes `--json` (one JSON value on stdout, the same data the text shows). Status: **built** (on main, tested), **partial**, **in review**, **not built**.
 
 | verb | what it does | status |
 |---|---|---|
 | `plan` | draft a plan from the wip (see "Chains") | built |
-| `plan --from-pr-records <dir> [--linear] [--never SEL]` | draft it from PR records: per-PR notes `NN-<slug>.md` with `## Paths`, `## Proves`, `## Why`, `## What changes` (HOLD.md = the fridge); `--linear` stacks each on the one before | built |
+| `plan --from-pr-records <dir> [--linear] [--never SEL]` | draft it from PR records: per-PR notes `NN-<slug>.md`: a line starting `Paths (` followed by a fenced block of jj fileset patterns, and optional `## Proves`, `## Why`, `## What changes` (HOLD.md's Paths block = the fridge); `--linear` stacks each on the one before | built |
 | `slice` | each slice's patch and tree into `--out` | built |
 | <img src="../assets/verb-ice.png" alt="cake ice: the cake mascot in sunglasses among ice crystals, with a green check mark" width="110"><br>`ice`, `ice --check` | prove the cut lossless, write `cake.lock`; `--check` is read-only and fails unless iced and `cake.lock` matches (with `--github-repo o/r --open pulls.json [--stacks stacks.json]` also if GitHub drifted from what cake derives) | built |
 | <img src="../assets/verb-show.png" alt="cake show: the cake mascot reading a map of a branching diagram" width="110"> <img src="../assets/verb-fridge.png" alt="cake fridge: the cake mascot resting beside an open fridge holding two slices" width="110"><br>`crumbs`, `fridge`, `list`, `show` | unclaimed hunks; the fridge and why; every hunk with its id; the whole cake | built |

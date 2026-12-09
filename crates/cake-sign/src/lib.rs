@@ -1064,9 +1064,12 @@ mod tests {
         let rp = rp();
         let c = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
         let pk = passkeys(&testkey::spki(&ROOT), &rp, &[c]);
-        // recorded, not required: p256 takes both forms today
-        let twin_verifies = verify_passkey(&pk, &s.text(), &q, now(), PROOF_MAX_AGE).is_ok();
-        println!("the n - s form verifies: {twin_verifies}");
+        // why the marks are named for what was signed: p256 takes both forms, so marks named
+        // for the signature's bytes would let one tap land twice
+        assert!(
+            verify_passkey(&pk, &s.text(), &q, now(), PROOF_MAX_AGE).is_ok(),
+            "p256 no longer verifies the n - s form of a signature. Nothing is less safe for that: the used marks do not depend on it. Drop this assertion and keep the rest"
+        );
         take_once(d.path(), &s.id(), &s.text(), &p).unwrap();
         let e = take_once(d.path(), &s.id(), &s.text(), &q).unwrap_err();
         assert!(e.to_string().contains("already used"), "{e}");
