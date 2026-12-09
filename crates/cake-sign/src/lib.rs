@@ -542,6 +542,9 @@ pub const GRANT_MAX_LIFE: u64 = 90 * 24 * 60 * 60;
 pub const GRANT_TEXT_MAX: usize = 300;
 /// The label of a passkey as the prompt shows it is at most this long.
 const LABEL_SHOWN: usize = 16;
+/// How many of those are the label's first characters when it is longer; the rest, after `..`,
+/// are its last.
+const LABEL_HEAD: usize = 8;
 
 /// The floor a grant's issue time is held to. Always [`GRANT_NOT_BEFORE`] in a packaged build; a
 /// build with the `test-signers` feature (tests only) takes `CAKE_TEST_GRANT_NOT_BEFORE` instead
@@ -628,17 +631,32 @@ impl Granted {
         hex(&sha256(format!("{}\n{}", self.id, self.cose).as_bytes()))[..8].to_string()
     }
 
-    /// The label chitin registered (which the root signed), in plain characters and at most
-    /// [`LABEL_SHOWN`] long; a passkey with none is called `passkey`.
+    /// The label chitin registered (which the root signed) as the prompt shows it: in plain
+    /// characters, runs of spaces as one space (the signer shows them as one), and at most
+    /// [`LABEL_SHOWN`] long. A longer label keeps its first [`LABEL_HEAD`] characters and its
+    /// last ones around `..`, since device names mostly differ at the end ("... iPhone 15",
+    /// "... iPhone 16"). A passkey with no label is called `passkey`. This form is for reading
+    /// only: no lookup matches it (see [`choose`]).
     pub fn shown_label(&self) -> String {
-        let l: String = self
+        let plain: String = self
             .label
             .trim()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || " -_.'".contains(c) { c } else { '?' })
-            .take(LABEL_SHOWN)
             .collect();
-        if l.is_empty() { "passkey".into() } else { l }
+        let l: Vec<char> = plain.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").chars().collect();
+        if l.is_empty() {
+            "passkey".into()
+        } else if l.len() <= LABEL_SHOWN {
+            l.into_iter().collect()
+        } else {
+            let tail = LABEL_SHOWN - LABEL_HEAD - 2;
+            format!(
+                "{}..{}",
+                l[..LABEL_HEAD].iter().collect::<String>(),
+                l[l.len() - tail..].iter().collect::<String>()
+            )
+        }
     }
 
     /// The name read out in the prompt, the notice and the status: the label, then `#` and the
@@ -658,7 +676,7 @@ fn same_labels(list: &[Granted]) -> Option<String> {
         .collect();
     (!twice.is_empty()).then(|| {
         format!(
-            "these passkeys go by the same label and a grant names each passkey unmistakably: {}. Grant only one of them (name it by its hash, as in `--add '#{}'`), or register the other again under another label",
+            "these passkeys would show the same label in the prompt and a grant names each passkey unmistakably: {}. Grant only one of them (name it by its hash, as in `--add '#{}'`), or register the other again under another label",
             twice.join(", "),
             list.iter()
                 .find(|p| twice.contains(&p.name()))
@@ -853,14 +871,23 @@ pub fn choose(
         }
     };
     let pick = |word: &str, pool: &[Credential], of: &str| -> Result<Credential> {
+        // A word names a passkey by its hash, its id or its whole label as registered, never
+        // by the shortened label the prompt shows: two labels can shorten alike, and whoever
+        // can edit the credentials file could then hide one entry so the short form picks the
+        // other.
         let w = word.trim_start_matches('#');
         let hit: Vec<&Credential> = pool
             .iter()
-            .filter(|c| {
-                let g = Granted::of(c);
-                c.id == word || g.hash() == w || c.label == word || g.shown_label() == word
-            })
+            .filter(|c| c.id == word || Granted::of(c).hash() == w || c.label == word)
             .collect();
+        let short = pool.iter().find(|c| Granted::of(c).shown_label() == word);
+        if let (true, Some(c)) = (hit.is_empty(), short) {
+            bail!(
+                "nothing was asked: `{word}` is a label as cake shortens it, which names no passkey; name the one you mean by its hash, as in `'#{}'` ({})",
+                Granted::of(c).hash(),
+                names(pool)
+            );
+        }
         match hit.as_slice() {
             [one] => Ok((*one).clone()),
             [] => bail!("nothing was asked: `{word}` is none of {of} ({})", names(pool)),
@@ -1959,7 +1986,7 @@ mod tests {
         // a label cannot put words into the prompt
         let odd = testkey::labelled(&ROOT, &PASS, &rp(), "cred-1", "phone\nmay bypass; ");
         let g = testkey::grant(&ROOT, &rp(), &[odd], 1000, 90);
-        assert!(g.text().contains("phone?may bypass #"), "{}", g.text());
+        assert!(g.text().contains(": phone?ma..ypass? #"), "{}", g.text());
         assert!(!g.text().contains('\n'));
     }
 
@@ -1977,7 +2004,7 @@ mod tests {
         let g = propose_grant(&rp(), &three, 1_796_774_400, 90).unwrap();
         let n = g.text().chars().count();
         assert!(n <= GRANT_TEXT_MAX && n > GRANT_TEXT_MAX - 25, "{n}: {}", g.text());
-        assert!(g.text().contains("M2 Bobby's iPhon #"), "{}", g.text());
+        assert!(g.text().contains("M2 Bobby..d more #"), "{}", g.text());
         // and so does their renewal, whose note is the longest one that changes nothing: it
         // names the grant renewed, here an expired one
         let base = testkey::resign(&ROOT, g);
@@ -2233,6 +2260,65 @@ mod tests {
         let g = testkey::resign(&ROOT, propose_grant(&rp(), &one, 1000, 90).unwrap());
         let pk = granted(&root, &rp(), &reg, Some(&g), 2000, 1).unwrap();
         assert_eq!(pk.keys.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(), ["cred-2"]);
+    }
+
+    /// Two phones whose names differ only at the end. The prompt tells them apart, and no
+    /// lookup takes the shortened label: with the new phone's entry hidden from the
+    /// credentials file, nothing short of the lost phone's own whole label, id or hash picks it.
+    #[test]
+    fn two_phones_named_alike_stay_apart_and_a_shortened_label_names_neither() {
+        let root = testkey::spki(&ROOT);
+        let lost = testkey::labelled(&ROOT, &PASS, &rp(), "cred-1", "Bobby's iPhone 15");
+        let new = testkey::labelled(&ROOT, &AGENT, &rp(), "cred-2", "Bobby's iPhone 16");
+        let (l, n) = (Granted::of(&lost), Granted::of(&new));
+        assert_eq!(l.shown_label(), "Bobby's ..one 15");
+        assert_eq!(n.shown_label(), "Bobby's ..one 16");
+        // both in one grant, each under its own name
+        let reg = [lost.clone(), new.clone()];
+        let both = choose(5000, &reg, None, true, &[], &[]).unwrap();
+        let g = testkey::resign(&ROOT, propose_grant(&rp(), &both, 1000, 90).unwrap());
+        assert!(g.text().contains("Bobby's ..one 15 #") && g.text().contains("Bobby's ..one 16 #"), "{}", g.text());
+        assert_eq!(granted(&root, &rp(), &reg, Some(&g), 2000, 1).unwrap().keys.len(), 2);
+        // the new phone's entry is hidden: only the lost one is registered. No short form of
+        // a label picks it, and the new phone's names pick nothing.
+        let hidden = [lost.clone()];
+        for word in ["Bobby's iPhone 1", "Bobby's iPhone", "Bobby's ..one 15", "Bobby's ..one 16", "Bobby's iPhone 16"] {
+            let e = choose(5000, &hidden, None, false, &words(&[word]), &[]).unwrap_err().to_string();
+            assert!(e.contains("nothing was asked"), "{word}: {e}");
+        }
+        let e = choose(5000, &hidden, None, false, &words(&["Bobby's ..one 15"]), &[]).unwrap_err().to_string();
+        assert!(e.contains("as cake shortens it") && e.contains(&format!("'#{}'", l.hash())), "{e}");
+        assert!(choose(5000, &hidden, None, false, &[format!("#{}", n.hash())], &[]).is_err());
+        // with both registered the same holds, and the hash or the whole label picks one
+        for word in ["Bobby's iPhone 1", "Bobby's ..one 16"] {
+            assert!(choose(5000, &reg, None, false, &words(&[word]), &[]).is_err(), "{word}");
+        }
+        for word in [format!("#{}", n.hash()), "Bobby's iPhone 16".to_string()] {
+            let one = choose(5000, &reg, None, false, &[word], &[]).unwrap();
+            let g = propose_grant(&rp(), &one, 1000, 90).unwrap();
+            assert_eq!(g.passkeys.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["cred-2"]);
+        }
+        // labels that still shorten alike, or differ only in spaces the prompt shows as one,
+        // are not granted together, and a grant naming both does not count
+        for (a, b) in [("Bobby's iPhone 15 Pro", "Bobby's iPad 15 Pro"), ("my  phone", "my phone"), ("abcdefghijklmno", "abcdefghijklmno  x")] {
+            let pair = [
+                testkey::labelled(&ROOT, &PASS, &rp(), "cred-1", a),
+                testkey::labelled(&ROOT, &AGENT, &rp(), "cred-2", b),
+            ];
+            let all = choose(5000, &pair, None, true, &[], &[]).unwrap();
+            let shown: Vec<String> = pair.iter().map(|c| Granted::of(c).shown_label()).collect();
+            if a.starts_with("abc") {
+                // these two differ in what is shown, so they may share a grant
+                assert_ne!(shown[0], shown[1]);
+                assert!(!propose_grant(&rp(), &all, 1000, 90).unwrap().text().contains("  "));
+                continue;
+            }
+            assert_eq!(shown[0], shown[1], "{a}");
+            let e = propose_grant(&rp(), &all, 1000, 90).unwrap_err().to_string();
+            assert!(e.contains("nothing was asked") && e.contains("same label"), "{a}: {e}");
+            let signed = testkey::grant(&ROOT, &rp(), &pair, 1000, 90);
+            assert!(signed.verify(&root, &rp(), 2000, 1).is_err(), "{a}");
+        }
     }
 
     #[test]

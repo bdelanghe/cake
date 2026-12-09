@@ -746,6 +746,32 @@ mod signed {
         assert_eq!(named(&w), ["cred-1"]);
     }
 
+    /// A lost phone and its replacement, named alike. With the new phone's entry hidden from
+    /// the credentials file, the label as cake shortens it, or any other short form, asks
+    /// nothing and changes nothing; the hash names the one meant.
+    #[test]
+    fn a_shortened_label_adds_no_passkey_and_the_hash_does() {
+        let (w, rp, root) = passkey_world();
+        let phone = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
+        let lost = testkey::labelled(&ROOT, &OTHER, &rp, "cred-2", "Bobby's iPhone 15");
+        std::fs::write(w.dir.join("creds.json"), serde_json::json!({ "credentials": [phone, lost] }).to_string()).unwrap();
+        let s = signer(&w, &ROOT);
+        let env = [("CAKE_SE_SIGNER", s.as_str()), ("CAKE_TEST_ROOT_SPKI", root.as_str())];
+        let before = std::fs::read(w.dir.join("grant.json")).unwrap();
+        for word in ["Bobby's iPhone 1", "Bobby's ..one 15", "Bobby's iPhone 16"] {
+            let o = passkeys(&w, &env, &["grant", "--add", word]);
+            assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("nothing was asked"), "{word}: {o:?}");
+            assert_eq!(std::fs::read(w.dir.join("grant.json")).unwrap(), before);
+        }
+        let o = passkeys(&w, &env, &["grant", "--add", "Bobby's ..one 15"]);
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(err.contains("as cake shortens it"), "{err}");
+        let hash = err.split("'#").nth(1).unwrap()[..8].to_string();
+        let o = passkeys(&w, &env, &["grant", "--add", &format!("#{hash}")]);
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains(&format!(". New: Bobby's ..one 15 #{hash}")), "{o:?}");
+        assert_eq!(grant_on_disk(&w).passkeys.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), ["cred-1", "cred-2"]);
+    }
+
     /// Revoking is raising the floor (in a release; here the test build's stand-in for it). It
     /// ends the grant on disk; deleting the grant file does not let anything start over below
     /// it; the older grant put back counts for nothing; the grant Bobby signs afterwards counts.
