@@ -653,13 +653,13 @@ mod signed {
         let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         assert!(o.status.success(), "{err}");
         assert!(err.contains("cake: 1 passkey may approve landing pull requests, never one bypassing branch rules: test phone #"), "{err}");
-        assert!(err.contains("in the Touch ID prompt itself, not on this line") && err.contains(" UTC. No earlier grant counts. ("), "{err}");
+        assert!(err.contains("in the Touch ID prompt itself, not on this line") && err.contains(" UTC. No earlier grant counts. (") && err.contains(". From now, ") && err.contains("is this minute in UTC ("), "{err}");
         assert!(out.contains("Granted: 1 passkey(s) may approve a landing until") && out.contains(" UTC: test phone #"), "{out}");
         assert!(grant_on_disk(&w).text().chars().count() <= cake_sign::GRANT_TEXT_MAX);
         // the renewal: nothing named, the same passkey, and the text says nothing changed
         let o = passkeys(&w, &env, &["grant", "--days", "30"]);
         let err = String::from_utf8_lossy(&o.stderr);
-        assert!(o.status.success() && err.contains("Same as the last grant."), "{err}");
+        assert!(o.status.success() && err.contains(". Same as grant of "), "{err}");
         let g = grant_on_disk(&w);
         assert_eq!(g.expires - g.issued, 30 * 86_400);
         let o = passkeys(&w, &env, &["status"]);
@@ -693,7 +693,7 @@ mod signed {
         assert_eq!(named(&w), ["cred-1"]);
         // he adds the tablet by name, then drops it
         let o = passkeys(&w, &env, &["grant", "--add", "tablet"]);
-        assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains(". New: tablet #"), "{o:?}");
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains(". New: tablet #") && String::from_utf8_lossy(&o.stderr).contains(". Changes grant of "), "{o:?}");
         assert_eq!(named(&w), ["cred-1", "cred-2"]);
         let o = passkeys(&w, &env, &["grant", "--drop", "tablet"]);
         assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains(". Dropped: tablet #"), "{o:?}");
@@ -701,9 +701,28 @@ mod signed {
         // two routine renewals later the tablet is still out, and its passkey lands nothing
         for _ in 0..2 {
             let o = passkeys(&w, &env, &["grant"]);
-            assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains("Same as the last grant."), "{o:?}");
+            assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains(". Same as grant of "), "{o:?}");
             assert_eq!(named(&w), ["cred-1"]);
         }
+        // What a renewal cannot know: the grant file is the user's file, and an older grant
+        // that names the tablet, put back in it, is the set a plain renewal takes. The text
+        // Bobby is asked to sign then names two passkeys, the tablet among them, and says which
+        // grant it renews by that grant's start, and that it is expired when it is. Nothing is
+        // granted unless he signs that text.
+        let current = std::fs::read(w.dir.join("grant.json")).unwrap();
+        let day = 86_400;
+        for (age, expired) in [(60 * day, ""), (91 * day, "expired ")] {
+            let older = testkey::grant(&ROOT, &rp, &[phone.clone(), tablet.clone()], cake_sign::now() - age, 90);
+            cake_sign::write_grant(&w.dir.join("grant.json"), &older).unwrap();
+            let cancel = script(&w, "cancel-signer", "cat > /dev/null; exit 2");
+            let o = passkeys(&w, &[("CAKE_SE_SIGNER", &cancel), ("CAKE_TEST_ROOT_SPKI", &root)], &["grant"]);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success() && err.contains("nothing changed"), "{err}");
+            assert!(err.contains("cake: 2 passkeys may approve") && err.contains(", tablet #"), "{err}");
+            let said = format!(". Same as {expired}grant of {}.", &cake_sign::stamp(older.issued)[..16]);
+            assert!(err.contains(&said), "{said}: {err}");
+        }
+        std::fs::write(w.dir.join("grant.json"), &current).unwrap();
         let st = statement("empathic/toolpath");
         let iat = cake_sign::now();
         let a = testkey::assertion(&OTHER, &rp, "cred-2", &cake_sign::challenge(&st.text(), iat), 5);

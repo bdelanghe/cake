@@ -527,6 +527,12 @@ pub const GRANT_RECIPIENT: &str = "cake-land-passkeys";
 /// the issue time is in the text Bobby signed, and a grant dated later than the clock is refused,
 /// so every grant that counted before the raise is below it, whatever file is kept, deleted or
 /// put back. Bobby then signs a new grant.
+///
+/// What it does not end: a grant signed with a start still ahead of the raise. Nothing here
+/// records when a grant was really signed, only the start its text says, so a grant Bobby was
+/// brought to sign for a later date is refused until that date and counts from then on, above
+/// any floor set before it. cake itself only ever proposes a grant that starts now, and the text
+/// says "From now" before the start so that a later one reads wrong in the prompt.
 pub const GRANT_NOT_BEFORE: u64 = 1_796_774_400;
 /// A grant lasts at most this long from its issue, whatever it says: 90 days.
 pub const GRANT_MAX_LIFE: u64 = 90 * 24 * 60 * 60;
@@ -535,7 +541,7 @@ pub const GRANT_MAX_LIFE: u64 = 90 * 24 * 60 * 60;
 /// middle), and what Bobby signs here he must be able to read from start to end.
 pub const GRANT_TEXT_MAX: usize = 300;
 /// The label of a passkey as the prompt shows it is at most this long.
-const LABEL_SHOWN: usize = 24;
+const LABEL_SHOWN: usize = 16;
 
 /// The floor a grant's issue time is held to. Always [`GRANT_NOT_BEFORE`] in a packaged build; a
 /// build with the `test-signers` feature (tests only) takes `CAKE_TEST_GRANT_NOT_BEFORE` instead
@@ -680,7 +686,7 @@ impl Grant {
                 .as_bytes(),
         ));
         format!(
-            "cake: {} passkey{} may approve landing pull requests, never one bypassing branch rules: {}. Valid {} to {} UTC. {} ({})",
+            "cake: {} passkey{} may approve landing pull requests, never one bypassing branch rules: {}. From now, {}, to {} UTC. {} ({})",
             self.passkeys.len(),
             if self.passkeys.len() == 1 { "" } else { "s" },
             names.join(", "),
@@ -831,6 +837,7 @@ pub struct Choice {
 /// hash, its id, or a label that only one passkey has; `all` asks for every registered one. With
 /// no `previous`, something must be asked.
 pub fn choose(
+    now: u64,
     registered: &[Credential],
     previous: Option<&Grant>,
     all: bool,
@@ -888,7 +895,7 @@ pub fn choose(
             "nothing was asked: {}. Registered and endorsed here: {}. Say which may approve a landing: `cake passkeys grant --all` for all of them, or `--add NAME` for each",
             match previous {
                 None => "no earlier grant Bobby signed counts here, so there is no set to renew".to_string(),
-                Some(_) => "no passkey of the last grant is left in this one".to_string(),
+                Some(_) => "no passkey of the grant on this machine is left in this one".to_string(),
             },
             names(registered)
         );
@@ -914,10 +921,17 @@ pub fn choose(
             if !gone.is_empty() {
                 parts.push(format!("Dropped: {}.", gone.join(", ")));
             }
+            // which grant this one renews, by its start: the grant file is the user's file, and
+            // an older grant put back in it shows here by its older date
+            let base = format!(
+                "{}grant of {}",
+                if now >= g.expires { "expired " } else { "" },
+                &stamp(g.issued)[..16]
+            );
             if parts.is_empty() {
-                "Same as the last grant.".to_string()
+                format!("Same as {base}.")
             } else {
-                parts.join(" ")
+                format!("Changes {base}. {}", parts.join(" "))
             }
         }
     };
@@ -1108,7 +1122,7 @@ pub fn verify_passkey(
             "grant": grant,
         }),
         notice: Some(format!(
-            "NOTICE: a passkey, not Touch ID at this machine, approved this: {text}. Passkey: {name} ({under}). If this was not Bobby: raise GRANT_NOT_BEFORE in cake-sign to now and release cake, which ends every grant signed so far."
+            "NOTICE: a passkey, not Touch ID at this machine, approved this: {text}. Passkey: {name} ({under}). If this was not Bobby: raise GRANT_NOT_BEFORE in cake-sign to now and release cake, which ends every grant whose start has passed (not one signed with a start still ahead)."
         )),
     })
 }
@@ -1934,7 +1948,7 @@ mod tests {
         assert_eq!(h.len(), 8);
         let t = g.text();
         assert!(
-            t.starts_with(&format!("cake: 1 passkey may approve landing pull requests, never one bypassing branch rules: test phone #{h}. Valid 2026-12-09 00:00:00 to 2027-03-09 00:00:00 UTC. No earlier grant counts. (")),
+            t.starts_with(&format!("cake: 1 passkey may approve landing pull requests, never one bypassing branch rules: test phone #{h}. From now, 2026-12-09 00:00:00, to 2027-03-09 00:00:00 UTC. No earlier grant counts. (")),
             "{t}"
         );
         // the same label on another key or another id reads differently
@@ -1945,7 +1959,7 @@ mod tests {
         // a label cannot put words into the prompt
         let odd = testkey::labelled(&ROOT, &PASS, &rp(), "cred-1", "phone\nmay bypass; ");
         let g = testkey::grant(&ROOT, &rp(), &[odd], 1000, 90);
-        assert!(g.text().contains("phone?may bypass? #"), "{}", g.text());
+        assert!(g.text().contains("phone?may bypass #"), "{}", g.text());
         assert!(!g.text().contains('\n'));
     }
 
@@ -1956,15 +1970,23 @@ mod tests {
         let root = testkey::spki(&ROOT);
         let mk = |n: usize| -> Vec<Credential> {
             (0..n)
-                .map(|i| testkey::labelled(&ROOT, &PASS, &rp(), &format!("cred-{i}"), &format!("Bobby's iPhone 17 Pro M{i} and more")))
+                .map(|i| testkey::labelled(&ROOT, &PASS, &rp(), &format!("cred-{i}"), &format!("M{i} Bobby's iPhone 17 Pro and more")))
                 .collect()
         };
-        let three = choose(&mk(3), None, true, &[], &[]).unwrap();
+        let three = choose(5000, &mk(3), None, true, &[], &[]).unwrap();
         let g = propose_grant(&rp(), &three, 1_796_774_400, 90).unwrap();
         let n = g.text().chars().count();
-        assert!(n <= GRANT_TEXT_MAX && n > GRANT_TEXT_MAX - 20, "{n}: {}", g.text());
-        assert!(g.text().contains("Bobby's iPhone 17 Pro M2 #"), "{}", g.text());
-        let four = choose(&mk(4), None, true, &[], &[]).unwrap();
+        assert!(n <= GRANT_TEXT_MAX && n > GRANT_TEXT_MAX - 25, "{n}: {}", g.text());
+        assert!(g.text().contains("M2 Bobby's iPhon #"), "{}", g.text());
+        // and so does their renewal, whose note is the longest one that changes nothing: it
+        // names the grant renewed, here an expired one
+        let base = testkey::resign(&ROOT, g);
+        let late = base.expires + 86_400;
+        let renewal = choose(late, &mk(3), Some(&base), false, &[], &[]).unwrap();
+        assert_eq!(renewal.note, "Same as expired grant of 2026-12-09 00:00.");
+        let n = propose_grant(&rp(), &renewal, late, 90).unwrap().text().chars().count();
+        assert!(n <= GRANT_TEXT_MAX && n > GRANT_TEXT_MAX - 10, "{n}");
+        let four = choose(5000, &mk(4), None, true, &[], &[]).unwrap();
         let e = propose_grant(&rp(), &four, 1_796_774_400, 90).unwrap_err().to_string();
         assert!(e.contains("nothing was asked") && e.contains("shorter labels"), "{e}");
         // signed all the same (an agent called the signer itself): it does not count
@@ -2053,6 +2075,14 @@ mod tests {
             moved.issued = floor;
             assert!(moved.verify(&root, &rp(), floor + 10, floor).unwrap_err().to_string().contains("not signed by Bobby's key"));
         }
+        // What the raise does not end: a grant signed before it with a start still ahead. It is
+        // refused until its start, and from then it counts, above the floor. cake proposes no
+        // such grant (`propose_grant` starts at the time it is given, and the verb gives now);
+        // one signed outside cake reads "From now, <a later time>" in the prompt.
+        let post = testkey::grant(&ROOT, &rp(), &c, floor + 100 * 86_400, 90);
+        assert!(post.verify(&root, &rp(), floor + 10, floor).unwrap_err().to_string().contains("future"));
+        post.verify(&root, &rp(), floor + 100 * 86_400, floor).unwrap();
+        assert!(post.text().contains(&format!(". From now, {}, to ", stamp(post.issued))));
         // the grant Bobby signs after the raise counts, with no earlier grant anywhere
         let fresh = testkey::grant(&ROOT, &rp(), &c, floor + 5, 90);
         assert_eq!(granted(&root, &rp(), &c, Some(&fresh), floor + 10, floor).unwrap().keys.len(), 1);
@@ -2130,41 +2160,53 @@ mod tests {
         let name = |c: &Credential| Granted::of(c).name();
         let sign = |c: &Choice, at: u64| testkey::resign(&ROOT, propose_grant(&rp(), c, at, 90).unwrap());
         // with no grant to renew, the passkeys must be named
-        let e = choose(&reg, None, false, &[], &[]).unwrap_err().to_string();
+        let e = choose(5000, &reg, None, false, &[], &[]).unwrap_err().to_string();
         assert!(e.contains("nothing was asked") && e.contains("--all") && e.contains(&name(&laptop)), "{e}");
         // Bobby grants the phone and the tablet, not the laptop
-        let first = choose(&reg, None, false, &words(&["phone", "tablet"]), &[]).unwrap();
+        let first = choose(5000, &reg, None, false, &words(&["phone", "tablet"]), &[]).unwrap();
         assert_eq!(first.note, "No earlier grant counts.");
         let g1 = sign(&first, 1000);
         // renewal, nothing asked: the same two, and the laptop does not come back
-        let again = choose(&reg, Some(&g1), false, &[], &[]).unwrap();
+        let again = choose(5000, &reg, Some(&g1), false, &[], &[]).unwrap();
         assert_eq!(ids(&again.chosen), ["cred-1", "cred-2"]);
-        assert_eq!(again.note, "Same as the last grant.");
+        assert_eq!(again.note, "Same as grant of 1970-01-01 00:16.");
         // he drops the tablet; the next renewals keep it out
-        let less = choose(&reg, Some(&g1), false, &[], &[format!("#{}", Granted::of(&tablet).hash())]).unwrap();
+        let less = choose(5000, &reg, Some(&g1), false, &[], &[format!("#{}", Granted::of(&tablet).hash())]).unwrap();
         assert_eq!(ids(&less.chosen), ["cred-1"]);
-        assert_eq!(less.note, format!("Dropped: {}.", name(&tablet)));
+        assert_eq!(less.note, format!("Changes grant of 1970-01-01 00:16. Dropped: {}.", name(&tablet)));
         let g2 = sign(&less, 2000);
         assert!(g2.text().contains("cake: 1 passkey may approve") && g2.text().contains("Dropped: tablet #"), "{}", g2.text());
-        let after = choose(&reg, Some(&g2), false, &[], &[]).unwrap();
+        let after = choose(5000, &reg, Some(&g2), false, &[], &[]).unwrap();
         assert_eq!(ids(&after.chosen), ["cred-1"]);
-        assert_eq!(after.note, "Same as the last grant.");
+        assert_eq!(after.note, "Same as grant of 1970-01-01 00:33.");
+        // The grant file is the user's file. With the older grant put back in it, a renewal
+        // with nothing asked takes that one's set, tablet and all: cake has no record it could
+        // trust of which grant is the newest. What Bobby is shown says which grant it renews,
+        // by its start, and that it is expired when it is; the tablet is named in the list.
+        let back = choose(5000, &reg, Some(&g1), false, &[], &[]).unwrap();
+        assert_eq!(ids(&back.chosen), ["cred-1", "cred-2"]);
+        assert_eq!(back.note, "Same as grant of 1970-01-01 00:16.");
+        assert_ne!(back.note, after.note);
+        let t = sign(&back, 5000).text();
+        assert!(t.contains("cake: 2 passkeys may approve") && t.contains("tablet #") && t.contains("Same as grant of 1970-01-01 00:16."), "{t}");
+        let stale = choose(g1.expires, &reg, Some(&g1), false, &[], &[]).unwrap();
+        assert_eq!(stale.note, "Same as expired grant of 1970-01-01 00:16.");
         // a passkey comes in only by name, and the signed text says which
-        let more = choose(&reg, Some(&g2), false, &words(&["cred-3"]), &[]).unwrap();
+        let more = choose(5000, &reg, Some(&g2), false, &words(&["cred-3"]), &[]).unwrap();
         assert_eq!(ids(&more.chosen), ["cred-1", "cred-3"]);
-        assert_eq!(more.note, format!("New: {}.", name(&laptop)));
+        assert_eq!(more.note, format!("Changes grant of 1970-01-01 00:33. New: {}.", name(&laptop)));
         assert!(sign(&more, 3000).text().contains("cake: 2 passkeys may approve"));
         // a passkey of the last grant that chitin no longer holds is left out, and that is said
-        let gone = choose(&reg[..1], Some(&g1), false, &[], &[]).unwrap();
-        assert_eq!(gone.note, format!("Dropped: {}.", name(&tablet)));
+        let gone = choose(5000, &reg[..1], Some(&g1), false, &[], &[]).unwrap();
+        assert_eq!(gone.note, format!("Changes grant of 1970-01-01 00:16. Dropped: {}.", name(&tablet)));
         // the same id registered again with another key is not the passkey that was granted
         let rekeyed = testkey::labelled(&ROOT, &AGENT, &rp(), "cred-2", "tablet");
-        let swapped = choose(&[phone.clone(), rekeyed], Some(&g1), false, &[], &[]).unwrap();
+        let swapped = choose(5000, &[phone.clone(), rekeyed], Some(&g1), false, &[], &[]).unwrap();
         assert_eq!(ids(&swapped.chosen), ["cred-1"]);
         // a word that names nothing, and a grant left with no passkey, ask nothing
-        assert!(choose(&reg, Some(&g1), false, &words(&["watch"]), &[]).is_err());
-        assert!(choose(&reg, Some(&g1), false, &[], &words(&["laptop"])).is_err());
-        assert!(choose(&reg, Some(&g1), false, &[], &words(&["phone", "tablet"])).is_err());
+        assert!(choose(5000, &reg, Some(&g1), false, &words(&["watch"]), &[]).is_err());
+        assert!(choose(5000, &reg, Some(&g1), false, &[], &words(&["laptop"])).is_err());
+        assert!(choose(5000, &reg, Some(&g1), false, &[], &words(&["phone", "tablet"])).is_err());
     }
 
     #[test]
@@ -2175,10 +2217,10 @@ mod tests {
         let c = testkey::labelled(&ROOT, &PASS, &rp(), "cred-3", "tablet");
         let reg = [a.clone(), b.clone(), c];
         // the label names two: nothing is asked
-        let e = choose(&reg, None, false, &words(&["phone"]), &[]).unwrap_err().to_string();
+        let e = choose(5000, &reg, None, false, &words(&["phone"]), &[]).unwrap_err().to_string();
         assert!(e.contains("`phone` is 2 of") && e.contains("by its hash"), "{e}");
         // all of them: nothing is asked
-        let all = choose(&reg, None, true, &[], &[]).unwrap();
+        let all = choose(5000, &reg, None, true, &[], &[]).unwrap();
         let e = propose_grant(&rp(), &all, 1000, 90).unwrap_err().to_string();
         assert!(e.contains("nothing was asked") && e.contains("same label"), "{e}");
         // a grant naming both does not count, whoever signed it
@@ -2187,7 +2229,7 @@ mod tests {
         assert!(e.contains("same label"), "{e}");
         assert!(granted(&root, &rp(), &reg, Some(&both), 2000, 1).is_err());
         // named by its hash, one of them is granted, and only that one counts
-        let one = choose(&reg, None, false, &[format!("#{}", Granted::of(&b).hash())], &words(&[])).unwrap();
+        let one = choose(5000, &reg, None, false, &[format!("#{}", Granted::of(&b).hash())], &words(&[])).unwrap();
         let g = testkey::resign(&ROOT, propose_grant(&rp(), &one, 1000, 90).unwrap());
         let pk = granted(&root, &rp(), &reg, Some(&g), 2000, 1).unwrap();
         assert_eq!(pk.keys.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(), ["cred-2"]);
