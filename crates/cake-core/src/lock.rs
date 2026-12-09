@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cut::Cut;
 use crate::resolve::resolve;
-use crate::tree;
+use crate::{selector, tree};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
@@ -29,6 +29,9 @@ pub struct Lock {
     pub wip: String,
     pub final_tree: String,
     pub steps: Vec<Step>,
+    /// Each named selector's resolution, by name (none written when no slice `selects` one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selectors: Vec<selector::Record>,
 }
 
 impl Lock {
@@ -40,7 +43,8 @@ impl Lock {
     }
 }
 
-/// Ice the cake: `Ok(lock)` when iced; `Err(reasons)` (the crumbs and problems) when not.
+/// Ice the cake: `Ok(lock)` when iced; `Err(reasons)` (the crumbs and problems) when not. The
+/// slices' named selectors are resolved over the diff first, unless `cut` already carries them.
 pub fn ice(
     repo: &Path,
     base: &str,
@@ -53,6 +57,9 @@ pub fn ice(
         return ice_by_commit(repo, base, wip, plan_text, cut);
     }
     let us = tree::units(repo, base, wip).map_err(fail)?;
+    let attached = selector::attached(cut, repo, base, wip, Some(&us), None)
+        .map_err(|e| vec![format!("{e:#}")])?;
+    let cut: &Cut = &attached;
     match resolve(&us, cut) {
         Err(p) => Err(p.iter().map(|x| x.to_string()).collect()),
         Ok(owned) => {
@@ -73,7 +80,9 @@ pub fn ice(
 /// Ice a plan whose slices are commits: every slice names a commit, the commits are one line of
 /// history from the base to the wip in plan order (each the first-parent descendant of the one
 /// before, the first of the base), and the last one's tree is the wip's. Each step is its commit's
-/// tree; there is no fridge to cut (an empty step closes the lock as for any cake).
+/// tree; there is no fridge to cut (an empty step closes the lock as for any cake). A commit
+/// serves every hunk it makes, so `[fridge] never` and [`dependencies`] hold over each commit's
+/// own hunks, as they do over a slice's.
 fn ice_by_commit(
     repo: &Path,
     base: &str,
@@ -85,6 +94,8 @@ fn ice_by_commit(
     let id = |r: &str| tree::rev(repo, r).map_err(fail);
     let mut why = vec![];
     let mut steps = vec![];
+    // (slice, the commit below it, its commit)
+    let mut spans: Vec<(String, String, String)> = vec![];
     let mut below = id(base)?;
     for s in &cut.slices {
         let Some(c) = &s.commit else {
@@ -121,6 +132,7 @@ fn ice_by_commit(
             tree: t,
             baked: None,
         });
+        spans.push((s.id.clone(), below, c.clone()));
         below = c;
     }
     let w = id(wip)?;
@@ -130,6 +142,9 @@ fn ice_by_commit(
             &below[..12.min(below.len())],
             &w[..12]
         ));
+    }
+    if why.is_empty() {
+        why = commit_problems(repo, base, wip, cut, &spans).map_err(fail)?;
     }
     if !why.is_empty() {
         return Err(why);
@@ -146,10 +161,61 @@ fn ice_by_commit(
         wip: w,
         final_tree,
         steps,
+        selectors: vec![],
     })
 }
 
-/// What each owner needs from a later one ([`crate::deps`]), for a resolved cake.
+/// For a plan of commits (`spans`: each slice, the commit below it, its commit): every hunk a
+/// commit makes that `[fridge] never` names, and what a commit needs from a later one.
+fn commit_problems(
+    repo: &Path,
+    base: &str,
+    wip: &str,
+    cut: &Cut,
+    spans: &[(String, String, String)],
+) -> anyhow::Result<Vec<String>> {
+    let mut why = vec![];
+    let mut us = vec![];
+    let mut owner_of = vec![];
+    for (slice, below, c) in spans {
+        for u in tree::units(repo, below, c)? {
+            if let Some(n) = cut
+                .fridge
+                .never
+                .iter()
+                .find(|n| crate::resolve::claims(n, &u))
+            {
+                why.push(
+                    crate::resolve::Problem::NeverServed {
+                        slice: slice.clone(),
+                        path: u.path.clone(),
+                        id: u.id.clone(),
+                        never: n.clone(),
+                    }
+                    .to_string(),
+                );
+            }
+            us.push(u);
+            owner_of.push(slice.clone());
+        }
+    }
+    let names: Vec<String> = us.iter().map(|u| format!("{}#{}", u.path, u.id)).collect();
+    for mut d in crate::deps::deps(repo, base, wip, &us, &owner_of, &names, &|u, h| {
+        cut.sees(u, h)
+    })? {
+        // a commit's hunks do not move: its history does
+        d.fix = format!(
+            "bring {} into {} or a commit before it",
+            d.has_hunk, d.needs
+        );
+        why.push(d.to_string());
+    }
+    Ok(why)
+}
+
+/// What each owner needs from a later one ([`crate::deps`]), for a resolved cake. A unit whose
+/// lines are split among owners is read as its runs of added lines, each run one owner's and
+/// named by its `path:+N-M` selector.
 pub fn dependencies(
     repo: &Path,
     base: &str,
@@ -158,13 +224,50 @@ pub fn dependencies(
     us: &[crate::diff::Unit],
     owned: &tree::Owned,
 ) -> anyhow::Result<Vec<crate::deps::Dep>> {
-    let mut owner_of = vec![String::from("fridge"); us.len()];
-    for (o, ix) in owned {
+    let mut whole = vec![String::from("fridge"); us.len()];
+    for (o, ix) in owned.iter() {
         for &i in ix {
-            owner_of[i] = o.clone();
+            whole[i] = o.clone();
         }
     }
-    crate::deps::deps(repo, base, wip, us, &owner_of, &|u, h| cut.sees(u, h))
+    let (mut pieces, mut owner_of, mut names) = (vec![], vec![], vec![]);
+    for (i, u) in us.iter().enumerate() {
+        let Some(os) = owned.split(i) else {
+            pieces.push(u.clone());
+            owner_of.push(whole[i].clone());
+            names.push(format!("{}#{}", u.path, u.id));
+            continue;
+        };
+        let ls = crate::diff::lines(u);
+        let mut j = 0;
+        while j < ls.len() {
+            if !ls[j].added {
+                j += 1;
+                continue;
+            }
+            let mut e = j;
+            while e + 1 < ls.len() && ls[e + 1].added && os[e + 1] == os[j] {
+                e += 1;
+            }
+            let added: Vec<String> = ls[j..=e].iter().map(|l| format!("+{}", l.text)).collect();
+            pieces.push(crate::diff::Unit {
+                body: format!(
+                    "@@ -0,0 +{},{} @@\n{}",
+                    ls[j].n,
+                    e - j + 1,
+                    added.join("\n")
+                ),
+                ..u.clone()
+            });
+            owner_of.push(os[j].clone());
+            let run: Vec<usize> = (j..=e).collect();
+            names.push(crate::resolve::line_selectors(u, &ls, &run).join(" "));
+            j = e + 1;
+        }
+    }
+    crate::deps::deps(repo, base, wip, &pieces, &owner_of, &names, &|u, h| {
+        cut.sees(u, h)
+    })
 }
 
 /// `ice` for a caller that already resolved (so a verb diffs and resolves once).
@@ -196,6 +299,11 @@ pub fn ice_with(
                 baked: None,
             })
             .collect(),
+        selectors: cut
+            .selections
+            .values()
+            .map(|s| s.resolution.clone())
+            .collect(),
     })
 }
 
@@ -219,6 +327,55 @@ pub fn stale(on_disk: &Lock, now: &Lock) -> Vec<String> {
     };
     if trees(on_disk) != trees(now) {
         why.push("the step trees differ".to_string());
+    }
+    // each named selector's resolution: its file, versions, inputs, spans and selected lines
+    let names: std::collections::BTreeSet<&str> = on_disk
+        .selectors
+        .iter()
+        .chain(&now.selectors)
+        .map(|r| r.name.as_str())
+        .collect();
+    for n in names {
+        let of = |l: &'_ Lock| l.selectors.iter().find(|r| r.name == n).cloned();
+        let (a, b) = (of(on_disk), of(now));
+        // a lock written before records kept their `selected` lines is compared without them
+        let b = match (&a, b) {
+            (Some(a), Some(b)) if a.selected.is_none() => Some(selector::Record {
+                selected: None,
+                ..b
+            }),
+            (_, b) => b,
+        };
+        match (a, b) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => {
+                let mut what = vec![];
+                if a.file_sha256 != b.file_sha256 {
+                    what.push("its file".to_string());
+                }
+                if a.versions != b.versions {
+                    what.push("the engine versions".to_string());
+                }
+                if a.spans != b.spans {
+                    what.push(format!(
+                        "spans [{}] -> [{}]",
+                        a.spans.join(" "),
+                        b.spans.join(" ")
+                    ));
+                }
+                if a.lines != b.lines || a.selected_sha256 != b.selected_sha256 {
+                    what.push(format!("selected lines {} -> {}", a.lines, b.lines));
+                }
+                if what.is_empty() {
+                    what.push("its inputs".to_string());
+                }
+                why.push(format!("selector {n}: {} changed", what.join(", ")));
+            }
+            (None, _) => why.push(format!("selector {n}: not in the lock")),
+            (_, None) => why.push(format!(
+                "selector {n}: in the lock, but no slice selects it"
+            )),
+        }
     }
     why
 }

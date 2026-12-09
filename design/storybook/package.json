@@ -1,0 +1,20 @@
+{
+  "name": "cake-design-storybook",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "generate-stories": "STORYBOOK_DISABLE_TELEMETRY=1 node scripts/generate-stories.mjs",
+    "build": "npm run generate-stories && STORYBOOK_DISABLE_TELEMETRY=1 storybook build -o ../storybook-static"
+  },
+  "devDependencies": {
+    "storybook": "11.0.0",
+    "@storybook/html": "11.0.0",
+    "@storybook/html-vite": "11.0.0",
+    "@storybook/addon-a11y": "11.0.0",
+    "@storybook/addon-themes": "11.0.0",
+    "vite": "6.4.6",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

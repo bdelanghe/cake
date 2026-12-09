@@ -16,3 +16,7 @@ Recorded 2026-10-29 (GETs):
 #35 was a throwaway PR (closed unmerged, branch deleted): it was closed and reopened while its `test` run was in progress,
 so the newer run of the same workflow cancelled the older one (the workflow's concurrency group). Two `test` runs on one
 head, cancelled and success: what `cake land` must read as green.
+
+Recorded 2026-12-02 (GET):
+
+    gh api repos/bdelanghe/cake/pulls/134               > pulls-134-label.json   (#134, opened by the eat job with the label `cake`, which has no description: labels[].description null, which the description calls a required string; a machine's name is cut from its body)

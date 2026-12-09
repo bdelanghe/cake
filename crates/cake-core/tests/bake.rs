@@ -79,19 +79,14 @@ fn each_slice_is_one_described_commit_stacked_from_main_and_the_wip_is_untouched
         out(p, &["log", "-1", "--format=%B", &b[1].commit]),
         "feat(b): b\n\nCake-Slice: 02-b"
     );
-    // the wip's author and dates
-    assert_eq!(
-        out(
-            p,
-            &[
-                "log",
-                "-1",
-                "--format=%an %ae %ad %cn %ce %cd",
-                &b[1].commit
-            ]
-        ),
-        out(p, &["log", "-1", "--format=%an %ae %ad %cn %ce %cd", "wip"])
-    );
+    // the wip's author and committer, at the base's date
+    let log = |format: &str, c: &str| out(p, &["log", "-1", format, c]);
+    let who = "--format=%an %ae %cn %ce";
+    assert_eq!(log(who, &b[1].commit), log(who, "wip"));
+    let when = "--format=%ad %cd";
+    let base = log("--format=%cd %cd", "main");
+    assert_eq!(log(when, &b[0].commit), base);
+    assert_eq!(log(when, &b[1].commit), base);
     // what each slice adds; the top plus the fridge is the wip
     assert_eq!(
         out(p, &["diff", "--name-only", &b[0].parent, &b[0].commit]),
@@ -130,6 +125,27 @@ fn baking_again_is_the_same_commits_and_a_branch_moves_only_when_its_slice_or_on
         ),
     );
     let states: Vec<&str> = changed.iter().map(|b| b.state()).collect();
+    assert_eq!(states, ["same", "moves"]);
+}
+
+#[test]
+fn a_wip_commit_that_leaves_a_slice_alone_leaves_its_commit_id_alone() {
+    let d = repo();
+    let p = d.path();
+    apply(p, &baked(p, PLAN)).unwrap();
+    // later: the top slice changes, and so does the fridge's file; the bottom slice does not
+    std::fs::write(p.join("b.rs"), "b\nmore\n").unwrap();
+    std::fs::write(p.join("notes.md"), "n\nmore\n").unwrap();
+    out(p, &["add", "-A"]);
+    let o = Command::new("git")
+        .args(["commit", "-q", "--amend", "--no-edit"])
+        .arg("--date=@2000000000 +0000")
+        .current_dir(p)
+        .env("GIT_COMMITTER_DATE", "@2000000000 +0000")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let states: Vec<&str> = baked(p, PLAN).iter().map(|b| b.state()).collect();
     assert_eq!(states, ["same", "moves"]);
 }
 
@@ -527,6 +543,88 @@ fn slices_that_are_commits_bake_to_exactly_those_trees_in_order() {
         e.iter().any(|x| x.contains("every commit must be a slice")),
         "{e:?}"
     );
+}
+
+/// A repo whose wip is the given commits on main, each `(files, message)`; their ids in order.
+fn commits_repo(steps: &[&[(&str, &str)]]) -> (tempfile::TempDir, Vec<String>) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    out(p, &["init", "-q", "-b", "main"]);
+    out(p, &["config", "user.email", "me@x"]);
+    out(p, &["config", "user.name", "me"]);
+    std::fs::write(p.join("README"), "r\n").unwrap();
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-qm", "base"]);
+    out(p, &["checkout", "-qb", "wip"]);
+    let mut ids = vec![];
+    for (i, files) in steps.iter().enumerate() {
+        for (f, t) in *files {
+            if let Some(dir) = Path::new(f).parent() {
+                std::fs::create_dir_all(p.join(dir)).unwrap();
+            }
+            std::fs::write(p.join(f), t).unwrap();
+        }
+        out(p, &["add", "-A"]);
+        out(p, &["commit", "-qm", &format!("step {i}")]);
+        ids.push(out(p, &["rev-parse", "HEAD"]));
+    }
+    (d, ids)
+}
+
+fn commit_plan(ids: &[String], fridge: &str) -> String {
+    let mut plan = "[meta]\nbase = 'main'\n".to_string();
+    for (i, c) in ids.iter().enumerate() {
+        plan += &format!("[[slice]]\nid = 's{i}'\ntitle = 's{i}'\ncommit = '{c}'\n");
+    }
+    plan + "[fridge]\ntake = []\n" + fridge
+}
+
+/// `[fridge] never` holds for a plan of commits: a commit that adds what no slice may serve is a
+/// slice that serves it, and the cake is not iced.
+#[test]
+fn a_commit_that_serves_what_the_fridge_never_serves_is_not_iced() {
+    let (d, ids) = commits_repo(&[&[("a.rs", "a\n")], &[("pr/record.md", "why\n")]]);
+    let plan = commit_plan(&ids, "never = ['pr/**']\n");
+    let e = ice(d.path(), "main", "wip", &plan, &Cut::parse(&plan).unwrap()).unwrap_err();
+    assert!(
+        e.iter()
+            .any(|x| x.contains("s1") && x.contains("pr/record.md") && x.contains("pr/**")),
+        "{e:?}"
+    );
+    // without the never it is iced
+    let plan = commit_plan(&ids, "");
+    assert!(ice(d.path(), "main", "wip", &plan, &Cut::parse(&plan).unwrap()).is_ok());
+}
+
+/// A commit that uses a name only a later commit defines does not build on its own: as for a
+/// plan of hunks, `cake deps` finds it and the cake is not iced.
+#[test]
+fn a_commit_that_needs_a_later_commit_is_not_iced() {
+    let (d, ids) = commits_repo(&[
+        &[(
+            "src/lib.rs",
+            "mod util;\npub fn a() { util::helper_from_later(); }\n",
+        )],
+        &[("src/util.rs", "pub fn helper_from_later() {}\n")],
+    ]);
+    let plan = commit_plan(&ids, "");
+    let e = ice(d.path(), "main", "wip", &plan, &Cut::parse(&plan).unwrap()).unwrap_err();
+    assert!(
+        e.iter()
+            .any(|x| x.contains("s0") && x.contains("helper_from_later") && x.contains("s1")),
+        "{e:?}"
+    );
+    // in the other order each commit builds: iced
+    let (d, ids) = commits_repo(&[
+        &[("src/util.rs", "pub fn helper_from_later() {}\n")],
+        &[(
+            "src/lib.rs",
+            "mod util;\npub fn a() { util::helper_from_later(); }\n",
+        )],
+    ]);
+    let plan = commit_plan(&ids, "");
+    let r = ice(d.path(), "main", "wip", &plan, &Cut::parse(&plan).unwrap());
+    assert!(r.is_ok(), "{:?}", r.err());
 }
 
 /// The members array of empathic/clax's root Cargo.toml (2026-11-24), comments and all.

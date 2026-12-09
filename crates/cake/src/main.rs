@@ -1,5 +1,14 @@
 mod accept;
 mod approvers;
+mod bakehouses;
+mod heads;
+mod hook;
+mod locate;
+// the cake makers and /how; ui.rs places them (until then only their tests use all of it)
+#[allow(dead_code)]
+mod mascots;
+mod parts;
+mod pr_slice;
 mod signed;
 mod ui;
 mod watch;
@@ -11,7 +20,7 @@ use cake_core::{
     cut::Cut,
     lock,
     resolve::{Problem, resolve},
-    tree,
+    selector, tree,
 };
 use serde_json::json;
 
@@ -35,43 +44,73 @@ macro_rules! print {
     ($($a:tt)*) => { out(&format!($($a)*)) };
 }
 
-const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/slice/pr.toml] [--out DIR] [--json]
+const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/slice/cut.toml (or pr.toml, its first name)] [--out DIR] [--json]
+  hook pre-tool-use [--log FILE]   log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input
+  where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
-  ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock)
+  ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
-  pin <slice> / unpin <slice>   a pinned slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unpinned (cake.pins)
-  signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a bobby-signed chitin `cake serve <repo> <slice> plan <sha256>`; bake, push and serve that one slice; reply with the link
+  plate <slice> / unplate <slice>   a plated slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unplated (cake.pins); pin and unpin are the same verbs
+  signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent
+  signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; flip draft and ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
   signed-orders --targets T [--repo o/r] [--slice ID]   print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
+  shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE]   every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only. The snapshot also holds the owner's bakehouse (one GraphQL read): every non-archived repo the token sees, ranked by its default branch's last commit, with fork, mirror, push rights (whether cake can serve there), GitHub's language colours and topics, its workspace packages (crates/*, packages/*), its description as GitHub renders it, the take-aways other repos' plans label for it (`take-away:<repo>`), and storefront art seeded from the owner; --no-forks, --no-mirrors and --recent-days N leave repos out of the window and count them; --as LOGIN is whose wip and PRs (default: the token's login)
+  shop --targets T [--out-dir DIR]   one shop snapshot per bakehouse: each owner of a [[wip]] target and each [[bakehouse]] table (owner, gh_user, no_forks, no_mirrors, recent_days, branch), written as DIR/shop-<owner>.json (DIR defaults to T's directory); a bakehouse with gh_user is read with that gh login's token, set for its run alone
   serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
-  land ... --merge-approval <chitin msg id>   empathic/*: cake merges nothing there unless Bobby's key- or passkey-verified approval names `<repo>#<n>` and the head sha it lands
+  land ... [--sign auto|touch-id|passkey] [--sign-wait SECONDS]   empathic/*: cake merges nothing there without Bobby's own signature over exactly the merge it sends, `cake land: squash-merge <repo>#<n> into <base> at head <sha>`. cake shows that line and asks for the signature itself: Touch ID on this Mac; if that is cancelled or there is none, ONE https link to sign with a passkey (works from iPhone), then it waits --sign-wait seconds (default 900; 0 prints the link and stops). The gate is cake's own; GitHub does not enforce it. The signature is verified against Bobby's key compiled into cake, recorded in the audit line and named in the squash commit. No chitin message id is involved
+  serve sign --listen LOOPBACK:PORT --login TAILNET_LOGIN [--state D]   the passkey sign page, behind the tailnet proxy at <origin>/cake-sign/<request>: shows the exact line, takes one passkey assertion over it, verifies and stores it for the waiting `cake land`; opens only for that login
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
-  land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) from the bottom with ONE squash merge-async on its top PR (expected head sha); a dry run unless --apply
-  sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF, --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
-  bake [--apply] [--only SLICE]   the slice branches from the one wip commit (never rewritten): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author and dates (same wip + plan = same commits); --apply points the local branches, nothing is pushed
+  land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) one PR at a time from the bottom, each with one squash merge-async (expected head sha); a dry run unless --apply
+  stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
+  pr-slice --wip COMMIT --pr-base REF --head REF [--plan PATH] [--base REF]   is a pull request exactly one planned slice, with its intent recorded? the plan (PATH, default cake/live/pr.toml) and the records are read from the pinned wip commit, never from the pull request: an extra or missing hunk, a need of a later slice, no intent record or a wrong one fails; reads only
+  sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
+  bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author at the base's date (same wip + plan = same commits, and a slice the wip leaves alone keeps its commit); --apply points the local branches, nothing is pushed
+  fix [--apply] [--cache-dir D] [--no-cache] [--max-rounds N] [--only SLICE]... [--check-timeout SECS] [--gate | --gate-cmd CMD]   each slice's own check ([meta] check / a slice's own), in plan order, cached (PASS only) by its tree in D (default <git-common-dir>/cake/checks): the first failure gets a verified `cake move`, repeated up to N times; prints the move(s) a dry run, or applies them and re-ices with --apply (only when fixed: a stuck or partial run writes nothing). --only (repeatable) narrows which slice fix searches a fix for; a move's destination always gets its own check regardless. --check-timeout (default 600s) kills a check's whole process group past the deadline. Exits non-zero unless fixed. Never moves a hunk into or out of the fridge.
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
+  crumbs --propose   the draft slices those hunks would be, one per intent record (its slice:<id> tag), as text to add to the plan's end; writes and sends nothing
+  select <name>   read-only: what the named selector cake/selectors/<name>.toml selects over base..wip: its spans, then each changed line inside them (path:+N on the wip, path:-N on the base) with its text; empty is red (shown, exit 0); reuses cake.lock's resolution when nothing it came from changed
+  red <kind> <loc> <msg> [--selector <name>]   record what must become true before the code exists: `qualifier record <kind> <loc> <msg>` in a temporary worktree of the base branch (--base, else the plan's [meta] base, else main; a local branch no checkout has), then ONE local commit onto it holding the .qual alone; --selector also writes cake/selectors/<name>.toml into that commit, finding the item at <loc> (path:N or path:N:M; the innermost definition of the grammar's tags query), so its selection is empty at the base (red); refused, nothing recorded, when it cannot name that item; never pushes
   fridge  list the hunks held back in the fridge with the plan's reason
-  list    every hunk with its id
-  list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, ignores the plan
+  list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
+  list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
   plan    draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
   serve pr ... --only SLICE   serve just that slice of the whole plan (repeatable); it keeps its n/m place
+  serve pr ... --derived-only   serve only the slices whose title and body are derived (no outcome, prose or body in the cut) and name the ones held back, instead of refusing the whole plan; `cake watch` passes it
   serve pr ... --update [--open pulls.json] [--stacks stacks.json] [--remote R] [--bodies]   onto what is already open: keep each slice's open PR (PATCH what differs), name every difference; --remote compares each slice's tree with R/<branch>; titles and bodies are derived from the commits and the cut
-  show    the whole cake: every owner with its hunks, and whether it is iced
+  show    the whole cake: every owner with its hunks, each selecting slice's pressure against the lock, and whether it is iced
   move <path#id> <owner|fridge>   send one hunk elsewhere; re-ices, and leaves the plan alone if it would not be iced
   show --foryou | --fridge   the stale slices (oldest first, with land / fridge / toss), or the fridge and how long it has been there
   toss <slice|fridge> [--apply]   throw a slice away on purpose: a dry run says what goes; --apply takes it out of the plan and logs it (cake.oplog)
   undo    put back the last toss
   new --from-pop <dir> [--wip REV] [--out plan.toml]   a pop's work becomes its own cake: a plan drafted on the pop's stand; refused if it edited a stick file
   (clock: --now <unix seconds> for reproducible output)
-every verb takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
+every verb but unpin, signed-serve and serve ui takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
+
+/// Other names for verbs, as (alias, verb): the names the verbs had first, beside the words of
+/// the cake flow on `/how`, so both keep working. (`cut` is not here: it is to become today's
+/// `bake --apply`, per the design note.)
+pub(crate) const VERB_ALIASES: &[(&str, &str)] = &[("pin", "plate"), ("unpin", "unplate")];
+
+/// The cut file `--plan` defaults to: `cake/slice/cut.toml`, unless only the file's first name,
+/// `cake/slice/pr.toml`, is there. Relative, like every default path, to where cake runs.
+fn default_cut() -> &'static str {
+    const CUT: &str = "cake/slice/cut.toml";
+    const FIRST: &str = "cake/slice/pr.toml";
+    if !std::path::Path::new(CUT).exists() && std::path::Path::new(FIRST).exists() {
+        FIRST
+    } else {
+        CUT
+    }
+}
 
 fn arg(args: &[String], flag: &str, default: &str) -> String {
     args.iter()
@@ -116,8 +155,9 @@ fn empty_slices(repo: &std::path::Path, base: &str, iced: &lock::Lock) -> Result
     Ok(out)
 }
 
-/// Every slice's PR with its title and body derived from the repo (the commits, the cut, the tests,
-/// the plan's `proves`): nothing is taken from a hand-kept body.
+/// Every slice's PR, and the slices held (no intent record). A slice with an intent record on its
+/// files is rendered from its qualifier records and selectors (`cake_core::qual`); a held one keeps
+/// the older derivation (the commits, the cut, the plan), which `serve pr` never sends.
 fn derived_wants(
     repo: &std::path::Path,
     base: &str,
@@ -125,15 +165,45 @@ fn derived_wants(
     cut: &Cut,
     iced: &lock::Lock,
     pins: &cake_core::pins::Pins,
-) -> Result<cake_gh::Wants> {
+    args: &[String],
+) -> Result<(cake_gh::Wants, Vec<String>)> {
     use cake_core::derive;
     let mut ws = cake_gh::wants(cut)?;
+    let mut records = cake_core::qual::read(repo, wip)?;
+    // `--intents <map.json>`: each slice's intent from the cycles (its skill-tree node), for the
+    // `--github-repo` repo's slices (every repo's without one)
+    let map = arg(args, "--intents", "");
+    if !map.is_empty() {
+        let text = std::fs::read_to_string(&map).map_err(|e| anyhow::anyhow!("read {map}: {e}"))?;
+        records.extend(cake_core::qual::from_cycle_map(
+            &text,
+            &arg(args, "--github-repo", ""),
+        )?);
+    }
+    let mut held: Vec<String> = vec![];
     let steps: Vec<(String, String)> = iced
         .steps
         .iter()
         .map(|s| (s.owner.clone(), s.tree.clone()))
         .collect();
     let facts = derive::facts(repo, base, wip, &steps)?;
+    // a slice that selects shows its selectors and what changed since the last serve: the
+    // pressure against the lock on disk (`--lock`), the last iced state
+    let (cut, pressure) = if cut.slices.iter().any(|s| !s.selects.is_empty()) {
+        let last = std::fs::read_to_string(arg(args, "--lock", "cake.lock"))
+            .ok()
+            .and_then(|t| lock::Lock::parse(&t).ok());
+        let us = tree::units(repo, base, wip)?;
+        let cut = selector::attached(cut, repo, base, wip, Some(&us), last.as_ref())?;
+        let p = cake_core::pressure::of(&us, &cut, last.as_ref());
+        (cut, p)
+    } else {
+        (
+            std::borrow::Cow::Borrowed(cut),
+            cake_core::pressure::Pressure::default(),
+        )
+    };
+    let cut: &Cut = &cut;
     for w in &mut ws.list {
         let mut f = facts
             .iter()
@@ -155,6 +225,39 @@ fn derived_wants(
             }];
         }
         let f = &f;
+        // a slice with an intent record is rendered from its qualifier records and selectors
+        // alone: no plan text, no commit message
+        let place = derive::Place {
+            n: w.n,
+            m: w.m,
+            into: w.base.clone(),
+            above: w.above.clone(),
+        };
+        let mut sel = cake_core::qual::Selected {
+            selectors: vec![],
+            pressure: pressure
+                .rows
+                .iter()
+                .filter(|r| r.slice == w.slice)
+                .cloned()
+                .collect(),
+        };
+        for n in &s.selects {
+            if let Some(x) = cut.selections.get(n) {
+                let file = selector::Selector::load(&selector::dir(repo), n)?;
+                sel.selectors.push((file, x.resolution.clone()));
+            }
+        }
+        if let Some(r) = cake_core::qual::render(&w.slice, &s.take, &sel, f, &place, &records) {
+            w.title = r.title;
+            w.body = r.body;
+            w.labels = Some(r.labels);
+            if pins.get(&w.slice).is_some() {
+                w.draft = false;
+            }
+            continue;
+        }
+        held.push(w.slice.clone());
         let subject = derive::title(f, &s.title);
         // with an outcome, people read `<n>/<m> <outcome>`; the conventional subject goes first
         // in the body
@@ -200,7 +303,7 @@ fn derived_wants(
                 &s.proves,
             );
     }
-    Ok(ws)
+    Ok((ws, held))
 }
 
 /// The first sentence of the prose's `## Why` section (else of its first paragraph).
@@ -253,19 +356,21 @@ fn why_sentence(prose: &str) -> Option<String> {
 /// The approval `id`, refused when it is in the void list (`CAKE_VOID_APPROVALS`, default
 /// `~/.lobby/ops/cake-home/VOID_APPROVALS`: one id prefix per line, `#` comments) before and after
 /// it resolves: an approval given by mistake or superseded lands nothing, though its signature verifies.
+/// A list that cannot be read refuses every approval (`accept::void_list`).
 fn approval(
     chitin: &str,
     state: &std::path::Path,
     id: &str,
     signers: &[&str],
 ) -> Result<accept::Approval> {
-    let path = std::env::var("CAKE_VOID_APPROVALS").unwrap_or_else(|_| {
+    let named = std::env::var("CAKE_VOID_APPROVALS").ok();
+    let path = named.clone().unwrap_or_else(|| {
         format!(
             "{}/.lobby/ops/cake-home/VOID_APPROVALS",
             std::env::var("HOME").unwrap_or_default()
         )
     });
-    let void = std::fs::read_to_string(&path).unwrap_or_default();
+    let void = accept::void_list(&path, named.is_some())?;
     accept::not_void(&void, &path, id)?;
     let ap = accept::approval(chitin, state, id, signers)?;
     accept::not_void(&void, &path, &ap.msg_id)?;
@@ -381,6 +486,24 @@ fn gh_get(url: &str, path: &str) -> Result<serde_json::Value> {
     Ok(v)
 }
 
+/// One GraphQL read through `url` (as [`gh_get`]): the reply's `data`; a reply with `errors`
+/// (GitHub answers those with a 200) is an error.
+fn gh_graphql(url: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+    let (st, v) = cake_gh::client::send(
+        url,
+        &cake_gh::Request {
+            method: "POST".into(),
+            path: "/graphql".into(),
+            body: body.clone(),
+            slice: None,
+        },
+    )?;
+    if st >= 300 || v.get("errors").is_some_and(|e| !e.is_null()) {
+        bail!("POST /graphql -> {st}: {v}");
+    }
+    Ok(v["data"].clone())
+}
+
 /// What is open on GitHub: recorded replies (`--open`: GET .../pulls?state=open, `--stacks`: GET
 /// .../stacks) or, without them, read through `--github` (gh, or a fakehub) for the branches
 /// `heads`. `None` when neither is given.
@@ -424,7 +547,8 @@ fn main() -> Result<()> {
     let as_json = args.iter().any(|a| a == "--json");
     let repo = PathBuf::from(arg(&args, "--repo", "."));
     let wip = arg(&args, "--wip", "HEAD");
-    let plan = arg(&args, "--plan", "cake/slice/pr.toml");
+    // the cut file: cake/slice/cut.toml, or its first name cake/slice/pr.toml when only that exists
+    let plan = arg(&args, "--plan", default_cut());
     let load = || -> Result<Cut> { Cut::parse(&std::fs::read_to_string(&plan)?) };
     let base_of = |c: &Cut| arg(&args, "--base", c.meta.base.as_deref().unwrap_or("main"));
     let show = |v: serde_json::Value| println!("{v}");
@@ -444,23 +568,57 @@ fn main() -> Result<()> {
             .ok()
             .and_then(|t| lock::Lock::parse(&t).ok())
     };
-    match args.first().map(String::as_str) {
+    let verb = args
+        .first()
+        .map(|v| VERB_ALIASES.iter().find(|(a, _)| a == v).map_or(v.as_str(), |(_, to)| to));
+    match verb {
         Some("ice") => {
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
             let check = args.iter().any(|a| a == "--check");
             let lock_path = arg(&args, "--lock", "cake.lock");
-            let now = match lock::ice(&repo, &base, &wip, &text, &cut) {
-                Ok(l) => l,
-                Err(why) => {
-                    if as_json {
-                        show(json!({"iced": false, "reasons": why, "written": false}));
-                    } else {
-                        for x in &why {
-                            eprintln!("{x}");
-                        }
+            // named selectors: re-iced, a resolution whose inputs did not change reuses the lock's
+            // record; the --check gate re-resolves every one and compares
+            let prev = if check { None } else { prev_lock() };
+            // the pressure, when a slice selects: each selection against the lock on disk (under
+            // --check too); information, except overlap, which resolve refuses as a contest
+            let selects = cut.slices.iter().any(|s| !s.selects.is_empty());
+            let us = if selects {
+                tree::units(&repo, &base, &wip).ok()
+            } else {
+                None
+            };
+            let attached =
+                selector::attached(&cut, &repo, &base, &wip, us.as_deref(), prev.as_ref());
+            let pressure = match (&us, &attached) {
+                (Some(us), Ok(c)) => Some(cake_core::pressure::of(us, c, prev_lock().as_ref())),
+                _ => None,
+            };
+            // a refusal: the pressure on stdout and the reasons on stderr, or one JSON object
+            let refused = |why: &Vec<String>| {
+                if as_json {
+                    let mut v = json!({"iced": false, "reasons": why, "written": false});
+                    if let Some(p) = &pressure {
+                        v["pressure"] = json!(p.rows);
                     }
+                    show(v);
+                } else {
+                    if let Some(p) = &pressure {
+                        print!("{}", p.table());
+                    }
+                    for x in why {
+                        eprintln!("{x}");
+                    }
+                }
+            };
+            let iced = attached
+                .map_err(|e| vec![format!("{e:#}")])
+                .and_then(|c| lock::ice(&repo, &base, &wip, &text, &c).map(|l| (c, l)));
+            let (cut, now) = match iced {
+                Ok(x) => x,
+                Err(why) => {
+                    refused(&why);
                     bail!("not iced: {} problem(s) (see `cake crumbs`)", why.len());
                 }
             };
@@ -473,19 +631,13 @@ fn main() -> Result<()> {
                     Err(e) => vec![e.to_string()],
                 };
                 if !why.is_empty() {
-                    if as_json {
-                        show(json!({"iced": false, "reasons": why, "written": false}));
-                    } else {
-                        for x in &why {
-                            eprintln!("{x}");
-                        }
-                    }
+                    refused(&why);
                     bail!("not iced: {lock_path} is stale or missing (run `cake ice` to re-ice)");
                 }
                 // pinned slices hold still: same tree, same PR body, until unpinned
                 let pins = pins_now(&args)?;
                 if !pins.pins.is_empty() {
-                    let ws = derived_wants(&repo, &base, &wip, &cut, &now, &pins)?;
+                    let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &now, &pins, &args)?;
                     let held: Vec<(String, String, String)> = ws
                         .list
                         .iter()
@@ -515,7 +667,8 @@ fn main() -> Result<()> {
                     && let Some((open, stacks)) =
                         github_state(&args, &url, &gh_repo, &heads_of(&cut))?
                 {
-                    let ws = derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?)?;
+                    let (ws, _) =
+                        derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?, &args)?;
                     let drift =
                         cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?.differences;
                     if !drift.is_empty() {
@@ -539,14 +692,28 @@ fn main() -> Result<()> {
                 std::fs::write(&lock_path, stamped.to_toml())?;
             }
             if as_json {
-                show(json!({
+                let mut v = json!({
                     "iced": true,
                     "written": !check,
                     "lock": lock_path,
                     "steps": now.steps,
                     "final_tree": now.final_tree,
-                }));
+                });
+                if !now.selectors.is_empty() {
+                    v["selectors"] = json!(now.selectors);
+                }
+                if let Some(p) = &pressure {
+                    v["pressure"] = json!(p.rows);
+                }
+                show(v);
             } else {
+                // each selection, an empty one shown red
+                for (name, s) in &cut.selections {
+                    println!("selector {name}: {}; {}", s.summary(), s.how());
+                }
+                if let Some(p) = &pressure {
+                    print!("{}", p.table());
+                }
                 println!(
                     "iced: {} steps (slices + fridge); tree identical to {wip}; {lock_path} {}",
                     now.steps.len(),
@@ -556,7 +723,24 @@ fn main() -> Result<()> {
         }
         Some("crumbs") => {
             let cut = load()?;
-            let us = tree::units(&repo, &base_of(&cut), &wip)?;
+            let base = base_of(&cut);
+            let us = tree::units(&repo, &base, &wip)?;
+            let cut =
+                selector::attached(&cut, &repo, &base, &wip, Some(&us), prev_lock().as_ref())?;
+            if args.iter().any(|a| a == "--propose") {
+                // plan text only: the plan is not written and nothing is served
+                let records = cake_core::qual::read(&repo, &wip)?;
+                let p = cake_core::unclaimed::propose(&cut, &us, &records);
+                if as_json {
+                    show(json!(p));
+                } else {
+                    print!("{}", p.plan);
+                    for l in &p.left {
+                        eprintln!("left unclaimed: {l}");
+                    }
+                }
+                return Ok(());
+            }
             let probs = resolve(&us, &cut).err().unwrap_or_default();
             let crumbs: Vec<String> = probs
                 .iter()
@@ -575,6 +759,72 @@ fn main() -> Result<()> {
             }
             if !as_json {
                 println!("no crumbs");
+            }
+        }
+        Some("select") => {
+            // read-only: what one named selector selects over base..wip; empty is red, not an error
+            let name = match args.get(1) {
+                Some(n) if !n.starts_with("--") => n,
+                _ => bail!("usage: cake select <name>"),
+            };
+            let base = if std::path::Path::new(&plan).exists() {
+                base_of(&load()?)
+            } else {
+                arg(&args, "--base", "main")
+            };
+            let s = selector::Selector::load(&selector::dir(&repo), name)?;
+            let us = tree::units(&repo, &base, &wip)?;
+            let prev = prev_lock();
+            let rec = prev
+                .as_ref()
+                .and_then(|l| l.selectors.iter().find(|r| r.name == s.name));
+            let sel = selector::resolve(&repo, &base, &wip, &us, &s, rec)?;
+            if as_json {
+                let atoms: Vec<_> = sel
+                    .atoms
+                    .iter()
+                    .map(|a| json!({"line": a.to_string(), "text": a.text}))
+                    .collect();
+                show(json!({
+                    "name": s.name,
+                    "record": s.record,
+                    "side": s.side.name(),
+                    "empty": sel.is_empty(),
+                    "cached": sel.cached,
+                    "spans": sel.resolution.spans,
+                    "lines": sel.lines(),
+                    "atoms": atoms,
+                    "resolution": sel.resolution,
+                }));
+            } else {
+                print!("{}", selector::render(&s, &sel));
+            }
+        }
+        Some("red") => {
+            // record on the base, in a worktree of the base branch: one local commit holding the
+            // .qual alone (and, with --selector, the selector beside it); nothing is pushed
+            let usage = "usage: cake red <kind> <loc> <msg> [--selector <name>]";
+            let (kind, loc, msg) = match args.get(1..4) {
+                Some([k, l, m]) if ![k, l, m].iter().any(|a| a.starts_with("--")) => (k, l, m),
+                _ => bail!("{usage}"),
+            };
+            let sel = match args.iter().position(|a| a == "--selector") {
+                Some(i) => match args.get(i + 1) {
+                    Some(n) if !n.starts_with("--") => Some(n.as_str()),
+                    _ => bail!("{usage}: --selector takes a name"),
+                },
+                None => None,
+            };
+            let base = if std::path::Path::new(&plan).exists() {
+                base_of(&load()?)
+            } else {
+                arg(&args, "--base", "main")
+            };
+            let r = cake_core::red::red(&repo, &base, kind, loc, msg, sel, "qualifier")?;
+            if as_json {
+                show(json!(r));
+            } else {
+                print!("{}", r.text());
             }
         }
         Some("fridge") => {
@@ -611,9 +861,16 @@ fn main() -> Result<()> {
             // --query Q: the hunk query language (jj-verbs, hunks/query.rs) over base..wip, read-only.
             // The ids are jj-verbs' (`lines_id`, stable across rebases), not the `path#id` of the
             // plan's selectors: nothing in the plan, ice or the lock reads this path yet.
+            // the base show, move and ice diff against: --base, else the plan's [meta] base, else
+            // main; with no plan file, --base or main
+            let base = if std::path::Path::new(&plan).exists() {
+                base_of(&load()?)
+            } else {
+                arg(&args, "--base", "main")
+            };
             let q = arg(&args, "--query", "");
             if !q.is_empty() {
-                let base = tree::rev(&repo, &arg(&args, "--base", "main"))?;
+                let base = tree::rev(&repo, &base)?;
                 let wip = tree::rev(&repo, &wip)?;
                 let query = jj_verbs::hunks::query::Query::parse(&q)?;
                 let found = jj_verbs::Jj::open(&repo)?.list(&base, &wip, &query)?;
@@ -639,7 +896,7 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            let hunks: Vec<_> = tree::units(&repo, &arg(&args, "--base", "main"), &wip)?
+            let hunks: Vec<_> = tree::units(&repo, &base, &wip)?
                 .into_iter()
                 .map(|u| {
                     let first = u
@@ -666,7 +923,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Some(verb @ ("pin" | "unpin")) => {
+        Some(verb @ ("plate" | "unplate")) => {
             let Some(slice) = args.get(1).filter(|s| !s.starts_with("--")).cloned() else {
                 bail!("usage: cake {verb} <slice>");
             };
@@ -677,13 +934,13 @@ fn main() -> Result<()> {
             }
             let path = arg(&args, "--pins", "cake.pins");
             let mut pins = cake_core::pins::Pins::load(&path)?;
-            if verb == "unpin" {
+            if verb == "unplate" {
                 if !pins.unpin(&slice) {
-                    bail!("{slice} is not pinned");
+                    bail!("{slice} is not plated");
                 }
                 pins.save(&path)?;
                 println!(
-                    "{slice}: unpinned; free to change (its PR goes back to its plan's draft state on the next serve)"
+                    "{slice}: unplated; free to change (its PR goes back to its plan's draft state on the next serve)"
                 );
                 return Ok(());
             }
@@ -694,7 +951,7 @@ fn main() -> Result<()> {
                     for x in &why {
                         eprintln!("{x}");
                     }
-                    bail!("not iced: a slice is pinned only from an iced cake");
+                    bail!("not iced: a slice is plated only from an iced cake");
                 }
             };
             let tree = iced
@@ -705,7 +962,7 @@ fn main() -> Result<()> {
                 .unwrap_or_default();
             // the body is derived as pinned (its glance says so), then recorded
             pins.pin(&slice, &tree, "");
-            let ws = derived_wants(&repo, &base, &wip, &cut, &iced, &pins)?;
+            let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &iced, &pins, &args)?;
             let body = ws
                 .list
                 .iter()
@@ -720,7 +977,7 @@ fn main() -> Result<()> {
                 );
             } else {
                 println!(
-                    "{slice}: pinned at tree {tree}; serve marks its PR ready; ice --check holds it still until `cake unpin {slice}`"
+                    "{slice}: plated at tree {tree}; serve marks its PR ready; ice --check holds it still until `cake unplate {slice}`"
                 );
             }
         }
@@ -738,30 +995,89 @@ fn main() -> Result<()> {
             signed::serve_once(&me.to_string_lossy(), &chitin, &title, &targets, &state)?;
         }
         Some("signed-orders") => {
-            // the exact lines to queue for Bobby's signature (signed.rs): --targets <toml> [--repo o/r] [--slice S]
+            // the exact lines to queue for Bobby's signature (signed.rs): --targets <toml> [--repo o/r] [--slice S | --plan-order]
             let t = arg(&args, "--targets", "");
             if t.is_empty() {
-                bail!("usage: cake signed-orders --targets <toml> [--repo owner/name] [--slice ID]");
+                bail!(
+                    "usage: cake signed-orders --targets <toml> [--repo owner/name] [--slice ID | --plan-order]"
+                );
             }
             let targets: signed::Targets = toml::from_str(&std::fs::read_to_string(&t)?)?;
             let (repo, slice) = (arg(&args, "--repo", ""), arg(&args, "--slice", ""));
             let me = std::env::current_exe()?;
-            let (lines, all) = signed::orders(
-                &me.to_string_lossy(),
-                &targets,
-                Some(repo.as_str()).filter(|s| !s.is_empty()),
-                Some(slice.as_str()).filter(|s| !s.is_empty()),
-            )?;
+            // --plan-order: one order per target that covers its whole plan, after `#` lines
+            // listing what that one signature causes
+            let plan_order = args.iter().any(|a| a == "--plan-order");
+            if plan_order && !slice.is_empty() {
+                bail!(
+                    "signed-orders: --plan-order covers every slice of a plan; it does not take --slice"
+                );
+            }
+            let (lines, all) = if plan_order {
+                signed::plan_orders(
+                    &me.to_string_lossy(),
+                    &targets,
+                    Some(repo.as_str()).filter(|s| !s.is_empty()),
+                )?
+            } else {
+                signed::orders(
+                    &me.to_string_lossy(),
+                    &targets,
+                    Some(repo.as_str()).filter(|s| !s.is_empty()),
+                    Some(slice.as_str()).filter(|s| !s.is_empty()),
+                )?
+            };
             if as_json {
+                // with --plan-order the `#` lines are also the list of what a signature causes
+                let comments = if plan_order { "comments" } else { "refused" };
                 show(json!({"orders": lines.iter().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(),
-                            "refused": lines.iter().filter(|l| l.starts_with('#')).collect::<Vec<_>>(), "all": all}));
+                            comments: lines.iter().filter(|l| l.starts_with('#')).collect::<Vec<_>>(), "all": all}));
             } else {
                 for l in &lines {
                     println!("{l}");
                 }
             }
+            if !all && plan_order {
+                bail!(
+                    "a plan cannot be served whole (its `#` line says why); queue only the lines without `#`"
+                );
+            }
             if !all {
                 bail!("some slices cannot be served (the `#` lines say why); queue only the lines without `#`");
+            }
+        }
+        Some("hook") => {
+            // log-only (hook.rs): one Claude Code PreToolUse event on stdin; a line per git, gh or jj write
+            // verb of a Bash call goes to the log. Nothing is printed and nothing here fails the caller: an
+            // event that does not parse, or a log that cannot be written, is dropped.
+            if args.get(1).map(String::as_str) != Some("pre-tool-use") {
+                bail!("usage: cake hook pre-tool-use [--log FILE]");
+            }
+            let mut event = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut event);
+            let log = match arg(&args, "--log", "").as_str() {
+                "" => hook::default_log(),
+                f => Some(PathBuf::from(f)),
+            };
+            if let Some(log) = log {
+                let _ = hook::append(&log, &hook::lines(&event, ts));
+            }
+        }
+        Some("where") => {
+            // read-only (locate.rs): is this directory served, where is the plan, what is the wip, the next command
+            let mut targets: Vec<PathBuf> = args
+                .windows(2)
+                .filter(|w| w[0] == "--targets")
+                .map(|w| PathBuf::from(&w[1]))
+                .collect();
+            if targets.is_empty() {
+                targets = locate::default_targets();
+            }
+            let rep = locate::report(&repo, &targets)?;
+            if as_json {
+                show(serde_json::to_value(&rep)?);
+            } else {
+                print!("{}", rep.text());
             }
         }
         Some("watch") => {
@@ -851,11 +1167,154 @@ fn main() -> Result<()> {
             let get = &mut |p: &str| gh_get(&url, p);
             let (open, _) = cake_gh::read::fetch(get, &gh_repo, &heads)?;
             let rows = cake_gh::read::status(get, &gh_repo, &slices, &open)?;
+            // each slice's derived state; without the wip's records no failure counts as expected
+            let records = cake_core::qual::read(&repo, &wip).unwrap_or_else(|e| {
+                eprintln!("cake: the wip's records were not read ({e})");
+                vec![]
+            });
+            let phases: Vec<(&str, cake_gh::phase::Phase)> = rows
+                .iter()
+                .map(|r| (r.slice.as_str(), cake_gh::phase::phase(r, &records)))
+                .collect();
             if as_json {
-                show(json!({"slices": rows}));
+                let phases: Vec<serde_json::Value> = phases
+                    .iter()
+                    .map(|(s, p)| json!({"slice": s, "phase": p, "line": p.line()}))
+                    .collect();
+                show(json!({"slices": rows, "phases": phases}));
             } else {
                 print!("{}", cake_gh::read::render(&rows));
+                for (s, p) in &phases {
+                    println!("{s} is: {}", p.line());
+                }
             }
+        }
+        Some("shop") if args.iter().any(|a| a == "--targets") => {
+            // one `cake shop` run per bakehouse of the targets file (bakehouses.rs)
+            let url = arg(&args, "--github", "gh");
+            let login = cake_gh::shop::login(&mut |p: &str| gh_get(&url, p))?;
+            let out_dir = Some(arg(&args, "--out-dir", "")).filter(|d| !d.is_empty()).map(PathBuf::from);
+            let done = bakehouses::run(
+                &std::env::current_exe()?,
+                std::path::Path::new(&arg(&args, "--targets", "")),
+                out_dir,
+                &login,
+                &url,
+            )?;
+            if as_json {
+                show(json!({"bakehouses": done}));
+            } else {
+                println!("wrote a shop snapshot for {}", done.join(", "));
+            }
+        }
+        Some("shop") => {
+            // every repo of --owner that has --branch, against its default branch: read-only
+            let url = arg(&args, "--github", "gh");
+            let get = &mut |p: &str| gh_get(&url, p);
+            // whose wip and PRs: --as, else the token's own login
+            let user = match arg(&args, "--as", "").as_str() {
+                "" => cake_gh::shop::login(get)?,
+                u => u.to_string(),
+            };
+            let owner = arg(&args, "--owner", "empathic");
+            let branch = arg(&args, "--branch", &format!("wip/{user}"));
+            let rows = cake_gh::shop::shop(get, &owner, &branch, &user)?;
+            let policy = cake_gh::bakehouse::Policy {
+                no_forks: args.iter().any(|a| a == "--no-forks"),
+                no_mirrors: args.iter().any(|a| a == "--no-mirrors"),
+                recent_days: match arg(&args, "--recent-days", "").as_str() {
+                    "" => None,
+                    d => Some(d.parse().map_err(|_| anyhow::anyhow!("--recent-days takes a number of days"))?),
+                },
+            };
+            let mut bakehouse =
+                cake_gh::bakehouse::bakehouse(&mut |q: &serde_json::Value| gh_graphql(&url, q), &owner, policy, ts)?;
+            cake_gh::bakehouse::join(&mut bakehouse, &rows);
+            // `observed`: the day this was read from GitHub, so the shop window can say how old it is
+            // `observed_at`: the same moment to the second (UTC), so a page can show it in the viewer's zone
+            let at = format!("{}T{:02}:{:02}:{:02}Z", cake_gh::shop::iso_day(ts), ts % 86400 / 3600, ts % 3600 / 60, ts % 60);
+            let mut snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "observed_at": at, "repos": rows});
+            snapshot["bakehouse"] = json!(bakehouse);
+            let html_path = arg(&args, "--html", "");
+            if !html_path.is_empty() {
+                let page = cake_gh::shop::html(&owner, &branch, &rows, &cake_gh::shop::iso_day(ts));
+                std::fs::write(&html_path, page)?;
+            }
+            // --out: the same object `cake serve ui` reads for the shop window
+            // (<targets dir>/shop-<owner>.json); atomic, so a reader sees the old file or the new.
+            let out_path = arg(&args, "--out", "");
+            if !out_path.is_empty() {
+                let tmp = format!("{out_path}.tmp{}", std::process::id());
+                std::fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(&snapshot)?))?;
+                std::fs::rename(&tmp, &out_path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })?;
+            }
+            if as_json {
+                show(snapshot);
+            } else if html_path.is_empty() && out_path.is_empty() {
+                print!("{}", cake_gh::shop::render(&owner, &branch, &rows));
+            } else {
+                if !html_path.is_empty() {
+                    println!("wrote {html_path}: {} repo(s) of {owner} with {branch}", rows.len());
+                }
+                if !out_path.is_empty() {
+                    println!("wrote {out_path}: {} repo(s) of {owner} with {branch}", rows.len());
+                }
+            }
+        }
+        Some("ui") if args.get(1).map(String::as_str) == Some("parts") => {
+            // Not in USAGE: dev-only, feeds design/storybook/ (design/README.md). Renders the
+            // components from fixtures through the same functions the real pages call (ui.rs), so
+            // Storybook cannot drift from `cake serve ui`.
+            let out = PathBuf::from(arg(&args, "--out", "cake-ui-parts"));
+            let written = parts::write(&out)?;
+            if as_json {
+                show(json!({"out": out.display().to_string(), "parts": written.len()}));
+            } else {
+                println!("wrote {}: {} part(s) plus ui.css and parts.json", out.display(), written.len());
+            }
+        }
+        Some("serve") if args.get(1).map(String::as_str) == Some("sign") => {
+            let (listen, login) = (
+                arg(&args, "--listen", "127.0.0.1:0"),
+                arg(&args, "--login", ""),
+            );
+            if login.is_empty() {
+                bail!(
+                    "usage: cake serve sign --listen 127.0.0.1:PORT --login <tailnet login> [--state D]"
+                );
+            }
+            cake_sign::serve::check_loopback(&listen)?;
+            let l = std::net::TcpListener::bind(&listen)?;
+            println!("listening on http://{}", l.local_addr()?);
+            std::sync::Arc::new(cake_sign::serve::Gate {
+                state: PathBuf::from(arg(
+                    &args,
+                    "--state",
+                    &format!(
+                        "{}/.local/state/cake",
+                        std::env::var("HOME").unwrap_or_default()
+                    ),
+                )),
+                root: cake_sign::root_spki(),
+                cfg: cake_sign::Config::load(),
+                login,
+            })
+            .serve(l)?;
+        }
+        // test builds only: a software key standing in for the Secure Enclave signer
+        #[cfg(feature = "test-signers")]
+        Some("__test-sign") => {
+            use std::io::Read;
+            let mut secret = [0u8; 32];
+            let hex = args.get(1).map(String::as_str).unwrap_or("");
+            for (i, b) in secret.iter_mut().enumerate() {
+                *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2).unwrap_or("00"), 16)?;
+            }
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes)?;
+            println!("{}", cake_sign::testkey::sign(&secret, &bytes));
         }
         Some("serve") if args.get(1).map(String::as_str) == Some("ui") => {
             // read-mostly HTTP (ui.rs): GET only, no GitHub calls; loopback only, Host-checked
@@ -873,10 +1332,13 @@ fn main() -> Result<()> {
                 .map(|w| w[1].clone())
                 .collect();
             let l = std::net::TcpListener::bind(&listen)?;
+            let targets_path = std::path::Path::new(&t);
+            let shop_dir = targets_path.parent().map(std::path::Path::to_path_buf);
             let ui = std::sync::Arc::new(ui::Ui::new(
                 std::env::current_exe()?.to_string_lossy().to_string(),
-                ui::load_targets(std::path::Path::new(&t))?,
+                ui::load_targets(targets_path)?,
                 allow,
+                shop_dir,
             ));
             println!("listening on http://{}", l.local_addr()?);
             ui.serve(l)?;
@@ -886,6 +1348,8 @@ fn main() -> Result<()> {
             let cut = load()?;
             let base = base_of(&cut);
             let us = tree::units(&repo, &base, &wip)?;
+            let cut =
+                selector::attached(&cut, &repo, &base, &wip, Some(&us), prev_lock().as_ref())?;
             let owned = match resolve(&us, &cut) {
                 Ok(o) => o,
                 Err(p) => {
@@ -911,7 +1375,7 @@ fn main() -> Result<()> {
         }
         Some("land") => {
             // a bors-style queue (cake-gh land.rs): the longest ready run from the bottom of the
-            // first chain lands with ONE squash merge-async on its top PR. Dry run unless --apply.
+            // first ready chain lands one PR at a time from the bottom. Dry run unless --apply.
             let cut = load()?;
             let gh_repo = arg(&args, "--github-repo", "");
             let url = arg(&args, "--github", "");
@@ -925,12 +1389,7 @@ fn main() -> Result<()> {
                 bail!("cake land reads GitHub through --github");
             };
             let pins = pins_now(&args)?;
-            let trunk = cut
-                .meta
-                .trunk
-                .clone()
-                .or_else(|| cut.meta.base.clone())
-                .unwrap_or_else(|| "main".into());
+            let trunk = cut.trunk().to_string();
             let get = |path: String| -> Result<serde_json::Value> {
                 let (st, v) = cake_gh::client::send(
                     &url,
@@ -1038,7 +1497,10 @@ fn main() -> Result<()> {
                 &trunk,
                 &|s| pins.get(s).is_some(),
                 &mut |sha| {
-                    let v = get(format!("/repos/{gh_repo}/commits/{sha}/check-runs"))?;
+                    let v = cake_gh::land::check_runs(
+                        &mut |p: &str| get(p.to_string()),
+                        &format!("/repos/{gh_repo}/commits/{sha}/check-runs"),
+                    )?;
                     runs_of.insert(sha.to_string(), cake_gh::land::runs(&v)?);
                     cake_gh::land::Checks::from_github_accepting(&v, accept_check)
                 },
@@ -1098,6 +1560,8 @@ fn main() -> Result<()> {
                         accepted_failed: accepting.as_ref().map(|_| accept::ACCEPTABLE.into()),
                         approval: accepting.as_ref().map(|(ap, _)| ap.clone()),
                         signatures_ruling: None,
+                        merge_signature: None,
+                        off_signed_base: None,
                         classes: vec![],
                         slices,
                         landing_pr: Some(top),
@@ -1122,9 +1586,10 @@ fn main() -> Result<()> {
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("compare {trunk}...{head}: no merge base"))?
                         .to_string();
-                    let evals = get(format!(
-                        "/repos/{gh_repo}/commits/{head}/check-runs?check_name=eval"
-                    ))?;
+                    let evals = cake_gh::land::check_runs(
+                        &mut |p: &str| get(p.to_string()),
+                        &format!("/repos/{gh_repo}/commits/{head}/check-runs?check_name=eval"),
+                    )?;
                     let eval_green_at = evals["check_runs"]
                         .as_array()
                         .into_iter()
@@ -1219,10 +1684,7 @@ fn main() -> Result<()> {
                             .join(".local/state/chitin")
                     });
                 let ru = approval(&chitin, &chitin_state, &ruling_id, &[approvers::BOBBY])?;
-                if !(ru.text.contains("bypass_rules")
-                    && ru.text.contains(&format!("on {gh_repo}"))
-                    && ru.text.contains("required-signed-commits"))
-                {
+                if !accept::ruling_covers(&ru.text, &gh_repo) {
                     bail!(
                         "{} is not the signed-commits ruling for {gh_repo}; its text: {:?}",
                         ru.msg_id,
@@ -1237,47 +1699,103 @@ fn main() -> Result<()> {
                     r.reason = Some("bypass_rules for unsigned PR commits only (required_signatures); every check green; the squash on main is GitHub-signed".into());
                 }
             }
-            // empathic/*: cake merges nothing there but on Bobby's signed word naming exactly this
-            // merge (`<repo>#<n>` and the head sha it lands), checked like --approval
-            if let (true, Some(req), true) =
-                (apply, &landing.request, gh_repo.starts_with("empathic/"))
-            {
-                let id = arg(&args, "--merge-approval", "");
-                let n = req.path.rsplit('/').nth(1).unwrap_or("");
-                let head = req.body["sha"].as_str().unwrap_or("");
-                let want = format!("{gh_repo}#{n}");
-                if id.is_empty() {
-                    bail!(
-                        "{gh_repo}: cake lands nothing here without Bobby's signed approval naming `{want}` and head {}: --merge-approval <chitin msg id>; nothing was sent",
-                        &head[..12.min(head.len())]
-                    );
-                }
-                let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
-                let chitin_state = std::env::var("CHITIN_STATE_DIR")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| {
-                        PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                            .join(".local/state/chitin")
-                    });
-                let ap = approval(&chitin, &chitin_state, &id, &[approvers::BOBBY])?;
-                if !ap.text.contains(&want) || head.len() < 12 || !ap.text.contains(&head[..12]) {
-                    bail!(
-                        "approval {} does not name `{want}` with head {}; its text: {:?}; nothing was sent",
-                        ap.msg_id,
-                        &head[..12.min(head.len())],
-                        ap.text
-                    );
-                }
-                eprintln!(
-                    "{want}: merging on Bobby's approval {} (verified by {})",
-                    ap.msg_id, ap.verified
-                );
-            }
             if let (true, Some(why), Some(r)) = (apply, &class_refusal, record.as_mut()) {
                 r.status = Some("refused".into());
                 r.reason = Some(why.clone());
                 accept::append_audit(&state_dir, r)?;
                 bail!("{why}; nothing was sent");
+            }
+            // empathic/*: cake merges nothing there but on Bobby's own signature over exactly this
+            // merge (repo, PR number, base branch, head sha, merge method, and whether it bypasses
+            // the branch's rules). cake asks for it itself (Touch ID here, or one passkey link),
+            // verifies it against his compiled-in key, asks GitHub once more whether the pull
+            // request is still what was signed, and only then sends (crates/cake-sign). This gate
+            // is cake's own: it binds what cake sends, not what GitHub accepts from anyone else.
+            //
+            // Whose repository it is, is not taken from the argument alone: GitHub is asked what
+            // it calls the pull request's repository (a renamed or transferred one answers under
+            // its old name), and an argument that is not plainly owner/name is held to the gate.
+            let landing_pr: u64 = landing
+                .request
+                .as_ref()
+                .and_then(|r| r.path.rsplit('/').nth(1))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let seen = match (apply, &landing.request) {
+                (true, Some(_)) => Some(get(format!("/repos/{gh_repo}/pulls/{landing_pr}"))),
+                _ => None,
+            };
+            let empathic = |r: &str| {
+                r.split('/')
+                    .next()
+                    .is_some_and(|o| o.eq_ignore_ascii_case("empathic"))
+            };
+            // a read that failed, or that does not say whose repository this is, is held to the
+            // gate too: not knowing is not a way around it
+            let gated = empathic(&gh_repo)
+                || cake_sign::repo_name(&gh_repo).is_err()
+                || seen.as_ref().is_some_and(|s| {
+                    s.as_ref()
+                        .ok()
+                        .and_then(|p| p["base"]["repo"]["full_name"].as_str())
+                        .is_none_or(empathic)
+                });
+            if let (Some(seen), Some(req), true) = (seen, landing.request.as_mut(), gated) {
+                use anyhow::Context;
+                let no = format!(
+                    "{gh_repo}: cake lands nothing here without Bobby's signature; nothing was sent"
+                );
+                let signed = (|| -> Result<cake_sign::Proof> {
+                    let st = cake_sign::Statement::new(
+                        &gh_repo,
+                        landing_pr,
+                        req.body["sha"].as_str().unwrap_or(""),
+                        req.body["merge_method"].as_str().unwrap_or(""),
+                        &trunk,
+                        req.body["bypass_rules"] == true,
+                    )?;
+                    // before asking for a signature: is this the pull request the line names
+                    st.matches(&seen.context("GitHub did not return the pull request")?)?;
+                    let mode = cake_sign::Mode::parse(&arg(&args, "--sign", "auto"))?;
+                    let wait: u64 = arg(&args, "--sign-wait", "900")
+                        .parse()
+                        .context("--sign-wait takes seconds")?;
+                    let proof = cake_sign::obtain(
+                        &st,
+                        &state_dir,
+                        &cake_sign::Config::load(),
+                        &cake_sign::root_spki(),
+                        mode,
+                        wait,
+                        &mut std::io::stderr(),
+                    )?;
+                    // after it: signing can take minutes, and a base can be edited meanwhile
+                    st.matches(&get(format!("/repos/{gh_repo}/pulls/{landing_pr}"))?)
+                        .context("the pull request changed after it was signed for")?;
+                    Ok(proof)
+                })();
+                let proof = match signed {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if let Some(r) = record.as_mut() {
+                            r.status = Some("refused".into());
+                            r.reason = Some(format!("{e:#}"));
+                            accept::append_audit(&state_dir, r)?;
+                        }
+                        return Err(e.context(no));
+                    }
+                };
+                let line = format!(
+                    "Landed by cake land on Bobby's {} signature {} over `{}`. Audit: <cake state>/land-audit.jsonl.",
+                    proof.by, proof.reference, proof.text
+                );
+                req.body["commit_message"] = json!(match req.body["commit_message"].as_str() {
+                    Some(m) => format!("{m}\n\n{line}"),
+                    None => line,
+                });
+                if let Some(r) = record.as_mut() {
+                    r.merge_signature = Some(proof);
+                }
             }
             if let (true, Some(req)) = (apply, &landing.request) {
                 let (st, v) = cake_gh::client::send(&url, req)?;
@@ -1311,12 +1829,30 @@ fn main() -> Result<()> {
                         ),
                     };
                     if r.status.as_deref() == Some("merged") {
-                        r.merged_at = get(format!(
+                        let after = get(format!(
                             "/repos/{gh_repo}/pulls/{}",
                             r.landing_pr.unwrap_or(0)
                         ))
-                        .ok()
-                        .and_then(|v| v["merged_at"].as_str().map(String::from));
+                        .ok();
+                        r.merged_at = after
+                            .as_ref()
+                            .and_then(|v| v["merged_at"].as_str().map(String::from));
+                        // a signed landing names its base. Between cake's last look and GitHub
+                        // doing the merge the base could still be changed (`sha` pins the head
+                        // only), so look once more: this cannot undo the merge, it can say so
+                        if r.merge_signature.is_some() {
+                            let base = after.as_ref().and_then(|v| v["base"]["ref"].as_str());
+                            if base != Some(trunk.as_str()) {
+                                let on = base.map_or("a base GitHub did not report".to_string(), |b| {
+                                    format!("`{b}`")
+                                });
+                                let why = format!(
+                                    "MERGED OFF THE SIGNED BASE: the signature names `{trunk}`, and after the merge the pull request's base is {on}"
+                                );
+                                eprintln!("{gh_repo} #{}: {why}", r.landing_pr.unwrap_or(0));
+                                r.off_signed_base = Some(why);
+                            }
+                        }
                     }
                     accept::append_audit(&state_dir, r)?;
                     if result["status"] == "merged" && accepting.is_some() {
@@ -1413,6 +1949,68 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Some("stand") => {
+            // the one verb that rebases the wip (cake-core stand.rs): a dry run unless --apply
+            let apply = args.iter().any(|a| a == "--apply");
+            let remote = arg(&args, "--remote", "origin");
+            let wip_arg = args
+                .iter()
+                .any(|a| a == "--wip")
+                .then(|| arg(&args, "--wip", ""));
+            let onto = args
+                .iter()
+                .any(|a| a == "--onto")
+                .then(|| arg(&args, "--onto", ""));
+            if args.iter().any(|a| a == "--fetch") {
+                let st = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["fetch", "--quiet", "--", &remote])
+                    .status()?;
+                if !st.success() {
+                    bail!("git fetch {remote} failed: the remote tips would be stale");
+                }
+            }
+            let opts = cake_core::stand::Opts {
+                repo: repo.clone(),
+                wip: wip_arg,
+                onto,
+                remote,
+                plan: plan.clone(),
+                apply,
+                flatten: args.iter().any(|a| a == "--flatten"),
+                from: args.iter().any(|a| a == "--from").then(|| arg(&args, "--from", "")),
+                resolve: args.iter().any(|a| a == "--resolve").then(|| arg(&args, "--resolve", "")),
+                restack: args.iter().any(|a| a == "--restack"),
+                now: ts,
+            };
+            let mut rep = cake_core::stand::report(&opts)?;
+            let refused = if apply {
+                let e = cake_core::stand::apply(&opts, &mut rep).err();
+                if let (Some(e), true) = (&e, rep.refusals.is_empty()) {
+                    rep.error = Some(e.to_string());
+                }
+                e
+            } else {
+                None
+            };
+            if as_json {
+                show(serde_json::to_value(&rep)?);
+            } else {
+                print!("{}", rep.text());
+            }
+            if let Some(e) = refused {
+                bail!("{e}");
+            }
+            if rep.side_ref.is_some() {
+                bail!("decisions remain (see above): the wip was not moved");
+            }
+            if !apply && !rep.clean {
+                bail!(
+                    "not clean: the local wip is not proven stale or equal, or something needs a human (see above)"
+                );
+            }
+        }
         Some("sync") => {
             // after a landing (cake-core sync.rs): which slices the trunk has, by content; the plan
             // shrinks only once the author has rebased the wip onto it. Dry run unless --apply.
@@ -1435,7 +2033,15 @@ fn main() -> Result<()> {
             let eaten = landed.len() == cut.slices.len();
             if !landed.is_empty() && rebased && !eaten {
                 // keep every remaining slice's branch: the new numbering must not rename it
-                let first = cake_core::sync::shrink(&text, &landed, &onto, &Default::default())?;
+                // a remote-tracking onto (`origin/main`): PRs on it go into the branch
+                let branch = remote_branch(&repo, &onto);
+                let first = cake_core::sync::shrink(
+                    &text,
+                    &landed,
+                    &onto,
+                    branch.as_deref(),
+                    &Default::default(),
+                )?;
                 let after = Cut::parse(&first)?;
                 let heads = cut
                     .slices
@@ -1444,7 +2050,13 @@ fn main() -> Result<()> {
                     .map(|s| (s.id.clone(), cake_gh::head_of(&cut, &s.id)))
                     .filter(|(id, h)| cake_gh::head_of(&after, id) != *h)
                     .collect();
-                new_plan = Some(cake_core::sync::shrink(&text, &landed, &onto, &heads)?);
+                new_plan = Some(cake_core::sync::shrink(
+                    &text,
+                    &landed,
+                    &onto,
+                    branch.as_deref(),
+                    &heads,
+                )?);
             }
             let apply = args.iter().any(|a| a == "--apply");
             let mut written = false;
@@ -1488,7 +2100,7 @@ fn main() -> Result<()> {
                         "every slice has landed on {onto}: the cake is eaten (nothing left to plan)"
                     ),
                     (false, false, _) => println!(
-                        "the plan waits: the wip is not rebased onto {onto} yet (cake never rewrites it)"
+                        "the plan waits: the wip is not rebased onto {onto} yet (only `cake stand --apply` rewrites it)"
                     ),
                     (false, true, false) => {
                         println!(
@@ -1502,6 +2114,24 @@ fn main() -> Result<()> {
                     ),
                 }
             }
+        }
+        Some("pr-slice") => {
+            // is a pull request exactly one planned slice (pr_slice.rs)? reads only
+            let (slice, why) = pr_slice::check(&pr_slice::Ask {
+                repo: &repo,
+                wip: &wip,
+                plan: &arg(&args, "--plan", "cake/live/pr.toml"),
+                base: &arg(&args, "--base", ""),
+                pr_base: &arg(&args, "--pr-base", "main"),
+                head: &arg(&args, "--head", "HEAD"),
+            })?;
+            for x in &why {
+                eprintln!("{x}");
+            }
+            if !why.is_empty() {
+                bail!("{slice}: not exactly its slice: {} problem(s)", why.len());
+            }
+            println!("{slice}: is exactly its slice, with its intent recorded");
         }
         Some("bake") => {
             let text = std::fs::read_to_string(&plan)?;
@@ -1581,6 +2211,165 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Some("fix") => {
+            let text = std::fs::read_to_string(&plan)?;
+            let cut = Cut::parse(&text)?;
+            let base = base_of(&cut);
+            let gate_cmd = arg(&args, "--gate-cmd", "");
+            let gate: Option<String> = if !gate_cmd.is_empty() {
+                Some(gate_cmd)
+            } else if args.iter().any(|a| a == "--gate") {
+                Some(
+                    cut.meta
+                        .gate
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("--gate: the plan has no [meta] gate"))?,
+                )
+            } else {
+                None
+            };
+            // `git_common_dir`'s own default: a check's cache (and, inside cake-core, its shared
+            // `CARGO_TARGET_DIR`) lives under the repo's own `.git`, never the working tree, so a
+            // later `git add -A` never picks either up as a stray hunk.
+            let cache_dir = if args.iter().any(|a| a == "--no-cache") {
+                None
+            } else {
+                let default_cache_dir = tree::git_common_dir(&repo)
+                    .map(|p| p.join("cake").join("checks"))
+                    .unwrap_or_else(|_| repo.join(".cake-check-cache"));
+                Some(PathBuf::from(arg(
+                    &args,
+                    "--cache-dir",
+                    default_cache_dir.to_str().unwrap_or(".cake-check-cache"),
+                )))
+            };
+            let max_rounds: usize = arg(&args, "--max-rounds", "8").parse().unwrap_or(8);
+            let only: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--only")
+                .map(|w| w[1].clone())
+                .collect();
+            let timeout_secs: u64 = arg(&args, "--check-timeout", "")
+                .parse()
+                .unwrap_or(cake_core::check::DEFAULT_TIMEOUT.as_secs());
+            let timeout = std::time::Duration::from_secs(timeout_secs);
+            let report = cake_core::fix::fix(
+                &repo,
+                &base,
+                &wip,
+                &text,
+                gate.as_deref(),
+                cache_dir.as_deref(),
+                max_rounds,
+                &only,
+                timeout,
+            )?;
+            // write nothing unless `fixed`: a stuck or partial run is reported, never applied, so
+            // `--apply` never leaves the plan in a half-moved state a person has to notice and
+            // undo by hand.
+            let apply = args.iter().any(|a| a == "--apply") && report.fixed;
+            if apply && !report.moves.is_empty() {
+                let was = prev_lock();
+                std::fs::write(&plan, &report.plan)?;
+                let new_cut = Cut::parse(&report.plan)?;
+                match lock::ice(&repo, &base_of(&new_cut), &wip, &report.plan, &new_cut) {
+                    Ok(mut l) => {
+                        lock::stamp(&mut l, was.as_ref(), ts);
+                        std::fs::write(&lock_file, l.to_toml())?;
+                    }
+                    Err(why) => bail!(
+                        "applied {} move(s) but the plan does not ice: {}",
+                        report.moves.len(),
+                        why.join("; ")
+                    ),
+                }
+            }
+            if as_json {
+                show(json!({
+                    "fixed": report.fixed,
+                    "applied": apply && !report.moves.is_empty(),
+                    "moves": report.moves.iter().map(|m| json!({
+                        "selector": m.selector, "to": m.to, "why": m.why,
+                    })).collect::<Vec<_>>(),
+                    "checks": report.checks.iter().map(|c| json!({
+                        "slice": c.slice, "ok": c.ok, "cached": c.cached,
+                    })).collect::<Vec<_>>(),
+                    "stuck": report.stuck,
+                    "ran_no_checks": report.ran_no_checks,
+                    "tried": report.tried.iter().map(|(m, why)| json!({
+                        "selector": m.selector, "to": m.to, "why_not": why,
+                    })).collect::<Vec<_>>(),
+                }));
+            } else {
+                for c in &report.checks {
+                    if let Some(ok) = c.ok {
+                        println!(
+                            "{} {}{}",
+                            if ok { "ok  " } else { "FAIL" },
+                            c.slice,
+                            if c.cached { " (cached)" } else { "" }
+                        );
+                    }
+                }
+                if report.ran_no_checks {
+                    println!(
+                        "nothing to check: the plan has no [meta] check or slice check, or --only matched none that do"
+                    );
+                } else if report.moves.is_empty() {
+                    if report.fixed {
+                        println!("every slice's check passes; nothing to move");
+                    } else if let Some(s) = &report.stuck {
+                        println!("stuck on {s}: no move verified");
+                    }
+                } else {
+                    for m in &report.moves {
+                        println!("cake move {} {}  # {}", m.selector, m.to, m.why);
+                    }
+                    println!("");
+                    if report.fixed {
+                        println!(
+                            "{}",
+                            if apply {
+                                "applied; the plan is iced and cake.lock written"
+                            } else {
+                                "dry run: add --apply to move these hunks and re-ice"
+                            }
+                        );
+                    } else if let Some(s) = &report.stuck {
+                        println!("after {} move(s), still stuck on {s}:", report.moves.len());
+                    }
+                }
+                if !report.fixed && !report.ran_no_checks {
+                    println!("{}", report.log);
+                    for (m, why) in &report.tried {
+                        println!(
+                            "  tried: cake move {} {}  # not verified: {why}",
+                            m.selector, m.to
+                        );
+                    }
+                }
+            }
+            // non-zero whenever `fixed` is false: stuck (a move was needed and none verified) and
+            // "nothing was checked" (no [meta]/slice check, or --only matched none) both mean this
+            // run settled nothing, and a caller (CI, a script) must be able to tell that from the
+            // exit code alone, not by parsing "every slice's check passes" out of stdout.
+            if !report.fixed {
+                if report.ran_no_checks {
+                    bail!(
+                        "cake fix: nothing was checked (no [meta] check or slice check in the plan, or --only matched none that do)"
+                    );
+                }
+                bail!(
+                    "cake fix: stuck after {} move(s){}",
+                    report.moves.len(),
+                    report
+                        .stuck
+                        .as_deref()
+                        .map(|s| format!(" on {s}"))
+                        .unwrap_or_default()
+                );
+            }
+        }
         Some("serve") if args.get(1).map(String::as_str) == Some("pr") => {
             let text = std::fs::read_to_string(&plan)?;
             let cut = Cut::parse(&text)?;
@@ -1606,7 +2395,8 @@ fn main() -> Result<()> {
                 );
             }
             // titles and bodies are derived from the repo, never taken from the plan
-            let ws = derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?)?;
+            let (ws, unrendered) =
+                derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?, &args)?;
             // a PR needs a diff and a base branch GitHub has: refuse before anything is printed or sent
             let empty = empty_slices(&repo, &base_of(&cut), &iced)?;
             if !empty.is_empty() {
@@ -1640,7 +2430,7 @@ fn main() -> Result<()> {
             };
             // --only <slice> (repeatable): serve just those slices of the whole plan, so their titles
             // and bodies keep their place in it (`1/15 …`); stack requests wait for the rest
-            let only: Vec<String> = args
+            let mut only: Vec<String> = args
                 .windows(2)
                 .filter(|w| w[0] == "--only")
                 .map(|w| w[1].clone())
@@ -1648,6 +2438,40 @@ fn main() -> Result<()> {
             for o in &only {
                 if !cut.slices.iter().any(|s| &s.id == o) {
                     bail!("--only {o}: not a slice of {plan}");
+                }
+            }
+            // PR fields are never hand-typed (Bobby, 2026-12-01/02): they are rendered from the
+            // slice's qualifier records and selectors, and a slice with no intent record on its
+            // files has nothing to render them from, so it is not sent. A dry run shows it.
+            let typed: Vec<&String> = unrendered
+                .iter()
+                .filter(|id| only.is_empty() || only.contains(id))
+                .collect();
+            // --derived-only (what `cake watch` passes): serve the rendered slices and name the
+            // ones held back, instead of refusing the whole plan for one slice
+            if !typed.is_empty() && args.iter().any(|a| a == "--derived-only") {
+                let held: Vec<&str> = typed.iter().map(|id| id.as_str()).collect();
+                eprintln!(
+                    "held back (no intent record on its files; record one with `qualifier record intent <file> \"<why>\"`): {}",
+                    held.join(", ")
+                );
+                if only.is_empty() {
+                    only = cut.slices.iter().map(|s| s.id.clone()).collect();
+                }
+                only.retain(|id| !held.contains(&id.as_str()));
+                if only.is_empty() {
+                    println!("no slice to serve: every slice is held back; nothing was sent");
+                    return Ok(());
+                }
+            } else if !typed.is_empty() {
+                let why = format!(
+                    "PR fields are rendered from qualifier records and selectors, never hand-typed: {} has no intent record on its files (record one with `qualifier record intent <file> \"<why>\"`)",
+                    typed.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", "),
+                );
+                if dry {
+                    eprintln!("refused when sent: {why}");
+                } else {
+                    bail!("{why}; nothing was sent");
                 }
             }
             let (requests, differences) = if only.is_empty() {
@@ -1705,19 +2529,27 @@ fn main() -> Result<()> {
             if url == "gh" {
                 let mut signed = vec![];
                 for h in served_heads.clone() {
-                    let (st, v) = cake_gh::client::send(
-                        &url,
-                        &cake_gh::Request {
-                            method: "GET".into(),
-                            path: format!("/repos/{gh_repo}/rules/branches/{h}"),
-                            body: serde_json::Value::Null,
-                            slice: None,
+                    // every page: a required_signatures rule past the first 30 still counts
+                    let rules = cake_gh::read::get_all(
+                        &mut |p: &str| {
+                            let (st, v) = cake_gh::client::send(
+                                &url,
+                                &cake_gh::Request {
+                                    method: "GET".into(),
+                                    path: p.to_string(),
+                                    body: serde_json::Value::Null,
+                                    slice: None,
+                                },
+                            )?;
+                            if st != 200 {
+                                bail!("GET rules for {h} -> {st}: {v}");
+                            }
+                            Ok(v)
                         },
+                        &format!("/repos/{gh_repo}/rules/branches/{h}"),
+                        None,
                     )?;
-                    if st != 200 {
-                        bail!("GET rules for {h} -> {st}: {v}");
-                    }
-                    for r in cake_gh::signature_rules(&v)? {
+                    for r in cake_gh::signature_rules(&serde_json::Value::Array(rules))? {
                         signed.push(format!("{h}: {r} requires signed commits"));
                     }
                 }
@@ -1955,29 +2787,53 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             // one diff and one resolve for the owners and for the iced check
-            let us = tree::units(&repo, &base_of(&cut), &wip)?;
+            let base = base_of(&cut);
+            let us = tree::units(&repo, &base, &wip)?;
+            let cut =
+                selector::attached(&cut, &repo, &base, &wip, Some(&us), prev_lock().as_ref())?;
             let resolved = resolve(&us, &cut);
             let (shown, iced) = match &resolved {
                 Ok(owned) => (
                     Ok(cake_core::plan::owners_of(&us, owned, &cut)),
-                    lock::ice_with(&repo, &base_of(&cut), &wip, &text, &cut, &us, owned).err(),
+                    lock::ice_with(&repo, &base, &wip, &text, &cut, &us, owned).err(),
                 ),
                 Err(p) => (
                     Err(p.iter().map(|x| x.to_string()).collect::<Vec<_>>()),
                     None,
                 ),
             };
+            // each slice's pressure against the lock, when a slice selects
+            let pressure = cut
+                .slices
+                .iter()
+                .any(|s| !s.selects.is_empty())
+                .then(|| cake_core::pressure::of(&us, &cut, prev_lock().as_ref()));
+            let with_pressure = |mut v: serde_json::Value| {
+                if let Some(p) = &pressure {
+                    v["pressure"] = json!(p.by_slice(&cut));
+                }
+                v
+            };
             match (&shown, as_json) {
-                (Ok(owners), true) => show(
+                (Ok(owners), true) => show(with_pressure(
                     json!({"iced": iced.is_none(), "reasons": iced.unwrap_or_default(), "owners": owners, "shelf": shelf}),
-                ),
-                (Err(why), true) => show(json!({"iced": false, "reasons": why, "owners": []})),
+                )),
+                (Err(why), true) => show(with_pressure(
+                    json!({"iced": false, "reasons": why, "owners": []}),
+                )),
                 (Ok(owners), false) => {
                     for o in owners {
                         println!("{} ({} hunks)", o.owner, o.hunks.len());
                         for h in &o.hunks {
-                            println!("  {}#{}", h.path, h.id);
+                            if h.lines.is_empty() {
+                                println!("  {}#{}", h.path, h.id);
+                            } else {
+                                println!("  {} in {}#{}", h.lines.join(" "), h.path, h.id);
+                            }
                         }
+                    }
+                    if let Some(p) = &pressure {
+                        print!("{}", p.sections(&cut));
                     }
                     println!("{}", if iced.is_none() { "iced" } else { "not iced" });
                     for f in &shelf.foryou {
@@ -1985,6 +2841,9 @@ fn main() -> Result<()> {
                     }
                 }
                 (Err(why), false) => {
+                    if let Some(p) = &pressure {
+                        print!("{}", p.sections(&cut));
+                    }
                     for x in why {
                         eprintln!("{x}");
                     }
@@ -2033,11 +2892,7 @@ fn main() -> Result<()> {
             let (us, owned) = tree::resolved(&repo, &base, &wip, &cut)?;
             let hunks: Vec<String> = owned
                 .get(&id)
-                .map(|ix| {
-                    ix.iter()
-                        .map(|&i| format!("{}#{}", us[i].path, us[i].id))
-                        .collect()
-                })
+                .map(|ix| ix.iter().map(|&i| owned.held(&us[i], i, &id)).collect())
                 .unwrap_or_default();
             let without = tree::tree_without(&repo, &base, &cut, &us, &owned, &id)?;
             if apply {

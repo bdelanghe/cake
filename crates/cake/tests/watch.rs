@@ -34,15 +34,25 @@ struct World {
     log: PathBuf,
 }
 
-const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\nbranch='stack/{n}-{id}'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\n";
+const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\nbranch='stack/{n}-{id}'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n";
+
+/// The wip's `.qual`: an intent record on each slice's file, so both slices' PR fields render.
+const QUAL: &str = r#"{"metabox":"1","type":"annotation","subject":"a.txt","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"i1","body":{"kind":"intent","summary":"A grows"}}
+{"metabox":"1","type":"annotation","subject":"b.txt","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"i2","body":{"kind":"intent","summary":"B arrives"}}
+"#;
 
 fn world() -> World {
+    world_on("main")
+}
+
+/// The world with its trunk branch called `trunk`.
+fn world_on(trunk: &str) -> World {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().to_path_buf();
     let work = root.join("work");
     let origin = root.join("origin.git");
     std::fs::create_dir_all(&work).unwrap();
-    git(&work, &["init", "-q", "-b", "main"]);
+    git(&work, &["init", "-q", "-b", trunk]);
     git(&work, &["config", "user.email", "t@t"]);
     git(&work, &["config", "user.name", "t"]);
     std::fs::write(work.join("a.txt"), "a\n").unwrap();
@@ -51,6 +61,7 @@ fn world() -> World {
     git(&work, &["checkout", "-qb", "wip/x"]);
     std::fs::write(work.join("a.txt"), "a\nA\n").unwrap();
     std::fs::write(work.join("b.txt"), "b\n").unwrap();
+    std::fs::write(work.join(".qual"), QUAL).unwrap();
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-qm", "wip: all"]);
     git(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
@@ -58,7 +69,7 @@ fn world() -> World {
         &work,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
-    git(&work, &["push", "-q", "origin", "main", "wip/x"]);
+    git(&work, &["push", "-q", "origin", trunk, "wip/x"]);
     let log = root.join("calls.log");
     // gh: branches answer from origin (404 when absent); rules/pulls/stacks lists are empty;
     // a POST answers PR #7
@@ -88,10 +99,14 @@ fn world() -> World {
 }
 
 fn targets(w: &World, repo: &str, with_plan: bool) -> PathBuf {
+    targets_with(w, repo, with_plan.then_some(PLAN))
+}
+
+fn targets_with(w: &World, repo: &str, plan: Option<&str>) -> PathBuf {
     let dir = w.root.join("cake-x");
     std::fs::create_dir_all(&dir).unwrap();
-    if with_plan {
-        std::fs::write(dir.join("plan.toml"), PLAN).unwrap();
+    if let Some(plan) = plan {
+        std::fs::write(dir.join("plan.toml"), plan).unwrap();
     }
     let t = w.root.join("targets.toml");
     std::fs::write(
@@ -134,10 +149,14 @@ fn a_moved_wip_is_baked_pushed_and_served_once() {
         &["for-each-ref", "--format=%(refname)", "refs/heads/stack"],
     );
     assert_eq!(pushed, "refs/heads/stack/1-one\nrefs/heads/stack/2-two");
-    // the top slice branch is the wip's tree
+    // the top slice branch is the wip's tree without the records, which are never served: the same
+    // mode and blob for every other path, and no `.qual` at all
+    let listed = git(&w.origin, &["ls-tree", "-r", "wip/x"]);
+    let served: Vec<&str> = listed.lines().filter(|l| !l.ends_with("\t.qual")).collect();
+    assert_eq!(served.len() + 1, listed.lines().count(), "{listed}");
     assert_eq!(
-        git(&w.origin, &["rev-parse", "stack/2-two^{tree}"]),
-        git(&w.origin, &["rev-parse", "wip/x^{tree}"])
+        git(&w.origin, &["ls-tree", "-r", "stack/2-two"]),
+        served.join("\n")
     );
     assert_eq!(
         calls(&w).matches("-X POST repos/o/r/pulls").count(),
@@ -150,6 +169,29 @@ fn a_moved_wip_is_baked_pushed_and_served_once() {
     let v = watch(&w, &t);
     assert_eq!(v[0]["state"], "unchanged", "{v}");
     assert_eq!(calls(&w).len(), before);
+}
+
+/// A slice leaves the plan by hand, with no lock or state kept (a CI run starts like that): the one
+/// after it, now first, is still pushed to its own branch, and no second branch appears.
+#[test]
+fn a_slice_whose_number_changes_keeps_its_branch() {
+    let w = world();
+    let t = targets(&w, "o/r", true);
+    assert_eq!(watch(&w, &t)[0]["state"], "served");
+    let first = git(&w.origin, &["rev-parse", "stack/2-two"]);
+    let dir = w.root.join("cake-x");
+    let two = PLAN[PLAN.find("[[slice]]\nid='two'").unwrap()..].replace("take=[]", "take=['a.txt']");
+    let meta = &PLAN[..PLAN.find("[[slice]]").unwrap()];
+    std::fs::write(dir.join("plan.toml"), format!("{meta}{two}")).unwrap();
+    std::fs::remove_file(dir.join("cake.lock")).unwrap();
+    std::fs::remove_dir_all(w.root.join("state")).unwrap();
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["state"], "served", "{v}");
+    assert_eq!(
+        git(&w.origin, &["for-each-ref", "--format=%(refname)", "refs/heads/stack"]),
+        "refs/heads/stack/1-one\nrefs/heads/stack/2-two"
+    );
+    assert_ne!(git(&w.origin, &["rev-parse", "stack/2-two"]), first);
 }
 
 #[test]
@@ -181,4 +223,20 @@ fn no_plan_and_empathic_are_reported_and_send_nothing() {
     );
     assert!(git(&w.origin, &["for-each-ref", "refs/heads/stack"]).is_empty());
     assert!(!calls(&w).contains("-X POST"));
+}
+
+#[test]
+fn a_plan_on_a_trunk_other_than_main_is_watched_on_that_trunk() {
+    // no main anywhere: the plan stands on develop and names no `[meta] trunk`, so its trunk is
+    // its base (as serve and land read it), not main
+    let w = world_on("develop");
+    let plan = PLAN.replace("base='main'\ntrunk='main'\n", "base='develop'\n");
+    let t = targets_with(&w, "o/r", Some(&plan));
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["state"], "served", "{v}");
+    assert!(
+        calls(&w).contains("-X POST repos/o/r/pulls"),
+        "{}",
+        calls(&w)
+    );
 }

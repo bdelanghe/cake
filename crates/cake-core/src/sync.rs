@@ -9,10 +9,12 @@
 //!   ([`crate::cargo`]), so those two also match a derived step tree.
 //! - The plan shrinks only once the author has rebased the wip onto the trunk (the trunk is an
 //!   ancestor of the wip): before that the wip still carries the landed hunks and the old plan is
-//!   the one that ices it. cake never rewrites the wip.
+//!   the one that ices it. `sync` never rewrites the wip; only `cake stand --apply` does.
 //! - Shrinking drops the landed slices, re-points a slice based on a landed one at what that one
 //!   stood on, keeps every open PR's branch name (`head` set where the new numbering would rename
-//!   it: GitHub closes a PR whose head branch is renamed) and sets `[meta] base` to the trunk.
+//!   it: GitHub closes a PR whose head branch is renamed) and sets `[meta] base` to the trunk. A
+//!   remote-tracking trunk (`origin/main`) is a ref git has, not a branch GitHub has, so the plan
+//!   then also names the branch PRs go into (`[meta] trunk`), as `cake plan` does.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -139,12 +141,15 @@ pub fn rebased(repo: &Path, onto: &str, wip: &str) -> bool {
     git(repo, &["merge-base", "--is-ancestor", onto, wip], &[], None).is_ok()
 }
 
-/// `plan` without the `landed` slices, on `onto` (its `[meta] base`). `heads`: the branch to keep
-/// for a slice whose branch the shrink would otherwise rename. Comments are not kept.
+/// `plan` without the `landed` slices, on `onto` (its `[meta] base`). `branch`: the branch on
+/// GitHub that `onto` stands for when it is a remote-tracking ref (`main` for `origin/main`); it
+/// becomes `[meta] trunk` unless the plan names one. `heads`: the branch to keep for a slice whose
+/// branch the shrink would otherwise rename. Comments are not kept.
 pub fn shrink(
     plan: &str,
     landed: &[String],
     onto: &str,
+    branch: Option<&str>,
     heads: &BTreeMap<String, String>,
 ) -> Result<String> {
     let mut t: toml::Table = toml::from_str(plan)?;
@@ -153,8 +158,12 @@ pub fn shrink(
         .or_insert_with(|| toml::Value::Table(Default::default()))
         .as_table_mut()
         .ok_or_else(|| anyhow!("meta is not a table"))?;
-    let trunk = meta.get("trunk").and_then(|v| v.as_str()).map(String::from);
+    let mut trunk = meta.get("trunk").and_then(|v| v.as_str()).map(String::from);
     meta.insert("base".into(), toml::Value::String(onto.into()));
+    if let (None, Some(b)) = (&trunk, branch) {
+        meta.insert("trunk".into(), toml::Value::String(b.into()));
+        trunk = Some(b.into());
+    }
     // a slice based on the plan's base is now based on the trunk branch
     let new_trunk = trunk.unwrap_or_else(|| onto.to_string());
     let Some(toml::Value::Array(slices)) = t.get_mut("slice") else {

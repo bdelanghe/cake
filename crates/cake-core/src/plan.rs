@@ -73,6 +73,10 @@ fn draft_on(units: &[Unit], trunk: &str) -> String {
 pub struct HunkRef {
     pub path: String,
     pub id: String,
+    /// The lines of the hunk the owner holds (`path:-N`, `path:+N-M`) when its lines are split
+    /// among owners; empty when the owner holds all of it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -102,6 +106,7 @@ pub fn owners_of(units: &[Unit], owned: &crate::tree::Owned, cut: &Cut) -> Vec<O
                         .map(|&i| HunkRef {
                             path: units[i].path.clone(),
                             id: units[i].id.clone(),
+                            lines: owned.lines_held(&units[i], i, &o),
                         })
                         .collect()
                 })
@@ -111,11 +116,12 @@ pub fn owners_of(units: &[Unit], owned: &crate::tree::Owned, cut: &Cut) -> Vec<O
         .collect()
 }
 
-/// Send the hunk `path#id` to `owner` (a slice id or `fridge`): drop the selector from wherever it
-/// was named and add it to the target. A hunk selector outranks any path or glob, so it wins.
+/// Send the hunk `path#id` (or the lines `path:+N-M` / `path:-N-M`, as `cake deps` names a split
+/// hunk's) to `owner` (a slice id or `fridge`): drop the selector from wherever it was named and
+/// add it to the target. A hunk or line selector outranks any path or glob, so it wins.
 /// Comments in the file are not kept.
 pub fn move_hunk(plan: &str, selector: &str, owner: &str) -> Result<String> {
-    if !selector.contains('#') {
+    if !selector.contains('#') && crate::resolve::line_selector(selector).is_none() {
         bail!("move takes a hunk selector path#id (see `cake list`), got {selector:?}");
     }
     let mut t: toml::Table = toml::from_str(plan)?;
@@ -242,7 +248,7 @@ pub struct Tossed {
     pub toml: String,
 }
 
-/// Take slice `id` (or, named, `fridge`) out of the plan. Refuses an unknown id and a slice another
+/// Take slice `id` (or, named, `fridge`: its `take`, keeping `never`) out of the plan. Refuses an unknown id and a slice another
 /// slice names as its `base`. Returns the new plan and what was taken. Comments are not kept.
 pub fn toss_slice(plan: &str, id: &str) -> Result<(String, Tossed)> {
     let mut t: toml::Table = toml::from_str(plan)?;
@@ -254,6 +260,10 @@ pub fn toss_slice(plan: &str, id: &str) -> Result<(String, Tossed)> {
         let old = t.remove(key).expect("found above");
         let mut empty = toml::Table::new();
         empty.insert("take".into(), toml::Value::Array(vec![]));
+        // `never` is what no slice may serve, a protection rather than fridge contents: it stays
+        if let Some(never) = old.get("never") {
+            empty.insert("never".into(), never.clone());
+        }
         t.insert("fridge".into(), toml::Value::Table(empty));
         let taken = Tossed {
             kind: "fridge".into(),
@@ -272,11 +282,17 @@ pub fn toss_slice(plan: &str, id: &str) -> Result<(String, Tossed)> {
     else {
         bail!("no slice {id:?} in the plan");
     };
+    // a slice stands on `id` when its `base` names it, or when it has no `base` and comes right
+    // after it ([`crate::cut::Cut::parents`])
     if let Some(dep) = slices
         .iter()
-        .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(|i| (i, s)))
-        .find(|(_, s)| s.get("base").and_then(|v| v.as_str()) == Some(id))
-        .map(|(i, _)| i.to_string())
+        .enumerate()
+        .filter_map(|(j, s)| s.get("id").and_then(|v| v.as_str()).map(|i| (j, i, s)))
+        .find(|(j, _, s)| match s.get("base").and_then(|v| v.as_str()) {
+            Some(b) => b == id,
+            None => *j == index + 1,
+        })
+        .map(|(_, i, _)| i.to_string())
     {
         bail!("{dep} is based on {id}; toss or re-base {dep} first");
     }

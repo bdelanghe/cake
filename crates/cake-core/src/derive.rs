@@ -226,6 +226,20 @@ pub fn body(f: &Facts, place: &Place, proves: &[String]) -> String {
             }
         }
     }
+    b += &sections(f, place);
+    if !proves.is_empty() {
+        b += "\n## Proves\n\n";
+        for p in proves {
+            b += &format!("- {p}\n");
+        }
+    }
+    b += "\n<!-- derived by cake serve pr from the commits and the cut: change those, not this body -->\n";
+    b
+}
+
+/// The body's stack, files and tests: what the slice's selectors resolve to.
+pub fn sections(f: &Facts, place: &Place) -> String {
+    let mut b = String::new();
     b += &format!(
         "\n## Stack\n\n{} of {} · into `{}`",
         place.n, place.m, place.into
@@ -273,12 +287,5 @@ pub fn body(f: &Facts, place: &Place, proves: &[String]) -> String {
             b += &format!("- `{}` (`{}`)\n", t.name, t.file);
         }
     }
-    if !proves.is_empty() {
-        b += "\n## Proves\n\n";
-        for p in proves {
-            b += &format!("- {p}\n");
-        }
-    }
-    b += "\n<!-- derived by cake serve pr from the commits and the cut: change those, not this body -->\n";
     b
 }
