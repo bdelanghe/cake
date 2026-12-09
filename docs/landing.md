@@ -23,7 +23,7 @@ Some landings need a signed word. An **approval** is a message on **chitin** (th
 On `empathic/*`, `cake land … --apply` is the one step from "pinned, green" to landed. For each PR, just before the merge would be sent, cake:
 
 1. computes the statement from the request it is about to send, `cake land: squash-merge <owner>/<repo>#<n> into <base branch> at head <40-hex sha>` (ending `, bypassing branch rules` when the request sets `bypass_rules`), checks it against what GitHub says of the pull request (its repository, number, base, head, open), and prints it;
-2. asks for Bobby's signature over exactly that text: Touch ID through the Secure Enclave on this Mac; if that is cancelled or there is no signer here, it prints one https link to the sign page, where a passkey signs the same text (this is the path from an iPhone), and waits for it (`--sign-wait SECONDS`, default 900; `0` prints the link and stops);
+2. asks for Bobby's signature over exactly that text: Touch ID through the Secure Enclave on this Mac; if that is cancelled or there is no signer here, and a passkey grant counts (below), and the landing does not bypass branch rules, it prints one https link to the sign page, where a passkey signs the same text (this is the path from an iPhone), and waits for it (`--sign-wait SECONDS`, default 900; `0` prints the link and stops);
 3. verifies the signature against Bobby's public key, which is compiled into cake (`crates/cake-sign`, `BOBBY_SPKI`);
 4. reads the pull request from GitHub again, refuses if its repository, base, head or state is no longer what was signed, and only then sends the merge.
 
@@ -38,11 +38,23 @@ After a signed merge cake reads the pull request once more. If its base is then 
 What makes a signature cake accepts Bobby's presence and not an agent's word:
 
 - A Touch ID signature is made by the Secure Enclave key, which signs only after Touch ID. The signer program (`chitin-se`, from the `bobby` seat file, or `CAKE_SE_SIGNER`) is not trusted: whatever it prints is verified against the compiled key, and a signature that does not verify is a refusal, never a fall-through.
-- A passkey counts only if the same compiled key endorsed its registration (the file `chitin webauthn register` wrote), and the assertion must have user presence and user verification set, for the sign page's origin, over a challenge that is the sha256 of the statement and its time.
+- A passkey counts only if the same compiled key endorsed its registration (the file `chitin webauthn register` wrote), a grant that counts names it with the same key (below), and the assertion must have user presence and user verification set, for the sign page's origin, over a challenge that is the sha256 of the statement and its time.
 - The signed bytes name the repository (lowercased), the PR number, the base branch, the head sha, the merge method and whether branch rules are bypassed. A signature over any other head, base, PR or repository, or one without the bypass, does not verify for this one. If the head moves, the old signature is worth nothing.
 - Everything else (the request file, the stored signature file, the seat file, the environment variables) is untrusted input to cake: none of it makes `cake land` send a merge without a signature that verifies.
 
 The record: the audit line in `<state>/land-audit.jsonl` carries `merge_signature` (who, how, the text, a reference, and the signature itself so anyone can re-verify), a refused attempt writes a `refused` line, and the squash commit's message ends with a line naming the signature reference and the text.
+
+### Which passkeys may approve a landing: the grant
+
+Registering a passkey with chitin says it may approve queued messages. It does not say it may merge. A passkey approves a landing only while a **grant** names it: one line Bobby signs with Touch ID at this Mac, shown in the prompt, that reads `cake passkeys: <labels> may approve landing pull requests with cake land, never one that bypasses branch rules. Until <date>. Serial <n>. (...)`. The words in brackets tie the signature to the sign page, the exact dates and the exact list of passkey ids and keys.
+
+- `cake passkeys grant [--days 1..90] [--only LABEL_OR_ID]...` is the one step: ONE Touch ID prompt for every passkey registered and endorsed here (or only those named), and the grant is written to `~/.local/state/cake/land-sign/passkeys.grant.json` (`CAKE_SIGN_GRANT`). `cake passkeys` reads it back: who may approve, until when, how many days are left.
+- A grant lasts 90 days at most; cake refuses one that says more. After it expires no passkey approves a landing, Touch ID at the Mac still does, and `cake land` says to run `cake passkeys grant`. So the cost is one Touch ID about every 90 days, four a year.
+- Each grant takes the next serial. cake has a floor compiled in (`GRANT_FLOOR` in `crates/cake-sign`): a grant below it counts for nothing. Raising the floor and releasing cake revokes every grant signed before, whatever file is put back. To drop one lost phone without a release, sign a new grant with `--only` naming the others; the older grant file, if someone puts it back, still counts until it expires or the floor passes it. That window is the reason for the 90 days.
+- The grant is signed for its own purpose (`cake-land-passkeys` in the signed bytes): a landing signature is not a grant and a grant is not a landing signature. A passkey cannot grant; only Touch ID does.
+- **A landing that bypasses branch rules is signed with Touch ID at the Mac and nothing else.** A stored passkey signature for it is set aside unread, no link is offered, `--sign passkey` is refused, and the sign page answers 403 for such a request.
+- **Every passkey landing carries a notice.** `cake land` prints `NOTICE: a passkey, not Touch ID at this machine, approved this: <text>. Passkey: <label> (grant serial <n>, good until <date>)...` on stderr, and the audit line's `merge_signature` carries the same line as `notice`, with the passkey's name and the grant's serial in `evidence`. cake sends no message to anyone; where the audit record takes the proof in `cake land` is where a push notice would hook in.
+- Not covered: the grant file and the used marks are the user's files, as all of cake's state is. A process running as the user can delete the grant (which only removes power) or put an older signed one back (bounded as above); it cannot write one.
 
 Each PR of a run needs its own signature, because a later PR's head is only known after the earlier one landed and the stack was rebased.
 

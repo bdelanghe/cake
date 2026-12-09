@@ -169,7 +169,7 @@ Lines are compared by path, side and text key, never by number: a rebase that on
 
 ## Verbs
 
-Every verb but `unpin`, `signed-serve` and `serve ui` takes `--json` (one JSON value on stdout, the same data the text shows). Status: **built** (on main, tested), **partial**, **in review**, **not built**.
+Every verb but `unpin`, `signed-serve`, `passkeys` and `serve ui` takes `--json` (one JSON value on stdout, the same data the text shows). Status: **built** (on main, tested), **partial**, **in review**, **not built**.
 
 | verb | what it does | status |
 |---|---|---|
@@ -194,6 +194,7 @@ Every verb but `unpin`, `signed-serve` and `serve ui` takes `--json` (one JSON v
 | `hook pre-tool-use [--log FILE]` | log-only, run by the Claude Code plugin in `plugin/`: one `PreToolUse` event on stdin; for a `Bash` call, one JSON line per git, gh or jj write verb (tool and verb words, never arguments) appended to `$XDG_STATE_HOME/cake/vcs-writes.jsonl`. Prints nothing, refuses nothing, exits 0 on any input (plugin/README.md) | built |
 | `where [--repo DIR] [--targets FILE]...` | read-only, for the checkout you are in: its top directory, repository and branch; whether a targets file serves it (from this directory, or the same repository from another clone); the plan (the serving cake's `plan.toml`, else `cake/live/pr.toml`, else `cake/slice/pr.toml`); the wip and whether it contains the plan's base; then the next command (run it from the top directory) and why. Targets: `--targets`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists. It writes, fetches and sends nothing | built |
 | `land` | merge the ready run (landing.md) | built |
+| `passkeys [status]`, `passkeys grant [--days 1..90] [--only LABEL_OR_ID]...` | which passkeys may approve a landing, and the one Touch ID that grants them for up to 90 days (landing.md) | in review |
 | `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--flatten] [--resolve REF] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
 | `sync [--onto REF] [--apply]` | drop what landed from the plan | built |
 | `watch --targets T --state D [--land]` | one pass over every wip that moved (landing.md) | built |

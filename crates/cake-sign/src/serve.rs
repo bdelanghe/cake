@@ -110,6 +110,13 @@ impl Gate {
         let Some(req) = read_request(&self.state, id) else {
             return text("404 Not Found", "There is no such signing request.");
         };
+        // a landing that bypasses branch rules is signed with Touch ID at the machine, never here
+        if req.statement.bypass {
+            return text(
+                "403 Forbidden",
+                "This landing bypasses branch rules. A passkey cannot approve it: it is signed with Touch ID at the Mac only.",
+            );
+        }
         let signed = read_proof(&self.state, id).is_some();
         let pk = match self.cfg.passkeys(&self.root) {
             Ok(pk) => pk,
@@ -307,6 +314,8 @@ mod tests {
         let rp = Rp::of_origin("https://sign.example.test").unwrap();
         let creds = dir.join("creds.json");
         let c = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
+        let grant = dir.join("grant.json");
+        crate::write_grant(&grant, &testkey::grant(&ROOT, &rp, std::slice::from_ref(&c), 1, now() - 10, 90)).unwrap();
         std::fs::write(&creds, json!({ "credentials": [c] }).to_string()).unwrap();
         let st = Statement::new("empathic/toolpath", 360, HEAD, "squash", "main", false).unwrap();
         write_request(dir, &st, now()).unwrap();
@@ -318,6 +327,7 @@ mod tests {
                 rp: Some(rp.clone()),
                 credentials: creds,
                 url: None,
+                grant,
             },
             login: "bobby@example".into(),
         };
@@ -350,6 +360,20 @@ mod tests {
         assert_eq!(g.respond(&req("GET", &format!("/{}", st.id()), "", b"")).status, "403 Forbidden");
         assert_eq!(g.respond(&req("GET", "/0000000000000000", "bobby@example", b"")).status, "404 Not Found");
         assert_eq!(g.respond(&req("GET", "/healthz", "", b"")).status, "200 OK");
+    }
+
+    #[test]
+    fn a_request_that_bypasses_branch_rules_is_not_signable_here() {
+        let d = tempfile::tempdir().unwrap();
+        let (g, _, _) = gate(d.path());
+        let st = Statement::new("empathic/toolpath", 360, HEAD, "squash", "main", true).unwrap();
+        write_request(d.path(), &st, now()).unwrap();
+        for (m, p) in [("GET", ""), ("GET", "v1/challenge/"), ("POST", "v1/assertion/")] {
+            let r = g.respond(&req(m, &format!("/{p}{}", st.id()), "bobby@example", b"{}"));
+            assert_eq!(r.status, "403 Forbidden", "{m} {p}");
+            assert!(r.body.contains("Touch ID"), "{}", r.body);
+        }
+        assert!(read_proof(d.path(), &st.id()).is_none());
     }
 
     #[test]

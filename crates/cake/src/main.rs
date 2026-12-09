@@ -64,6 +64,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
   land ... [--sign auto|touch-id|passkey] [--sign-wait SECONDS]   empathic/*: cake merges nothing there without Bobby's own signature over exactly the merge it sends, `cake land: squash-merge <repo>#<n> into <base> at head <sha>`. cake shows that line and asks for the signature itself: Touch ID on this Mac; if that is cancelled or there is none, ONE https link to sign with a passkey (works from iPhone), then it waits --sign-wait seconds (default 900; 0 prints the link and stops). The gate is cake's own; GitHub does not enforce it. The signature is verified against Bobby's key compiled into cake, recorded in the audit line and named in the squash commit. No chitin message id is involved
   serve sign --listen LOOPBACK:PORT --login TAILNET_LOGIN [--state D]   the passkey sign page, behind the tailnet proxy at <origin>/cake-sign/<request>: shows the exact line, takes one passkey assertion over it, verifies and stores it for the waiting `cake land`; opens only for that login
+  passkeys [status] | passkeys grant [--days 1..90] [--only LABEL_OR_ID]...   which passkeys may approve a landing: a passkey chitin registered approves none until a grant names it. grant asks Touch ID ONCE for all registered, endorsed passkeys (or only those named) and writes the grant (CAKE_SIGN_GRANT, default ~/.local/state/cake/land-sign/passkeys.grant.json): at most 90 days, the next serial, refused below the floor compiled into cake; with no word it reads who may approve and until when. A landing that bypasses branch rules takes Touch ID, never a passkey; every passkey landing prints a NOTICE line and carries it in the audit record (docs/landing.md)
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) one PR at a time from the bottom, each with one squash merge-async (expected head sha); a dry run unless --apply
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes, never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
@@ -1275,6 +1276,89 @@ fn main() -> Result<()> {
                 println!("wrote {}: {} part(s) plus ui.css and parts.json", out.display(), written.len());
             }
         }
+        Some("passkeys") => {
+            // Which passkeys may approve a landing (cake-sign's grant). `grant` asks Touch ID
+            // ONCE for all of them; with no word after it, this only reads.
+            use anyhow::Context;
+            let (cfg, root) = (cake_sign::Config::load(), cake_sign::root_spki());
+            let rp = cfg.rp()?.clone();
+            let endorsed = cake_sign::passkeys(&root, &rp, &cfg.registered());
+            let registered: Vec<cake_sign::Credential> = cfg
+                .registered()
+                .into_iter()
+                .filter(|c| endorsed.keys.iter().any(|(id, _)| *id == c.id))
+                .collect();
+            let old = cake_sign::read_grant(&cfg.grant);
+            let name = |c: &cake_sign::Credential| {
+                cake_sign::Granted { id: c.id.clone(), cose: c.cose.clone(), label: c.label.clone() }.name()
+            };
+            match args.get(1).map(String::as_str).filter(|a| !a.starts_with("--")) {
+                None | Some("status") => {
+                    let now = cake_sign::now();
+                    match cake_sign::granted(&root, &rp, &registered, old.as_ref(), now, cake_sign::GRANT_FLOOR) {
+                        Ok(pk) => {
+                            let u = pk.under.expect("a checked set names its grant");
+                            let names: Vec<&str> = u.names.iter().map(|(_, n)| n.as_str()).collect();
+                            println!(
+                                "{} passkey(s) may approve a landing until {} ({} days left; grant serial {}): {}.",
+                                names.len(),
+                                cake_sign::date(u.expires),
+                                u.expires.saturating_sub(now) / 86_400,
+                                u.serial,
+                                names.join(", ")
+                            );
+                            println!("A landing that bypasses branch rules takes Touch ID at this Mac, never a passkey.");
+                        }
+                        Err(e) => println!("{e:#}."),
+                    }
+                    println!(
+                        "Registered for {} and endorsed by Bobby's key: {}.",
+                        rp.rp_id,
+                        if registered.is_empty() {
+                            "none".to_string()
+                        } else {
+                            registered.iter().map(name).collect::<Vec<_>>().join(", ")
+                        }
+                    );
+                }
+                Some("grant") => {
+                    let days: u64 = arg(&args, "--days", "90").parse().context("--days takes a number")?;
+                    let only: Vec<&String> =
+                        args.windows(2).filter(|w| w[0] == "--only").map(|w| &w[1]).collect();
+                    let chosen: Vec<cake_sign::Credential> = registered
+                        .iter()
+                        .filter(|c| only.is_empty() || only.iter().any(|o| **o == c.id || **o == c.label))
+                        .cloned()
+                        .collect();
+                    if chosen.is_empty() || (!only.is_empty() && chosen.len() < only.len()) {
+                        bail!(
+                            "nothing was asked: {} passkey(s) registered and endorsed here ({}), and --only matched {}",
+                            registered.len(),
+                            registered.iter().map(name).collect::<Vec<_>>().join(", "),
+                            chosen.len()
+                        );
+                    }
+                    // the serial after the last grant Bobby signed (a file he did not sign counts for nothing)
+                    let serial = old
+                        .filter(|g| g.verify(&root, &rp, g.issued, 0).is_ok())
+                        .map_or(cake_sign::GRANT_FLOOR, |g| g.serial.saturating_add(1));
+                    let g = cake_sign::propose_grant(&rp, &chosen, serial, cake_sign::now(), days)?;
+                    let Some(signer) = &cfg.signer else {
+                        bail!("not granted: there is no Touch ID signer on this machine; nothing changed");
+                    };
+                    eprintln!("cake asks Bobby to sign exactly this: {}", g.text());
+                    let g = cake_sign::sign_grant(signer, &root, &rp, g)?;
+                    cake_sign::write_grant(&cfg.grant, &g)?;
+                    println!(
+                        "Granted: {} passkey(s) may approve a landing until {} (serial {}). Next: `cake passkeys grant` again before then.",
+                        g.passkeys.len(),
+                        cake_sign::date(g.expires),
+                        g.serial
+                    );
+                }
+                _ => bail!("usage: cake passkeys [status] | cake passkeys grant [--days 1..90] [--only LABEL_OR_ID]..."),
+            }
+        }
         Some("serve") if args.get(1).map(String::as_str) == Some("sign") => {
             let (listen, login) = (
                 arg(&args, "--listen", "127.0.0.1:0"),
@@ -1794,6 +1878,10 @@ fn main() -> Result<()> {
                     Some(m) => format!("{m}\n\n{line}"),
                     None => line,
                 });
+                // A passkey landing carries a notice: `obtain` already wrote it to stderr, and
+                // here it goes into the audit record with the proof. This is where a push
+                // notice to Bobby would hook in (`proof.notice` is `Some` exactly when a passkey
+                // approved); cake sends no message to anyone today.
                 if let Some(r) = record.as_mut() {
                     r.merge_signature = Some(proof);
                 }
