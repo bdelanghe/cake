@@ -98,6 +98,7 @@ fn world() -> World {
              *rules/branches/*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *repos/o/r/branches/*) b=${{4#repos/o/r/branches/}}; b=${{b%% *}}\n\
                if c=$(git --git-dir='{origin}' rev-parse -q --verify \"refs/heads/$b\"); then t=$(git --git-dir='{origin}' rev-parse \"$c^{{tree}}\"); printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"%s\",\"commit\":{{\"tree\":{{\"sha\":\"%s\"}}}}}}}}' \"$c\" \"$t\"; else printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; fi ;;\n\
+             *\\ repos/o/r\\ -i) printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"main\"}}' ;;\n\
              *-X\\ GET*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n\
              esac\n",

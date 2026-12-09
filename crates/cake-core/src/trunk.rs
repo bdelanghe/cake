@@ -6,12 +6,29 @@
 //! [`refuse`] when a plan is read for serving, so no pull request is opened from a trunk either.
 //!
 //! What counts as a trunk, for a push to `remote` from the clone at `repo` ([`trunks`]):
-//! the plan's trunk, the branch the clone records as the remote's default
-//! (`refs/remotes/<remote>/HEAD`), and the names in [`ALWAYS`] whatever the plan says. The last
-//! is so that a plan cannot name some other branch its trunk and so make `main` a slice branch.
+//! the repository's default branch as GitHub says it at the time of the push, the plan's trunk,
+//! the branch the clone records as the remote's default (`refs/remotes/<remote>/HEAD`), and the
+//! names in [`ALWAYS`] whatever the plan says. GitHub's answer is the one that cannot be left
+//! out: the clone's record is absent in many clones and anyone can rewrite it
+//! (`git remote set-head`), and a plan names its own trunk. [`trunks`] takes that answer from its
+//! caller (this crate does not talk to GitHub) and refuses an empty one, so a caller that could
+//! not read it has no trunk list and pushes nothing.
 //!
 //! This is cake seeing where it pushes. It is not a lock on the repository: whoever holds a
-//! token that may push can run `git push` without cake.
+//! token that may push can run `git push` without cake. And it sees the names cake gives git,
+//! not what git then does with them:
+//! - the default branch is read for the repository the caller names (`--github-repo`); nothing
+//!   here checks that `remote` is that repository;
+//! - a `pushurl`, or a `url.<base>.pushInsteadOf` rewrite, in git's configuration sends the push
+//!   somewhere other than the remote's name suggests;
+//! - a server-side rule or hook is GitHub's, and is not read here.
+//!
+//! Changing a pull request's base (the `PATCH` that `cake serve pr --update` sends) does not
+//! pass through here, on purpose: it moves no branch and puts no commit on a trunk. It only
+//! says where a later merge would go, and the merge is `cake land`'s, which reads the base again
+//! and lands only a pull request whose base is the trunk. The base cake asks for is never free
+//! text either: it is the plan's trunk or the branch of the slice below (`cake_gh::wants`, held
+//! by a test there).
 
 use anyhow::{bail, Result};
 use std::path::Path;
@@ -25,10 +42,24 @@ fn short(branch: &str) -> &str {
 }
 
 /// The trunks of a push to `remote` from the clone at `repo`, for a plan whose trunk is
-/// `plan_trunk`: that trunk, the remote's default branch as the clone records it (read locally,
-/// no network; absent when the clone has no such record), and [`ALWAYS`].
-pub fn trunks(repo: &Path, remote: &str, plan_trunk: &str) -> Vec<String> {
+/// `plan_trunk`: `github_default` (the repository's default branch, read from GitHub by the
+/// caller just before the push), the plan's trunk, the remote's default branch as the clone
+/// records it (absent when the clone has no such record), and [`ALWAYS`]. An empty
+/// `github_default` is an error: without GitHub's answer there is no list and nothing to push
+/// with.
+pub fn trunks(
+    repo: &Path,
+    remote: &str,
+    plan_trunk: &str,
+    github_default: &str,
+) -> Result<Vec<String>> {
+    if short(github_default).trim().is_empty() {
+        bail!(
+            "the repository's default branch was not read from GitHub, so cake cannot tell which branch is its trunk; nothing is pushed"
+        );
+    }
     let mut out: Vec<String> = ALWAYS.iter().map(|s| s.to_string()).collect();
+    out.push(short(github_default).to_string());
     out.push(short(plan_trunk).to_string());
     let head = std::process::Command::new("git")
         .arg("-C")
@@ -48,7 +79,7 @@ pub fn trunks(repo: &Path, remote: &str, plan_trunk: &str) -> Vec<String> {
     }
     out.sort();
     out.dedup();
-    out
+    Ok(out)
 }
 
 /// Refuses `branch` as the target of `what` (a few words, for the message) when it is one of
@@ -84,15 +115,36 @@ pub struct Push<'a> {
 }
 
 /// The arguments of `git push` for `p`: with a lease, to exactly one branch. The only place in
-/// cake that writes the word `push` for git to run (a test holds every crate to that), and it
-/// refuses a trunk before it returns anything to run.
+/// cake that writes the word `push` for git to run (a tripwire test looks for another), and it
+/// refuses a trunk before it returns anything to run. The remote and the source follow a `--`,
+/// and neither may look like an option or carry a refspec of its own, so nothing a caller passes
+/// is read by git as a flag or a second target.
 pub fn push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
     refuse(what, p.branch, trunks)?;
+    if p.remote.is_empty() || p.remote.starts_with('-') || p.remote.contains(char::is_whitespace) {
+        bail!(
+            "{what}: `{}` is not a remote's name; nothing was sent",
+            p.remote
+        );
+    }
+    if p.source.is_empty()
+        || p.source.starts_with(['-', '+'])
+        || p.source.contains(|c: char| c == ':' || c.is_whitespace())
+    {
+        bail!(
+            "{what}: `{}` is not a commit or a ref to push; nothing was sent",
+            p.source
+        );
+    }
+    if p.lease.starts_with('-') || p.lease.contains(|c: char| c == ':' || c.is_whitespace()) {
+        bail!("{what}: `{}` is not a commit to lease on; nothing was sent", p.lease);
+    }
     let b = short(p.branch);
     Ok(vec![
         "push".to_string(),
         "-q".to_string(),
         format!("--force-with-lease=refs/heads/{b}:{}", p.lease),
+        "--".to_string(),
         p.remote.to_string(),
         format!("{}:refs/heads/{b}", p.source),
     ])
@@ -120,10 +172,73 @@ mod tests {
                 "push",
                 "-q",
                 "--force-with-lease=refs/heads/cake/one:abc",
+                "--",
                 "origin",
                 "def:refs/heads/cake/one"
             ]
         );
+    }
+
+    #[test]
+    fn a_remote_or_source_git_would_read_as_an_option_or_a_refspec_is_refused() {
+        for remote in ["", "-origin", "--receive-pack=sh", "a b"] {
+            let e = push_args(
+                "serve",
+                &Push {
+                    remote,
+                    ..p("cake/one")
+                },
+                &["main"],
+            )
+            .unwrap_err();
+            assert!(format!("{e}").contains("not a remote's name"), "{remote}: {e}");
+        }
+        for source in ["", "--all", "+abc", "abc:refs/heads/main", "a b"] {
+            let e = push_args(
+                "serve",
+                &Push {
+                    source,
+                    ..p("cake/one")
+                },
+                &["main"],
+            )
+            .unwrap_err();
+            assert!(format!("{e}").contains("not a commit or a ref"), "{source}: {e}");
+        }
+        let e = push_args(
+            "serve",
+            &Push {
+                lease: "abc:def",
+                ..p("cake/one")
+            },
+            &["main"],
+        )
+        .unwrap_err();
+        assert!(format!("{e}").contains("not a commit to lease on"), "{e}");
+    }
+
+    /// The case the fixed names and the clone cannot see: the trunk is `develop`, the clone has
+    /// no `refs/remotes/origin/HEAD`, and the plan names some other branch its trunk. GitHub's
+    /// answer makes `develop` a trunk; no answer makes no list at all.
+    #[test]
+    fn githubs_default_branch_is_a_trunk_with_no_remote_head_and_none_read_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(d.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let t = trunks(d.path(), "origin", "cake/base", "develop").unwrap();
+        assert!(t.contains(&"develop".to_string()), "{t:?}");
+        let e = push_args("restack", &p("develop"), &t).unwrap_err();
+        assert!(format!("{e}").contains("is a trunk"), "{e}");
+        assert!(push_args("restack", &p("cake/one"), &t).is_ok());
+        for none in ["", "  ", "refs/heads/"] {
+            let e = trunks(d.path(), "origin", "cake/base", none).unwrap_err();
+            assert!(format!("{e}").contains("not read from GitHub"), "{none:?}: {e}");
+        }
     }
 
     #[test]
@@ -181,15 +296,18 @@ mod tests {
             "refs/remotes/origin/HEAD",
             "refs/remotes/origin/release/next",
         ]);
-        let t = trunks(d.path(), "origin", "develop");
+        let t = trunks(d.path(), "origin", "develop", "main").unwrap();
         assert!(t.contains(&"release/next".to_string()), "{t:?}");
         assert!(t.contains(&"develop".to_string()) && t.contains(&"main".to_string()));
         assert!(refuse("serve", "release/next", &t).is_err());
         assert!(refuse("serve", "cake/one", &t).is_ok());
     }
 
-    /// Every `git push` goes through `push_args`: no other source file in the workspace hands git
-    /// the word. A new push site that skips the guard fails here.
+    /// A tripwire, not a proof: no other source file in the workspace writes the literal
+    /// `"push"`, so the plain way of adding a push site that skips `push_args` fails here. It
+    /// does not see the word built some other way (`concat!`, a format string, a shell line),
+    /// a push made by a program cake runs, or `hook.rs`, which is skipped by name. A reviewer
+    /// still reads a change that runs git.
     #[test]
     fn no_other_source_file_runs_a_push() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

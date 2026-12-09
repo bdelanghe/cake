@@ -182,6 +182,33 @@ fn branches_follow_the_plans_naming_rule_and_a_pinned_head_is_kept() {
     );
 }
 
+/// A pull request's base, created or retargeted, is never free text: it is the plan's trunk or
+/// the branch of an earlier slice. Retargets do not pass the push guard (they move no branch);
+/// this is what bounds them.
+#[test]
+fn every_base_cake_asks_for_is_the_trunk_or_the_slice_below() {
+    let c = Cut::parse(
+        "[meta]\nbase='origin/develop'\ntrunk='develop'\n\
+         [[slice]]\nid='one'\ntitle='one'\ntake=['a']\n\
+         [[slice]]\nid='two'\ntitle='two'\ntake=['b']\n\
+         [[slice]]\nid='three'\ntitle='three'\nbase='develop'\ntake=['c']\n\
+         [fridge]\ntake=[]\n",
+    )
+    .unwrap();
+    let ws = cake_gh::wants(&c).unwrap().list;
+    assert_eq!(ws.len(), 3);
+    for (i, w) in ws.iter().enumerate() {
+        assert!(
+            w.base == "develop" || ws[..i].iter().any(|x| x.head == w.base),
+            "{}: base {}",
+            w.slice,
+            w.base
+        );
+    }
+    assert_eq!(ws[1].base, ws[0].head);
+    assert_eq!((ws[0].base.as_str(), ws[2].base.as_str()), ("develop", "develop"));
+}
+
 /// No pull request is opened from a trunk: a slice whose branch is the plan's trunk, or `main`
 /// under a plan with another trunk, is refused when the plan is read, before any request exists.
 #[test]

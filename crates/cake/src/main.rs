@@ -423,6 +423,12 @@ fn restack_after(
     fetch.extend(refs.iter().map(String::as_str));
     git(&fetch)?;
     let mut onto = rev(repo, &format!("{remote}/{trunk}"))?;
+    // the trunk as GitHub names it now, read before anything is pushed: unread, nothing is
+    let default = cake_gh::client::default_branch(
+        &arg(args, "--github", ""),
+        &arg(args, "--github-repo", ""),
+    )?;
+    let trunks = cake_core::trunk::trunks(repo, &remote, trunk, &default)?;
     let mut moved = 0;
     for p in above {
         let Some(new) = reparent_onto(repo, &onto, &p.head_sha)? else {
@@ -444,7 +450,7 @@ fn restack_after(
                 lease: &p.head_sha,
                 source: &new,
             },
-            &cake_core::trunk::trunks(repo, &remote, trunk),
+            &trunks,
         )?;
         git(&push.iter().map(String::as_str).collect::<Vec<_>>())?;
         println!(

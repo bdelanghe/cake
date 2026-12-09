@@ -740,7 +740,13 @@ fn send_slice(
             lease: &lease,
             source: &source,
         },
-        &cake_core::trunk::trunks(&t.clone, "origin", cut.trunk()),
+        // the trunk as GitHub names it now (through gh, as the serve below): unread, not pushed
+        &cake_core::trunk::trunks(
+            &t.clone,
+            "origin",
+            cut.trunk(),
+            &cake_gh::client::default_branch("gh", repo)?,
+        )?,
     )?;
     run(
         &t.clone,
