@@ -1,7 +1,8 @@
 //! Shelf life: a slice is `Fresh` until it is `stale_after` old, then `Stale` (default 7 days,
-//! overridable). This is only the arithmetic. What starts a slice's clock, where it is stored and
-//! what "the fridge stops the clock" freezes are waiting on the addendum; nothing here decides them,
-//! and nothing here deletes anything.
+//! overridable). A slice's clock starts when it is first sliced: its `baked` time, stamped into
+//! cake.lock by `cake ice` and kept across re-slicing (`lock::stamp`). The fridge's clock does not
+//! run; its `[fridge] since` date only drives the 90-day "still want this?" review. This computes
+//! the For-you list and that review; nothing here deletes anything.
 
 use anyhow::{Result, bail};
 

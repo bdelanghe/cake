@@ -12,7 +12,7 @@
 // (parts.json's own description — the "text alternative of what it shows" every story needs)
 // after rewriting absolute "/assets/..." URLs cake's pages use to a relative "./assets/..." one:
 // `cake serve ui` is reached at a domain root, but this Storybook build is served from a
-// sub-path (https://design.tail556f5b.ts.net/cake/), where an absolute "/assets/foo.png" would
+// sub-path (https://design.example/cake/), where an absolute "/assets/foo.png" would
 // 404. The fragment on disk (design/parts/*.html) is left untouched — this rewrite happens only
 // in the generated story text, never in cake's own output.
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";

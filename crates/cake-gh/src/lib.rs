@@ -18,6 +18,7 @@ pub mod client;
 #[cfg(feature = "fake")]
 pub mod fakehub;
 pub mod land;
+pub mod phase;
 pub mod read;
 pub mod shop;
 // written by cake-gh-gen (prettyplease); rustfmt would make it differ from what the generator writes
@@ -82,6 +83,11 @@ pub fn slug(text: &str) -> String {
         .take(3)
         .collect::<Vec<_>>()
         .join("-")
+}
+
+/// The title people read: `<n>/<m> <outcome>` when the slice has an outcome.
+pub fn reader_title(n: usize, m: usize, outcome: &str) -> String {
+    format!("{n}/{m} {}", outcome.trim())
 }
 
 /// The PR one slice wants. The plan holds all of it; GitHub is its projection.
@@ -296,12 +302,7 @@ fn state_requests(
             }),
         ));
     }
-    // a draft needs nobody yet: the people its slice names are asked when it is ready, and the people
-    // already asked stay. Only an empty list, which says remove them, acts on a draft.
-    fn named(people: &Option<Vec<String>>, draft: bool) -> Option<&Vec<String>> {
-        people.as_ref().filter(|l| !draft || l.is_empty())
-    }
-    if let Some(want) = named(&w.assignees, w.draft) {
+    if let Some(want) = &w.assignees {
         let (want, got) = (sorted(want), sorted(&p.assignees));
         if want != got {
             differ("assignees", json!(got), json!(want));
@@ -323,7 +324,7 @@ fn state_requests(
             }
         }
     }
-    if let Some(want) = named(&w.reviewers, w.draft) {
+    if let Some(want) = &w.reviewers {
         let (want, got) = (sorted(want), sorted(&p.reviewers));
         if want != got {
             differ("reviewers", json!(got), json!(want));
@@ -502,6 +503,18 @@ pub fn plan_update_with(
         Some(n) => json!(n),
         None => json!({ "$pr": ws[i].slice }),
     };
+    // GitHub refuses a base change on a stacked pull request ("Cannot change the base branch because
+    // the pull request is part of a stack."), so such a stack comes apart before any PATCH
+    let rebased: Vec<u64> = diffs
+        .iter()
+        .filter(|d| d.field == "base")
+        .filter_map(|d| d.pr)
+        .collect();
+    let mut apart: Vec<u64> = stacks
+        .iter()
+        .filter(|s| s.pull_requests.iter().any(|n| rebased.contains(n)))
+        .map(|s| s.number)
+        .collect();
     for chain in chains.iter().filter(|c| c.len() >= 2) {
         let want: Vec<Value> = chain.iter().map(|&i| item(i)).collect();
         let known: Vec<u64> = chain.iter().filter_map(|&i| number[i]).collect();
@@ -520,7 +533,8 @@ pub fn plan_update_with(
             continue;
         };
         let have: Vec<Value> = s.pull_requests.iter().map(|n| json!(n)).collect();
-        if have == want {
+        let moved = apart.contains(&s.number);
+        if have == want && !moved {
             continue;
         }
         diffs.push(Difference {
@@ -530,7 +544,7 @@ pub fn plan_update_with(
             github: json!(have),
             cake: json!(want),
         });
-        if want.starts_with(&have) {
+        if want.starts_with(&have) && !moved {
             reqs.push(Request {
                 method: "POST".into(),
                 path: format!("/repos/{repo}/stacks/{}/add", s.number),
@@ -538,17 +552,24 @@ pub fn plan_update_with(
                 slice: None,
             });
         } else {
-            reqs.push(Request {
-                method: "POST".into(),
-                path: format!("/repos/{repo}/stacks/{}/unstack", s.number),
-                body: Value::Null,
-                slice: None,
-            });
+            if !moved {
+                apart.push(s.number);
+            }
             reqs.push(create_stack(repo, want));
         }
     }
+    let mut requests: Vec<Request> = apart
+        .iter()
+        .map(|n| Request {
+            method: "POST".into(),
+            path: format!("/repos/{repo}/stacks/{n}/unstack"),
+            body: Value::Null,
+            slice: None,
+        })
+        .collect();
+    requests.extend(reqs);
     Ok(Update {
-        requests: reqs,
+        requests,
         differences: diffs,
     })
 }
@@ -1066,6 +1087,14 @@ impl Fake {
                     && s != "closed"
                 {
                     return Ok(invalid(format!("state is open or closed, not {s}")));
+                }
+                // GitHub, 2026-12-02: a 422 in these words
+                if str_of("base").is_some_and(|b| b != self.prs[ix].base)
+                    && self.stacks.iter().any(|s| s.pull_requests.contains(&n))
+                {
+                    return Ok(invalid(
+                        "Cannot change the base branch because the pull request is part of a stack.",
+                    ));
                 }
                 let p = &mut self.prs[ix];
                 for (k, field) in [
