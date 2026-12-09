@@ -81,11 +81,13 @@ fn world_on(trunk: &str) -> World {
              *rules/branches/*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *repos/o/r/branches/*) b=${{4#repos/o/r/branches/}}; b=${{b%% *}}\n\
                if c=$(git --git-dir='{origin}' rev-parse -q --verify \"refs/heads/$b\"); then t=$(git --git-dir='{origin}' rev-parse \"$c^{{tree}}\"); printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"%s\",\"commit\":{{\"tree\":{{\"sha\":\"%s\"}}}}}}}}' \"$c\" \"$t\"; else printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; fi ;;\n\
+             *\\ repos/o/r\\ -i) if [ -e '{root}/no-default' ]; then printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; else printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"{trunk}\"}}'; fi ;;\n\
              *-X\\ GET*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n\
              esac\n",
             log = log.display(),
-            origin = origin.display()
+            origin = origin.display(),
+            root = root.display()
         ),
     );
     World {
@@ -239,4 +241,62 @@ fn a_plan_on_a_trunk_other_than_main_is_watched_on_that_trunk() {
         "{}",
         calls(&w)
     );
+}
+
+/// When GitHub does not say which branch is the default, cake has no trunk to hold a push
+/// against, so it pushes nothing and opens nothing. The stand-in gh says "main" otherwise (the
+/// world's trunk), as `gh api repos/o/r` does.
+#[test]
+fn a_default_branch_github_does_not_give_means_nothing_is_pushed() {
+    let w = world();
+    std::fs::write(w.root.join("no-default"), "").unwrap();
+    let t = targets(&w, "o/r", true);
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.work)
+        .env("CAKE_GH", &w.gh)
+        .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
+        .arg(w.root.join("state"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(said.contains("could not be read from GitHub"), "{said}");
+    let heads = git(&w.origin, &["for-each-ref", "--format=%(refname)", "refs/heads"]);
+    assert!(
+        !heads.contains("refs/heads/stack/") && !heads.contains("refs/heads/pr/"),
+        "{heads}"
+    );
+    assert!(!calls(&w).contains("-X POST"), "{}", calls(&w));
+}
+
+/// The trunk guard, end to end: a plan whose trunk carries a slice-branch name, with a slice
+/// whose branch is that trunk, passes the `stack/*` prefix check, and is still not pushed.
+#[test]
+fn a_slice_branch_that_is_the_trunk_is_never_pushed() {
+    let w = world_on("stack/trunk");
+    let before = git(&w.origin, &["rev-parse", "stack/trunk"]);
+    let plan = PLAN
+        .replace("base='main'\ntrunk='main'\n", "base='stack/trunk'\n")
+        .replace("id='one'\n", "id='one'\nhead='stack/trunk'\n");
+    let t = targets_with(&w, "o/r", Some(&plan));
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.work)
+        .env("CAKE_GH", &w.gh)
+        .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
+        .arg(w.root.join("state"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(said.contains("is a trunk"), "{said}");
+    assert_eq!(git(&w.origin, &["rev-parse", "stack/trunk"]), before);
+    assert!(!calls(&w).contains("-X POST"), "{}", calls(&w));
 }

@@ -732,15 +732,28 @@ fn send_slice(
             )
         }
     };
+    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+        .with_context(|| format!("read plan {}", t.plan.display()))?;
+    let push = cake_core::trunk::push_args(
+        "signed-serve",
+        &cake_core::trunk::Push {
+            remote: "origin",
+            branch,
+            lease: &lease,
+            source: &source,
+        },
+        // the trunk as GitHub names it now (through gh, as the serve below): unread, not pushed
+        &cake_core::trunk::trunks(
+            &t.clone,
+            "origin",
+            cut.trunk(),
+            &cake_gh::client::default_branch("gh", repo)?,
+        )?,
+    )?;
     run(
         &t.clone,
         "git",
-        &[
-            "push",
-            &format!("--force-with-lease={branch}:{lease}"),
-            "origin",
-            &format!("{source}:refs/heads/{branch}"),
-        ],
+        &push.iter().map(String::as_str).collect::<Vec<_>>(),
     )?;
     *pushed = true;
     // 2. serve exactly the plan that was checked

@@ -202,7 +202,10 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         Ok(j) => serde_json::from_str(&j)?,
         Err(e) => return Ok(outcome(&head, "not-built", format!("{e:#}"))),
     };
-    // 5. push each slice branch, with a lease on what is there
+    // 5. push each slice branch, with a lease on what is there; never the trunk, which is read
+    // from GitHub first (as the serve below reads it, through gh): unread, nothing is pushed
+    let default = cake_gh::client::default_branch("gh", &w.repo)?;
+    let trunks = cake_core::trunk::trunks(c, "origin", &trunk, &default)?;
     for b in baked["branches"].as_array().into_iter().flatten() {
         let branch = b["branch"].as_str().unwrap_or("");
         if !["stack/", "pr/", "cake/"]
@@ -217,17 +220,17 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
             &["ls-remote", "origin", &format!("refs/heads/{branch}")],
         )?;
         let lease = there.split_whitespace().next().unwrap_or("");
-        run(
-            c,
-            "git",
-            &[
-                "push",
-                "-q",
-                &format!("--force-with-lease={branch}:{lease}"),
-                "origin",
-                &format!("refs/heads/{branch}:refs/heads/{branch}"),
-            ],
+        let push = cake_core::trunk::push_args(
+            "watch",
+            &cake_core::trunk::Push {
+                remote: "origin",
+                branch,
+                lease,
+                source: &format!("refs/heads/{branch}"),
+            },
+            &trunks,
         )?;
+        run(c, "git", &push.iter().map(String::as_str).collect::<Vec<_>>())?;
     }
     // 6. serve; then, asked to, land what is ready. The slice-to-cycle map (`intents.json` in the
     // cake's directory, else `cake/live/intents.json` in the wip being served) gives each slice its

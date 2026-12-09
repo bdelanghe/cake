@@ -155,9 +155,13 @@ pub fn wants(cut: &Cut) -> Result<Wants> {
                 chain.push(i);
             }
         }
+        // a slice's branch is never a trunk: no pull request is opened from one, and nothing
+        // that reads this plan goes on to push there
+        let head = head_of(cut, &s.id);
+        cake_core::trunk::refuse(&format!("slice {}", s.id), &head, &[branch.as_str()])?;
         out.push(Want {
             slice: s.id.clone(),
-            head: head_of(cut, &s.id),
+            head,
             base,
             title: s.title.clone(),
             body: s.body.clone().unwrap_or_default(),
