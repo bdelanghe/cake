@@ -155,9 +155,13 @@ pub fn wants(cut: &Cut) -> Result<Wants> {
                 chain.push(i);
             }
         }
+        // a slice's branch is never a trunk: no pull request is opened from one, and nothing
+        // that reads this plan goes on to push there
+        let head = head_of(cut, &s.id);
+        cake_core::trunk::refuse(&format!("slice {}", s.id), &head, &[branch.as_str()])?;
         out.push(Want {
             slice: s.id.clone(),
-            head: head_of(cut, &s.id),
+            head,
             base,
             title: s.title.clone(),
             body: s.body.clone().unwrap_or_default(),
@@ -302,7 +306,12 @@ fn state_requests(
             }),
         ));
     }
-    if let Some(want) = &w.assignees {
+    // a draft needs nobody yet: the people its slice names are asked when it is ready, and the people
+    // already asked stay. Only an empty list, which says remove them, acts on a draft.
+    fn named(people: &Option<Vec<String>>, draft: bool) -> Option<&Vec<String>> {
+        people.as_ref().filter(|l| !draft || l.is_empty())
+    }
+    if let Some(want) = named(&w.assignees, w.draft) {
         let (want, got) = (sorted(want), sorted(&p.assignees));
         if want != got {
             differ("assignees", json!(got), json!(want));
@@ -324,7 +333,7 @@ fn state_requests(
             }
         }
     }
-    if let Some(want) = &w.reviewers {
+    if let Some(want) = named(&w.reviewers, w.draft) {
         let (want, got) = (sorted(want), sorted(&p.reviewers));
         if want != got {
             differ("reviewers", json!(got), json!(want));
@@ -424,7 +433,8 @@ pub struct Unstacked {
     pub stack: u64,
     /// every pull request in it, bottom to top
     pub members: Vec<u64>,
-    /// the members whose branch no slice of the plan serves: they leave the stack too
+    /// the members that are not a pull request the plan serves (a second open PR from a plan
+    /// branch is one): they leave the stack too
     pub outside: Vec<u64>,
 }
 
@@ -590,7 +600,9 @@ pub fn plan_update_with(
                 .pull_requests
                 .iter()
                 .copied()
-                .filter(|m| !open.iter().any(|p| p.number == *m && ws.iter().any(|w| w.head == p.head)))
+                // inside only if it is a number the plan itself uses (`number`, one per slice): a
+                // second open PR from the same branch is not, though it is on a plan branch
+                .filter(|m| !number.contains(&Some(*m)))
                 .collect(),
         })
         .collect();

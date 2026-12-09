@@ -98,6 +98,7 @@ fn world() -> World {
              *rules/branches/*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *repos/o/r/branches/*) b=${{4#repos/o/r/branches/}}; b=${{b%% *}}\n\
                if c=$(git --git-dir='{origin}' rev-parse -q --verify \"refs/heads/$b\"); then t=$(git --git-dir='{origin}' rev-parse \"$c^{{tree}}\"); printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"%s\",\"commit\":{{\"tree\":{{\"sha\":\"%s\"}}}}}}}}' \"$c\" \"$t\"; else printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; fi ;;\n\
+             *\\ repos/o/r\\ -i) printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"main\"}}' ;;\n\
              *-X\\ GET*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n\
              esac\n",
@@ -793,7 +794,10 @@ fn a_plan_order_takes_a_stack_apart_before_the_first_slice_and_makes_it_after_th
 fn a_plan_order_that_would_pull_a_foreign_pull_request_out_of_its_stack_is_refused() {
     let w = world();
     stacked_on_github_with(&w, [7, 99]);
-    let listing = plan_order_listing(&w);
+    // a plan with no order exits non-zero (as for an unresolved base); the refusal is on stdout
+    let o = orders(&w, &["--plan-order"]);
+    assert!(!o.status.success());
+    let listing = String::from_utf8(o.stdout).unwrap();
     assert!(
         listing.contains("stack #384 (#7, #99) would be taken apart, and #99 not in this plan would leave it"),
         "{listing}"

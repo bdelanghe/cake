@@ -55,7 +55,7 @@ fn a_pull_request_whose_label_has_no_description_is_read() {
 fn every_request_body_cake_builds_is_a_generated_request_type() {
     use cake_gh::generated as g;
     let mut c = cake_core::cut::Cut::parse(
-        "[meta]\nbase='main'\n[[slice]]\nid='a'\ntitle='a'\ntake=['a']\n[[slice]]\nid='b'\ntitle='b'\nbody='x'\ndraft=true\nassignees=['me']\nreviewers=['you']\nlabels=['cake']\ntake=['b']\n[fridge]\ntake=[]\n",
+        "[meta]\nbase='main'\n[[slice]]\nid='a'\ntitle='a'\ntake=['a']\n[[slice]]\nid='b'\ntitle='b'\nbody='x'\nassignees=['me']\nreviewers=['you']\nlabels=['cake']\ntake=['b']\n[fridge]\ntake=[]\n",
     )
     .unwrap();
     let mut reqs = cake_gh::plan_pr(&c, "o/r").unwrap();

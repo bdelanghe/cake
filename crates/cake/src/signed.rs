@@ -859,7 +859,9 @@ fn carry_out_slice(
         );
     }
     let mut pushed = false;
-    let prs = match send_slice(cake, t, repo, &b, &mut pushed) {
+    // the trunk as GitHub names it now, read before anything is sent: unread, nothing is
+    let default = cake_gh::client::default_branch("gh", repo)?;
+    let prs = match send_slice(cake, t, repo, &b, &default, &mut pushed) {
         Ok(prs) => prs,
         // not an `Err`: that reads as "nothing was sent"
         Err(e) if pushed => {
@@ -912,6 +914,9 @@ fn carry_out_plan(
     // 2. every slice in plan order, each by the one-slice steps, held to what was hashed in
     // step 1: the kept request hash is its `--expect-plan` (never one computed again here), the
     // kept commit is what must bake now and what is pushed, the kept origin commit is the lease
+    // the trunk as GitHub names it now, read once BEFORE any stack is taken apart: a failed read
+    // is an `Err` (nothing was sent), never a stack left apart with nothing pushed
+    let default = cake_gh::client::default_branch("gh", repo)?;
     let mut served: Vec<String> = vec![];
     let mut failed: Option<String> = None;
     let mut numbers: Vec<(String, u64)> = vec![];
@@ -928,7 +933,7 @@ fn carry_out_plan(
     }
     for b in &scope.branches {
         let mut pushed = false;
-        match send_slice(cake, t, repo, b, &mut pushed) {
+        match send_slice(cake, t, repo, b, &default, &mut pushed) {
             Ok(prs) if prs.is_empty() => served.push(format!(
                 "{}: served; GitHub already matched the plan",
                 b.slice
@@ -1011,6 +1016,7 @@ fn send_slice(
     t: &Target,
     repo: &str,
     k: &Branch,
+    default: &str,
     pushed: &mut bool,
 ) -> Result<Vec<String>> {
     let slice = k.slice.as_str();
@@ -1051,15 +1057,28 @@ fn send_slice(
     }
     // what the push expects origin to hold, and what it pushes
     let (lease, source) = (k.was.as_deref().unwrap_or(""), &k.commit);
+    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+        .with_context(|| format!("read plan {}", t.plan.display()))?;
+    let push = cake_core::trunk::push_args(
+        "signed-serve",
+        &cake_core::trunk::Push {
+            remote: "origin",
+            branch,
+            lease: &lease,
+            source: &source,
+        },
+        // the trunk as GitHub names it now (through gh, as the serve below): unread, not pushed
+        &cake_core::trunk::trunks(
+            &t.clone,
+            "origin",
+            cut.trunk(),
+            default,
+        )?,
+    )?;
     run(
         &t.clone,
         "git",
-        &[
-            "push",
-            &format!("--force-with-lease={branch}:{lease}"),
-            "origin",
-            &format!("{source}:refs/heads/{branch}"),
-        ],
+        &push.iter().map(String::as_str).collect::<Vec<_>>(),
     )?;
     *pushed = true;
     // 2. serve exactly the plan that was checked

@@ -33,25 +33,6 @@ fn slice_of<'a>(repo: &str, line: &'a str) -> Option<&'a str> {
     (!slice.is_empty() && !slice.contains(char::is_whitespace)).then_some(slice)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::slice_of;
-
-    #[test]
-    fn a_push_line_names_its_slice() {
-        let l = "# o/r 3-x: branch stack/3-x, origin has abc";
-        assert_eq!(slice_of("o/r", l), Some("3-x"));
-    }
-
-    #[test]
-    fn a_title_holding_branch_is_not_a_slice() {
-        let l = "# o/r 3-x: title becomes \"Fix: branch naming\"";
-        assert_eq!(slice_of("o/r", l), None);
-        let l = "# o/r 3-x: title \"Fix: branch naming\"";
-        assert_eq!(slice_of("o/r", l), None);
-    }
-}
-
 /// The call-outs to put in: (the line each goes after, its text).
 fn found(repo: &str, lines: &[String], ready: &[(String, u64)]) -> Vec<(usize, String)> {
     let mut out = vec![];
@@ -102,4 +83,23 @@ pub fn call_out(
         }
     }
     (lines, all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slice_of;
+
+    #[test]
+    fn a_push_line_names_its_slice() {
+        let l = "# o/r 3-x: branch stack/3-x, origin has abc";
+        assert_eq!(slice_of("o/r", l), Some("3-x"));
+    }
+
+    #[test]
+    fn a_title_holding_branch_is_not_a_slice() {
+        let l = "# o/r 3-x: title becomes \"Fix: branch naming\"";
+        assert_eq!(slice_of("o/r", l), None);
+        let l = "# o/r 3-x: title \"Fix: branch naming\"";
+        assert_eq!(slice_of("o/r", l), None);
+    }
 }

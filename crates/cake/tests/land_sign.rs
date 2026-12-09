@@ -60,9 +60,9 @@ fn world_at(full_name: &str) -> World {
     std::fs::write(
         &gh,
         format!(
-            "#!/bin/sh\necho \"$*\" >> '{log}'\ncat > /dev/null\nok() {{ printf 'HTTP/2.0 200 OK\\n\\n'; }}\ncase \"$*\" in\n\
-             *'-X PUT'*merge-async*) [ -f '{d}/after-merge.json' ] && cp '{d}/after-merge.json' '{d}/pr.json'; [ -f '{d}/read-fails-after-merge' ] && touch '{d}/read-fails'; printf 'HTTP/2.0 202 Accepted\\n\\n{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\"}}}}' ;;\n\
-             *merge-async/u1*) ok; printf '{{\"status\":\"merged\",\"details\":{{\"message\":\"merged\"}}}}' ;;\n\
+            "#!/bin/sh\necho \"$*\" >> '{log}'\ncat > '{d}/body'\nok() {{ printf 'HTTP/2.0 200 OK\\n\\n'; }}\ncase \"$*\" in\n\
+             *'-X PUT'*merge-async*) cp '{d}/body' '{d}/merge-body.json'; [ -f '{d}/after-merge.json' ] && cp '{d}/after-merge.json' '{d}/pr.json'; [ -f '{d}/read-fails-after-merge' ] && touch '{d}/read-fails'; printf 'HTTP/2.0 202 Accepted\\n\\n{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\"}}}}' ;;\n\
+             *merge-async/u1*) ok; if [ -f '{d}/stays-pending' ]; then printf '{{\"status\":\"pending\"}}'; else printf '{{\"status\":\"merged\",\"details\":{{\"message\":\"merged\"}}}}'; fi ;;\n\
              *check-runs*) ok; cat '{d}/checks.json' ;;\n\
              *rules/branches/*) ok; printf '[]' ;;\n\
              *stacks*) ok; printf '[]' ;;\n\
@@ -107,6 +107,10 @@ fn land_signing(w: &World, repo: &str, env: &[(&str, &str)]) -> std::process::Ou
         .env("CAKE_GH", &w.gh)
         .env("CAKE_SIGN_SEAT", w.dir.join("no-seat.json"))
         .env("CAKE_SIGN_CREDENTIALS", w.dir.join("creds.json"))
+        .env("CAKE_SIGN_GRANT", w.dir.join("grant.json"))
+        // read only by a test-signers build: the tests' grants are dated by the clock, and a
+        // floor of 1 keeps them apart from the date compiled into cake
+        .env("CAKE_TEST_GRANT_NOT_BEFORE", "1")
         .env_remove("CAKE_SE_SIGNER")
         .env_remove("CAKE_SIGN_ORIGIN")
         .env_remove("CAKE_SIGN_URL")
@@ -154,6 +158,23 @@ fn merges(w: &World) -> usize {
         .lines()
         .filter(|l| l.contains("-X PUT"))
         .count()
+}
+
+/// GitHub accepts the merge and never says merged or failed: cake stops asking and exits
+/// non-zero, so a script cannot read a merge that is still pending as landed. The audit line says
+/// `pending`, not `merged`.
+#[test]
+fn a_merge_github_never_finishes_exits_non_zero_and_is_recorded_as_pending() {
+    let w = world_at("o/r");
+    std::fs::write(w.dir.join("stays-pending"), "").unwrap();
+    let o = land_signing(&w, "o/r", &[("CAKE_LAND_POLL_MS", "1")]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "a pending merge exited 0: {err}");
+    assert!(err.contains("had not finished it") && err.contains("the landing did not merge"), "{err}");
+    assert_eq!(merges(&w), 1);
+    let asks = std::fs::read_to_string(&w.log).unwrap().lines().filter(|l| l.contains("merge-async/u1")).count();
+    assert_eq!(asks, 30, "cake asks 30 times before it stops");
+    assert!(audit(&w).contains("\"status\":\"pending\"") && !audit(&w).contains("\"status\":\"merged\""), "{}", audit(&w));
 }
 
 /// The harness itself: on a repository no gate covers, the green pinned PR lands.
@@ -274,10 +295,11 @@ fn a_signer_that_is_not_bobbys_key_lands_nothing() {
     assert_eq!(merges(&w), 0);
 }
 
-/// Touch ID cancelled (the signer's exit 2): cake prints the text and ONE https link to sign with
-/// a passkey, and sends nothing.
+/// Touch ID cancelled (the signer's exit 2) where no passkey grant counts (none can here: only
+/// Bobby's real key signs one): cake prints the text, offers NO link that would lead to a
+/// signature it refuses, says what renews the grant, and sends nothing.
 #[test]
-fn a_cancelled_touch_id_gives_one_passkey_link_and_sends_nothing() {
+fn a_cancelled_touch_id_with_no_passkey_grant_gives_no_link_and_sends_nothing() {
     let w = world();
     let cancel = script(&w, "cancel-signer", "cat > /dev/null; echo 'not signed: Authentication canceled.' >&2; exit 2");
     let o = land_signing(
@@ -286,17 +308,11 @@ fn a_cancelled_touch_id_gives_one_passkey_link_and_sends_nothing() {
         &[("CAKE_SE_SIGNER", &cancel), ("CAKE_SIGN_ORIGIN", "https://sign.example.test")],
     );
     let err = String::from_utf8_lossy(&o.stderr);
-    let st = statement("empathic/toolpath");
     assert!(!o.status.success());
-    assert!(err.contains(&st.text()), "{err}");
-    assert!(
-        err.contains(&format!("https://sign.example.test/cake-sign/{}", st.id())),
-        "{err}"
-    );
-    assert_eq!(err.matches("https://").count(), 1, "{err}");
+    assert!(err.contains(&statement("empathic/toolpath").text()), "{err}");
+    assert!(err.contains("no passkey grant") && err.contains("cake passkeys grant"), "{err}");
+    assert_eq!(err.matches("https://").count(), 0, "{err}");
     assert_eq!(merges(&w), 0);
-    // the request the page will show is the same text
-    assert_eq!(cake_sign::read_request(&w.dir.join("state"), &st.id()).unwrap().text, st.text());
 }
 
 /// A file dropped where the sign page stores passkey signatures, by someone with no passkey,
@@ -349,6 +365,9 @@ mod signed {
         assert!(a.contains("\"merge_signature\"") && a.contains("touch-id:"), "{a}");
         assert!(a.contains("\"status\":\"merged\""), "{a}");
         assert!(!a.contains("off_signed_base"), "{a}");
+        // the squash commit's message names the signature, and carries no passkey notice
+        let sent = std::fs::read_to_string(w.dir.join("merge-body.json")).unwrap();
+        assert!(sent.contains("Landed by cake land on Bobby's touch-id signature") && !sent.contains("NOTICE"), "{sent}");
     }
 
     /// `sha` pins the head, not the base: a base changed in the moment between cake's last look
@@ -404,6 +423,8 @@ mod signed {
         let w = world();
         let rp = cake_sign::Rp::of_origin(ORIGIN).unwrap();
         let c = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
+        let g = testkey::grant(&ROOT, &rp, std::slice::from_ref(&c), cake_sign::now() - 10, 90);
+        cake_sign::write_grant(&w.dir.join("grant.json"), &g).unwrap();
         std::fs::write(w.dir.join("creds.json"), serde_json::json!({ "credentials": [c] }).to_string()).unwrap();
         (w, rp, testkey::spki(&ROOT))
     }
@@ -426,6 +447,16 @@ mod signed {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(merges(&w), 1);
         assert!(audit(&w).contains("passkey:"), "{}", audit(&w));
+        // every passkey landing says so, where it ran and in the audit line
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("NOTICE: a passkey") && err.contains("test phone #") && err.contains("grant issued "), "{err}");
+        assert!(audit(&w).contains("\"notice\":\"NOTICE: a passkey"), "{}", audit(&w));
+        // and on main: the notice is in the squash commit's message
+        let sent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(w.dir.join("merge-body.json")).unwrap()).unwrap();
+        let msg = sent["commit_message"].as_str().unwrap();
+        assert!(msg.contains("Landed by cake land on Bobby's passkey signature"), "{msg}");
+        assert!(msg.contains("\n\nNOTICE: a passkey, not Touch ID at this machine, approved this: ") && msg.contains("test phone #"), "{msg}");
         // used: the same signature does not land a second time
         let o = land_signing(&w, "empathic/toolpath", &env);
         assert!(!o.status.success());
@@ -518,5 +549,286 @@ mod signed {
         let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", &root)]);
         assert!(!o.status.success());
         assert_eq!(merges(&w), 0);
+    }
+
+    /// Touch ID cancelled, and a grant that counts: the text and ONE https link, nothing sent.
+    #[test]
+    fn a_cancelled_touch_id_gives_one_passkey_link_and_sends_nothing() {
+        let (w, _, root) = passkey_world();
+        let cancel = script(&w, "cancel-signer", "cat > /dev/null; echo 'not signed: Authentication canceled.' >&2; exit 2");
+        let o = land_signing(
+            &w,
+            "empathic/toolpath",
+            &[("CAKE_SE_SIGNER", &cancel), ("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", &root)],
+        );
+        let err = String::from_utf8_lossy(&o.stderr);
+        let st = statement("empathic/toolpath");
+        assert!(!o.status.success());
+        assert!(err.contains(&st.text()), "{err}");
+        assert!(err.contains(&format!("{ORIGIN}/cake-sign/{}", st.id())), "{err}");
+        assert_eq!(err.matches("https://").count(), 1, "{err}");
+        assert_eq!(merges(&w), 0);
+        assert_eq!(cake_sign::read_request(&w.dir.join("state"), &st.id()).unwrap().text, st.text());
+    }
+
+    /// A registered, endorsed passkey lands nothing by itself: without a grant, with one that
+    /// expired, with one issued before the floor, with one for another passkey, with one an
+    /// agent signed, and with one made to last longer than 90 days.
+    #[test]
+    fn a_passkey_with_no_grant_that_counts_lands_nothing() {
+        let now = cake_sign::now();
+        let day = 86_400;
+        type Make = Box<dyn Fn(&cake_sign::Rp, &cake_sign::Credential) -> cake_sign::Grant>;
+        // why it is refused, the grant on disk, and the floor this cake holds grants to
+        let grants: [(&str, Option<Make>, u64); 6] = [
+            ("no passkey grant", None, 1),
+            ("expired", Some(Box::new(move |rp, c| testkey::grant(&ROOT, rp, std::slice::from_ref(c), now - 91 * day, 90))), 1),
+            ("revoked", Some(Box::new(move |rp, c| testkey::grant(&ROOT, rp, std::slice::from_ref(c), now - 10, 90))), now - 5),
+            ("unknown passkey", Some(Box::new(move |rp, _| {
+                let other = testkey::credential(&ROOT, &OTHER, rp, "cred-2");
+                testkey::grant(&ROOT, rp, &[other], now - 10, 90)
+            })), 1),
+            ("not signed by Bobby's key", Some(Box::new(move |rp, c| testkey::grant(&OTHER, rp, std::slice::from_ref(c), now - 10, 90))), 1),
+            ("longer than 90 days", Some(Box::new(move |rp, c| testkey::grant(&ROOT, rp, std::slice::from_ref(c), now - 10, 91))), 1),
+        ];
+        for (why, grant, floor) in grants {
+            let (w, rp, root) = passkey_world();
+            let c = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
+            match grant {
+                None => std::fs::remove_file(w.dir.join("grant.json")).unwrap(),
+                Some(g) => cake_sign::write_grant(&w.dir.join("grant.json"), &g(&rp, &c)).unwrap(),
+            }
+            let st = statement("empathic/toolpath");
+            store(&w, &rp, &PASS, &st, &st);
+            let floor = floor.to_string();
+            let o = land_signing(
+                &w,
+                "empathic/toolpath",
+                &[("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", &root), ("CAKE_TEST_GRANT_NOT_BEFORE", &floor)],
+            );
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success(), "{why}: landed");
+            assert!(err.contains(why), "{why}: {err}");
+            assert_eq!(merges(&w), 0, "{why}");
+        }
+    }
+
+    fn passkeys(w: &World, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
+        c.current_dir(&w.dir)
+            .env("CAKE_SIGN_SEAT", w.dir.join("no-seat.json"))
+            .env("CAKE_SIGN_CREDENTIALS", w.dir.join("creds.json"))
+            .env("CAKE_SIGN_GRANT", w.dir.join("grant.json"))
+            .env("CAKE_SIGN_ORIGIN", ORIGIN)
+            .env("CAKE_TEST_GRANT_NOT_BEFORE", "1")
+            .env_remove("CAKE_SE_SIGNER")
+            .env_remove("CAKE_SIGN_URL");
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.arg("passkeys").args(args).output().unwrap()
+    }
+
+    fn grant_on_disk(w: &World) -> cake_sign::Grant {
+        cake_sign::read_grant(&w.dir.join("grant.json")).unwrap()
+    }
+
+    /// The one step Bobby takes: `cake passkeys grant --all` asks the (stand-in) Touch ID once
+    /// for every registered passkey and writes the grant; after that a plain `cake passkeys
+    /// grant` renews it, and a passkey lands again.
+    #[test]
+    fn one_touch_id_grants_the_registered_passkeys_and_a_passkey_lands_again() {
+        let (w, rp, root) = passkey_world();
+        std::fs::remove_file(w.dir.join("grant.json")).unwrap();
+        let s = signer(&w, &ROOT);
+        let env = [("CAKE_SE_SIGNER", s.as_str()), ("CAKE_TEST_ROOT_SPKI", root.as_str())];
+        let o = passkeys(&w, &env, &[]);
+        assert!(String::from_utf8_lossy(&o.stdout).contains("no passkey grant"), "{o:?}");
+        // with no grant to renew, a plain `grant` asks nothing and says what to run
+        let o = passkeys(&w, &env, &["grant"]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains("nothing was asked") && err.contains("--all"), "{err}");
+        assert!(!w.dir.join("grant.json").exists());
+        let o = passkeys(&w, &env, &["grant", "--all"]);
+        let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(o.status.success(), "{err}");
+        assert!(err.contains("cake: 1 passkey may approve landing pull requests, never one bypassing branch rules: test phone #"), "{err}");
+        assert!(err.contains("in the Touch ID prompt itself, not on this line") && err.contains(" UTC. No earlier grant counts. (") && err.contains(". From now, ") && err.contains("is this minute in UTC ("), "{err}");
+        assert!(out.contains("Granted: 1 passkey(s) may approve a landing until") && out.contains(" UTC: test phone #"), "{out}");
+        assert!(grant_on_disk(&w).text().chars().count() <= cake_sign::GRANT_TEXT_MAX);
+        // the renewal: nothing named, the same passkey, and the text says nothing changed
+        let o = passkeys(&w, &env, &["grant", "--days", "30"]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && err.contains(". Same as grant of "), "{err}");
+        let g = grant_on_disk(&w);
+        assert_eq!(g.expires - g.issued, 30 * 86_400);
+        let o = passkeys(&w, &env, &["status"]);
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(out.contains("1 passkey(s) may approve a landing until") && out.contains(" days left; grant issued "), "{out}");
+        let st = statement("empathic/toolpath");
+        store(&w, &rp, &PASS, &st, &st);
+        let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", &root)]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(merges(&w), 1);
+    }
+
+    /// A passkey Bobby dropped stays dropped through every later renewal, though chitin still
+    /// holds it, endorsed; it comes back only by name. Two passkeys under one label are never
+    /// granted together.
+    #[test]
+    fn a_renewal_does_not_bring_back_a_dropped_passkey_and_one_label_names_one_passkey() {
+        let (w, rp, root) = passkey_world();
+        let phone = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
+        let tablet = testkey::labelled(&ROOT, &OTHER, &rp, "cred-2", "tablet");
+        let write = |cs: &[&cake_sign::Credential]| {
+            std::fs::write(w.dir.join("creds.json"), serde_json::json!({ "credentials": cs }).to_string()).unwrap()
+        };
+        write(&[&phone, &tablet]);
+        let s = signer(&w, &ROOT);
+        let env = [("CAKE_SE_SIGNER", s.as_str()), ("CAKE_TEST_ROOT_SPKI", root.as_str())];
+        let named = |w: &World| -> Vec<String> { grant_on_disk(w).passkeys.iter().map(|p| p.id.clone()).collect() };
+        // the grant on disk names the phone only: the tablet was registered and never granted
+        let o = passkeys(&w, &env, &["grant"]);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(named(&w), ["cred-1"]);
+        // he adds the tablet by name, then drops it
+        let o = passkeys(&w, &env, &["grant", "--add", "tablet"]);
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains(". New: tablet #") && String::from_utf8_lossy(&o.stderr).contains(". Changes grant of "), "{o:?}");
+        assert_eq!(named(&w), ["cred-1", "cred-2"]);
+        let o = passkeys(&w, &env, &["grant", "--drop", "tablet"]);
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains(". Dropped: tablet #"), "{o:?}");
+        assert_eq!(named(&w), ["cred-1"]);
+        // two routine renewals later the tablet is still out, and its passkey lands nothing
+        for _ in 0..2 {
+            let o = passkeys(&w, &env, &["grant"]);
+            assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains(". Same as grant of "), "{o:?}");
+            assert_eq!(named(&w), ["cred-1"]);
+        }
+        // What a renewal cannot know: the grant file is the user's file, and an older grant
+        // that names the tablet, put back in it, is the set a plain renewal takes. The text
+        // Bobby is asked to sign then names two passkeys, the tablet among them, and says which
+        // grant it renews by that grant's start, and that it is expired when it is. Nothing is
+        // granted unless he signs that text.
+        let current = std::fs::read(w.dir.join("grant.json")).unwrap();
+        let day = 86_400;
+        for (age, expired) in [(60 * day, ""), (91 * day, "expired ")] {
+            let older = testkey::grant(&ROOT, &rp, &[phone.clone(), tablet.clone()], cake_sign::now() - age, 90);
+            cake_sign::write_grant(&w.dir.join("grant.json"), &older).unwrap();
+            let cancel = script(&w, "cancel-signer", "cat > /dev/null; exit 2");
+            let o = passkeys(&w, &[("CAKE_SE_SIGNER", &cancel), ("CAKE_TEST_ROOT_SPKI", &root)], &["grant"]);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success() && err.contains("nothing changed"), "{err}");
+            assert!(err.contains("cake: 2 passkeys may approve") && err.contains(", tablet #"), "{err}");
+            let said = format!(". Same as {expired}grant of {}.", &cake_sign::stamp(older.issued)[..16]);
+            assert!(err.contains(&said), "{said}: {err}");
+        }
+        std::fs::write(w.dir.join("grant.json"), &current).unwrap();
+        let st = statement("empathic/toolpath");
+        let iat = cake_sign::now();
+        let a = testkey::assertion(&OTHER, &rp, "cred-2", &cake_sign::challenge(&st.text(), iat), 5);
+        cake_sign::write_proof(&w.dir.join("state"), &st.id(), &cake_sign::PasskeyProof { iat, assertion: a }).unwrap();
+        let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", &root)]);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("unknown passkey"), "{o:?}");
+        assert_eq!(merges(&w), 0);
+        // a second passkey registered under the phone's label: neither `--all` nor the label
+        // grants the two together, and the grant on disk is left as it was
+        let twin = testkey::labelled(&ROOT, &OTHER, &rp, "cred-3", "test phone");
+        write(&[&phone, &tablet, &twin]);
+        let before = std::fs::read(w.dir.join("grant.json")).unwrap();
+        let o = passkeys(&w, &env, &["grant", "--all"]);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("same label"), "{o:?}");
+        let o = passkeys(&w, &env, &["grant", "--add", "test phone"]);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("by its hash"), "{o:?}");
+        assert_eq!(std::fs::read(w.dir.join("grant.json")).unwrap(), before);
+        // a plain renewal still names the phone alone
+        let o = passkeys(&w, &env, &["grant"]);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(named(&w), ["cred-1"]);
+    }
+
+    /// A lost phone and its replacement, named alike. With the new phone's entry hidden from
+    /// the credentials file, the label as cake shortens it, or any other short form, asks
+    /// nothing and changes nothing; the hash names the one meant.
+    #[test]
+    fn a_shortened_label_adds_no_passkey_and_the_hash_does() {
+        let (w, rp, root) = passkey_world();
+        let phone = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
+        let lost = testkey::labelled(&ROOT, &OTHER, &rp, "cred-2", "Bobby's iPhone 15");
+        std::fs::write(w.dir.join("creds.json"), serde_json::json!({ "credentials": [phone, lost] }).to_string()).unwrap();
+        let s = signer(&w, &ROOT);
+        let env = [("CAKE_SE_SIGNER", s.as_str()), ("CAKE_TEST_ROOT_SPKI", root.as_str())];
+        let before = std::fs::read(w.dir.join("grant.json")).unwrap();
+        for word in ["Bobby's iPhone 1", "Bobby's ..one 15", "Bobby's iPhone 16"] {
+            let o = passkeys(&w, &env, &["grant", "--add", word]);
+            assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("nothing was asked"), "{word}: {o:?}");
+            assert_eq!(std::fs::read(w.dir.join("grant.json")).unwrap(), before);
+        }
+        let o = passkeys(&w, &env, &["grant", "--add", "Bobby's ..one 15"]);
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(err.contains("as cake shortens it"), "{err}");
+        let hash = err.split("'#").nth(1).unwrap()[..8].to_string();
+        let o = passkeys(&w, &env, &["grant", "--add", &format!("#{hash}")]);
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains(&format!(". New: Bobby's ..one 15 #{hash}")), "{o:?}");
+        assert_eq!(grant_on_disk(&w).passkeys.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), ["cred-1", "cred-2"]);
+    }
+
+    /// Revoking is raising the floor (in a release; here the test build's stand-in for it). It
+    /// ends the grant on disk; deleting the grant file does not let anything start over below
+    /// it; the older grant put back counts for nothing; the grant Bobby signs afterwards counts.
+    #[test]
+    fn a_raised_floor_ends_the_grant_and_deleting_the_grant_file_does_not_undo_it() {
+        let (w, rp, root) = passkey_world();
+        let older = std::fs::read(w.dir.join("grant.json")).unwrap();
+        let floor = cake_sign::now().to_string();
+        let s = signer(&w, &ROOT);
+        let land_env = [("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", root.as_str()), ("CAKE_TEST_GRANT_NOT_BEFORE", floor.as_str())];
+        let env = [("CAKE_SE_SIGNER", s.as_str()), ("CAKE_TEST_ROOT_SPKI", root.as_str()), ("CAKE_TEST_GRANT_NOT_BEFORE", floor.as_str())];
+        let st = statement("empathic/toolpath");
+        let refused = |w: &World| {
+            store(w, &rp, &PASS, &st, &st);
+            let o = land_signing(w, "empathic/toolpath", &land_env);
+            let err = String::from_utf8_lossy(&o.stderr).to_string();
+            assert!(!o.status.success() && err.contains("revoked"), "{err}");
+            assert_eq!(merges(w), 0);
+        };
+        refused(&w);
+        assert!(String::from_utf8_lossy(&passkeys(&w, &env, &["status"]).stdout).contains("revoked"));
+        // a revoked grant is no set to renew: the passkeys must be named again
+        let o = passkeys(&w, &env, &["grant"]);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("nothing was asked"), "{o:?}");
+        // the file deleted: still nothing below the floor, and the next grant is dated now
+        std::fs::remove_file(w.dir.join("grant.json")).unwrap();
+        let o = passkeys(&w, &env, &["grant", "--all"]);
+        assert!(o.status.success(), "{o:?}");
+        let fresh = std::fs::read(w.dir.join("grant.json")).unwrap();
+        assert!(grant_on_disk(&w).issued >= floor.parse::<u64>().unwrap());
+        // the older grant put back in its place is as revoked as before
+        std::fs::write(w.dir.join("grant.json"), &older).unwrap();
+        refused(&w);
+        // and the new one lands
+        std::fs::write(w.dir.join("grant.json"), &fresh).unwrap();
+        store(&w, &rp, &PASS, &st, &st);
+        let o = land_signing(&w, "empathic/toolpath", &land_env);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(merges(&w), 1);
+    }
+
+    /// Only Bobby's Touch ID grants: a signer with another key, a cancelled prompt and more than
+    /// 90 days all leave the grant file as it was.
+    #[test]
+    fn a_grant_bobby_did_not_sign_changes_nothing() {
+        let (w, _, root) = passkey_world();
+        let before = std::fs::read(w.dir.join("grant.json")).unwrap();
+        let agent = signer(&w, &OTHER);
+        let o = passkeys(&w, &[("CAKE_SE_SIGNER", &agent), ("CAKE_TEST_ROOT_SPKI", &root)], &["grant"]);
+        assert!(!o.status.success());
+        let cancel = script(&w, "cancel-signer", "cat > /dev/null; exit 2");
+        let o = passkeys(&w, &[("CAKE_SE_SIGNER", &cancel), ("CAKE_TEST_ROOT_SPKI", &root)], &["grant"]);
+        assert!(!o.status.success());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("nothing changed"), "{o:?}");
+        let good = signer(&w, &ROOT);
+        let o = passkeys(&w, &[("CAKE_SE_SIGNER", &good), ("CAKE_TEST_ROOT_SPKI", &root)], &["grant", "--days", "91"]);
+        assert!(!o.status.success());
+        assert_eq!(std::fs::read(w.dir.join("grant.json")).unwrap(), before);
     }
 }

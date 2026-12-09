@@ -77,6 +77,35 @@ pub fn send(base: &str, req: &Request) -> Result<(u16, Value)> {
     Ok((status, serde_json::from_str(&body).unwrap_or(Value::Null)))
 }
 
+/// The default branch of `repo` (`owner/name`) as GitHub says it now (`GET /repos/{repo}`): the
+/// trunk no push may reach, whatever a plan or the clone says. An error when GitHub does not
+/// answer with one, so a caller about to push stops instead of pushing unguarded.
+pub fn default_branch(base: &str, repo: &str) -> Result<String> {
+    let path = format!("/repos/{repo}");
+    let unread = |why: String| {
+        anyhow::anyhow!(
+            "the default branch of {repo} could not be read from GitHub ({why}), so cake cannot tell which branch is its trunk; nothing is pushed"
+        )
+    };
+    let (status, v) = send(
+        base,
+        &Request {
+            method: "GET".into(),
+            path: path.clone(),
+            body: Value::Null,
+            slice: None,
+        },
+    )
+    .map_err(|e| unread(format!("{e:#}")))?;
+    if status >= 300 {
+        return Err(unread(format!("GET {path} -> {status}")));
+    }
+    match v["default_branch"].as_str() {
+        Some(b) if !b.is_empty() => Ok(b.to_string()),
+        _ => Err(unread(format!("GET {path} named no default_branch"))),
+    }
+}
+
 fn dechunk(mut s: &str) -> String {
     let mut out = String::new();
     while let Some((size, rest)) = s.split_once("\r\n") {
