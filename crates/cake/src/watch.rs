@@ -17,7 +17,10 @@
 //!
 //! With `--land` it then runs `cake land --apply`, which lands only pinned, ready, green slices.
 //! A wip with `push_wip = true` (off by default) first has the clone's stood wip pushed to origin
-//! by `cake stand --push`'s steps (`crate::wip_push`); a refused push serves nothing.
+//! by `cake stand --push`'s steps (`crate::wip_push`); a refused push serves nothing. When
+//! someone else moved origin's wip after the stand (or the clone's wip is behind origin's), the
+//! push is skipped and said so, and the pass serves what origin holds, pushing no wip. After a
+//! push, a later failure in the pass says origin's wip was already moved, from what to what.
 //! Never for empathic/*. A run is one pass: launchd (or the lander) starts it.
 //!
 //! An entry with `stand = true` is stood first, before anything above: the pass's own fetch sees
@@ -281,46 +284,150 @@ fn one(cake: &str, w: &Wip, targets: &Path, state: &Path, land: bool) -> Result<
     }
     // 0. opted in (`push_wip`): the stood wip goes to origin first, so the pass serves it. Unsigned,
     // so only by cake stand --push's steps, which refuse Empathic too; refused, nothing is served.
-    let pushed = if w.push_wip {
-        let p = crate::wip_push::run(&crate::wip_push::Opts {
-            repo: &w.clone,
-            remote: "origin",
-            wip: &w.branch,
-            github_repo: &w.repo,
-            github: "gh",
-            plan_trunk: None,
-            apply: true,
-            unattended_wip_push: None,
-            expect_source: None,
-            expect_lease: None,
-            audit: None,
-        })
-        .with_context(|| {
-            format!(
-                "{}: push_wip is on and the wip was not pushed, so nothing was served",
+    // When someone else moved origin's wip after the stand, the push is skipped, not failed: the
+    // pass serves what origin holds, as it would without push_wip, and pushes no wip.
+    let mut note = None;
+    let mut moved_by_us = None;
+    if w.push_wip {
+        if let Some(why) = stale_stand(&w.clone, &w.branch)? {
+            note = Some(format!("push_wip skipped, nothing pushed: {why}"));
+        } else {
+            // the plan's trunk is a trunk too, when there is a plan to read it from
+            let plan_trunk = std::fs::read_to_string(w.dir.join("plan.toml"))
+                .ok()
+                .and_then(|t| cake_core::cut::Cut::parse(&t).ok())
+                .map(|c| c.trunk().to_string());
+            let p = crate::wip_push::run(&crate::wip_push::Opts {
+                repo: &w.clone,
+                remote: "origin",
+                wip: &w.branch,
+                github_repo: &w.repo,
+                github: "gh",
+                plan_trunk: plan_trunk.as_deref(),
+                apply: true,
+                unattended_wip_push: None,
+                expect_source: None,
+                expect_lease: None,
+                audit: None,
+            })
+            .with_context(|| {
+                format!(
+                    "{}: push_wip is on and the wip was not pushed, so nothing was served",
+                    w.branch
+                )
+            })?;
+            if p.state == "pushed" {
+                note = Some(format!(
+                    "pushed the wip {} -> {} (lease on it; kept on {}): {}",
+                    p.origin,
+                    p.local,
+                    p.backups.join(", "),
+                    p.command
+                ));
+                moved_by_us = Some((p.origin, p.local));
+            }
+        }
+    }
+    let done = serve_pass(cake, w, targets, state, land);
+    let (head, st, detail) = match (done, moved_by_us) {
+        (Ok(d), _) => d,
+        // origin's wip is not where it was before this pass: whoever reads the failure must know
+        (Err(e), Some((a, b))) => {
+            return Err(e.context(format!(
+                "origin's {} was already moved from {a} to {b} by this pass's push_wip, and stays there",
                 w.branch
-            )
-        })?;
-        (p.state == "pushed").then(|| {
-            format!(
-                "pushed the wip {} -> {} (lease on it; kept on {})",
-                p.origin,
-                p.local,
-                p.backups.join(", ")
-            )
-        })
-    } else {
-        None
+            )));
+        }
+        (Err(e), None) => return Err(e),
     };
-    let outcome = |head: &str, state: &str, detail: String| Outcome {
+    Ok(Outcome {
         branch: w.branch.clone(),
-        head: head.into(),
-        state: state.into(),
-        detail: match &pushed {
-            Some(p) => format!("{p}; {detail}"),
+        head,
+        state: st,
+        detail: match note {
+            Some(n) => format!("{n}; {detail}"),
             None => detail,
         },
         stand: None,
+    })
+}
+
+/// Why the clone's stood wip must not go to origin now, when someone else moved origin's wip
+/// after the stand: origin holds something other than what the clone last fetched; or the clone's
+/// wip is behind origin's; or origin's commit is kept on no `backup/wip-*` branch and is not in the
+/// clone's wip, so the push would throw away commits nobody kept. `None`: go on to the push, whose
+/// own checks still hold.
+fn stale_stand(c: &Path, b: &str) -> Result<Option<String>> {
+    let full = format!("refs/heads/{b}");
+    let now = run(c, "git", &["ls-remote", "origin", &full])?
+        .lines()
+        .find_map(|l| {
+            let (sha, r) = l.split_once('\t')?;
+            (r == full).then(|| sha.to_string())
+        });
+    let commit = |r: &str| {
+        run(c, "git", &["rev-parse", "-q", "--verify", &format!("{r}^{{commit}}")])
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    let (Some(now), Some(seen), Some(local)) = (
+        now,
+        commit(&format!("refs/remotes/origin/{b}")),
+        commit(&full),
+    ) else {
+        // a wip origin or the clone lacks: the push's own checks refuse it
+        return Ok(None);
+    };
+    let ancestor = |x: &str, y: &str| {
+        Command::new("git")
+            .arg("-C")
+            .arg(c)
+            .args(["merge-base", "--is-ancestor", x, y])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if now != seen {
+        return Ok(Some(format!(
+            "origin's {b} is at {now}, not at {seen} as the clone last fetched it: someone pushed after the stand"
+        )));
+    }
+    if local != now && ancestor(&local, &now) {
+        return Ok(Some(format!(
+            "the clone's {b} ({local}) is behind origin's ({now})"
+        )));
+    }
+    let kept = run(
+        c,
+        "git",
+        &[
+            "for-each-ref",
+            "--points-at",
+            &now,
+            "--format=%(refname:short)",
+            "refs/heads/backup/",
+        ],
+    )?
+    .lines()
+    .any(|l| l.starts_with("backup/wip-"));
+    if !kept && local != now && !ancestor(&now, &local) {
+        return Ok(Some(format!(
+            "origin's {b} ({now}) is kept on no backup/wip-* branch and is not in the clone's {b} ({local}): it moved after the stand, and pushing would drop it. Stand again to push"
+        )));
+    }
+    Ok(None)
+}
+
+/// Steps 1 to 6 of a pass, after any wip push: the head served, the state and its detail.
+fn serve_pass(
+    cake: &str,
+    w: &Wip,
+    targets: &Path,
+    state: &Path,
+    land: bool,
+) -> Result<(String, String, String)> {
+    let outcome = |head: &str, state: &str, detail: String| -> (String, String, String) {
+        (head.to_string(), state.to_string(), detail)
     };
     let c = &w.clone;
     run(c, "git", &["fetch", "-q", "origin", &w.branch])?;

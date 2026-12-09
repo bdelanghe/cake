@@ -890,11 +890,54 @@ fn a_slice_branch_that_is_the_trunk_is_never_pushed() {
 /// origin's commit kept on a backup branch as `cake stand --apply` keeps it. Origin's commit and
 /// the stood one.
 fn stood(w: &World) -> (String, String) {
-    let was = git(&w.work, &["rev-parse", "refs/remotes/origin/wip/x"]);
-    git(&w.work, &["branch", "backup/wip-t", &was]);
+    let was = git_clean(&w.work, &["rev-parse", "refs/remotes/origin/wip/x"]);
+    git_clean(&w.work, &["branch", "backup/wip-t", &was]);
     std::fs::write(w.work.join("a.txt"), "a\nA\nAA\n").unwrap();
-    git(&w.work, &["commit", "-qam", "wip: stood"]);
-    (was, git(&w.work, &["rev-parse", "wip/x"]))
+    git_clean(&w.work, &["commit", "-qam", "wip: stood"]);
+    (was, git_clean(&w.work, &["rev-parse", "wip/x"]))
+}
+
+/// `git`, with no global or system config read (the clone's own config only), as stand_push.rs
+/// runs it: a hook path, a signing key or a push default from the machine changes nothing here.
+fn git_clean(d: &Path, a: &[&str]) -> String {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(d)
+        .args(a)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{a:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout).unwrap().trim().to_string()
+}
+
+/// Someone else's commit on origin's wip, on top of `was` with the same tree (so the plan still
+/// cuts it), made in origin itself after the stand: the clone has not fetched it.
+fn pushed_by_someone_else(w: &World, was: &str) -> String {
+    let tree = git_clean(&w.origin, &["rev-parse", &format!("{was}^{{tree}}")]);
+    let theirs = Command::new("git")
+        .arg("--git-dir")
+        .arg(&w.origin)
+        .args(["commit-tree", &tree, "-p", was, "-m", "theirs"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs([
+            ("GIT_AUTHOR_NAME", "s"),
+            ("GIT_AUTHOR_EMAIL", "s@s"),
+            ("GIT_COMMITTER_NAME", "s"),
+            ("GIT_COMMITTER_EMAIL", "s@s"),
+        ])
+        .output()
+        .unwrap();
+    assert!(theirs.status.success(), "{}", String::from_utf8_lossy(&theirs.stderr));
+    let theirs = String::from_utf8(theirs.stdout).unwrap().trim().to_string();
+    git_clean(&w.origin, &["update-ref", "refs/heads/wip/x", &theirs, was]);
+    theirs
 }
 
 /// The targets file, with `push_wip = true` on its wip.
@@ -909,12 +952,27 @@ fn opted_in(w: &World, repo: &str) -> PathBuf {
 fn an_opted_in_wip_is_pushed_with_a_lease_first_and_the_pushed_head_is_served() {
     let w = world();
     let (was, stood) = stood(&w);
+    // git's pre-push hook gets each update as "<local ref> <local oid> <remote ref> <remote oid>"
+    let log = w.root.join("pre-push.log");
+    script(
+        &w.work.join(".git/hooks/pre-push"),
+        &format!("#!/bin/sh\ncat >> '{}'\nexit 0\n", log.display()),
+    );
     let v = watch(&w, &opted_in(&w, "o/r"));
+    let sent = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        sent.lines()
+            .any(|l| l.ends_with(&format!("{stood} refs/heads/wip/x {was}"))),
+        "the wip went as the stood commit, over origin's commit: {sent}"
+    );
     assert_eq!(v[0]["state"], "served", "{v}");
     assert_eq!(v[0]["head"], stood.as_str(), "{v}");
     let detail = v[0]["detail"].as_str().unwrap();
+    // the push as git ran it: a lease on origin's commit, the exact stood commit, one branch
     assert!(
-        detail.starts_with(&format!("pushed the wip {was} -> {stood} (lease on it; kept on backup/wip-t)")),
+        detail.starts_with(&format!(
+            "pushed the wip {was} -> {stood} (lease on it; kept on backup/wip-t): git push -q --force-with-lease=refs/heads/wip/x:{was} --no-recurse-submodules --no-follow-tags -- origin {stood}:refs/heads/wip/x;"
+        )),
         "{v}"
     );
     assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), stood);
@@ -934,20 +992,51 @@ fn without_push_wip_watch_pushes_no_wip_and_serves_what_origin_holds() {
 }
 
 #[test]
-fn an_opted_in_wip_whose_origin_moved_is_refused_and_nothing_is_served() {
+fn an_opted_in_wip_whose_origin_moved_after_the_stand_skips_the_push_and_serves_origin() {
     let w = world();
-    stood(&w);
-    // someone else moved origin's wip; the clone has not fetched it
-    let theirs = git(&w.origin, &["rev-parse", "main"]);
-    git(&w.origin, &["update-ref", "refs/heads/wip/x", &theirs]);
-    let v = watch(&w, &opted_in(&w, "o/r"));
+    let (was, stood) = stood(&w);
+    // someone else pushes to origin's wip after the stand; the clone has not fetched it
+    let theirs = pushed_by_someone_else(&w, &was);
+    let t = opted_in(&w, "o/r");
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["state"], "served", "{v}");
+    assert_eq!(v[0]["head"], theirs.as_str(), "origin's head is served: {v}");
+    let detail = v[0]["detail"].as_str().unwrap();
+    assert!(detail.starts_with("push_wip skipped, nothing pushed:"), "{v}");
+    assert!(detail.contains("someone pushed after the stand"), "{v}");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), theirs);
+    assert!(calls(&w).contains("-X POST repos/o/r/pulls"), "{}", calls(&w));
+    // the next pass: the clone has fetched theirs now, and still pushes nothing over it
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["head"], theirs.as_str(), "{v}");
+    assert_ne!(v[0]["state"], "failed", "{v}");
+    let detail = v[0]["detail"].as_str().unwrap();
+    assert!(detail.starts_with("push_wip skipped, nothing pushed:"), "{v}");
+    assert!(detail.contains("kept on no backup/wip-* branch"), "{v}");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), theirs);
+    // the clone's stood wip and its backup are untouched
+    assert_eq!(git_clean(&w.work, &["rev-parse", "wip/x"]), stood);
+    assert_eq!(git_clean(&w.work, &["rev-parse", "backup/wip-t"]), was);
+}
+
+#[test]
+fn a_pass_that_fails_after_the_push_says_origin_already_moved() {
+    let w = world();
+    let (was, stood) = stood(&w);
+    // a plan whose trunk origin does not have: the pass fails at its fetch, after the push
+    let t = targets_with(&w, "o/r", Some(&PLAN.replace("trunk='main'", "trunk='nope'")));
+    let text = std::fs::read_to_string(&t).unwrap();
+    std::fs::write(&t, format!("{text}push_wip = true\n")).unwrap();
+    let v = watch(&w, &t);
     assert_eq!(v[0]["state"], "failed", "{v}");
     let detail = v[0]["detail"].as_str().unwrap();
-    assert!(detail.contains("push_wip is on and the wip was not pushed"), "{v}");
-    assert!(detail.contains("moved"), "{v}");
-    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), theirs);
-    assert!(git(&w.origin, &["for-each-ref", "refs/heads/stack"]).is_empty());
-    assert!(!calls(&w).contains("-X POST"), "{}", calls(&w));
+    assert!(
+        detail.contains(&format!(
+            "origin's wip/x was already moved from {was} to {stood} by this pass's push_wip"
+        )),
+        "{v}"
+    );
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), stood);
 }
 
 #[test]
