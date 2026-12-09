@@ -60,7 +60,7 @@ refs. If origin cannot be read there is a `#` line saying so and no order.
 
 ### The plan order's hash
 `<sha256>` is the sha256 of this text, every line ending in one newline (`\n`), fields separated by one space:
-1. the line `cake plan order v1`;
+1. the line `cake plan order v2` (v1 hashed the stack requests and sent none of them; no order signed as v1 matches);
 2. the whole-plan request hash: the `plan sha256` of `cake serve pr --update --github gh --dry-run` with no `--only`;
 3. one line per slice, in plan order: `<slice id> <branch> <old commit> <new commit> <slice request hash>`.
 
@@ -71,7 +71,7 @@ No field holds whitespace; a plan with a slice id that does is given no plan ord
 
 For a plan of two slices, neither branch yet on origin, the text is four lines:
 
-    cake plan order v1
+    cake plan order v2
     <whole-plan request hash>
     pr/1 cake/pr/1 none <commit baked for pr/1> <request hash of pr/1>
     pr/2 cake/pr/2 none <commit baked for pr/2> <request hash of pr/2>
@@ -92,7 +92,15 @@ its order's hash is still its own, through the commit lines.
   (the base change retargets it); flip it between draft and ready; add or remove its reviewers, assignees and labels, where the
   plan sets them. These are the requests a per-slice order sends.
 - **What it cannot do:** close or merge a pull request, delete a pull request or a branch, or push a branch outside the three
-  prefixes. The plan's stack requests are in the whole-plan request hash but are not sent, as with per-slice orders.
+  prefixes.
+- **Stacks.** The plan's stack requests, exactly as the whole-plan request hash covers them, and named in the `#` line: a stack
+  is taken apart before the first slice, and made or added to after the last. If a slice fails, a stack taken apart stays apart
+  and the reply says so. The `#` line lists every pull request in a stack taken apart by number, and an order whose stack holds a
+  pull request that no slice of the plan serves is refused with nothing signed (it would be pulled out of its stack unseen).
+  The members are shown and checked again when the order is carried out, but they are not in the hash: the hash covers the
+  requests, and a stack's members are not in them. The default branch is read once before any stack is taken apart, so a
+  failed read leaves every stack as it was.
+  A per-slice order sends no stack request.
 - **What voids it.** signed-serve recomputes the whole text before anything is sent and refuses, with both hashes and nothing
   sent, when the result is not `<sha256>`. That happens when any of these changed since the order was listed:
   - the wip pin in the targets file, or the commit the plan's base names in the clone (either changes the baked commits);
