@@ -61,7 +61,7 @@ fn start_with(before: impl FnOnce(&Path)) -> Server {
     std::fs::write(
         &t,
         format!(
-            "[[wip]]\nrepo = 'o/r'\nclone = '{}'\nbranch = 'wip/x'\ndir = '{}'\n",
+            "changeling = 'https://changeling.example/'\n[[wip]]\nrepo = 'o/r'\nclone = '{}'\nbranch = 'wip/x'\ndir = '{}'\n",
             work.display(),
             dir.display()
         ),
@@ -231,7 +231,9 @@ fn rules(path: &str, body: &str) -> Vec<String> {
     for (part, times) in [
         ("<div class=\"awning\" aria-hidden=\"true\">", 1),
         ("<header class=\"sign\">", 1),
-        ("<p class=\"name\">cake shop</p>", 1),
+        // the shop's name is the README's wordmark with "shop" in the same lettering, one image
+        // per ink (CSS shows the one for the theme), each named "cake shop"; its burst takes no click
+        ("<p class=\"name\"><img class=\"wordmark ink-light\" src=\"/assets/wordmark-shop.svg\" alt=\"cake shop\"><img class=\"wordmark ink-dark\" src=\"/assets/wordmark-shop-dark.svg\" alt=\"cake shop\"><span class=\"burst\" aria-hidden=\"true\">", 1),
         ("<main>", 1),
         ("<h1", 1),
         ("<title>", 1),
@@ -533,7 +535,7 @@ fn a_cake_screen_lists_as_many_slices_as_the_budget_leaves_each_drawn_and_a_link
     assert!(c.contains("The wip is 2 commits ahead of main and 3 commits behind it."), "{c}");
     assert!(c.contains("1 open pull request ready for review, 0 still in draft."), "{c}");
     assert!(
-        c.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/alpha/compare/main...wip/x\"><span class=\"vh\">o/alpha wip/x </span>diff in Changeling</a>"),
+        c.contains("<a href=\"https://changeling.example/gh/o/alpha/compare/main...wip/x\"><span class=\"vh\">o/alpha wip/x </span>diff in Changeling</a>"),
         "{c}"
     );
     assert!(get(&s, "/c/o/gamma").contains("Other wip branches: wip/old."));
@@ -641,9 +643,30 @@ fn the_shop_window_reads_its_github_snapshot_file_never_the_network() {
     // each wip links to its diff in Changeling, in Changeling's own address shape
     // (empathic/changeling docs/remote-relay.md: `<host>/gh/o/r/compare/base...head`, slashes kept)
     assert!(
-        c.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/other/compare/main...wip/x\"><span class=\"vh\">o/other wip/x </span>diff in Changeling</a>"),
+        c.contains("<a href=\"https://changeling.example/gh/o/other/compare/main...wip/x\"><span class=\"vh\">o/other wip/x </span>diff in Changeling</a>"),
         "a snapshot repo's wip against its default branch: {c}"
     );
+}
+
+#[test]
+fn a_shop_told_where_no_changeling_is_draws_no_link_to_one() {
+    let s = start_with(|root| {
+        let t = root.join("targets.toml");
+        let text = std::fs::read_to_string(&t).unwrap();
+        let (_, rest) = text.split_once('\n').unwrap();
+        std::fs::write(&t, rest).unwrap();
+        let repos = serde_json::json!([{ "repo": "other", "default_branch": "main", "ahead_by": 2, "behind_by": 0,
+            "status": "ahead", "last_commit": "2026-11-20T00:00:00Z", "prs_ready": 0, "prs_draft": 0, "private": false }]);
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": repos });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    for p in ["/t/0", "/c/o/other"] {
+        assert!(!get(&s, p).contains("diff in Changeling"), "{p}");
+    }
+    let how = get(&s, "/how");
+    assert!(how.contains("a served slice into Changeling."), "{how}");
+    let told = get(&start(), "/how");
+    assert!(told.contains("<a href=\"https://changeling.example\">Changeling</a>"), "{told}");
 }
 
 #[test]
@@ -670,7 +693,7 @@ fn the_cake_screen_has_its_parts_and_no_raw_dump() {
     assert!(b.contains("<a href=\"/t/0/pins\">Pinned<span class=\"vh\"> on r</span></a>"), "{b}");
     // the wip's diff against the plan's trunk, in Changeling
     assert!(
-        b.contains("<a href=\"https://changeling.tail556f5b.ts.net/gh/o/r/compare/main...wip/x\"><span class=\"vh\">o/r wip/x </span>diff in Changeling</a>"),
+        b.contains("<a href=\"https://changeling.example/gh/o/r/compare/main...wip/x\"><span class=\"vh\">o/r wip/x </span>diff in Changeling</a>"),
         "{b}"
     );
 }
@@ -694,8 +717,7 @@ fn a_slice_page_shows_its_hunks_and_its_derived_pr_body() {
     assert!(b.contains("a.txt#"), "hunks: {b}");
     assert!(!b.contains("b.txt#"), "only its own hunks");
     assert!(b.contains("<h2>Pull request text</h2>"));
-    assert!(b.contains("Adds A"), "the derived title: {b}");
-    assert!(!b.contains("1/2 Adds A"), "no counter: {b}");
+    assert!(b.contains("1/2 Adds A"), "the derived title: {b}");
     assert!(b.contains("Planned, not served, pinned."), "{b}");
     assert!(b.contains("<a href=\"/t/0\">Back to the r cake</a>"), "{b}");
 }
@@ -735,6 +757,36 @@ fn the_fridge_and_pins_pages() {
     assert!(f.contains("not ready") && f.contains("c.txt"));
     let p = get(&s, "/t/0/pins");
     assert!(p.contains("abc123") && p.contains("def456") && p.contains("/t/0/s/one"));
+}
+
+#[test]
+fn the_fridge_page_says_why_each_entry_is_held_and_how_long_oldest_first() {
+    let s = start_with(|root| {
+        let work = root.join("work");
+        let record = |id: &str, take: &str, at: &str, why: &str| {
+            serde_json::json!({"type": "annotation", "subject": "c.txt", "id": id, "created_at": at,
+                "body": {"kind": "fridge", "summary": why, "tags": [format!("take:{take}"), "state:keep"]}})
+            .to_string()
+        };
+        let text = [
+            record("f1", "c.txt", "2026-11-02T00:00:00Z", "The newer one"),
+            record("f2", "d.txt", "2026-11-01T00:00:00Z", "The older <one>"),
+        ]
+        .join("\n");
+        std::fs::write(work.join(".qual"), text).unwrap();
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-qm", "wip: records"]);
+        let plan = PLAN.replace("take=['c.txt']\n", "take=['c.txt','d.txt','e.txt','.qual']\n");
+        assert_ne!(plan, PLAN);
+        std::fs::write(root.join("cake-x").join("plan.toml"), plan).unwrap();
+    });
+    let f = get(&s, "/t/0/fridge");
+    let at = |what: &str| f.find(what).unwrap_or_else(|| panic!("{what}: {f}"));
+    let older = at("The older &lt;one&gt;");
+    let newer = at("The newer one");
+    let unknown = at("<code>e.txt</code>: no record says why it is held");
+    assert!(older < newer && newer < unknown, "{f}");
+    assert!(f.contains("<code>d.txt</code>: keep, held "), "{f}");
 }
 
 #[test]
@@ -835,8 +887,7 @@ fn a_page_is_cached_until_its_plan_changes() {
         PLAN.replace("outcome='Adds A'", "outcome='Adds Alpha'"),
     )
     .unwrap();
-    let b = get(&s, "/t/0/s/one");
-    assert!(b.contains("Adds Alpha") && !b.contains("1/2 Adds A"), "{b}");
+    assert!(get(&s, "/t/0/s/one").contains("1/2 Adds Alpha"));
 }
 
 #[test]
@@ -919,10 +970,36 @@ fn the_favicon_and_status_marks_are_served_and_every_image_has_alt_text() {
 #[test]
 fn the_mark_is_served_as_svg_with_the_right_content_type() {
     let s = start();
-    let r = bytes(&s, "GET", "/assets/mark.svg");
-    let at = r.windows(4).position(|w| w == b"\r\n\r\n").expect("a header") + 4;
-    let head = String::from_utf8_lossy(&r[..at]).to_ascii_lowercase();
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert!(head.contains("content-type: image/svg+xml"), "{head}");
-    assert!(String::from_utf8_lossy(&r[at..]).trim_start().starts_with("<svg"), "not an svg body");
+    for path in ["/assets/mark.svg", "/assets/wordmark-shop.svg", "/assets/wordmark-shop-dark.svg"] {
+        let r = bytes(&s, "GET", path);
+        let at = r.windows(4).position(|w| w == b"\r\n\r\n").expect("a header") + 4;
+        let head = String::from_utf8_lossy(&r[..at]).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{path}: {head}");
+        assert!(head.contains("content-type: image/svg+xml"), "{path}: {head}");
+        assert!(String::from_utf8_lossy(&r[at..]).trim_start().starts_with("<svg"), "{path}: not an svg body");
+    }
+}
+
+/// The sign's wordmark is the README's, not a redrawing: every element of assets/wordmark.svg
+/// (its slice, rays, "cake" and underline) is in assets/wordmark-shop.svg as it is, and the same
+/// for the dark ink (assets/make-wordmark-shop.ts makes them).
+#[test]
+fn the_sign_wordmark_is_the_readme_wordmark_with_shop_added() {
+    for (readme, shop) in [
+        (include_str!("../../../assets/wordmark.svg"), include_str!("../../../assets/wordmark-shop.svg")),
+        (include_str!("../../../assets/wordmark-dark.svg"), include_str!("../../../assets/wordmark-shop-dark.svg")),
+    ] {
+        let body = |s: &str| {
+            s.lines()
+                .filter(|l| !l.contains("viewBox") && !l.contains("<title"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let shop_lines = body(shop);
+        for line in body(readme).iter().filter(|l| l.trim() != "</svg>") {
+            assert!(shop_lines.contains(line), "the README wordmark's line is not in the shop's: {line}");
+        }
+        assert!(shop.contains("<title id=\"t\">cake shop</title>"));
+        assert!(shop.contains("the word \"shop\": made by make-wordmark-shop.ts"));
+    }
 }

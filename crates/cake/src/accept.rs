@@ -200,6 +200,19 @@ pub struct Record {
     /// the standing ruling under which an all-green landing passed the rules for unsigned PR
     /// commits only (bdelanghe/home), when it did
     pub signatures_ruling: Option<Approval>,
+    /// Bobby's own signature over exactly this merge (repo, PR, head sha, method), obtained and
+    /// verified by cake itself (crates/cake-sign): required on `empathic/*`. Its evidence is
+    /// enough to verify it again from this line with his public key alone
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_signature: Option<cake_sign::Proof>,
+    /// set when a signed landing merged and the pull request's base, read back after the merge,
+    /// is not the base the signature names
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub off_signed_base: Option<String>,
+    /// set when a signed landing merged and the pull request could not be read back afterwards,
+    /// so its base was not checked against the signature's: not known, which is not "off"
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub signed_base_unchecked: Option<String>,
     /// what the landing touches by approvers.rs class, and so who had to approve it
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub classes: Vec<crate::approvers::Hit>,

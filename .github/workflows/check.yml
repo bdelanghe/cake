@@ -1,6 +1,7 @@
 name: check
-# CI green is the merge gate. On a pull request one job runs, `test`: static checks and the cake gates. On a wip push,
-# `test` then `eat`. The tests and the nix build run on main, after a merge.
+# CI green is the merge gate. On a pull request two jobs run: `test`, static checks and the cake gates, and `sign`,
+# the land signature's own tests. On a wip push, `test` then `eat`. The workspace tests and the nix build run on main,
+# after a merge.
 #
 # cake lands itself: every change goes on wip/bdelanghe, is cut by cake/live/pr.toml (the live
 # plan, which lives on the wip only: it is in its own fridge's `never`), and is baked, served and
@@ -70,6 +71,35 @@ jobs:
         run: >-
           cargo run --locked -q -p cake --
           ice --plan cake/live/pr.toml --lock "$RUNNER_TEMP/cake-live.lock" --base origin/main --wip HEAD
+
+  # The land signature's tests, on every pull request: the one part of cake whose tests must run BEFORE a merge,
+  # because what they hold is the gate on landing itself (2026-12-08: #185 and #187 merged with no test run on the
+  # pull request; `unit` and `nix` below run only after the merge). Narrow on purpose, so the pull request stays
+  # fast: the cake-sign crate and cake's land_sign test, nothing else. Both shapes: default features is the packaged
+  # binary (the compiled root key, no test signer), and test-signers is where the signed landings are exercised.
+  # Not a required context: main's ruleset names `test` only, and this file changes no ruleset.
+  sign:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: sign
+      - name: cargo test (cake-sign and land_sign, as packaged)
+        run: |
+          cargo test -p cake-sign --locked
+          cargo test -p cake --test land_sign --locked
+      - name: cargo test (cake-sign and land_sign, with the test signers)
+        run: |
+          cargo test -p cake-sign --features test-signers --locked
+          cargo test -p cake --test land_sign --features test-signers --locked
 
   # The workspace tests, on main after a merge: off the merge path, and off the wip (a wip push runs only `test` and
   # `eat`, so the newest wip is eaten in minutes).
