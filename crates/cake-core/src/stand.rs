@@ -499,14 +499,15 @@ fn classify(repo: &Path, only: &str, cands: &[Cands]) -> Result<Vec<Proof>> {
 
 // ---------------------------------------------------------------- worktrees, status, strays
 
-struct Wt {
-    path: String,
+pub(crate) struct Wt {
+    pub(crate) path: String,
     head: String,
-    branch: Option<String>,
+    pub(crate) branch: Option<String>,
     prunable: bool,
 }
 
-fn worktrees(repo: &Path) -> Result<Vec<Wt>> {
+/// Every worktree of the repository, with the branch it has checked out.
+pub(crate) fn worktrees(repo: &Path) -> Result<Vec<Wt>> {
     let o = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
     let mut out = vec![];
     let mut cur: Option<Wt> = None;
@@ -690,30 +691,33 @@ fn resolve_stand(o: &Opts, wip: &str) -> Result<(String, String)> {
 
 // ---------------------------------------------------------------- the rebase, off to the side
 
-struct Scratch {
+/// A worktree in a temporary directory, removed when dropped.
+pub(crate) struct Scratch {
     repo: PathBuf,
     dir: tempfile::TempDir,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 impl Scratch {
+    /// Detached at `at`.
     fn new(repo: &Path, at: &str) -> Result<Scratch> {
-        let dir = tempfile::Builder::new().prefix("cake-stand-").tempdir()?;
+        Scratch::add(repo, "cake-stand-", &["--detach"], at)
+    }
+
+    /// With `branch` checked out, so a commit there moves it (`cake red`); git refuses a branch
+    /// another worktree has checked out.
+    pub(crate) fn on(repo: &Path, branch: &str) -> Result<Scratch> {
+        Scratch::add(repo, "cake-red-", &[], branch)
+    }
+
+    fn add(repo: &Path, prefix: &str, opts: &[&str], at: &str) -> Result<Scratch> {
+        let dir = tempfile::Builder::new().prefix(prefix).tempdir()?;
         let path = dir.path().join("wt");
         let p = path.to_string_lossy().to_string();
-        git(
-            repo,
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "worktree",
-                "add",
-                "--detach",
-                "--quiet",
-                &p,
-                at,
-            ],
-        )?;
+        let mut args = vec!["-c", "core.hooksPath=/dev/null", "worktree", "add"];
+        args.extend_from_slice(opts);
+        args.extend(["--quiet", p.as_str(), at]);
+        git(repo, &args)?;
         Ok(Scratch {
             repo: repo.to_path_buf(),
             dir,

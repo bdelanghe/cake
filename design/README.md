@@ -1,7 +1,7 @@
 # cake's design system
 
-Hosted at **https://design.tail556f5b.ts.net/cake/** (the server that mounts this build at
-`/cake/` is set up separately; this directory only produces the static build it serves).
+Built to be mounted at `/cake/`, for example `https://design.example/cake/` (the server is set up
+separately; this directory only produces the static build it serves).
 
 ## Source of truth
 
