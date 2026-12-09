@@ -435,6 +435,13 @@ pub struct WipPush {
     pub was: Option<String>,
     /// the pinned wip: what is pushed
     pub commit: String,
+    /// the one URL origin is read from and pushed to (`wip_push::one_url`), when a branch is named
+    pub url: Option<String>,
+    /// how many commits origin's wip has that the pinned wip lacks: what the force-push drops
+    /// from the branch (not hashed: `was` and `commit` fix it)
+    pub lost: usize,
+    /// the `backup/wip-*` branches in the serving clone that keep origin's commit
+    pub kept: Vec<String>,
 }
 
 impl WipPush {
@@ -462,14 +469,15 @@ pub struct PlanScope {
 pub const PLAN_ORDER_FORMAT: &str = "cake plan order v3";
 
 /// The canonical text a plan order's hash is taken over (docs/signing.md): the format line, the
-/// whole-plan request hash, the wip's line `wip <branch, or none> <commit on origin, or none>
-/// <pinned wip>`, then one line per slice in plan order,
+/// whole-plan request hash, the wip's line `wip <branch, or none> <origin's URL, or none>
+/// <commit on origin, or none> <pinned wip>`, then one line per slice in plan order,
 /// `<slice id> <branch> <commit on origin, or none> <baked commit> <slice request hash>`,
 /// every line ending in a newline. No field holds whitespace (`plan_scope` refuses one that does).
 pub fn plan_order_text(requests_sha256: &str, wip: &WipPush, branches: &[Branch]) -> String {
     let mut text = format!(
-        "{PLAN_ORDER_FORMAT}\n{requests_sha256}\nwip {} {} {}\n",
+        "{PLAN_ORDER_FORMAT}\n{requests_sha256}\nwip {} {} {} {}\n",
         wip.branch.as_deref().unwrap_or("none"),
+        wip.url.as_deref().unwrap_or("none"),
         wip.was.as_deref().unwrap_or("none"),
         wip.commit
     );
@@ -492,27 +500,87 @@ pub fn plan_order_hash(requests_sha256: &str, wip: &WipPush, branches: &[Branch]
     cake_core::pins::sha256(&plan_order_text(requests_sha256, wip, branches))
 }
 
-/// The wip as an order for `t` covers it: none named, or a `wip/*` branch and what origin holds
-/// for it now. An origin that cannot be read is an error, never "none".
-fn wip_of(t: &Target) -> Result<WipPush> {
+/// The wip as an order for `t` covers it: none named, or a `wip/*` branch, the one URL origin is
+/// read from and pushed to, and what origin holds for it now. An origin that cannot be read is an
+/// error, never "none". Also an error, so no order: a branch git would not take as a branch name,
+/// a remote with a push URL other than its fetch URL (or more than one), a wip branch that is a
+/// trunk (GitHub's default for `repo`, the plan's, the clone's origin/HEAD, main, master, trunk),
+/// and a push that would drop commits from origin's wip that no `backup/wip-*` branch keeps.
+/// Run when the order is listed and again when it is carried out, before anything is sent.
+fn wip_of(t: &Target, repo: &str) -> Result<WipPush> {
     let Some(branch) = &t.branch else {
         return Ok(WipPush {
-            branch: None,
-            was: None,
             commit: t.wip.clone(),
+            ..Default::default()
         });
     };
-    if !branch.starts_with("wip/") || !one_word(branch) {
+    if !branch.starts_with("wip/")
+        || !one_word(branch)
+        || run(&t.clone, "git", &["check-ref-format", "--branch", branch]).is_err()
+    {
         bail!(
-            "the target's branch `{branch}` is not a wip branch (wip/*), and only a wip is pushed by an order, so there is no plan order"
+            "the target's branch {branch:?} is not a wip branch (wip/*) git takes as a branch name, and only a wip is pushed by an order, so there is no plan order"
         );
     }
+    let url = crate::wip_push::one_url(&t.clone, "origin")
+        .with_context(|| format!("the wip {branch} gets no plan order"))?;
+    if !one_word(&url) {
+        bail!("origin's URL {url:?} holds whitespace and cannot be named in an order, so there is no plan order");
+    }
+    // a wip that is a trunk gets no order, not an order every carry-out refuses
+    let default = cake_gh::client::default_branch("gh", repo)?;
+    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+        .with_context(|| format!("read plan {}", t.plan.display()))?;
+    let trunks = cake_core::trunk::trunks(&t.clone, "origin", cut.trunk(), &default)?;
+    cake_core::trunk::refuse("the wip an order pushes", branch, &trunks)
+        .with_context(|| format!("the wip {branch} gets no plan order"))?;
     let was = remote_head(t, branch).with_context(|| format!("read origin for the wip {branch}"))?;
-    Ok(WipPush {
+    let mut w = WipPush {
         branch: Some(branch.clone()),
-        was,
+        was: was.clone(),
         commit: t.wip.clone(),
-    })
+        url: Some(url),
+        ..Default::default()
+    };
+    let Some(was) = was.filter(|c| *c != t.wip) else {
+        return Ok(w);
+    };
+    // what the force-push drops: origin's commits the pinned wip lacks. Origin's commit is fetched
+    // into the object store when the clone lacks it (FETCH_HEAD, no ref), and must be the one read.
+    let have = |c: &str| run(&t.clone, "git", &["cat-file", "-e", &format!("{c}^{{commit}}")]).is_ok();
+    if !have(&was) {
+        run(&t.clone, "git", &["fetch", "-q", "origin", &format!("refs/heads/{branch}")])?;
+        let fetched = run(&t.clone, "git", &["rev-parse", "FETCH_HEAD"])?.trim().to_string();
+        if fetched != was {
+            bail!("origin's {branch} moved while it was read ({was}, then {fetched}), so there is no plan order");
+        }
+    }
+    w.lost = run(
+        &t.clone,
+        "git",
+        &["rev-list", "--count", &format!("{}..{was}", t.wip)],
+    )?
+    .trim()
+    .parse()
+    .context("count origin's wip commits the pinned wip lacks")?;
+    w.kept = run(
+        &t.clone,
+        "git",
+        &["for-each-ref", "--points-at", &was, "--format=%(refname:short)", "refs/heads/backup/"],
+    )?
+    .lines()
+    .filter(|l| l.starts_with("backup/wip-"))
+    .map(String::from)
+    .collect();
+    if w.lost > 0 && w.kept.is_empty() {
+        bail!(
+            "origin's {branch} ({was}) has {} commit(s) the pinned wip {} lacks, and no backup/wip-* branch in {} keeps it: the force-push would drop them. Stand the wip over origin's (cake stand --apply keeps origin's commit on a backup), pin it and list again; there is no plan order",
+            w.lost,
+            t.wip,
+            t.clone.display()
+        );
+    }
+    Ok(w)
 }
 
 /// The `#` line that shows what the order does with the wip, when the target names its branch.
@@ -526,9 +594,19 @@ fn wip_shown(repo: &str, w: &WipPush) -> Option<String> {
             format!("{repo}: the wip {b}: origin already has {c}, the pinned wip: not pushed")
         }
         Some(c) => format!(
-            "{repo}: the wip {b}: origin has {c}, pushed as {}: force-pushed first, before any slice, with a lease on {c}, which the serving clone keeps on {}; only bobby's own signature pushes it",
+            "{repo}: the wip {b} at {:?}: origin has {c}, pushed as {}: force-pushed first, before any slice, with a lease on {c}, which the serving clone keeps on {}; {}; only bobby's own signature pushes it",
+            w.url.as_deref().unwrap_or("none"),
             w.commit,
-            wip_backup(c)
+            wip_backup(c),
+            if w.lost == 0 {
+                "origin's wip has no commit the pinned wip lacks".to_string()
+            } else {
+                format!(
+                    "origin's wip has {} commit(s) the pinned wip lacks, which the push drops from the branch; {} already keeps them",
+                    w.lost,
+                    w.kept.join(", ")
+                )
+            }
         ),
     }))
 }
@@ -688,9 +766,11 @@ fn slice_scope(cake: &str, t: &Target, repo: &str, slice: &str) -> Result<Branch
 /// plan has a slice, every slice can be served on its own (the per-slice dry run `signed-orders`
 /// lists it by), and every slice bakes to a branch that may be pushed. Reads GitHub (gets only),
 /// reads origin (`git ls-remote`) and bakes dry (commits in the object store, no branch written);
-/// sends nothing. A target with a box has already been read into the serving clone by
-/// `signed_plan::pin` before this runs, which writes `refs/cake/box/<branch>`, `FETCH_HEAD` and
-/// the box's objects there when the clone lacked the pinned wip.
+/// for a named wip that origin holds another commit for, fetches that commit when the clone
+/// lacks it (objects and FETCH_HEAD, no branch) to count what the push would drop; sends nothing.
+/// A target with a box has already been read into the serving clone by `signed_plan::pin` before
+/// this runs, which writes `refs/cake/box/<branch>`, `FETCH_HEAD` and the box's objects there when
+/// the clone lacked the pinned wip.
 pub fn plan_scope(cake: &str, t: &Target, repo: &str) -> Result<PlanScope> {
     check_base(t)?;
     let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
@@ -733,7 +813,7 @@ pub fn plan_scope(cake: &str, t: &Target, repo: &str) -> Result<PlanScope> {
         branches.push(branch_of(t, &s.id, &baked, own)?);
     }
     let (requests_sha256, stacks) = whole_plan(cake, t, repo)?;
-    let wip = wip_of(t)?;
+    let wip = wip_of(t, repo)?;
     let order_sha256 = plan_order_hash(&requests_sha256, &wip, &branches);
     Ok(PlanScope {
         branches,
@@ -1453,7 +1533,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "cake plan order v3\n{}\nwip none none w1\npr/1 cake/pr/1 none c1 {b}\npr/2 cake/pr/2 c0 c2 {b}\n",
+                "cake plan order v3\n{}\nwip none none none w1\npr/1 cake/pr/1 none c1 {b}\npr/2 cake/pr/2 c0 c2 {b}\n",
                 sha(),
                 b = "b".repeat(64)
             )
@@ -1462,9 +1542,13 @@ mod tests {
             branch: Some("wip/x".into()),
             was: Some("w0".into()),
             commit: "w1".into(),
+            url: Some("git@github.com:o/r.git".into()),
+            ..Default::default()
         };
         assert!(pushed.pushes());
-        assert!(plan_order_text(&sha(), &pushed, &[]).contains("\nwip wip/x w0 w1\n"));
+        assert!(
+            plan_order_text(&sha(), &pushed, &[]).contains("\nwip wip/x git@github.com:o/r.git w0 w1\n")
+        );
     }
 
     #[test]
@@ -1473,6 +1557,7 @@ mod tests {
             branch: branch.map(Into::into),
             was: was.map(Into::into),
             commit: "w1".into(),
+            ..Default::default()
         };
         assert!(w(Some("wip/x"), Some("w0")).pushes());
         // origin already has the pinned wip
@@ -1522,16 +1607,21 @@ mod tests {
         assert_ne!(a, h(&[branch("pr/1", None, "c1"), other]));
         // the wip: its pinned commit, its branch, or what origin holds for it changed
         let bs = [branch("pr/1", None, "c1"), branch("pr/2", None, "c2")];
-        let wip = |branch: Option<&str>, was: Option<&str>, commit: &str| {
+        let wip_at = |branch: Option<&str>, was: Option<&str>, commit: &str, url: Option<&str>| {
             plan_order_hash(
                 &no_requests,
                 &WipPush {
                     branch: branch.map(Into::into),
                     was: was.map(Into::into),
                     commit: commit.into(),
+                    url: url.map(Into::into),
+                    ..Default::default()
                 },
                 &bs,
             )
+        };
+        let wip = |branch: Option<&str>, was: Option<&str>, commit: &str| {
+            wip_at(branch, was, commit, branch.map(|_| "/srv/origin.git"))
         };
         assert_eq!(a, wip(None, None, "w1"));
         assert_ne!(a, wip(None, None, "w2"));
@@ -1540,6 +1630,28 @@ mod tests {
         assert_ne!(named, wip(Some("wip/y"), Some("w0"), "w1"));
         assert_ne!(named, wip(Some("wip/x"), Some("w9"), "w1"));
         assert_ne!(named, wip(Some("wip/x"), None, "w1"));
+        // where origin is: the same push to another URL is another order
+        assert_ne!(
+            named,
+            wip_at(Some("wip/x"), Some("w0"), "w1", Some("/srv/elsewhere.git"))
+        );
+    }
+
+    #[test]
+    fn a_comment_line_has_no_control_or_other_whitespace_to_break_on() {
+        for bad in [
+            "\n", "\r", "\u{1b}", "\u{85}", "\u{2028}", "\u{2029}", "\t", "\u{b}", "\u{c}", "\0",
+            "\u{a0}",
+        ] {
+            let c = comment(&format!("a{bad}cake serve o/r all 2 slices plan x"));
+            assert!(c.starts_with("# a "), "{bad:?}: {c:?}");
+            assert!(
+                !c.chars().any(|x| x.is_control() || (x.is_whitespace() && x != ' ')),
+                "{bad:?}: {c:?}"
+            );
+            assert_eq!(c.lines().count(), 1, "{bad:?}");
+            assert!(parse(c.lines().next().unwrap()).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

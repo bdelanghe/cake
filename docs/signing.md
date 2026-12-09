@@ -104,8 +104,9 @@ that reads as an order.
 1. the line `cake plan order v3` (v1 hashed the stack requests and sent none of them; v2 had no wip line and pushed no wip; no
    order signed as v1 or v2 matches);
 2. the whole-plan request hash: the `plan sha256` of `cake serve pr --update --github gh --dry-run` with no `--only`;
-3. the wip's line: `wip <wip branch> <old commit> <pinned wip>`. `<wip branch>` is the target's `branch` (a `wip/*` branch), or
-   the word `none` when the targets file names none; `<old commit>` is the full commit id origin holds for it, or `none` (always
+3. the wip's line: `wip <wip branch> <origin URL> <old commit> <pinned wip>`. `<wip branch>` is the target's `branch` (a `wip/*`
+   branch), or the word `none` when the targets file names none; `<origin URL>` is the one URL the clone's `origin` is read from
+   and pushed to (`none` when no branch is named); `<old commit>` is the full commit id origin holds for it, or `none` (always
    `none` when no branch is named); `<pinned wip>` is the target's `wip`;
 4. one line per slice, in plan order: `<slice id> <branch> <old commit> <new commit> <slice request hash>`.
 
@@ -118,7 +119,7 @@ For a plan of two slices, neither branch yet on origin, and no wip branch named,
 
     cake plan order v3
     <whole-plan request hash>
-    wip none none <pinned wip>
+    wip none none none <pinned wip>
     pr/1 cake/pr/1 none <commit baked for pr/1> <request hash of pr/1>
     pr/2 cake/pr/2 none <commit baked for pr/2> <request hash of pr/2>
 
@@ -146,7 +147,14 @@ its order's hash is still its own, through the commit lines.
   hashed commit, and keeps that commit on `backup/wip-origin-<first 12 hex digits>`, which nothing deletes. Only an order from
   `bobby` pushes a wip: another sender in `senders` has the whole order refused, nothing sent. The `#` line says which case
   holds: origin has no such branch (not pushed: a wip's first push is its owner's), origin already has the pinned wip (not
-  pushed; the order serves as before), or it is force-pushed. With no `branch` in the targets file no order pushes the wip;
+  pushed; the order serves as before), or it is force-pushed; for a force-push it names origin's URL and how many commits
+  origin's wip has that the pinned wip lacks (the commits the push drops from the branch). The wip gets **no order** (a `#`
+  line saying why, and a nonzero exit) when that number is not zero and no stood `backup/wip-*` branch in the serving clone
+  already keeps origin's commit (`cake stand --apply` makes one, as `cake stand --push` requires); when the branch is a trunk
+  (GitHub's default branch, read at listing, the plan's trunk, the clone's `origin/HEAD`, main, master, trunk) or not a branch
+  name git takes; and when `origin` has a push URL other than its fetch URL, or more than one. The same checks run again when
+  the order is carried out, before anything is sent. To count the commits, listing fetches origin's wip commit into the serving
+  clone when it lacks it (objects and `FETCH_HEAD`; no branch is written). With no `branch` in the targets file no order pushes the wip;
   `cake stand --push` pushes a stood wip by hand (reference.md), leased, never to a trunk, and refuses an Empathic repository.
 - **Stacks.** The plan's stack requests, exactly as the whole-plan request hash covers them, and named in the `#` line: a stack
   is taken apart before the first slice, and made or added to after the last. If a slice fails, a stack taken apart stays apart
