@@ -71,13 +71,16 @@ fn derived(d: &Path) -> Vec<(String, String)> {
     assert_eq!(fs.len(), 2, "the fridge has no PR");
     let places = [
         Place {
+            n: 1,
+            m: 2,
             into: "main".into(),
             above: Some("cake/pr/b".into()),
-            ..Place::default()
         },
         Place {
+            n: 2,
+            m: 2,
             into: "cake/pr/a".into(),
-            ..Place::default()
+            above: None,
         },
     ];
     fs.iter()
@@ -95,7 +98,7 @@ fn a_split_wip_gives_each_slice_its_commits_prose_stack_files_tests_and_claims()
     assert_eq!(ta, "feat(a): a is one", "the lead commit's subject");
     assert!(ba.starts_with("Why: callers need a one.\n"), "{ba}");
     assert!(
-        ba.contains("## Stack\n\nInto `main` · under `cake/pr/b`\n"),
+        ba.contains("## Stack\n\n1 of 2 · into `main` · under `cake/pr/b`\n"),
         "{ba}"
     );
     assert!(ba.contains("1 file(s), +6 −0"), "{ba}");
@@ -109,7 +112,7 @@ fn a_split_wip_gives_each_slice_its_commits_prose_stack_files_tests_and_claims()
         bb.starts_with("### fix(b): add b\n\nb was missing.\n\n### fix(b): a second line\n"),
         "{bb}"
     );
-    assert!(bb.contains("Into `cake/pr/a`\n"), "{bb}");
+    assert!(bb.contains("2 of 2 · into `cake/pr/a`\n"), "{bb}");
     assert!(bb.contains("No test functions added."));
     assert!(!bb.contains("## Proves"));
 }

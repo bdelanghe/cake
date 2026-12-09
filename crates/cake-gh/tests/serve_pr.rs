@@ -176,4 +176,8 @@ fn branches_follow_the_plans_naming_rule_and_a_pinned_head_is_kept() {
     assert_eq!(cake_gh::head_of(&c, "02-z"), "stack/3-02z");
     let reqs = plan_pr(&c, "o/r").unwrap();
     assert_eq!(reqs[1].body["base"], "stack/1-agents-run-from");
+    assert_eq!(
+        cake_gh::reader_title(1, 15, " Agents run from pinned binaries "),
+        "1/15 Agents run from pinned binaries"
+    );
 }

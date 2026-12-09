@@ -1,0 +1,522 @@
+//! `cake land` on `empathic/*` asks for Bobby's signature itself, end to end and offline: a
+//! stand-in gh that holds one open, pinned, green PR and merges whatever it is asked to, logging
+//! every call. No test reaches a real signer: the signing environment is replaced.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const HEAD: &str = "74690c01725c883ac694a767833d33aa53f230d4";
+
+struct World {
+    _d: tempfile::TempDir,
+    dir: PathBuf,
+    gh: PathBuf,
+    log: PathBuf,
+}
+
+fn golden(name: &str) -> serde_json::Value {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../cake-gh/tests/golden/github/cake")
+        .join(name);
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+/// A plan of one pinned slice (`cake/one`), and a gh whose GitHub has its PR #2 open on main with
+/// a green head. A merge-async is accepted and reported merged.
+fn world() -> World {
+    world_at("empathic/toolpath")
+}
+
+/// The same, with GitHub naming the pull request's repository `full_name`.
+fn world_at(full_name: &str) -> World {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().to_path_buf();
+    std::fs::write(
+        dir.join("plan.toml"),
+        "[meta]\nbase='main'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[fridge]\ntake=[]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("cake.pins"),
+        "[[pin]]\nslice = 'one'\ntree = 't'\nbody_sha256 = 'b'\n",
+    )
+    .unwrap();
+    // recorded replies (cake-gh's goldens), with this PR's branch and head in place
+    let mut pr = golden("pulls-create-2.json");
+    pr["head"]["ref"] = "cake/one".into();
+    pr["head"]["sha"] = HEAD.into();
+    pr["base"]["ref"] = "main".into();
+    pr["base"]["repo"]["full_name"] = full_name.into();
+    pr["state"] = "open".into();
+    std::fs::write(dir.join("pulls.json"), format!("[{pr}]")).unwrap();
+    std::fs::write(dir.join("pr.json"), pr.to_string()).unwrap();
+    std::fs::write(
+        dir.join("checks.json"),
+        golden("check-runs-74690c0.json").to_string(),
+    )
+    .unwrap();
+    let (gh, log) = (dir.join("gh"), dir.join("gh.log"));
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{log}'\ncat > /dev/null\nok() {{ printf 'HTTP/2.0 200 OK\\n\\n'; }}\ncase \"$*\" in\n\
+             *'-X PUT'*merge-async*) [ -f '{d}/after-merge.json' ] && cp '{d}/after-merge.json' '{d}/pr.json'; [ -f '{d}/read-fails-after-merge' ] && touch '{d}/read-fails'; printf 'HTTP/2.0 202 Accepted\\n\\n{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\"}}}}' ;;\n\
+             *merge-async/u1*) ok; printf '{{\"status\":\"merged\",\"details\":{{\"message\":\"merged\"}}}}' ;;\n\
+             *check-runs*) ok; cat '{d}/checks.json' ;;\n\
+             *rules/branches/*) ok; printf '[]' ;;\n\
+             *stacks*) ok; printf '[]' ;;\n\
+             *'pulls?head='*) ok; cat '{d}/pulls.json' ;;\n\
+             *pulls/2*) if [ -f '{d}/read-fails' ]; then printf 'HTTP/2.0 500 Internal Server Error\\n\\n{{\"message\":\"Server Error\"}}'; else ok; cat '{d}/pr.json'; fi ;;\n\
+             *) printf 'HTTP/2.0 404 Not Found\\n\\n{{\"message\":\"Not Found\"}}' ;;\n\
+             esac\n",
+            log = log.display(),
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Running a script this thread just wrote fails with ETXTBSY while another test's fork still
+    // holds a copy of the write descriptor (it has not exec'd yet): wait that out, as accept.rs does
+    for _ in 0..200 {
+        match Command::new(&gh).output() {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => break,
+        }
+    }
+    let _ = std::fs::remove_file(&log);
+    World {
+        _d: d,
+        dir,
+        gh,
+        log,
+    }
+}
+
+fn land(w: &World, repo: &str) -> std::process::Output {
+    land_signing(w, repo, &[])
+}
+
+/// `land` with the signing environment given. Nothing of this machine's own signing setup leaks
+/// in: no seat file, no signer (so a test never raises a real Touch ID prompt), no sign page.
+fn land_signing(w: &World, repo: &str, env: &[(&str, &str)]) -> std::process::Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
+    c.current_dir(&w.dir)
+        .env("CAKE_GH", &w.gh)
+        .env("CAKE_SIGN_SEAT", w.dir.join("no-seat.json"))
+        .env("CAKE_SIGN_CREDENTIALS", w.dir.join("creds.json"))
+        .env_remove("CAKE_SE_SIGNER")
+        .env_remove("CAKE_SIGN_ORIGIN")
+        .env_remove("CAKE_SIGN_URL")
+        .env_remove("CAKE_TEST_ROOT_SPKI");
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    c.args(["land", "--plan", "plan.toml", "--pins", "cake.pins"])
+        .args(["--github", "gh", "--github-repo", repo, "--apply"])
+        .args(["--sign-wait", "0"])
+        .arg("--state")
+        .arg(w.dir.join("state"))
+        .output()
+        .unwrap()
+}
+
+/// An executable script, safe to run at once (see the ETXTBSY note in `world`).
+fn script(w: &World, name: &str, body: &str) -> String {
+    let p = w.dir.join(name);
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..200 {
+        match Command::new(&p).output() {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => break,
+        }
+    }
+    p.to_string_lossy().to_string()
+}
+
+/// What cake asks Bobby to sign for this world's PR on `repo`.
+fn statement(repo: &str) -> cake_sign::Statement {
+    cake_sign::Statement::new(repo, 2, HEAD, "squash", "main", false).unwrap()
+}
+
+fn audit(w: &World) -> String {
+    std::fs::read_to_string(w.dir.join("state/land-audit.jsonl")).unwrap_or_default()
+}
+
+fn merges(w: &World) -> usize {
+    std::fs::read_to_string(&w.log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("-X PUT"))
+        .count()
+}
+
+/// The harness itself: on a repository no gate covers, the green pinned PR lands.
+#[test]
+fn a_green_pinned_pr_lands_where_no_gate_applies() {
+    let w = world_at("o/r");
+    let o = land(&w, "o/r");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(merges(&w), 1);
+}
+
+/// Whose repository it is comes from GitHub, not from the argument: a name GitHub answers under
+/// (a renamed or transferred repository's old one) for a pull request that is empathic's is held
+/// to the gate, and so is an argument that is not plainly `owner/name`.
+#[test]
+fn another_name_for_an_empathic_repository_lands_nothing_unsigned() {
+    for repo in ["o/r", "o/r/../../empathic/toolpath", "o/r?x=1"] {
+        let w = world();
+        let o = land(&w, repo);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{repo} landed without a signature");
+        assert!(err.contains("without Bobby's signature"), "{repo}: {err}");
+        assert_eq!(merges(&w), 0, "{repo}: a merge was sent");
+    }
+}
+
+/// Not knowing whose repository it is, is not a way around the gate: if GitHub's answer for the
+/// pull request cannot be read, or does not name its repository, nothing lands unsigned, even
+/// under an argument that names no gated owner.
+#[test]
+fn a_pull_request_github_does_not_describe_lands_nothing_unsigned() {
+    // the read fails outright: GitHub answers the pull request with a 500, which is an error to
+    // cake's reader (an answer of 200 with no body is not: that is the next case)
+    let w = world_at("o/r");
+    std::fs::write(w.dir.join("read-fails"), "").unwrap();
+    let o = land(&w, "o/r");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "landed with the pull request unread");
+    assert!(err.contains("without Bobby's signature"), "{err}");
+    assert_eq!(merges(&w), 0);
+    // the read answers with nothing in it
+    let w = world_at("o/r");
+    std::fs::remove_file(w.dir.join("pr.json")).unwrap();
+    let o = land(&w, "o/r");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "landed with an empty answer");
+    assert!(err.contains("without Bobby's signature"), "{err}");
+    assert_eq!(merges(&w), 0);
+    // the read answers, without saying whose repository it is
+    let w = world_at("o/r");
+    let p = w.dir.join("pr.json");
+    let mut pr: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    pr["base"]["repo"] = serde_json::Value::Null;
+    std::fs::write(&p, pr.to_string()).unwrap();
+    let o = land(&w, "o/r");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "landed with the repository unnamed");
+    assert!(err.contains("without Bobby's signature"), "{err}");
+    assert_eq!(merges(&w), 0);
+}
+
+/// GitHub names a repository without regard to case, so `Empathic/Toolpath` is empathic's: no
+/// merge without Bobby's signature, as for `empathic/toolpath`. With no signer and no sign page
+/// there is nothing to sign with, and the refusal is on the audit line.
+#[test]
+fn empathic_lands_nothing_unsigned_however_the_owner_is_cased() {
+    for repo in ["empathic/toolpath", "Empathic/toolpath", "EMPATHIC/Toolpath"] {
+        let w = world();
+        let o = land(&w, repo);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{repo} landed without a signature");
+        assert!(err.contains("without Bobby's signature"), "{repo}: {err}");
+        // the same words whatever the casing: the text is of the lowercased repository
+        assert!(err.contains(&statement("empathic/toolpath").text()), "{repo}: {err}");
+        assert_eq!(merges(&w), 0, "{repo}: a merge was sent");
+        assert!(audit(&w).contains("\"status\":\"refused\""), "{}", audit(&w));
+    }
+}
+
+/// The retired flag is not a second way in: a chitin message id on the command line counts for
+/// nothing.
+#[test]
+fn the_old_merge_approval_flag_lands_nothing() {
+    let w = world();
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.dir)
+        .env("CAKE_GH", &w.gh)
+        .env("CAKE_SIGN_SEAT", w.dir.join("no-seat.json"))
+        .env_remove("CAKE_SE_SIGNER")
+        .env_remove("CAKE_SIGN_ORIGIN")
+        .args(["land", "--plan", "plan.toml", "--pins", "cake.pins", "--github", "gh"])
+        .args(["--github-repo", "empathic/toolpath", "--apply", "--sign-wait", "0"])
+        .args(["--merge-approval", "928721ac-25e8-4cad-8da8-c3824685f715", "--state"])
+        .arg(w.dir.join("state"))
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert_eq!(merges(&w), 0);
+}
+
+/// An agent can point cake at any signer program. One that answers with a well-formed signature
+/// that is not Bobby's lands nothing: the answer is checked against the key compiled into cake.
+#[test]
+fn a_signer_that_is_not_bobbys_key_lands_nothing() {
+    let w = world();
+    // a parseable DER ECDSA signature (r = 1, s = 1)
+    let yes = script(&w, "yes-signer", "cat > /dev/null; echo MAYCAQECAQE=");
+    let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SE_SIGNER", &yes)]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "landed on a signature that is not Bobby's");
+    assert!(err.contains("not with Bobby's signature"), "{err}");
+    assert_eq!(merges(&w), 0);
+    // nor does a signer that just says yes
+    let w = world();
+    let yes = script(&w, "yes-signer", "cat > /dev/null; echo yes");
+    let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SE_SIGNER", &yes)]);
+    assert!(!o.status.success());
+    assert_eq!(merges(&w), 0);
+}
+
+/// Touch ID cancelled (the signer's exit 2): cake prints the text and ONE https link to sign with
+/// a passkey, and sends nothing.
+#[test]
+fn a_cancelled_touch_id_gives_one_passkey_link_and_sends_nothing() {
+    let w = world();
+    let cancel = script(&w, "cancel-signer", "cat > /dev/null; echo 'not signed: Authentication canceled.' >&2; exit 2");
+    let o = land_signing(
+        &w,
+        "empathic/toolpath",
+        &[("CAKE_SE_SIGNER", &cancel), ("CAKE_SIGN_ORIGIN", "https://sign.example.test")],
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    let st = statement("empathic/toolpath");
+    assert!(!o.status.success());
+    assert!(err.contains(&st.text()), "{err}");
+    assert!(
+        err.contains(&format!("https://sign.example.test/cake-sign/{}", st.id())),
+        "{err}"
+    );
+    assert_eq!(err.matches("https://").count(), 1, "{err}");
+    assert_eq!(merges(&w), 0);
+    // the request the page will show is the same text
+    assert_eq!(cake_sign::read_request(&w.dir.join("state"), &st.id()).unwrap().text, st.text());
+}
+
+/// A file dropped where the sign page stores passkey signatures, by someone with no passkey,
+/// lands nothing.
+#[test]
+fn an_agent_written_signature_file_lands_nothing() {
+    let w = world();
+    let st = statement("empathic/toolpath");
+    let p = w.dir.join("state/land-sign");
+    std::fs::create_dir_all(&p).unwrap();
+    std::fs::write(
+        p.join(format!("{}.passkey.json", st.id())),
+        r#"{"iat":1,"assertion":{"id":"approved","ad":"","cd":"","s":""}}"#,
+    )
+    .unwrap();
+    let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SIGN_ORIGIN", "https://sign.example.test")]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("refused"));
+    assert_eq!(merges(&w), 0);
+}
+
+/// With test keys standing in for Bobby's (a `test-signers` build; the packaged binary has only
+/// his real key): the whole path, signature to merge.
+#[cfg(feature = "test-signers")]
+mod signed {
+    use super::*;
+    use cake_sign::testkey;
+
+    const ROOT: [u8; 32] = [7; 32];
+    const OTHER: [u8; 32] = [9; 32];
+    const PASS: [u8; 32] = [11; 32];
+    const ORIGIN: &str = "https://sign.example.test";
+
+    fn signer(w: &World, key: &[u8; 32]) -> String {
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        script(w, "signer", &format!("[ \"$1\" = sign ] || exit 0\nexec '{}' __test-sign {hex}", env!("CARGO_BIN_EXE_cake")))
+    }
+
+    /// One command: the text is shown, the (stand-in) Touch ID signs it, cake verifies and lands.
+    #[test]
+    fn bobbys_touch_id_signature_lands_it() {
+        let w = world();
+        let (s, root) = (signer(&w, &ROOT), testkey::spki(&ROOT));
+        let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SE_SIGNER", &s), ("CAKE_TEST_ROOT_SPKI", &root)]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{err}");
+        assert!(err.contains(&statement("empathic/toolpath").text()), "{err}");
+        assert_eq!(merges(&w), 1);
+        let a = audit(&w);
+        assert!(a.contains("\"merge_signature\"") && a.contains("touch-id:"), "{a}");
+        assert!(a.contains("\"status\":\"merged\""), "{a}");
+        assert!(!a.contains("off_signed_base"), "{a}");
+    }
+
+    /// `sha` pins the head, not the base: a base changed in the moment between cake's last look
+    /// and GitHub's merge cannot be refused any more. cake reads the pull request after the
+    /// merge and says, on stderr and in the audit line, that it landed off the signed base.
+    #[test]
+    fn a_merge_that_landed_off_the_signed_base_is_said_so_in_the_audit_line() {
+        let w = world();
+        let mut after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(w.dir.join("pr.json")).unwrap()).unwrap();
+        after["base"]["ref"] = "release".into();
+        after["merged_at"] = "2026-12-08T00:00:00Z".into();
+        // the stand-in GitHub swaps this in as it accepts the merge
+        std::fs::write(w.dir.join("after-merge.json"), after.to_string()).unwrap();
+        let (s, root) = (signer(&w, &ROOT), testkey::spki(&ROOT));
+        let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SE_SIGNER", &s), ("CAKE_TEST_ROOT_SPKI", &root)]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(merges(&w), 1, "{err}");
+        assert!(err.contains("MERGED OFF THE SIGNED BASE"), "{err}");
+        let a = audit(&w);
+        assert!(a.contains("\"off_signed_base\"") && a.contains("`release`"), "{a}");
+    }
+
+    /// A pull request that cannot be read back after the merge is not reported as merged off the
+    /// signed base: cake does not know, and says that instead, on stderr and in the audit line.
+    #[test]
+    fn a_base_that_cannot_be_read_after_the_merge_is_said_to_be_unchecked_not_off() {
+        let w = world();
+        // the stand-in GitHub answers the pull request with a 500 from the merge on
+        std::fs::write(w.dir.join("read-fails-after-merge"), "").unwrap();
+        let (s, root) = (signer(&w, &ROOT), testkey::spki(&ROOT));
+        let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SE_SIGNER", &s), ("CAKE_TEST_ROOT_SPKI", &root)]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(merges(&w), 1, "{err}");
+        assert!(!err.contains("MERGED OFF THE SIGNED BASE"), "{err}");
+        assert!(err.contains("could not be read afterwards"), "{err}");
+        let a = audit(&w);
+        assert!(a.contains("\"signed_base_unchecked\"") && !a.contains("off_signed_base"), "{a}");
+    }
+
+    /// The same signer program holding any other key: refused, nothing sent.
+    #[test]
+    fn a_touch_id_signature_by_another_key_lands_nothing() {
+        let w = world();
+        let (s, root) = (signer(&w, &OTHER), testkey::spki(&ROOT));
+        let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SE_SIGNER", &s), ("CAKE_TEST_ROOT_SPKI", &root)]);
+        assert!(!o.status.success());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("not with Bobby's signature"));
+        assert_eq!(merges(&w), 0);
+    }
+
+    fn passkey_world() -> (World, cake_sign::Rp, String) {
+        let w = world();
+        let rp = cake_sign::Rp::of_origin(ORIGIN).unwrap();
+        let c = testkey::credential(&ROOT, &PASS, &rp, "cred-1");
+        std::fs::write(w.dir.join("creds.json"), serde_json::json!({ "credentials": [c] }).to_string()).unwrap();
+        (w, rp, testkey::spki(&ROOT))
+    }
+
+    /// What the sign page stores after a passkey tap over `signed`, filed for `for_st`.
+    fn store(w: &World, rp: &cake_sign::Rp, key: &[u8; 32], signed: &cake_sign::Statement, for_st: &cake_sign::Statement) {
+        let iat = cake_sign::now();
+        let a = testkey::assertion(key, rp, "cred-1", &cake_sign::challenge(&signed.text(), iat), 5);
+        cake_sign::write_proof(&w.dir.join("state"), &for_st.id(), &cake_sign::PasskeyProof { iat, assertion: a }).unwrap();
+    }
+
+    /// Away from the Mac: the passkey signature the sign page stored lands it, with no Touch ID.
+    #[test]
+    fn bobbys_passkey_signature_lands_it_once() {
+        let (w, rp, root) = passkey_world();
+        let st = statement("empathic/toolpath");
+        store(&w, &rp, &PASS, &st, &st);
+        let env = [("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", root.as_str())];
+        let o = land_signing(&w, "empathic/toolpath", &env);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(merges(&w), 1);
+        assert!(audit(&w).contains("passkey:"), "{}", audit(&w));
+        // used: the same signature does not land a second time
+        let o = land_signing(&w, "empathic/toolpath", &env);
+        assert!(!o.status.success());
+        assert_eq!(merges(&w), 1);
+    }
+
+    /// Used means used: the stored signature put back where the sign page left it (a copy kept,
+    /// a rename undone) does not land a second time.
+    #[test]
+    fn a_passkey_signature_put_back_after_use_lands_nothing() {
+        let (w, rp, root) = passkey_world();
+        let st = statement("empathic/toolpath");
+        store(&w, &rp, &PASS, &st, &st);
+        let file = w.dir.join(format!("state/land-sign/{}.passkey.json", st.id()));
+        let kept = std::fs::read(&file).unwrap();
+        let env = [("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", root.as_str())];
+        assert!(land_signing(&w, "empathic/toolpath", &env).status.success());
+        std::fs::write(&file, kept).unwrap();
+        let o = land_signing(&w, "empathic/toolpath", &env);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success());
+        assert!(err.contains("already used"), "{err}");
+        assert_eq!(merges(&w), 1);
+    }
+
+    /// A passkey signature is good for as long as the page's challenge is, five minutes, and no
+    /// longer.
+    #[test]
+    fn a_passkey_signature_older_than_five_minutes_lands_nothing() {
+        let (w, rp, root) = passkey_world();
+        let st = statement("empathic/toolpath");
+        let iat = cake_sign::now() - 301;
+        let a = testkey::assertion(&PASS, &rp, "cred-1", &cake_sign::challenge(&st.text(), iat), 5);
+        cake_sign::write_proof(&w.dir.join("state"), &st.id(), &cake_sign::PasskeyProof { iat, assertion: a }).unwrap();
+        let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", &root)]);
+        assert!(!o.status.success());
+        assert_eq!(merges(&w), 0);
+    }
+
+    /// The pull request is read again after the signature: one whose base (or head) changed while
+    /// Bobby was signing is not the one he signed for, and nothing is sent.
+    #[test]
+    fn a_pull_request_changed_while_it_was_being_signed_lands_nothing() {
+        for (field, to) in [("base", "release"), ("head", "0000000000000000000000000000000000000001")] {
+            let w = world();
+            let hex: String = ROOT.iter().map(|b| format!("{b:02x}")).collect();
+            let (pr, key) = (w.dir.join("pr.json"), if field == "base" { "ref" } else { "sha" });
+            let mut after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pr).unwrap()).unwrap();
+            after[field][key] = to.into();
+            std::fs::write(w.dir.join("after.json"), after.to_string()).unwrap();
+            // signs honestly, and the pull request changes under it meanwhile
+            let s = script(&w, "signer", &format!(
+                "[ \"$1\" = sign ] || exit 0\ncp '{}' '{}'\nexec '{}' __test-sign {hex}",
+                w.dir.join("after.json").display(), pr.display(), env!("CARGO_BIN_EXE_cake")
+            ));
+            let root = testkey::spki(&ROOT);
+            let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SE_SIGNER", &s), ("CAKE_TEST_ROOT_SPKI", &root)]);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success(), "{field}: landed");
+            assert!(err.contains("changed after it was signed"), "{field}: {err}");
+            assert_eq!(merges(&w), 0, "{field}");
+            assert!(audit(&w).contains("\"status\":\"refused\""), "{}", audit(&w));
+        }
+    }
+
+    /// Bobby's real passkey signature over another head, another repository, another PR, another
+    /// base or a bypass of the branch's rules does not land this one, and neither does another
+    /// key's over this one.
+    #[test]
+    fn a_passkey_signature_over_anything_else_lands_nothing() {
+        let this = statement("empathic/toolpath");
+        let others = [
+            cake_sign::Statement::new("empathic/toolpath", 2, "0000000000000000000000000000000000000001", "squash", "main", false).unwrap(),
+            cake_sign::Statement::new("empathic/clax", 2, HEAD, "squash", "main", false).unwrap(),
+            cake_sign::Statement::new("empathic/toolpath", 3, HEAD, "squash", "main", false).unwrap(),
+            cake_sign::Statement::new("empathic/toolpath", 2, HEAD, "squash", "release", false).unwrap(),
+            cake_sign::Statement::new("empathic/toolpath", 2, HEAD, "squash", "main", true).unwrap(),
+        ];
+        for other in &others {
+            let (w, rp, root) = passkey_world();
+            store(&w, &rp, &PASS, other, &this);
+            let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", &root)]);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success(), "{other:?} landed");
+            assert!(err.contains("different challenge"), "{other:?}: {err}");
+            assert_eq!(merges(&w), 0, "{other:?}");
+        }
+        let (w, rp, root) = passkey_world();
+        store(&w, &rp, &OTHER, &this, &this);
+        let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", &root)]);
+        assert!(!o.status.success());
+        assert_eq!(merges(&w), 0);
+    }
+}

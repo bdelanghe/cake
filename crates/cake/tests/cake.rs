@@ -504,6 +504,32 @@ fn a_cake_that_is_not_iced_says_so_in_json_and_exits_nonzero() {
     assert!(!v["crumbs"].as_array().unwrap().is_empty());
 }
 
+/// When the wip moves past its plan, `crumbs --propose` says which draft slices would claim the new
+/// hunks: text only, which ices once someone adds it.
+#[test]
+fn crumbs_propose_prints_draft_slices_and_leaves_the_plan_alone() {
+    let d = repo();
+    let p = d.path();
+    let tagged = intent("i1", "shared.txt", "Shared changes")
+        .replace(r#""kind":"intent""#, r#""kind":"intent","tags":["slice:pr/2"]"#);
+    std::fs::write(p.join(".qual"), tagged + "\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "records"]);
+    let before = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt']\n[fridge]\ntake=['new.txt']\nnever=['.qual']\n";
+    std::fs::write(p.join("plan.toml"), before).unwrap();
+    let (ok, v) = cake_json(p, &["crumbs", "--propose"]);
+    assert!(ok, "{v}");
+    assert_eq!(v["slices"], serde_json::json!(["pr/2"]));
+    assert_eq!(v["left"], serde_json::json!([]));
+    assert_eq!(std::fs::read_to_string(p.join("plan.toml")).unwrap(), before);
+    assert!(!p.join("cake.lock").exists());
+    let text = format!("{before}{}", v["plan"].as_str().unwrap());
+    assert_eq!(cut(&text).slices[1].draft, Some(true));
+    std::fs::write(p.join("plan.toml"), text).unwrap();
+    let (ok, v) = cake_json(p, &["ice"]);
+    assert!(ok, "{v}");
+}
+
 #[test]
 fn plan_drafts_a_plan_that_is_iced_as_written() {
     use cake_core::{lock::ice, plan::draft};
@@ -725,7 +751,7 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
         .to_string();
     assert!(
         body.starts_with(
-            "> **A5 is kept · planning**\n> A5 was lost on export.\n\n`fix(a): a5 survives`"
+            "> **1/2 · A5 is kept · planning**\n> A5 was lost on export.\n\n`fix(a): a5 survives`"
         ),
         "{body}"
     );
@@ -740,7 +766,7 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
         v["requests"][0]["body"]["body"]
             .as_str()
             .unwrap()
-            .starts_with("> **A5 is kept · pinned**")
+            .starts_with("> **1/2 · A5 is kept · pinned**")
     );
     assert!(
         v["requests"][0]["body"].get("draft").is_none(),
@@ -842,45 +868,14 @@ fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
             "/repos/o/r/pulls/{pr:pr/1}/requested_reviewers"
         ]
     );
-    assert_eq!(reqs[0]["body"]["title"], "First thing", "no counter");
-}
-
-/// Bobby, 2026-12-02: GitHub's stack already numbers the PRs, so neither a title nor a body does.
-#[test]
-fn no_title_or_body_counts_its_place_and_a_draft_asks_nobody() {
-    let d = intended();
-    let p = d.path();
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\ndraft=true\nreviewers=['octo']\nassignees=['octo']\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\nreviewers=['octo']\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
-        .current_dir(p)
-        .args([
-            "serve", "pr", "--wip", "wip", "--plan", "plan.toml", "--github-repo", "o/r",
-            "--dry-run", "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    for b in v["bodies"].as_array().unwrap() {
-        for text in [b["title"].as_str().unwrap(), b["body"].as_str().unwrap()] {
-            for counter in ["1/2", "2/2", "1 of 2", "2 of 2"] {
-                assert!(!text.contains(counter), "{counter}: {text}");
-            }
-        }
-    }
-    let asked: Vec<&str> = v["requests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["path"].as_str().unwrap())
-        .filter(|p| p.ends_with("/requested_reviewers") || p.ends_with("/assignees"))
-        .collect();
-    // pr/1 is a draft: nobody is asked; pr/2 is ready: its reviewer is
-    assert_eq!(asked, ["/repos/o/r/pulls/{pr:pr/2}/requested_reviewers"]);
+    assert_eq!(
+        reqs[0]["body"]["title"], "1/2 First thing",
+        "its place in the whole plan"
+    );
 }
 
 #[test]
-fn with_an_outcome_the_pr_title_is_its_plain_words_and_the_subject_moves_to_the_body() {
+fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_the_body() {
     let d = repo();
     std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='fix(a): a5 survives'\noutcome='A5 is kept'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
@@ -901,12 +896,12 @@ fn with_an_outcome_the_pr_title_is_its_plain_words_and_the_subject_moves_to_the_
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["requests"][0]["body"]["title"], "A5 is kept");
+    assert_eq!(v["requests"][0]["body"]["title"], "1/2 A5 is kept");
     assert!(
         v["requests"][0]["body"]["body"]
             .as_str()
             .unwrap()
-            .starts_with("> **A5 is kept · ready**\n\n`fix(a): a5 survives`\n\n")
+            .starts_with("> **1/2 · A5 is kept · ready**\n\n`fix(a): a5 survives`\n\n")
     );
     assert_eq!(
         v["requests"][1]["body"]["title"], "two",
@@ -1044,7 +1039,7 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         v["requests"][0]["body"]["body"]
             .as_str()
             .unwrap()
-            .contains("Into `main` · under `cake/pr/2`")
+            .contains("1 of 2 · into `main` · under `cake/pr/2`")
     );
     assert_eq!(v["requests"][1]["body"]["base"], "cake/pr/1");
     assert_eq!(
@@ -1247,7 +1242,9 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
     // (outcome, prose) is not enough: it is held
     let q = [
         intent("int2", "new.txt", "Add the new file"),
-        r#"{"metabox":"1","type":"annotation","subject":"shared.txt:2","issuer":"seat:t","created_at":"2026-12-02T00:00:01Z","id":"pass9","body":{"kind":"pass","summary":"S2 checked","ref":"git:abc"}}"#.to_string(),
+        r#"{"metabox":"1","type":"annotation","subject":"shared.txt:2","issuer":"seat:t","created_at":"2026-12-02T00:00:01Z","id":"pass9","body":{"kind":"pass","summary":"S2 checked","ref":"git:abc","tags":["slice:pr/2"]}}"#.to_string(),
+        // on pr/2's file but not tagged for it: an old claim, not this slice's
+        r#"{"metabox":"1","type":"annotation","subject":"shared.txt","issuer":"seat:t","created_at":"2026-12-02T00:00:02Z","id":"old7","body":{"kind":"concern","summary":"an unrelated old worry"}}"#.to_string(),
     ]
     .join("\n");
     std::fs::write(p.join(".qual"), q + "\n").unwrap();
@@ -1305,65 +1302,12 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
         .iter()
         .find(|b| b["slice"] == "pr/2")
         .expect("pr/2's fields");
-    // the intent is the title; the claim is a plain sentence, with no record id or ref
+    // the intent is the title; the body is the slice's tagged claims alone, with no title again,
+    // record id, ref, hash or stack counter
     assert_eq!(two["title"], "Add the new file");
     let body = two["body"].as_str().unwrap();
-    assert!(body.contains("Proven: S2 checked. (["), "{body}");
-    // each sentence links to the code it is about, at a commit; nothing else is said
-    assert!(body.contains("](https://github.com/o/r/blob/"), "{body}");
-    for said in ["#", "file, +", "test added", "No claim", "after “", "before “"] {
-        assert!(!body.contains(said), "{said}: {body}");
-    }
-    assert!(!body.contains("pass9") && !body.contains("sha256") && !body.contains("<!--"), "{body}");
+    assert_eq!(body, "- Pass: S2 checked\n");
     assert!(!body.contains("First thing") && !body.contains("Because."), "{body}");
-}
-
-#[test]
-fn a_body_shows_its_stack_in_one_sentence_and_links_the_site_in_the_one_repo_that_has_it() {
-    let d = repo();
-    let p = d.path();
-    let records = [
-        intent("int11111", "a.txt", "Add the bottom"),
-        intent("int22222", "new.txt", "Add the top"),
-    ]
-    .join("\n");
-    std::fs::write(p.join(".qual"), records + "\n").unwrap();
-    git(p, &["add", "-A"]);
-    git(p, &["commit", "-qm", "intents"]);
-    let slices = "[[slice]]\nid='pr/1'\nhead='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\nhead='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n";
-    let body = |site: &str, on: &str, slice: &str| {
-        std::fs::write(p.join("plan.toml"), format!("{site}{slices}")).unwrap();
-        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
-            .current_dir(p)
-            .args(["serve", "pr", "--wip", "wip", "--plan", "plan.toml", "--dry-run", "--json"])
-            .args(["--github-repo", on])
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        let out: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-        let all = out["bodies"].as_array().unwrap().clone();
-        let one = all.iter().find(|b| b["slice"] == slice).expect("the slice's fields");
-        one["body"].as_str().unwrap().to_string()
-    };
-    let pr = |b: &str| format!("https://github.com/o/r/pulls?q=is%3Apr+head%3A{b}");
-    let bottom = body("", "o/r", "pr/1");
-    let top = body("", "o/r", "pr/2");
-    let carries = format!("Carries [Add the top]({}).", pr("pr/2"));
-    let stands = format!("Stands on [Add the bottom]({}).", pr("pr/1"));
-    assert!(bottom.contains(&carries), "{bottom}");
-    assert!(top.contains(&stands), "{top}");
-    for b in [&bottom, &top] {
-        assert!(!b.contains('#') && !b.contains("example.test"), "{b}");
-    }
-    let site = |live: &str| format!("[meta.site]\nrepo='o/r'\nurl='https://example.test'\ntext='See the shop'\n{live}");
-    // declared and live: in that repo, and in no other
-    let link = "[See the shop](https://example.test)";
-    assert!(body(&site("live=true\n"), "o/r", "pr/1").contains(link));
-    assert!(!body(&site("live=true\n"), "o/other", "pr/1").contains("example.test"));
-    // live is declared, never looked up; without it there is no link
-    for off in ["", "live=false\n"] {
-        assert!(!body(&site(off), "o/r", "pr/1").contains("example.test"));
-    }
 }
 
 #[test]
@@ -1661,6 +1605,12 @@ fn show_foryou_and_show_fridge_print_just_those() {
     assert!(list[0]["line"].as_str().unwrap().contains("10 days"));
     let (_, _, v) = cake_at(d.path(), &["show", "--fridge"], 1_792_800_000 + 100 * DAY);
     assert_eq!(v["fridge"]["why"], "waiting on review");
+    // no record says why an entry is held, and `show --fridge` says so for each
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), v["take"].as_array().unwrap().len());
+    for e in entries {
+        assert_eq!(e["problems"][0], "no record says why it is held", "{e}");
+    }
     assert_eq!(
         v["fridge"]["review"]["still_want"], true,
         "filled 2026-08-01, now ~2027: more than 90 days"
@@ -2195,6 +2145,7 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
     let o = cake(&["status", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["slices"][0]["state"], "none");
+    assert_eq!(v["phases"][0]["phase"]["state"], "no-pr");
     // every call was a GET of a pulls list for the slice's own head branch
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(
@@ -2203,4 +2154,432 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
             .all(|l| l.starts_with("api -X GET repos/o/r/pulls?head=o%3A")),
         "{calls}"
     );
+}
+
+/// `cake select <name>` prints a named selector's spans and each changed line it owns (text and
+/// JSON); an empty selection is red, not an error. `cake ice` names each selection and writes its
+/// resolution into cake.lock; a second run with nothing changed reuses it, and an edited selector
+/// makes `ice --check` fail.
+#[test]
+fn cake_select_prints_a_selection_and_ice_records_and_reuses_it() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let g = |a: &[&str]| git(p, &[&["-c", "commit.gpgsign=false"][..], a].concat());
+    g(&["init", "-q", "-b", "main"]);
+    g(&["config", "user.email", "t@t"]);
+    g(&["config", "user.name", "t"]);
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    let lib =
+        "pub fn keep() -> u32 {\n    1\n}\n\npub fn retry_budget(n: u32) -> u32 {\n    n * 2\n}\n";
+    std::fs::write(p.join("src/lib.rs"), lib).unwrap();
+    g(&["add", "-A"]);
+    g(&["commit", "-qm", "base"]);
+    g(&["checkout", "-q", "-b", "wip"]);
+    let lib = lib
+        .replace("    1\n", "    10\n")
+        .replace("n * 2", "n.min(5)");
+    std::fs::write(p.join("src/lib.rs"), lib).unwrap();
+    g(&["commit", "-qam", "wip"]);
+    // selector files are read from the checkout, beside the plan
+    std::fs::create_dir_all(p.join("cake/selectors")).unwrap();
+    let record = "ab".repeat(32);
+    let sel = |name: &str, item: &str| {
+        format!(
+            "name = \"{name}\"\nrecord = \"{record}\"\n\n[[find]]\nengine = \"tree-sitter\"\nlang = \"rust\"\nquery = '''(function_item name: (identifier) @n (#eq? @n \"{item}\")) @item'''\n"
+        )
+    };
+    std::fs::write(
+        p.join("cake/selectors/retry.toml"),
+        sel("retry", "retry_budget"),
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("cake/selectors/later.toml"),
+        sel("later", "not_written_yet"),
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid = \"s1\"\ntitle = \"retry\"\nselects = [\"retry\", \"later\"]\n\n[[slice]]\nid = \"s2\"\ntitle = \"rest\"\ntake = [\"src/**\"]\n\n[fridge]\ntake = []\n",
+    )
+    .unwrap();
+    let cake = |a: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .args(a)
+            .args(["--repo", ".", "--wip", "wip", "--plan", "plan.toml"])
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+
+    let (ok, out, err) = cake(&["select", "retry"]);
+    assert!(ok, "{err}");
+    let got: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        got,
+        [
+            "retry: 2 changed lines in 2 spans; record abababababab, side both, resolved",
+            "span src/lib.rs:-5-7",
+            "span src/lib.rs:+5-7",
+            "src/lib.rs:-6\t    n * 2",
+            "src/lib.rs:+6\t    n.min(5)",
+        ]
+    );
+    // nothing found yet: red, shown, and not an error
+    let (ok, out, err) = cake(&["select", "later"]);
+    assert!(ok, "{err}");
+    assert!(out.starts_with("later: empty"), "{out}");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let (ok, out, _) = cake(&["select", "retry", "--json"]);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["name"], "retry");
+    assert_eq!(v["empty"], false);
+    assert_eq!(v["cached"], false);
+    assert_eq!(
+        v["spans"],
+        serde_json::json!(["src/lib.rs:-5-7", "src/lib.rs:+5-7"])
+    );
+    assert_eq!(
+        v["lines"],
+        serde_json::json!(["src/lib.rs:-6", "src/lib.rs:+6"])
+    );
+    assert_eq!(
+        v["atoms"][1],
+        serde_json::json!({"line": "src/lib.rs:+6", "text": "    n.min(5)"})
+    );
+    assert_eq!(v["resolution"]["lines"], 2);
+    let (ok, _, err) = cake(&["select", "nope"]);
+    assert!(!ok && err.contains("nope.toml"), "{err}");
+
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("selector later: empty"), "{out}");
+    assert!(
+        out.contains("selector retry: 2 changed lines in 2 spans; resolved"),
+        "{out}"
+    );
+    let lock = std::fs::read_to_string(p.join("cake.lock")).unwrap();
+    assert!(
+        lock.contains("[[selectors]]") && lock.contains("name = \"retry\""),
+        "{lock}"
+    );
+    // nothing changed: the lock's resolutions are reused
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("selector retry: 2 changed lines in 2 spans; lock record reused"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read_to_string(p.join("cake.lock")).unwrap(), lock);
+    let (ok, out, _) = cake(&["select", "retry"]);
+    assert!(
+        ok && out.lines().next().unwrap().ends_with("lock record reused"),
+        "{out}"
+    );
+    let (ok, _, err) = cake(&["ice", "--check"]);
+    assert!(ok, "{err}");
+    // an edited selector re-resolves, and the lock no longer matches
+    std::fs::write(p.join("cake/selectors/retry.toml"), sel("retry", "keep")).unwrap();
+    let (ok, _, err) = cake(&["ice", "--check"]);
+    assert!(!ok && err.contains("selector retry"), "{err}");
+}
+
+/// The pressure (docs/selectors.md, "## Pressure"): `cake ice` prints the table against the lock
+/// on disk, `cake show` a section per slice (text and JSON); only overlap refuses `ice`, and a plan
+/// that selects nothing prints none.
+#[test]
+fn cake_ice_and_show_print_the_pressure() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let g = |a: &[&str]| git(p, &[&["-c", "commit.gpgsign=false"][..], a].concat());
+    g(&["init", "-q", "-b", "main"]);
+    g(&["config", "user.email", "t@t"]);
+    g(&["config", "user.name", "t"]);
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    let lib =
+        "pub fn keep() -> u32 {\n    1\n}\n\npub fn retry_budget(n: u32) -> u32 {\n    n * 2\n}\n";
+    std::fs::write(p.join("src/lib.rs"), lib).unwrap();
+    g(&["add", "-A"]);
+    g(&["commit", "-qm", "base"]);
+    g(&["checkout", "-q", "-b", "wip"]);
+    let lib = lib
+        .replace("    1\n", "    10\n")
+        .replace("n * 2", "n.min(5)");
+    std::fs::write(p.join("src/lib.rs"), &lib).unwrap();
+    // an intent record, so the slices' PR fields render
+    std::fs::write(
+        p.join(".qual"),
+        intent("i1", "src/lib.rs", "Bound retries") + "\n",
+    )
+    .unwrap();
+    g(&["add", ".qual"]);
+    g(&["commit", "-qam", "wip"]);
+    std::fs::create_dir_all(p.join("cake/selectors")).unwrap();
+    let record = "ab".repeat(32);
+    for (name, item) in [("retry", "retry_budget"), ("later", "not_written_yet")] {
+        std::fs::write(
+            p.join(format!("cake/selectors/{name}.toml")),
+            format!(
+                "name = \"{name}\"\nrecord = \"{record}\"\n\n[[find]]\nengine = \"tree-sitter\"\nlang = \"rust\"\nquery = '''(function_item name: (identifier) @n (#eq? @n \"{item}\")) @item'''\n"
+            ),
+        )
+        .unwrap();
+    }
+    let plan = |s2_take: &str| {
+        std::fs::write(
+            p.join("plan.toml"),
+            format!("[[slice]]\nid = \"s1\"\ntitle = \"retry\"\nselects = [\"retry\", \"later\"]\n\n[[slice]]\nid = \"s2\"\ntitle = \"rest\"\ntake = [{s2_take}]\n\n[fridge]\ntake = []\nnever = [\".qual\"]\n"),
+        )
+        .unwrap()
+    };
+    plan("\"src/**\"");
+    let cake = |a: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .args(a)
+            .args(["--repo", ".", "--wip", "wip", "--plan", "plan.toml"])
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let empty = "no changed line inside its 0 spans yet (red: work to do)";
+
+    // no lock yet: `later` is red, `retry` a first resolution; both information
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains(&format!("pressure\n  empty later in s1: {empty}\n  first retry in s1: 2 changed lines in 2 spans: src/lib.rs:-6 src/lib.rs:+6; the lock has no earlier resolution to compare with\niced: ")),
+        "{out}"
+    );
+    // nothing changed since: only the red one is left
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains(&format!("pressure\n  empty later in s1: {empty}\niced: ")),
+        "{out}"
+    );
+
+    // retry_budget grows a line
+    std::fs::write(
+        p.join("src/lib.rs"),
+        lib.replace("    n.min(5)\n", "    let _m = 5;\n    n.min(5)\n"),
+    )
+    .unwrap();
+    g(&["commit", "-qam", "more"]);
+    let grew = "grew retry: +1 changed line src/lib.rs:+6, in span src/lib.rs:+5-8";
+    let (ok, out, err) = cake(&["show"]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains(&format!(
+            "pressure\n  s1\n    empty later: {empty}\n    {grew}\niced\n"
+        )),
+        "{out}"
+    );
+    let (ok, out, err) = cake(&["show", "--json"]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["pressure"][0]["slice"], "s1");
+    assert_eq!(v["pressure"][0]["rows"][1]["signal"], "grew");
+    assert_eq!(
+        v["pressure"][0]["rows"][1]["lines"],
+        serde_json::json!(["src/lib.rs:+6"])
+    );
+    // the gate fails for the stale lock, and shows what moved
+    let (ok, out, err) = cake(&["ice", "--check"]);
+    assert!(!ok && err.contains("wip moved"), "{err}");
+    assert!(out.contains("  grew retry in s1: +1 changed line"), "{out}");
+    // the PR bodies are for people: the selectors and the pressure feed the inputs hash
+    // (crates/cake-core/tests/pressure.rs), not the text
+    let (ok, out, err) = cake(&["serve", "pr", "--github-repo", "o/r", "--dry-run", "--json"]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let bodies: Vec<&str> = v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["body"]["body"].as_str())
+        .collect();
+    assert!(!bodies.is_empty(), "{v}");
+    for b in &bodies {
+        for no in ["##", "Record `", "abababababab", "sha256", "<!--"] {
+            assert!(!b.contains(no), "{no:?} in:\n{b}");
+        }
+    }
+    let (ok, out, err) = cake(&["ice", "--json"]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["iced"], true);
+    assert_eq!(v["pressure"][1]["signal"], "grew");
+
+    // a line of retry's that s2 also takes: overlap, and ice refuses
+    plan("\"src/lib.rs:+6\", \"src/**\"");
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("  overlap retry in s1: src/lib.rs:+6 also claimed by take in s2; ice refuses until one narrows\n"),
+        "{out}"
+    );
+    assert!(err.contains("contested: src/lib.rs:+6 in src/lib.rs#"), "{err}");
+
+    // a plan that selects nothing has no pressure
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid = \"s1\"\ntitle = \"all\"\ntake = [\"src/**\"]\n\n[fridge]\ntake = []\nnever = [\".qual\"]\n",
+    )
+    .unwrap();
+    let (ok, out, err) = cake(&["ice"]);
+    assert!(ok, "{err}");
+    assert!(!out.contains("pressure"), "{out}");
+}
+
+#[test]
+fn cake_red_commits_the_record_and_its_selector_onto_the_base_and_pushes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let g = |a: &[&str]| git(p, &[&["-c", "commit.gpgsign=false"][..], a].concat());
+    let read = |a: &[&str]| {
+        let o = Command::new("git").arg("-C").arg(p).args(a).output().unwrap();
+        assert!(o.status.success(), "{a:?}");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    g(&["init", "-q", "-b", "main"]);
+    g(&["config", "user.email", "t@t"]);
+    g(&["config", "user.name", "t"]);
+    g(&["config", "commit.gpgsign", "false"]);
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    let lib =
+        "pub fn keep() -> u32 {\n    1\n}\n\npub fn retry_budget(n: u32) -> u32 {\n    n * 2\n}\n";
+    std::fs::write(p.join("src/lib.rs"), lib).unwrap();
+    g(&["add", "-A"]);
+    g(&["commit", "-qm", "base"]);
+    g(&["branch", "trunk"]);
+    g(&["checkout", "-q", "-b", "wip"]);
+    std::fs::write(p.join("src/lib.rs"), lib.replace("n * 2", "n.min(5)")).unwrap();
+    g(&["commit", "-qam", "wip"]);
+    let base = read(&["rev-parse", "main"]);
+
+    // a stand-in for the qualifier CLI, first on PATH: it logs its arguments, appends a record to
+    // the .qual beside the file and prints it
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("calls.log");
+    let id = "c0ffee0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let prog = bin.path().join("qualifier");
+    std::fs::write(
+        &prog,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\npath=${{3%%:*}}\nline='{{\"id\":\"{id}\"}}'\nprintf '%s\\n' \"$line\" >> \"$(dirname \"$path\")/.qual\"\nprintf '%s\\n' \"$line\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let cake = |a: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(p)
+            .env("PATH", &path)
+            .args(a)
+            .args(["--repo", "."])
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let calls = || {
+        std::fs::read_to_string(&log)
+            .map(|t| t.lines().map(str::to_string).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let worktrees = || {
+        read(&["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|l| l.starts_with("worktree "))
+            .count()
+    };
+
+    // three words, and --selector takes a name; a refusal runs no qualifier
+    let usage = "usage: cake red <kind> <loc> <msg> [--selector <name>]";
+    let (ok, _, err) = cake(&["red", "blocker", "src/lib.rs:6"]);
+    assert!(!ok && err.contains(usage), "{err}");
+    let (ok, _, err) = cake(&["red", "blocker", "src/lib.rs:6", "bounded", "--selector"]);
+    assert!(!ok && err.contains("--selector takes a name"), "{err}");
+    let (ok, _, err) = cake(&["red", "blocker", "src/lib.rs:6", "bounded", "--base", "wip"]);
+    assert!(!ok && err.contains("has wip checked out"), "{err}");
+    assert!(calls().is_empty());
+    assert_eq!(read(&["rev-parse", "main"]), base);
+
+    // the base defaults to main: one commit onto it, holding the .qual and the selector
+    let (ok, out, err) = cake(&[
+        "red",
+        "blocker",
+        "src/lib.rs:6",
+        "retry budget is bounded",
+        "--selector",
+        "retry-bounded",
+    ]);
+    assert!(ok, "{err}");
+    let now = read(&["rev-parse", "main"]);
+    assert_eq!(
+        out,
+        format!(
+            "recorded blocker at src/lib.rs:6 in a worktree of main: record c0ffee012345\n  src/.qual\n  cake/selectors/retry-bounded.toml: finds function_item retry_budget in src/lib.rs (lines 5-7 at the base); empty until the wip changes it (red)\ncommitted {} onto main (was {}); nothing pushed\n",
+            &now[..12],
+            &base[..12]
+        )
+    );
+    assert_eq!(
+        calls(),
+        ["record blocker src/lib.rs:6 retry budget is bounded --format json"]
+    );
+    assert_eq!(read(&["rev-parse", "main~1"]), base);
+    assert_eq!(
+        read(&["diff", "--name-only", &base, "main"]),
+        "cake/selectors/retry-bounded.toml\nsrc/.qual"
+    );
+    let toml = read(&["show", "main:cake/selectors/retry-bounded.toml"]);
+    assert!(toml.contains(&format!("record = \"{id}\"")), "{toml}");
+    assert!(toml.contains("(#eq? @name \"retry_budget\")) @item"), "{toml}");
+    assert_eq!(read(&["rev-parse", "--abbrev-ref", "HEAD"]), "wip");
+    assert_eq!(read(&["status", "--porcelain"]), "");
+    assert_eq!(worktrees(), 1);
+
+    // --base names another branch; --json is the same struct
+    let (ok, out, err) = cake(&[
+        "red",
+        "guarantee",
+        "src/lib.rs:1",
+        "keep stays one",
+        "--base",
+        "trunk",
+        "--json",
+    ]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["branch"], "trunk");
+    assert_eq!(v["was"], base);
+    assert_eq!(v["commit"], read(&["rev-parse", "trunk"]));
+    assert_eq!(v["record"], id);
+    assert_eq!(v["files"], serde_json::json!(["src/.qual"]));
+    assert!(v["selector"].is_null(), "{v}");
+    assert_eq!(read(&["rev-parse", "main"]), now);
+    assert_eq!(calls().len(), 2);
+    assert_eq!(worktrees(), 1);
 }
