@@ -696,7 +696,10 @@ fn send_slice(
     }
     let mut serve = t.serve_args(repo);
     serve.extend(["--only", slice, "--json"].map(String::from));
-    // 1. the slice's branch, baked from the pinned wip, pushed (pr/*, stack/*, cake/* only)
+    // 1. the slice's branch, baked from the pinned wip, pushed (pr/*, stack/*, cake/* only); with
+    // no kept order the lease is what origin held before the bake, so a push made while it builds
+    // is not overwritten (and never a trunk: see the guard below)
+    let leases = crate::watch::slice_heads(&t.clone)?;
     let baked: Value =
         serde_json::from_str(&run(&t.clone, cake, &args(&common(&["bake", "--apply"])))?)?;
     let b = baked["branches"]
@@ -721,13 +724,8 @@ fn send_slice(
             (k.was.clone().unwrap_or_default(), k.commit.clone())
         }
         None => {
-            let there = run(
-                &t.clone,
-                "git",
-                &["ls-remote", "origin", &format!("refs/heads/{branch}")],
-            )?;
             (
-                there.split_whitespace().next().unwrap_or("").to_string(),
+                leases.get(branch).cloned().unwrap_or_default(),
                 format!("refs/heads/{branch}"),
             )
         }
