@@ -45,6 +45,14 @@ For that one slice it:
 Any other text or repo is answered, a sender not in `senders` is only acked, and nothing is sent.
 The fleet only queues the request (`chitin say --as bobby --queue cake-serve "cake serve …"`). His approval on /approve is the "y".
 
+The hash is the sha256 of two lines, each ending in one newline: `cake slice order v1`, then the slice's line as in a plan order's text
+(below). So it covers the commit that is pushed and what origin held: a changed plan, commit, origin branch or pull request is refused.
+An order signed before this format named only the slice's request hash; none matches now.
+Above the line `cake signed-orders` prints `#` lines, never an order, with everything that signing it does: the branch, what origin has and
+what is pushed (a force push says so), then every reviewer, assignee, label, draft or ready flip, title and base, and that the body
+changes. They are rendered from the requests the hash covers. A request it cannot show gets no order. So nothing is sent that was not
+shown. The same lines are printed per slice above a plan order.
+
 ## One signature for a whole plan
 A plan of thirteen slices would need thirteen signatures. One order can cover the plan instead. Its text is exactly
 `cake serve <owner/repo> all <N> slices plan <sha256>`, where `<N>` is the plan's slice count (decimal, at least 1, no leading zero)
