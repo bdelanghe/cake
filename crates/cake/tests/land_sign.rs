@@ -62,7 +62,7 @@ fn world_at(full_name: &str) -> World {
         format!(
             "#!/bin/sh\necho \"$*\" >> '{log}'\ncat > /dev/null\nok() {{ printf 'HTTP/2.0 200 OK\\n\\n'; }}\ncase \"$*\" in\n\
              *'-X PUT'*merge-async*) [ -f '{d}/after-merge.json' ] && cp '{d}/after-merge.json' '{d}/pr.json'; [ -f '{d}/read-fails-after-merge' ] && touch '{d}/read-fails'; printf 'HTTP/2.0 202 Accepted\\n\\n{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\"}}}}' ;;\n\
-             *merge-async/u1*) ok; printf '{{\"status\":\"merged\",\"details\":{{\"message\":\"merged\"}}}}' ;;\n\
+             *merge-async/u1*) ok; if [ -f '{d}/stays-pending' ]; then printf '{{\"status\":\"pending\"}}'; else printf '{{\"status\":\"merged\",\"details\":{{\"message\":\"merged\"}}}}'; fi ;;\n\
              *check-runs*) ok; cat '{d}/checks.json' ;;\n\
              *rules/branches/*) ok; printf '[]' ;;\n\
              *stacks*) ok; printf '[]' ;;\n\
@@ -154,6 +154,23 @@ fn merges(w: &World) -> usize {
         .lines()
         .filter(|l| l.contains("-X PUT"))
         .count()
+}
+
+/// GitHub accepts the merge and never says merged or failed: cake stops asking and exits
+/// non-zero, so a script cannot read a merge that is still pending as landed. The audit line says
+/// `pending`, not `merged`.
+#[test]
+fn a_merge_github_never_finishes_exits_non_zero_and_is_recorded_as_pending() {
+    let w = world_at("o/r");
+    std::fs::write(w.dir.join("stays-pending"), "").unwrap();
+    let o = land_signing(&w, "o/r", &[("CAKE_LAND_POLL_MS", "1")]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "a pending merge exited 0: {err}");
+    assert!(err.contains("had not finished it") && err.contains("the landing did not merge"), "{err}");
+    assert_eq!(merges(&w), 1);
+    let asks = std::fs::read_to_string(&w.log).unwrap().lines().filter(|l| l.contains("merge-async/u1")).count();
+    assert_eq!(asks, 30, "cake asks 30 times before it stops");
+    assert!(audit(&w).contains("\"status\":\"pending\"") && !audit(&w).contains("\"status\":\"merged\""), "{}", audit(&w));
 }
 
 /// The harness itself: on a repository no gate covers, the green pinned PR lands.
