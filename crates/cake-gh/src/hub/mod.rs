@@ -12,7 +12,9 @@
 //! kernel's peer uid must be this user's). A TCP caller must send the hub's key, a random value
 //! written 0600 beside the socket at each start, in `X-Cake-Hub-Key`, with a Host that names this
 //! machine; a request a browser sent (`Origin`, `Sec-Fetch-Site`) is refused on either listener.
-//! The key is never forwarded.
+//! The key is never forwarded. This keeps out other users only: any process of this user's uid,
+//! sandboxed or not, can read the key file and open the socket, and so acts on GitHub as the
+//! owner.
 //!
 //! The handling is a Tower stack, `caller → Who → Spend → Forward → upstream`, over
 //! `http::Request` and `http::Response` with an [`http_body_util`] boxed body, and no cake type
