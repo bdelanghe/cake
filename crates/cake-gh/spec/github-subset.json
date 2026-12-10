@@ -1819,6 +1819,93 @@
       },
       "type": "object"
     },
+    "issues-add-labels-body": {
+      "oneOf": [
+        {
+          "properties": {
+            "labels": {
+              "description": "The labels to add to the issue's existing labels. You can also pass an `array` of labels directly, but GitHub recommends passing an object with the `labels` key. To replace all of the labels for an issue, use \"[Set labels for an issue](https://docs.github.com/rest/issues/labels#set-labels-for-an-issue).\"",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "properties": {
+                      "confidence": {
+                        "description": "The confidence level for this label choice.",
+                        "enum": [
+                          "low",
+                          "medium",
+                          "high"
+                        ],
+                        "type": "string"
+                      },
+                      "name": {
+                        "description": "The name of the label to add.",
+                        "type": "string"
+                      },
+                      "rationale": {
+                        "description": "Optional reasoning for adding this label.",
+                        "type": "string"
+                      },
+                      "suggest": {
+                        "description": "If `true`, the label is stored as a pending suggestion for human review rather than applied directly.",
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "items": {
+            "properties": {
+              "confidence": {
+                "description": "The confidence level for this label choice.",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ],
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "rationale": {
+                "description": "Optional reasoning for adding this label.",
+                "type": "string"
+              },
+              "suggest": {
+                "description": "If `true`, the label is stored as a pending suggestion for human review rather than applied directly.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      ]
+    },
     "issues-create-comment-body": {
       "properties": {
         "body": {
@@ -4306,6 +4393,43 @@
       ],
       "type": "object"
     },
+    "repos-create-commit-status-body": {
+      "properties": {
+        "context": {
+          "default": "default",
+          "description": "A string label to differentiate this status from the status of other systems. This field is case-insensitive.",
+          "type": "string"
+        },
+        "description": {
+          "description": "A short description of the status.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "The state of the status.",
+          "enum": [
+            "error",
+            "failure",
+            "pending",
+            "success"
+          ],
+          "type": "string"
+        },
+        "target_url": {
+          "description": "The target URL to associate with this status. This URL will be linked from the GitHub UI to allow users to easily see the source of the status.  \nFor example, if your continuous integration system is posting build status, you would want to provide the deep link for the build output for this specific SHA:  \n`http://ci.example.com/user/repo/build/sha`",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
     "repository": {
       "description": "A repository on GitHub.",
       "properties": {
@@ -6408,6 +6532,74 @@
       },
       "required": [
         "pull_requests"
+      ],
+      "type": "object"
+    },
+    "status": {
+      "description": "The status of a commit.",
+      "properties": {
+        "avatar_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "context": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "creator": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/nullable-simple-user"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "integer"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "target_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "avatar_url",
+        "id",
+        "node_id",
+        "state",
+        "description",
+        "target_url",
+        "context",
+        "created_at",
+        "updated_at",
+        "creator"
       ],
       "type": "object"
     },

@@ -3007,6 +3007,24 @@ fn main() -> Result<()> {
                     differences.into_iter().filter(|d| mine(&d.slice)).collect(),
                 )
             };
+            // cake/slice: a commit status on each served slice's baked branch head. It passes only
+            // when every commit since the PR's base names this slice (`Cake-Slice`) and is signed.
+            let mut requests = requests;
+            let mut status_at: Vec<(String, String)> = vec![];
+            for w in ws.list.iter().filter(|w| only.is_empty() || only.contains(&w.slice)) {
+                let Some(sha) = pr_slice::sha_of(&repo, &format!("refs/heads/{}", w.head)) else {
+                    continue;
+                };
+                let base = if cut.is_trunk(&w.base) {
+                    base_of(&cut)
+                } else {
+                    format!("refs/heads/{}", w.base)
+                };
+                let why = pr_slice::proof(&repo, &base, &sha, &w.slice)
+                    .unwrap_or_else(|e| Some(format!("could not read the commits: {e}")));
+                requests.push(cake_gh::slice_status(&gh_repo, &w.slice, &sha, why.as_deref()));
+                status_at.push((w.head.clone(), sha));
+            }
             // the plan's identity: sha256 of the exact requests (as the dry run prints them in
             // --json). --expect-plan <sha> refuses, before anything is read or sent, unless the
             // requests about to be served are byte-for-byte the ones that were approved.
@@ -3106,6 +3124,12 @@ fn main() -> Result<()> {
                     let there = v["commit"]["sha"].as_str().unwrap_or("");
                     let there_tree = v["commit"]["commit"]["tree"]["sha"].as_str().unwrap_or("");
                     let local = tree::tree_of(&repo, &format!("refs/heads/{h}"));
+                    // cake/slice judged the local commit: where GitHub holds another, say nothing
+                    if let Some((_, sha)) = status_at.iter().find(|(b, s)| *b == h && s.as_str() != there) {
+                        eprintln!("{h}: GitHub has {there}, not the judged {sha}: no cake/slice status");
+                        let path = format!("/repos/{gh_repo}/statuses/{sha}");
+                        requests.retain(|r| r.path != path);
+                    }
                     if st != 200 {
                         wrong.push(format!("{h}: not on GitHub ({st})"));
                     } else if let Some(l) = local.filter(|l| l != there_tree) {

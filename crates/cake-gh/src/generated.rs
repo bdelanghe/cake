@@ -1463,6 +1463,186 @@ for IssuesAddAssigneesBodyAssigneesItemObjectConfidence {
         value.parse()
     }
 }
+///`IssuesAddLabelsBody`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum IssuesAddLabelsBody {
+    Variant0 {
+        ///The labels to add to the issue's existing labels. You can also pass an `array` of labels directly, but GitHub recommends passing an object with the `labels` key. To replace all of the labels for an issue, use "[Set labels for an issue](https://docs.github.com/rest/issues/labels#set-labels-for-an-issue)."
+        #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+        labels: ::std::vec::Vec<IssuesAddLabelsBodyVariant0LabelsItem>,
+    },
+    Variant1(::std::vec::Vec<::std::string::String>),
+    Variant2(::std::vec::Vec<IssuesAddLabelsBodyVariant2Item>),
+}
+impl ::std::convert::From<::std::vec::Vec<::std::string::String>>
+for IssuesAddLabelsBody {
+    fn from(value: ::std::vec::Vec<::std::string::String>) -> Self {
+        Self::Variant1(value)
+    }
+}
+impl ::std::convert::From<::std::vec::Vec<IssuesAddLabelsBodyVariant2Item>>
+for IssuesAddLabelsBody {
+    fn from(value: ::std::vec::Vec<IssuesAddLabelsBodyVariant2Item>) -> Self {
+        Self::Variant2(value)
+    }
+}
+///`IssuesAddLabelsBodyVariant0LabelsItem`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum IssuesAddLabelsBodyVariant0LabelsItem {
+    String(::std::string::String),
+    Object {
+        ///The confidence level for this label choice.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        confidence: ::std::option::Option<
+            IssuesAddLabelsBodyVariant0LabelsItemObjectConfidence,
+        >,
+        ///The name of the label to add.
+        name: ::std::string::String,
+        ///Optional reasoning for adding this label.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        rationale: ::std::option::Option<::std::string::String>,
+        ///If `true`, the label is stored as a pending suggestion for human review rather than applied directly.
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        suggest: ::std::option::Option<bool>,
+    },
+}
+///The confidence level for this label choice.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum IssuesAddLabelsBodyVariant0LabelsItemObjectConfidence {
+    #[serde(rename = "low")]
+    Low,
+    #[serde(rename = "medium")]
+    Medium,
+    #[serde(rename = "high")]
+    High,
+}
+impl ::std::fmt::Display for IssuesAddLabelsBodyVariant0LabelsItemObjectConfidence {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Low => f.write_str("low"),
+            Self::Medium => f.write_str("medium"),
+            Self::High => f.write_str("high"),
+        }
+    }
+}
+impl ::std::str::FromStr for IssuesAddLabelsBodyVariant0LabelsItemObjectConfidence {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str>
+for IssuesAddLabelsBodyVariant0LabelsItemObjectConfidence {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for IssuesAddLabelsBodyVariant0LabelsItemObjectConfidence {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`IssuesAddLabelsBodyVariant2Item`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct IssuesAddLabelsBodyVariant2Item {
+    ///The confidence level for this label choice.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub confidence: ::std::option::Option<IssuesAddLabelsBodyVariant2ItemConfidence>,
+    pub name: ::std::string::String,
+    ///Optional reasoning for adding this label.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub rationale: ::std::option::Option<::std::string::String>,
+    ///If `true`, the label is stored as a pending suggestion for human review rather than applied directly.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub suggest: ::std::option::Option<bool>,
+}
+///The confidence level for this label choice.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum IssuesAddLabelsBodyVariant2ItemConfidence {
+    #[serde(rename = "low")]
+    Low,
+    #[serde(rename = "medium")]
+    Medium,
+    #[serde(rename = "high")]
+    High,
+}
+impl ::std::fmt::Display for IssuesAddLabelsBodyVariant2ItemConfidence {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Low => f.write_str("low"),
+            Self::Medium => f.write_str("medium"),
+            Self::High => f.write_str("high"),
+        }
+    }
+}
+impl ::std::str::FromStr for IssuesAddLabelsBodyVariant2ItemConfidence {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for IssuesAddLabelsBodyVariant2ItemConfidence {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for IssuesAddLabelsBodyVariant2ItemConfidence {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
 ///`IssuesCreateCommentBody`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct IssuesCreateCommentBody {
@@ -3030,6 +3210,87 @@ pub struct ReactionRollup {
     pub rocket: i64,
     pub total_count: i64,
     pub url: ::std::string::String,
+}
+///`ReposCreateCommitStatusBody`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct ReposCreateCommitStatusBody {
+    ///A string label to differentiate this status from the status of other systems. This field is case-insensitive.
+    #[serde(default = "defaults::repos_create_commit_status_body_context")]
+    pub context: ::std::string::String,
+    ///A short description of the status.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub description: ::std::option::Option<::std::string::String>,
+    ///The state of the status.
+    pub state: ReposCreateCommitStatusBodyState,
+    /**The target URL to associate with this status. This URL will be linked from the GitHub UI to allow users to easily see the source of the status.
+For example, if your continuous integration system is posting build status, you would want to provide the deep link for the build output for this specific SHA:
+`http://ci.example.com/user/repo/build/sha`*/
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub target_url: ::std::option::Option<::std::string::String>,
+}
+///The state of the status.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum ReposCreateCommitStatusBodyState {
+    #[serde(rename = "error")]
+    Error,
+    #[serde(rename = "failure")]
+    Failure,
+    #[serde(rename = "pending")]
+    Pending,
+    #[serde(rename = "success")]
+    Success,
+}
+impl ::std::fmt::Display for ReposCreateCommitStatusBodyState {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Error => f.write_str("error"),
+            Self::Failure => f.write_str("failure"),
+            Self::Pending => f.write_str("pending"),
+            Self::Success => f.write_str("success"),
+        }
+    }
+}
+impl ::std::str::FromStr for ReposCreateCommitStatusBodyState {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "error" => Ok(Self::Error),
+            "failure" => Ok(Self::Failure),
+            "pending" => Ok(Self::Pending),
+            "success" => Ok(Self::Success),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for ReposCreateCommitStatusBodyState {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String>
+for ReposCreateCommitStatusBodyState {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
 }
 ///A repository on GitHub.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
@@ -10102,6 +10363,25 @@ pub struct StacksCreateBody {
     ///An ordered list of pull request numbers forming the stack from bottom to top.
     pub pull_requests: ::std::vec::Vec<i64>,
 }
+///The status of a commit.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct Status {
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub avatar_url: ::std::option::Option<::std::string::String>,
+    pub context: ::std::string::String,
+    pub created_at: ::std::string::String,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub creator: ::std::option::Option<NullableSimpleUser>,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub description: ::std::option::Option<::std::string::String>,
+    pub id: i64,
+    pub node_id: ::std::string::String,
+    pub state: ::std::string::String,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub target_url: ::std::option::Option<::std::string::String>,
+    pub updated_at: ::std::string::String,
+    pub url: ::std::string::String,
+}
 ///`SubIssuesSummary`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct SubIssuesSummary {
@@ -10380,6 +10660,9 @@ pub struct Verification {
 pub mod defaults {
     pub(super) fn default_bool<const V: bool>() -> bool {
         V
+    }
+    pub(super) fn repos_create_commit_status_body_context() -> ::std::string::String {
+        "default".to_string()
     }
     pub(super) fn repository_visibility() -> ::std::string::String {
         "public".to_string()

@@ -1406,6 +1406,221 @@
             "$ref": "#/components/responses/gone"
           }
         }
+      },
+      "post": {
+        "operationId": "issues/add-labels",
+        "summary": "Add labels to an issue",
+        "description": "Adds labels to an issue.",
+        "parameters": [
+          {
+            "name": "owner",
+            "description": "The account owner of the repository. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "description": "The name of the repository without the `.git` extension. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issue_number",
+            "description": "The number that identifies the issue.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "labels": {
+                  "type": "array",
+                  "minItems": 1,
+                  "description": "The labels to add to the issue's existing labels. You can also pass an `array` of labels directly, but GitHub recommends passing an object with the `labels` key. To replace all of the labels for an issue, use \"[Set labels for an issue](https://docs.github.com/rest/issues/labels#set-labels-for-an-issue).\"",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string",
+                            "description": "The name of the label to add."
+                          },
+                          "rationale": {
+                            "type": "string",
+                            "description": "Optional reasoning for adding this label."
+                          },
+                          "suggest": {
+                            "type": "boolean",
+                            "description": "If `true`, the label is stored as a pending suggestion for human review rather than applied directly."
+                          },
+                          "confidence": {
+                            "type": "string",
+                            "description": "The confidence level for this label choice.",
+                            "enum": [
+                              "low",
+                              "medium",
+                              "high"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "name"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "rationale": {
+                    "type": "string",
+                    "description": "Optional reasoning for adding this label."
+                  },
+                  "suggest": {
+                    "type": "boolean",
+                    "description": "If `true`, the label is stored as a pending suggestion for human review rather than applied directly."
+                  },
+                  "confidence": {
+                    "type": "string",
+                    "description": "The confidence level for this label choice.",
+                    "enum": [
+                      "low",
+                      "medium",
+                      "high"
+                    ]
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          ]
+        },
+        "responses": {
+          "200": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/label"
+            }
+          },
+          "301": {
+            "$ref": "#/components/responses/moved_permanently"
+          },
+          "404": {
+            "$ref": "#/components/responses/not_found"
+          },
+          "410": {
+            "$ref": "#/components/responses/gone"
+          },
+          "422": {
+            "$ref": "#/components/responses/validation_failed"
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/statuses/{sha}": {
+      "post": {
+        "operationId": "repos/create-commit-status",
+        "summary": "Create a commit status",
+        "description": "Users with push access in a repository can create commit statuses for a given SHA.\n\nNote: there is a limit of 1000 statuses per `sha` and `context` within a repository. Attempts to create more than 1000 statuses will result in a validation error.",
+        "parameters": [
+          {
+            "name": "owner",
+            "description": "The account owner of the repository. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "description": "The name of the repository without the `.git` extension. The name is not case sensitive.",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sha",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "x-multi-segment": true
+          }
+        ],
+        "requestBody": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "description": "The state of the status.",
+              "enum": [
+                "error",
+                "failure",
+                "pending",
+                "success"
+              ]
+            },
+            "target_url": {
+              "type": "string",
+              "nullable": true,
+              "description": "The target URL to associate with this status. This URL will be linked from the GitHub UI to allow users to easily see the source of the status.  \nFor example, if your continuous integration system is posting build status, you would want to provide the deep link for the build output for this specific SHA:  \n`http://ci.example.com/user/repo/build/sha`"
+            },
+            "description": {
+              "type": "string",
+              "nullable": true,
+              "description": "A short description of the status."
+            },
+            "context": {
+              "type": "string",
+              "description": "A string label to differentiate this status from the status of other systems. This field is case-insensitive.",
+              "default": "default"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        "responses": {
+          "201": {
+            "$ref": "#/components/schemas/status"
+          }
+        }
       }
     },
     "/repos/{owner}/{repo}/pulls/{pull_number}/merge-async": {

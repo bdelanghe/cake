@@ -48,6 +48,46 @@ fn named(repo: &Path, head: &str) -> Result<String> {
     }
 }
 
+/// The `cake/slice` proof for a served slice: every commit from `base` to `head` names `slice` in
+/// one `Cake-Slice` trailer and carries a signature git verifies (`%G?` is `G`). `None`: it holds;
+/// `Some(why)`: the first commit that breaks it, and how. No commit in the range is a failure too.
+/// Slice commits are baked unsigned (docs/signing.md), so today this fails until signing changes.
+pub fn proof(repo: &Path, base: &str, head: &str, slice: &str) -> Result<Option<String>> {
+    let range = format!("{base}..{head}");
+    let of = "--format=%H%x00%G?%x00%(trailers:key=Cake-Slice,valueonly,separator=%x01)%x1e";
+    let log = git(repo, &["log", of, &range])?;
+    Ok(judge(&log, slice))
+}
+
+/// The commit `rev` names, if it names one.
+pub fn sha_of(repo: &Path, rev: &str) -> Option<String> {
+    git(repo, &["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")]).ok()
+}
+
+/// [`proof`] on `git log`'s output: records split by `\x1e`, fields by `\0`, trailer values by `\x01`.
+fn judge(log: &str, slice: &str) -> Option<String> {
+    let commits: Vec<&str> = log.split('\x1e').map(str::trim).filter(|c| !c.is_empty()).collect();
+    if commits.is_empty() {
+        return Some("no commits between the base and the head".into());
+    }
+    for c in commits {
+        let mut f = c.split('\0');
+        let (sha, sig, trailers) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
+        let short = &sha[..sha.len().min(12)];
+        let named: Vec<&str> = trailers.split('\x01').map(str::trim).filter(|s| !s.is_empty()).collect();
+        match named.as_slice() {
+            [] => return Some(format!("{short}: no Cake-Slice trailer")),
+            [one] if *one == slice => {}
+            [one] => return Some(format!("{short}: Cake-Slice is `{one}`, not `{slice}`")),
+            _ => return Some(format!("{short}: more than one Cake-Slice trailer")),
+        }
+        if sig != "G" {
+            return Some(format!("{short}: signature not verified ({})", if sig.is_empty() { "?" } else { sig }));
+        }
+    }
+    None
+}
+
 fn hunks(repo: &Path, base: &str, head: &str) -> Result<Vec<String>> {
     Ok(tree::units(repo, base, head)?
         .iter()
@@ -115,4 +155,40 @@ fn records(slice: &str, planned: &[String], all: &[qual::Record]) -> Vec<String>
         format!("wrong record: the {} record \"{}\" names `{slice}` and is about {}, which it does not change", r.kind, r.summary, r.file)
     }));
     why
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::judge;
+
+    fn rec(sha: &str, sig: &str, trailers: &[&str]) -> String {
+        format!("{sha}\0{sig}\0{}\x1e\n", trailers.join("\x01"))
+    }
+
+    #[test]
+    fn every_commit_signed_and_named_holds() {
+        let log = rec("a".repeat(40).as_str(), "G", &["s1"]) + &rec(&"b".repeat(40), "G", &["s1"]);
+        assert_eq!(judge(&log, "s1"), None);
+    }
+
+    #[test]
+    fn an_unsigned_commit_fails_naming_it() {
+        let log = rec(&"a".repeat(40), "N", &["s1"]);
+        assert_eq!(judge(&log, "s1").unwrap(), "aaaaaaaaaaaa: signature not verified (N)");
+    }
+
+    #[test]
+    fn a_missing_or_other_slice_fails() {
+        assert_eq!(judge(&rec(&"c".repeat(40), "G", &[]), "s1").unwrap(), "cccccccccccc: no Cake-Slice trailer");
+        assert_eq!(
+            judge(&rec(&"c".repeat(40), "G", &["s2"]), "s1").unwrap(),
+            "cccccccccccc: Cake-Slice is `s2`, not `s1`"
+        );
+        assert!(judge(&rec(&"c".repeat(40), "G", &["s1", "s2"]), "s1").unwrap().contains("more than one"));
+    }
+
+    #[test]
+    fn no_commits_fails() {
+        assert!(judge("", "s1").is_some());
+    }
 }
