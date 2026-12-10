@@ -13,13 +13,13 @@
 //! - **GraphQL.** A `POST …/graphql` has no ETag. A background caller's query (Who's
 //!   [`Caller::kind`]) is answered from what the same token got for the same query, variables,
 //!   operation name and request headers (all but who is calling, how the body is framed, and
-//!   `Accept-Encoding`: [`graphql_keyed`]) less than the TTL ago (30 seconds unless told
-//!   otherwise). Only a document that
-//!   does not say `mutation` or `subscription` anywhere is a query here ([`is_query`]), and only
-//!   an answer with `data` and no `errors` is kept. Such a query goes to GitHub without the
-//!   caller's `Accept-Encoding`, so the answer comes plain, can be read for errors, and is given
-//!   to every caller plain. A key run's query always goes to GitHub as it came and its answer is
-//!   not kept.
+//!   `Accept-Encoding`: `graphql_keyed`) less than the TTL ago (30 seconds unless told
+//!   otherwise), with an `Age` and without the `Date`, `x-ratelimit-*` and request id of the
+//!   moment it was fetched. Only a document that does not say `mutation` or `subscription`
+//!   anywhere is a query here ([`is_query`]), and only an answer with `data` and no `errors` is
+//!   kept. Such a query goes to GitHub without the caller's `Accept-Encoding`, so the answer
+//!   comes plain, can be read for errors, and is given to every caller plain. A key run's query
+//!   always goes to GitHub as it came and its answer is not kept.
 //! - **Writes.** A request that may write (anything but a `GET` or `HEAD`, and of GraphQL anything
 //!   but a query the cache could read whole: a mutation, from any caller) drops every kept
 //!   GraphQL answer when it is sent and again when it is done, whatever its answer. A query sent
@@ -29,7 +29,10 @@
 //!   a request that says `Cache-Control: no-store` or `no-cache`; an answer that is not a 200,
 //!   says `Cache-Control: no-store`, sets a cookie, says `Vary: *`, or whose body is over
 //!   [`BODY_MAX`]. `Cache-Control: private` answers are kept, because everything is kept per
-//!   token: an answer is only ever given back under the token it was fetched with.
+//!   token: an answer is only ever given back under the token it was fetched with. A 304 to the
+//!   cache's own request that says `no-store`, sets a cookie, changes the `Vary`, or has another
+//!   ETag than the one sent still gives its caller the kept 200, but drops it; and a 304 that
+//!   arrives after another request kept a newer 200 does not put the older one back.
 //! - **The token.** Answers are kept by a keyed hash of the token Forward sends under (not the
 //!   caller's, which Forward drops). The token itself is never kept here.
 //! - **Bounds.** At most [`ENTRIES`] REST answers and as many GraphQL answers, each table at
@@ -51,7 +54,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, ETAG, HOST, IF_MATCH,
+    ACCEPT, ACCEPT_ENCODING, AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, ETAG, HOST, IF_MATCH,
     IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED, RANGE, SET_COOKIE,
     VARY,
 };
@@ -257,6 +260,50 @@ fn merged(kept: &HeaderMap, fresh: &HeaderMap) -> HeaderMap {
     h
 }
 
+/// A GraphQL answer's headers less those true only of the moment it was sent, so a replay does
+/// not carry them stale: `Date` (the hub's server sets its own), GitHub's `x-ratelimit-*` numbers
+/// and its request id.
+fn unstamped(mut h: HeaderMap) -> HeaderMap {
+    let stale: Vec<HeaderName> = h
+        .keys()
+        .filter(|n| matches!(n.as_str(), "date" | "x-github-request-id") || n.as_str().starts_with("x-ratelimit-"))
+        .cloned()
+        .collect();
+    for n in stale {
+        h.remove(n);
+    }
+    h
+}
+
+/// An ETag without its weak mark, for a weak comparison.
+fn opaque(etag: &HeaderValue) -> &[u8] {
+    let b = etag.as_bytes();
+    b.strip_prefix(b"W/").unwrap_or(b)
+}
+
+/// Whether the kept answer may stay kept after the 304 `fresh` to the cache's own conditional
+/// request: the 304 does not say `no-store`, sets no cookie, varies on what the kept answer did
+/// (when it says), and has the ETag that was sent (when it has one; weakly compared). Otherwise
+/// the validator and the body could part.
+fn revalidates(held: &Kept, fresh: &HeaderMap) -> bool {
+    if says(fresh, "no-store") || fresh.contains_key(SET_COOKIE) {
+        return false;
+    }
+    if fresh.contains_key(VARY) {
+        let Some(names) = vary_names(fresh) else {
+            return false;
+        };
+        let same = names.len() == held.vary.len() && names.iter().all(|n| held.vary.iter().any(|(k, _)| k == n));
+        if !same {
+            return false;
+        }
+    }
+    match (&held.validator, fresh.get(ETAG)) {
+        (Some((sent_as, sent)), Some(etag)) if *sent_as == IF_NONE_MATCH => opaque(sent) == opaque(etag),
+        _ => true,
+    }
+}
+
 /// A 200 the hub gives from the cache: these headers, this body, and [`CACHE_HEADER`].
 fn replay(body: Bytes, headers: HeaderMap, mark: &'static str) -> Response<Body> {
     let mut r = Response::new(full(body));
@@ -331,6 +378,11 @@ impl<K: Hash + Eq + Clone, V: Clone> Lru<K, V> {
         let slot = self.map.get_mut(k)?;
         slot.1 = tick;
         Some(slot.0.clone())
+    }
+
+    /// The value under `k`, without making it recently used.
+    fn peek(&self, k: &K) -> Option<&V> {
+        self.map.get(k).map(|slot| &slot.0)
     }
 
     fn remove(&mut self, k: &K) {
@@ -447,6 +499,17 @@ impl CacheStore {
         self.lock().rest.remove(key);
     }
 
+    /// Keep a REST answer a 304 revalidated, unless what is kept under `key` now is newer than
+    /// the answer it revalidated, fetched at `held_at` (another request's 200 got there first).
+    fn put_revalidated(&self, key: Key, kept: Kept, held_at: Instant) {
+        let size = kept.size(&key);
+        let mut t = self.lock();
+        if t.rest.peek(&key).is_some_and(|now| now.at > held_at) {
+            return;
+        }
+        t.rest.put(key, Arc::new(kept), size);
+    }
+
     /// A write may have gone through, or be going: every kept GraphQL answer may be stale. Drops
     /// them all and moves the generation on, so an answer to a query sent before now is not kept.
     fn wrote(&self) {
@@ -515,14 +578,20 @@ impl CacheStore {
         if let Some(held) = held {
             if res.status() == StatusCode::NOT_MODIFIED {
                 let headers = merged(&held.headers, res.headers());
-                let fresh = Kept {
-                    validator: validator(&headers).or_else(|| held.validator.clone()),
-                    headers: headers.clone(),
-                    body: held.body.clone(),
-                    vary: held.vary.clone(),
-                    at: Instant::now(),
-                };
-                self.put(false, key, fresh);
+                if revalidates(&held, res.headers()) {
+                    let fresh = Kept {
+                        validator: held.validator.clone(),
+                        headers: headers.clone(),
+                        body: held.body.clone(),
+                        vary: held.vary.clone(),
+                        at: Instant::now(),
+                    };
+                    self.put_revalidated(key, fresh, held.at);
+                } else {
+                    // the caller still gets the kept 200 (GitHub said it has not changed), but it
+                    // is kept no longer
+                    self.forget(&key);
+                }
                 self.lock().revalidated += 1;
                 return replay(held.body.clone(), headers, REVALIDATED);
             }
@@ -584,7 +653,7 @@ impl CacheStore {
                 .is_ok_and(|v| v.get("data").is_some_and(|d| !d.is_null()) && v.get("errors").is_none());
             if clean {
                 let kept = Kept {
-                    headers,
+                    headers: unstamped(headers),
                     body,
                     vary,
                     validator: None,
@@ -925,7 +994,9 @@ where
                             refused: None,
                             cache: Some(TTL_HIT.to_string()),
                         });
-                        return Ok(replay(kept.body.clone(), kept.headers.clone(), TTL_HIT));
+                        let mut res = replay(kept.body.clone(), kept.headers.clone(), TTL_HIT);
+                        res.headers_mut().insert(AGE, HeaderValue::from(kept.at.elapsed().as_secs()));
+                        return Ok(res);
                     }
                     let asked = req.headers().clone();
                     // read before it is sent: a write that starts or ends after this keeps the
@@ -1203,6 +1274,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_304_that_must_not_be_kept_still_answers_but_drops_what_was_kept() {
+        for (why, headers) in [
+            ("no-store", vec![("etag", "\"v1\""), ("cache-control", "no-store")]),
+            ("a cookie", vec![("etag", "\"v1\""), ("set-cookie", "s=1")]),
+            ("another etag", vec![("etag", "\"v9\"")]),
+            ("another vary", vec![("etag", "\"v1\""), ("vary", "X-Team")]),
+        ] {
+            let up = Fake::new(move |_, h, n| {
+                if h.contains_key(IF_NONE_MATCH) {
+                    answer(StatusCode::NOT_MODIFIED, &headers, String::new(), n)
+                } else {
+                    answer(StatusCode::OK, &[("etag", "\"v1\"")], format!("answer {n}"), n)
+                }
+            });
+            let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+            send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+            let (status, h, body) = send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+            assert_eq!(up.if_none_match(1).as_deref(), Some("\"v1\""), "{why}");
+            assert_eq!((status, body.as_str()), (StatusCode::OK, "answer 1"), "{why}");
+            assert_eq!(h[CACHE_HEADER], REVALIDATED, "{why}");
+            send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+            assert_eq!(up.if_none_match(2), None, "{why}: nothing kept to revalidate");
+        }
+
+        // a weak ETag that matches is the same, and a 304 without one keeps the kept one
+        for headers in [vec![("etag", "W/\"v1\"")], vec![]] {
+            let up = Fake::new(move |_, h, n| {
+                if h.contains_key(IF_NONE_MATCH) {
+                    answer(StatusCode::NOT_MODIFIED, &headers, String::new(), n)
+                } else {
+                    answer(StatusCode::OK, &[("etag", "\"v1\"")], format!("answer {n}"), n)
+                }
+            });
+            let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+            for _ in 0..3 {
+                send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+            }
+            assert_eq!(up.if_none_match(2).as_deref(), Some("\"v1\""));
+        }
+    }
+
+    #[test]
+    fn a_late_304_does_not_overwrite_a_newer_answer() {
+        let s = Arc::new(CacheStore::new(CacheOptions::default()));
+        let key = Key {
+            token: 1,
+            target: "/user".into(),
+            headers: vec![],
+            document: None,
+        };
+        let t0 = Instant::now();
+        let kept = |body: &'static str, etag: &'static str, at: Instant| Kept {
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(body.as_bytes()),
+            vary: vec![],
+            validator: Some((IF_NONE_MATCH, HeaderValue::from_static(etag))),
+            at,
+        };
+        let none = HeaderMap::new();
+        s.put(false, key.clone(), kept("v1", "\"v1\"", t0));
+        // request A revalidates v1 ...
+        let held = s.lookup(false, &key, &none, t0).unwrap();
+        // ... while request B's 200 keeps v2
+        s.put(false, key.clone(), kept("v2", "\"v2\"", t0 + Duration::from_secs(1)));
+        // then A's 304 arrives: A's caller gets v1, and v2 stays kept
+        let mut late = Response::new(full(Bytes::new()));
+        *late.status_mut() = StatusCode::NOT_MODIFIED;
+        late.headers_mut().insert(ETAG, HeaderValue::from_static("\"v1\""));
+        let res = s.answered_rest(key.clone(), Some(held), &none, late);
+        assert_eq!(res.headers()[CACHE_HEADER], REVALIDATED);
+        assert_eq!(&s.lookup(false, &key, &none, t0).unwrap().body[..], b"v2");
+    }
+
+    #[tokio::test]
     async fn the_size_caps_hold() {
         let o = CacheOptions {
             entries: 2,
@@ -1272,7 +1417,8 @@ mod tests {
                 let headers = [("content-type", "application/json"), ("content-encoding", "gzip")];
                 return answer(StatusCode::OK, &headers, format!("\u{1f}gzip {body}"), n);
             }
-            answer(StatusCode::OK, &[("content-type", "application/json")], body, n)
+            let headers = [("content-type", "application/json"), ("date", "Thu, 10 Dec 2026 12:00:00 GMT")];
+            answer(StatusCode::OK, &headers, body, n)
         })
     }
 
@@ -1287,6 +1433,10 @@ mod tests {
         assert_eq!(up.sent(), 1);
         assert_eq!((status, again.as_str()), (StatusCode::OK, first.as_str()));
         assert_eq!(h[CACHE_HEADER], TTL_HIT);
+        // with nothing true only of the moment GitHub answered, and how old it is
+        assert!(h.get("x-ratelimit-remaining").is_none() && h.get("date").is_none(), "{h:?}");
+        assert_eq!(h[AGE], "0");
+        assert_eq!(h["content-type"], "application/json");
         // other variables are another query
         let other = r#"{"query":"query Viewer { viewer { login } }","variables":{"a":2}}"#;
         send(&mut svc, Method::POST, "/graphql", &[], other, BG).await;
