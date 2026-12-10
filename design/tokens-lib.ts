@@ -210,6 +210,13 @@ function sizeFloor(name: string, v: number): number {
   return v / 2;
 }
 
+/** A slider from about lo to about hi that lands on v exactly: Storybook's range snaps to min + k·step,
+ * so both ends move inward to the nearest whole step from v (never past lo or hi). */
+function onSteps(lo: number, v: number, hi: number, step: number): { min: number; max: number; step: number } {
+  const r = (x: number) => Math.round(x * 1e6) / 1e6;
+  return { min: r(v - step * Math.floor((v - lo) / step + 1e-9)), max: r(v + step * Math.floor((hi - v) / step + 1e-9)), step };
+}
+
 /** The knobs a story offers, all from tokens.json: the live numbers that declare a range (tempo,
  * sprinkle opacity), every tilt and turn from none to twice its value, every size from half to
  * twice (tap targets and text floored, see sizeFloor; the breakpoint excepted: @media cannot read a custom property), and every chip colour as
@@ -222,14 +229,14 @@ export function tokenControls(t: Tokens): TokenControl[] {
   }
   for (const [name, tok] of tokenEntries(t.angle)) {
     const v = parseFloat(tok.$value);
-    out.push({ name, category: "motion", description: tok.$description ?? "", value: v, unit: "deg", range: { min: 0, max: v * 2, step: v >= 20 ? 1 : 0.1 } });
+    out.push({ name, category: "motion", description: tok.$description ?? "", value: v, unit: "deg", range: onSteps(0, v, v * 2, v >= 20 ? 1 : 0.1) });
   }
   for (const [name, tok] of tokenEntries(t.dimension)) {
     if (name === "bp-wide") continue;
     const m = tok.$value.match(/^(-?[\d.]+)([a-z%]*)$/);
     if (!m) continue;
     const v = parseFloat(m[1]);
-    out.push({ name, category: "size", description: tok.$description ?? "", value: v, unit: m[2], range: { min: sizeFloor(name, v), max: v * 2, step: m[2] === "px" ? 0.5 : 0.05 } });
+    out.push({ name, category: "size", description: tok.$description ?? "", value: v, unit: m[2], range: onSteps(sizeFloor(name, v), v, v * 2, m[2] === "px" ? 0.5 : 0.05) });
   }
   const chips = chipBackgrounds(t);
   const palette = [...new Set(chips.map((n) => t.color.layer[n].$value))];

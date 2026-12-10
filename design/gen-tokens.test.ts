@@ -95,6 +95,9 @@ test("every Storybook control starts at its token's value, inside its range", ()
       expect(typeof c.value).toBe("number");
       expect(c.range.min).toBeLessThanOrEqual(c.value as number);
       expect(c.range.max).toBeGreaterThanOrEqual(c.value as number);
+      // the slider lands on the token itself, so moving it away and back restores the exact value
+      const k = ((c.value as number) - c.range.min) / c.range.step;
+      expect(Math.abs(k - Math.round(k))).toBeLessThan(1e-6);
     } else {
       expect(c.options).toContain(c.value as string);
     }
