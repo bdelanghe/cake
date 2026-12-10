@@ -194,9 +194,9 @@ fn verb_html(step: &Step) -> String {
 
 /// How many steps one screen of `/how` holds: three, each drawn big with its sentence.
 const STEPS_A_SCREEN: usize = 3;
-/// How many cake makers one screen of their credits holds: six small portraits, the shop's
-/// budget of things a screen.
-const MAKERS_A_SCREEN: usize = 6;
+/// How many cake makers one screen of their credits holds: four small portraits, since a credit
+/// carries its licence in full and six of them do not fit a phone's window.
+const MAKERS_A_SCREEN: usize = 4;
 
 /// How many screens of `/how` hold the steps; the cake makers come after them.
 pub fn how_step_screens() -> usize {
@@ -210,28 +210,28 @@ pub fn how_screens() -> usize {
 
 /// Screen `n` (from 1) of `/how`, or `None` past the last. First the steps in order, three a
 /// screen, each acted out by the next member of the whole cast, with its number, its one sentence
-/// and the cake verb that does it; then who every cake maker is and whose they are, six a screen,
+/// and the cake verb that does it; then who every cake maker is and whose they are, four a screen,
 /// each drawn.
 pub fn how_html(n: usize) -> Option<String> {
     let h = how_data();
     let all = cast();
-    let first = n.checked_sub(1)? * STEPS_A_SCREEN;
+    let first = n.checked_sub(1)?.saturating_mul(STEPS_A_SCREEN);
     if n <= how_step_screens() {
         let mut b = format!("<ol class=\"how-steps\" start=\"{}\">", first + 1);
         for (i, s) in h.step.iter().enumerate().skip(first).take(STEPS_A_SCREEN) {
             let m = &all[i % all.len()];
             b += &format!(
-                "<li>{}<div class=\"how-words\"><h2><span class=\"how-n\">{}</span> {}</h2><p>{}</p><p class=\"how-verb\">{}</p></div></li>",
-                figure(m, &callout(m, s, &h.cake)),
+                "<li><div class=\"how-words\"><h2><span class=\"how-n\">{}</span> {}</h2><p>{}</p><p class=\"how-verb\">{}</p></div>{}</li>",
                 i + 1,
                 esc(&s.name),
                 esc(&s.says),
-                verb_html(s)
+                verb_html(s),
+                figure(m, &callout(m, s, &h.cake))
             );
         }
         return Some(b + "</ol>");
     }
-    let first = (n - how_step_screens() - 1) * MAKERS_A_SCREEN;
+    let first = (n - how_step_screens() - 1).saturating_mul(MAKERS_A_SCREEN);
     if first >= all.len() {
         return None;
     }
@@ -716,12 +716,12 @@ mod tests {
         }
         // three a screen: the six steps on two, then the cake makers, and nothing past the last
         assert_eq!(how_step_screens(), 2);
-        assert_eq!(how_screens(), 2 + cast().len().div_ceil(6));
+        assert_eq!(how_screens(), 2 + cast().len().div_ceil(4));
         assert!(how_html(0).is_none() && how_html(how_screens() + 1).is_none());
         let screens: Vec<String> = (1..=how_screens()).map(|n| how_html(n).unwrap()).collect();
         let h = screens.concat();
         for s in &screens[..2] {
-            assert_eq!(s.matches("<li><figure class=\"cake-maker\"").count(), 3, "{s}");
+            assert_eq!(s.matches("</div><figure class=\"cake-maker\"").count(), 3, "{s}");
         }
         // the list keeps counting on its second screen
         assert!(screens[1].starts_with("<ol class=\"how-steps\" start=\"4\">"), "{}", screens[1]);
@@ -733,7 +733,7 @@ mod tests {
         assert!(h.contains("<p class=\"how-verb\">No cake verb does this yet: the batter bake is not built.</p>"));
         assert!(h.contains("<code>cake plate</code> (also <code>cake pin</code>)"));
         assert!(h.contains("<p class=\"how-verb\"><code>cake ice</code></p>"));
-        assert_eq!(h.matches("<ul class=\"credits\">").count(), cast().len().div_ceil(6));
+        assert_eq!(h.matches("<ul class=\"credits\">").count(), cast().len().div_ceil(4));
         assert!(h.contains("Ferris, for Rust: Ferris is CC0"));
         // every drawing is hidden from a screen reader, and every cake maker is told in words
         assert_eq!(h.matches("<svg ").count(), h.matches("aria-hidden=\"true\"").count(), "{h}");

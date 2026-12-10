@@ -402,7 +402,7 @@ fn every_route_keeps_the_same_rules() {
         "/t/0/pins?page=3",
         "/t/1",
         "/how?page=2",
-        "/how?page=5",
+        "/how?page=6",
     ] {
         assert!(seen.iter().any(|(q, _, _)| q == p), "{p} was not reached: {seen:?}");
     }
@@ -411,7 +411,7 @@ fn every_route_keeps_the_same_rules() {
 #[test]
 fn a_screen_past_the_end_of_a_rotary_is_not_found() {
     let s = start_full();
-    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/t/0?page=4", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q", "/how?page=6", "/how?page=0"] {
+    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/t/0?page=4", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q", "/how?page=7", "/how?page=0"] {
         assert_eq!(request(&s, "GET", p).0, 404, "{p}");
     }
 }
