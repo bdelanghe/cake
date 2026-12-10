@@ -178,7 +178,7 @@ div.feature .day-short{text-decoration:none}
 @keyframes bob{50%{translate:0 -2%;rotate:var(--tilt-s)}}
 @keyframes wiggle{25%{rotate:calc(var(--tilt-xl)*-1)}75%{rotate:var(--tilt-xl)}}
 @keyframes twinkle{50%{scale:.55;opacity:.6}}
-@keyframes fall{0%{translate:0 -10svh;rotate:0turn;opacity:1}85%{opacity:1}100%{translate:0 105svh;rotate:2turn;opacity:0}}
+@keyframes fall{0%{translate:0 -10svh;rotate:0deg;opacity:1}85%{opacity:1}100%{translate:0 105svh;rotate:var(--confetti-spin);opacity:0}}
 @keyframes pull{0%{opacity:1;translate:0 0}50%{opacity:1;translate:var(--dx) var(--dy)}100%{opacity:0;translate:calc(var(--dx)*1.7) calc(var(--dy)*1.7)}}
 @keyframes land{0%{opacity:0;translate:-26px -30px;rotate:calc(var(--tilt-xxl)*-1)}100%{opacity:1;translate:0 0;rotate:0deg}}
 @keyframes squash{40%{scale:1.12 .75}}
