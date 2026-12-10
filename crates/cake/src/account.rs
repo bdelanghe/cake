@@ -1,24 +1,29 @@
-//! Which GitHub account cake acts as for a repository, as a targets file declares it (the `[[wip]]`
-//! format `cake watch`, `cake where` and `cake serve ui` read), never taken from the caller's shell:
+//! Which GitHub account a targets file declares for a repository: a `gh_user` on the `[[wip]]`
+//! entry that names it (the format `cake watch`, `cake where` and `cake serve ui` read):
 //!
 //! ```toml
-//! [[bakehouse]]
-//! owner = "acme"
-//! gh_user = "dana"         # every acme/* repository acts as dana
-//!
 //! [[wip]]
 //! repo = "acme/lamp"
-//! gh_user = "lamp-bot"     # this one repository acts as lamp-bot
+//! clone = "/srv/acme/lamp"
+//! branch = "wip/dana"
+//! dir = "/srv/acme/lamp-cake"
+//! gh_user = "lamp-bot"     # the account declared for acme/lamp
 //! ```
 //!
-//! A `[[wip]]` that names the repository decides, else its owner's `[[bakehouse]]`; the first file
-//! that declares an account for the repository wins. GitHub names repositories and accounts
-//! without regard to case, and so does this lookup: `Acme/Lamp` is `acme/lamp`.
+//! DECLARED ONLY, NOT YET USED TO ACT: `cake where` shows it, and no push or GitHub call of cake's
+//! is made as it yet. Every one of them still runs as gh's own login and the shell's git
+//! credentials.
+//!
+//! `[[bakehouse]] gh_user` is not read here: it names the login whose token READS that owner's shop
+//! (bakehouses.rs), and the wip branch and PR author stay the active login's, so it is no account
+//! to act as.
+//!
+//! The first file that declares an account for the repository wins. GitHub names repositories and
+//! accounts without regard to case, and so does this lookup: `Acme/Lamp` is `acme/lamp`.
 //!
 //! A declaration that cannot be used is an error, never a quiet fall back to whatever account the
 //! shell has: a `gh_user` that is empty or not a GitHub login, one on a `[[wip]]` whose `repo` is
-//! not `owner/name` or on a `[[bakehouse]]` whose `owner` is not a GitHub owner, and two different
-//! accounts declared in one file for the same repository (or owner).
+//! not `owner/name`, and two different accounts declared in one file for the same repository.
 //!
 //! This reads declarations only: no token is read, asked for or held here.
 
@@ -27,12 +32,12 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-/// The account a targets file declares for a repository (or its owner).
+/// The account a targets file declares for a repository.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Declared {
-    /// the GitHub login cake acts as, as the file spells it
+    /// the GitHub login declared for the repository, as the file spells it (not yet used to act)
     pub account: String,
-    /// what declared it, e.g. `[[bakehouse]] owner = "acme" in /x/targets.toml`
+    /// what declared it, e.g. `[[wip]] repo = "acme/lamp" in /x/targets.toml`
     pub by: String,
 }
 
@@ -40,8 +45,6 @@ pub struct Declared {
 struct File {
     #[serde(rename = "wip", default)]
     wips: Vec<Row>,
-    #[serde(rename = "bakehouse", default)]
-    bakehouses: Vec<Row>,
 }
 
 #[derive(Deserialize)]
@@ -49,12 +52,10 @@ struct Row {
     #[serde(default)]
     repo: Option<String>,
     #[serde(default)]
-    owner: Option<String>,
-    #[serde(default)]
     gh_user: Option<String>,
 }
 
-/// A GitHub login (or owner): 1 to 39 letters, digits and `-`, not starting or ending with `-`.
+/// A GitHub login: 1 to 39 letters, digits and `-`, not starting or ending with `-`.
 fn login_ok(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 39
@@ -63,74 +64,50 @@ fn login_ok(s: &str) -> bool {
         && !s.ends_with('-')
 }
 
-/// The account declared for `target` (`owner/name`) by the first of `files` that declares one: a
-/// `[[wip]]` naming the repository, else its owner's `[[bakehouse]]`. A file that cannot be read or
-/// parsed, or that holds a declaration that cannot be used (the module says which), is an error.
+/// The account declared for `target` (`owner/name`) by the first of `files` whose `[[wip]]` naming
+/// the repository has a `gh_user`. A file that cannot be read or parsed, or that holds a
+/// declaration that cannot be used (the module says which), is an error.
 pub fn declared(target: &str, files: &[PathBuf]) -> Result<Option<Declared>> {
-    let owner = target.split('/').next().unwrap_or("");
     for f in files {
         let text = std::fs::read_to_string(f)
             .map_err(|e| anyhow::anyhow!("targets file {}: {e}", f.display()))?;
         let t: File = toml::from_str(&text)
             .map_err(|e| anyhow::anyhow!("targets file {}: {e}", f.display()))?;
-        let mut by_repo: Option<Declared> = None;
-        let mut by_owner: Option<Declared> = None;
-        for (table, key, rows) in [
-            ("wip", "repo", &t.wips),
-            ("bakehouse", "owner", &t.bakehouses),
-        ] {
-            for r in rows {
-                let Some(account) = r.gh_user.as_deref() else {
-                    continue;
-                };
-                let named = if key == "repo" { &r.repo } else { &r.owner };
-                let named = named.as_deref().unwrap_or("");
-                let by = format!("[[{table}]] {key} = \"{named}\" in {}", f.display());
-                if !login_ok(account) {
-                    bail!(
-                        "{by}: gh_user = \"{account}\" is not a GitHub login; cake acts as no account it cannot name"
-                    );
-                }
-                let usable = if key == "repo" {
-                    cake_sign::repo_name(named).is_ok()
-                } else {
-                    login_ok(named)
-                };
-                if !usable {
-                    bail!(
-                        "{by}: gh_user = \"{account}\" is declared for `{named}`, which names no GitHub {}; cake acts as no account it cannot match",
-                        if key == "repo" { "repository (owner/name)" } else { "owner" }
-                    );
-                }
-                let hit = if key == "repo" {
-                    named.eq_ignore_ascii_case(target)
-                } else {
-                    named.eq_ignore_ascii_case(owner)
-                };
-                if !hit {
-                    continue;
-                }
-                let prior = if key == "repo" {
-                    &mut by_repo
-                } else {
-                    &mut by_owner
-                };
-                match prior.as_ref().map(|d| (d.account.clone(), d.by.clone())) {
-                    Some((a, first)) if !a.eq_ignore_ascii_case(account) => bail!(
-                        "{target}: two accounts are declared, {a} ({first}) and {account} ({by}); cake acts as neither"
-                    ),
-                    Some(_) => {}
-                    None => {
-                        *prior = Some(Declared {
-                            account: account.to_string(),
-                            by,
-                        })
-                    }
+        let mut found: Option<Declared> = None;
+        for r in &t.wips {
+            let Some(account) = r.gh_user.as_deref() else {
+                continue;
+            };
+            let named = r.repo.as_deref().unwrap_or("");
+            let by = format!("[[wip]] repo = \"{named}\" in {}", f.display());
+            if !login_ok(account) {
+                bail!(
+                    "{by}: gh_user = \"{account}\" is not a GitHub login; cake declares no account it cannot name"
+                );
+            }
+            if cake_sign::repo_name(named).is_err() {
+                bail!(
+                    "{by}: gh_user = \"{account}\" is declared for `{named}`, which names no GitHub repository (owner/name); cake declares no account it cannot match"
+                );
+            }
+            if !named.eq_ignore_ascii_case(target) {
+                continue;
+            }
+            match found.as_ref().map(|d| (d.account.clone(), d.by.clone())) {
+                Some((a, first)) if !a.eq_ignore_ascii_case(account) => bail!(
+                    "{target}: two accounts are declared, {a} ({first}) and {account} ({by}); cake declares neither"
+                ),
+                Some(_) => {}
+                None => {
+                    found = Some(Declared {
+                        account: account.to_string(),
+                        by,
+                    })
                 }
             }
         }
-        if let Some(d) = by_repo.or(by_owner) {
-            return Ok(Some(d));
+        if found.is_some() {
+            return Ok(found);
         }
     }
     Ok(None)
@@ -148,15 +125,25 @@ mod tests {
     }
 
     #[test]
-    fn the_repositorys_own_beats_its_owners_whatever_the_case() {
+    fn the_repositorys_own_wip_declares_it_whatever_the_case() {
+        let (_d, f) = file("[[wip]]\nrepo = 'ACME/Lamp'\ngh_user = 'lamp-bot'\n");
+        let d = declared("acme/lamp", &f).unwrap().unwrap();
+        assert_eq!(d.account, "lamp-bot");
+        assert!(d.by.starts_with("[[wip]] repo = \"ACME/Lamp\" in "), "{}", d.by);
+        assert_eq!(declared("acme/widget", &f).unwrap(), None);
+    }
+
+    /// `[[bakehouse]] gh_user` names the login whose token reads the owner's shop, never an account
+    /// to act as: it declares nothing here, for any repository of the owner.
+    #[test]
+    fn a_bakehouse_gh_user_declares_no_account() {
+        let (_d, f) = file("[[bakehouse]]\nowner = 'acme'\ngh_user = 'acme-reader'\n");
+        assert_eq!(declared("acme/lamp", &f).unwrap(), None);
         let (_d, f) = file(
-            "[[bakehouse]]\nowner = 'Acme'\ngh_user = 'dana'\n\n[[wip]]\nrepo = 'ACME/Lamp'\ngh_user = 'lamp-bot'\n",
+            "[[bakehouse]]\nowner = 'acme'\ngh_user = 'acme-reader'\n\n[[wip]]\nrepo = 'acme/lamp'\ngh_user = 'lamp-bot'\n",
         );
         assert_eq!(declared("acme/lamp", &f).unwrap().unwrap().account, "lamp-bot");
-        let d = declared("acme/widget", &f).unwrap().unwrap();
-        assert_eq!(d.account, "dana");
-        assert!(d.by.starts_with("[[bakehouse]] owner = \"Acme\" in "), "{}", d.by);
-        assert_eq!(declared("other/widget", &f).unwrap(), None);
+        assert_eq!(declared("acme/widget", &f).unwrap(), None);
     }
 
     #[test]
@@ -166,13 +153,8 @@ mod tests {
             ("[[wip]]\nrepo = 'acme/lamp'\ngh_user = 'dana bot'\n", "not a GitHub login"),
             ("[[wip]]\nrepo = 'acme'\ngh_user = 'dana'\n", "names no GitHub repository"),
             ("[[wip]]\ngh_user = 'dana'\n", "names no GitHub repository"),
-            ("[[bakehouse]]\nowner = 'acme/x'\ngh_user = 'dana'\n", "names no GitHub owner"),
             (
                 "[[wip]]\nrepo = 'acme/lamp'\ngh_user = 'dana'\n[[wip]]\nrepo = 'Acme/Lamp'\ngh_user = 'erin'\n",
-                "two accounts are declared",
-            ),
-            (
-                "[[bakehouse]]\nowner = 'acme'\ngh_user = 'dana'\n[[bakehouse]]\nowner = 'ACME'\ngh_user = 'erin'\n",
                 "two accounts are declared",
             ),
         ] {

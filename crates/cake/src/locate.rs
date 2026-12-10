@@ -40,8 +40,8 @@ pub struct Report {
     /// the targets files that were read
     pub targets: Vec<String>,
     pub served: Vec<Served>,
-    /// the GitHub account a targets file declares for the repository (account.rs); `None`: none
-    /// is declared, and gh's own login decides
+    /// the GitHub account a targets file declares for the repository (account.rs), not yet used
+    /// to act: gh's own login decides either way; `None`: none is declared
     pub github: Option<crate::account::Declared>,
     /// the plan file, absolute
     pub plan: Option<String>,
@@ -321,8 +321,11 @@ impl Report {
             );
         }
         s += &match &self.github {
-            Some(g) => format!("github account: {} (declared by {})\n", g.account, g.by),
-            None => "github account: not declared (gh's own login decides; declare gh_user in a targets file)\n".to_string(),
+            Some(g) => format!(
+                "github account: {} declared (by {}), not yet used to act: pushes and GitHub calls still run as gh's own login\n",
+                g.account, g.by
+            ),
+            None => "github account: not declared (gh's own login decides; declare gh_user on the repository's [[wip]] in a targets file)\n".to_string(),
         };
         s += &format!("plan: {}\n", self.plan.as_deref().unwrap_or("none"));
         s += &match (&self.wip, &self.base, self.on_base) {
