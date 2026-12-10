@@ -14,27 +14,24 @@ css=crates/cake/src/ui.css
 drawn=("$css" crates/cake/src/ui/art.rs)
 allow=design/literals-allowed.txt
 fail=0
-for f in "${drawn[@]}" "$allow" design/colour-scan.pl; do
+for f in "${drawn[@]}" "$allow" design/colour-scan.pl design/strip-comments.pl; do
   # a moved or renamed file must fail the gate, never pass it by scanning nothing
   [ -f "$f" ] || { echo "::error::$f is missing: update design/check-literals.sh"; exit 1; }
 done
 
-# a file's text with /* */ and // comments blanked, line numbers kept, each line as "file:line:text"
-code() {
-  perl -0777 -ne '
-    s{/\*.*?\*/}{ (my $c = $&) =~ tr/\n//cd; $c }gse;
-    s{(^|[ \t])//[^\n]*}{$1}gm;
-    my $n = 0; print map { $n++; "$ARGV:$n:$_\n" } split /\n/, $_, -1;
-  ' "$1"
-}
+# a file's text with its comments blanked and its strings kept (a "/*" or "//" inside a string is text),
+# line numbers kept, each line as "file:line:text"; see design/strip-comments.pl
+code() { perl design/strip-comments.pl "$1"; }
 
 # Colours: only where a colour can be. In ui.css, the declaration values (selectors such as #id or
 # .a:hover are blanked, and so are quoted strings); in art.rs, the string literals (the SVG it draws;
 # Rust names such as fn color() are not scanned). Then var(--token) names and url(#id) references are
 # blanked, so neither --m-teal nor url(#fade) reads as a colour. Line numbers are kept throughout.
 colour_scan() { code "$1" | perl design/colour-scan.pl "$2"; }  # <file> <css|rs>; see design/colour-scan.pl
-colours=$(colour_scan "$css" css; colour_scan crates/cake/src/ui/art.rs rs)
-colours=$(grep . <<<"$colours" || true)
+# one assignment each: inside one $( ) only the last command's status counts, so a crash could pass
+css_colours=$(colour_scan "$css" css)
+rs_colours=$(colour_scan crates/cake/src/ui/art.rs rs)
+colours=$(printf '%s\n%s\n' "$css_colours" "$rs_colours" | { grep . || true; })
 if [ -n "$colours" ]; then
   printf '%s\n' "$colours"
   echo "::error::colour literals above: use a token (var(--name)) from design/tokens.json"

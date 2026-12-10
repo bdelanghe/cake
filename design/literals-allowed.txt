@@ -8,13 +8,19 @@
 90deg 1 the awning stripes run across: a direction, not a size
 
 # media queries cannot read custom properties; tests/parts.rs holds these to the bp-wide token
-900px 1 the wide breakpoint, equal to the bp-wide token
+900px 2 the wide breakpoint, equal to the bp-wide token (the shop, and how it works)
 899px 1 one under the wide breakpoint
 
 # relative to the text around them, so they scale with the type tokens
 1.2em 1 the cake mark is as tall as the line it sits in
 -.2em 1 the cake mark sits on the text baseline
 .02em 1 the loud line's letter spacing
+1.7em 2 a how-it-works step number's round badge, as wide and tall as its line
+.1em 1 the step number badge sits a hair above the baseline
+
+# how it works: the steps lean alternately, a playful hand-placed tilt (candidates for motion tokens)
+.6deg 1 every third step leans right
+-.6deg 1 every third step leans left
 
 # page proportions: shares of the screen, not sizes (still fixed, candidates for layout tokens)
 84rem 1 the widest the shop gets on a big screen
