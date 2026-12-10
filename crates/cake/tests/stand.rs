@@ -1815,3 +1815,112 @@ fn an_applied_stand_asks_for_a_fresh_shop_snapshot_and_a_dry_run_does_not() {
     // only owners with a snapshot are asked for
     assert_eq!(std::fs::read_dir(&ui).unwrap().count(), 2);
 }
+
+/// A pull request's branch `pr/x` (not wip/*) off main, with `*.qual merge=union`: the branch and
+/// main each add a record to r.qual, so GitHub calls the pull request conflicting. `work` has
+/// pr/x checked out.
+fn pr_world() -> (W, String) {
+    let w = world();
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, ".gitattributes", "*.qual merge=union\n", "union for qual");
+    commit(&w.seed, "r.qual", "1\n", "qual");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    git(&w.seed, &["checkout", "-q", "-b", "pr/x"]);
+    commit(&w.seed, "r.qual", "1\nx\n", "pr: record x");
+    commit(&w.seed, "e.txt", "e\n", "pr: e");
+    git(&w.seed, &["push", "-q", "origin", "pr/x"]);
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "r.qual", "1\nm\n", "main: record m");
+    commit(&w.seed, "d.txt", "d\n", "main: d");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+    git(&w.work, &["checkout", "-q", "-b", "pr/x", "origin/pr/x"]);
+    let tip = git(&w.work, &["rev-parse", "pr/x"]);
+    (w, tip)
+}
+
+/// Not a wip, so it is stood by a merge: the dry run names GitHub's conflict and the union
+/// resolution and moves nothing; --apply puts one merge commit on the old tip (kept as it is, so
+/// its signatures would be too), with main's records then the branch's, and GitHub's merge of the
+/// result and main is clean.
+#[test]
+fn a_pull_request_branch_is_stood_by_a_merge_that_keeps_its_commits() {
+    let (w, tip) = pr_world();
+    let before = w.refs();
+    let (ok, j) = json(&w.work, &[]);
+    assert!(ok, "{j}");
+    assert_eq!(j["state"], "merge", "{j}");
+    assert_eq!(j["branch"], "pr/x", "{j}");
+    assert_eq!(j["kept"], 2, "{j}");
+    assert_eq!(j["github_conflicts"], serde_json::json!(["r.qual"]), "{j}");
+    assert_eq!(j["resolved"], serde_json::json!(["r.qual"]), "{j}");
+    assert_eq!(j["applied"], false, "{j}");
+    assert_eq!(w.refs(), before, "a dry run moves nothing");
+    let planned = j["commit"].as_str().unwrap().to_string();
+    let (ok, j) = json(&w.work, &["--apply"]);
+    assert!(ok, "{j}");
+    assert_eq!(j["applied"], true, "{j}");
+    let now = git(&w.work, &["rev-parse", "pr/x"]);
+    assert_eq!(now, j["commit"].as_str().unwrap());
+    // the same inputs and the same --now make the same commit
+    assert_eq!(now, planned);
+    assert_eq!(git(&w.work, &["rev-parse", "pr/x^1"]), tip, "the old tip is kept as it is");
+    assert_eq!(
+        git(&w.work, &["rev-parse", "pr/x^2"]),
+        git(&w.work, &["rev-parse", "origin/main"])
+    );
+    assert_eq!(git(&w.work, &["show", "pr/x:r.qual"]), "1\nm\nx");
+    // the checked-out branch fast-forwarded: its files follow
+    assert_eq!(std::fs::read_to_string(w.work.join("d.txt")).unwrap(), "d\n");
+    assert_eq!(git(&w.work, &["status", "--porcelain"]), "");
+    // once stood, there is nothing to merge
+    let (ok, j) = json(&w.work, &[]);
+    assert!(ok, "{j}");
+    assert_eq!(j["state"], "already on the stand", "{j}");
+}
+
+/// A conflict in a file no one declared merge=union is a person's: refused, nothing moves.
+#[test]
+fn a_pull_request_branch_with_a_real_conflict_is_refused_and_left_alone() {
+    let (w, _) = pr_world();
+    git(&w.work, &["checkout", "-q", "-b", "pr/y", "origin/main~2"]);
+    commit(&w.work, "a.txt", "a\nmine\n", "pr: a");
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "a.txt", "a\ntheirs\n", "main: a");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+    let before = w.refs();
+    let (ok, j) = json(&w.work, &["--apply"]);
+    assert!(!ok, "{j}");
+    assert_eq!(j["state"], "refused", "{j}");
+    assert!(j["refusals"].to_string().contains("a.txt"), "{j}");
+    assert_eq!(w.refs(), before);
+}
+
+/// --merge is not taken with the rebase stand's own flags, nor with --rebase.
+#[test]
+fn merge_refuses_the_rebase_flags() {
+    let (w, _) = pr_world();
+    let o = cake(&w.work, &["--merge", "--flatten"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--flatten belongs to a rebase stand"));
+    let o = cake(&w.work, &["--merge", "--rebase"]);
+    assert!(!o.status.success());
+}
+
+/// origin's pr/x has a commit the local one lacks: a merge on the stale tip would be refused when
+/// sent, so the stand refuses it now and moves nothing.
+#[test]
+fn a_pull_request_branch_behind_its_remote_copy_is_refused() {
+    let (w, _) = pr_world();
+    git(&w.seed, &["checkout", "-q", "pr/x"]);
+    commit(&w.seed, "f.txt", "f\n", "pr: f");
+    git(&w.seed, &["push", "-q", "origin", "pr/x"]);
+    w.fetch();
+    let before = w.refs();
+    let (ok, j) = json(&w.work, &["--apply"]);
+    assert!(!ok, "{j}");
+    assert_eq!(j["state"], "refused", "{j}");
+    assert!(j["refusals"].to_string().contains("origin/pr/x"), "{j}");
+    assert_eq!(w.refs(), before);
+}
