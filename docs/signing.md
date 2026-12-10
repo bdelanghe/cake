@@ -73,6 +73,21 @@ Only the target's pinned wip commit: `plan` in the targets file is a path in the
 read with `git show <wip>:<plan>` once per run, for both forms of order. An absolute path, a path with `..`, a wip that is not a full
 commit id, or a plan that is not in that commit gets no order and nothing is sent. A plan file on the host is never read.
 
+A wip that sits on a box with no push credentials is fetched by the serving clone. The target names the box:
+`box = { url = "<git url or path>", branch = "wip/<name>" }`. When the clone does not have the pinned wip commit, before the plan is
+read the clone fetches that branch from the box into `refs/cake/box/<branch>` (never a branch of its own, never origin's refs; the
+url is passed after `--`; one starting with `-`, holding whitespace or a control character, or equal to the name of one of the
+clone's remotes is refused). The fetch speaks only file, ssh and https (`GIT_ALLOW_PROTOCOL=file:ssh:https`, set over any inherited
+value), so an `ext::` URL or a `<helper>::<address>` URL runs nothing; it never prompts (`GIT_TERMINAL_PROMPT=0`, ssh with
+`-oBatchMode=yes`). The fetched commit must be exactly the pinned `wip`; anything else gives the target no order, and nothing of it
+is sent. A clone that already has the commit fetches nothing. Nothing is ever pushed to the box.
+
+Listing orders is not read-only for a target with a box: when the clone lacks the pinned wip, `signed-orders` (and `signed-serve`)
+write `refs/cake/box/<branch>`, `FETCH_HEAD` and the box's objects to the serving clone. Nothing else is written there. With
+`--repo`, only that repository's targets are read, so only their boxes are fetched from. The box URL and branch are printed quoted
+(`{:?}`), and every `#` line has its control characters and line breaks turned into spaces, so nothing in a box URL can print a line
+that reads as an order.
+
 ### The plan order's hash
 `<sha256>` is the sha256 of this text, every line ending in one newline (`\n`), fields separated by one space:
 1. the line `cake plan order v2` (v1 hashed the stack requests and sent none of them; no order signed as v1 matches);
@@ -149,6 +164,13 @@ carried out as signed.
 
 After a plan order stops part way, the same message is not acted on again (its id is recorded) and its hash no longer matches.
 `cake signed-orders --plan-order` prints a new line for the plan as it then stands.
+
+### Queueing an order
+`cake signed-orders … --queue` queues each order it printed, in either form, with that `chitin say --queue`. Each order's `#` lines,
+joined, are the effect Bobby reads on /approve: nobody types it. The effect is not signed. He signs the order line, and its hash
+covers the commits and requests the `#` lines are rendered from, not the lines themselves. chitin cuts an effect over 300 characters,
+so an order whose lines do not fit is refused and no order of that run is queued. Nor is any when a slice cannot be served,
+or when a printed line is neither a `# ` line nor an order signed-serve would act on.
 
 ## Unattended wip push: the one thing in Empathic cake pushes without a signature
 

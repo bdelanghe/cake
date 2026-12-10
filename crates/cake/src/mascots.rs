@@ -8,8 +8,9 @@
 //! one cake keeps one baker.
 //!
 //! Every drawing is original and only nods to its mascot (each member's `licence` says why that
-//! is fine). A drawing is an image with its own name (`role="img"` and an `aria-label` of the
-//! member's `alt`), and its figure's caption carries the callout as text. The hat's little
+//! is fine). Like every drawing in the shop, a drawing is hidden from a screen reader
+//! (`aria-hidden`); the member's `alt` is said in words beside it, in its figure's caption with
+//! the callout, or in its credit. The hat's little
 //! wiggle runs only under `prefers-reduced-motion: no-preference`.
 //!
 //! The hook for the page: [`figure`] for one cake's baker, [`how_html`] for the body of `/how`.
@@ -153,12 +154,14 @@ pub fn callout(m: &Member, step: &Step, cake: &str) -> String {
         .replace("{cake}", cake)
 }
 
-/// One cake maker with its callout under it: the hook a cake's page places.
+/// One cake maker with its callout under it: the hook a cake's page places. A screen reader
+/// hears the drawing told in words (the member's `alt`), then the callout.
 pub fn figure(m: &Member, callout: &str) -> String {
     format!(
-        "<figure class=\"cake-maker\" data-baker=\"{}\">{}<figcaption>{}</figcaption></figure>",
+        "<figure class=\"cake-maker\" data-baker=\"{}\">{}<figcaption><span class=\"vh\">{}. </span>{}</figcaption></figure>",
         esc(&m.key),
         svg(m),
+        esc(&m.alt),
         esc(callout)
     )
 }
@@ -189,45 +192,77 @@ fn verb_html(step: &Step) -> String {
     }
 }
 
-/// The body of `/how`: the steps in order, each acted out by the next member of the whole cast,
-/// each with the cake verb that does it; then who every cake maker is and whose they are.
-pub fn how_html() -> String {
+/// How many steps one screen of `/how` holds: three, each drawn big with its sentence.
+const STEPS_A_SCREEN: usize = 3;
+/// How many cake makers one screen of their credits holds: four small portraits, since a credit
+/// carries its licence in full and six of them do not fit a phone's window.
+const MAKERS_A_SCREEN: usize = 4;
+
+/// How many screens of `/how` hold the steps; the cake makers come after them.
+pub fn how_step_screens() -> usize {
+    steps().len().div_ceil(STEPS_A_SCREEN)
+}
+
+/// How many screens `/how` has: the steps, then who the cake makers are.
+pub fn how_screens() -> usize {
+    how_step_screens() + cast().len().div_ceil(MAKERS_A_SCREEN)
+}
+
+/// Screen `n` (from 1) of `/how`, or `None` past the last. First the steps in order, three a
+/// screen, each acted out by the next member of the whole cast, with its number, its one sentence
+/// and the cake verb that does it; then who every cake maker is and whose they are, four a screen,
+/// each drawn.
+pub fn how_html(n: usize) -> Option<String> {
     let h = how_data();
     let all = cast();
-    let mut b = String::from("<ol class=\"how-steps\">");
-    for (i, s) in h.step.iter().enumerate() {
-        let m = &all[i % all.len()];
-        b += &format!(
-            "<li><h2>{}</h2><p>{}</p><p>{}</p>{}</li>",
-            esc(&s.name),
-            esc(&s.says),
-            verb_html(s),
-            figure(m, &callout(m, s, &h.cake))
-        );
+    let first = n.checked_sub(1)?.saturating_mul(STEPS_A_SCREEN);
+    if n <= how_step_screens() {
+        let mut b = format!("<ol class=\"how-steps\" start=\"{}\">", first + 1);
+        for (i, s) in h.step.iter().enumerate().skip(first).take(STEPS_A_SCREEN) {
+            let m = &all[i % all.len()];
+            b += &format!(
+                "<li><div class=\"how-words\"><h2><span class=\"how-n\">{}</span> {}</h2><p>{}</p><p class=\"how-verb\">{}</p></div>{}</li>",
+                i + 1,
+                esc(&s.name),
+                esc(&s.says),
+                verb_html(s),
+                figure(m, &callout(m, s, &h.cake))
+            );
+        }
+        return Some(b + "</ol>");
     }
-    b += &format!("</ol><h2>{}</h2><ul class=\"credits\">", esc(&h.credits));
-    for m in all {
+    let first = (n - how_step_screens() - 1).saturating_mul(MAKERS_A_SCREEN);
+    if first >= all.len() {
+        return None;
+    }
+    let mut b = format!("<h2>{}</h2><ul class=\"credits\">", esc(&h.credits));
+    for m in all.iter().skip(first).take(MAKERS_A_SCREEN) {
         let line = h
             .credit
             .replace("{name}", &m.name)
             .replace("{nod}", &m.nod)
             .replace("{licence}", &m.licence);
-        b += &format!("<li>{}</li>", esc(&line));
+        b += &format!(
+            "<li>{}<p><span class=\"vh\">{}. </span>{}</p></li>",
+            svg(m),
+            esc(&m.alt),
+            esc(&line)
+        );
     }
-    b + "</ul>"
+    Some(b + "</ul>")
 }
 
-const INK: &str = "var(--on-layer, #2b2350)";
-const CREAM: &str = "var(--cream, #fff8ec)";
-const CHEEK: &str = "#ff9ebb";
-const SPARKLE: &str = "#ff5fa2";
+const INK: &str = "var(--on-layer)";
+const CREAM: &str = "var(--cream)";
+const CHEEK: &str = "var(--m-cheek)";
+const SPARKLE: &str = "var(--m-sparkle)";
 
 /// Two eyes with a shine and a smile, centred on `x`, eyes at height `y`.
 fn face(x: f64, y: f64, gap: f64) -> String {
     let (l, r) = (x - gap, x + gap);
     format!(
         "<circle cx=\"{l}\" cy=\"{y}\" r=\"2.6\" fill=\"{INK}\"/><circle cx=\"{r}\" cy=\"{y}\" r=\"2.6\" fill=\"{INK}\"/>\
-<circle cx=\"{}\" cy=\"{}\" r=\"0.9\" fill=\"#fff\"/><circle cx=\"{}\" cy=\"{}\" r=\"0.9\" fill=\"#fff\"/>\
+<circle cx=\"{}\" cy=\"{}\" r=\"0.9\" fill=\"var(--cream)\"/><circle cx=\"{}\" cy=\"{}\" r=\"0.9\" fill=\"var(--cream)\"/>\
 <circle cx=\"{}\" cy=\"{}\" r=\"2.2\" fill=\"{CHEEK}\" opacity=\"0.85\"/><circle cx=\"{}\" cy=\"{}\" r=\"2.2\" fill=\"{CHEEK}\" opacity=\"0.85\"/>\
 <path d=\"M{} {} Q{x} {} {} {}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>",
         l + 0.9,
@@ -252,7 +287,7 @@ fn eyes(x: f64, y: f64, gap: f64, r: f64) -> String {
     let s = r * 0.35;
     format!(
         "<circle cx=\"{l}\" cy=\"{y}\" r=\"{r}\" fill=\"{INK}\"/><circle cx=\"{rr}\" cy=\"{y}\" r=\"{r}\" fill=\"{INK}\"/>\
-<circle cx=\"{}\" cy=\"{}\" r=\"{s}\" fill=\"#fff\"/><circle cx=\"{}\" cy=\"{}\" r=\"{s}\" fill=\"#fff\"/>",
+<circle cx=\"{}\" cy=\"{}\" r=\"{s}\" fill=\"var(--cream)\"/><circle cx=\"{}\" cy=\"{}\" r=\"{s}\" fill=\"var(--cream)\"/>",
         l + s,
         y - s,
         rr + s,
@@ -264,7 +299,7 @@ fn eyes(x: f64, y: f64, gap: f64, r: f64) -> String {
 fn whisk(x: f64, y: f64) -> String {
     format!(
         "<g transform=\"translate({x} {y}) rotate(-25)\"><path d=\"M0 0 L0 8\" stroke=\"{INK}\" stroke-width=\"2.4\" stroke-linecap=\"round\"/>\
-<path d=\"M0 0 Q-5 -8 0 -13 Q5 -8 0 0 M0 0 Q-2.5 -8 0 -13 Q2.5 -8 0 0\" fill=\"none\" stroke=\"#9aa3b5\" stroke-width=\"1.4\"/></g>"
+<path d=\"M0 0 Q-5 -8 0 -13 Q5 -8 0 0 M0 0 Q-2.5 -8 0 -13 Q2.5 -8 0 0\" fill=\"none\" stroke=\"var(--m-steam)\" stroke-width=\"1.4\"/></g>"
     )
 }
 
@@ -288,13 +323,13 @@ fn dressed(key: &str) -> String {
     match key {
         "bobbit" => {
             // long soft ears with glowing antenna tips, the tiny hat between them
-            let c = "#d9c8ff";
+            let c = "var(--m-lilac)";
             format!(
                 "<ellipse cx=\"22\" cy=\"20\" rx=\"5.5\" ry=\"13\" fill=\"{c}\" stroke=\"{INK}\" stroke-width=\"2\" transform=\"rotate(-12 22 20)\"/>\
 <ellipse cx=\"42\" cy=\"20\" rx=\"5.5\" ry=\"13\" fill=\"{c}\" stroke=\"{INK}\" stroke-width=\"2\" transform=\"rotate(12 42 20)\"/>\
-<ellipse cx=\"22\" cy=\"21\" rx=\"2.6\" ry=\"9\" fill=\"#ffc4dc\" transform=\"rotate(-12 22 21)\"/><ellipse cx=\"42\" cy=\"21\" rx=\"2.6\" ry=\"9\" fill=\"#ffc4dc\" transform=\"rotate(12 42 21)\"/>\
+<ellipse cx=\"22\" cy=\"21\" rx=\"2.6\" ry=\"9\" fill=\"var(--m-rose)\" transform=\"rotate(-12 22 21)\"/><ellipse cx=\"42\" cy=\"21\" rx=\"2.6\" ry=\"9\" fill=\"var(--m-rose)\" transform=\"rotate(12 42 21)\"/>\
 <path d=\"M19 8 L17 3 M45 8 L47 3\" stroke=\"{INK}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/>\
-<circle cx=\"16.6\" cy=\"2.8\" r=\"2.4\" fill=\"#9ff5d8\" stroke=\"{INK}\" stroke-width=\"1.2\"/><circle cx=\"47.4\" cy=\"2.8\" r=\"2.4\" fill=\"#9ff5d8\" stroke=\"{INK}\" stroke-width=\"1.2\"/>\
+<circle cx=\"16.6\" cy=\"2.8\" r=\"2.4\" fill=\"var(--m-mint)\" stroke=\"{INK}\" stroke-width=\"1.2\"/><circle cx=\"47.4\" cy=\"2.8\" r=\"2.4\" fill=\"var(--m-mint)\" stroke=\"{INK}\" stroke-width=\"1.2\"/>\
 <ellipse cx=\"32\" cy=\"46\" rx=\"15\" ry=\"13\" fill=\"{c}\" stroke=\"{INK}\" stroke-width=\"2\"/>{}\
 <circle cx=\"23\" cy=\"50\" r=\"2.4\" fill=\"{CHEEK}\" opacity=\"0.85\"/><circle cx=\"41\" cy=\"50\" r=\"2.4\" fill=\"{CHEEK}\" opacity=\"0.85\"/>\
 <path d=\"M30 51 Q32 53 34 51\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/>{}{}",
@@ -318,14 +353,14 @@ fn dressed(key: &str) -> String {
 fn body(key: &str) -> (String, f64) {
     match key {
         "jay" => {
-            let c = "#6aa8ff";
+            let c = "var(--m-blueberry)";
             (
                 format!(
                     "<path d=\"M19 34 Q10 30 12 22 Q18 28 22 30 Z\" fill=\"{c}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>\
-<ellipse cx=\"17\" cy=\"48\" rx=\"5\" ry=\"8\" fill=\"#4a8ef0\" stroke=\"{INK}\" stroke-width=\"2\"/><ellipse cx=\"47\" cy=\"48\" rx=\"5\" ry=\"8\" fill=\"#4a8ef0\" stroke=\"{INK}\" stroke-width=\"2\"/>\
+<ellipse cx=\"17\" cy=\"48\" rx=\"5\" ry=\"8\" fill=\"var(--m-blueberry-deep)\" stroke=\"{INK}\" stroke-width=\"2\"/><ellipse cx=\"47\" cy=\"48\" rx=\"5\" ry=\"8\" fill=\"var(--m-blueberry-deep)\" stroke=\"{INK}\" stroke-width=\"2\"/>\
 <circle cx=\"32\" cy=\"43\" r=\"15\" fill=\"{c}\" stroke=\"{INK}\" stroke-width=\"2\"/>\
-<ellipse cx=\"32\" cy=\"49\" rx=\"10\" ry=\"8\" fill=\"#fff\"/>{}\
-<path d=\"M29 46 L35 46 L32 50.5 Z\" fill=\"#ffb347\" stroke=\"{INK}\" stroke-width=\"1.4\" stroke-linejoin=\"round\"/>\
+<ellipse cx=\"32\" cy=\"49\" rx=\"10\" ry=\"8\" fill=\"var(--cream)\"/>{}\
+<path d=\"M29 46 L35 46 L32 50.5 Z\" fill=\"var(--m-apricot)\" stroke=\"{INK}\" stroke-width=\"1.4\" stroke-linejoin=\"round\"/>\
 <circle cx=\"24\" cy=\"48\" r=\"2.2\" fill=\"{CHEEK}\" opacity=\"0.85\"/><circle cx=\"40\" cy=\"48\" r=\"2.2\" fill=\"{CHEEK}\" opacity=\"0.85\"/>",
                     eyes(32.0, 40.0, 5.5, 2.8)
                 ),
@@ -333,14 +368,14 @@ fn body(key: &str) -> (String, f64) {
             )
         }
         "forky" => {
-            let c = "#b69cff";
+            let c = "var(--m-grape)";
             (
                 format!(
                     "<path d=\"M21 44 Q13 42 11 36 M43 44 Q51 42 52 34\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"2.4\" stroke-linecap=\"round\"/>\
 <circle cx=\"11\" cy=\"35\" r=\"3\" fill=\"{c}\" stroke=\"{INK}\" stroke-width=\"1.6\"/>{}\
 <circle cx=\"32\" cy=\"45\" r=\"13\" fill=\"{c}\" stroke=\"{INK}\" stroke-width=\"2\"/>\
-<path d=\"M28 52 L28 57 M36 52 Q36 55 28 57\" fill=\"none\" stroke=\"#fff\" stroke-width=\"2\" stroke-linecap=\"round\"/>\
-<circle cx=\"28\" cy=\"52\" r=\"1.5\" fill=\"#fff\"/><circle cx=\"36\" cy=\"52\" r=\"1.5\" fill=\"#fff\"/>\
+<path d=\"M28 52 L28 57 M36 52 Q36 55 28 57\" fill=\"none\" stroke=\"var(--cream)\" stroke-width=\"2\" stroke-linecap=\"round\"/>\
+<circle cx=\"28\" cy=\"52\" r=\"1.5\" fill=\"var(--cream)\"/><circle cx=\"36\" cy=\"52\" r=\"1.5\" fill=\"var(--cream)\"/>\
 <path d=\"M27 61 L27 58 M37 61 L37 58\" stroke=\"{INK}\" stroke-width=\"2.4\" stroke-linecap=\"round\"/>{}",
                     whisk(52.0, 36.0),
                     face(32.0, 42.0, 5.0)
@@ -350,9 +385,9 @@ fn body(key: &str) -> (String, f64) {
         }
         "crate" => (
             format!(
-                "<rect x=\"15\" y=\"30\" width=\"34\" height=\"30\" rx=\"4\" fill=\"#e7b47a\" stroke=\"{INK}\" stroke-width=\"2\"/>\
-<path d=\"M15 52 L49 52 M15 38 L49 38\" stroke=\"#b9824a\" stroke-width=\"1.6\"/>\
-<path d=\"M19 33 L19 57 M45 33 L45 57\" stroke=\"#b9824a\" stroke-width=\"1.6\"/>{}",
+                "<rect x=\"15\" y=\"30\" width=\"34\" height=\"30\" rx=\"4\" fill=\"var(--m-biscuit)\" stroke=\"{INK}\" stroke-width=\"2\"/>\
+<path d=\"M15 52 L49 52 M15 38 L49 38\" stroke=\"var(--m-toast)\" stroke-width=\"1.6\"/>\
+<path d=\"M19 33 L19 57 M45 33 L45 57\" stroke=\"var(--m-toast)\" stroke-width=\"1.6\"/>{}",
                 face(32.0, 43.0, 6.0)
             ),
             31.0,
@@ -360,25 +395,25 @@ fn body(key: &str) -> (String, f64) {
         "hop" => (
             // a bunny (the other kind of bun): short floppy ears out to the sides, a round tail
             format!(
-                "<ellipse cx=\"14\" cy=\"34\" rx=\"4.5\" ry=\"10\" fill=\"#fff6e8\" stroke=\"{INK}\" stroke-width=\"2\" transform=\"rotate(-50 14 34)\"/>\
-<ellipse cx=\"50\" cy=\"34\" rx=\"4.5\" ry=\"10\" fill=\"#fff6e8\" stroke=\"{INK}\" stroke-width=\"2\" transform=\"rotate(50 50 34)\"/>\
-<circle cx=\"49\" cy=\"56\" r=\"4\" fill=\"#fff\" stroke=\"{INK}\" stroke-width=\"1.6\"/>\
-<ellipse cx=\"32\" cy=\"45\" rx=\"16\" ry=\"14\" fill=\"#fff6e8\" stroke=\"{INK}\" stroke-width=\"2\"/>\
-<path d=\"M30.5 46 L33.5 46 L32 48 Z\" fill=\"#ff8fb1\"/>\
-<path d=\"M30 52 L30 54.5 L34 54.5 L34 52\" fill=\"#fff\" stroke=\"{INK}\" stroke-width=\"1.2\"/>\
+                "<ellipse cx=\"14\" cy=\"34\" rx=\"4.5\" ry=\"10\" fill=\"var(--m-milk)\" stroke=\"{INK}\" stroke-width=\"2\" transform=\"rotate(-50 14 34)\"/>\
+<ellipse cx=\"50\" cy=\"34\" rx=\"4.5\" ry=\"10\" fill=\"var(--m-milk)\" stroke=\"{INK}\" stroke-width=\"2\" transform=\"rotate(50 50 34)\"/>\
+<circle cx=\"49\" cy=\"56\" r=\"4\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.6\"/>\
+<ellipse cx=\"32\" cy=\"45\" rx=\"16\" ry=\"14\" fill=\"var(--m-milk)\" stroke=\"{INK}\" stroke-width=\"2\"/>\
+<path d=\"M30.5 46 L33.5 46 L32 48 Z\" fill=\"var(--m-nose)\"/>\
+<path d=\"M30 52 L30 54.5 L34 54.5 L34 52\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.2\"/>\
 <circle cx=\"25\" cy=\"43\" r=\"2.6\" fill=\"{INK}\"/><circle cx=\"39\" cy=\"43\" r=\"2.6\" fill=\"{INK}\"/>\
-<circle cx=\"25.9\" cy=\"42.1\" r=\"0.9\" fill=\"#fff\"/><circle cx=\"39.9\" cy=\"42.1\" r=\"0.9\" fill=\"#fff\"/>\
+<circle cx=\"25.9\" cy=\"42.1\" r=\"0.9\" fill=\"var(--cream)\"/><circle cx=\"39.9\" cy=\"42.1\" r=\"0.9\" fill=\"var(--cream)\"/>\
 <circle cx=\"21.5\" cy=\"48\" r=\"2.2\" fill=\"{CHEEK}\" opacity=\"0.85\"/><circle cx=\"42.5\" cy=\"48\" r=\"2.2\" fill=\"{CHEEK}\" opacity=\"0.85\"/>"
             ),
             32.5,
         ),
         "lens" => (
             format!(
-                "<path d=\"M40 50 L52 62\" stroke=\"#3fb6a8\" stroke-width=\"6\" stroke-linecap=\"round\"/>\
+                "<path d=\"M40 50 L52 62\" stroke=\"var(--m-teal)\" stroke-width=\"6\" stroke-linecap=\"round\"/>\
 <path d=\"M40 50 L52 62\" stroke=\"{INK}\" stroke-width=\"1.4\" stroke-linecap=\"round\" opacity=\"0.4\"/>\
-<circle cx=\"31\" cy=\"41\" r=\"14\" fill=\"#e8fbff\" stroke=\"#3fb6a8\" stroke-width=\"4.5\"/>\
+<circle cx=\"31\" cy=\"41\" r=\"14\" fill=\"var(--m-frost)\" stroke=\"var(--m-teal)\" stroke-width=\"4.5\"/>\
 <circle cx=\"31\" cy=\"41\" r=\"16.2\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.4\"/>\
-<path d=\"M22 34 Q24 30 28 29\" fill=\"none\" stroke=\"#fff\" stroke-width=\"2\" stroke-linecap=\"round\"/>{}",
+<path d=\"M22 34 Q24 30 28 29\" fill=\"none\" stroke=\"var(--cream)\" stroke-width=\"2\" stroke-linecap=\"round\"/>{}",
                 face(31.0, 40.0, 5.0)
             ),
             27.5,
@@ -388,11 +423,11 @@ fn body(key: &str) -> (String, f64) {
             format!(
                 "<g transform=\"translate(4 4.5) scale(0.35)\" stroke=\"{INK}\" stroke-width=\"5\" stroke-linejoin=\"round\">\
 <path d=\"M50,104 q-22,6 -24,30 M110,104 q22,6 24,30\" fill=\"none\" stroke-linecap=\"round\"/>\
-<rect x=\"44\" y=\"34\" width=\"72\" height=\"52\" rx=\"14\" fill=\"#c9f7ff\"/>\
-<rect x=\"50\" y=\"92\" width=\"60\" height=\"62\" rx=\"12\" fill=\"#c9f7ff\"/>\
-<rect x=\"56\" y=\"156\" width=\"18\" height=\"24\" rx=\"6\" fill=\"#c9f7ff\"/><rect x=\"86\" y=\"156\" width=\"18\" height=\"24\" rx=\"6\" fill=\"#c9f7ff\"/>\
-<path d=\"M80,100 l18,7 v14 q0,16 -18,24 q-18,-8 -18,-24 v-14 z\" fill=\"#f2c94c\"/>\
-<circle cx=\"66\" cy=\"56\" r=\"7\" fill=\"#f2c94c\"/><circle cx=\"94\" cy=\"56\" r=\"7\" fill=\"#f2c94c\"/>\
+<rect x=\"44\" y=\"34\" width=\"72\" height=\"52\" rx=\"14\" fill=\"var(--m-ice)\"/>\
+<rect x=\"50\" y=\"92\" width=\"60\" height=\"62\" rx=\"12\" fill=\"var(--m-ice)\"/>\
+<rect x=\"56\" y=\"156\" width=\"18\" height=\"24\" rx=\"6\" fill=\"var(--m-ice)\"/><rect x=\"86\" y=\"156\" width=\"18\" height=\"24\" rx=\"6\" fill=\"var(--m-ice)\"/>\
+<path d=\"M80,100 l18,7 v14 q0,16 -18,24 q-18,-8 -18,-24 v-14 z\" fill=\"var(--m-lemon)\"/>\
+<circle cx=\"66\" cy=\"56\" r=\"7\" fill=\"var(--m-lemon)\"/><circle cx=\"94\" cy=\"56\" r=\"7\" fill=\"var(--m-lemon)\"/>\
 <path d=\"M68,72 q12,8 24,0\" fill=\"none\" stroke-linecap=\"round\"/></g>\
 <circle cx=\"25.5\" cy=\"27\" r=\"2\" fill=\"{CHEEK}\" opacity=\"0.85\"/><circle cx=\"38.5\" cy=\"27\" r=\"2\" fill=\"{CHEEK}\" opacity=\"0.85\"/>{}",
                 whisk(51.0, 52.0)
@@ -402,18 +437,18 @@ fn body(key: &str) -> (String, f64) {
         "boxie" => (
             // a friendly box whose edges hold a little cake inside
             format!(
-                "<rect x=\"13\" y=\"27\" width=\"38\" height=\"34\" rx=\"7\" fill=\"#ffe7f0\" stroke=\"{INK}\" stroke-width=\"2\"/>\
-<rect x=\"17\" y=\"31\" width=\"30\" height=\"26\" rx=\"4\" fill=\"none\" stroke=\"#ff7eb6\" stroke-width=\"1.4\" stroke-dasharray=\"2.5 2\"/>\
-<rect x=\"24\" y=\"47\" width=\"16\" height=\"8\" rx=\"1.5\" fill=\"#ffd27a\" stroke=\"{INK}\" stroke-width=\"1.4\"/>\
-<path d=\"M24 49 Q28 51 32 49 Q36 51 40 49\" fill=\"none\" stroke=\"#fff\" stroke-width=\"1.6\"/>\
-<circle cx=\"32\" cy=\"45\" r=\"1.6\" fill=\"#ff5fa2\"/>\
+                "<rect x=\"13\" y=\"27\" width=\"38\" height=\"34\" rx=\"7\" fill=\"var(--m-blush)\" stroke=\"{INK}\" stroke-width=\"2\"/>\
+<rect x=\"17\" y=\"31\" width=\"30\" height=\"26\" rx=\"4\" fill=\"none\" stroke=\"var(--m-bubblegum)\" stroke-width=\"1.4\" stroke-dasharray=\"2.5 2\"/>\
+<rect x=\"24\" y=\"47\" width=\"16\" height=\"8\" rx=\"1.5\" fill=\"var(--m-butter)\" stroke=\"{INK}\" stroke-width=\"1.4\"/>\
+<path d=\"M24 49 Q28 51 32 49 Q36 51 40 49\" fill=\"none\" stroke=\"var(--cream)\" stroke-width=\"1.6\"/>\
+<circle cx=\"32\" cy=\"45\" r=\"1.6\" fill=\"var(--m-sparkle)\"/>\
 <path d=\"M13 44 Q6 42 7 36 M51 44 Q58 42 57 36\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>{}",
                 face(32.0, 37.0, 6.0).replace("r=\"2.6\"", "r=\"2.3\"")
             ),
             28.0,
         ),
         "ferris" => {
-            let c = "#f5793a";
+            let c = "var(--m-tangerine)";
             let legs: String = [-1.0f64, 1.0]
                 .iter()
                 .flat_map(|s| {
@@ -440,7 +475,7 @@ fn body(key: &str) -> (String, f64) {
             )
         }
         "flake" => {
-            let c = "#7ec8f0";
+            let c = "var(--m-sky)";
             let arms: String = (0..6)
                 .map(|i| {
                     let a = std::f64::consts::PI / 3.0 * i as f64 + std::f64::consts::PI / 6.0;
@@ -458,7 +493,7 @@ fn body(key: &str) -> (String, f64) {
                 .collect();
             (
                 format!(
-                    "{arms}<circle cx=\"32\" cy=\"44\" r=\"11\" fill=\"#e6f6ff\" stroke=\"{INK}\" stroke-width=\"2\"/>{}",
+                    "{arms}<circle cx=\"32\" cy=\"44\" r=\"11\" fill=\"var(--m-cloud)\" stroke=\"{INK}\" stroke-width=\"2\"/>{}",
                     face(32.0, 42.0, 4.5)
                 ),
                 34.5,
@@ -466,21 +501,21 @@ fn body(key: &str) -> (String, f64) {
         }
         "sprout" => (
             format!(
-                "<path d=\"M22 52 L42 52 L39 62 L25 62 Z\" fill=\"#ffb3cf\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>\
-<path d=\"M32 52 L32 46\" stroke=\"#3fae5a\" stroke-width=\"3\"/>\
-<path d=\"M30 48 Q16 50 12 40 Q24 36 30 46 Z\" fill=\"#7ad48a\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>\
-<path d=\"M34 48 Q48 50 52 40 Q40 36 34 46 Z\" fill=\"#7ad48a\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>\
-<circle cx=\"32\" cy=\"36\" r=\"10\" fill=\"#a8e6a3\" stroke=\"{INK}\" stroke-width=\"2\"/>{}",
+                "<path d=\"M22 52 L42 52 L39 62 L25 62 Z\" fill=\"var(--m-petal)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>\
+<path d=\"M32 52 L32 46\" stroke=\"var(--m-stem)\" stroke-width=\"3\"/>\
+<path d=\"M30 48 Q16 50 12 40 Q24 36 30 46 Z\" fill=\"var(--m-leaf)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>\
+<path d=\"M34 48 Q48 50 52 40 Q40 36 34 46 Z\" fill=\"var(--m-leaf)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>\
+<circle cx=\"32\" cy=\"36\" r=\"10\" fill=\"var(--m-pistachio)\" stroke=\"{INK}\" stroke-width=\"2\"/>{}",
                 face(32.0, 35.0, 4.0)
             ),
             28.0,
         ),
         "ellie" => {
-            let c = "#c7b3f5";
+            let c = "var(--m-violet)";
             (
                 format!(
-                    "<ellipse cx=\"15\" cy=\"42\" rx=\"9\" ry=\"12\" fill=\"#e2d6ff\" stroke=\"{INK}\" stroke-width=\"2\"/>\
-<ellipse cx=\"49\" cy=\"42\" rx=\"9\" ry=\"12\" fill=\"#e2d6ff\" stroke=\"{INK}\" stroke-width=\"2\"/>\
+                    "<ellipse cx=\"15\" cy=\"42\" rx=\"9\" ry=\"12\" fill=\"var(--m-lavender)\" stroke=\"{INK}\" stroke-width=\"2\"/>\
+<ellipse cx=\"49\" cy=\"42\" rx=\"9\" ry=\"12\" fill=\"var(--m-lavender)\" stroke=\"{INK}\" stroke-width=\"2\"/>\
 <circle cx=\"32\" cy=\"41\" r=\"14\" fill=\"{c}\" stroke=\"{INK}\" stroke-width=\"2\"/>\
 <path d=\"M29 49 Q28 58 33 60 Q38 61 38 56\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"7\" stroke-linecap=\"round\"/>\
 <path d=\"M29 49 Q28 58 33 60 Q38 61 38 56\" fill=\"none\" stroke=\"{c}\" stroke-width=\"3.5\" stroke-linecap=\"round\"/>{}",
@@ -491,25 +526,25 @@ fn body(key: &str) -> (String, f64) {
         }
         "gopher" => (
             format!(
-                "<circle cx=\"20\" cy=\"30\" r=\"4\" fill=\"#6fd3cf\" stroke=\"{INK}\" stroke-width=\"2\"/>\
-<circle cx=\"44\" cy=\"30\" r=\"4\" fill=\"#6fd3cf\" stroke=\"{INK}\" stroke-width=\"2\"/>\
-<rect x=\"17\" y=\"27\" width=\"30\" height=\"34\" rx=\"15\" fill=\"#6fd3cf\" stroke=\"{INK}\" stroke-width=\"2\"/>\
-<circle cx=\"26\" cy=\"38\" r=\"5.5\" fill=\"#fff\" stroke=\"{INK}\" stroke-width=\"1.6\"/><circle cx=\"38\" cy=\"38\" r=\"5.5\" fill=\"#fff\" stroke=\"{INK}\" stroke-width=\"1.6\"/>\
+                "<circle cx=\"20\" cy=\"30\" r=\"4\" fill=\"var(--m-seafoam)\" stroke=\"{INK}\" stroke-width=\"2\"/>\
+<circle cx=\"44\" cy=\"30\" r=\"4\" fill=\"var(--m-seafoam)\" stroke=\"{INK}\" stroke-width=\"2\"/>\
+<rect x=\"17\" y=\"27\" width=\"30\" height=\"34\" rx=\"15\" fill=\"var(--m-seafoam)\" stroke=\"{INK}\" stroke-width=\"2\"/>\
+<circle cx=\"26\" cy=\"38\" r=\"5.5\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.6\"/><circle cx=\"38\" cy=\"38\" r=\"5.5\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.6\"/>\
 <circle cx=\"27\" cy=\"38.5\" r=\"2.4\" fill=\"{INK}\"/><circle cx=\"39\" cy=\"38.5\" r=\"2.4\" fill=\"{INK}\"/>\
-<ellipse cx=\"32\" cy=\"45\" rx=\"3\" ry=\"2\" fill=\"#ff8fb1\"/>\
-<rect x=\"30\" y=\"47\" width=\"4\" height=\"4\" rx=\"0.8\" fill=\"#fff\" stroke=\"{INK}\" stroke-width=\"1.2\"/>\
+<ellipse cx=\"32\" cy=\"45\" rx=\"3\" ry=\"2\" fill=\"var(--m-nose)\"/>\
+<rect x=\"30\" y=\"47\" width=\"4\" height=\"4\" rx=\"0.8\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.2\"/>\
 <circle cx=\"21\" cy=\"46\" r=\"2.2\" fill=\"{CHEEK}\" opacity=\"0.85\"/><circle cx=\"43\" cy=\"46\" r=\"2.2\" fill=\"{CHEEK}\" opacity=\"0.85\"/>"
             ),
             30.0,
         ),
         "twig" => {
-            let c = "#ff7eb6";
+            let c = "var(--m-bubblegum)";
             (
                 format!(
                     "<path d=\"M32 62 L32 44 M32 56 Q32 50 46 46\" fill=\"none\" stroke=\"{c}\" stroke-width=\"5\" stroke-linecap=\"round\"/>\
 <circle cx=\"47\" cy=\"46\" r=\"4.5\" fill=\"{c}\" stroke=\"{INK}\" stroke-width=\"2\"/>\
-<circle cx=\"32\" cy=\"58\" r=\"3.5\" fill=\"#ffd1e5\" stroke=\"{INK}\" stroke-width=\"2\"/>\
-<circle cx=\"32\" cy=\"36\" r=\"11\" fill=\"#ffd1e5\" stroke=\"{INK}\" stroke-width=\"2\"/>{}",
+<circle cx=\"32\" cy=\"58\" r=\"3.5\" fill=\"var(--m-candy)\" stroke=\"{INK}\" stroke-width=\"2\"/>\
+<circle cx=\"32\" cy=\"36\" r=\"11\" fill=\"var(--m-candy)\" stroke=\"{INK}\" stroke-width=\"2\"/>{}",
                     face(32.0, 35.0, 4.5)
                 ),
                 28.0,
@@ -518,20 +553,20 @@ fn body(key: &str) -> (String, f64) {
         cat => {
             let (fur, extra) = if cat == "biscuit" {
                 (
-                    "#f7a541",
+                    "var(--m-caramel)",
                     format!(
                         "<path d=\"M28 29 L29 33 M32 28 L32 33 M36 29 L35 33\" stroke=\"{INK}\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>"
                     ),
                 )
             } else {
-                ("#fff1d6", String::new())
+                ("var(--m-vanilla)", String::new())
             };
             (
                 format!(
                     "<path d=\"M18 34 L17 20 L28 28 Z M46 34 L47 20 L36 28 Z\" fill=\"{fur}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>\
-<path d=\"M19.5 30 L19 23.5 L24.5 27.5 Z M44.5 30 L45 23.5 L39.5 27.5 Z\" fill=\"#ffb3cf\"/>\
+<path d=\"M19.5 30 L19 23.5 L24.5 27.5 Z M44.5 30 L45 23.5 L39.5 27.5 Z\" fill=\"var(--m-petal)\"/>\
 <ellipse cx=\"32\" cy=\"42\" rx=\"16\" ry=\"14\" fill=\"{fur}\" stroke=\"{INK}\" stroke-width=\"2\"/>{extra}\
-<path d=\"M30.5 44 L33.5 44 L32 46 Z\" fill=\"#ff8fb1\"/>\
+<path d=\"M30.5 44 L33.5 44 L32 46 Z\" fill=\"var(--m-nose)\"/>\
 <path d=\"M14 44 L23 45 M14 48 L23 47 M50 44 L41 45 M50 48 L41 47\" stroke=\"{INK}\" stroke-width=\"1.2\" stroke-linecap=\"round\"/>{}",
                     face(32.0, 40.0, 6.0)
                 ),
@@ -541,15 +576,14 @@ fn body(key: &str) -> (String, f64) {
     }
 }
 
-/// The member's drawing: an image with the member's `alt` as its name.
+/// The member's drawing. Like every drawing in the shop it is hidden from a screen reader, which
+/// hears the member's `alt` in words beside it instead (see [`figure`]).
 pub fn svg(m: &Member) -> String {
     let b = dressed(&m.key);
     format!(
-        "<svg class=\"cake-maker-art\" viewBox=\"0 0 64 64\" role=\"img\" aria-label=\"{alt}\" focusable=\"false\">\
-<title>{alt}</title>\
+        "<svg class=\"cake-maker-art\" viewBox=\"0 0 64 64\" aria-hidden=\"true\" focusable=\"false\">\
 <style>@media (prefers-reduced-motion: no-preference) {{ .cm-hat {{ transform-box: fill-box; transform-origin: 50% 100%; animation: cm-wiggle 2.6s ease-in-out infinite; }} }} @keyframes cm-wiggle {{ 0%, 100% {{ rotate: 0deg; }} 50% {{ rotate: -7deg; }} }}</style>\
-{b}</svg>",
-        alt = esc(&m.alt),
+{b}</svg>"
     )
 }
 
@@ -576,6 +610,22 @@ mod tests {
             "twig", "mochi", "biscuit", "claxbot", "bobbit", "boxie",
         ] {
             assert!(keys.contains(k), "{k} is in the cast");
+        }
+    }
+
+    #[test]
+    fn every_drawing_takes_its_colours_from_the_tokens() {
+        // no literal colour in a drawing: each fill and stroke names a token of design/tokens.json
+        // (the cake makers' palette, color.mascot, or the shared on-layer and cream)
+        let tokens = include_str!("../../../design/tokens.css");
+        for m in cast() {
+            let s = svg(m);
+            assert!(!s.contains('#'), "{}: a literal colour in its drawing", m.key);
+            for (i, _) in s.match_indices("var(--") {
+                let name: String =
+                    s[i + 4..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+                assert!(tokens.contains(&format!("{name}:")), "{}: {name} is not a token", m.key);
+            }
         }
     }
 
@@ -626,8 +676,13 @@ mod tests {
         let ferris = cast().iter().find(|m| m.key == "ferris").unwrap();
         assert_eq!(callout(ferris, step("ice").unwrap(), "lemon-drizzle"), "Ferris is icing lemon-drizzle");
         let f = figure(ferris, "Ferris is icing lemon-drizzle");
-        assert!(f.contains("<figcaption>Ferris is icing lemon-drizzle</figcaption>"));
-        assert!(f.contains(&format!("role=\"img\" aria-label=\"{}\"", esc(&ferris.alt))));
+        // the drawing is hidden from a screen reader, which hears it told in words, then the callout
+        assert!(f.contains(&format!(
+            "<figcaption><span class=\"vh\">{}. </span>Ferris is icing lemon-drizzle</figcaption>",
+            esc(&ferris.alt)
+        )));
+        assert!(f.contains("<svg class=\"cake-maker-art\" viewBox=\"0 0 64 64\" aria-hidden=\"true\""));
+        assert!(!f.contains("role=\"img\""));
     }
 
     #[test]
@@ -645,8 +700,10 @@ mod tests {
     #[test]
     fn gallery() {
         let Some(out) = std::env::var_os("CAKE_CAST_GALLERY") else { return };
-        let mut b = String::from(
-            "<!doctype html><meta charset=utf-8><style>body{font:16px system-ui;background:#fff8ec;display:flex;flex-wrap:wrap;gap:12px;padding:16px}figure{margin:0;width:170px;text-align:center}svg{width:150px;height:150px}</style>",
+        // the drawings name their colours as tokens, so the page carries tokens.css
+        let mut b = format!(
+            "<!doctype html><meta charset=utf-8><style>{}body{{font:var(--text-m) var(--body);background:var(--cream);display:flex;flex-wrap:wrap;gap:var(--gap);padding:var(--gap)}}figure{{margin:0;width:calc(var(--cake)*1.5);text-align:center}}svg{{width:calc(var(--cake)*1.3);height:auto}}</style>",
+            include_str!("../../../design/tokens.css")
         );
         for (i, m) in cast().iter().enumerate() {
             let s = &steps()[i % steps().len()];
@@ -675,16 +732,31 @@ mod tests {
                 assert!(crate::USAGE.contains(&format!("\n  {verb} [{flag}")), "cake {v} is in the usage");
             }
         }
-        let h = how_html();
-        assert_eq!(h.matches("<li><h2>").count(), 6);
+        // three a screen: the six steps on two, then the cake makers, and nothing past the last
+        assert_eq!(how_step_screens(), 2);
+        assert_eq!(how_screens(), 2 + cast().len().div_ceil(4));
+        assert!(how_html(0).is_none() && how_html(how_screens() + 1).is_none());
+        let screens: Vec<String> = (1..=how_screens()).map(|n| how_html(n).unwrap()).collect();
+        let h = screens.concat();
+        for s in &screens[..2] {
+            assert_eq!(s.matches("</div><figure class=\"cake-maker\"").count(), 3, "{s}");
+        }
+        // the list keeps counting on its second screen
+        assert!(screens[1].starts_with("<ol class=\"how-steps\" start=\"4\">"), "{}", screens[1]);
+        assert!(h.contains("<h2><span class=\"how-n\">4</span> cut</h2>"), "{h}");
         assert_eq!(h.matches("<li>").count(), 6 + cast().len(), "six steps, then one credit each");
         assert!(!h.contains("<a "), "no links: the page names no host");
         assert!(h.contains("is icing your cake"));
-        assert!(h.contains("<p><code>cake bake --apply</code></p>"));
-        assert!(h.contains("<p>No cake verb does this yet: the batter bake is not built.</p>"));
+        assert!(h.contains("<p class=\"how-verb\"><code>cake bake --apply</code></p>"));
+        assert!(h.contains("<p class=\"how-verb\">No cake verb does this yet: the batter bake is not built.</p>"));
         assert!(h.contains("<code>cake plate</code> (also <code>cake pin</code>)"));
-        assert!(h.contains("<p><code>cake ice</code></p>"));
-        assert_eq!(h.matches("<ul class=\"credits\">").count(), 1);
+        assert!(h.contains("<p class=\"how-verb\"><code>cake ice</code></p>"));
+        assert_eq!(h.matches("<ul class=\"credits\">").count(), cast().len().div_ceil(4));
         assert!(h.contains("Ferris, for Rust: Ferris is CC0"));
+        // every drawing is hidden from a screen reader, and every cake maker is told in words
+        assert_eq!(h.matches("<svg ").count(), h.matches("aria-hidden=\"true\"").count(), "{h}");
+        for m in cast() {
+            assert!(h.contains(&format!("<span class=\"vh\">{}. </span>", esc(&m.alt))), "{}", m.key);
+        }
     }
 }

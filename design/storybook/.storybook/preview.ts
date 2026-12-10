@@ -6,8 +6,12 @@ import { withThemeByDataAttribute } from "@storybook/addon-themes";
 // the one place that CSS is loaded; no story re-types it.
 import "../../parts/ui.css";
 import "./story-chrome.css";
+import { tokenArgTypes, tokenArgs, withTokenArgs } from "./token-controls.ts";
 
 const preview: Preview = {
+  // every story, component or doc, carries the token knobs (Controls panel, grouped by kind)
+  argTypes: tokenArgTypes,
+  args: tokenArgs,
   parameters: {
     // addon-a11y audits the story currently open on its Accessibility panel. "todo" surfaces
     // violations there (and in a CI run of `test-storybook`, were one set up) without failing
@@ -16,6 +20,7 @@ const preview: Preview = {
     backgrounds: { disable: true }, // the page's own --page token already sets a real background
   },
   decorators: [
+    withTokenArgs,
     // the theme switch in the toolbar: sets data-theme on <html>, the same attribute
     // design/tokens.css's manual override reacts to (":root[data-theme=\"dark\"]").
     withThemeByDataAttribute({

@@ -14,15 +14,56 @@ export type ShadowToken = {
   $description?: string;
 };
 
+export type DurationToken = { $type: "duration"; $value: string; $description?: string };
+export type CubicBezierToken = { $type: "cubicBezier"; $value: [number, number, number, number]; $description?: string };
+/** Not a DTCG type (DTCG has no angle yet): cake's own, a CSS angle such as "6deg". */
+export type AngleToken = { $type: "angle"; $value: string; $description?: string };
+export type NumberToken = {
+  $type: "number";
+  $value: number;
+  $description?: string;
+  /** A Storybook control range, for the numbers the stylesheet reads live (not the drawing's build-time numbers). */
+  $extensions?: { "place.cake.control"?: { min: number; max: number; step: number } };
+};
+
 export interface Tokens {
   color: {
     light: Record<string, ColorToken>;
     dark: Record<string, ColorToken>;
     layer: Record<string, ColorToken>;
+    mascot: Record<string, ColorToken>;
   };
   dimension: Record<string, DimensionToken>;
+  duration: Record<string, DurationToken>;
+  cubicBezier: Record<string, CubicBezierToken>;
+  angle: Record<string, AngleToken>;
+  number: Record<string, NumberToken>;
   shadow: Record<string, ShadowToken>;
   fontFamily: Record<string, FontFamilyToken>;
+}
+
+export function cubicBezierValue(v: [number, number, number, number]): string {
+  return `cubic-bezier(${v.join(",")})`;
+}
+
+/** Every token whose CSS value is the same in both themes, in tokens.css order after the
+ * light colours: the layer and mascot colours, then the scalar groups. One list, so render()
+ * and flatten() cannot disagree about which groups exist. */
+function fixedTokens(t: Tokens): { name: string; value: string; description: string; type: string }[] {
+  const out: { name: string; value: string; description: string; type: string }[] = [];
+  const add = (group: Record<string, { $value: unknown; $description?: string }>, type: string, value: (v: any) => string) => {
+    for (const [name, tok] of tokenEntries(group)) out.push({ name, value: value(tok.$value), description: tok.$description ?? "", type });
+  };
+  add(t.color.layer, "color", String);
+  add(t.color.mascot, "color", String);
+  add(t.dimension, "dimension", String);
+  add(t.duration, "duration", String);
+  add(t.cubicBezier, "cubicBezier", cubicBezierValue);
+  add(t.angle, "angle", String);
+  add(t.number, "number", String);
+  add(t.shadow, "shadow", shadowValue);
+  add(t.fontFamily, "fontFamily", fontFamilyValue);
+  return out;
 }
 
 /** A token group (color.light, color.layer, ...) may carry its own "$description" alongside its
@@ -80,19 +121,8 @@ export function flatten(t: Tokens): FlatToken[] {
       type: "color",
     });
   }
-  for (const [name, tok] of tokenEntries(t.color.layer)) {
-    out.push({ name, cssVar: name, light: tok.$value, dark: tok.$value, description: tok.$description ?? "", type: "color" });
-  }
-  for (const [name, tok] of tokenEntries(t.dimension)) {
-    out.push({ name, cssVar: name, light: tok.$value, dark: tok.$value, description: tok.$description ?? "", type: "dimension" });
-  }
-  for (const [name, tok] of tokenEntries(t.shadow)) {
-    const v = shadowValue(tok.$value);
-    out.push({ name, cssVar: name, light: v, dark: v, description: tok.$description ?? "", type: "shadow" });
-  }
-  for (const [name, tok] of tokenEntries(t.fontFamily)) {
-    const v = fontFamilyValue(tok.$value);
-    out.push({ name, cssVar: name, light: v, dark: v, description: tok.$description ?? "", type: "fontFamily" });
+  for (const f of fixedTokens(t)) {
+    out.push({ name: f.name, cssVar: f.name, light: f.value, dark: f.value, description: f.description, type: f.type });
   }
   return out;
 }
@@ -102,10 +132,7 @@ export function flatten(t: Tokens): FlatToken[] {
 export function render(t: Tokens): string {
   const root: string[] = [];
   for (const [name, tok] of tokenEntries(t.color.light)) root.push(`--${name}:${tok.$value}`);
-  for (const [name, tok] of tokenEntries(t.color.layer)) root.push(`--${name}:${tok.$value}`);
-  for (const [name, tok] of tokenEntries(t.dimension)) root.push(`--${name}:${tok.$value}`);
-  for (const [name, tok] of tokenEntries(t.shadow)) root.push(`--${name}:${shadowValue(tok.$value)}`);
-  for (const [name, tok] of tokenEntries(t.fontFamily)) root.push(`--${name}:${fontFamilyValue(tok.$value)}`);
+  for (const f of fixedTokens(t)) root.push(`--${f.name}:${f.value}`);
 
   const dark: string[] = [];
   for (const [name, tok] of tokenEntries(t.color.dark)) dark.push(`--${name}:${tok.$value}`);
@@ -117,4 +144,104 @@ export function render(t: Tokens): string {
     `@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){${dark.join(";")}}}\n` +
     `:root[data-theme="dark"]{${dark.join(";")}}\n`
   );
+}
+
+/** WCAG 2.x relative luminance of a six-digit hex colour. */
+export function luminance(hex: string): number {
+  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) throw new Error(`not a six-digit hex colour: ${hex}`);
+  const [r, g, b] = [1, 3, 5]
+    .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** WCAG 2.x contrast ratio between two hex colours, from 1 to 21. AA asks 4.5 for body text. */
+export function contrastRatio(a: string, b: string): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** The colour pairs cake draws text in: [text token, background token, where]. Both themes are
+ * checked. gen-tokens.test.ts also fails if ui.css sets `color:` from a token missing here. */
+export const TEXT_PAIRS: [string, string, string][] = [
+  ["ink", "page", "body text"],
+  ["ink", "icing", "text on a card"],
+  ["muted", "page", "quiet text"],
+  ["muted", "icing", "quiet text on a card"],
+  ["bad", "page", "bad-news text"],
+  ["bad", "icing", "bad-news text on a card"],
+  ["ok", "page", "good-news text"],
+  ["ok", "icing", "good-news text on a card"],
+  ["loud", "page", "the loud line"],
+  ["loud", "icing", "the loud line on a card"],
+  ["page", "ink", "the current door in the nav, inverted"],
+];
+
+/** Every layer colour a chip can be painted in carries --on-layer text, in both themes. */
+export function chipBackgrounds(t: Tokens): string[] {
+  return tokenEntries(t.color.layer)
+    .map(([name]) => name)
+    .filter((name) => name !== "on-layer");
+}
+
+/** A token's hex in one theme: the dark override when there is one, else its one value. */
+export function colorIn(t: Tokens, theme: "light" | "dark", name: string): string {
+  const pick = t.color[theme]?.[name] ?? t.color.light[name] ?? t.color.layer?.[name];
+  if (!pick) throw new Error(`no colour token ${name}`);
+  return pick.$value;
+}
+
+/** One Storybook control: which token it sets, how, and over what range. */
+export interface TokenControl {
+  name: string;
+  category: "motion" | "size" | "colour";
+  description: string;
+  value: number | string;
+  unit: string;
+  range?: { min: number; max: number; step: number };
+  options?: string[];
+}
+
+/** The smallest a size control goes: half, except where that would fail people. A tap target
+ * never shrinks below its token (44px, above WCAG 2.5.8's 24px), and text never below 0.75rem. */
+function sizeFloor(name: string, v: number): number {
+  if (name === "tap") return v;
+  if (name.startsWith("text-")) return Math.min(v, Math.max(v / 2, 0.75));
+  return v / 2;
+}
+
+/** A slider from about lo to about hi that lands on v exactly: Storybook's range snaps to min + k·step,
+ * so both ends move inward to the nearest whole step from v (never past lo or hi). */
+function onSteps(lo: number, v: number, hi: number, step: number): { min: number; max: number; step: number } {
+  const r = (x: number) => Math.round(x * 1e6) / 1e6;
+  return { min: r(v - step * Math.floor((v - lo) / step + 1e-9)), max: r(v + step * Math.floor((hi - v) / step + 1e-9)), step };
+}
+
+/** The knobs a story offers, all from tokens.json: the live numbers that declare a range (tempo,
+ * sprinkle opacity), every tilt and turn from none to twice its value, every size from half to
+ * twice (tap targets and text floored, see sizeFloor; the breakpoint excepted: @media cannot read a custom property), and every chip colour as
+ * a choice among the chip colours, so no choice can break on-layer text contrast. */
+export function tokenControls(t: Tokens): TokenControl[] {
+  const out: TokenControl[] = [];
+  for (const [name, tok] of tokenEntries(t.number)) {
+    const range = tok.$extensions?.["place.cake.control"];
+    if (range) out.push({ name, category: "motion", description: tok.$description ?? "", value: tok.$value, unit: "", range });
+  }
+  for (const [name, tok] of tokenEntries(t.angle)) {
+    const v = parseFloat(tok.$value);
+    out.push({ name, category: "motion", description: tok.$description ?? "", value: v, unit: "deg", range: onSteps(0, v, v * 2, v >= 20 ? 1 : 0.1) });
+  }
+  for (const [name, tok] of tokenEntries(t.dimension)) {
+    if (name === "bp-wide") continue;
+    const m = tok.$value.match(/^(-?[\d.]+)([a-z%]*)$/);
+    if (!m) continue;
+    const v = parseFloat(m[1]);
+    out.push({ name, category: "size", description: tok.$description ?? "", value: v, unit: m[2], range: onSteps(sizeFloor(name, v), v, v * 2, m[2] === "px" ? 0.5 : 0.05) });
+  }
+  const chips = chipBackgrounds(t);
+  const palette = [...new Set(chips.map((n) => t.color.layer[n].$value))];
+  for (const name of chips) {
+    out.push({ name, category: "colour", description: t.color.layer[name].$description ?? "", value: t.color.layer[name].$value, unit: "", options: palette });
+  }
+  return out;
 }

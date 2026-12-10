@@ -23,6 +23,19 @@
 //!   somewhere other than the remote's name suggests;
 //! - a server-side rule or hook is GitHub's, and is not read here.
 //!
+//! What git runs on the way: every push is `git -c core.fsmonitor=false push …`, so no
+//! fsmonitor program from the clone's configuration is started by it. The clone's hooks still
+//! run, on purpose: signed-serve pushes through the repository's pre-push hook (signed.rs,
+//! docs/signing.md). Ambient credentials are left alone too (a credential helper, or the
+//! `http.https://github.com/.extraheader` that actions/checkout writes and the `eat` job pushes
+//! with); [`token_push_args`] is the push for when cake brings its own token, and empties the
+//! extra headers first so that no configured header goes along with it or replaces it. What a
+//! `-c` cannot reach is the caller's to close: `GIT_SSH_COMMAND` in git's environment beats
+//! `core.sshCommand`, a `url.<base>.insteadOf` rewrite has no fixed key to reset (a
+//! `pushInsteadOf` does not apply to a remote with an explicit `pushurl`), and an extra header
+//! set for a longer URL (`http.https://github.com/owner/.extraheader`) is more specific than
+//! the one reset here.
+//!
 //! Changing a pull request's base (the `PATCH` that `cake serve pr --update` sends) does not
 //! pass through here, on purpose: it moves no branch and puts no commit on a trunk. It only
 //! says where a later merge would go, and the merge is `cake land`'s, which reads the base again
@@ -114,7 +127,7 @@ pub struct Push<'a> {
     pub source: &'a str,
 }
 
-/// The arguments of `git push` for `p`: with a lease, to exactly one branch. The only place in
+/// The arguments git runs with to push `p` (`-c core.fsmonitor=false push …`): with a lease, to exactly one branch. The only place in
 /// cake that writes the word `push` for git to run (a tripwire test looks for another), and it
 /// refuses a trunk before it returns anything to run. The remote and the source follow a `--`,
 /// and neither may look like an option or carry a refspec of its own, so nothing a caller passes
@@ -150,6 +163,8 @@ pub fn push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Ve
     }
     let b = short(p.branch);
     Ok(vec![
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
         "push".to_string(),
         "-q".to_string(),
         format!("--force-with-lease=refs/heads/{b}:{}", p.lease),
@@ -161,6 +176,29 @@ pub fn push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Ve
         p.remote.to_string(),
         format!("{}:refs/heads/{b}", p.source),
     ])
+}
+
+/// The configuration [`token_push_args`] puts before the push: an empty `http.extraHeader`
+/// empties the list of extra headers, and the same for `https://github.com/` (a URL-specific key
+/// beats a plain one, so the plain reset alone would leave actions/checkout's header in place).
+pub const NO_EXTRA_HEADERS: [&str; 4] = [
+    "-c",
+    "http.extraHeader=",
+    "-c",
+    "http.https://github.com/.extraheader=",
+];
+
+/// [`push_args`] for a push that carries a token cake got itself: the same push, after
+/// [`NO_EXTRA_HEADERS`], so no `Authorization` header from git's configuration is sent beside
+/// that token or instead of it. Not for an ambient push: it would drop the header that push
+/// authenticates with.
+pub fn token_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
+    let push = push_args(what, p, trunks)?;
+    Ok(NO_EXTRA_HEADERS
+        .iter()
+        .map(|s| s.to_string())
+        .chain(push)
+        .collect())
 }
 
 /// A full commit id: 40 hex digits (sha1) or 64 (sha256).
@@ -207,6 +245,8 @@ mod tests {
         assert_eq!(
             a,
             [
+                "-c",
+                "core.fsmonitor=false",
                 "push",
                 "-q",
                 "--force-with-lease=refs/heads/cake/one:abc",
@@ -217,6 +257,41 @@ mod tests {
                 "def:refs/heads/cake/one"
             ]
         );
+    }
+
+    /// The clone's hooks are not switched off: signed-serve pushes through the pre-push hook.
+    #[test]
+    fn a_push_keeps_the_clones_hooks_and_its_ambient_headers() {
+        let a = push_args("serve", &p("cake/one"), &["main"]).unwrap();
+        assert!(!a.iter().any(|x| x.contains("hooksPath")), "{a:?}");
+        assert!(!a.iter().any(|x| x.to_ascii_lowercase().contains("extraheader")), "{a:?}");
+    }
+
+    #[test]
+    fn a_push_with_a_token_empties_every_extra_header_first() {
+        let a = token_push_args("serve", &p("cake/one"), &["main"]).unwrap();
+        assert_eq!(
+            a,
+            [
+                "-c",
+                "http.extraHeader=",
+                "-c",
+                "http.https://github.com/.extraheader=",
+                "-c",
+                "core.fsmonitor=false",
+                "push",
+                "-q",
+                "--force-with-lease=refs/heads/cake/one:abc",
+                "--no-recurse-submodules",
+                "--no-follow-tags",
+                "--",
+                "origin",
+                "def:refs/heads/cake/one"
+            ]
+        );
+        // the trunk guard still decides first
+        let e = token_push_args("serve", &p("main"), &["main"]).unwrap_err();
+        assert!(format!("{e}").contains("is a trunk"), "{e}");
     }
 
     #[test]
@@ -362,6 +437,8 @@ mod tests {
         assert_eq!(
             a,
             [
+                "-c".to_string(),
+                "core.fsmonitor=false".to_string(),
                 "push".to_string(),
                 "-q".to_string(),
                 format!("--force-with-lease=refs/heads/wip/bob:{OLD}"),

@@ -1,6 +1,8 @@
 //! A signed order's plan is the one committed in the target's pinned wip, and no other. `pin` reads it
 //! with `git show <wip>:<path>` once, before anything is hashed, and every later read and every child
 //! `cake` of this run gets that copy. A plan file on the host cannot change what an order says or sends.
+//! A target whose wip is on a box (`box = { url, branch }`) has it fetched from there first, when the
+//! serving clone lacks it, and held to the pinned commit (`from_box`).
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
@@ -61,6 +63,9 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
     if t.wip.len() != 40 || !t.wip.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("the target's wip `{}` is not a full commit id, so it pins nothing", t.wip);
     }
+    if let Some(b) = &t.from_box {
+        from_box(t, b)?;
+    }
     let o = Command::new("git")
         .arg("-C")
         .arg(&t.clone)
@@ -77,4 +82,89 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
         );
     }
     Ok(o.stdout)
+}
+
+/// A wip on a box without push credentials, as the targets file declares it:
+/// `box = { url = "<git url or path>", branch = "wip/<name>" }`. The serving clone fetches the
+/// branch from there; nothing is ever pushed to it.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WipBox {
+    pub url: String,
+    pub branch: String,
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let o = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    if !o.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Bring the pinned wip into the serving clone from the target's box, when the clone lacks it.
+/// The box's branch is fetched into `refs/cake/box/<branch>` (never a branch, never origin's
+/// refs) and must be exactly the pinned commit; anything else is an error, and the target then
+/// gets no order and nothing of it is sent. A clone that already has the commit is not fetched
+/// into: a commit id names its content, so the box has nothing to add.
+///
+/// What the fetch writes to the serving clone, when it runs (at listing and at carry-out alike):
+/// the ref `refs/cake/box/<branch>`, `FETCH_HEAD`, and the box's objects. Nothing else.
+///
+/// The fetch speaks only file, ssh and https (`GIT_ALLOW_PROTOCOL`, set here over any value the
+/// caller had), so an `ext::` URL or a `<helper>::<address>` URL runs no command; it never prompts
+/// (`GIT_TERMINAL_PROMPT=0`, ssh in batch mode), so a box that asks for a password fails at once
+/// instead of holding every listing. A URL that is the name of one of the clone's remotes is
+/// refused: git would fetch from that remote, not from the box the targets file meant.
+fn from_box(t: &Target, b: &WipBox) -> Result<()> {
+    let present = git(&t.clone, &["cat-file", "-e", &format!("{}^{{commit}}", t.wip)]).is_ok();
+    if present {
+        return Ok(());
+    }
+    let url = b.url.trim();
+    if url.is_empty() || url.starts_with('-') || url.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        bail!("the target's box url {:?} is not a repository to fetch from; nothing was fetched", b.url);
+    }
+    if git(&t.clone, &["remote"])?.lines().any(|r| r == url) {
+        bail!(
+            "the target's box url {url:?} is the name of a remote of {}, so git would fetch from that remote and not from a box; give the box's URL or path; nothing was fetched",
+            t.clone.display()
+        );
+    }
+    let branch = b.branch.as_str();
+    if !branch.starts_with("wip/")
+        || git(&t.clone, &["check-ref-format", &format!("refs/heads/{branch}")]).is_err()
+    {
+        bail!("the target's box branch {branch:?} is not a wip branch (wip/*); nothing was fetched");
+    }
+    let kept = format!("refs/cake/box/{branch}");
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(&t.clone)
+        .args(["-c", "protocol.ext.allow=never", "fetch", "-q", "--no-tags", "--"])
+        .arg(url)
+        .arg(format!("+refs/heads/{branch}:{kept}"))
+        .env("GIT_ALLOW_PROTOCOL", "file:ssh:https")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if !o.status.success() {
+        bail!(
+            "fetch the wip {branch:?} from the box {url:?}: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    let got = git(&t.clone, &["rev-parse", "-q", "--verify", &format!("{kept}^{{commit}}")])?;
+    if got != t.wip {
+        bail!(
+            "the box {url:?} holds {got} for {branch:?}, not the pinned wip {}: nothing is ordered or sent from it until the pin and the box agree",
+            t.wip
+        );
+    }
+    Ok(())
 }
