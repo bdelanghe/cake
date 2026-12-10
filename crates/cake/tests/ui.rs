@@ -577,14 +577,32 @@ fn a_wip_that_stands_itself_needs_him_only_when_its_stand_did_not_finish() {
     let s = standing_page(3, T, "wip/x", on, at, rec("reice-failed", 3, "re-ice failed: x; the stand was NOT undone: y", NEW));
     let a = get(&s, "/attention");
     assert!(a.contains("could not finish: re-ice failed") && !a.contains("as it was"), "{a}");
-    // a stand whose fetch failed counts 0 behind: the sentence takes the snapshot's count
-    let s = standing_page(3, T, "wip/x", on, at, rec("left-untouched", 0, "fetch failed", NEW));
+    // a stand that stopped before it counted says 0 behind: the sentence takes the snapshot's count
+    let s = standing_page(3, T, "wip/x", on, at, rec("left-untouched", 0, "origin has no main", NEW));
     let a = get(&s, "/attention");
     assert!(a.contains("The wip of o/r is 3 commits behind main. cake tried"), "{a}");
     // a stuck stand newer than a snapshot that says 0 behind is still the item, without a count
-    let s = standing_page(0, T, "wip/x", on, at, rec("left-untouched", 0, "fetch failed", NEW));
+    let s = standing_page(0, T, "wip/x", on, at, rec("left-untouched", 0, "origin has no main", NEW));
     let a = get(&s, "/attention");
     assert!(a.contains("The wip of o/r is behind main. cake tried"), "{a}");
+}
+
+/// A stand skipped only because another run held the clone, or because the fetch failed, says
+/// nothing about the wip: it raises no item of its own, and the snapshot's rule holds.
+#[test]
+fn a_stand_skipped_for_the_lock_or_the_fetch_leaves_the_snapshots_rule() {
+    let at = "cake-x/stand.json";
+    let on = "stand = true\n";
+    for cause in ["lock", "fetch"] {
+        let r = Some(
+            serde_json::json!({ "state": "left-untouched", "behind": 0, "reason": "skipped", "at": NEW, "transient": cause })
+                .to_string(),
+        );
+        let a = get(&standing_page(0, T, "wip/x", on, at, r.clone()), "/attention");
+        assert!(a.contains("Nothing needs you.") && !a.contains("behind main"), "{cause}: {a}");
+        let a = get(&standing_page(3, T, "wip/x", on, at, r), "/attention");
+        assert!(a.contains(SNAPSHOT_ITEM) && !a.contains("cake tried"), "{cause}: {a}");
+    }
 }
 
 /// The record decides only when it is readable and newer than the snapshot; otherwise the
@@ -609,9 +627,10 @@ fn a_missing_unreadable_or_stale_stand_record_falls_back_to_the_snapshot() {
     // a stale stuck record beside a snapshot that says 0 behind: nothing
     let a = get(&standing_page(0, T, "wip/x", on, at, rec("left-untouched", 3, "conflict", OLD)), "/attention");
     assert!(a.contains("Nothing needs you.") && !a.contains("behind main"), "{a}");
-    // a record for another wip branch than the snapshot's is not this row's
+    // a record for another wip branch than the snapshot's is not this row's: the fresh not-behind
+    // record would hide the item if it were read, so the snapshot's own item shows the filter
     let a = get(&standing_page(3, T, "wip/y", on, at, rec("not-behind", 0, "", NEW)), "/attention");
-    assert!(!a.contains("cake tried"), "{a}");
+    assert!(a.contains(SNAPSHOT_ITEM), "{a}");
 }
 
 /// `stand_record`: the page reads the record where the entry says, and an entry with only

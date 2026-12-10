@@ -216,6 +216,36 @@ fn main_moving_between_two_passes_is_stood_pushed_and_served_by_the_next_pass() 
     assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), new);
 }
 
+/// Another standing run holds the clone: the pass skips the stand, says so in its detail as
+/// skipped and tried again next pass (not "did not finish"), and the record carries
+/// `transient: "lock"`, so the page raises no item of its own for it.
+#[test]
+fn a_stand_skipped_for_a_held_lock_is_named_as_skipped_in_the_pass() {
+    let w = world();
+    let t = standing(&w, "o/r", "stand = true\n");
+    assert_eq!(watch(&w, &t)[0]["state"], "served");
+    move_main(&w, "d.txt", "d\n");
+    let lock = w.work.join(".git/cake-stand.lock");
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+        .unwrap();
+    holder.lock().unwrap();
+    let local = git(&w.work, &["rev-parse", "wip/x"]);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "left-untouched", "{v}");
+    assert_eq!(v[0]["stand"]["transient"], "lock", "{v}");
+    let detail = v[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("the stand was skipped this pass (another standing run holds the clone) and is tried again next pass"),
+        "{detail}"
+    );
+    assert_eq!(git(&w.work, &["rev-parse", "wip/x"]), local, "the wip was left to the holder");
+}
+
 /// A stand that conflicts leaves the wip exactly as it was, names the reason in the pass and in
 /// the record (the attention item), and the pass goes on to serve.
 #[test]

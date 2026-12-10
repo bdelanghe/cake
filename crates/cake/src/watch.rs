@@ -174,7 +174,19 @@ pub fn watch_once(cake: &str, t: &Targets, state: &Path, land: bool) -> Result<V
             },
         };
         if let Some(s) = &stood {
-            if s.needs_attention() {
+            if let Some(why) = &s.transient {
+                // nothing is known about the wip: no attention item, the next pass tries again
+                let cause = if why == crate::standing::TRANSIENT_LOCK {
+                    "another standing run holds the clone"
+                } else {
+                    "the fetch from origin failed"
+                };
+                o.detail = format!(
+                    "the stand was skipped this pass ({cause}) and is tried again next pass: {}; {}",
+                    s.line(),
+                    o.detail
+                );
+            } else if s.needs_attention() {
                 o.detail = format!("the stand did not finish: {}; {}", s.line(), o.detail);
             } else if s.state != crate::standing::NOT_BEHIND {
                 o.detail = format!("{}; {}", s.line(), o.detail);
