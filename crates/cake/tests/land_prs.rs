@@ -29,14 +29,16 @@ method=$3
 path=${4%%\?*}
 case "$method $path" in
   'GET repos/o/r')
-    reply '200 OK'; printf '{"default_branch":"main","full_name":"o/r"}' ;;
+    if [ -f "$D/no-push" ]; then may=false; else may=true; fi
+    reply '200 OK'; printf '{"default_branch":"main","full_name":"o/r","permissions":{"push":%s}}' "$may" ;;
   'GET repos/o/r/rules/branches/main')
     reply '200 OK'; cat "$D/rules.json" ;;
   'GET repos/o/r/commits/'*'/check-runs')
+    if [ -f "$D/checks-403" ]; then reply '403 Forbidden'; printf '{"message":"API rate limit exceeded"}'; exit 0; fi
     reply '200 OK'; cat "$D/checks.json" ;;
   'GET repos/o/r/commits/'*)
     sha=${path##*/}
-    if git -C "$O" cat-file commit "$sha" 2>/dev/null | sed '/^$/q' | grep -q '^gpgsig '; then v=true; why=valid; else v=false; why=unsigned; fi
+    if [ ! -f "$D/unverified" ] && git -C "$O" cat-file commit "$sha" 2>/dev/null | sed '/^$/q' | grep -q '^gpgsig '; then v=true; why=valid; else v=false; why=unsigned; fi
     reply '200 OK'; printf '{"sha":"%s","commit":{"verification":{"verified":%s,"reason":"%s"}}}' "$sha" "$v" "$why" ;;
   'PUT repos/o/r/pulls/'*'/merge')
     n=${path%/merge}; n=${n##*/}; d="$D/pr/$n"
@@ -50,11 +52,13 @@ case "$method $path" in
     tree=$(git -C "$O" merge-tree --write-tree --merge-base="$(git -C "$O" merge-base "$tip" "$sha")" "$tip" "$sha" | head -n 1)
     new=$(git -C "$O" -c user.name=GitHub -c user.email=noreply@github.com commit-tree -p "$tip" -m "squash of #$n" "$tree")
     git -C "$O" update-ref refs/heads/main "$new"
-    echo merged > "$d/state"; echo "$sha" > "$d/head"
+    echo merged > "$d/state"; echo "$sha" > "$d/head"; echo "$new" > "$d/merge_commit"
     reply '200 OK'; printf '{"merged":true,"sha":"%s"}' "$new" ;;
   'PATCH repos/o/r/pulls/'*)
     n=${path##*/}
-    printf '%s' "$body" | sed -n 's/.*"base":"\([^"]*\)".*/\1/p' > "$D/pr/$n/base"
+    if [ ! -f "$D/patch-ignored" ]; then
+      printf '%s' "$body" | sed -n 's/.*"base":"\([^"]*\)".*/\1/p' > "$D/pr/$n/base"
+    fi
     reply '200 OK'; printf '{"number":%s}' "$n" ;;
   'GET repos/o/r/pulls/'*)
     n=${path##*/}; d="$D/pr/$n"
@@ -64,8 +68,8 @@ case "$method $path" in
     state=open; merged=false
     case "$(cat "$d/state")" in merged) state=closed; merged=true ;; closed) state=closed ;; esac
     reply '200 OK'
-    printf '{"number":%s,"state":"%s","merged":%s,"title":"%s","draft":%s,"node_id":"PR_%s","mergeable_state":"%s","head":{"ref":"%s","sha":"%s","repo":{"full_name":"o/r"}},"base":{"ref":"%s"}}' \
-      "$n" "$state" "$merged" "$(cat "$d/title")" "$(cat "$d/draft")" "$n" "$(cat "$d/mergeable")" "$branch" "$head" "$(cat "$d/base")" ;;
+    printf '{"number":%s,"state":"%s","merged":%s,"merge_commit_sha":"%s","title":"%s","draft":%s,"node_id":"PR_%s","mergeable_state":"%s","head":{"ref":"%s","sha":"%s","repo":{"full_name":"o/r"}},"base":{"ref":"%s"}}' \
+      "$n" "$state" "$merged" "$(cat "$d/merge_commit" 2>/dev/null)" "$(cat "$d/title")" "$(cat "$d/draft")" "$n" "$(cat "$d/mergeable")" "$branch" "$head" "$(cat "$d/base")" ;;
   *)
     reply '404 Not Found'; printf '{"message":"Not Found"}' ;;
 esac
@@ -249,16 +253,24 @@ impl World {
         self.dir.join("state")
     }
 
-    /// `cake land --github gh --state <state> <args>`, with every sleep cut to nothing.
-    fn land(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
-            .current_dir(&self.dir)
+    /// `cake land --github gh`, run in the world's directory with every sleep cut to nothing;
+    /// the caller adds `--state` and the rest.
+    fn cake(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
+        c.current_dir(&self.dir)
             .env("CAKE_GH", &self.gh)
             .env("CAKE_LAND_REMOTE", &self.origin)
             .env("CAKE_LAND_POLL_MS", "0")
             .env("GIT_CONFIG_GLOBAL", &self.config)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args(["land", "--github", "gh"])
+            .env_remove("GH_HOST")
+            .args(["land", "--github", "gh"]);
+        c
+    }
+
+    /// `cake land --github gh --state <state> <args>`.
+    fn land(&self, args: &[&str]) -> Output {
+        self.cake()
             .arg("--state")
             .arg(self.state())
             .args(args)
@@ -345,14 +357,24 @@ fn a_dry_run_names_each_pull_request_result_first_and_signs_nothing() {
     let queue = queue.to_string_lossy().to_string();
     let o = w.land(&["--queue", &queue]);
     assert!(o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    let lines: Vec<&str> = text.lines().collect();
     assert_eq!(
-        out(&o).lines().collect::<Vec<_>>(),
+        lines[..2],
         [
             "would sign: 7 the second line was too quiet (1 file, +1 -1; signed at the start)",
             "would sign: 8 Add b (1 file, +1 -0; signed at the start)",
-            "dry run: nothing was signed, pushed or merged; --apply does it",
         ]
     );
+    // the last line names the exact command that acts: the same words, then --apply
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(
+        lines[2].starts_with(
+            "dry run: nothing was signed, pushed or merged; to act: cake land --github gh --state "
+        ),
+        "{text}"
+    );
+    assert!(lines[2].contains(" --queue ") && lines[2].ends_with(" --apply"), "{text}");
     // the same as one JSON object, for a page to read
     let o = w.land(&["--queue", &queue, "--json"]);
     assert!(o.status.success(), "{}", all(&o));
@@ -373,6 +395,7 @@ fn a_dry_run_names_each_pull_request_result_first_and_signs_nothing() {
             "detail": "1 file, +1 -1; signed at the start",
             "signed_head": null,
             "stacked_on": null,
+            "queued_head": null,
         })
     );
     assert_eq!(v["prs"][1]["number"], 8);
@@ -410,12 +433,19 @@ fn apply_signs_one_commit_pushes_it_with_a_lease_and_merges_exactly_that_head() 
     let head = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
     w.pr(7, "Shout the second line", "fix/one", "main", true);
     let base = w.at("main");
-    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    // a relative --state: git runs inside the clone, so the state directory is made absolute
+    let o = w
+        .cake()
+        .args(["--state", "state", "--github-repo", "o/r", "--prs", "7", "--apply"])
+        .output()
+        .unwrap();
     assert!(o.status.success(), "{}", all(&o));
     assert_eq!(
         out(&o).lines().collect::<Vec<_>>(),
         ["landed: 7 Shout the second line (1 file, +1 -1; signed at the start)"]
     );
+    // the lock is gone when the run is over
+    assert!(!w.state().join("lock").exists());
     // one signature, recorded with the head it replaced
     assert_eq!(w.signatures(), 1);
     let heads = w.heads();
@@ -425,9 +455,10 @@ fn apply_signs_one_commit_pushes_it_with_a_lease_and_merges_exactly_that_head() 
     // the signed commit: one commit on the trunk's tip, with the pull request's title and commits
     assert_eq!(w.at(&format!("{signed}^")), base);
     assert!(w.git(&w.origin, &["cat-file", "commit", &signed]).contains("\ngpgsig "));
+    // (no `(#7)` in the subject: GitHub's squash adds the number itself)
     assert_eq!(
         w.git(&w.origin, &["log", "-1", "--format=%B", &signed]),
-        "Shout the second line (#7)\n\n- shout two"
+        "Shout the second line\n\n- shout two"
     );
     assert_eq!(w.git(&w.origin, &["diff", "--name-only", &base, &signed]), "a.txt");
     // it is what the branch holds and exactly what the merge named
@@ -591,7 +622,7 @@ fn a_pull_request_stacked_on_one_that_landed_carries_only_its_own_change() {
     );
     assert_eq!(
         w.git(&w.origin, &["log", "-1", "--format=%B", &signed]),
-        "Add two (#8)\n\n- add two"
+        "Add two\n\n- add two"
     );
     // pointed at the trunk before its checks were waited for
     let log = w.log();
@@ -636,11 +667,10 @@ fn a_pull_request_that_conflicts_after_an_earlier_one_is_not_signed_ahead() {
     let o = w.land(&["--github-repo", "o/r", "--prs", "7,8"]);
     assert!(!o.status.success(), "{}", all(&o));
     assert_eq!(
-        out(&o).lines().collect::<Vec<_>>(),
+        out(&o).lines().collect::<Vec<_>>()[..2],
         [
             "would sign: 7 Shout the second line (1 file, +1 -1; signed at the start)",
             "conflict: 8 it does not go onto main cleanly: a.txt",
-            "dry run: nothing was signed, pushed or merged; --apply does it",
         ]
     );
     let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--apply"]);
@@ -651,6 +681,228 @@ fn a_pull_request_that_conflicts_after_an_earlier_one_is_not_signed_ahead() {
     assert_eq!(lines[1], "conflict: 8 it does not go onto main cleanly: a.txt");
     assert_eq!(w.signatures(), 1);
     assert_eq!(w.at("fix/two"), two);
+}
+
+/// 8's base is 7's branch, and 7 has not landed and is not before it in the queue. Its tree on
+/// the trunk would carry 7's change too, under 8's title: it stops instead, in the dry run and
+/// in the real one, alone or queued before its parent. Nothing is signed or re-pointed.
+#[test]
+fn a_pull_request_whose_base_has_not_landed_is_stopped_not_landed_with_its_parents_change() {
+    let w = world();
+    w.branch("stack/one", "main", &[("one.txt", "1\n")], "add one");
+    let two = w.branch("stack/two", "stack/one", &[("two.txt", "2\n")], "add two");
+    w.pr(7, "Add one", "stack/one", "main", false);
+    w.pr(8, "Add two", "stack/two", "stack/one", false);
+    let stop = "stopped: 8 its base is stack/one, which is not landed and not earlier in this queue: land that first or put it before this one";
+    let o = w.land(&["--github-repo", "o/r", "--prs", "8"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert_eq!(out(&o).lines().next(), Some(stop));
+    for prs in ["8", "8,7"] {
+        let o = w.land(&["--github-repo", "o/r", "--prs", prs, "--apply"]);
+        assert!(!o.status.success(), "{prs}: {}", all(&o));
+        let text = out(&o);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], stop, "{prs}");
+        if prs == "8,7" {
+            assert_eq!(lines[1], "not reached: 7", "{text}");
+        }
+    }
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(w.writes(), Vec::<String>::new());
+    assert_eq!(w.at("stack/two"), two);
+}
+
+/// `--prs 7@<head>` (the queue file's `head`): the head it was queued at. A session pushed
+/// since: nothing is signed. Queued at the head it has, it lands, and the signed commit that
+/// replaces that head on the way is still the queued one.
+#[test]
+fn a_head_that_moved_since_it_was_queued_stops_before_any_signature() {
+    let w = world();
+    let queued = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let now = w.branch("fix/one", "fix/one", &[("c.txt", "later\n")], "pushed after the dry run");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &format!("7@{queued}"), "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        out(&o).starts_with("stopped: 7 the head moved since it was queued: it is "),
+        "{}",
+        all(&o)
+    );
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(w.at("fix/one"), now);
+
+    let o = w.land(&["--github-repo", "o/r", "--prs", &format!("7@{now}"), "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+    assert_eq!(w.signatures(), 1);
+}
+
+/// Before any signature: the account gh acts as must be able to push. And the first commit
+/// signed ahead must show as verified before the others are signed: here it does not, so one
+/// signature is spent, one branch is rewritten, and the second pull request is untouched.
+#[test]
+fn no_push_right_stops_before_a_signature_and_an_unverified_first_commit_stops_the_rest() {
+    let w = world();
+    let (_, two) = two_independent(&w);
+    std::fs::write(w.data.join("no-push"), "").unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("may not push to o/r"), "{}", all(&o));
+    assert_eq!(w.signatures(), 0);
+    // a dry run signs nothing, and needs no push right
+    assert!(w.land(&["--github-repo", "o/r", "--prs", "7,8"]).status.success());
+
+    std::fs::remove_file(w.data.join("no-push")).unwrap();
+    std::fs::write(w.data.join("unverified"), "").unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[0].starts_with("stopped: 7 GitHub does not show the first signed commit "),
+        "{text}"
+    );
+    assert!(lines[0].contains("Only this one branch was rewritten"), "{text}");
+    assert_eq!(lines[1], "not reached: 8");
+    assert_eq!(w.signatures(), 1);
+    assert_eq!(w.at("fix/two"), two);
+    assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// A check-runs read that GitHub refuses is not "nothing has reported yet": after three in a
+/// row the run stops with what GitHub said, instead of waiting out its 30 minutes.
+#[test]
+fn a_checks_read_that_fails_stops_with_what_github_said() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(w.data.join("checks-403"), "").unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(text.starts_with("stopped: 7 its checks could not be read"), "{text}");
+    assert!(text.contains("API rate limit exceeded"), "{text}");
+    let reads = w.log().iter().filter(|l| l.contains("/check-runs")).count();
+    assert_eq!(reads, 3);
+    assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// gh sent to another host by GH_HOST would read and merge there while git pushes to
+/// github.com: refused before anything is read or made.
+#[test]
+fn a_gh_host_that_is_not_github_com_is_refused() {
+    let w = world();
+    two_independent(&w);
+    let o = w
+        .cake()
+        .env("GH_HOST", "ghe.example.com")
+        .arg("--state")
+        .arg(w.state())
+        .args(["--github-repo", "o/r", "--prs", "7,8", "--apply"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("GH_HOST is ghe.example.com"), "{}", all(&o));
+    assert_eq!(w.log(), Vec::<String>::new());
+    assert!(!w.state().exists());
+}
+
+/// 7 was landed by the old script: it is merged on GitHub, its change is on main, and this
+/// state directory has no record of it. 8 was stacked on it. With the script's heads file
+/// (`<pr> <original head>`) 8 is seen as stacked on 7 and merged against 7's original head.
+#[test]
+fn a_heads_file_from_the_script_makes_a_child_of_a_script_landed_parent_stacked() {
+    let w = world();
+    let one = w.branch("stack/one", "main", &[("one.txt", "1\n")], "add one");
+    w.branch("stack/two", "stack/one", &[("two.txt", "2\n")], "add two");
+    // the script's landing of 7: its change on main as one commit, and the pull request merged
+    let landed = w.branch("main", "main", &[("one.txt", "1\n")], "Add one (#7)");
+    w.pr(7, "Add one", "stack/one", "main", false);
+    w.set(7, "state", "merged");
+    w.set(7, "head", &one);
+    w.set(7, "merge_commit", &landed);
+    w.pr(8, "Add two", "stack/two", "main", false);
+    let heads = w.dir.join("landed-heads");
+    std::fs::write(&heads, format!("7 {one}\n")).unwrap();
+
+    let o = w.land(&["--github-repo", "o/r", "--prs", "8", "--json"]);
+    assert!(o.status.success(), "{}", all(&o));
+    let v: Value = serde_json::from_str(&out(&o)).unwrap();
+    assert!(v["prs"][0]["stacked_on"].is_null(), "{v}");
+
+    let o = w.land(&[
+        "--github-repo",
+        "o/r",
+        "--prs",
+        "8",
+        "--json",
+        "--heads-from",
+        &heads.to_string_lossy(),
+    ]);
+    assert!(o.status.success(), "{}", all(&o));
+    let v: Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v["prs"][0]["stacked_on"], 7, "{v}");
+    assert_eq!(v["prs"][0]["state"], "would-sign");
+    assert_eq!(v["prs"][0]["detail"], "1 file, +1 -0; signed at the start");
+}
+
+/// GitHub answers the re-point with a 200 and does not do it (the stand-in ignores the PATCH).
+/// The base is read once more just before the merge, and a base that is not the trunk stops:
+/// the merge would have gone into 7's branch.
+#[test]
+fn a_base_that_is_not_the_trunk_just_before_the_merge_stops_it() {
+    let w = world();
+    w.branch("stack/one", "main", &[("one.txt", "1\n")], "add one");
+    w.branch("stack/two", "stack/one", &[("two.txt", "2\n")], "add two");
+    w.pr(7, "Add one", "stack/one", "main", false);
+    w.pr(8, "Add two", "stack/two", "stack/one", false);
+    std::fs::write(w.data.join("patch-ignored"), "").unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].starts_with("landed: 7 "), "{text}");
+    assert!(
+        lines[1].starts_with("stopped: 8 its base is stack/one just before the merge, not main"),
+        "{text}"
+    );
+    assert_eq!(
+        w.writes(),
+        [
+            "api -X PUT repos/o/r/pulls/7/merge -i --input -",
+            "api -X PATCH repos/o/r/pulls/8 -i --input -",
+        ]
+    );
+}
+
+/// One run per state directory: a lock held by a live process stops a second run before it
+/// reads anything; a lock left by a process that is gone is taken over, and removed at the end.
+#[test]
+fn a_live_lock_stops_the_run_and_a_dead_one_is_taken_over() {
+    let w = world();
+    two_independent(&w);
+    std::fs::create_dir_all(w.state()).unwrap();
+    let lock = w.state().join("lock");
+    // held by this test's own process, which is alive
+    std::fs::write(&lock, format!("{}\n", std::process::id())).unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr)
+            .contains(&format!("another cake land is running here (pid {}", std::process::id())),
+        "{}",
+        all(&o)
+    );
+    assert_eq!(w.log(), Vec::<String>::new());
+    assert!(lock.exists());
+    // held by a process that has ended
+    let mut gone = Command::new("true").spawn().unwrap();
+    let pid = gone.id();
+    gone.wait().unwrap();
+    std::fs::write(&lock, format!("{pid}\n")).unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(!lock.exists());
 }
 
 #[test]

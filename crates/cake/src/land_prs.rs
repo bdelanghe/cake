@@ -24,8 +24,8 @@
 //! - `land.jsonl`: one JSON line per event (signed, pushed, merged, stopped);
 //! - `message-<pr>.txt`: the message of the last commit signed for that pull request.
 //!
-//! Two runs on one state directory at once are not locked out: the lease refuses the second
-//! push and the merge names its head, so nothing is overwritten, but a signature is wasted.
+//! - `lock`: the pid of the run that holds this state directory. A second run stops before it
+//!   reads anything; a lock whose holder is gone (a killed run) is taken over.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ pub const CONFLICT: &str = "conflict";
 pub const STOPPED: &str = "stopped";
 pub const NOT_REACHED: &str = "not-reached";
 
-const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--github gh]\n       cake land --github-repo owner/name --prs 218,219 [--apply] [--one-at-a-time] [--json] [--state DIR] [--github gh]";
+const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--github gh]";
 
 // ---------------------------------------------------------------- the queue
 
@@ -66,6 +66,7 @@ struct QueueFile {
 struct QueuePr {
     number: u64,
     why: Option<String>,
+    head: Option<String>,
 }
 
 /// One pull request of the queue.
@@ -73,6 +74,9 @@ struct QueuePr {
 pub struct Entry {
     pub number: u64,
     pub why: Option<String>,
+    /// the head commit the queue was written for: any other head stops this pull request
+    /// before a signature
+    pub head: Option<String>,
 }
 
 /// What to land, in landing order.
@@ -113,9 +117,17 @@ fn queue_of(repo: &str, why: Option<String>, prs: Vec<Entry>) -> Result<Queue> {
             );
         }
         let why = one_line(&format!("pull request {}", e.number), e.why)?;
+        let head = match e.head.map(|h| h.trim().to_ascii_lowercase()) {
+            Some(h) if !trunk::is_commit_id(&h) => bail!(
+                "pull request {}: its head `{h}` is not a full commit id; nothing was done",
+                e.number
+            ),
+            h => h,
+        };
         out.push(Entry {
             number: e.number,
             why,
+            head,
         });
     }
     Ok(Queue {
@@ -126,7 +138,7 @@ fn queue_of(repo: &str, why: Option<String>, prs: Vec<Entry>) -> Result<Queue> {
 }
 
 /// The queue a `--queue` file declares: `repo`, an optional `why`, and `[[pr]]` tables of
-/// `number` and an optional `why`, in landing order.
+/// `number`, an optional `why` and an optional `head` (a full commit id), in landing order.
 pub fn parse_queue(text: &str) -> Result<Queue> {
     let f: QueueFile = toml::from_str(text)
         .map_err(|e| anyhow::anyhow!("not a landing queue: {e}; nothing was done"))?;
@@ -136,22 +148,32 @@ pub fn parse_queue(text: &str) -> Result<Queue> {
         .map(|p| Entry {
             number: p.number,
             why: p.why,
+            head: p.head,
         })
         .collect();
     queue_of(&f.repo, f.why, prs)
 }
 
-/// The queue `--github-repo o/r --prs 1,2,3` names: the same thing without the whys.
+/// The queue `--github-repo o/r --prs 1,2@<head>,3` names: the same thing without the whys.
+/// `N@<full commit id>` is the queue file's `head`.
 pub fn parse_prs(repo: &str, list: &str) -> Result<Queue> {
     let mut prs = vec![];
     for word in list.split(',') {
         let w = word.trim();
-        let number: u64 = w.parse().map_err(|_| {
+        let (digits, head) = match w.split_once('@') {
+            Some((d, h)) => (d, Some(h.to_string())),
+            None => (w, None),
+        };
+        let number: u64 = digits.parse().map_err(|_| {
             anyhow::anyhow!(
-                "--prs takes pull request numbers separated by commas, and `{w}` is not one; nothing was done"
+                "--prs takes pull request numbers separated by commas (N, or N@<head commit>), and `{w}` is not one; nothing was done"
             )
         })?;
-        prs.push(Entry { number, why: None });
+        prs.push(Entry {
+            number,
+            why: None,
+            head,
+        });
     }
     queue_of(repo, None, prs)
 }
@@ -177,6 +199,8 @@ pub struct View {
     pub merge_state: String,
     /// the head branch is in the repository itself, not in a fork
     pub same_repo: bool,
+    /// the commit a merged pull request became on its base (`merge_commit_sha`)
+    pub merge_commit: String,
 }
 
 pub fn view_of(repo: &str, n: u64, v: &Value) -> Result<View> {
@@ -194,6 +218,7 @@ pub fn view_of(repo: &str, n: u64, v: &Value) -> Result<View> {
         same_repo: v["head"]["repo"]["full_name"]
             .as_str()
             .is_some_and(|f| f.eq_ignore_ascii_case(repo)),
+        merge_commit: text(&v["merge_commit_sha"]),
     };
     if view.state.is_empty() || view.branch.is_empty() || !trunk::is_commit_id(&view.head) {
         bail!("GitHub's answer for pull request {n} names no state, no branch or no head commit");
@@ -235,6 +260,151 @@ pub fn parse_heads(text: &str) -> Result<Vec<Record>> {
         }
     }
     Ok(out)
+}
+
+/// The lines of a `--heads-from` file, the landing script's own record: `<pr> <original head>`
+/// (a third word is allowed and ignored). They say only what a later pull request may stand on:
+/// no commit in such a file counts as signed by this state directory.
+pub fn parse_script_heads(text: &str) -> Result<Vec<(u64, String)>> {
+    let mut out = vec![];
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let w: Vec<&str> = line.split_whitespace().collect();
+        match (w.len(), w.first().and_then(|n| n.parse::<u64>().ok())) {
+            (2 | 3, Some(pr)) if trunk::is_commit_id(w[1]) => {
+                out.push((pr, w[1].to_string()));
+            }
+            _ => bail!(
+                "line {} is not `<pr> <original head>`; nothing was done",
+                i + 1
+            ),
+        }
+    }
+    Ok(out)
+}
+
+/// Is `head` the head the queue names for this pull request, or a commit this state directory
+/// signed in its place (at once, or after signing again)?
+pub fn is_queued_head(records: &[Record], pr: u64, head: &str, queued: &str) -> bool {
+    let mut at = head;
+    for _ in 0..=records.len() {
+        if at == queued {
+            return true;
+        }
+        match records.iter().find(|r| r.pr == pr && r.signed == at) {
+            Some(r) => at = r.original.as_str(),
+            None => return false,
+        }
+    }
+    false
+}
+
+/// The newest run of each check name in a check-runs list (`{check_runs: [...]}`; run ids grow,
+/// so the highest id per name is the newest). Read without the generated types, so a conclusion
+/// they do not know (`stale`) is a conclusion to judge, not a list that cannot be read.
+pub fn newest_runs(v: &Value) -> Result<Vec<Run>> {
+    let list = v["check_runs"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("not a check-runs list"))?;
+    let mut by: BTreeMap<String, (i64, Run)> = BTreeMap::new();
+    for r in list {
+        let (Some(id), Some(name), Some(status)) =
+            (r["id"].as_i64(), r["name"].as_str(), r["status"].as_str())
+        else {
+            bail!("a check run without an id, a name or a status");
+        };
+        if by.get(name).is_none_or(|x| x.0 < id) {
+            let run = Run {
+                name: name.to_string(),
+                status: status.to_string(),
+                conclusion: r["conclusion"].as_str().unwrap_or("").to_string(),
+                url: r["html_url"].as_str().unwrap_or("").to_string(),
+            };
+            by.insert(name.to_string(), (id, run));
+        }
+    }
+    Ok(by.into_values().map(|x| x.1).collect())
+}
+
+/// The host `GH_HOST` would send gh to, when it is not github.com: the signed commit is pushed
+/// to github.com, so the pull requests, the rules and the merge must be read and sent there too.
+pub fn other_host(github: &str, gh_host: Option<&str>) -> Option<String> {
+    let h = gh_host?.trim();
+    (github == "gh" && !h.is_empty() && !h.eq_ignore_ascii_case("github.com"))
+        .then(|| h.to_string())
+}
+
+/// The command that does what a dry run showed: the same words, then `--apply`. A word with
+/// anything but plain characters in it is quoted for a shell.
+pub fn apply_command(args: &[String]) -> String {
+    let mut words = vec!["cake".to_string()];
+    for a in args {
+        let plain = !a.is_empty()
+            && a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./,:@=+".contains(c));
+        words.push(if plain {
+            a.clone()
+        } else {
+            format!("'{}'", a.replace('\'', "'\\''"))
+        });
+    }
+    words.push("--apply".to_string());
+    words.join(" ")
+}
+
+/// The lock on a state directory: `<state>/lock`, created exclusively, holding the holder's pid.
+/// A lock whose holder is no longer running is taken over. Removed when dropped; a run that is
+/// killed leaves it, and the next run takes it over.
+struct Lock(PathBuf);
+
+impl Lock {
+    fn take(state: &Path) -> Result<Lock> {
+        use std::io::Write;
+        let path = state.join("lock");
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    writeln!(f, "{}", std::process::id())?;
+                    return Ok(Lock(path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let pid = std::fs::read_to_string(&path).unwrap_or_default();
+                    let pid = pid.trim();
+                    let alive = !pid.is_empty()
+                        && pid.chars().all(|c| c.is_ascii_digit())
+                        && Command::new("kill")
+                            .args(["-0", pid])
+                            .stderr(Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success());
+                    if alive {
+                        bail!(
+                            "another cake land is running here (pid {pid}, lock {}); nothing was done",
+                            path.display()
+                        );
+                    }
+                    // its holder is gone: take it over
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("create the lock {}", path.display()));
+                }
+            }
+        }
+        bail!("could not take the lock {}", path.display())
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 // ---------------------------------------------------------------- decisions
@@ -415,16 +585,33 @@ impl Watch {
 /// Wait until every check of one commit has passed: `read` gives the newest run of each name,
 /// `sleep` waits that many seconds. `Ok` with a summary, or `Err` with why the landing stops.
 pub fn wait_checks(
-    read: &mut dyn FnMut() -> Vec<Run>,
+    read: &mut dyn FnMut() -> std::result::Result<Vec<Run>, String>,
     required: &[String],
     sleep: &mut dyn FnMut(u64),
 ) -> std::result::Result<String, String> {
     let mut watch = Watch::default();
+    // a read that fails is not "nothing has reported": after three in a row the wait stops
+    // with what the read said (a rate limit, a token that expired)
+    let mut unread = 0;
     loop {
-        match watch.read(&read(), required) {
-            Reading::Passed(s) => return Ok(s),
-            Reading::Failed(s) => return Err(s),
-            Reading::Wait => sleep(20),
+        match read() {
+            Err(e) => {
+                unread += 1;
+                if unread >= 3 {
+                    return Err(format!(
+                        "its checks could not be read, three times in a row ({e})"
+                    ));
+                }
+                sleep(20);
+            }
+            Ok(runs) => {
+                unread = 0;
+                match watch.read(&runs, required) {
+                    Reading::Passed(s) => return Ok(s),
+                    Reading::Failed(s) => return Err(s),
+                    Reading::Wait => sleep(20),
+                }
+            }
         }
     }
 }
@@ -479,9 +666,11 @@ pub fn stat_words(shortstat: &str) -> String {
     )
 }
 
-/// The signed commit's message: `<title> (#<n>)`, a blank line, then the bullets.
-pub fn message(title: &str, n: u64, bullets: &str) -> String {
-    let mut m = format!("{title} (#{n})\n");
+/// The signed commit's message: the pull request's title, a blank line, then the bullets. The
+/// title carries no `(#<n>)`: GitHub's squash of a one-commit pull request takes this subject and
+/// adds the number itself, and a subject that already had it landed as `… (#218) (#218)`.
+pub fn message(title: &str, bullets: &str) -> String {
+    let mut m = format!("{}\n", title.trim());
     let b = bullets.trim();
     if !b.is_empty() {
         m.push('\n');
@@ -540,6 +729,8 @@ pub struct Outcome {
     pub detail: String,
     pub signed_head: Option<String>,
     pub stacked_on: Option<u64>,
+    /// the head the queue names for it (`head = "…"`, `--prs N@…`), when it names one
+    pub queued_head: Option<String>,
 }
 
 impl Outcome {
@@ -547,6 +738,7 @@ impl Outcome {
         Outcome {
             number: e.number,
             why: e.why.clone(),
+            queued_head: e.head.clone(),
             title: String::new(),
             branch: String::new(),
             head: String::new(),
@@ -713,10 +905,20 @@ impl Git {
         Ok(g)
     }
 
-    fn raw(&self, a: &[&str]) -> Result<std::process::Output> {
-        Command::new("git")
-            .arg("-C")
+    /// git in the clone, and nowhere else: a `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE` in
+    /// the caller's environment would send it to another repository, so they are taken out.
+    fn cmd(&self) -> Command {
+        let mut c = Command::new("git");
+        c.arg("-C")
             .arg(&self.0)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE");
+        c
+    }
+
+    fn raw(&self, a: &[&str]) -> Result<std::process::Output> {
+        self.cmd()
             .args(a)
             .stdin(Stdio::null())
             .output()
@@ -814,9 +1016,7 @@ impl Git {
     /// never sent, with an identity of its own so it needs none of the user's. It is not signed
     /// (git commit-tree signs only when told to with -S).
     fn pretend(&self, tree: &str, parent: &str) -> Result<String> {
-        let o = Command::new("git")
-            .arg("-C")
-            .arg(&self.0)
+        let o = self.cmd()
             .args([
                 "commit-tree",
                 "-p",
@@ -847,9 +1047,7 @@ impl Git {
     /// the user's, and so is the touch. git's prompts go to the terminal (stdin and stderr are
     /// the caller's). An error unless git made a commit that carries a signature.
     fn sign(&self, tree: &str, parent: &str, message_file: &Path) -> Result<String> {
-        let o = Command::new("git")
-            .arg("-C")
-            .arg(&self.0)
+        let o = self.cmd()
             .args(["commit-tree", "-S", "-p", parent, "-F"])
             .arg(message_file)
             .arg(tree)
@@ -1001,6 +1199,8 @@ struct Land {
     /// (pull request, a head it had): the heads record's, and those this run has read
     heads: Vec<(u64, String)>,
     sleeper: Sleeper,
+    /// print each pull request's line when it is known (text output; `--json` prints at the end)
+    lines: bool,
 }
 
 impl Land {
@@ -1031,6 +1231,72 @@ impl Land {
         if !self.heads.iter().any(|(n, h)| *n == pr && h == head) {
             self.heads.push((pr, head.to_string()));
         }
+    }
+
+    /// One pull request's line, on stdout, as soon as it is known.
+    fn tell(&self, o: &Outcome) {
+        if self.lines {
+            crate::out(&format!("{}\n", o.line()));
+        }
+    }
+
+    /// Step 1's judgement of what GitHub says. `Ok(true)`: it already landed on the trunk.
+    /// A pull request merged into any other branch has not landed, and stops. An open one must
+    /// be landable, and at the head the queue names for it when the queue names one (that head,
+    /// or a commit this state directory signed in its place).
+    fn admit(&self, o: &Outcome, view: &View) -> std::result::Result<bool, Stop> {
+        if view.merged {
+            if view.base != self.trunk {
+                return Err(stopped(format!(
+                    "it was merged into {}, not into {}",
+                    view.base, self.trunk
+                )));
+            }
+            return Ok(true);
+        }
+        self.landable(view)?;
+        if let Some(queued) = &o.queued_head
+            && !is_queued_head(&self.records, o.number, &view.head, queued)
+        {
+            return Err(stopped(format!(
+                "the head moved since it was queued: it is {} now, and the queue names {}",
+                short(&view.head),
+                short(queued)
+            )));
+        }
+        Ok(false)
+    }
+
+    /// Has pull request `m` landed on the trunk as `onto` has it? Merged is not enough: its base
+    /// must be the trunk, and the commit it became must be in `onto`'s history.
+    fn landed_on_trunk(&self, m: u64, onto: &str) -> Result<bool> {
+        let v = self.hub.view(m)?;
+        Ok(v.merged
+            && v.base == self.trunk
+            && trunk::is_commit_id(&v.merge_commit)
+            && self.git.has(&v.merge_commit)
+            && self.git.is_ancestor(&v.merge_commit, onto)?)
+    }
+
+    /// A pull request whose base is not the trunk may be landed only as the child of a pull
+    /// request that landed (or lands earlier in this queue): the one its tree was built
+    /// against must be the one whose branch is its base. Anything else would put the base
+    /// branch's change on the trunk under this pull request's name.
+    fn base_is_sound(&self, view: &View, built: &Built) -> std::result::Result<(), Stop> {
+        if view.base == self.trunk {
+            return Ok(());
+        }
+        let parent_branch = match built.stacked_on {
+            Some(m) => self.hub.view(m)?.branch,
+            None => String::new(),
+        };
+        if parent_branch != view.base {
+            return Err(stopped(format!(
+                "its base is {}, which is not landed and not earlier in this queue: land that first or put it before this one",
+                view.base
+            )));
+        }
+        Ok(())
     }
 
     /// Open, and its branch in this repository; else why not.
@@ -1157,7 +1423,7 @@ impl Land {
         if let Some((m, original)) = stacked {
             if !landed(m)? {
                 return Err(stopped(format!(
-                    "it stands on pull request {m}, which has not landed: land {m} first (put it earlier in the queue)"
+                    "it stands on pull request {m}, which has not landed on {trunk}: land {m} first (put it earlier in the queue)"
                 )));
             }
             base = original;
@@ -1209,7 +1475,7 @@ impl Land {
                 base,
             ])?
         };
-        Ok(message(title, n, &bullets))
+        Ok(message(title, &bullets))
     }
 
     /// Step 5: sign ONE commit of `built.tree` on `onto`, record it, and push it to the pull
@@ -1331,10 +1597,9 @@ impl Land {
         let path = format!("/repos/{}/commits/{sha}/check-runs", self.hub.repo);
         let done = wait_checks(
             &mut || {
-                // an unread list is an empty one: nothing has reported yet
                 cake_gh::land::check_runs(&mut |p: &str| self.hub.get(p), &path)
-                    .and_then(|v| cake_gh::land::runs(&v))
-                    .unwrap_or_default()
+                    .and_then(|v| newest_runs(&v))
+                    .map_err(|e| format!("{e:#}"))
             },
             &self.required,
             &mut |secs: u64| self.sleeper.sleep(secs),
@@ -1454,6 +1719,10 @@ impl Land {
                 s.acting_stop = stop.acting;
                 halted = true;
             }
+            // a dry run is this pass alone: each line is known here
+            if !apply {
+                self.tell(&o);
+            }
             s.outcomes.push(o);
         }
         Ok(s)
@@ -1473,11 +1742,10 @@ impl Land {
         let n = o.number;
         let view = self.hub.view(n)?;
         o.fill(&view);
-        if view.merged {
+        if self.admit(o, &view)? {
             o.state = ALREADY_LANDED.to_string();
             return Ok(());
         }
-        self.landable(&view)?;
         self.git.fetch_commit(&view.head)?;
         // step 3, on the simulated trunk
         let stood = self.stood(n, &view.head, sim)?;
@@ -1495,13 +1763,16 @@ impl Land {
             Standing::NotCurrent => {}
         }
         // step 4, on the simulated trunk: what the commit will be when the loop reaches it
-        let built = self.build(n, &view.head, sim, &|m: u64| -> Result<bool> {
-            Ok(pretend.contains(&m) || self.hub.merged(m)?)
+        let on = sim.clone();
+        let built = self.build(n, &view.head, &on, &|m: u64| -> Result<bool> {
+            Ok(pretend.contains(&m) || self.landed_on_trunk(m, &on)?)
         })?;
         o.stacked_on = built.stacked_on;
+        // a base that is not the trunk must be the branch of the pull request it stands on
+        self.base_is_sound(&view, &built)?;
         let mut parent_waits = None;
         if let Some(m) = built.stacked_on
-            && !self.hub.merged(m)?
+            && !self.landed_on_trunk(m, today)?
         {
             parent_waits = Some(m);
         }
@@ -1523,7 +1794,7 @@ impl Land {
                 Ok(built.clone())
             } else {
                 self.build(n, &view.head, today, &|m: u64| -> Result<bool> {
-                    self.hub.merged(m)
+                    self.landed_on_trunk(m, today)
                 })
             };
             match on_today {
@@ -1542,6 +1813,17 @@ impl Land {
                             if apply {
                                 let s = self.sign_and_push(n, &view, &view.head, today, &alone)?;
                                 o.signed_head = Some(s.clone());
+                                // the first commit signed ahead proves the key before the
+                                // others are signed and their branches rewritten
+                                if prepared.is_empty() {
+                                    let (verified, reason) = self.verified(&s);
+                                    if !verified {
+                                        return Err(acting(format!(
+                                            "GitHub does not show the first signed commit {} as verified ({reason}): the signing key is not registered for commit signing on the account. Only this one branch was rewritten, and nothing else was signed",
+                                            short(&s)
+                                        )));
+                                    }
+                                }
                                 self.repoint(n, &view)?;
                                 signed = Some(s);
                             }
@@ -1586,11 +1868,10 @@ impl Land {
         if o.head.is_empty() {
             o.fill(&view);
         }
-        if view.merged {
+        if self.admit(o, &view)? {
             o.state = ALREADY_LANDED.to_string();
             return Ok(());
         }
-        self.landable(&view)?;
         let tip = self.git.fetch_trunk(&self.trunk)?;
         // what this run pushed is the head, whatever GitHub's pull request shows a moment later
         let candidate = match prepared {
@@ -1611,9 +1892,10 @@ impl Land {
             Standing::Unverified => return Err(unverified(&candidate, &stood.reason)),
             Standing::NotCurrent => {
                 let built = self.build(n, &candidate, &tip, &|m: u64| -> Result<bool> {
-                    self.hub.merged(m)
+                    self.landed_on_trunk(m, &tip)
                 })?;
                 o.stacked_on = built.stacked_on;
+                self.base_is_sound(&view, &built)?;
                 o.detail = built.stat.clone();
                 let s = self.sign_and_push(n, &view, &candidate, &tip, &built)?;
                 o.signed_head = Some(s.clone());
@@ -1636,6 +1918,14 @@ impl Land {
         self.wait_mergeable(n, &new)?;
         // one more reading, for a check that started while GitHub was deciding
         self.wait_for_checks(n, &new)?;
+        // the merge goes where the pull request points: read that once more
+        let last = self.hub.view(n)?;
+        if last.base != self.trunk {
+            return Err(stopped(format!(
+                "its base is {} just before the merge, not {}. It is not merged; the signed commit stays on its branch",
+                last.base, self.trunk
+            )));
+        }
         self.merge(n, &new)?;
         o.state = LANDED.to_string();
         self.audit_after(n, "merged", &o.head, &new, "");
@@ -1666,16 +1956,15 @@ impl Land {
                     o.state = NOT_REACHED.to_string();
                     o.detail.clear();
                 }
-                continue;
-            }
-            if o.state == ALREADY_LANDED {
-                continue;
-            }
-            if let Err(stop) = self.land_one(o, ahead.map(String::as_str)) {
+            } else if o.state != ALREADY_LANDED
+                && let Err(stop) = self.land_one(o, ahead.map(String::as_str))
+            {
                 o.state = stop.state.to_string();
                 o.detail = stop.detail;
                 halted = true;
             }
+            // its line is known now: said at once, not at the end of an hour of waiting
+            self.tell(o);
         }
         for o in &outs {
             if matches!(o.state.as_str(), STOPPED | CONFLICT) {
@@ -1696,7 +1985,14 @@ impl Land {
 /// pull request stopped, conflicts or was not reached.
 pub fn run(args: &[String]) -> Result<bool> {
     let has = |f: &str| args.iter().any(|a| a == f);
-    for f in ["--queue", "--prs", "--github-repo", "--github", "--state"] {
+    for f in [
+        "--queue",
+        "--prs",
+        "--github-repo",
+        "--github",
+        "--state",
+        "--heads-from",
+    ] {
         crate::valued(args, f)?;
     }
     // the flags of the slice landing mean nothing here, and must not be read as agreed to
@@ -1751,13 +2047,44 @@ pub fn run(args: &[String]) -> Result<bool> {
     } else {
         default_state(&queue.repo)?
     };
+    // the signed commit is pushed to github.com: gh must read and merge there too
+    if let Some(host) = other_host(&github, std::env::var("GH_HOST").ok().as_deref()) {
+        bail!(
+            "GH_HOST is {host}: cake land pushes to github.com, and would read the pull requests and merge on {host}. Unset GH_HOST; nothing was done"
+        );
+    }
+    // --heads-from FILE (repeatable): the landing script's record of the heads it landed
+    let mut script_heads: Vec<(u64, String)> = vec![];
+    for w in args.windows(2).filter(|w| w[0] == "--heads-from") {
+        let text = std::fs::read_to_string(&w[1]).with_context(|| format!("read {}", w[1]))?;
+        script_heads.extend(parse_script_heads(&text).with_context(|| w[1].clone())?);
+    }
     std::fs::create_dir_all(&state).with_context(|| format!("create {}", state.display()))?;
+    // absolute from here on: git runs inside the clone, where a relative path means another file
+    let state = state
+        .canonicalize()
+        .with_context(|| format!("resolve {}", state.display()))?;
+    // one run per state directory, a dry run included (it fetches into the clone)
+    let _lock = Lock::take(&state)?;
     let hub = Hub {
         base: github.clone(),
         repo: queue.repo.clone(),
     };
     // the trunk is what GitHub says it is, never assumed
     let trunk_name = cake_gh::client::default_branch(&github, &queue.repo)?;
+    // before any signature: may the account gh acts as push here at all? (gh's account is also
+    // the one git pushes as, through gh's credential helper)
+    if apply {
+        let repository = hub.get(&format!("/repos/{}", queue.repo))?;
+        // (a JSON pointer, so this file holds no quoted git verb: the trunk guard's tripwire
+        // looks for one in every source file)
+        if repository.pointer("/permissions/push") != Some(&Value::Bool(true)) {
+            bail!(
+                "the account gh acts as may not push to {} (GitHub's permissions.push is not true), so a signed commit could not be sent: check `gh auth status`. Nothing was signed",
+                queue.repo
+            );
+        }
+    }
     // CAKE_LAND_REMOTE (tests only): the URL the clone fetches from and pushes to
     let url = std::env::var("CAKE_LAND_REMOTE")
         .ok()
@@ -1793,7 +2120,10 @@ pub fn run(args: &[String]) -> Result<bool> {
     } else {
         vec![]
     };
-    let heads = records.iter().map(|r| (r.pr, r.original.clone())).collect();
+    let mut heads: Vec<(u64, String)> =
+        records.iter().map(|r| (r.pr, r.original.clone())).collect();
+    heads.extend(script_heads);
+    let as_json = has("--json");
     let mut land = Land {
         hub,
         git,
@@ -1805,6 +2135,7 @@ pub fn run(args: &[String]) -> Result<bool> {
         records,
         heads,
         sleeper: Sleeper::from_env(),
+        lines: !as_json,
     };
     let prs = land.go(&queue, apply, has("--one-at-a-time"))?;
     let report = Report {
@@ -1814,15 +2145,15 @@ pub fn run(args: &[String]) -> Result<bool> {
         apply,
         prs,
     };
-    if has("--json") {
+    if as_json {
         crate::out(&format!("{}\n", serde_json::to_value(&report)?));
-    } else {
-        for o in &report.prs {
-            crate::out(&format!("{}\n", o.line()));
-        }
-        if !apply {
-            crate::out("dry run: nothing was signed, pushed or merged; --apply does it\n");
-        }
+    } else if !apply {
+        // each pull request's line was printed when it was known; the last line of a dry run
+        // names the exact command that acts
+        crate::out(&format!(
+            "dry run: nothing was signed, pushed or merged; to act: {}\n",
+            apply_command(args)
+        ));
     }
     Ok(report.ok())
 }
@@ -1861,11 +2192,13 @@ mod tests {
             [
                 Entry {
                     number: 218,
-                    why: Some("no card".to_string())
+                    why: Some("no card".to_string()),
+                    head: None
                 },
                 Entry {
                     number: 217,
-                    why: None
+                    why: None,
+                    head: None
                 }
             ]
         );
@@ -1874,6 +2207,96 @@ mod tests {
             same[0].why = None;
             same
         });
+    }
+
+    #[test]
+    fn a_queue_may_name_the_head_each_pull_request_was_queued_at() {
+        let q = parse_queue(&format!(
+            "repo = \"o/r\"\n[[pr]]\nnumber = 7\nhead = \"{}\"\n[[pr]]\nnumber = 8\n",
+            A.to_uppercase()
+        ))
+        .unwrap();
+        assert_eq!(q.prs[0].head.as_deref(), Some(A));
+        assert_eq!(q.prs[1].head, None);
+        let p = parse_prs("o/r", &format!("7@{A},8")).unwrap();
+        assert_eq!(p.prs, q.prs);
+        // a short id or a name is not a head
+        for bad in ["abc123", "main", ""] {
+            let e = parse_queue(&format!("repo = \"o/r\"\n[[pr]]\nnumber = 7\nhead = \"{bad}\"\n"))
+                .unwrap_err();
+            assert!(format!("{e:#}").contains("not a full commit id"), "{bad:?}: {e:#}");
+            assert!(parse_prs("o/r", &format!("7@{bad}")).is_err(), "{bad:?}");
+        }
+        // the queued head, or a commit signed in its place (also after signing again), is it
+        let records = vec![
+            Record {
+                pr: 7,
+                original: A.to_string(),
+                signed: B.to_string(),
+            },
+            Record {
+                pr: 7,
+                original: B.to_string(),
+                signed: C.to_string(),
+            },
+        ];
+        assert!(is_queued_head(&records, 7, A, A));
+        assert!(is_queued_head(&records, 7, B, A));
+        assert!(is_queued_head(&records, 7, C, A));
+        // a head nobody recorded, another pull request's record, or the wrong way round: moved
+        assert!(!is_queued_head(&[], 7, B, A));
+        assert!(!is_queued_head(&records, 8, B, A));
+        assert!(!is_queued_head(&records, 7, A, B));
+    }
+
+    #[test]
+    fn the_script_s_heads_file_is_read_as_original_heads_only() {
+        assert_eq!(
+            parse_script_heads(&format!("226 {A}\n\n217 {B} {C}\n")).unwrap(),
+            [(226, A.to_string()), (217, B.to_string())]
+        );
+        for bad in [format!("226\n"), format!("x {A}\n"), format!("226 abc\n")] {
+            assert!(parse_script_heads(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_newest_run_of_each_name_counts_and_an_unknown_conclusion_is_still_read() {
+        let v = json!({ "total_count": 3, "check_runs": [
+            { "id": 1, "name": "test", "status": "completed", "conclusion": "success" },
+            { "id": 2, "name": "test", "status": "in_progress", "conclusion": null },
+            { "id": 3, "name": "unit", "status": "completed", "conclusion": "stale" },
+        ]});
+        let runs = newest_runs(&v).unwrap();
+        assert_eq!(
+            runs,
+            [run_of("test", "in_progress", ""), run_of("unit", "completed", "stale")]
+        );
+        // stale is not a pass: it stops like a failure, by name
+        assert_eq!(
+            Watch::default().read(&runs[1..], &[]),
+            Reading::Failed("a check failed: unit=stale".to_string())
+        );
+        assert!(newest_runs(&json!({ "message": "API rate limit exceeded" })).is_err());
+        assert!(newest_runs(&json!({ "check_runs": [{ "name": "test" }] })).is_err());
+    }
+
+    #[test]
+    fn gh_must_talk_to_github_com_and_the_dry_run_names_the_command_that_acts() {
+        assert_eq!(other_host("gh", None), None);
+        assert_eq!(other_host("gh", Some("")), None);
+        assert_eq!(other_host("gh", Some("GitHub.com")), None);
+        assert_eq!(other_host("gh", Some("ghe.example.com")), Some("ghe.example.com".to_string()));
+        // a loopback fakehub is not gh: GH_HOST plays no part
+        assert_eq!(other_host("http://127.0.0.1:9", Some("ghe.example.com")), None);
+        let args: Vec<String> = ["land", "--queue", "my queue.toml", "--state", "/tmp/s"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            apply_command(&args),
+            "cake land --queue 'my queue.toml' --state /tmp/s --apply"
+        );
     }
 
     #[test]
@@ -2013,7 +2436,7 @@ mod tests {
     fn the_wait_for_checks_sleeps_through_the_injected_sleeper_and_gives_up_after_thirty_minutes() {
         let running = vec![run_of("test", "in_progress", "")];
         let mut slept = vec![];
-        let e = wait_checks(&mut || running.clone(), &need(&["test"]), &mut |s| slept.push(s))
+        let e = wait_checks(&mut || Ok(running.clone()), &need(&["test"]), &mut |s| slept.push(s))
             .unwrap_err();
         assert!(e.contains("did not finish in 30 minutes"), "{e}");
         assert!(e.contains("still running: test"), "{e}");
@@ -2022,8 +2445,38 @@ mod tests {
         // green from the start: two readings, one sleep between them
         let green = vec![run_of("test", "completed", "success")];
         let mut slept = vec![];
-        wait_checks(&mut || green.clone(), &need(&["test"]), &mut |s| slept.push(s)).unwrap();
+        wait_checks(&mut || Ok(green.clone()), &need(&["test"]), &mut |s| slept.push(s)).unwrap();
         assert_eq!(slept, [20]);
+    }
+
+    #[test]
+    fn a_check_read_that_fails_three_times_in_a_row_stops_with_what_it_said() {
+        let mut slept = vec![];
+        let e = wait_checks(
+            &mut || Err("GET … -> 403: API rate limit exceeded".to_string()),
+            &need(&["test"]),
+            &mut |s| slept.push(s),
+        )
+        .unwrap_err();
+        assert!(e.contains("could not be read"), "{e}");
+        assert!(e.contains("API rate limit exceeded"), "{e}");
+        assert_eq!(slept, [20, 20]);
+        // one failed read between good ones is waited out, and the count starts again
+        let green = vec![run_of("test", "completed", "success")];
+        let mut reads = 0;
+        let done = wait_checks(
+            &mut || {
+                reads += 1;
+                if reads % 2 == 0 {
+                    Err("a hiccup".to_string())
+                } else {
+                    Ok(green.clone())
+                }
+            },
+            &need(&["test"]),
+            &mut |_| {},
+        );
+        assert!(done.is_ok(), "{done:?}");
     }
 
     #[test]
@@ -2054,6 +2507,7 @@ mod tests {
         let mut o = Outcome::new(&Entry {
             number: 218,
             why: Some("no card tells Bobby to run cake stand".to_string()),
+            head: None,
         });
         o.title = "cake shop: a behind wip is fleet work".to_string();
         o.state = WOULD_LAND.to_string();
@@ -2094,6 +2548,7 @@ mod tests {
                 "detail",
                 "head",
                 "number",
+                "queued_head",
                 "signed_head",
                 "stacked_on",
                 "state",
@@ -2118,6 +2573,7 @@ mod tests {
                     let mut o = Outcome::new(&Entry {
                         number: 1,
                         why: None,
+                        head: None,
                     });
                     o.state = s.to_string();
                     o
@@ -2136,8 +2592,9 @@ mod tests {
         assert_eq!(stat_words(" 2 files changed, 5 insertions(+), 3 deletions(-)"), "2 files, +5 -3");
         assert_eq!(stat_words(" 1 file changed, 1 insertion(+)"), "1 file, +1 -0");
         assert_eq!(stat_words(" 1 file changed, 4 deletions(-)"), "1 file, +0 -4");
-        assert_eq!(message("Fix it", 7, "- one\n- two\n"), "Fix it (#7)\n\n- one\n- two\n");
-        assert_eq!(message("Fix it", 7, ""), "Fix it (#7)\n");
+        // no `(#7)`: GitHub's squash adds the number to this subject itself
+        assert_eq!(message("Fix it", "- one\n- two\n"), "Fix it\n\n- one\n- two\n");
+        assert_eq!(message("Fix it", ""), "Fix it\n");
         assert!(has_signature("tree x\nparent y\ngpgsig -----BEGIN\n more\n\nmessage\n"));
         assert!(!has_signature("tree x\nparent y\n\ngpgsig in the message\n"));
         assert_eq!(merged_of(Some(0), &format!("{A}\n")), Some(Merged::Clean(A.to_string())));
