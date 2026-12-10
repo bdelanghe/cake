@@ -27,6 +27,7 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -209,11 +210,52 @@ fn new_key() -> std::io::Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
+/// `p` with `suffix` added to its file name.
+fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Take the key file `p` for this hub alone, as long as the returned file stays open: an
+/// exclusive lock on `<p>.lock` (made 0600, never opened through a link). A second hub that
+/// would write the same key file (another socket in the same directory) is refused while the
+/// first runs, so it can never replace the key the first one gave out.
+fn claim_key(p: &Path) -> Result<std::fs::File> {
+    let lock = with_suffix(p, ".lock");
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock)
+        .with_context(|| format!("opening {}", lock.display()))?;
+    // SAFETY: flock takes a descriptor `f` owns and keeps open, and flags; it touches no memory
+    // of ours.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            bail!(
+                "{} is the key file of another hub, which is running (it holds {}): give this one a socket in another directory, or stop that one",
+                p.display(),
+                lock.display()
+            );
+        }
+        return Err(e).with_context(|| format!("locking {}", lock.display()));
+    }
+    Ok(f)
+}
+
 /// Write `key` to `p`, readable and writable by this user only, replacing a key an earlier hub
-/// left. The file is made new (never opened through a link), in a directory [`private_dir`]
-/// has already checked.
+/// left. It is written whole to `<p>.new` (made new, 0600, never opened through a link) and
+/// renamed over `p`, so a caller reading `p` meanwhile sees the old key or the new one, never a
+/// part; a link planted at `p` is replaced, not followed. Only the hub that holds
+/// [`claim_key`]'s lock writes it, in a directory [`private_dir`] has already checked.
 fn write_key(p: &Path, key: &str) -> std::io::Result<()> {
-    match std::fs::remove_file(p) {
+    let new = with_suffix(p, ".new");
+    // a hub that stopped between making it and renaming it may have left one
+    match std::fs::remove_file(&new) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
@@ -221,8 +263,11 @@ fn write_key(p: &Path, key: &str) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(p)?;
-    f.write_all(key.as_bytes())
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&new)?;
+    f.write_all(key.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&new, p)
 }
 
 /// The hub's token, read once at start: `GH_TOKEN`, else `gh auth token`. Never printed.
@@ -268,6 +313,8 @@ pub struct Hub {
     log: Option<PathBuf>,
     /// the key file and the key in it, when there is a TCP listener
     key: Option<(PathBuf, Arc<str>)>,
+    /// the lock on the key file ([`claim_key`]), held until the hub is dropped
+    _claim: Option<std::fs::File>,
     book: Arc<Book>,
     stack: Stack,
 }
@@ -312,7 +359,13 @@ impl Hub {
                 private_dir(d).with_context(|| format!("making {}", d.display()))?;
             }
         }
-        let forward = Forward::new(&o.upstream, o.token.as_deref())?.with_timeout(o.upstream_timeout);
+        // one hub to a key file, before anything else is opened or bound: a second hub is refused
+        // while the first runs
+        let claim = match &key_file {
+            Some(p) => Some(claim_key(p)?),
+            None => None,
+        };
+        let forward =Forward::new(&o.upstream, o.token.as_deref())?.with_timeout(o.upstream_timeout);
         let book = Book::open(o.log.as_deref()).with_context(|| match &o.log {
             Some(p) => format!("opening the spend log {}", p.display()),
             None => "opening the spend log".into(),
@@ -344,6 +397,7 @@ impl Hub {
             tcp,
             log: o.log,
             key,
+            _claim: claim,
             book: book.clone(),
             stack: stack(forward, book),
         })
@@ -637,5 +691,30 @@ mod tests {
         write_key(&p, &a).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), a);
         assert_eq!(mode(&p), 0o600, "a new file, not the old one's mode");
+        assert!(!tmp.path().join("hub.key.new").exists(), "renamed into place");
+
+        // a link planted at the key file, or at the file it is written to first, is replaced,
+        // never followed
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::write(&elsewhere, "theirs").unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &p).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, tmp.path().join("hub.key.new")).unwrap();
+        write_key(&p, &b).unwrap();
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "theirs");
+        assert!(!std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), b);
+    }
+
+    #[test]
+    fn one_hub_holds_a_key_file_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("hub.key");
+        let first = claim_key(&p).unwrap();
+        assert_eq!(mode(&tmp.path().join("hub.key.lock")), 0o600);
+        let e = claim_key(&p).unwrap_err().to_string();
+        assert!(e.contains("key file of another hub"), "{e}");
+        drop(first);
+        claim_key(&p).unwrap();
     }
 }
