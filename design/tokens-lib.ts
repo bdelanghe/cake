@@ -14,15 +14,50 @@ export type ShadowToken = {
   $description?: string;
 };
 
+export type DurationToken = { $type: "duration"; $value: string; $description?: string };
+export type CubicBezierToken = { $type: "cubicBezier"; $value: [number, number, number, number]; $description?: string };
+/** Not a DTCG type (DTCG has no angle yet): cake's own, a CSS angle such as "6deg". */
+export type AngleToken = { $type: "angle"; $value: string; $description?: string };
+export type NumberToken = { $type: "number"; $value: number; $description?: string };
+
 export interface Tokens {
   color: {
     light: Record<string, ColorToken>;
     dark: Record<string, ColorToken>;
     layer: Record<string, ColorToken>;
+    mascot: Record<string, ColorToken>;
   };
   dimension: Record<string, DimensionToken>;
+  duration: Record<string, DurationToken>;
+  cubicBezier: Record<string, CubicBezierToken>;
+  angle: Record<string, AngleToken>;
+  number: Record<string, NumberToken>;
   shadow: Record<string, ShadowToken>;
   fontFamily: Record<string, FontFamilyToken>;
+}
+
+export function cubicBezierValue(v: [number, number, number, number]): string {
+  return `cubic-bezier(${v.join(",")})`;
+}
+
+/** Every token whose CSS value is the same in both themes, in tokens.css order after the
+ * light colours: the layer and mascot colours, then the scalar groups. One list, so render()
+ * and flatten() cannot disagree about which groups exist. */
+function fixedTokens(t: Tokens): { name: string; value: string; description: string; type: string }[] {
+  const out: { name: string; value: string; description: string; type: string }[] = [];
+  const add = (group: Record<string, { $value: unknown; $description?: string }>, type: string, value: (v: any) => string) => {
+    for (const [name, tok] of tokenEntries(group)) out.push({ name, value: value(tok.$value), description: tok.$description ?? "", type });
+  };
+  add(t.color.layer, "color", String);
+  add(t.color.mascot, "color", String);
+  add(t.dimension, "dimension", String);
+  add(t.duration, "duration", String);
+  add(t.cubicBezier, "cubicBezier", cubicBezierValue);
+  add(t.angle, "angle", String);
+  add(t.number, "number", String);
+  add(t.shadow, "shadow", shadowValue);
+  add(t.fontFamily, "fontFamily", fontFamilyValue);
+  return out;
 }
 
 /** A token group (color.light, color.layer, ...) may carry its own "$description" alongside its
@@ -80,19 +115,8 @@ export function flatten(t: Tokens): FlatToken[] {
       type: "color",
     });
   }
-  for (const [name, tok] of tokenEntries(t.color.layer)) {
-    out.push({ name, cssVar: name, light: tok.$value, dark: tok.$value, description: tok.$description ?? "", type: "color" });
-  }
-  for (const [name, tok] of tokenEntries(t.dimension)) {
-    out.push({ name, cssVar: name, light: tok.$value, dark: tok.$value, description: tok.$description ?? "", type: "dimension" });
-  }
-  for (const [name, tok] of tokenEntries(t.shadow)) {
-    const v = shadowValue(tok.$value);
-    out.push({ name, cssVar: name, light: v, dark: v, description: tok.$description ?? "", type: "shadow" });
-  }
-  for (const [name, tok] of tokenEntries(t.fontFamily)) {
-    const v = fontFamilyValue(tok.$value);
-    out.push({ name, cssVar: name, light: v, dark: v, description: tok.$description ?? "", type: "fontFamily" });
+  for (const f of fixedTokens(t)) {
+    out.push({ name: f.name, cssVar: f.name, light: f.value, dark: f.value, description: f.description, type: f.type });
   }
   return out;
 }
@@ -102,10 +126,7 @@ export function flatten(t: Tokens): FlatToken[] {
 export function render(t: Tokens): string {
   const root: string[] = [];
   for (const [name, tok] of tokenEntries(t.color.light)) root.push(`--${name}:${tok.$value}`);
-  for (const [name, tok] of tokenEntries(t.color.layer)) root.push(`--${name}:${tok.$value}`);
-  for (const [name, tok] of tokenEntries(t.dimension)) root.push(`--${name}:${tok.$value}`);
-  for (const [name, tok] of tokenEntries(t.shadow)) root.push(`--${name}:${shadowValue(tok.$value)}`);
-  for (const [name, tok] of tokenEntries(t.fontFamily)) root.push(`--${name}:${fontFamilyValue(tok.$value)}`);
+  for (const f of fixedTokens(t)) root.push(`--${f.name}:${f.value}`);
 
   const dark: string[] = [];
   for (const [name, tok] of tokenEntries(t.color.dark)) dark.push(`--${name}:${tok.$value}`);
