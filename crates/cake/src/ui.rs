@@ -961,16 +961,83 @@ impl Ui {
     /// has open pull requests (`cake shop` writes them beside `repos`). Empty for a snapshot that
     /// is missing, does not parse, or was written by an older `cake shop`, which has no such field.
     fn shop_others(&self, owner: &str) -> Vec<Value> {
-        let Some(dir) = self.shop_dir.as_ref() else {
-            return vec![];
+        self.shop_list(owner, "no_wip")
+    }
+
+    /// A baker's whole snapshot, as `cake shop` wrote it; `None` when it is missing or is not JSON.
+    fn shop_snapshot(&self, owner: &str) -> Option<Value> {
+        let dir = self.shop_dir.as_ref()?;
+        let text = std::fs::read_to_string(dir.join(format!("shop-{owner}.json"))).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// One of the lists `cake shop` writes beside `repos` in a baker's snapshot (`no_wip`,
+    /// `loose`, `eaten`). Empty for a snapshot that is missing, does not parse, or has no such list.
+    fn shop_list(&self, owner: &str, key: &str) -> Vec<Value> {
+        self.shop_snapshot(owner).and_then(|v| v[key].as_array().cloned()).unwrap_or_default()
+    }
+
+    /// What a baker's snapshot says of repository `name` beyond its open slices, in words: the
+    /// slices cut and never served (its `loose` branches: pushed, ahead, no pull request) and the
+    /// slices eaten lately (its `eaten`: his merged pull requests). A few of each, then "And
+    /// more."; where the snapshot itself could not read everything, that there may be more.
+    /// Empty when the snapshot has neither for this repository.
+    fn cut_and_eaten(&self, owner: &str, name: &str) -> String {
+        let Some(snap) = self.shop_snapshot(owner) else {
+            return String::new();
         };
-        let Ok(text) = std::fs::read_to_string(dir.join(format!("shop-{owner}.json"))) else {
-            return vec![];
-        };
-        serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v["no_wip"].as_array().cloned())
-            .unwrap_or_default()
+        let here = |v: &&Value| v["repo"].as_str() == Some(name);
+        let mut b = String::new();
+        if let Some(l) = snap["loose"].as_array().into_iter().flatten().find(here) {
+            let named: Vec<&Value> = l["branches"].as_array().into_iter().flatten().collect();
+            if !named.is_empty() {
+                b += &format!(
+                    "<p>{} cut and never served. Each is a branch that is pushed and ahead of the default branch, with no pull request.</p><ul>",
+                    count(named.len() as u64, "slice")
+                );
+                for br in named.iter().take(OTHER_PULLS) {
+                    b += &format!(
+                        "<li>Branch {}: {} ahead, last commit {}.</li>",
+                        esc(br["name"].as_str().unwrap_or("")),
+                        count(br["ahead_by"].as_u64().unwrap_or(0), "commit"),
+                        esc(&day_words(br["last_commit"].as_str().unwrap_or("")))
+                    );
+                }
+                b += "</ul>";
+                if named.len() > OTHER_PULLS {
+                    b += "<p>And more.</p>";
+                } else if l["more"] == true {
+                    b += "<p>There may be more: this repository has more branches than were read.</p>";
+                }
+            }
+            let older = l["older"].as_u64().unwrap_or(0);
+            if older > 0 {
+                let and = if named.is_empty() { "" } else { "And " };
+                b += &format!("<p>{and}{} cut longer ago and never served.</p>", count(older, "slice"));
+            }
+        }
+        let eaten: Vec<&Value> = snap["eaten"].as_array().into_iter().flatten().filter(here).collect();
+        if !eaten.is_empty() {
+            b += &format!(
+                "<p>{} eaten lately. Each is a pull request of yours that was merged in the last few days.</p><ul>",
+                count(eaten.len() as u64, "slice")
+            );
+            for e in eaten.iter().take(OTHER_PULLS) {
+                b += &format!(
+                    "<li>Pull request {}: {}, merged {}.</li>",
+                    e["number"].as_u64().unwrap_or(0),
+                    esc(e["title"].as_str().unwrap_or("")),
+                    esc(&day_words(e["merged"].as_str().unwrap_or("")))
+                );
+            }
+            b += "</ul>";
+            if eaten.len() > OTHER_PULLS {
+                b += "<p>And more.</p>";
+            } else if snap["eaten_more"] == true {
+                b += "<p>There may be more: not every merged pull request was read.</p>";
+            }
+        }
+        b
     }
 
     /// The cake for a repository with no wip: its slices are his open pull requests there, each
@@ -1017,6 +1084,7 @@ impl Ui {
         if pulls.len() > OTHER_PULLS {
             b += "<p>And more.</p>";
         }
+        b += &self.cut_and_eaten(owner, name);
         b += "</div></div>";
         Some(self.page(
             &format!("cake shop: {}", c.repo),
@@ -1441,6 +1509,7 @@ impl Ui {
             let more = if r["other_wips_more"] == true { ", and more" } else { "" };
             b += &format!("<p>Other wip branches: {}{more}.</p>", esc(&wips.join(", ")));
         }
+        b += &self.cut_and_eaten(owner, name);
         b += "</div></div>";
         if let Some(branch) = branch.as_deref()
             && let Some(link) = changeling_diff(self.targets.changeling.as_deref(), &c.repo, base, branch)

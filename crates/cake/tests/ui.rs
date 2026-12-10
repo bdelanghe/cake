@@ -1286,3 +1286,50 @@ fn a_repository_with_no_wip_is_a_cake_whose_slices_are_his_open_pull_requests() 
     assert!(b.contains("</ul><p>And more.</p>"), "{b}");
     assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"true\">"), "{b}");
 }
+
+/// A cake's own screen also says, in words, what was cut and never served (the snapshot's `loose`
+/// branches of that repository) and what was eaten lately (its `eaten`): a few, then "And more."
+/// Another repository's are not said here. Days are said as words, not as numbers with dashes.
+#[test]
+fn a_cakes_screen_says_what_was_cut_and_never_served_and_what_was_eaten() {
+    let s = start_with(|root| {
+        let pulls = serde_json::json!([{ "number": 1, "title": "A mark", "draft": false, "head_ref": "mark" }]);
+        let no_wip = serde_json::json!([
+            { "repo": "loose", "default_branch": "main", "pulls": pulls, "private": false },
+            { "repo": "plain", "default_branch": "main", "pulls": pulls, "private": false },
+            { "repo": "olden", "default_branch": "main", "pulls": pulls, "private": false },
+        ]);
+        let branches: Vec<serde_json::Value> = (1..=6)
+            .map(|n| serde_json::json!({ "name": format!("idea<{n}>"), "ahead_by": n, "last_commit": "2026-12-08" }))
+            .collect();
+        let loose = serde_json::json!([
+            { "repo": "loose", "branches": branches, "older": 2, "more": false },
+            { "repo": "elsewhere", "branches": [{ "name": "not-here", "ahead_by": 1, "last_commit": "2026-12-01" }], "older": 0, "more": false },
+            { "repo": "olden", "branches": [], "older": 4, "more": true },
+            { "repo": "plain", "branches": [{ "name": "one", "ahead_by": 1, "last_commit": "2026-12-01" }], "older": 0, "more": true },
+        ]);
+        let eaten = serde_json::json!([
+            { "repo": "loose", "number": 9, "title": "Sprinkles & more", "merged": "2026-12-09" },
+            { "repo": "elsewhere", "number": 10, "title": "Not here", "merged": "2026-12-09" },
+            { "repo": "plain", "number": 11, "title": "Plain", "merged": "2026-12-07" },
+        ]);
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": [], "no_wip": no_wip, "loose": loose, "eaten": eaten, "eaten_more": true });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let b = get(&s, "/c/o/loose");
+    assert!(b.contains("<p>6 slices cut and never served. Each is a branch that is pushed and ahead of the default branch, with no pull request.</p><ul><li>Branch idea&lt;1&gt;: 1 commit ahead, last commit 8 December.</li><li>Branch idea&lt;2&gt;: 2 commits ahead, last commit 8 December.</li>"), "{b}");
+    // five of the six, then that there are more
+    assert_eq!(b.matches("<li>Branch ").count(), 5, "{b}");
+    assert!(b.contains("</ul><p>And more.</p><p>And 2 slices cut longer ago and never served.</p>"), "{b}");
+    // the snapshot's search was cut short: this cake's eaten list may be short too, and says so
+    assert!(b.contains("<p>1 slice eaten lately. Each is a pull request of yours that was merged in the last few days.</p><ul><li>Pull request 9: Sprinkles &amp; more, merged 9 December.</li></ul><p>There may be more: not every merged pull request was read.</p>"), "{b}");
+    assert!(!b.contains("not-here") && !b.contains("Not here"), "{b}");
+    // only old ones: counted, and the sentence does not start with "And"
+    let olden = get(&s, "/c/o/olden");
+    assert!(olden.contains("</ul><p>4 slices cut longer ago and never served.</p>"), "{olden}");
+    assert!(!olden.contains("<li>Branch "), "{olden}");
+    // a repository with more branches than the snapshot read: there may be more, not "there are more"
+    let plain = get(&s, "/c/o/plain");
+    assert!(plain.contains("<li>Branch one: 1 commit ahead, last commit 1 December.</li></ul><p>There may be more: this repository has more branches than were read.</p>"), "{plain}");
+    assert!(!plain.contains("<p>And more.</p>"), "{plain}");
+}
