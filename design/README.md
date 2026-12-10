@@ -6,7 +6,9 @@ separately; this directory only produces the static build it serves).
 ## Source of truth
 
 - **Tokens**: `tokens.json` (W3C Design Tokens Community Group format — `$value`, `$type`,
-  `$description`). Colour, radius, border width, size (tap, gap, text), shadow and font-family tokens live here, once.
+  `$description`). Colour (the themes, the layers and the cake makers' palette), radius, border width, size (tap, gap, text),
+  breakpoint, motion (durations, easings, a tempo that scales them all), tilt angles, sprinkle parameters, shadow
+  and font-family tokens live here, once.
   `gen-tokens.ts` renders it to `tokens.css` (a `:root` block, a `prefers-color-scheme: dark`
   block guarded against an explicit `data-theme="light"`, and a `[data-theme="dark"]` override for
   a manual switch). `crates/cake/src/ui.rs` `include_str!`s `tokens.css` directly — it holds no
