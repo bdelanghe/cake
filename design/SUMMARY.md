@@ -77,7 +77,7 @@ States: first-screen, middle-screen.
 States: a-need, nothing-needs-you.
 
 - When to use: First in the window, before the shelf. (derived)
-- Do: Make the whole of it one link, named by the full sentence for a screen reader.
+- Do: Make the whole of it one link with a short name, and put the full sentence beside it as its description.
 - Don't: Link it when nothing needs you. It is a cake and three words.
 
 ### difference

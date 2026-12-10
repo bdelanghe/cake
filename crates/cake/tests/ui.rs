@@ -447,7 +447,14 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     let day = b.find("Cake of the day").expect("the cake of the day");
     let shelf = b.find("<ul class=\"shelf\"").expect("the shelf");
     assert!(day < shelf, "{b}");
-    assert!(b.contains("<a class=\"feature\" href=\"/attention\">"), "{b}");
+    assert!(b.contains("<a class=\"feature\" href=\"/attention\" aria-describedby=\"day-more\">"), "{b}");
+    // the link's own name is one short line that ends with where it leads; the whole sentence and
+    // the drawing in words are the paragraph that describes it, outside the link
+    assert!(
+        b.contains("<span class=\"vh\">. Open what needs you.</span></span></a><p id=\"day-more\" class=\"vh\">o/gamma has other wip branches"),
+        "{b}"
+    );
+    assert_eq!(b.matches("id=\"day-more\"").count(), 1, "{b}");
     // the most urgent rule first: another wip branch, before a wip that is behind
     assert!(b.contains("<span class=\"day-name\">gamma</span>"), "{b}");
     assert!(b.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{b}");

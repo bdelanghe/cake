@@ -515,15 +515,17 @@ const DAY_LOOK: &str = "The cake of the day wears a crown, with sparkles all aro
 /// The cake of the day: the first thing that needs him, its own cake with a crown on and
 /// sparkles around it, under why it needs him, shouted, as big as the screen allows, with almost no
 /// other words to see: the cake's name and a few words. The whole of it is one link to the screen
-/// that says everything, and that link's name for a screen reader is the full sentence, with the
-/// drawing told in words. With nothing that needs him, a cake and three words, and no link.
+/// that says everything. That link's name for a screen reader is one short line: the shout, the
+/// name, the few words and where it leads. The full sentence, with the drawing told in words, is
+/// a paragraph after the link that describes it (`aria-describedby`), so a list of links stays
+/// short and nothing is lost. With nothing that needs him, a cake and three words, and no link.
 pub(crate) fn day_html(need: Option<&Need>) -> String {
     let mut s = String::from(
         "<section class=\"day\" aria-labelledby=\"day\"><h2 id=\"day\" class=\"vh\">Cake of the day</h2>",
     );
     s += &match need {
         Some(n) => format!(
-            "<a class=\"feature\" href=\"/attention\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. {} {} {} Open what needs you.</span></span></a>",
+            "<a class=\"feature\" href=\"/attention\" aria-describedby=\"day-more\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. Open what needs you.</span></span></a><p id=\"day-more\" class=\"vh\">{} {} {}</p>",
             art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
             esc(&n.loud),
             esc(&n.name),
