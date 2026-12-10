@@ -971,7 +971,7 @@ fn an_opted_in_wip_is_pushed_with_a_lease_first_and_the_pushed_head_is_served() 
     // the push as git ran it: a lease on origin's commit, the exact stood commit, one branch
     assert!(
         detail.starts_with(&format!(
-            "pushed the wip {was} -> {stood} (lease on it; kept on backup/wip-t): git push -q --force-with-lease=refs/heads/wip/x:{was} --no-recurse-submodules --no-follow-tags -- origin {stood}:refs/heads/wip/x;"
+            "pushed the wip {was} -> {stood} (lease on it; kept on backup/wip-t): git -c core.fsmonitor=false push -q --force-with-lease=refs/heads/wip/x:{was} --no-recurse-submodules --no-follow-tags -- origin {stood}:refs/heads/wip/x;"
         )),
         "{v}"
     );
