@@ -446,7 +446,11 @@ async fn the_dir_the_socket_the_log_and_the_key_are_this_users_alone() {
     assert!(!hub.dir.join("hub.key.new").exists(), "renamed into place");
     // the log is opened at bind, before any call
     assert_eq!(mode(&hub.log), 0o600);
-    assert_eq!(std::fs::metadata(&hub.dir).unwrap().uid(), std::fs::metadata(&hub.socket).unwrap().uid());
+    // SAFETY: getuid takes no arguments, cannot fail, and touches no memory of ours.
+    let me = unsafe { libc::getuid() };
+    for p in [&hub.dir, &hub.socket, &hub.key, &hub.log] {
+        assert_eq!(std::fs::metadata(p).unwrap().uid(), me, "{} is this user's", p.display());
+    }
     let key = std::fs::read_to_string(&hub.key).unwrap();
     assert_eq!(key.len(), 64, "{key:?}");
     assert!(key.bytes().all(|b| b.is_ascii_hexdigit()), "{key:?}");
@@ -646,6 +650,59 @@ async fn a_large_body_goes_on_whole() {
     let l = &lines(&hub.log)[0];
     assert_eq!(l["op"], Value::Null, "too big to peek at");
     assert_eq!(l["status"], 200);
+}
+
+/// A chunked body as it came: its chunks' data, in order.
+fn dechunk(mut s: &str) -> String {
+    let mut out = String::new();
+    loop {
+        let (size, rest) = s.split_once("\r\n").expect("a chunk size line");
+        let n = usize::from_str_radix(size.split(';').next().unwrap().trim(), 16).unwrap();
+        if n == 0 {
+            return out;
+        }
+        out.push_str(&rest[..n]);
+        s = &rest[n + 2..];
+    }
+}
+
+#[tokio::test]
+async fn a_chunked_body_goes_on_whole() {
+    let hub = start().await;
+    let parts = [r#"{"title":"#, r#""chunked","#, r#""body":"in three"}"#];
+    let mut req = String::from(
+        "POST /repos/o/r/issues HTTP/1.1\r\nHost: api.github.com\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    );
+    for p in parts {
+        req.push_str(&format!("{:x}\r\n{p}\r\n", p.len()));
+    }
+    req.push_str("0\r\n\r\n");
+    let (status, _, _) = raw(UnixStream::connect(&hub.socket).await.unwrap(), req.as_bytes()).await;
+    assert_eq!(status, 200);
+    let seen = hub.seen.lock().unwrap().clone();
+    let (head, body) = seen[0].split_once("\r\n\r\n").unwrap();
+    // the hub frames the body afresh: chunked again, or with a length if it ever knows one
+    let got = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        dechunk(body)
+    } else {
+        body.to_string()
+    };
+    assert_eq!(got, parts.concat(), "{}", seen[0]);
+}
+
+#[tokio::test]
+async fn a_caller_that_stops_halfway_through_a_head_is_hung_up_on() {
+    let hub = start().await;
+    let mut s = UnixStream::connect(&hub.socket).await.unwrap();
+    s.write_all(b"GET /user HTTP/1.1\r\nHost: api.git").await.unwrap();
+    let asked = std::time::Instant::now();
+    let mut got = Vec::new();
+    // the hub's header read timeout is 30 s: this test waits that long
+    let _ = tokio::time::timeout(Duration::from_secs(60), s.read_to_end(&mut got))
+        .await
+        .expect("the hub hung up");
+    assert!(asked.elapsed() >= Duration::from_secs(25), "hung up by the timeout, not at once: {got:?}");
+    assert!(hub.seen.lock().unwrap().is_empty(), "nothing reached GitHub");
 }
 
 #[tokio::test]

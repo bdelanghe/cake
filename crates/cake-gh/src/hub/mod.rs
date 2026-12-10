@@ -151,10 +151,14 @@ fn my_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// Whether a socket peer whose uid the kernel gave as `peer` (none when it could not say) is
-/// this user `me`.
-fn same_user(peer: Option<u32>, me: u32) -> bool {
-    peer == Some(me)
+/// Whom a socket connection is let in as, from what the kernel said of its peer (`(uid, pid)`,
+/// or an error when it could not say): only this user `me`, as [`Peer::Socket`] with that pid;
+/// nobody when the uid is another's or the kernel could not say.
+fn let_in(cred: &std::io::Result<(u32, Option<i32>)>, me: u32) -> Option<Peer> {
+    match cred {
+        Ok((uid, pid)) if *uid == me => Some(Peer::Socket { pid: *pid }),
+        _ => None,
+    }
 }
 
 /// Make `d` (and any missing parent) with mode 0700, and refuse it unless it is a directory of
@@ -568,17 +572,15 @@ async fn accept_unix(l: UnixListener, stack: Stack, book: Arc<Book>) {
                 continue;
             }
         };
-        let cred = stream.peer_cred().ok();
-        let uid = cred.map(|c| c.uid());
         // the socket file is this user's alone; the kernel's word on who connected must agree
-        if !same_user(uid, me) {
+        let cred = stream.peer_cred().map(|c| (c.uid(), c.pid()));
+        let Some(peer) = let_in(&cred, me) else {
+            let uid = cred.as_ref().ok().map(|c| c.0);
             eprintln!("cake hub: refused a socket connection from uid {uid:?}, not this user's");
             continue;
-        }
+        };
         let conn = Conn {
-            peer: Peer::Socket {
-                pid: cred.and_then(|c| c.pid()),
-            },
+            peer,
             key: None,
             book: book.clone(),
             inner: stack.clone(),
@@ -631,12 +633,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_socket_peer_is_let_in_only_as_this_user() {
+    #[tokio::test]
+    async fn a_socket_peer_is_let_in_only_as_this_user() {
         let me = my_uid();
-        assert!(same_user(Some(me), me));
-        assert!(!same_user(Some(me.wrapping_add(1)), me), "another uid");
-        assert!(!same_user(None, me), "the kernel could not say");
+        // a real socket's peer, read as accept_unix reads it: this process, so let in
+        let (ours, _theirs) = tokio::net::UnixStream::pair().unwrap();
+        let cred = ours.peer_cred().map(|c| (c.uid(), c.pid()));
+        let pid = Some(std::process::id() as i32);
+        assert_eq!(let_in(&cred, me), Some(Peer::Socket { pid }));
+        // the refusals: a live one needs a peer of a second uid, which a test cannot make, so
+        // these give let_in what the kernel would say then
+        assert_eq!(let_in(&Ok((me.wrapping_add(1), pid)), me), None, "another uid");
+        let unknown = Err(std::io::Error::other("the kernel could not say"));
+        assert_eq!(let_in(&unknown, me), None, "the kernel could not say");
     }
 
     fn mode(p: &Path) -> u32 {
