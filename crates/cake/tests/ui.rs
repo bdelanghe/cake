@@ -1462,7 +1462,7 @@ fn a_repository_with_only_a_slice_never_served_is_a_whole_cake() {
     assert!(!shelf.contains("/c/o/attic"), "{shelf}");
     // `both` is one cake, not two: it is the cake of the day (the first need), so it is drawn above
     // the shelf, and the shelf holds the two others (the configured target and `idea`)
-    assert!(shelf.contains("/c/o/both"), "{shelf}");
+    assert!(shelf.contains("<span class=\"day-name\">both</span>"), "{shelf}");
     assert!(!shelf.contains("<a class=\"cake\" href=\"/c/o/both\">"), "{shelf}");
     assert_eq!(shelf.matches("<a class=\"cake\" ").count(), 2, "{shelf}");
     let b = get(&s, "/c/o/idea");

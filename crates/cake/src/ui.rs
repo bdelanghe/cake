@@ -979,7 +979,8 @@ impl Ui {
     /// has open pull requests (`cake shop` writes them beside `repos`). Empty for a snapshot that
     /// is missing, does not parse, or was written by an older `cake shop`, which has no such field.
     ///
-    /// After them, a row made here for each repository that is in neither list and whose only work
+    /// After them, a row made here for each repository that is in neither list, is not a configured
+    /// target (whose own screen, `/t/N`, already says what it holds), and whose only work
     /// is a slice cut and never served (a named branch in the snapshot's `loose`): its name, no
     /// pull requests, and `cut`, how many such branches. Without it that work is on no shelf at all.
     fn shop_others(&self, owner: &str) -> Vec<Value> {
@@ -994,7 +995,8 @@ impl Ui {
             };
             let cut = l["branches"].as_array().map_or(0, Vec::len);
             let has = |rows: &[Value]| rows.iter().any(|r| r["repo"].as_str() == Some(name));
-            if cut == 0 || has(&out[..]) || has(&wips[..]) {
+            let target = self.targets.wips.iter().any(|w| w.repo == format!("{owner}/{name}"));
+            if cut == 0 || target || has(&out[..]) || has(&wips[..]) {
                 continue;
             }
             out.push(serde_json::json!({ "repo": name, "pulls": [], "cut": cut }));
