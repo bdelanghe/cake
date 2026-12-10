@@ -186,8 +186,8 @@ const GUIDE: [(&str, &[Line]); 15] = [
         "day",
         &[
             derived(WHEN, "First in the window, before the shelf.", UI_TESTS, "the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen"),
-            says(DO, "Make the whole of it one link, named by the full sentence for a screen reader.", UI, "that says everything, and that link's name for a screen reader is the full sentence, with the"),
-            says(DONT, "Link it when nothing needs you. It is a cake and three words.", UI, "drawing told in words. With nothing that needs him, a cake and three words, and no link."),
+            says(DO, "Make the whole of it one link with a short name, and put the full sentence beside it as its description.", UI, "that says everything. That link's name for a screen reader is one short line: the shout, the"),
+            says(DONT, "Link it when nothing needs you. It is a cake and three words.", UI, "short and nothing is lost. With nothing that needs him, a cake and three words, and no link."),
         ],
     ),
     (
