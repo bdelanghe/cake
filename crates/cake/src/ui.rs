@@ -484,14 +484,16 @@ fn screen(base: &str, p: usize) -> String {
 /// A rotary's arrows, like the turning cake display at a diner: one on to the next screen when
 /// there is `more`, one back when this is not the first. Always more, never how many. `what`
 /// names what turns (`cakes by empathic`): each arrow is a round button with an arrow drawn on it
-/// and its whole name for a screen reader (`More cakes by empathic`). Nothing at all when there is
-/// one screen.
+/// and its whole name for a screen reader (`More cakes by empathic`). The navigation itself is
+/// named for what it is (`Other screens`), not with the words of one of its links, so the
+/// landmark and the link are not heard as the same thing twice, and the name is as true on a
+/// later screen, where the first link leads back. Nothing at all when there is one screen.
 pub(crate) fn rotary(base: &str, page_no: usize, more: bool, what: &str) -> String {
     if page_no <= 1 && !more {
         return String::new();
     }
     let what = esc(what);
-    let mut s = format!("<nav class=\"rotary\" aria-label=\"More {what}\">");
+    let mut s = String::from("<nav class=\"rotary\" aria-label=\"Other screens\">");
     if page_no > 1 {
         s += &format!(
             "<a class=\"arrow\" href=\"{}\">{}<span class=\"vh\">Earlier {what}</span></a>",
