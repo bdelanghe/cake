@@ -1,7 +1,7 @@
 //! `cake watch`: serve every wip branch that moved, so nobody has to ask. For each wip in the
 //! targets file it fetches the branch and, when its head is not the one last served:
 //! 1. `cake sync --apply` onto the trunk: slices the trunk already has leave the plan (once the
-//!    author has rebased the wip; `watch` never rewrites it; only `cake stand --apply` does);
+//!    author has rebased the wip; these steps never rewrite it; only a stand does, below);
 //! 2. `cake ice` on the new head: a plan that no longer cuts the wip is reported, nothing is sent;
 //! 3. a pinned slice whose tree moved is unpinned: changed content goes back to planning (its PR
 //!    to draft) until it is pinned again;
@@ -17,6 +17,15 @@
 //!
 //! With `--land` it then runs `cake land --apply`, which lands only pinned, ready, green slices.
 //! Never for empathic/*. A run is one pass: launchd (or the lander) starts it.
+//!
+//! An entry with `stand = true` is stood first, before anything above: the pass's own fetch sees
+//! that main moved, and `standing::stand_target` (the one function `cake stand --all` runs) moves
+//! the wip onto it, re-ices and pushes the wip, leased. Its outcome is kept beside the plan
+//! (`standing::RECORD`, overwritten each pass) for the attention page. A stand that does not
+//! finish leaves the wip as it was, is named in the pass's detail, and the pass still serves what
+//! it can. An entry with `serve = false`, and any Empathic entry, is stand-only: no slice branch
+//! is pushed, no PR opened or edited, nothing landed; an Empathic wip is stood in its clone and
+//! never pushed (it waits for the owner's signed order).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +45,20 @@ pub struct Wip {
     pub branch: String,
     /// the cake's directory: `plan.toml`, `cake.lock`, `cake.pins`
     pub dir: PathBuf,
+    /// stand the wip on its trunk at the start of every pass (`standing.rs`); off when absent
+    #[serde(default)]
+    pub stand: bool,
+    /// serve its slices (the steps above); `false` makes the entry stand-only. On when absent
+    #[serde(default = "on")]
+    pub serve: bool,
+    /// where `cake watch` writes this wip's stand record, and where `cake serve ui` reads it;
+    /// `<dir>/stand.json` when absent. Setting it alone never stands the wip
+    #[serde(default)]
+    pub stand_record: Option<PathBuf>,
+}
+
+fn on() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,9 +75,13 @@ pub struct Targets {
 pub struct Outcome {
     pub branch: String,
     pub head: String,
-    /// `unchanged`, `no-plan`, `not-iced`, `not-built`, `served`, `failed`
+    /// `unchanged`, `no-plan`, `not-iced`, `not-built`, `served`, `stand-only`, `not-served`,
+    /// `failed`
     pub state: String,
     pub detail: String,
+    /// what the stand at the start of the pass did, for an entry with `stand = true`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stand: Option<crate::standing::Outcome>,
 }
 
 fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
@@ -109,23 +136,76 @@ pub fn watch_once(cake: &str, t: &Targets, state: &Path, land: bool) -> Result<V
     std::fs::create_dir_all(state)?;
     let mut out = vec![];
     for w in &t.wips {
-        let o = match one(cake, w, state, land) {
-            Ok(o) => o,
-            Err(e) => Outcome {
-                branch: w.branch.clone(),
-                head: String::new(),
-                state: "failed".into(),
-                detail: format!("{e:#}"),
+        // first the stand, so what is served below is the stood wip
+        let stood = w.stand.then(|| stand(cake, w));
+        // by name or by where origin points, as `cake stand --all` decides it; unreadable counts as empathic
+        let empathic = crate::standing::is_empathic(w).unwrap_or(true);
+        let not_served = |state: &str, head: &str, why: &str| Outcome {
+            branch: w.branch.clone(),
+            head: head.into(),
+            state: state.into(),
+            detail: why.into(),
+            stand: None,
+        };
+        let mut o = match &stood {
+            // stand-only: nothing is served, opened or landed
+            Some(s) if !w.serve || empathic => not_served(
+                if s.needs_attention() { "failed" } else { "stand-only" },
+                s.to.as_str(),
+                if empathic {
+                    "not served: empathic is never served by watch"
+                } else {
+                    "not served (serve = false)"
+                },
+            ),
+            None if !w.serve => not_served(
+                "not-served",
+                "",
+                "serve = false and stand is off: nothing to do",
+            ),
+            _ => match one(cake, w, state, land) {
+                Ok(o) => o,
+                Err(e) => not_served("failed", "", &format!("{e:#}")),
             },
         };
+        if let Some(s) = &stood {
+            if s.needs_attention() {
+                o.detail = format!("the stand did not finish: {}; {}", s.line(), o.detail);
+            } else if s.state != crate::standing::NOT_BEHIND {
+                o.detail = format!("{}; {}", s.line(), o.detail);
+            }
+        }
+        o.stand = stood;
         out.push(o);
     }
     Ok(out)
 }
 
+/// The stand at the start of a pass, applied, through the one function `cake stand --all` runs;
+/// its outcome becomes the target's stand record.
+fn stand(cake: &str, w: &Wip) -> crate::standing::Outcome {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut o = crate::standing::stand_target(
+        w,
+        &crate::standing::Opts {
+            cake,
+            github: "gh",
+            apply: true,
+            now,
+        },
+    );
+    if let Err(e) = crate::standing::record(w, &o) {
+        o.reason = format!("{} (the stand record was not written: {e:#})", o.reason);
+    }
+    o
+}
+
 fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
     // GitHub names a repository without regard to case: `Empathic/x` is empathic's too
-    if cake_sign::repo_name(&w.repo)?.starts_with("empathic/") {
+    if crate::standing::is_empathic(w)? {
         bail!(
             "{}: empathic is never watched (its PRs are Bobby's)",
             w.repo
@@ -136,6 +216,7 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
         head: head.into(),
         state: state.into(),
         detail,
+        stand: None,
     };
     let c = &w.clone;
     run(c, "git", &["fetch", "-q", "origin", &w.branch])?;

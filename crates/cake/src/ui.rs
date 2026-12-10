@@ -417,6 +417,33 @@ fn day_words(iso: &str) -> String {
     }
 }
 
+/// A snapshot's time in Unix seconds: `2026-11-22T03:10:00Z` to the second, a bare day
+/// (`2026-11-22`) as the last second of that day, so only a record from a later day counts as
+/// newer. `None` for anything else.
+fn instant(iso: &str) -> Option<u64> {
+    let num = |r: std::ops::Range<usize>| iso.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    if iso.get(4..5) != Some("-") || iso.get(7..8) != Some("-") || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // days since 1970-01-01 of a civil date (Howard Hinnant's days_from_civil)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = match iso.len() {
+        10 => 86399,
+        20 if iso.get(10..11) == Some("T") && iso.ends_with('Z') => {
+            let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
+            h * 3600 + mi * 60 + s
+        }
+        _ => return None,
+    };
+    u64::try_from(days * 86400 + secs).ok()
+}
+
 /// Where a cake's slices stand, in one sentence.
 fn slices_line(slices: &[SliceState]) -> String {
     let all = slices.len() as u64;
@@ -884,11 +911,37 @@ impl Ui {
         }
     }
 
+    /// The last stand of a configured target whose record is kept (`stand = true` or a
+    /// `stand_record`), for the snapshot's wip branch (any branch when the snapshot names none):
+    /// the record `cake watch` overwrites each pass, at the entry's `stand_record` or beside the
+    /// plan. `None` when no such entry exists, or its record is missing, does not parse, or carries
+    /// no time.
+    fn stood(&self, repo: &str, branch: Option<&str>) -> Option<Value> {
+        let w = self.targets.wips.iter().find(|w| {
+            w.repo == repo && (w.stand || w.stand_record.is_some()) && branch.is_none_or(|b| w.branch == b)
+        })?;
+        let rec: Value = serde_json::from_str(&std::fs::read_to_string(crate::standing::record_path(w)).ok()?).ok()?;
+        rec["at"].as_u64().filter(|&t| t > 0)?;
+        Some(rec)
+    }
+
     /// What of one snapshot row needs him, each with its rule: (1) the repository has other wip
     /// branches where one belongs, (2) its wip is behind its default branch, so nothing can be
     /// served, (3) pull requests are open but the plan is not committed on the wip. Rules 1 and 3
     /// read fields only a newer `cake shop` writes; an older snapshot simply raises neither.
-    fn row_needs(c: &Cake, branch: Option<&str>, r: &Value) -> Vec<Need> {
+    ///
+    /// Rule 2 comes from the wip's last stand (`stood`) only when that record is newer than the
+    /// snapshot (`observed`, read as the end of its day when it names only a day): then a stand cake
+    /// tried and could not finish raises it, with the reason, and a stood wip raises nothing.
+    /// Otherwise (no record, an unreadable one, an older one, or a snapshot with no time) the
+    /// snapshot's own rule holds: the item is raised only when the snapshot counts commits behind.
+    fn row_needs(
+        c: &Cake,
+        branch: Option<&str>,
+        observed: Option<&str>,
+        r: &Value,
+        stood: Option<Value>,
+    ) -> Vec<Need> {
         let need = |rule: u8, short: &str, what: String| Need {
             rule,
             repo: c.repo.clone(),
@@ -915,7 +968,34 @@ impl Ui {
             ));
         }
         let behind = r["behind_by"].as_u64().unwrap_or(0);
-        if behind > 0 {
+        let snapshot_at = observed.and_then(instant);
+        let fresh = stood.filter(|rec| {
+            snapshot_at.is_some_and(|s| rec["at"].as_u64().is_some_and(|at| at > s))
+        });
+        if let Some(rec) = fresh {
+            use crate::standing as st;
+            let state = rec["state"].as_str().unwrap_or("");
+            if st::STUCK.contains(&state) {
+                // a stand whose fetch failed counts 0: the snapshot's count is the better word
+                let n = rec["behind"].as_u64().filter(|&n| n > 0).unwrap_or(behind);
+                let reason = rec["reason"].as_str().unwrap_or("no reason was recorded");
+                let lag = if n > 0 {
+                    format!("The wip of {} is {} behind {base}.", c.repo, count(n, "commit"))
+                } else {
+                    format!("The wip of {} is behind {base}.", c.repo)
+                };
+                let what = if state == st::WAITS_SIGNATURE {
+                    format!("{lag} cake stood it in its clone, and the push waits for your signed order: {reason}. Next: sign the order to push it.")
+                } else if state == st::PUSH_REFUSED {
+                    format!("{lag} cake stood it in its clone, but the push was refused: {reason}. Next: read what git said, then let the next pass push it again.")
+                } else if state == st::UNTOUCHED {
+                    format!("{lag} cake tried to stand it and would not, so the wip is as it was: {reason}. Next: run cake stand in its clone and make the decision cake would not.")
+                } else {
+                    format!("{lag} cake stood it in its clone and could not finish: {reason}. Next: look at the wip in its clone before the next pass.")
+                };
+                v.push(need(2, &format!("behind {base}"), what));
+            }
+        } else if behind > 0 {
             v.push(need(
                 2,
                 &format!("behind {base}"),
@@ -965,7 +1045,8 @@ impl Ui {
         let mut needs: Vec<Need> = vec![];
         for r in &rows {
             if let Some(c) = self.row_cake(owner, r) {
-                needs.extend(Self::row_needs(&c, branch.as_deref(), r));
+                let stood = self.stood(&c.repo, branch.as_deref());
+                needs.extend(Self::row_needs(&c, branch.as_deref(), observed.as_deref(), r, stood));
                 cakes.push(c);
             }
         }
@@ -1161,7 +1242,7 @@ impl Ui {
         if !self.shop_owners().iter().any(|o| o.as_str() == owner) {
             return None;
         }
-        let (rows, _, branch) = self.shop_rows(owner).ok()?;
+        let (rows, observed, branch) = self.shop_rows(owner).ok()?;
         let r = rows.iter().find(|r| r["repo"].as_str() == Some(name))?;
         let c = self.row_cake(owner, r)?;
         let base = r["default_branch"].as_str().filter(|d| !d.is_empty());
@@ -1172,7 +1253,8 @@ impl Ui {
             "<div class=\"stand\">{}<div>",
             art::cake_svg(&c.slices, &Look::of(&c.repo), "cake-art big")
         );
-        for n in Self::row_needs(&c, branch.as_deref(), r) {
+        let stood = self.stood(&c.repo, branch.as_deref());
+        for n in Self::row_needs(&c, branch.as_deref(), observed.as_deref(), r, stood) {
             b += &format!("<p><strong>{}</strong></p>", esc(&n.what));
         }
         if let Some(d) = r["description"].as_str().filter(|d| !d.is_empty()) {

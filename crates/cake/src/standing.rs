@@ -33,6 +33,9 @@
 //!
 //! A wip stood in an earlier run whose push did not happen (refused, or Empathic) is not stood
 //! again: the stand finds nothing to do and the push step runs again.
+//!
+//! `cake watch` calls the same [`stand_target`] at the start of each pass for an entry with
+//! `stand = true`, and keeps the outcome as the target's [`RECORD`].
 
 use std::path::Path;
 use std::process::Command;
@@ -52,6 +55,36 @@ pub const REICE_FAILED: &str = "reice-failed";
 pub const UNTOUCHED: &str = "left-untouched";
 /// the stand failed after it moved the wip, and the wip could not be put back
 pub const STAND_FAILED: &str = "stand-failed";
+
+/// The states that need the owner on the attention page: cake tried to stand the wip and could
+/// not finish (the push waiting for his signature included).
+pub const STUCK: [&str; 5] = [UNTOUCHED, REICE_FAILED, PUSH_REFUSED, WAITS_SIGNATURE, STAND_FAILED];
+
+/// The last stand of a target, beside its plan unless the entry names a `stand_record`: `cake
+/// watch` overwrites it each pass, so there is one record per target, and `cake serve ui` reads
+/// it for the "behind" item.
+pub const RECORD: &str = "stand.json";
+
+/// Where the target's stand record is: its `stand_record`, else `<dir>/stand.json`.
+pub fn record_path(w: &Wip) -> std::path::PathBuf {
+    w.stand_record.clone().unwrap_or_else(|| w.dir.join(RECORD))
+}
+
+/// Write `o` as the target's one stand record, whole or not at all (a reader sees the old record or
+/// the new), creating its directory. The temporary file is this process's own.
+pub fn record(w: &Wip, o: &Outcome) -> Result<()> {
+    let at = record_path(w);
+    let dir = at
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let name = at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string(o)?)?;
+    std::fs::rename(&tmp, &at).with_context(|| format!("write {}", at.display()))?;
+    Ok(())
+}
 
 pub struct Opts<'a> {
     /// the cake binary, for the re-ice
@@ -87,6 +120,8 @@ pub struct Outcome {
     pub backups_in_clone: usize,
     /// why, in words; empty when there is nothing to say
     pub reason: String,
+    /// unix seconds of the stand: a reader tells a fresh record from a stale one by it
+    pub at: u64,
 }
 
 impl Outcome {
@@ -422,6 +457,7 @@ pub fn stand_target(w: &Wip, o: &Opts) -> Outcome {
         backups: vec![],
         backups_in_clone: 0,
         reason: String::new(),
+        at: o.now,
     };
     let done = Lock::take(&w.clone).and_then(|_lock| attempt(w, o, &mut out));
     if let Err(e) = done {

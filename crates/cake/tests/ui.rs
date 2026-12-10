@@ -512,6 +512,135 @@ fn what_needs_him_is_one_thing_a_screen_with_every_word_and_one_action() {
     assert!(get(&s, "/attention").contains("Nothing needs you."));
 }
 
+/// The snapshot below was read at 2026-11-22T03:10:00Z; a record at `NEW` is after it, one at `OLD`
+/// before it.
+const NEW: u64 = 4_000_000_000;
+const OLD: u64 = 1_000_000_000;
+
+/// A page over one snapshot row `behind_by` = `behind` (read at 2026-11-22T03:10:00Z unless
+/// `observed_at` is `None`, and for the wip branch `branch`), an entry carrying `extra`, and
+/// `record` written at `at` (relative to the temporary root).
+fn standing_page(behind: u64, observed_at: Option<&'static str>, branch: &'static str, extra: &'static str, at: &'static str, record: Option<String>) -> Server {
+    start_with(move |root| {
+        let mut snapshot = serde_json::json!({ "owner": "o", "branch": branch, "repos": [{
+            "repo": "r", "default_branch": "main", "ahead_by": 1, "behind_by": behind,
+            "prs_ready": 0, "prs_draft": 0, "plan_slices": 2,
+            "other_wips": [], "other_wips_more": false,
+        }]});
+        if let Some(o) = observed_at {
+            snapshot["observed_at"] = serde_json::json!(o);
+        }
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+        let t = root.join("targets.toml");
+        let extra = extra.replace("ROOT", &root.display().to_string());
+        let text = std::fs::read_to_string(&t).unwrap() + &extra;
+        std::fs::write(&t, text).unwrap();
+        if let Some(r) = record {
+            let p = root.join(at);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, r).unwrap();
+        }
+    })
+}
+
+fn rec(state: &str, behind: u64, reason: &str, at: u64) -> Option<String> {
+    Some(serde_json::json!({ "state": state, "behind": behind, "reason": reason, "at": at }).to_string())
+}
+
+const SNAPSHOT_ITEM: &str = "The wip of o/r is 3 commits behind main, so no slice can be served.";
+const T: Option<&str> = Some("2026-11-22T03:10:00Z");
+
+/// A wip that stands itself (`stand = true` in its watch entry): a record of its last stand newer
+/// than the snapshot decides the item. A stand that worked raises nothing; a stand that did not
+/// finish is the one item, with its reason.
+#[test]
+fn a_wip_that_stands_itself_needs_him_only_when_its_stand_did_not_finish() {
+    let at = "cake-x/stand.json";
+    let on = "stand = true\n";
+    for record in [rec("stood-and-pushed", 3, "", NEW), rec("not-behind", 0, "", NEW)] {
+        let s = standing_page(3, T, "wip/x", on, at, record.clone());
+        let a = get(&s, "/attention");
+        assert!(a.contains("Nothing needs you.") && !a.contains("behind main"), "{record:?}: {a}");
+    }
+    // it could not: the item, with the reason
+    let s = standing_page(3, T, "wip/x", on, at, rec("left-untouched", 3, "predicted conflict with origin/main in a.txt", NEW));
+    let a = get(&s, "/attention");
+    assert!(
+        a.contains("The wip of o/r is 3 commits behind main. cake tried to stand it and would not, so the wip is as it was: predicted conflict with origin/main in a.txt."),
+        "{a}"
+    );
+    // stood in its clone, the push waiting for his signature
+    let s = standing_page(3, T, "wip/x", on, at, rec("stood-push-waits-signature", 3, "o/r is an Empathic repository", NEW));
+    let a = get(&s, "/attention");
+    assert!(a.contains("the push waits for your signed order"), "{a}");
+    // a stand that failed after it moved the wip does not say the wip is as it was
+    let s = standing_page(3, T, "wip/x", on, at, rec("reice-failed", 3, "re-ice failed: x; the stand was NOT undone: y", NEW));
+    let a = get(&s, "/attention");
+    assert!(a.contains("could not finish: re-ice failed") && !a.contains("as it was"), "{a}");
+    // a stand whose fetch failed counts 0 behind: the sentence takes the snapshot's count
+    let s = standing_page(3, T, "wip/x", on, at, rec("left-untouched", 0, "fetch failed", NEW));
+    let a = get(&s, "/attention");
+    assert!(a.contains("The wip of o/r is 3 commits behind main. cake tried"), "{a}");
+    // a stuck stand newer than a snapshot that says 0 behind is still the item, without a count
+    let s = standing_page(0, T, "wip/x", on, at, rec("left-untouched", 0, "fetch failed", NEW));
+    let a = get(&s, "/attention");
+    assert!(a.contains("The wip of o/r is behind main. cake tried"), "{a}");
+}
+
+/// The record decides only when it is readable and newer than the snapshot; otherwise the
+/// snapshot's own rule holds, so a watch that stopped (or never ran) cannot hide a behind wip, and
+/// a stale stuck record does not raise an item the snapshot no longer has.
+#[test]
+fn a_missing_unreadable_or_stale_stand_record_falls_back_to_the_snapshot() {
+    let at = "cake-x/stand.json";
+    let on = "stand = true\n";
+    for (why, record) in [
+        ("no record", None),
+        ("not JSON", Some("not json".to_string())),
+        ("no time", Some(r#"{"state":"not-behind","behind":0,"reason":""}"#.to_string())),
+        ("older than the snapshot", rec("not-behind", 0, "", OLD)),
+    ] {
+        let a = get(&standing_page(3, T, "wip/x", on, at, record), "/attention");
+        assert!(a.contains(SNAPSHOT_ITEM), "{why}: {a}");
+    }
+    // a snapshot with no time cannot be compared: its own rule
+    let a = get(&standing_page(3, None, "wip/x", on, at, rec("not-behind", 0, "", NEW)), "/attention");
+    assert!(a.contains(SNAPSHOT_ITEM), "{a}");
+    // a stale stuck record beside a snapshot that says 0 behind: nothing
+    let a = get(&standing_page(0, T, "wip/x", on, at, rec("left-untouched", 3, "conflict", OLD)), "/attention");
+    assert!(a.contains("Nothing needs you.") && !a.contains("behind main"), "{a}");
+    // a record for another wip branch than the snapshot's is not this row's
+    let a = get(&standing_page(3, T, "wip/y", on, at, rec("not-behind", 0, "", NEW)), "/attention");
+    assert!(!a.contains("cake tried"), "{a}");
+}
+
+/// `stand_record`: the page reads the record where the entry says, and an entry with only
+/// `stand_record` (no `stand = true`) is read too.
+#[test]
+fn the_page_reads_the_stand_record_where_the_entry_names_it() {
+    let extra = "stand_record = 'ROOT/elsewhere/r.json'\n";
+    let a = get(
+        &standing_page(3, T, "wip/x", extra, "elsewhere/r.json", rec("left-untouched", 3, "a conflict in a.txt", NEW)),
+        "/attention",
+    );
+    assert!(a.contains("cake tried to stand it and would not, so the wip is as it was: a conflict in a.txt."), "{a}");
+    let a = get(&standing_page(3, T, "wip/x", extra, "elsewhere/r.json", rec("stood-and-pushed", 3, "", NEW)), "/attention");
+    assert!(a.contains("Nothing needs you.") && !a.contains("behind main"), "{a}");
+    // the record beside the plan is not read when the entry names another file
+    let a = get(&standing_page(3, T, "wip/x", extra, "cake-x/stand.json", rec("stood-and-pushed", 3, "", NEW)), "/attention");
+    assert!(a.contains(SNAPSHOT_ITEM), "{a}");
+    // the same snapshot without `stand = true`: today's item
+    let s = start_with(|root| {
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "repos": [{
+            "repo": "r", "default_branch": "main", "ahead_by": 1, "behind_by": 3,
+            "prs_ready": 0, "prs_draft": 0, "plan_slices": 2,
+            "other_wips": [], "other_wips_more": false,
+        }]});
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    assert!(get(&s, "/attention").contains("The wip of o/r is 3 commits behind main, so no slice can be served."));
+}
+
 #[test]
 fn a_cake_screen_lists_as_many_slices_as_the_budget_leaves_each_drawn_and_a_link() {
     let s = start_full();

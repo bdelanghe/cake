@@ -81,7 +81,7 @@ fn world_on(trunk: &str) -> World {
              *rules/branches/*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *repos/o/r/branches/*) b=${{4#repos/o/r/branches/}}; b=${{b%% *}}\n\
                if c=$(git --git-dir='{origin}' rev-parse -q --verify \"refs/heads/$b\"); then t=$(git --git-dir='{origin}' rev-parse \"$c^{{tree}}\"); printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"%s\",\"commit\":{{\"tree\":{{\"sha\":\"%s\"}}}}}}}}' \"$c\" \"$t\"; else printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; fi ;;\n\
-             *\\ repos/o/r\\ -i) if [ -e '{root}/no-default' ]; then printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; else printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"{trunk}\"}}'; fi ;;\n\
+             *\\ repos/o/r\\ -i) if [ -e '{root}/no-default' ]; then printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; else printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"{trunk}\",\"full_name\":\"o/r\"}}'; fi ;;\n\
              *-X\\ GET*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n\
              esac\n",
@@ -127,6 +127,7 @@ fn watch(w: &World, t: &Path) -> serde_json::Value {
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.work)
         .env("CAKE_GH", &w.gh)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
         .arg(w.root.join("state"))
         .arg("--json")
@@ -138,6 +139,227 @@ fn watch(w: &World, t: &Path) -> serde_json::Value {
 
 fn calls(w: &World) -> String {
     std::fs::read_to_string(&w.log).unwrap_or_default()
+}
+
+/// A targets file whose one entry carries `extra` (`stand = true`, `serve = false`), with the plan
+/// on `origin/main`: a stood wip is iced against the main it was stood on, not the clone's own
+/// (old) main.
+fn standing(w: &World, repo: &str, extra: &str) -> PathBuf {
+    let t = targets_with(w, repo, Some(&PLAN.replace("base='main'", "base='origin/main'")));
+    let mut s = std::fs::read_to_string(&t).unwrap();
+    s += extra;
+    std::fs::write(&t, s).unwrap();
+    t
+}
+
+/// Someone else moves main on origin, from a clone of their own: `file` becomes `text`. The new
+/// main's commit.
+fn move_main(w: &World, file: &str, text: &str) -> String {
+    let seed = w.root.join("seed");
+    if !seed.exists() {
+        git(
+            &w.root,
+            &["clone", "-q", w.origin.to_str().unwrap(), seed.to_str().unwrap()],
+        );
+        git(&seed, &["config", "user.email", "s@s"]);
+        git(&seed, &["config", "user.name", "s"]);
+        git(&seed, &["checkout", "-q", "main"]);
+    }
+    git(&seed, &["pull", "-q", "--ff-only", "origin", "main"]);
+    std::fs::write(seed.join(file), text).unwrap();
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-qm", "main moves"]);
+    git(&seed, &["push", "-q", "origin", "main"]);
+    git(&seed, &["rev-parse", "HEAD"])
+}
+
+fn heads(w: &World) -> String {
+    git(
+        &w.origin,
+        &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"],
+    )
+}
+
+fn record(w: &World) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(w.root.join("cake-x/stand.json")).unwrap())
+        .unwrap()
+}
+
+/// What `stand = true` is for: main moves between two passes, and the second pass stands the wip
+/// on it, re-ices, pushes it with a lease and serves the stood wip. Its record says stood, so the
+/// attention page raises no "behind" item; a third pass has nothing to do.
+#[test]
+fn main_moving_between_two_passes_is_stood_pushed_and_served_by_the_next_pass() {
+    let w = world();
+    let t = standing(&w, "o/r", "stand = true\n");
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "not-behind", "{v}");
+    assert_eq!(v[0]["state"], "served", "{v}");
+    let old = git(&w.origin, &["rev-parse", "wip/x"]);
+    let main = move_main(&w, "d.txt", "d\n");
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-and-pushed", "{v}");
+    assert_eq!(v[0]["stand"]["from"], old.as_str(), "leased on what origin held: {v}");
+    let new = git(&w.origin, &["rev-parse", "wip/x"]);
+    assert_ne!(new, old);
+    // the wip on origin has the new main (merge-base fails the helper otherwise)
+    git(&w.origin, &["merge-base", "--is-ancestor", &main, &new]);
+    assert_eq!(git(&w.work, &["rev-parse", "wip/x"]), new);
+    assert_eq!(v[0]["state"], "served", "the stood wip is served: {v}");
+    assert_eq!(v[0]["head"], new.as_str(), "{v}");
+    assert_eq!(record(&w)["state"], "stood-and-pushed");
+    // nothing moved since: nothing to stand, nothing to send
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "not-behind", "{v}");
+    assert_eq!(v[0]["state"], "unchanged", "{v}");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), new);
+}
+
+/// A stand that conflicts leaves the wip exactly as it was, names the reason in the pass and in
+/// the record (the attention item), and the pass goes on to serve.
+#[test]
+fn a_stand_that_conflicts_leaves_the_wip_and_the_pass_goes_on() {
+    let w = world();
+    let t = standing(&w, "o/r", "stand = true\n");
+    assert_eq!(watch(&w, &t)[0]["state"], "served");
+    let (origin_wip, local_wip) = (
+        git(&w.origin, &["rev-parse", "wip/x"]),
+        git(&w.work, &["rev-parse", "wip/x"]),
+    );
+    let before = heads(&w);
+    // main changes the line the wip changed
+    move_main(&w, "a.txt", "a\nM\n");
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "left-untouched", "{v}");
+    let why = v[0]["stand"]["reason"].as_str().unwrap();
+    assert!(why.contains("conflict") && why.contains("a.txt"), "{why}");
+    // the pass still ran its serving steps: the wip did not move, so there is nothing new to send
+    assert_eq!(v[0]["state"], "unchanged", "{v}");
+    assert!(v[0]["detail"].as_str().unwrap().starts_with("the stand did not finish"), "{v}");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), origin_wip);
+    assert_eq!(git(&w.work, &["rev-parse", "wip/x"]), local_wip);
+    assert_eq!(git(&w.work, &["status", "--porcelain"]), "");
+    let others = |h: String| -> Vec<String> {
+        h.lines()
+            .filter(|l| !l.starts_with("refs/heads/main "))
+            .map(String::from)
+            .collect()
+    };
+    assert_eq!(others(heads(&w)), others(before), "nothing but their main moved on origin");
+    assert!(
+        git(&w.work, &["for-each-ref", "refs/heads/stand"]).is_empty(),
+        "no side ref is written"
+    );
+    let r = record(&w);
+    assert_eq!(r["state"], "left-untouched");
+    assert!(r["reason"].as_str().unwrap().contains("a.txt"), "{r}");
+    // the next pass says the same, in the same one record
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "left-untouched", "{v}");
+    assert_eq!(record(&w)["state"], "left-untouched");
+}
+
+/// Empathic: watch never serves it, but an entry with `stand = true` is stood and re-iced in its
+/// clone and never pushed; the record says the push waits for the signature. Nothing reaches
+/// GitHub, no branch is pushed.
+#[test]
+fn an_empathic_entry_is_stood_in_its_clone_never_pushed_and_never_served() {
+    let w = world();
+    let t = standing(&w, "empathic/r", "stand = true\n");
+    let main = move_main(&w, "d.txt", "d\n");
+    let before = heads(&w);
+    let old = git(&w.work, &["rev-parse", "wip/x"]);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-push-waits-signature", "{v}");
+    assert!(v[0]["stand"]["reason"].as_str().unwrap().contains("signature"), "{v}");
+    assert_eq!(v[0]["state"], "stand-only", "{v}");
+    let stood = git(&w.work, &["rev-parse", "wip/x"]);
+    assert_ne!(stood, old);
+    git(&w.work, &["merge-base", "--is-ancestor", &main, &stood]);
+    assert!(w.root.join("cake-x/cake.lock").is_file(), "re-iced");
+    assert_eq!(heads(&w), before, "nothing pushed");
+    assert!(calls(&w).is_empty(), "nothing asked of GitHub: {}", calls(&w));
+    assert_eq!(record(&w)["state"], "stood-push-waits-signature");
+    let backups = || git(&w.work, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/backup"]);
+    let (lock, backups_before) = (std::fs::read(w.root.join("cake-x/cake.lock")).unwrap(), backups());
+    // again: still waiting, still nothing sent, and nothing in the clone moved: the stood wip is
+    // not stood again, no new backup branch, the same re-ice
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-push-waits-signature", "{v}");
+    assert_eq!(heads(&w), before);
+    assert!(calls(&w).is_empty(), "{}", calls(&w));
+    assert_eq!(git(&w.work, &["rev-parse", "wip/x"]), stood, "the local wip is where pass 1 stood it");
+    assert_eq!(backups(), backups_before, "no new backup branch");
+    assert_eq!(std::fs::read(w.root.join("cake-x/cake.lock")).unwrap(), lock);
+}
+
+/// `stand_record`: the record is written to the file the entry names (its directory created),
+/// with the stand's time, and not beside the plan.
+#[test]
+fn the_stand_record_is_written_where_the_entry_names_it() {
+    let w = world();
+    let to = w.root.join("records/deep/r.json");
+    let t = standing(&w, "o/r", &format!("stand = true\nstand_record = '{}'\n", to.display()));
+    move_main(&w, "d.txt", "d\n");
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-and-pushed", "{v}");
+    let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&to).unwrap()).unwrap();
+    assert_eq!(r["state"], "stood-and-pushed");
+    assert!(r["at"].as_u64().is_some_and(|t| t > 1_700_000_000), "{r}");
+    assert!(!w.root.join("cake-x/stand.json").exists(), "nothing beside the plan");
+}
+
+/// An entry with only `stand_record` (no `stand = true`) is never stood: main moving leaves the
+/// wip as it is, and no record is written.
+#[test]
+fn an_entry_with_only_a_stand_record_is_never_stood() {
+    let w = world();
+    let to = w.root.join("records/r.json");
+    let t = standing(&w, "o/r", &format!("stand_record = '{}'\n", to.display()));
+    let local = git(&w.work, &["rev-parse", "wip/x"]);
+    move_main(&w, "d.txt", "d\n");
+    let v = watch(&w, &t);
+    assert!(v[0]["stand"].is_null(), "{v}");
+    assert_eq!(git(&w.work, &["rev-parse", "wip/x"]), local);
+    assert!(!to.exists());
+}
+
+/// `serve = false`: the entry stands and pushes the wip only. No slice branch, no PR.
+#[test]
+fn a_stand_only_entry_pushes_the_wip_and_nothing_else() {
+    let w = world();
+    let t = standing(&w, "o/r", "stand = true\nserve = false\n");
+    let main = move_main(&w, "d.txt", "d\n");
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-and-pushed", "{v}");
+    assert_eq!(v[0]["state"], "stand-only", "{v}");
+    let new = git(&w.origin, &["rev-parse", "wip/x"]);
+    git(&w.origin, &["merge-base", "--is-ancestor", &main, &new]);
+    assert_eq!(
+        git(&w.origin, &["for-each-ref", "--format=%(refname)", "refs/heads"]),
+        "refs/heads/main\nrefs/heads/wip/x",
+        "only the wip was pushed"
+    );
+    let c = calls(&w);
+    for m in ["POST", "PATCH", "PUT", "DELETE"] {
+        assert!(!c.contains(&format!("-X {m}")), "{c}");
+    }
+}
+
+/// Not opted in: today's behaviour. Main moves, the wip stays behind, nothing stands it and no
+/// stand record is written.
+#[test]
+fn without_stand_a_wip_main_left_behind_is_left_as_today() {
+    let w = world();
+    let t = standing(&w, "o/r", "");
+    assert_eq!(watch(&w, &t)[0]["state"], "served");
+    let old = git(&w.origin, &["rev-parse", "wip/x"]);
+    move_main(&w, "d.txt", "d\n");
+    let v = watch(&w, &t);
+    assert!(v[0].get("stand").is_none(), "{v}");
+    assert_eq!(v[0]["state"], "unchanged", "{v}");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), old);
+    assert!(!w.root.join("cake-x/stand.json").exists());
 }
 
 #[test]
