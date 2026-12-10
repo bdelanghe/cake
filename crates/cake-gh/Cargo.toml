@@ -8,6 +8,20 @@ license.workspace = true
 [features]
 # fakehub: the HTTP server around `Fake`. DEV/TEST only: it binds loopback and talks to no one.
 fake = ["dep:axum", "dep:tokio"]
+# hub: `cake hub proxy`, the GitHub network proxy (src/hub): Tower layers on hyper, a unix socket
+# and an optional loopback listener, forwarding over rustls to api.github.com.
+hub = [
+    "dep:bytes",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-rustls",
+    "dep:hyper-util",
+    "dep:libc",
+    "dep:tokio",
+    "dep:tower-layer",
+    "dep:tower-service",
+]
 
 [[bin]]
 name = "fakehub"
@@ -19,7 +33,17 @@ cake-core = { path = "../cake-core" }
 serde.workspace = true
 serde_json.workspace = true
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "json"], optional = true }
-tokio = { version = "=1.52.3", default-features = false, features = ["rt-multi-thread", "net", "macros", "sync", "io-util"], optional = true }
+tokio = { version = "=1.52.3", default-features = false, features = ["rt-multi-thread", "net", "macros", "sync", "io-util", "time"], optional = true }
+bytes = { version = "=1.12.1", optional = true }
+http = { version = "=1.5.0", optional = true }
+http-body-util = { version = "=0.1.5", optional = true }
+hyper = { version = "=1.12.0", default-features = false, features = ["http1", "server", "client"], optional = true }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["client-legacy", "http1", "service", "tokio"], optional = true }
+# the one crate the hub adds: TLS to api.github.com (rustls on ring, Mozilla's roots compiled in)
+hyper-rustls = { version = "=0.27.10", default-features = false, features = ["http1", "tls12", "ring", "webpki-tokio"], optional = true }
+libc = { version = "=0.2.190", optional = true }
+tower-layer = { version = "=0.3.3", optional = true }
+tower-service = { version = "=0.3.3", optional = true }
 
 [dev-dependencies]
 tokio = { version = "=1.52.3", default-features = false, features = ["rt-multi-thread", "net", "macros", "sync", "io-util"] }
