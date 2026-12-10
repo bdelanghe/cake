@@ -81,8 +81,9 @@ clone's remotes is refused). The fetch speaks only file, ssh and https (`GIT_ALL
 value), so an `ext::` URL or a `<helper>::<address>` URL runs nothing; it never prompts (`GIT_TERMINAL_PROMPT=0`, ssh with
 `-oBatchMode=yes`). It never stalls the pass either: ssh gives up on a box it cannot reach in 10 seconds and on one that stops
 answering in 30 (`-oConnectTimeout=10 -oServerAliveInterval=10 -oServerAliveCountMax=3`), and https gives up after 20 seconds
-under 1000 bytes a second (`http.lowSpeedLimit=1000`, `http.lowSpeedTime=20`), so one dead box fails its own target instead of
-holding every target's listing. The fetched commit must be exactly the pinned `wip`; anything else gives the target no order, and nothing of it
+under 1000 bytes a second (`http.lowSpeedLimit=1000`, `http.lowSpeedTime=20`), and the whole fetch, with the ssh it started, is
+killed after 120 seconds whatever it is waiting on, so one dead or stuck box fails its own target and holds the listing for
+at most 120 seconds (boxes are fetched one after another). The fetched commit must be exactly the pinned `wip`; anything else gives the target no order, and nothing of it
 is sent. A clone that already has the commit fetches nothing. Nothing is ever pushed to the box.
 
 Listing orders is not read-only for a target with a box: when the clone lacks the pinned wip, `signed-orders` (and `signed-serve`)
