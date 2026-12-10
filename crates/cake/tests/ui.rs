@@ -1129,13 +1129,16 @@ fn the_pages_say_which_wip_commit_and_how_old_the_snapshot_is() {
     let s = start();
     let b = get(&s, "/t/0");
     assert!(b.contains("no GitHub snapshot (cake fetch writes it)"), "{b}");
-    assert!(b.contains("wip <code>"), "{b}");
+    assert!(b.contains("wip commit <code>"), "{b}");
+    // the dot between the facts is for the eye; a screen reader hears a full stop
+    assert!(b.contains("</code><span class=\"vh\">.</span> <span aria-hidden=\"true\">·</span> no GitHub snapshot"), "{b}");
     std::fs::write(s.dir.join("github.pulls.json"), "[]").unwrap();
     let b = get(&s, "/t/0/s/one");
-    // fresh: seconds old (never a fixed number; a loaded machine takes its time)
+    // fresh: seconds old, in whole words (never a fixed number; a loaded machine takes its time)
     let at = b.find("GitHub snapshot ").unwrap_or_else(|| panic!("{b}")) + "GitHub snapshot ".len();
     let age = b[at..].split(" old").next().unwrap();
-    assert!(age.ends_with('s') && age[..age.len() - 1].parse::<u32>().is_ok(), "{age:?}");
+    let n = age.strip_suffix(" seconds").or_else(|| age.strip_suffix(" second"));
+    assert!(n.is_some_and(|n| n.parse::<u32>().is_ok()), "{age:?}");
 }
 
 /// The reply to `method path` as raw bytes (the images are not text).

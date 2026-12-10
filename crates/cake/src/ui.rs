@@ -545,12 +545,13 @@ pub(crate) fn day_html(need: Option<&Need>) -> String {
     s + "</section>"
 }
 
+/// An age in whole words (`45 seconds`, `15 days`): a screen reader says `15d` as "fifteen d".
 fn age(secs: u64) -> String {
     match secs {
-        0..=119 => format!("{secs}s"),
-        120..=7199 => format!("{}m", secs / 60),
-        7200..=172799 => format!("{}h", secs / 3600),
-        _ => format!("{}d", secs / 86400),
+        0..=119 => count(secs, "second"),
+        120..=7199 => count(secs / 60, "minute"),
+        7200..=172799 => count(secs / 3600, "hour"),
+        _ => count(secs / 86400, "day"),
     }
 }
 
@@ -587,7 +588,8 @@ impl Ui {
         bail!("{}: neither {0} nor origin/{0} exists in {}", w.branch, w.clone.display())
     }
 
-    /// One line saying what a page is a view of: the wip commit and the snapshot's age.
+    /// One line saying what a page is a view of: the wip commit and the snapshot's age. The dot
+    /// between the two is for the eye only; a screen reader hears a full stop there instead.
     fn provenance(&self, w: &Wip) -> String {
         let sha = self.rev(w).unwrap_or_default();
         let snap = match self.snapshot(w).and_then(|(p, _)| std::fs::metadata(p).ok()) {
@@ -598,7 +600,7 @@ impl Ui {
             None => "no GitHub snapshot (cake fetch writes it)".into(),
         };
         format!(
-            "wip <code>{}</code> · {}",
+            "wip commit <code>{}</code><span class=\"vh\">.</span> <span aria-hidden=\"true\">·</span> {}",
             esc(sha.get(..12).unwrap_or("?")),
             esc(&snap)
         )
@@ -1421,7 +1423,7 @@ impl Ui {
             Ok(v) if v["iced"] == true => (
                 String::new(),
                 format!(
-                    "<span class=\"ok\">{} Iced<span class=\"vh\">: every hunk has a home.</span></span> · ",
+                    "<span class=\"ok\">{} Iced<span class=\"vh\">: every hunk has a home.</span></span> <span aria-hidden=\"true\">·</span> ",
                     mark("mark-iced.png", "check mark icon")
                 ),
             ),
