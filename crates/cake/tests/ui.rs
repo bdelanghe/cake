@@ -482,6 +482,8 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     assert!(b.contains("<nav aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">"), "{b}");
     assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"page\"><svg class=\"baker-art\""), "{b}");
     assert!(b.contains("<a href=\"/?baker=p\"><svg class=\"baker-art\""), "{b}");
+    // only the name to see; the link's whole name says where it leads, as the list of bakers does
+    assert_eq!(b.matches("<span class=\"vh\">Cakes by </span>").count(), 2, "{b}");
     let inside = get(&s, "/t/0/pins");
     assert!(inside.contains("<a href=\"/?baker=o\" aria-current=\"true\"><svg class=\"baker-art\""), "{inside}");
     // the name is drawn as a sign, over its real text
