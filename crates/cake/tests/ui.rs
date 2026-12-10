@@ -476,8 +476,12 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     assert!(b.contains("<span class=\"day-loud\">Too many wips!</span>"), "{b}");
     assert!(b.contains("The cake of the day wears a crown, with sparkles all around."), "{b}");
     // both bakers have a door on the sign, each a drawn baker and the name
-    assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"true\"><svg class=\"baker-art\""), "{b}");
+    // the window is the very page its baker's door leads to; a cake's screen is further in behind it
+    assert!(b.contains("<nav aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">"), "{b}");
+    assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"page\"><svg class=\"baker-art\""), "{b}");
     assert!(b.contains("<a href=\"/?baker=p\"><svg class=\"baker-art\""), "{b}");
+    let inside = get(&s, "/t/0/pins");
+    assert!(inside.contains("<a href=\"/?baker=o\" aria-current=\"true\"><svg class=\"baker-art\""), "{inside}");
     // the name is drawn as a sign, over its real text
     assert!(b.contains("<svg class=\"lettering\""), "{b}");
     assert!(b.contains("</svg><span class=\"vh\">o</span></a>"), "{b}");
