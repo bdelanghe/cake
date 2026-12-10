@@ -335,13 +335,14 @@ fn components() -> Vec<Part> {
         part(
             "day",
             "a-need",
-            "The cake of the day with something that needs you: the cake, its loud name, a few words, one link to what needs you.",
+            "The cake of the day with something that needs you: the cake, why it needs you, shouted, a few words, one link to what needs you.",
             ui::day_html(Some(&ui::Need {
                 rule: 2,
                 repo: "sugarplum/teacake".to_string(),
                 name: "teacake".to_string(),
                 href: "/c/sugarplum/teacake".to_string(),
                 slices: slices(1, 4),
+                loud: "3 COMMITS BEHIND!".to_string(),
                 short: "behind main".to_string(),
                 what: "The wip of sugarplum/teacake is 3 commits behind main, so no slice can be served. Next: run cake stand, which moves the wip onto main.".to_string(),
             })),
