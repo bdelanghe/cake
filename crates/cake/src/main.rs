@@ -59,7 +59,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   plate <slice> / unplate <slice>   a plated slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unplated (cake.pins); pin and unpin are the same verbs
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent
   signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; flip draft and ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
-  signed-orders --targets T [--repo o/r] [--slice ID]   print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero
+  signed-orders --targets T [--repo o/r] [--slice ID] [--queue [--as cake-serve]]   with --queue (either form), also queue each order for Bobby's signature with the `#` lines above it as chitin's effect; none is queued if one cannot be served or its effect does not fit; print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*; each cake it starts gets T as $CAKE_TARGETS
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
@@ -1084,6 +1084,13 @@ fn main() -> Result<()> {
             }
             if !all {
                 bail!("some slices cannot be served (the `#` lines say why); queue only the lines without `#`");
+            }
+            // --queue: every order printed above, for Bobby's signature, its `#` lines the effect he reads
+            if args.iter().any(|a| a == "--queue") {
+                let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
+                for said in signed::queue::queue(&chitin, &arg(&args, "--as", "cake-serve"), &lines)? {
+                    eprintln!("{said}");
+                }
             }
         }
         Some("hook") => {

@@ -165,6 +165,13 @@ carried out as signed.
 After a plan order stops part way, the same message is not acted on again (its id is recorded) and its hash no longer matches.
 `cake signed-orders --plan-order` prints a new line for the plan as it then stands.
 
+### Queueing an order
+`cake signed-orders … --queue` queues each order it printed, in either form, with that `chitin say --queue`. Each order's `#` lines,
+joined, are the effect Bobby reads on /approve: nobody types it. The effect is not signed. He signs the order line, and its hash
+covers the commits and requests the `#` lines are rendered from, not the lines themselves. chitin cuts an effect over 300 characters,
+so an order whose lines do not fit is refused and no order of that run is queued. Nor is any when a slice cannot be served,
+or when a printed line is neither a `# ` line nor an order signed-serve would act on.
+
 ## Unattended wip push: the one thing in Empathic cake pushes without a signature
 
 A `cake watch` entry for an Empathic repository may declare `unattended_wip_push = "wip/bdelanghe"`. Then, and only in a watch
