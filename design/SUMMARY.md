@@ -121,6 +121,22 @@ States: large, inline.
 - Do: Say what the picture is, except beside the shop's name, where it is decoration.
 - Don't: Inline two marks on one page. Their ids collide.
 
+### cake-maker
+
+States: ferris, flake, sprout, ellie, gopher, jay, forky, crate, hop, lens, twig, mochi, biscuit, claxbot, bobbit, boxie.
+
+- When to use: On /how, acting out a step, and in the credits. No cake's page places one yet.
+- Do: Say the drawing in words beside it. The drawing itself is hidden from a screen reader.
+- Don't: Pick a cake's baker by hand. The cake's name picks one, so one cake keeps one baker.
+
+### how
+
+States: steps, credits.
+
+- When to use: On /how: the steps in order, then who the cake makers are. (derived)
+- Do: Keep three steps a screen, each drawn big with its sentence.
+- Don't: Put more than four credits on a screen. A credit carries its licence in full.
+
 ### generator
 
 States: plate, feet, tiers, sponge-1, sponge-2, sponge-3, pattern, filling, frosting, drip, piping, sprinkles, topper, accessory, gloves, prop, trim, hold, shoes, mood.

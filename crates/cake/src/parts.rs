@@ -21,6 +21,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::mascots;
 use crate::ui;
 use crate::ui::art::{self, Look, SliceState};
 
@@ -118,6 +119,7 @@ const DONT: &str = "don't";
 const ART: &str = "crates/cake/src/ui/art.rs";
 const UI: &str = "crates/cake/src/ui.rs";
 const UI_TESTS: &str = "crates/cake/tests/ui.rs";
+const MASCOTS: &str = "crates/cake/src/mascots.rs";
 
 const fn says(kind: &'static str, says: &'static str, file: &'static str, words: &'static str) -> Line {
     Line { kind, says, from: (file, words), derived: false }
@@ -129,7 +131,7 @@ const fn derived(kind: &'static str, says: &'static str, file: &'static str, wor
 
 /// When to use each component, and what to do and not do with it: only what a rule or the code
 /// already holds.
-const GUIDE: [(&str, &[Line]); 13] = [
+const GUIDE: [(&str, &[Line]); 15] = [
     (
         "cake",
         &[
@@ -230,6 +232,22 @@ const GUIDE: [(&str, &[Line]); 13] = [
         ],
     ),
     (
+        "cake-maker",
+        &[
+            says(WHEN, "On /how, acting out a step, and in the credits. No cake's page places one yet.", MASCOTS, "each acted out by the next member of the whole cast"),
+            says(DO, "Say the drawing in words beside it. The drawing itself is hidden from a screen reader.", MASCOTS, "the member's `alt` is said in words beside it"),
+            says(DONT, "Pick a cake's baker by hand. The cake's name picks one, so one cake keeps one baker.", MASCOTS, "The cake's name picks one member, so"),
+        ],
+    ),
+    (
+        "how",
+        &[
+            derived(WHEN, "On /how: the steps in order, then who the cake makers are.", MASCOTS, "First the steps in order, three a"),
+            says(DO, "Keep three steps a screen, each drawn big with its sentence.", MASCOTS, "holds: three, each drawn big with its sentence."),
+            says(DONT, "Put more than four credits on a screen. A credit carries its licence in full.", MASCOTS, "four small portraits, since a credit"),
+        ],
+    ),
+    (
         "generator",
         &[
             says(WHEN, "To show the parts in the design system. In the shop, nobody picks.", ART, "The shop never calls this: there, nobody picks."),
@@ -249,6 +267,8 @@ fn guide() -> Value {
 pub fn parts() -> Vec<Part> {
     let mut v = components();
     v.extend(generator());
+    v.extend(cake_makers());
+    v.extend(how());
     v
 }
 
@@ -419,6 +439,42 @@ fn components() -> Vec<Part> {
             "inline",
             "The cake mark at the size of the text beside it.",
             ui::mark_img("mark", "mark.svg", ui::MARK_ALT),
+        ),
+    ]
+}
+
+/// One part per cake maker in the cast, each drawn by `mascots::figure`: the drawing, then what it
+/// says it is doing. No page places a figure yet (only `/how` draws cake makers), and a head baker
+/// is drawn here like the rest, though no cake's name picks one. A part's description is the
+/// member's own `alt`, the words a screen reader hears for the drawing.
+fn cake_makers() -> Vec<Part> {
+    let ice = mascots::step("ice").expect("how.toml has an ice step");
+    mascots::cast()
+        .iter()
+        .map(|m| {
+            let html = mascots::figure(m, &mascots::callout(m, ice, "lemon-drizzle"));
+            part("cake-maker", &m.key, &m.alt, html)
+        })
+        .collect()
+}
+
+/// `/how`'s two kinds of screen: its first screen of steps, and its first screen of credits.
+fn how() -> Vec<Part> {
+    let steps = mascots::how_html(1).expect("/how has a first screen");
+    let credits =
+        mascots::how_html(mascots::how_step_screens() + 1).expect("/how has a credits screen");
+    vec![
+        part(
+            "how",
+            "steps",
+            "The first screen of how cake works: three steps, each with its number, its sentence, the cake verb that does it or that none does yet, and a cake maker acting it out.",
+            steps,
+        ),
+        part(
+            "how",
+            "credits",
+            "The first screen of who the cake makers are: each one drawn, with its name, whose it is, and its licence.",
+            credits,
         ),
     ]
 }
