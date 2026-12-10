@@ -11,8 +11,10 @@
 //!   its own conditional headers (`If-None-Match`, `If-Modified-Since`, `If-Match`,
 //!   `If-Unmodified-Since`, `If-Range`, `Range`) passes through untouched.
 //! - **GraphQL.** A `POST …/graphql` has no ETag. A background caller's query (Who's
-//!   [`Caller::kind`]) is answered from what the same token got for the same query, variables and
-//!   operation name less than the TTL ago (30 seconds unless told otherwise). Only a document that
+//!   [`Caller::kind`]) is answered from what the same token got for the same query, variables,
+//!   operation name and request headers (all but who is calling, how the body is framed, and
+//!   `Accept-Encoding`: [`graphql_keyed`]) less than the TTL ago (30 seconds unless told
+//!   otherwise). Only a document that
 //!   does not say `mutation` or `subscription` anywhere is a query here ([`is_query`]), and only
 //!   an answer with `data` and no `errors` is kept. Such a query goes to GitHub without the
 //!   caller's `Accept-Encoding`, so the answer comes plain, can be read for errors, and is given
@@ -61,8 +63,9 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 use super::budget::RATE_LIMIT_PATH;
+use super::forward::strip_hop_by_hop;
 use super::spend::{Book, Entry, Rate, SPEND_PATH, graphql_operation, peek_graphql};
-use super::who::Caller;
+use super::who::{CALLER_HEADER, Caller, KIND_HEADER};
 use super::{Body, BoxError, BoxFuture, full, json_response, now};
 use crate::reserve::Caller as Kind;
 
@@ -136,9 +139,47 @@ fn version_header() -> HeaderName {
     HeaderName::from_static("x-github-api-version")
 }
 
-/// The request headers every answer is kept by.
-fn keyed(h: &HeaderMap) -> [Option<HeaderValue>; 3] {
-    [ACCEPT, ACCEPT_ENCODING, version_header()].map(|n| h.get(n).cloned())
+/// The request headers a REST answer is kept by. Any other header that changes the answer
+/// changes its ETag too, so the revalidation gets the new answer.
+fn keyed(h: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
+    let mut by = vec![];
+    for n in [ACCEPT, ACCEPT_ENCODING, version_header()] {
+        for v in h.get_all(&n) {
+            by.push((n.clone(), v.clone()));
+        }
+    }
+    by
+}
+
+/// Request headers that never change a GraphQL answer, or that the cache sees to itself: the
+/// token (its hash is in the key), who is calling and with what, how the body is framed, and
+/// `Accept-Encoding` (dropped before a query that may be kept is sent).
+const GRAPHQL_UNKEYED: [&str; 8] = [
+    "authorization",
+    "user-agent",
+    CALLER_HEADER,
+    KIND_HEADER,
+    "content-length",
+    "content-type",
+    "host",
+    "accept-encoding",
+];
+
+/// The request headers a GraphQL answer is kept by: all of them (`X-Github-Next-Global-ID`,
+/// `GraphQL-Features`, `Time-Zone`, `Accept`, and any other that may change the answer, which
+/// is never revalidated) but [`GRAPHQL_UNKEYED`] and hop-by-hop ones. In name order, so the order
+/// a caller sent them in does not matter.
+fn graphql_keyed(h: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
+    let mut h = h.clone();
+    strip_hop_by_hop(&mut h);
+    let mut by: Vec<(HeaderName, HeaderValue)> = h
+        .iter()
+        .filter(|(n, _)| !GRAPHQL_UNKEYED.contains(&n.as_str()))
+        .map(|(n, v)| (n.clone(), v.clone()))
+        .collect();
+    // stable: a header's values stay in the order they came
+    by.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    by
 }
 
 /// Whether a `Cache-Control` header says `directive` (with or without a value).
@@ -232,8 +273,8 @@ struct Key {
     token: u64,
     /// REST: the path and query; GraphQL: the path
     target: String,
-    /// [`keyed`]
-    headers: [Option<HeaderValue>; 3],
+    /// REST: [`keyed`]; GraphQL: [`graphql_keyed`]
+    headers: Vec<(HeaderName, HeaderValue)>,
     /// GraphQL: the keyed hash of the query, variables and operation name
     document: Option<u64>,
 }
@@ -457,7 +498,7 @@ impl CacheStore {
         Key {
             token,
             target: req.uri().path().to_string(),
-            headers: keyed(req.headers()),
+            headers: graphql_keyed(req.headers()),
             document: Some(h.finish()),
         }
     }
@@ -1274,7 +1315,7 @@ mod tests {
         let key = Key {
             token: 1,
             target: "/graphql".into(),
-            headers: [None, None, None],
+            headers: vec![],
             document: Some(7),
         };
         let at = Instant::now();
@@ -1364,6 +1405,32 @@ mod tests {
         let (_, h, _) = send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
         assert!(h.get(CACHE_HEADER).is_none());
         assert_eq!(up.sent(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_query_with_other_id_format_or_schema_features_is_another_query() {
+        let up = graphql();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        let switches = [
+            ("x-github-next-global-id", "1"),
+            ("graphql-features", "merge_queue"),
+            ("time-zone", "Europe/Paris"),
+        ];
+        for (i, switch) in switches.into_iter().enumerate() {
+            let (_, h, _) = send(&mut svc, Method::POST, "/graphql", &[switch], QUERY, BG).await;
+            assert!(h.get(CACHE_HEADER).is_none(), "{switch:?}");
+            assert_eq!(up.sent(), i + 2, "{switch:?}");
+        }
+        // who calls, and with what agent, does not matter
+        let headers = [
+            ("user-agent", "GitHub CLI 2.98.0"),
+            (CALLER_HEADER, "fleet-watch"),
+            ("x-github-next-global-id", "1"),
+        ];
+        let (_, h, _) = send(&mut svc, Method::POST, "/graphql", &headers, QUERY, BG).await;
+        assert_eq!(h[CACHE_HEADER], TTL_HIT);
+        assert_eq!(up.sent(), 4);
     }
 
     #[tokio::test]
