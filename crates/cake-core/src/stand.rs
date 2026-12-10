@@ -25,6 +25,10 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
+/// `cake stand --merge`: stand a pull request's branch by merging the stand into it, so its
+/// commits (and their signatures) are kept as they are.
+pub mod merge;
+
 pub struct Opts {
     pub repo: PathBuf,
     /// the wip branch; `None` = the branch the checkout is on
@@ -862,6 +866,12 @@ fn info_attributes_set_merge(repo: &Path) -> Result<bool> {
 /// `$GIT_DIR/info/attributes`, which git always reads, is an error, as is a git too old for
 /// `--attr-source` (2.40).
 fn github_merge_conflicts(repo: &Path, a: &str, b: &str) -> Result<Vec<String>> {
+    Ok(github_merge(repo, a, b)?.1)
+}
+
+/// GitHub's merge of `a` and `b` (see [`github_merge_conflicts`]): the tree git writes, which
+/// holds conflict markers in the conflicted files, and those files.
+fn github_merge(repo: &Path, a: &str, b: &str) -> Result<(String, Vec<String>)> {
     if info_attributes_set_merge(repo)? {
         bail!(
             "$GIT_DIR/info/attributes sets a merge attribute, which git reads whatever the attribute source, so GitHub's view of the merge cannot be checked here: move it to .gitattributes"
@@ -896,21 +906,20 @@ fn github_merge_conflicts(repo: &Path, a: &str, b: &str) -> Result<Vec<String>> 
         &[("GIT_ATTR_NOSYSTEM", "1")],
         None,
     )?;
-    if o.ok {
-        return Ok(vec![]);
-    }
     let mut ls = o.out.split('\0');
-    let tree = ls.next().unwrap_or("").trim();
+    let tree = ls.next().unwrap_or("").trim().to_string();
     if tree.len() < 40 {
         bail!("git merge-tree with no attributes: {}", o.err.trim());
     }
     let mut files: Vec<String> = vec![];
-    for f in ls.take_while(|l| !l.is_empty()) {
-        if !files.iter().any(|x| x == f) {
-            files.push(f.to_string());
+    if !o.ok {
+        for f in ls.take_while(|l| !l.is_empty()) {
+            if !files.iter().any(|x| x == f) {
+                files.push(f.to_string());
+            }
         }
     }
-    Ok(files)
+    Ok((tree, files))
 }
 
 /// [`merge_tree_sides`] with only the conflicted paths.
@@ -1750,27 +1759,7 @@ pub fn report(o: &Opts) -> Result<Report> {
             bail!("--from {fr}: expected local or remote");
         }
     }
-    let wip = match &o.wip {
-        Some(w) => {
-            let w = w.strip_prefix("refs/heads/").unwrap_or(w).to_string();
-            let ok = !w.starts_with('-')
-                && w != "HEAD"
-                && run(repo, &["check-ref-format", "--branch", &w])
-                    .map(|c| c.ok && c.out.trim() == w)
-                    .unwrap_or(false);
-            if !ok {
-                bail!("--wip {w}: not a branch name");
-            }
-            w
-        }
-        None => {
-            let b = run(repo, &["symbolic-ref", "-q", "--short", "HEAD"])?;
-            if !b.ok {
-                bail!("the checkout is not on a branch: pass --wip");
-            }
-            b.out.trim().to_string()
-        }
-    };
+    let wip = branch_named(repo, o.wip.as_deref())?;
     let (stand, stand_tip) = resolve_stand(o, &wip)?;
     let local = rev_opt(repo, &format!("refs/heads/{wip}"));
     let remote = rev_opt(repo, &format!("refs/remotes/{}/{wip}", o.remote));
@@ -2073,6 +2062,32 @@ pub fn report(o: &Opts) -> Result<Report> {
 }
 
 /// The branch ref a worktree is in the middle of rebasing, if any.
+/// The branch `--wip` names (a leading `refs/heads/` dropped), or the one the checkout is on.
+/// Refuses anything that is not plainly a branch name: `HEAD`, a leading `-`, a revision.
+pub fn branch_named(repo: &Path, wip: Option<&str>) -> Result<String> {
+    match wip {
+        Some(w) => {
+            let w = w.strip_prefix("refs/heads/").unwrap_or(w).to_string();
+            let ok = !w.starts_with('-')
+                && w != "HEAD"
+                && run(repo, &["check-ref-format", "--branch", &w])
+                    .map(|c| c.ok && c.out.trim() == w)
+                    .unwrap_or(false);
+            if !ok {
+                bail!("--wip {w}: not a branch name");
+            }
+            Ok(w)
+        }
+        None => {
+            let b = run(repo, &["symbolic-ref", "-q", "--short", "HEAD"])?;
+            if !b.ok {
+                bail!("the checkout is not on a branch: pass --wip");
+            }
+            Ok(b.out.trim().to_string())
+        }
+    }
+}
+
 fn rebasing_branch(worktree: &str) -> Option<String> {
     for d in ["rebase-merge", "rebase-apply"] {
         let o = run(

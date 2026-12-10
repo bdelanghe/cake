@@ -81,6 +81,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   land --queue FILE | land --github-repo o/r --prs N,N@HEAD,... [--apply [--detach]] [--one-at-a-time] [--json] [--state D] [--heads-from FILE]... [--github gh]   land ordinary pull requests (not a plan's slices) in the order given, where the default branch requires signed commits and squash merges: each one's change becomes ONE commit on the default branch's tip, signed by your own git signing configuration (git commit-tree -S; cake passes no key and signs no other way), pushed to the pull request's branch with a lease on the head it was read at, then its checks are waited for (every check of exactly that commit, each check the rules require), it is marked ready, and GitHub squash-merges exactly that commit; never a push to the default branch, never bypass_rules. FILE is TOML: repo = 'o/r', an optional why, and [[pr]] tables of number, an optional why and an optional head (the full commit id it was queued at; N@HEAD with --prs): a head that moved since stops that pull request before a signature. A pull request whose base is not the default branch lands only as the child of one that landed or is earlier in the queue. With --apply every pull request that can be is signed at the start, back to back (--one-at-a-time: each when it is reached); the first failure stops the run and a second run skips what landed. --heads-from FILE (repeatable) reads the old landing script's '<pr> <original head>' lines, so a child of a pull request the script landed is seen as stacked. One line per pull request, result first, printed when it is known; state in D (default $XDG_STATE_HOME/cake-land/<owner>-<name>), one run at a time (D/lock); a dry run unless --apply, and the dry run's last line names the exact --apply command. Each such run also writes a record, $RUNS_DIR (default ~/.local/state/runs)/<UTC stamp>-cake-land.json, rewritten at each step; a record, or a repo lock, that cannot be written is said once and never stops the run; a wait says what it waits for at least once a minute; a second live --apply run on the same repo is refused with the live run's id and pid (an --apply run holds $RUNS_DIR/<owner>+<name>.lock until its end is written); --detach (needs --apply) claims the record and $RUNS_DIR/logs/<id>.out under one id, starts the same run again in a session of its own, writing its record and output there, waits up to two seconds for it to get past its locks and prints one line (exit 1 when the run ended without a record, or its record says it stopped)
   runs [tail ID | stop ID]   list the run records `land --queue` / `--prs` wrote in $RUNS_DIR (default ~/.local/state/runs), one plain line per run, newest first: id, state, mode, the pull request it is at, landed and skipped of the total, last update, and the last line of its log when it has one; a run whose state is still running but whose pid is gone, or is another process now (its start time is not the recorded one), is marked stale; read-only, no GitHub call; tail ID prints one run's line and the last 40 lines of its log; stop ID sends SIGTERM to a live run's process group, only for the run's owner
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes (that is stand --push, below), never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
+  stand [--merge|--rebase] [--repo R] [--wip B] [--onto REF] [--apply]   a branch that is not wip/* (a pull request's) is stood by a merge, not a rebase, so its signed commits stay as they are: one merge commit of the stand into it, the merge GitHub will see (no .gitattributes merge driver); a conflicted file both sides declare merge=union keeps both sides' records (the stand's, then the branch's additions), any other conflict is refused, and so is a local branch behind its remote copy; --apply moves only the local branch (a fast-forward), sends nothing. --merge or --rebase picks either way on any branch
   stand --push --github-repo o/r [--repo R] [--wip W] [--remote origin] [--github gh] [--apply]   push the stood wip (W, default the checked-out branch; wip/* only): reads origin again (git ls-remote) and refuses, sending nothing, unless it still holds the commit the clone last fetched, that commit is kept on a backup/wip-* branch (stand --apply makes it), and the repository is not Empathic (--github-repo or a push URL naming empathic/; those need Bobby's signed order); then one push with --force-with-lease on that full commit id, never to a trunk (GitHub's default branch, read now), and origin read back. A remote with no such wip is refused (the first push is yours). A dry run unless --apply; deletes nothing
   stand --all --targets T [--github gh] [--apply] [--json]   stand every wip of the targets file, each on its own: fetch origin in its clone; skip it, saying so, when origin's wip already has its stand (origin/<the plan's trunk>, else origin's default branch); else stand --flatten onto it (same proof, tree check and backups); a refusal, predicted conflict (no side ref written), failed tree check or uncommitted change leaves that wip exactly as it was; after a stand, cake sync --apply (with a cake.lock) and cake ice on its plan files, and a failed re-ice puts the plan files and the wip back; then stand --push's steps, leased on the commit just fetched; an Empathic repository is stood and re-iced in the clone and never pushed (the push waits for the owner's signed order). One line per wip; exit 1 when any wip was left untouched, its re-ice failed or its push was refused. A dry run unless --apply
   pr-slice --wip COMMIT --pr-base REF --head REF [--plan PATH] [--base REF]   is a pull request exactly one planned slice, with its intent recorded? the plan (PATH, default cake/live/pr.toml) and the records are read from the pinned wip commit, never from the pull request: an extra or missing hunk, a need of a later slice, no intent record or a wrong one fails; reads only
@@ -2298,7 +2299,7 @@ fn main() -> Result<()> {
                 // every wip of a targets file, each on its own (standing.rs)
                 for f in [
                     "--push", "--onto", "--wip", "--fetch", "--flatten", "--from", "--resolve",
-                    "--restack",
+                    "--restack", "--merge", "--rebase",
                 ] {
                     if args.iter().any(|a| a == f) {
                         bail!(
@@ -2356,7 +2357,10 @@ fn main() -> Result<()> {
             }
             if args.iter().any(|a| a == "--push") {
                 // the step --apply leaves: push the stood wip, leased, never a trunk (wip_push.rs)
-                for f in ["--onto", "--fetch", "--flatten", "--from", "--resolve", "--restack"] {
+                for f in [
+                    "--onto", "--fetch", "--flatten", "--from", "--resolve", "--restack", "--merge",
+                    "--rebase",
+                ] {
                     if args.iter().any(|a| a == f) {
                         bail!(
                             "cake stand --push only pushes the wip the stand already moved; {f} belongs to the stand itself (run it first, without --push); nothing was done"
@@ -2428,6 +2432,54 @@ fn main() -> Result<()> {
                 restack: args.iter().any(|a| a == "--restack"),
                 now: ts,
             };
+            // a pull request's branch is stood by a merge, so its signed commits stay as they are
+            // (cake-core stand/merge.rs): the default for any branch that is not wip/*
+            let replay_only = ["--flatten", "--from", "--resolve", "--restack"]
+                .into_iter()
+                .find(|f| args.iter().any(|a| a == f));
+            let asked_merge = args.iter().any(|a| a == "--merge");
+            if asked_merge && args.iter().any(|a| a == "--rebase") {
+                bail!("cake stand takes --merge or --rebase, not both; nothing was done");
+            }
+            if let (true, Some(f)) = (asked_merge, replay_only) {
+                bail!("{f} belongs to a rebase stand, not to --merge; nothing was done");
+            }
+            let branch = match &opts.wip {
+                Some(b) => b.strip_prefix("refs/heads/").unwrap_or(b).to_string(),
+                None => {
+                    let o = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&repo)
+                        .args(["symbolic-ref", "-q", "--short", "HEAD"])
+                        .output()?;
+                    String::from_utf8_lossy(&o.stdout).trim().to_string()
+                }
+            };
+            let by_merge = asked_merge
+                || (replay_only.is_none()
+                    && !args.iter().any(|a| a == "--rebase")
+                    && !branch.is_empty()
+                    && !branch.starts_with("wip/"));
+            if by_merge {
+                let mut m = cake_core::stand::merge::report(&opts)?;
+                let refused = if apply {
+                    cake_core::stand::merge::apply(&opts, &mut m).err()
+                } else {
+                    None
+                };
+                if as_json {
+                    show(serde_json::to_value(&m)?);
+                } else {
+                    print!("{}", m.text());
+                }
+                if let Some(e) = refused {
+                    bail!("{e}");
+                }
+                if !m.refusals.is_empty() {
+                    bail!("refused (see above): {} was not moved", m.branch);
+                }
+                return Ok(());
+            }
             let mut rep = cake_core::stand::report(&opts)?;
             let refused = if apply {
                 let e = cake_core::stand::apply(&opts, &mut rep).err();
