@@ -379,6 +379,63 @@ async fn an_upstream_that_never_answers_is_a_504_and_logged_as_the_hubs() {
 }
 
 #[tokio::test]
+async fn a_slow_steady_upload_is_not_cut_off_by_the_upstream_timeout() {
+    let (upstream, seen) = fake_github().await;
+    let hub = start_on(format!("http://{upstream}"), seen, Duration::from_secs(1)).await;
+    // ten pieces 300 ms apart: about three seconds in all, well past the one second the
+    // exchange may stay quiet, but never quiet for that long
+    let piece = "y".repeat(64 * 1024);
+    let pieces = 10;
+    let mut s = UnixStream::connect(&hub.socket).await.unwrap();
+    let head = format!(
+        "POST /repos/o/r/releases/1/assets?name=big.bin HTTP/1.1\r\nHost: uploads.github.com\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        piece.len() * pieces
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    for _ in 0..pieces {
+        s.write_all(piece.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let (status, _, body) = raw(s, b"").await;
+    assert_eq!(status, 200, "{body}");
+    let seen = hub.seen.lock().unwrap().clone();
+    let (_, sent) = seen[0].split_once("\r\n\r\n").unwrap();
+    assert_eq!(sent.len(), piece.len() * pieces, "the whole upload reached the upstream");
+}
+
+#[tokio::test]
+async fn an_answer_that_stalls_midway_is_ended() {
+    // a fake GitHub that sends a head and the first bytes of a longer body, then nothing more,
+    // holding the connection open
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        read_request(&mut s).await;
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\nfirst")
+            .await
+            .unwrap();
+        s.flush().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let hub = start_on(format!("http://{upstream}"), Arc::default(), Duration::from_secs(1)).await;
+
+    let mut s = UnixStream::connect(&hub.socket).await.unwrap();
+    s.write_all(b"GET /user HTTP/1.1\r\nHost: api.github.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    let asked = std::time::Instant::now();
+    // the hub hangs up: an end, or a reset, either way the read is over
+    let _ = tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut got))
+        .await
+        .expect("the hub ended the stalled answer");
+    assert!(asked.elapsed() < Duration::from_secs(20), "the quiet time, not the test's, ended it");
+    let start = find(&got, b"\r\n\r\n").expect("the head came") + 4;
+    assert_eq!(&got[start..], b"first", "{}", String::from_utf8_lossy(&got));
+}
+
+#[tokio::test]
 async fn the_dir_the_socket_the_log_and_the_key_are_this_users_alone() {
     let hub = start().await;
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
