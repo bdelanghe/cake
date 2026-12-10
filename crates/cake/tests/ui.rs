@@ -1231,3 +1231,27 @@ fn a_page_on_an_old_snapshot_asks_for_a_fresh_one_and_says_so() {
     get(&s, "/");
     assert!(!root.join("shop-o.json.want").exists());
 }
+
+/// A baker is any owner whose work the shop can read: the owner of a target, and an owner with
+/// only a snapshot (`cake shop --owner p --out shop-p.json`, a bakehouse with no target). The
+/// owners of targets keep their place, so the window opens on the same baker as before.
+#[test]
+fn an_owner_with_only_a_snapshot_is_a_baker_after_the_owners_of_targets() {
+    let s = start_with(|root| {
+        let repos = serde_json::json!([{ "repo": "pie", "default_branch": "main", "ahead_by": 1, "behind_by": 0,
+            "status": "ahead", "last_commit": "2026-11-20T00:00:00Z", "prs_ready": 0, "prs_draft": 0, "private": false }]);
+        let snapshot = serde_json::json!({ "owner": "p", "branch": "wip/x", "observed": "2026-11-22", "repos": repos });
+        std::fs::write(root.join("shop-p.json"), snapshot.to_string()).unwrap();
+        // not snapshots: a half-written file, and a name that is no GitHub login
+        std::fs::write(root.join("shop-q.json.tmp7"), "{}").unwrap();
+        std::fs::write(root.join("shop-a b.json"), "{}").unwrap();
+    });
+    let home = get(&s, "/");
+    assert!(home.contains("<a href=\"/?baker=o\" aria-current=\"true\">"), "the window still opens on o: {home}");
+    assert!(home.contains("<a href=\"/?baker=p\">"), "p has no door: {home}");
+    assert!(!home.contains("baker=q") && !home.contains("baker=a"), "{home}");
+    let p = get(&s, "/?baker=p");
+    assert!(p.contains("<a href=\"/?baker=p\" aria-current=\"true\">"), "{p}");
+    assert!(p.contains("href=\"/c/p/pie\""), "p's cake is not on its shelf: {p}");
+    assert!(get(&s, "/c/p/pie").contains("<h1>The p/pie cake</h1>"));
+}
