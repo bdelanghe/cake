@@ -190,8 +190,9 @@ pass with `stand = true`, the wip that pass has just stood and re-iced is pushed
   `GIT_SSH_COMMAND` and `http.proxy`, which it does not see. The push is `cake stand --push`'s: an explicit refspec `<commit>:refs/heads/<wip>`, leased on the full commit id
   the pass fetched, over a `backup/wip-*` branch that keeps origin's old commit.
 - **Only what was stood, from what origin had:** a stand under the declaration starts only when the local wip is origin's
-  wip or behind it, so the push carries nothing origin never had. When a stand and its re-ice both finish, the stood commit
-  is recorded in the clone as `refs/cake/stood/<wip>`; the push is made only when the local wip is that commit (this pass's
+  wip or behind it, so the push carries nothing origin never had. When a stand and its re-ice both finish in `cake watch`'s
+  own pass, and the entry has a plan.toml that was re-iced, the stood commit is recorded in the clone as
+  `refs/cake/stood/<wip>` (`cake stand --all` records nothing); the push is made only when the local wip is that commit (this pass's
   stand, or an earlier pass's whose push did not happen). Otherwise it waits for the signed order, with the reason.
 - **Hooks:** cake never passes `--no-verify` and never sets `core.hooksPath`, so git runs the pre-push hook the clone's own
   config names: `.git/hooks/pre-push`, unless the clone (or the user's global or system config) points `core.hooksPath`

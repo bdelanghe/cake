@@ -119,7 +119,8 @@ pub struct Opts<'a> {
 /// The audit file of pushes without a signature, in `cake watch`'s state directory.
 pub const AUDIT: &str = "unattended-wip-push.jsonl";
 
-/// Where a stand whose re-ice finished is recorded in the clone: the stood commit. Under
+/// Where a stand whose re-ice of a plan.toml finished in a `cake watch` pass is recorded in the
+/// clone: the stood commit. Under
 /// `unattended_wip_push`, only a wip equal to it is pushed.
 fn stood_ref(wip: &str) -> String {
     format!("refs/cake/stood/{wip}")
@@ -402,11 +403,12 @@ fn refusals(r: &cake_core::stand::Report) -> Vec<String> {
 
 /// The re-ice after a stand, on the target's own plan files, as `cake watch` runs it: `cake sync
 /// --apply` onto the stand when there is a lock, then `cake ice`. On failure the plan files are
-/// put back as they were.
-fn reice(w: &Wip, o: &Opts, stand: &str, tip: &str) -> Result<()> {
+/// put back as they were. `true` when a plan was re-iced, `false` when the entry has no plan.toml
+/// (nothing to re-ice).
+fn reice(w: &Wip, o: &Opts, stand: &str, tip: &str) -> Result<bool> {
     let plan = w.dir.join("plan.toml");
     if !plan.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     let files = ["plan.toml", "cake.lock", "cake.pins"].map(|f| w.dir.join(f));
     let saved: Vec<Option<Vec<u8>>> = files.iter().map(|p| std::fs::read(p).ok()).collect();
@@ -452,7 +454,7 @@ fn reice(w: &Wip, o: &Opts, stand: &str, tip: &str) -> Result<()> {
             };
         }
     }
-    done
+    done.map(|()| true)
 }
 
 /// The worktree that has `wip` checked out, if any.
@@ -744,15 +746,22 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
             .collect();
         out.to = a.new_tip.clone();
         // 5. the re-ice; failed, the stand is undone when that is safe
-        if let Err(e) = reice(w, o, &out.stand, &a.new_tip) {
-            out.state = REICE_FAILED.into();
-            let undo = undo_stand(c, wip, old_local.as_deref(), &a.new_tip).unwrap_or_else(|n| n);
-            bail!("{e:#}; {undo}");
-        }
+        let reiced = match reice(w, o, &out.stand, &a.new_tip) {
+            Ok(r) => r,
+            Err(e) => {
+                out.state = REICE_FAILED.into();
+                let undo = undo_stand(c, wip, old_local.as_deref(), &a.new_tip).unwrap_or_else(|n| n);
+                bail!("{e:#}; {undo}");
+            }
+        };
         stood = a.new_tip.clone();
-        // the stand and its re-ice both finished: recorded in the clone. A failure here only
-        // means a declared push waits for the signature below
-        let _ = git(c, &["update-ref", &stood_ref(wip), &stood]);
+        // the stand and a real re-ice both finished in `cake watch`'s own pass: recorded in the
+        // clone, for its unattended push below. `cake stand --all` (any targets file) and an
+        // entry with no plan.toml (nothing was re-iced) record nothing. A failure here only means
+        // a declared push waits for the signature below
+        if o.unattended && reiced {
+            let _ = git(c, &["update-ref", &stood_ref(wip), &stood]);
+        }
     }
     out.to = stood.clone();
     // 6. the push, through `cake stand --push`'s steps only; never for Empathic, except the one
