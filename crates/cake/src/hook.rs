@@ -209,6 +209,8 @@ fn gh_write(rest: &[String]) -> Option<Write> {
                     i += 1;
                 }
                 "-f" | "-F" | "--field" | "--raw-field" | "--input" => body = true,
+                // a field joined to its value: `-ftitle=x`, `-Fbody=@f`
+                _ if (a.starts_with("-f") || a.starts_with("-F")) && a.len() > 2 => body = true,
                 _ => {
                     if let Some(m) = a.strip_prefix("--method=") {
                         method = Some(m.to_ascii_uppercase());
@@ -333,9 +335,10 @@ fn jj_write(rest: &[String]) -> Option<Write> {
 }
 
 /// A `gh` call that reads GitHub: any call [`gh_write`] does not take for a write, in a group
-/// that asks GitHub something. Only words from fixed lists are named (`pr view`, `pr checks`,
-/// `run list`, `api GET`); any other word in the verb's place is `other`, since it may be an
-/// argument. `--watch` is named, because a watch is a poll: `pr checks watch`.
+/// that asks GitHub something, with a verb from a fixed list of read verbs (`pr view`,
+/// `pr checks`, `run list`, `api GET`). A verb not on the list is not logged here at all: it may
+/// be a write the write list does not know, and a read that is missed only makes the count a
+/// lower bound. `--watch` is named, because a watch is a poll: `pr checks watch`.
 ///
 /// `gh api graphql` with a query is not here: gh sends it as a POST, so it is already in the
 /// write log as `api POST`, and this cannot tell a query from a mutation.
@@ -354,9 +357,11 @@ fn gh_read(rest: &[String]) -> Option<Write> {
             let verb = match positional(args) {
                 Some(
                     v @ ("view" | "list" | "checks" | "status" | "diff" | "watch" | "download"
-                    | "checkout" | "clone" | "code" | "commits" | "issues" | "prs" | "repos"),
+                    | "checkout" | "code" | "commits" | "issues" | "prs" | "repos"),
                 ) => v,
-                _ => "other",
+                // `gh label clone` copies labels into a repository: a write
+                Some("clone") if matches!(group, "repo" | "gist") => "clone",
+                _ => return None,
             };
             let watch = if verb != "watch" && args.iter().any(|a| a == "--watch") {
                 " watch"
@@ -392,9 +397,13 @@ fn collect(command: &str, depth: usize, reads: bool, found: &mut Vec<Write>) {
         loop {
             let Some(t) = words.get(i) else { break };
             let name = t.rsplit('/').next().unwrap_or(t);
+            // shell keywords in front of a command (`while gh pr checks ...; do`, `if ! gh ...`)
+            // and the programs that run the rest of the line as a command
             let wrapper = matches!(
                 name,
-                "sudo" | "env" | "command" | "exec" | "time" | "nohup" | "nice"
+                "sudo" | "env" | "command" | "exec" | "time" | "nohup" | "nice" | "timeout"
+                    | "watch" | "xargs" | "while" | "until" | "if" | "elif" | "then" | "else"
+                    | "do" | "!"
             );
             if is_assignment(t) {
                 i += 1;
@@ -404,6 +413,15 @@ fn collect(command: &str, depth: usize, reads: bool, found: &mut Vec<Write>) {
                 while words.get(i).is_some_and(|t| {
                     t.starts_with('-') || t.chars().all(|c| c.is_ascii_digit()) || is_assignment(t)
                 }) {
+                    i += 1;
+                }
+                // `timeout 30s gh ...`: its duration
+                if name == "timeout"
+                    && words.get(i).is_some_and(|t| {
+                        t.starts_with(|c: char| c.is_ascii_digit())
+                            && t.trim_end_matches(['s', 'm', 'h', 'd']).parse::<f64>().is_ok()
+                    })
+                {
                     i += 1;
                 }
             } else {
@@ -440,9 +458,10 @@ pub fn default_log() -> Option<PathBuf> {
     Some(state.join("cake/vcs-writes.jsonl"))
 }
 
-/// Where the gh reads go without `--reads-log`: `gh-reads.jsonl` beside the write log.
-pub fn default_reads_log() -> Option<PathBuf> {
-    Some(default_log()?.with_file_name("gh-reads.jsonl"))
+/// Where the gh reads go without `--reads-log`: `gh-reads.jsonl` beside the write log, wherever
+/// that is (the default, or `--log`'s file).
+pub fn reads_log_beside(log: &std::path::Path) -> PathBuf {
+    log.with_file_name("gh-reads.jsonl")
 }
 
 /// The log lines for one `PreToolUse` event: one JSON object per write verb of a `Bash` call, none
@@ -659,9 +678,18 @@ mod tests {
         assert_eq!(reads("gh run watch 9 && gh run list"), ["gh run watch", "gh run list"]);
         assert_eq!(reads("gh api repos/o/r/pulls/3"), ["gh api GET"]);
         assert_eq!(reads("gh -R o/r pr list; gh search code x"), ["gh pr list", "gh search code"]);
-        // a word that is not a known read verb is never written down
-        assert_eq!(reads("gh pr secret-word"), ["gh pr other"]);
         assert_eq!(reads("sh -c 'gh pr view 3'"), ["gh pr view"]);
+        // a poll behind a shell keyword or a program that runs the rest of the line
+        assert_eq!(
+            reads("while ! gh pr checks 3; do sleep 30; done"),
+            ["gh pr checks"]
+        );
+        assert_eq!(reads("until gh run view 9; do :; done"), ["gh run view"]);
+        assert_eq!(reads("if gh pr view 3; then echo y; fi"), ["gh pr view"]);
+        assert_eq!(reads("timeout 30s gh pr checks 3 --watch"), ["gh pr checks watch"]);
+        assert_eq!(reads("watch -n 30 gh pr view 3"), ["gh pr view"]);
+        assert_eq!(reads("echo 3 | xargs -n1 gh pr view"), ["gh pr view"]);
+        assert_eq!(reads("gh repo clone o/r"), ["gh repo clone"]);
     }
 
     /// Writes, other tools and gh groups that ask GitHub nothing are not reads.
@@ -673,6 +701,13 @@ mod tests {
             "gh api graphql -f query=x",
             "gh auth status",
             "gh config get editor",
+            // a verb not on the read list may be a write the write list does not know: never a read
+            "gh pr secret-word",
+            "gh project item-add 1",
+            "gh release delete-asset v1 x",
+            "gh label clone o/other",
+            // a field joined to its value makes gh send POST
+            "gh api repos/o/r/issues -ftitle=x",
             "git fetch && jj log",
             "echo gh pr view",
         ] {

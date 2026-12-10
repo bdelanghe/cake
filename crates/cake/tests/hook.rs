@@ -117,4 +117,12 @@ fn a_gh_read_goes_to_its_own_log_and_the_write_log_stays_for_writes() {
     let named = d.path().join("elsewhere/r.jsonl");
     hook(d.path(), &event("gh run list"), &["--reads-log", named.to_str().unwrap()]);
     assert!(std::fs::read_to_string(&named).unwrap().contains("\"verb\":\"run list\""));
+    // with --log alone, the reads go beside that file
+    let w = d.path().join("other/w.jsonl");
+    hook(d.path(), &event("gh run view 9"), &["--log", w.to_str().unwrap()]);
+    assert!(
+        std::fs::read_to_string(d.path().join("other/gh-reads.jsonl"))
+            .unwrap()
+            .contains("\"verb\":\"run view\"")
+    );
 }

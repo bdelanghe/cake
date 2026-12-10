@@ -53,7 +53,7 @@ macro_rules! print {
 }
 
 const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/slice/cut.toml (or pr.toml, its first name)] [--out DIR] [--json]
-  hook pre-tool-use [--log FILE] [--reads-log FILE]   (a gh call that reads GitHub is logged the same way to --reads-log, default gh-reads.jsonl beside the write log)   log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input
+  hook pre-tool-use [--log FILE] [--reads-log FILE]     log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input. A gh call that reads GitHub (a fixed list of read verbs, and gh api GET) goes the same way to --reads-log FILE (default gh-reads.jsonl beside the write log); gh api graphql is a POST and stays in the write log
   budget [--for background|key-run] [--pool rest|graphql] [--github gh] [--json]   read-only (GET /rate_limit is outside the hourly limits; do not poll it in a tight loop): what is left of GitHub's hourly REST and GraphQL limits and when each resets, one line per pool, result first. The last 1500 of each pool (or half its limit, if less) are kept for runs under the owner's key (a landing, a signed serve): for a background caller (the default) a pool at or under that says `wait:`; for key-run a pool says `wait:` only when it is empty. --pool asks about the one pool a caller uses. Exit 0 go, 1 wait, 2 could not read. Before reading GitHub in a script: cake budget --pool rest || stop
   where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]], else in its owner's [[bakehouse]]; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
@@ -1110,13 +1110,14 @@ fn main() -> Result<()> {
                 "" => hook::default_log(),
                 f => Some(PathBuf::from(f)),
             };
-            if let Some(log) = log {
-                let _ = hook::append(&log, &hook::lines(&event, ts));
+            if let Some(log) = &log {
+                let _ = hook::append(log, &hook::lines(&event, ts));
             }
             // the gh calls that read GitHub go to their own file: each spends the hourly limits
             // every session shares, and this is how the raw readers are counted
             let reads = match arg(&args, "--reads-log", "").as_str() {
-                "" => hook::default_reads_log(),
+                // beside the write log, wherever that is
+                "" => log.as_deref().map(hook::reads_log_beside),
                 f => Some(PathBuf::from(f)),
             };
             if let Some(reads) = reads {
