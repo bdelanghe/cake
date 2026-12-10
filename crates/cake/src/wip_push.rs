@@ -83,6 +83,10 @@ pub struct Outcome {
     /// the audit line after the push could not be written (the push itself was made)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_error: Option<String>,
+    /// the read-back after a push git accepted failed, or found another commit there: the push
+    /// was made (the state stays `pushed`), and this says what the read-back saw
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readback_warning: Option<String>,
 }
 
 impl Outcome {
@@ -96,7 +100,7 @@ impl Outcome {
                 short(&self.local)
             ),
             state => format!(
-                "{state}: {} on {} {} -> {} (lease on {}; kept on {})\n  {}\n{}",
+                "{state}: {} on {} {} -> {} (lease on {}; kept on {})\n  {}\n{}{}",
                 self.wip,
                 self.remote,
                 short(&self.origin),
@@ -108,7 +112,11 @@ impl Outcome {
                     ""
                 } else {
                     "dry run: nothing was sent; --apply sends it\n"
-                }
+                },
+                self.readback_warning
+                    .as_deref()
+                    .map(|w| format!("warning: {w}\n"))
+                    .unwrap_or_default()
             ),
         }
     }
@@ -388,6 +396,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         command: String::new(),
         unsigned: false,
         audit_error: None,
+        readback_warning: None,
     };
     if local == lease {
         return Ok(out);
@@ -481,21 +490,32 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     {
         out.audit_error = Some(format!("the push was made, and its result line was not written to {}: {e:#}", file.display()));
     }
-    let after = on_remote(repo, remote, wip)?;
-    if after.as_deref() != Some(local.as_str()) {
-        bail!(
-            "after the push {remote} holds {} for {wip}, expected {local}; {lease} is kept on {}",
-            after.as_deref().unwrap_or("no branch"),
-            out.backups.join(", ")
-        );
-    }
+    // git accepted the push, so it was made: from here on nothing reports it as refused. The
+    // read-back only adds a warning when it cannot confirm it (a network blip, a rate limit, or a
+    // second pusher that moved the branch since)
     out.state = "pushed".into();
+    match on_remote(repo, remote, wip) {
+        Ok(after) if after.as_deref() == Some(local.as_str()) => {}
+        Ok(after) => {
+            out.readback_warning = Some(format!(
+                "git accepted the push, and {remote} now holds {} for {wip}, not the pushed {local}: something moved it since; {lease} is kept on {}",
+                after.as_deref().unwrap_or("no branch"),
+                out.backups.join(", ")
+            ))
+        }
+        Err(e) => {
+            out.readback_warning = Some(format!(
+                "git accepted the push, and {remote}'s {wip} could not be read back to confirm it ({e:#}); {lease} is kept on {}",
+                out.backups.join(", ")
+            ))
+        }
+    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Opts, TEST_GITHUB_URL, append_line, declared_allows, github_name, is_github_repo, run};
+    use super::{Opts, Outcome, TEST_GITHUB_URL, append_line, declared_allows, github_name, is_github_repo, run};
     use std::path::Path;
 
     /// The three ways past a scheme-blind reading, and their kin: a remote helper, another
@@ -667,6 +687,82 @@ mod tests {
             assert_eq!(l["old"], lease.as_str());
             assert_eq!(l["new"], local.as_str());
         }
+    }
+
+    /// An unattended push to the stood wip where origin, once git has accepted the push, either
+    /// cannot be read (`fail_readback`: its upload-pack exits 1 from then on) or holds another
+    /// commit (a post-receive hook moves the branch back): returns the outcome and the commit
+    /// origin's wip/x holds at the end.
+    fn push_then_origin(fail_readback: bool) -> (Outcome, String, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, origin, work, lease, local) = stood_wip();
+        let root = t.path();
+        let exec = |p: &Path, body: String| {
+            std::fs::write(p, body).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let marker = root.join("pushed");
+        if fail_readback {
+            // origin is readable until git has accepted the push, and not after
+            exec(&origin.join("hooks/post-receive"), format!("#!/bin/sh\ncat > /dev/null\ntouch '{}'\n", marker.display()));
+            let up = root.join("upload-pack");
+            exec(
+                &up,
+                format!("#!/bin/sh\nif [ -e '{}' ]; then echo 'read refused' >&2; exit 1; fi\nexec git-upload-pack \"$@\"\n", marker.display()),
+            );
+            g(&work, &["config", "remote.origin.uploadpack", up.to_str().unwrap()]);
+        } else {
+            // a second pusher moves the branch back the moment the push lands
+            exec(
+                &origin.join("hooks/post-receive"),
+                format!("#!/bin/sh\ncat > /dev/null\ngit update-ref refs/heads/wip/x {lease}\n"),
+            );
+        }
+        TEST_GITHUB_URL.with(|u| *u.borrow_mut() = Some(origin.to_str().unwrap().to_string()));
+        let github = fakehub("empathic/r");
+        let audit = root.join("audit.jsonl");
+        let out = run(&Opts {
+            repo: &work,
+            remote: "origin",
+            wip: "wip/x",
+            github_repo: "empathic/r",
+            github: &github,
+            plan_trunk: Some("main"),
+            apply: true,
+            unattended_wip_push: Some("wip/x"),
+            expect_source: Some(&local),
+            expect_lease: Some(&lease),
+            audit: Some(&audit),
+        })
+        .expect("a push git accepted is never an error");
+        let now = g(&origin, &["rev-parse", "refs/heads/wip/x"]);
+        (out, now, lease, local)
+    }
+
+    /// Once git accepts the push it was made: a read-back that fails afterwards (a network blip, a
+    /// rate limit) is a warning on a `pushed` outcome, never a refusal, and the push stays marked
+    /// unsigned.
+    #[test]
+    fn a_read_back_that_fails_after_the_push_leaves_it_pushed_with_a_warning() {
+        let (out, now, _, local) = push_then_origin(true);
+        assert_eq!(now, local, "the push was made");
+        assert_eq!(out.state, "pushed");
+        assert!(out.unsigned, "a declared push stays marked unsigned");
+        let w = out.readback_warning.as_deref().expect("a warning");
+        assert!(w.contains("could not be read back"), "{w}");
+        assert!(out.text().contains("warning: git accepted the push"), "{}", out.text());
+    }
+
+    /// A read-back that finds another commit (someone moved the branch since) says so, on a
+    /// `pushed` outcome.
+    #[test]
+    fn a_read_back_that_finds_another_commit_leaves_it_pushed_with_a_warning() {
+        let (out, now, lease, local) = push_then_origin(false);
+        assert_eq!(now, lease, "the hook moved it back");
+        assert_eq!(out.state, "pushed");
+        assert!(out.unsigned);
+        let w = out.readback_warning.as_deref().expect("a warning");
+        assert!(w.contains(&format!("now holds {lease}")) && w.contains(&format!("not the pushed {local}")), "{w}");
     }
 
     /// Without the test-only URL, the same local origin is refused before anything is written or
