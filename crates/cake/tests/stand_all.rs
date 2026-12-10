@@ -581,6 +581,24 @@ fn stand_all_ignores_an_unattended_wip_push_declaration() {
     assert_eq!(w.calls(), "", "GitHub was not asked anything");
 }
 
+/// `refs/cake/stood/<wip>` is the record `cake watch`'s unattended push reads: `cake stand --all`
+/// stands and re-ices the wip (its entry has a plan.toml) and still records nothing there.
+#[test]
+fn stand_all_records_no_stood_ref() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let old = x.local_wip();
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_ne!(x.local_wip(), old, "stood: {v}");
+    assert!(x.dir.join("cake.lock").is_file(), "and re-iced: {v}");
+    assert_eq!(
+        git(&x.work, &["for-each-ref", "refs/cake/stood/"]),
+        "",
+        "no stood record"
+    );
+}
+
 #[test]
 fn a_flag_of_the_one_wip_stand_is_refused_with_all() {
     let w = world(&[("o/r", Main::Clean)]);
