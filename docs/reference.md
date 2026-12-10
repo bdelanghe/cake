@@ -194,6 +194,7 @@ Every verb but `unpin`, `signed-serve`, `passkeys` and `serve ui` takes `--json`
 | `hook pre-tool-use [--log FILE]` | log-only, run by the Claude Code plugin in `plugin/`: one `PreToolUse` event on stdin; for a `Bash` call, one JSON line per git, gh or jj write verb (tool and verb words, never arguments) appended to `$XDG_STATE_HOME/cake/vcs-writes.jsonl`. Prints nothing, refuses nothing, exits 0 on any input (plugin/README.md) | built |
 | `where [--repo DIR] [--targets FILE]...` | read-only, for the checkout you are in: its top directory, repository and branch; whether a targets file serves it (from this directory, or the same repository from another clone); the plan (the serving cake's `plan.toml`, else `cake/live/pr.toml`, else `cake/slice/pr.toml`); the wip and whether it contains the plan's base; the GitHub account a targets file declares for the repository, or that none is (see "The GitHub account"); then the next command (run it from the top directory) and why. Targets: `--targets`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists. It writes, fetches and sends nothing | built |
 | `land` | merge the ready run (landing.md) | built |
+| `land --queue FILE`, `land --github-repo o/r --prs N,N [--apply] [--one-at-a-time] [--state D]` | land ordinary pull requests (not slices) in order: each as one commit signed by your own git key, pushed to its branch with a lease, checks waited for, squash-merged; never a bypass (see "Landing ordinary pull requests") | in review |
 | `passkeys [status]`, `passkeys grant [--days 1..90] [--all] [--add NAME]... [--drop NAME]...` | which passkeys may approve a landing, and the one Touch ID that grants them for up to 90 days: renews the last grant's passkeys unless told otherwise (landing.md) | in review |
 | `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--flatten] [--resolve REF] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
 | `stand --push --github-repo o/r [--wip W] [--remote R] [--apply]` | push the stood wip: leased on the commit the remote held, kept on a backup; never a trunk, never Empathic (see "Pushing the stood wip") | in review |
@@ -365,6 +366,62 @@ The invariant stated and checked is: the new wip's tree equals the merge tree (o
 **Backstop.** Whatever the route, a result that adds conflict markers the stand does not have (`tree::conflict_markers`) is refused before the wip moves, clean apply and resolve alike. A `deleted` claim must be one of the conflict's own sides, or the file must have been in the unresolved tree. `--apply` reuses a `backup/wip-*` branch that already points at the old tip instead of adding a second one, and `--resolve --restack` with nothing moved changes nothing.
 
 Exit status: 0 when nothing needs a human; 1 otherwise (UNMATCHED or uncommitted work, a refusal, decisions remaining). Scripts should read `--json`, which stays on stdout: `refusals`, `side_ref`, `live_side_ref`, `error`, `clean`, `mode`.
+
+## Landing ordinary pull requests (`cake land --queue`, `cake land --prs`)
+
+    cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state <dir>] [--github gh]
+    cake land --github-repo <owner/name> --prs 218,219,217 [--apply] [--one-at-a-time] [--json] [--state <dir>] [--github gh]
+
+This lands pull requests that are **not** slices of a plan, in the order given, in any GitHub repository whose default branch requires signed commits and squash merges. Such pull requests are usually written by sessions, whose commits are unsigned on purpose. Landing one means: put its change on the trunk as ONE commit signed by your own key, push that commit to the pull request's branch, wait for its checks, and have GitHub squash-merge exactly that commit. With `--queue` or `--prs`, `cake land` reads no plan; without them it is the slice landing of landing.md, unchanged. The code is `crates/cake/src/land_prs.rs`.
+
+A dry run by default; `--apply` acts. The trunk is the repository's default branch as GitHub says it, never assumed to be `main`.
+
+What it never does: push to a trunk (the push is built by `cake_core::trunk::commit_push_args`, which refuses one), send `bypass_rules` or any admin flag, merge while a rule is not passing, pass git a key or a signing option, delete a branch, or touch your checkout.
+
+**The queue file** is declared data. Order in the file is the landing order:
+
+```
+repo = "bdelanghe/cake"
+why = "the pull requests left after the 12-09 landing"   # optional, one line
+
+[[pr]]
+number = 218
+why = "no card tells Bobby to run cake stand"            # optional, one line
+
+[[pr]]
+number = 219
+```
+
+An unknown key is an error, and so is a repeated number, a `why` of more than one line, or a `repo` that is not `owner/name`. `--github-repo o/r --prs 218,219` is the same thing without the whys.
+
+**For each pull request, in order:**
+
+1. Read it from GitHub (`GET …/pulls/{n}`). Merged: `already-landed`, next. Not open, or its branch in a fork: the run stops.
+2. In cake's own bare clone (`<state>/clone`, made once and fetched into after; never your checkout), fetch the trunk's tip and the head commit.
+3. Is the head already **signed and current**? Yes when it is the signed commit this state directory recorded for this pull request, it has exactly one parent, that parent is the trunk's tip or an ancestor of it, merging it into the trunk against that parent is clean and changes something, and GitHub says the commit is verified. Then there is no new signature. (A head signed earlier is not signed again just because another pull request landed since.) A recorded commit that still fits but that GitHub does not show as verified stops the run, since a second signature by the same key would fare no better: check that the key is registered with the GitHub account.
+4. Otherwise cake builds one commit on the trunk's tip. Its tree is `git merge-tree --write-tree --merge-base=<base> <trunk> <head>`, where `<base>` is `git merge-base <trunk> <head>`. **Stacked:** when the head contains the recorded original head of another pull request (and the trunk does not contain that commit), the base is that original head, the newest such by commit count, so the commit carries only this pull request's own change. That other pull request must have landed; if it has not, the run stops and says to land it first. A conflict stops with `conflict` and the files. No change left against the trunk stops. The message is `<title> (#<n>)`, a blank line, then `- <subject>` for each non-merge commit the head has that neither the trunk nor the base has, oldest first.
+5. `--apply` only: `git commit-tree -S`, under your own git configuration. cake passes no key and sets no option, so the key, its format and the signing program are yours, and so is the touch. If git makes no signed commit, the run stops and nothing was pushed. The line `<pr> <original head> <signed head>` is appended to `<state>/heads` and synced **before** the push. Then the signed commit is pushed to the pull request's branch with `--force-with-lease=refs/heads/<branch>:<the head read in step 1>`, full commit ids on both sides. A refused lease stops: "the branch moved since it was read; nothing was overwritten". A pull request whose base is not the trunk is pointed at it (`PATCH …/pulls/{n}`).
+6. Wait for the checks of exactly that commit. It is done when every check the trunk's rules require (`GET …/rules/branches/{trunk}`, `required_status_checks`) has reported, no check of any workflow is queued or running, and that held on two readings 20 seconds apart. The newest run of each check name counts, so an older green run does not hide a newer one still going. A conclusion other than success, skipped or neutral stops the run; a cancelled run gets 2 minutes to be replaced; 30 minutes at most. Rules that name no required check stop the command before anything is signed. Then a draft is marked ready (GraphQL `markPullRequestReadyForReview`) and the checks are waited for again; then cake waits until GitHub's `mergeable_state` is `clean`, `has_hooks` or `unstable` for that head (`dirty` stops with `conflict`; anything else after 10 minutes stops); then the checks are read once more.
+7. Merge: `PUT …/pulls/{n}/merge` with `merge_method: squash` and `sha: <signed head>`, and nothing else in the body. Then cake waits until GitHub says it is merged (5 minutes): `landed`.
+
+The first failure stops the run, and later pull requests are `not-reached`. Run it again: what landed is skipped, and a head that is still signed and current is not signed twice.
+
+**Signing ahead.** With `--apply`, before any waiting, cake goes through the whole queue once and signs and pushes every pull request that can be signed ahead, so the key is asked for at the start, back to back, and the waiting is unattended. A pull request can be signed ahead when the commit signed on today's trunk will still merge after the ones before it land. cake simulates the trunk after each earlier pull request (unsigned commits, local only, never sent) and requires `git merge-tree --write-tree --merge-base=<trunk today> <simulated trunk> <its commit>` to be clean. A pull request that fails that test, one stacked on a pull request that has not landed, and every pull request when the rules ask for an up-to-date branch (`strict_required_status_checks_policy`) is signed when the loop reaches it. `--one-at-a-time` turns signing ahead off. The dry run is the same pass without the signatures: it says for each pull request whether it would be signed at the start or when reached, and why.
+
+**The honest limit on signatures.** `required_signatures` makes GitHub check every commit of the pull request, so each pull request's commit needs its own signature from your key. One signature cannot cover a batch without bypassing the rule, and cake does not bypass it. What signing ahead buys is *when*: N touches in a row at the start (one, if your key or agent caches the touch), instead of one every few minutes for an hour. Two more limits, as built: a commit signed ahead is checked on the trunk as it was when signed, not on top of the pull requests that land before it (GitHub allows that merge unless the rules ask for an up-to-date branch, and then cake signs each one on the tip); and two runs on one state directory at once are not locked out: the lease refuses the second push and the merge names its head, so nothing is overwritten, but a signature is wasted.
+
+**Output.** One line per pull request, result first: `<state>: <number> <its why, else its title> (<detail>)`; a `stopped` or `conflict` line gives the reason in place of the name.
+
+```
+would sign: 218 no card tells Bobby to run cake stand (2 files, +5 -3; signed at the start)
+would land: 219 a stand asks for a fresh shop snapshot (1 file, +4 -0)
+landed: 218 no card tells Bobby to run cake stand (2 files, +5 -3; signed at the start)
+stopped: 217 a check failed: unit=failure. It is not merged; the signed commit stays on its branch
+```
+
+The states: `landed`, `already-landed`, `would-land` (a dry run: already signed and current), `would-sign` (a dry run: needs a signature), `signed-waiting` (signed and pushed, not merged), `conflict`, `stopped`, `not-reached` (text lines write the hyphen as a space). `--json` prints one object, `{repo, trunk, why, apply, prs: [{number, why, title, branch, head, state, detail, signed_head, stacked_on}]}`: `head` is the head GitHub had when the run first read it, `stacked_on` the pull request it was merged against. Progress during `--apply` (signing, sending, waiting) goes to stderr. The exit is 0 when every pull request landed (or, in a dry run, would), and 1 otherwise.
+
+**State**, in `--state` (default `$XDG_STATE_HOME/cake-land/<owner>-<name>`, `~/.local/state` without the variable): `clone` (the bare clone), `heads` (the signatures made, as above), `land.jsonl` (one JSON line per event: `{time, repo, pr, event: "signed"|"pushed"|"merged"|"stopped", head, signed_head, detail}`) and `message-<pr>.txt` (the message of the last commit signed for that pull request). Two environment variables exist for the tests only: `CAKE_LAND_POLL_MS` replaces the length of every sleep, and `CAKE_LAND_REMOTE` replaces the URL the clone fetches from and pushes to (otherwise `https://github.com/<owner>/<name>.git`, with your own git credentials).
 
 ## Shelf life
 

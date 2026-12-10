@@ -18,6 +18,10 @@ So:
   branches stay deterministic and unsigned, and what reaches main is signed with the same tree. `cake land` should squash.
 - A branch GitHub rewrote is judged by its tree. `cake serve pr --github gh` accepts a pushed branch whose commit differs from the baked one
   when the tree is the same: reconciled, not drift. A different tree still stops the send.
+- Who signs what: a slice's commits are unsigned and GitHub signs the squash that lands them. An ordinary pull request landed with
+  `cake land --queue` (docs/reference.md, "Landing ordinary pull requests") is different: the trunk's `required_signatures` rule checks
+  the pull request's own commits, so its change is made one commit signed by the user's own git key (`git commit-tree -S`; cake holds
+  no key and signs no other way), one signature per pull request, and GitHub signs the squash of that commit as before.
 
 ## What this depends on: no signature rule on the slice branches
 cake's slice commits are unsigned on purpose: the same wip and plan must give the same commits. That works only while no rule
