@@ -5,7 +5,7 @@
 
 mod common;
 
-use cake_gh::shop::{count_slices, html, iso_day, open_prs, open_pulls, other_wips, plan_slices, render, repos, shop};
+use cake_gh::shop::{count_slices, html, iso_day, open_prs, open_pulls, other_wips, plan_slices, render, repos, shop, shop_all};
 use common::golden;
 use serde_json::{Value, json};
 
@@ -29,6 +29,8 @@ fn getter(p: &str) -> anyhow::Result<Value> {
             golden("github/shop/compare-cake-main-wip-bdelanghe.json")
         }
         "/repos/bdelanghe/cake/pulls" => golden("github/shop/pulls-cake-open.json"),
+        // brand has no wip/bdelanghe: its open PRs are read too, and it has none
+        "/repos/bdelanghe/brand/pulls" => json!([]),
         "/repos/bdelanghe/cake/branches" => json!([
             { "name": "main" },
             { "name": "wip/bdelanghe" },
@@ -230,4 +232,63 @@ fn the_page_is_one_file_with_a_real_table_and_nothing_to_fetch_or_run() {
 fn the_day_of_unix_seconds() {
     assert_eq!(iso_day(0), "1970-01-01");
     assert_eq!(iso_day(1_795_392_000), "2026-11-23");
+}
+
+/// A repo without the wip branch where the user has an open pull request is work too: it comes
+/// beside the rows, with those pull requests. Someone else's pull request does not make one.
+#[test]
+fn a_repo_without_the_branch_comes_beside_the_rows_when_the_user_has_an_open_pr_there() {
+    // nothing of his open in brand: no such row, and the rows are what `shop` gives
+    let (rows, no_wip) = shop_all(&mut getter, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
+    assert_eq!(rows, shop(&mut getter, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap());
+    assert!(no_wip.is_empty(), "{no_wip:?}");
+
+    let mut get = |p: &str| -> anyhow::Result<Value> {
+        if p.split('?').next() == Some("/repos/bdelanghe/brand/pulls") {
+            return Ok(json!([
+                { "number": 7, "title": "A new mark", "draft": true, "user": { "login": "bdelanghe" }, "head": { "ref": "new-mark" } },
+                { "number": 8, "title": "Not his", "draft": false, "user": { "login": "someone-else" }, "head": { "ref": "theirs" } },
+            ]));
+        }
+        getter(p)
+    };
+    let (rows, no_wip) = shop_all(&mut get, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
+    assert_eq!(rows.len(), 1, "brand is not a row: it has no wip");
+    assert_eq!(no_wip.len(), 1);
+    let o = &no_wip[0];
+    assert_eq!((o.repo.as_str(), o.default_branch.as_str()), ("brand", "main"));
+    assert_eq!(o.pulls.len(), 1);
+    assert_eq!((o.pulls[0].number, o.pulls[0].title.as_str(), o.pulls[0].draft, o.pulls[0].head_ref.as_str()), (7, "A new mark", true, "new-mark"));
+    // the snapshot's shape
+    let v = serde_json::to_value(o).unwrap();
+    assert_eq!(v["pulls"][0]["head_ref"], json!("new-mark"));
+
+    // only someone else's pull request there: still no such row
+    let mut get = |p: &str| -> anyhow::Result<Value> {
+        if p.split('?').next() == Some("/repos/bdelanghe/brand/pulls") {
+            return Ok(json!([{ "number": 8, "title": "Not his", "draft": false, "user": { "login": "someone-else" }, "head": { "ref": "theirs" } }]));
+        }
+        getter(p)
+    };
+    assert!(shop_all(&mut get, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap().1.is_empty());
+
+    // brand's pull requests answer 404 (gone, or not readable): brand is skipped, cake's row stays
+    let mut get = |p: &str| -> anyhow::Result<Value> {
+        if p.split('?').next() == Some("/repos/bdelanghe/brand/pulls") {
+            anyhow::bail!("GET {p} -> 404: not found");
+        }
+        getter(p)
+    };
+    let (rows, no_wip) = shop_all(&mut get, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(no_wip.is_empty(), "{no_wip:?}");
+
+    // any other failure there is an error, never a silent gap
+    let mut get = |p: &str| -> anyhow::Result<Value> {
+        if p.split('?').next() == Some("/repos/bdelanghe/brand/pulls") {
+            anyhow::bail!("GET {p} -> 502: bad gateway");
+        }
+        getter(p)
+    };
+    assert!(shop_all(&mut get, "bdelanghe", "wip/bdelanghe", "bdelanghe").is_err());
 }

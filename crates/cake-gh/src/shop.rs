@@ -234,17 +234,61 @@ pub fn open_prs(get: Get, repo: &str, user: &str) -> Result<(u64, u64)> {
     Ok(count_pulls(&open_pulls(get, repo, user)?))
 }
 
+/// A repo of the owner that does not have the branch but where the user has open PRs: work that is
+/// ordinary pull requests, not a wip. It has no plan and no compare, only what the repo listing
+/// and its PR list say.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NoWipRow {
+    pub repo: String,
+    pub default_branch: String,
+    /// the user's open PRs there, in GitHub's order; never empty
+    pub pulls: Vec<Pull>,
+    pub private: bool,
+    pub description: Option<String>,
+    pub language: Option<String>,
+    /// when the repo was last pushed to, any branch (ISO 8601); from the repo listing
+    pub pushed_at: String,
+}
+
 /// One row per repo of `owner` that has `branch`; a repo without it is skipped (its branch lookup
 /// is a 404), any other failure is an error.
 pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopRow>> {
+    Ok(shop_all(get, owner, branch, user)?.0)
+}
+
+/// [`shop`]'s rows, and beside them every repo of `owner` without `branch` where `user` has an
+/// open PR ([`NoWipRow`]). At least one more read (the open PRs, paged) for each repo without the
+/// branch; a 404 there skips the repo, any other failure is an error. The bakehouse policy does
+/// not apply to these.
+pub fn shop_all(get: Get, owner: &str, branch: &str, user: &str) -> Result<(Vec<ShopRow>, Vec<NoWipRow>)> {
     let mut rows = vec![];
+    let mut no_wip = vec![];
     for r in repos(get, owner, user)? {
         let name = r["name"].as_str().unwrap_or_default().to_string();
         let default = r["default_branch"].as_str().unwrap_or_default().to_string();
         let repo = format!("{owner}/{name}");
         let tip = match get(&format!("/repos/{repo}/branches/{}", enc(branch).replace("%2F", "/"))) {
             Ok(v) => v,
-            Err(e) if is_not_found(&e) => continue,
+            Err(e) if is_not_found(&e) => {
+                // a repo that answers 404 here too (gone, or not readable) is skipped, as its branch was
+                let pulls = match open_pulls(get, &repo, user) {
+                    Ok(p) => p,
+                    Err(e) if is_not_found(&e) => continue,
+                    Err(e) => return Err(e),
+                };
+                if !pulls.is_empty() {
+                    no_wip.push(NoWipRow {
+                        repo: name,
+                        default_branch: default,
+                        pulls,
+                        private: r["private"].as_bool().unwrap_or(false),
+                        description: r["description"].as_str().map(str::to_string),
+                        language: r["language"].as_str().map(str::to_string),
+                        pushed_at: r["pushed_at"].as_str().unwrap_or("").into(),
+                    });
+                }
+                continue;
+            }
             Err(e) => return Err(e),
         };
         let cmp = get(&compare_path(&repo, &default, branch))?;
@@ -275,7 +319,7 @@ pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopR
             take_aways: plan.as_deref().map(take_aways).unwrap_or_default(),
         });
     }
-    Ok(rows)
+    Ok((rows, no_wip))
 }
 
 /// `YYYY-MM-DD` of an ISO timestamp.
