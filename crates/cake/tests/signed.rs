@@ -1589,6 +1589,44 @@ fn a_box_url_that_runs_a_command_or_a_helper_is_refused_and_runs_nothing() {
     drop(w);
 }
 
+/// A box that takes the connection and then answers nothing (a half-dead VM, a firewall that drops
+/// the session after the handshake) fails its own fetch within a bound instead of holding the
+/// listing. The stand-in ssh on PATH stalls as such a box would, and gives up the way ssh does
+/// only when the fetch hands it ssh's own time limits; without them it stalls for 90 seconds, past
+/// the bound.
+#[test]
+fn a_box_that_stalls_fails_its_fetch_within_a_bound() {
+    let w = world();
+    let root = w.state.parent().unwrap().to_path_buf();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ran = root.join("ssh.args");
+    script(
+        &bin.join("ssh"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\n\
+             case \"$*\" in\n\
+               *ConnectTimeout=*ServerAliveInterval=*ServerAliveCountMax=*) echo 'Timeout, server stall.invalid not responding.' >&2; exit 255 ;;\n\
+             esac\n\
+             sleep 90\nexit 255\n",
+            ran.display()
+        ),
+    );
+    let serving = served_from_a_box(&w, "wip", Some("ssh://stall.invalid/box.git"));
+    let started = std::time::Instant::now();
+    let out = orders_with_path(&w, &bin);
+    let took = started.elapsed();
+    let args = std::fs::read_to_string(&ran).unwrap_or_default();
+    assert!(args.contains("stall.invalid"), "the stand-in ssh was not run: {out}");
+    assert!(
+        took < std::time::Duration::from_secs(30),
+        "the fetch held the listing for {took:?}; ssh was run with: {args}"
+    );
+    assert!(out.contains("fetch the wip \"wip/x\" from the box"), "{out}");
+    assert!(!out.lines().any(reads_as_an_order), "{out}");
+    assert!(git(&serving, &["for-each-ref", "refs/cake"]).is_empty());
+}
+
 #[test]
 fn a_box_url_that_names_a_remote_of_the_clone_is_refused() {
     let w = world();
