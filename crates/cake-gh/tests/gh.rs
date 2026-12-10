@@ -115,11 +115,50 @@ fn fake_gh_env(dir: &Path, reply: &str) -> PathBuf {
     p
 }
 
+/// The token variables and host a caller's shell may hold, every one that gh reads.
+const CALLER_ENV: [(&str, &str); 5] = [
+    ("GH_TOKEN", "tok-caller-gh"),
+    ("GITHUB_TOKEN", "tok-caller-github"),
+    ("GH_ENTERPRISE_TOKEN", "tok-caller-enterprise"),
+    ("GITHUB_ENTERPRISE_TOKEN", "tok-caller-enterprise-2"),
+    ("GH_HOST", "ghe.example.invalid"),
+];
+
+/// True in the run of `test` that has [`CALLER_ENV`] (and `extra`) in its environment. Otherwise
+/// it starts this test binary again for `test` alone with them set, asserts that it ran and passed,
+/// and returns false: the test then has nothing left to do. This process's own environment is
+/// never changed, so the tests running beside it see none of it.
+fn under_a_callers_env(test: &str, extra: &[(&str, String)]) -> bool {
+    if std::env::var("CAKE_GH_TEST_UNDER").as_deref() == Ok(test) {
+        for (k, v) in CALLER_ENV {
+            assert_eq!(std::env::var(k).as_deref(), Ok(v), "{k}");
+        }
+        return true;
+    }
+    let o = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--test-threads=1"])
+        .env("CAKE_GH_TEST_UNDER", test)
+        .envs(CALLER_ENV)
+        .envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success() && out.contains(" 1 passed;"),
+        "{test} under the caller's environment:\n{out}\n{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    false
+}
+
 /// A client's token reaches gh as its `GH_TOKEN` and nowhere else (not an argument, not the
 /// body), with no other token beside it, and gh is pointed at github.com whatever `GH_HOST` the
-/// caller has.
+/// caller has. Run under a caller that has every other token and another host set.
 #[test]
 fn a_token_goes_to_github_com_alone_in_ghs_environment() {
+    if !under_a_callers_env("a_token_goes_to_github_com_alone_in_ghs_environment", &[]) {
+        return;
+    }
     let d = tempfile::tempdir().unwrap();
     let gh = fake_gh_env(d.path(), "HTTP/2.0 201 Created\n\n{\"number\":7}");
     let tok = Token::new("tok-declared");
@@ -134,7 +173,7 @@ fn a_token_goes_to_github_com_alone_in_ghs_environment() {
     assert_eq!(read("env"), "tok-declared||||github.com");
     assert_eq!(
         read("argv"),
-        "api\n-X\nPOST\nrepos/o/r/pulls\n--hostname\ngithub.com\n-i\n--input\n-\n"
+        "api\n--hostname\ngithub.com\n-X\nPOST\nrepos/o/r/pulls\n-i\n--input\n-\n"
     );
     assert!(!read("argv").contains("tok-declared") && !read("stdin").contains("tok-declared"));
     // graphql too
@@ -144,7 +183,68 @@ fn a_token_goes_to_github_com_alone_in_ghs_environment() {
         Some(&tok),
     )
     .unwrap();
-    assert_eq!(read("argv"), "api\ngraphql\n--hostname\ngithub.com\n-i\n--input\n-\n");
+    assert_eq!(read("argv"), "api\n--hostname\ngithub.com\ngraphql\n-i\n--input\n-\n");
+}
+
+/// A client with a token runs the gh on PATH, never the program `CAKE_GH` names: a `CAKE_GH`
+/// left in a shell would otherwise be handed the token.
+#[test]
+fn a_client_with_a_token_never_runs_the_program_cake_gh_names() {
+    const TEST: &str = "a_client_with_a_token_never_runs_the_program_cake_gh_names";
+    if std::env::var("CAKE_GH_TEST_UNDER").as_deref() != Ok(TEST) {
+        let d = tempfile::tempdir().unwrap();
+        let on_path = d.path().join("bin");
+        let decoy = d.path().join("decoy");
+        for p in [&on_path, &decoy] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        fake_gh_env(&on_path, "HTTP/2.0 201 Created\n\n{\"number\":7}");
+        fake_gh_env(&decoy, "HTTP/2.0 201 Created\n\n{\"number\":7}");
+        under_a_callers_env(
+            TEST,
+            &[
+                ("PATH", format!("{}:/usr/bin:/bin", on_path.display())),
+                ("CAKE_GH", decoy.join("gh").display().to_string()),
+            ],
+        );
+        let read = |f: &Path| std::fs::read_to_string(f).unwrap();
+        assert_eq!(read(&on_path.join("env")), "tok-declared||||github.com");
+        assert!(!decoy.join("argv").exists(), "the program CAKE_GH names was run with the token");
+        return;
+    }
+    assert!(under_a_callers_env(TEST, &[]));
+    let c = Client::with_token("gh", Token::new("tok-declared")).unwrap();
+    let (st, _) = c
+        .send(&req("POST", "/repos/o/r/pulls", json!({"head": "h"})))
+        .unwrap();
+    assert_eq!(st, 201);
+}
+
+/// The repository read that guards a push to github.com (its default branch, its name now) asks
+/// github.com, whatever host the caller's `GH_HOST` names; without a token, gh's own credentials
+/// are left as the caller has them.
+#[test]
+fn the_repository_read_asks_github_com_whatever_gh_host_says() {
+    const TEST: &str = "the_repository_read_asks_github_com_whatever_gh_host_says";
+    if std::env::var("CAKE_GH_TEST_UNDER").as_deref() != Ok(TEST) {
+        let d = tempfile::tempdir().unwrap();
+        let gh = fake_gh_env(
+            d.path(),
+            "HTTP/2.0 200 OK\n\n{\"default_branch\":\"trunk\",\"full_name\":\"o/r\"}",
+        );
+        under_a_callers_env(TEST, &[("CAKE_GH", gh.display().to_string())]);
+        let read = |f: &str| std::fs::read_to_string(d.path().join(f)).unwrap();
+        assert_eq!(read("argv"), "api\n--hostname\ngithub.com\n-X\nGET\nrepos/o/r\n-i\n");
+        assert_eq!(
+            read("env"),
+            "tok-caller-gh|tok-caller-github|tok-caller-enterprise|tok-caller-enterprise-2|github.com"
+        );
+        return;
+    }
+    assert!(under_a_callers_env(TEST, &[]));
+    let r = cake_gh::client::repository("gh", "o/r").unwrap();
+    assert_eq!((r.default_branch.as_str(), r.full_name.as_deref()), ("trunk", Some("o/r")));
+    assert_eq!(cake_gh::client::default_branch("gh", "o/r").unwrap(), "trunk");
 }
 
 /// With a token, a path that would take gh to another host is refused and gh never starts.
