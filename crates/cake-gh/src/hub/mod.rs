@@ -371,7 +371,7 @@ impl Hub {
             Some(p) => Some(claim_key(p)?),
             None => None,
         };
-        let forward =Forward::new(&o.upstream, o.token.as_deref())?.with_timeout(o.upstream_timeout);
+        let forward = Forward::new(&o.upstream, o.token.as_deref())?.with_timeout(o.upstream_timeout);
         let book = Book::open(o.log.as_deref()).with_context(|| match &o.log {
             Some(p) => format!("opening the spend log {}", p.display()),
             None => "opening the spend log".into(),
