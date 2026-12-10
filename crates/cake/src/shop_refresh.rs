@@ -51,11 +51,23 @@ pub fn ask_if_old(dir: &Path, owner: &str, now: SystemTime) -> bool {
     marker(dir, owner).exists() || ask(dir, owner).is_ok()
 }
 
-/// Leaves a marker for every owner when a verb that changes what GitHub shows ends: a stand that
-/// was applied, a wip push, a served slice. Runs on drop, so every way out of the verb (an error
-/// included: a push that failed half way may still have moved a branch) asks. The snapshots
-/// are found beside the default targets file ([`crate::locate::default_targets`]); with none,
-/// as in tests and CI, nothing is written.
+/// Where `cake serve ui` and the host loop keep the shop snapshots: `$XDG_STATE_HOME`, else
+/// `$HOME/.local/state`, then `cake-serve/ui`. Not the default targets file's folder: a cake that
+/// `cake watch` starts gets the watch's own targets file as `$CAKE_TARGETS`, which has no
+/// snapshot beside it.
+pub fn state_dir() -> Option<std::path::PathBuf> {
+    let state = match std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
+        Some(s) => std::path::PathBuf::from(s),
+        None => std::path::PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?).join(".local/state"),
+    };
+    Some(state.join("cake-serve/ui"))
+}
+
+/// Leaves a marker for every owner with a snapshot when a verb that changes what GitHub shows
+/// ends: a stand that was applied or pushed (`--all` included), a served slice, a landing, a
+/// watch pass. Runs on drop, so every way out of the verb (an error included: a push that
+/// failed half way may still have moved a branch) asks. Only owners that already have a
+/// snapshot in [`state_dir`] are asked for; with none, as in CI, nothing is written.
 pub struct AskOnExit(bool);
 
 impl AskOnExit {
@@ -64,6 +76,8 @@ impl AskOnExit {
         let has = |f: &str| args.iter().any(|a| a == f);
         let asks = match verb {
             Some("stand") => has("--apply") || has("--push"),
+            Some("land") => has("--apply"),
+            Some("watch") => true,
             Some("serve") => args.get(1).map(String::as_str) == Some("pr") && !has("--dry-run"),
             _ => false,
         };
@@ -76,8 +90,8 @@ impl Drop for AskOnExit {
         if !self.0 {
             return;
         }
-        if let Some(dir) = crate::locate::default_targets().first().and_then(|t| t.parent()) {
-            ask_all(dir);
+        if let Some(dir) = state_dir() {
+            ask_all(&dir);
         }
     }
 }

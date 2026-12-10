@@ -1736,3 +1736,37 @@ fn a_wip_that_moves_between_report_and_apply_is_a_plain_refusal_and_loses_nothin
         "the late commit is kept"
     );
 }
+
+/// A stand that was applied asks for a fresh shop snapshot when it ends: it leaves
+/// `shop-<owner>.json.want` beside every snapshot in `$XDG_STATE_HOME/cake-serve/ui`, even when a
+/// cake started by `cake watch` has another targets file as `$CAKE_TARGETS`. A dry run asks for
+/// nothing.
+#[test]
+fn an_applied_stand_asks_for_a_fresh_shop_snapshot_and_a_dry_run_does_not() {
+    let w = world();
+    w.main_moves(false);
+    let state = tempfile::tempdir().unwrap();
+    let ui = state.path().join("cake-serve/ui");
+    std::fs::create_dir_all(&ui).unwrap();
+    std::fs::write(ui.join("shop-o.json"), "{}").unwrap();
+    let elsewhere = state.path().join("watch/targets.toml");
+    let run = |a: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(&w.work)
+            .arg("stand")
+            .args(a)
+            .args(["--repo", ".", "--now", "1795953600"])
+            .envs(ENV)
+            .env("XDG_STATE_HOME", state.path())
+            .env("CAKE_TARGETS", &elsewhere)
+            .output()
+            .unwrap()
+    };
+    let want = ui.join("shop-o.json.want");
+    run(&[]);
+    assert!(!want.exists(), "a dry run asked for a fresh snapshot");
+    run(&["--apply"]);
+    assert!(want.exists(), "an applied stand left no ask beside the snapshot");
+    // only owners with a snapshot are asked for
+    assert_eq!(std::fs::read_dir(&ui).unwrap().count(), 2);
+}
