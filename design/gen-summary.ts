@@ -53,7 +53,7 @@ export function summary({ tokens, parts, guide, generator }: Sources): string {
   // the themed colours have a light and a dark value; each fixed group has its own description
   const groups: [string, string, Record<string, unknown>][] = [
     ["themed", "A light and a dark value each.", tokens.color.light],
-    ...(["layer", "mascot", "cake", "shop"] as const).map((g): [string, string, Record<string, unknown>] => [
+    ...(["layer", "mascot", "cake", "shop", "mark"] as const).map((g): [string, string, Record<string, unknown>] => [
       g,
       String(tokens.color[g].$description ?? "").split(/(?<=\.)\s/)[0],
       tokens.color[g],

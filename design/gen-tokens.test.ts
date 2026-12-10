@@ -9,7 +9,8 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { TOKENS_CSS, flatten, loadTokens, render } from "./gen-tokens.ts";
-import { TEXT_PAIRS, chipBackgrounds, colorIn, contrastRatio, tokenControls, tokenEntries } from "./tokens-lib.ts";
+import { ASSETS_SRC, renderAll } from "./gen-assets.ts";
+import { ASSETS, TEXT_PAIRS, renderAsset, chipBackgrounds, colorIn, contrastRatio, tokenControls, tokenEntries } from "./tokens-lib.ts";
 
 test("tokens.css on disk is exactly what tokens.json renders", () => {
   const disk = readFileSync(TOKENS_CSS, "utf8");
@@ -277,4 +278,21 @@ test("tap targets and text never shrink past what people need", () => {
   const byName = Object.fromEntries(tokenControls(loadTokens()).map((c) => [c.name, c]));
   expect(byName.tap.range!.min).toBe(byName.tap.value);
   for (const n of ["text-s", "text-m", "text-l", "text-xl"]) expect(byName[n].range!.min).toBeGreaterThanOrEqual(0.75);
+});
+
+test("the mark and the wordmarks on disk are exactly what their templates and tokens.json render", () => {
+  for (const { out, text } of renderAll()) expect(readFileSync(out, "utf8")).toBe(text);
+});
+
+test("a brand template holds no colour of its own: every colour is a token", () => {
+  for (const name of new Set(ASSETS.map((a) => a.template))) {
+    const src = readFileSync(join(ASSETS_SRC, name), "utf8");
+    expect(src).not.toMatch(/#[0-9a-fA-F]{6}\b/);
+    expect(src).toMatch(/\{\{[\w-]+\}\}/);
+  }
+  expect(() => renderAsset(loadTokens(), '<path fill="#ff0000"/>', "light")).toThrow();
+  for (const bad of [`<path fill='#ff0000'/>`, '<path fill = "#ffff"/>', '<path stroke="red"/>', '<stop style="stop-color: rgb(1,2,3)"/>',
+    '<path fill="{{no-such-token}}"/>', '<path fill="{{constructor}}"/>', '<path fill="{{ ink }}"/>'])
+    expect(() => renderAsset(loadTokens(), bad, "light")).toThrow();
+  expect(renderAsset(loadTokens(), '<use href="#bad" fill="url(#base)" stroke="{{ink}}"/>', "light")).toContain('stroke="#');
 });

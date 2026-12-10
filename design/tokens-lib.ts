@@ -34,6 +34,7 @@ export interface Tokens {
     mascot: Record<string, ColorToken>;
     cake: Record<string, ColorToken>;
     shop: Record<string, ColorToken>;
+    mark: Record<string, ColorToken>;
   };
   dimension: Record<string, DimensionToken>;
   duration: Record<string, DurationToken>;
@@ -49,7 +50,7 @@ export function cubicBezierValue(v: [number, number, number, number]): string {
 }
 
 /** Every token whose CSS value is the same in both themes, in tokens.css order after the
- * light colours: the layer, mascot, cake and shop colours, then the scalar groups. One list, so
+ * light colours: the layer, mascot, cake, shop and mark colours, then the scalar groups. One list, so
  * render() and flatten() cannot disagree about which groups exist. */
 function fixedTokens(t: Tokens): { name: string; value: string; description: string; type: string }[] {
   const out: { name: string; value: string; description: string; type: string }[] = [];
@@ -60,6 +61,7 @@ function fixedTokens(t: Tokens): { name: string; value: string; description: str
   add(t.color.mascot, "color", String);
   add(t.color.cake, "color", String);
   add(t.color.shop, "color", String);
+  add(t.color.mark, "color", String);
   add(t.dimension, "dimension", String);
   add(t.duration, "duration", String);
   add(t.cubicBezier, "cubicBezier", cubicBezierValue);
@@ -247,5 +249,41 @@ export function tokenControls(t: Tokens): TokenControl[] {
   for (const name of chips) {
     out.push({ name, category: "colour", description: t.color.layer[name].$description ?? "", value: t.color.layer[name].$value, unit: "", options: palette });
   }
+  return out;
+}
+
+/** The drawn brand files design/gen-assets.ts renders from design/assets-src/ into assets/: each
+ * template with the theme it is rendered in. A light and a dark file share one template; only the
+ * word itself ({{ink}}) differs between them. */
+export const ASSETS: { template: string; out: string; theme: "light" | "dark" }[] = [
+  { template: "mark.svg", out: "mark.svg", theme: "light" },
+  { template: "wordmark.svg", out: "wordmark.svg", theme: "light" },
+  { template: "wordmark.svg", out: "wordmark-dark.svg", theme: "dark" },
+  { template: "wordmark-shop.svg", out: "wordmark-shop.svg", theme: "light" },
+  { template: "wordmark-shop.svg", out: "wordmark-shop-dark.svg", theme: "dark" },
+];
+
+/** A colour token's hex in one theme, from any colour group: the theme's own colours first, then
+ * the fixed groups (layer, mascot, cake, shop, mark). */
+export function hexIn(t: Tokens, theme: "light" | "dark", name: string): string {
+  const groups = [t.color[theme], t.color.light, t.color.layer, t.color.mascot, t.color.cake, t.color.shop, t.color.mark];
+  const pick = groups.find((g) => g && Object.hasOwn(g, name))?.[name];
+  if (!pick) throw new Error(`no colour token ${name}`);
+  return pick.$value;
+}
+
+// a colour-valued attribute or CSS property, and the values it may hold in a template: a
+// {{token}}, or a value that is no colour of its own
+const COLOUR_PROP = /\b(fill|stroke|stop-color|flood-color|lighting-color|color)\s*(=\s*["']|:\s*)([^"';>]*)/g;
+const NOT_A_COLOUR = /^(\{\{[\w-]+\}\}|none|url\(#[\w-]+\)|currentColor|inherit|transparent)$/;
+
+/** One template with every {{token}} replaced by that colour token's hex in `theme`. A template
+ * holds no colour of its own: any other colour value in it is an error, and so is a placeholder
+ * left unfilled, so a colour cannot slip past the tokens. */
+export function renderAsset(t: Tokens, template: string, theme: "light" | "dark"): string {
+  const stray = [...template.matchAll(COLOUR_PROP)].map((m) => m[3].trim()).filter((v) => !NOT_A_COLOUR.test(v));
+  if (stray.length) throw new Error(`a template holds a colour of its own: ${stray.join(" ")}`);
+  const out = template.replace(/\{\{([\w-]+)\}\}/g, (_, name: string) => hexIn(t, theme, name));
+  if (out.includes("{{")) throw new Error(`a placeholder is left unfilled: ${out.match(/\{\{[^}]*\}\}?/)![0]}`);
   return out;
 }
