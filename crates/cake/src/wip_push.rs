@@ -585,11 +585,14 @@ mod tests {
         std::fs::write(work.join("a.txt"), "a\n").unwrap();
         g(&work, &["add", "a.txt"]);
         g(&work, &["commit", "-q", "-m", "base"]);
-        g(&work, &["push", "-q", "origin", "main"]);
         g(&work, &["checkout", "-q", "-b", "wip/x"]);
         std::fs::write(work.join("a.txt"), "a\nwip\n").unwrap();
         g(&work, &["commit", "-q", "-am", "wip"]);
-        g(&work, &["push", "-q", "-u", "origin", "wip/x"]);
+        // origin takes both branches by fetching from the clone, so this fixture writes no push
+        // (the trunk guard's tripwire allows a push nowhere outside trunk.rs)
+        g(&origin, &["fetch", "-q", work.to_str().unwrap(), "main:main", "wip/x:wip/x"]);
+        g(&work, &["fetch", "-q", "origin"]);
+        g(&work, &["branch", "-q", "--set-upstream-to=origin/wip/x", "wip/x"]);
         let lease = g(&work, &["rev-parse", "wip/x"]);
         g(&work, &["branch", "backup/wip-test", &lease]);
         std::fs::write(work.join("a.txt"), "a\nwip\nstood\n").unwrap();
