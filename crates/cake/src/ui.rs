@@ -288,9 +288,11 @@ fn shell(title: &str, h1: &str, doors: &str, body: &str, dress: Dress) -> String
         confetti += "</div>";
     }
     format!(
-        "{}<body>{}{confetti}<div class=\"shop\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\">{}{doors}</header><main><h1{}>{}</h1>{body}</main></div></body></html>",
+        "{}<body>{}{confetti}<div class=\"shop{}\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\">{}{doors}</header><main><h1{}>{}</h1>{body}</main></div></body></html>",
         head(title),
         art::sprinkles_svg(),
+        // only a page whose heading is not drawn lets the shop's name spill down into `<main>`
+        if dress.quiet { " quiet" } else { "" },
         sign_name(),
         if dress.quiet { " class=\"vh\"" } else { "" },
         esc(h1)
@@ -1174,7 +1176,7 @@ impl Ui {
         let b = match needs.get(page_no - 1) {
             None => day_html(None),
             Some(n) => format!(
-                "<section class=\"day\"><div class=\"feature told\">{}<div><p class=\"day-name\">{}</p><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
+                "<section class=\"day\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{}</h2><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
                 art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
                 esc(&n.name),
                 esc(&n.what),

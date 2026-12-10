@@ -641,6 +641,40 @@ fn the_page_reads_the_stand_record_where_the_entry_names_it() {
         std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
     });
     assert!(get(&s, "/attention").contains("The wip of o/r is 3 commits behind main, so no slice can be served."));
+
+/// The layout of the screen of what needs him: the shop's name never lands on its drawn heading,
+/// the thing that needs him is a heading a screen reader can jump to, and the one thing takes the
+/// room left so its arrow sits at the foot of the window, not floating under the words.
+#[test]
+fn what_needs_him_keeps_the_sign_off_its_heading_and_its_arrow_at_the_foot() {
+    let s = start_full();
+    let a = get(&s, "/attention");
+    // its heading is drawn, so the sign is not the quiet one that may spill down into <main>
+    assert!(a.contains("<div class=\"shop\">"), "{a}");
+    assert!(a.contains("<h2 class=\"day-name\">"), "{a}");
+    // the front page draws no heading, so its sign may spill down
+    let home = get(&s, "/");
+    assert!(home.contains("<div class=\"shop quiet\">"), "{home}");
+
+    let css = &a[a.find("<style>").unwrap()..a.find("</style>").unwrap()];
+    let rule = |sel: &str| -> &str {
+        let at = css.find(&format!("{sel}{{")).unwrap_or_else(|| panic!("no rule {sel}"));
+        &css[at..at + css[at..].find('}').unwrap()]
+    };
+    // the name spills down only on a quiet page, and only on a wide screen
+    assert!(!rule(".sign .name").contains("-1.6"), "{}", rule(".sign .name"));
+    let wide = &css[css.find("@media (min-width:900px)").unwrap()..];
+    assert!(wide.contains(".quiet .sign .name{margin-bottom:calc(var(--face)*-1.6)}"), "{wide}");
+    // the burst arcs over the name: no piece is pushed lower (onto the heading) for coming later
+    let burst = rule(".burst i");
+    assert!(!burst.contains("var(--i)*var(--gap)"), "{burst}");
+    // one thing a screen takes the room left, and its arrow sits at the foot
+    assert!(css.contains("main>.day{flex:1}"), "{css}");
+    assert!(css.contains("main>.rotary{margin-top:auto}"), "{css}");
+    // on a narrow screen the heading is centred over the centred cake
+    let narrow = &css[css.find("@media (max-width:899px)").unwrap()..];
+    assert!(narrow.contains("main>h1{text-align:center}"), "{narrow}");
+    assert!(narrow.contains(".doors{justify-content:center}"), "{narrow}");
 }
 
 #[test]
