@@ -192,7 +192,7 @@ Every verb but `unpin`, `signed-serve`, `passkeys` and `serve ui` takes `--json`
 | `status --github-repo o/r` | per slice: PR, state, draft, mergeable, checks (required or not), review decision | built |
 | `shop [--owner O] [--branch B] [--html FILE]` | every repo of the owner with the branch: ahead/behind its default branch, last commit, your open PRs, the slices in its committed plan, its other `wip/` branches | built |
 | `hook pre-tool-use [--log FILE]` | log-only, run by the Claude Code plugin in `plugin/`: one `PreToolUse` event on stdin; for a `Bash` call, one JSON line per git, gh or jj write verb (tool and verb words, never arguments) appended to `$XDG_STATE_HOME/cake/vcs-writes.jsonl`. Prints nothing, refuses nothing, exits 0 on any input (plugin/README.md) | built |
-| `where [--repo DIR] [--targets FILE]...` | read-only, for the checkout you are in: its top directory, repository and branch; whether a targets file serves it (from this directory, or the same repository from another clone); the plan (the serving cake's `plan.toml`, else `cake/live/pr.toml`, else `cake/slice/pr.toml`); the wip and whether it contains the plan's base; the GitHub account a targets file declares for the repository, or that none is (see "The GitHub account"); then the next command (run it from the top directory) and why. Targets: `--targets`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists. It writes, fetches and sends nothing | built |
+| `where [--repo DIR] [--targets FILE]...` | read-only, for the checkout you are in: its top directory, repository and branch; whether a targets file serves it (from this directory, or the same repository from another clone); the plan (the serving cake's `plan.toml`, else `cake/live/pr.toml`, else `cake/slice/pr.toml`); the wip and whether it contains the plan's base; the GitHub account a targets file declares for the repository and that it is not yet used to act, or that none is declared (see "The GitHub account"); then the next command (run it from the top directory) and why. Targets: `--targets`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists. It writes, fetches and sends nothing | built |
 | `land` | merge the ready run (landing.md) | built |
 | `passkeys [status]`, `passkeys grant [--days 1..90] [--all] [--add NAME]... [--drop NAME]...` | which passkeys may approve a landing, and the one Touch ID that grants them for up to 90 days: renews the last grant's passkeys unless told otherwise (landing.md) | in review |
 | `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--flatten] [--resolve REF] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
@@ -241,19 +241,24 @@ A **chain** is a run of slices each standing on the one before; a slice whose `b
 
 ## The GitHub account
 
-Which GitHub account cake acts as for a repository is declared in a targets file, not taken from the caller's shell (`crates/cake/src/account.rs`):
+A targets file can declare a GitHub account for a repository, with `gh_user` on the repository's `[[wip]]` entry (`crates/cake/src/account.rs`):
 
 ```toml
-[[bakehouse]]              # every repository of this owner
-owner = "acme"
-gh_user = "dana"
-
-[[wip]]                    # one repository; beats its owner's bakehouse
+[[wip]]
 repo = "acme/lamp"
-gh_user = "lamp-bot"
+clone = "/srv/acme/lamp"
+branch = "wip/dana"
+dir = "/srv/acme/lamp-cake"
+gh_user = "lamp-bot"       # the account declared for acme/lamp
 ```
 
-The targets files are every `--targets FILE`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists; the first file that declares an account for the repository wins. Repository, owner and account names are compared without regard to case, as GitHub compares them. A declaration that cannot be used is an error, never a fall back to the shell's account: an empty `gh_user` or one that is not a GitHub login, a `gh_user` on a `[[wip]]` whose `repo` is not `owner/name` or on a `[[bakehouse]]` whose `owner` is not a GitHub owner, or two different accounts in one file for the same repository (or owner). `cake where` names the declared account and what declared it, or says none is declared (gh's own login decides). Declaring an account reads no token.
+**Declared only, not yet used to act.** `cake where` shows the declared account. No push or GitHub call of cake's is made as it yet: `cake watch`, `cake stand` and the rest still run as gh's own login and the shell's git credentials. Wiring the account in is a later change.
+
+Which key means what:
+- `[[wip]] gh_user`: the account declared for that one repository (above).
+- `[[bakehouse]] gh_user`: the login whose token reads that owner's shop (`cake shop --targets`, see `crates/cake/src/bakehouses.rs`). The wip branch and the PR author stay the active login's. It declares no account for the owner's repositories.
+
+The targets files are every `--targets FILE`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists; the first file that declares an account for the repository wins. Repository and account names are compared without regard to case, as GitHub compares them. A declaration that cannot be used is an error, never a fall back to the shell's account: an empty `gh_user` or one that is not a GitHub login, a `gh_user` on a `[[wip]]` whose `repo` is not `owner/name`, or two different accounts in one file for the same repository. `cake where` names the declared account, what declared it, and that it is not yet used to act, or says none is declared (gh's own login decides). Declaring an account reads no token.
 
 ## Reading GitHub (`cake fetch`, `cake status`)
 
