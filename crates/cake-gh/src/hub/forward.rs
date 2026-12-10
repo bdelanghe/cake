@@ -9,23 +9,33 @@
 //! dropped both ways; everything else (`User-Agent`, `X-Github-Api-Version`, `Accept`, the body)
 //! goes on as it came. Bodies stream both ways; only Spend ever reads one, and only a small
 //! GraphQL request. The token is never logged and is marked sensitive on the header it rides in.
-//! An upstream that sends no answer within the timeout is a 504.
+//!
+//! The timeout is a quiet time, not a deadline: the answer's head is given up on (504) only when
+//! nothing of the request has moved for that long (so a long upload is never cut off while it
+//! moves, and the wait for the head runs from the request body's end), and an answer's body is
+//! ended when the upstream sends nothing more of it for that long.
 
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use bytes::Bytes;
 use http::header::{
     AUTHORIZATION, CONNECTION, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
     TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
+use tokio::time::{Instant, Sleep};
 use tower_service::Service;
 
 use super::who::CALLER_HEADER;
@@ -86,7 +96,8 @@ pub struct Forward {
     /// upstream itself (a test's fake)
     uploads: String,
     token: Option<HeaderValue>,
-    /// how long the upstream may take to send an answer's head
+    /// how long the exchange may stay quiet: no frame of the request moving and no answer head,
+    /// or no more of the answer's body
     timeout: Duration,
 }
 
@@ -104,8 +115,8 @@ impl std::fmt::Debug for Forward {
 
 impl Forward {
     /// Forward to `upstream` (`http` or `https`, with an optional path prefix) with `token`
-    /// set as the `Authorization` of every request, waiting [`UPSTREAM_TIMEOUT`] for each
-    /// answer. Needs a tokio runtime to send.
+    /// set as the `Authorization` of every request, letting each exchange stay quiet for
+    /// [`UPSTREAM_TIMEOUT`]. Needs a tokio runtime to send.
     pub fn new(upstream: &str, token: Option<&str>) -> Result<Forward> {
         let uri: Uri = upstream
             .parse()
@@ -144,7 +155,9 @@ impl Forward {
         })
     }
 
-    /// The same, waiting `timeout` for each answer's head before answering 504.
+    /// The same, with `timeout` as the quiet time: an answer's head that has not come `timeout`
+    /// after the request's last frame moved is a 504, and an answer's body that sends nothing
+    /// for `timeout` is cut off.
     pub fn with_timeout(mut self, timeout: Duration) -> Forward {
         self.timeout = timeout;
         self
@@ -201,6 +214,91 @@ fn chain(e: &dyn std::error::Error) -> String {
     s
 }
 
+/// When the request's body last moved toward the upstream: the client took a frame of it, or
+/// found its end. The wait for the answer's head runs from there.
+#[derive(Debug)]
+struct Moved(Mutex<Instant>);
+
+impl Moved {
+    fn now() -> Arc<Moved> {
+        Arc::new(Moved(Mutex::new(Instant::now())))
+    }
+
+    fn mark(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    fn last(&self) -> Instant {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A request body that marks [`Moved`] at each frame the client takes, and at its end.
+struct Marked {
+    inner: Body,
+    moved: Arc<Moved>,
+}
+
+impl HttpBody for Marked {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_frame(cx);
+        if polled.is_ready() {
+            this.moved.mark();
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// An answer's body that ends in an error once the upstream has sent nothing more of it for
+/// `wait`; the hub then hangs up on the caller, who sees the answer cut short.
+struct Stalls {
+    inner: Body,
+    wait: Duration,
+    quiet: Pin<Box<Sleep>>,
+}
+
+impl HttpBody for Stalls {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(frame) => {
+                this.quiet.as_mut().reset(Instant::now() + this.wait);
+                Poll::Ready(frame)
+            }
+            Poll::Pending => match this.quiet.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    let why = format!("cake hub: the upstream sent nothing more of the answer for {:?}", this.wait);
+                    Poll::Ready(Some(Err(why.into())))
+                }
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 impl Service<Request<Body>> for Forward {
     type Response = Response<Body>;
     type Error = Infallible;
@@ -233,23 +331,42 @@ impl Service<Request<Body>> for Forward {
         if let Some(t) = &self.token {
             parts.headers.insert(AUTHORIZATION, t.clone());
         }
-        let sent = self.client.request(Request::from_parts(parts, body));
+        let moved = Moved::now();
+        let body = Marked {
+            inner: body,
+            moved: moved.clone(),
+        }
+        .boxed_unsync();
+        // a concrete future (hyper-util's ResponseFuture, Unpin), not a generic one
+        let mut sent = self.client.request(Request::from_parts(parts, body));
         let wait = self.timeout;
         Box::pin(async move {
-            Ok::<_, Infallible>(match tokio::time::timeout(wait, sent).await {
-                Ok(Ok(res)) => {
+            // the head is given up on only after `wait` in which no frame of the request moved
+            let head = loop {
+                match tokio::time::timeout_at(moved.last() + wait, &mut sent).await {
+                    Ok(head) => break Some(head),
+                    Err(_) if moved.last() + wait <= Instant::now() => break None,
+                    Err(_) => {}
+                }
+            };
+            Ok::<_, Infallible>(match head {
+                Some(Ok(res)) => {
                     let (mut parts, body) = res.into_parts();
                     strip_hop_by_hop(&mut parts.headers);
-                    let body = body.map_err(|e| Box::new(e) as BoxError).boxed_unsync();
-                    Response::from_parts(parts, body)
+                    let body = Stalls {
+                        inner: body.map_err(|e| Box::new(e) as BoxError).boxed_unsync(),
+                        wait,
+                        quiet: Box::pin(tokio::time::sleep(wait)),
+                    };
+                    Response::from_parts(parts, body.boxed_unsync())
                 }
-                Ok(Err(e)) => refuse(
+                Some(Err(e)) => refuse(
                     StatusCode::BAD_GATEWAY,
                     format!("cake hub: the upstream could not be reached: {}\n", chain(&e)),
                 ),
-                Err(_) => refuse(
+                None => refuse(
                     StatusCode::GATEWAY_TIMEOUT,
-                    format!("cake hub: the upstream sent no answer within {wait:?}\n"),
+                    format!("cake hub: the upstream sent no answer within {wait:?} of the request's last byte\n"),
                 ),
             })
         })

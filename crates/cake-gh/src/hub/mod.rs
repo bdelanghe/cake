@@ -54,7 +54,9 @@ pub use who::{CALLER_HEADER, Caller, KEY_HEADER, Peer, Who, WhoLayer, admit, pro
 /// Where the hub forwards to unless told otherwise.
 pub const GITHUB: &str = "https://api.github.com";
 
-/// How long the upstream may take to send an answer's head before the hub answers 504.
+/// How long an exchange with the upstream may stay quiet: an answer's head that has not come this
+/// long after the request's last byte went is a 504 (a long upload that keeps moving is never cut
+/// off), and an answer's body that sends nothing for this long is cut off.
 pub const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long a caller may take to send a request's head before the hub hangs up.
@@ -230,7 +232,7 @@ pub struct Options {
     pub log: Option<PathBuf>,
     /// where the key TCP callers must send is written at start; needed with `listen`
     pub key: Option<PathBuf>,
-    /// how long the upstream may take to answer ([`UPSTREAM_TIMEOUT`]) before the hub says 504
+    /// how long an exchange with the upstream may stay quiet ([`UPSTREAM_TIMEOUT`])
     pub upstream_timeout: Duration,
 }
 
