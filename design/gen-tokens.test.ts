@@ -1,14 +1,13 @@
 // design/gen-tokens.test.ts: the drift gate for design/tokens.css: a test fails when tokens.css is
 // not what the generator produces from tokens.json. Run with `bun test design/gen-tokens.test.ts`.
 //
-// This lives OUTSIDE `cargo test --workspace`: the self-hosted CI runner for that command
-// installs only rustup (see .github/workflows/check.yml), no bun or node, so a Rust test that
-// shells out to either would either fail every CI run or have to silently skip — and a test that
-// can skip can never fail, which defeats the point. `just tokens-check` runs it, and `just design`
-// runs that before it builds Storybook, so whoever runs the design build still gets the gate.
+// It also holds every text colour pair to WCAG AA (TEXT_PAIRS in tokens-lib.ts). It runs under bun, not
+// `cargo test`: the first step of the `test` merge gate in .github/workflows/check.yml sets up bun and
+// runs it, and `just tokens-check` runs the same.
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { TOKENS_CSS, flatten, loadTokens, render } from "./gen-tokens.ts";
+import { TEXT_PAIRS, chipBackgrounds, colorIn, contrastRatio } from "./tokens-lib.ts";
 
 test("tokens.css on disk is exactly what tokens.json renders", () => {
   const disk = readFileSync(TOKENS_CSS, "utf8");
@@ -54,4 +53,36 @@ test("the mascot palette is only colours, every one a six-digit hex", () => {
     expect(k.startsWith("m-")).toBe(true);
     expect(v.$value).toMatch(/^#[0-9a-f]{6}$/);
   }
+});
+
+// WCAG AA: 4.5 to 1 for text, checked for the strictest case (small text) in both themes.
+const AA = 4.5;
+
+test("every colour pair cake draws text in passes WCAG AA, light and dark", () => {
+  const t = loadTokens();
+  const fails: string[] = [];
+  for (const theme of ["light", "dark"] as const) {
+    for (const [fg, bg, where] of TEXT_PAIRS) {
+      const r = contrastRatio(colorIn(t, theme, fg), colorIn(t, theme, bg));
+      if (r < AA) fails.push(`${theme} ${fg} on ${bg} (${where}): ${r.toFixed(2)}`);
+    }
+    for (const bg of chipBackgrounds(t)) {
+      const r = contrastRatio(colorIn(t, theme, "on-layer"), colorIn(t, theme, bg));
+      if (r < AA) fails.push(`${theme} on-layer on ${bg} (a chip): ${r.toFixed(2)}`);
+    }
+  }
+  expect(fails).toEqual([]);
+});
+
+test("every token ui.css sets text colour from is in the checked pairs", () => {
+  const css = readFileSync(new URL("../crates/cake/src/ui.css", import.meta.url), "utf8");
+  const used = new Set([...css.matchAll(/(?<![-\w])color:var\(--([\w-]+)\)/g)].map((m) => m[1]));
+  const checked = new Set([...TEXT_PAIRS.map(([fg]) => fg), "on-layer"]);
+  expect([...used].filter((name) => !checked.has(name))).toEqual([]);
+});
+
+test("the contrast function agrees with WCAG's own end points", () => {
+  expect(contrastRatio("#000000", "#ffffff")).toBeCloseTo(21, 5);
+  expect(contrastRatio("#777777", "#777777")).toBeCloseTo(1, 5);
+  expect(contrastRatio("#767676", "#ffffff")).toBeGreaterThan(4.5);
 });

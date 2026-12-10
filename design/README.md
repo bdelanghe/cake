@@ -78,11 +78,11 @@ just tokens-check
 
 ## What is not done, or only partly
 
-- The token drift test (`gen-tokens.test.ts`) runs under `bun test`, not `cargo test`: the
-  self-hosted CI runner for `cargo test --workspace` installs only `rustup`
-  (`.github/workflows/check.yml`), no bun or node, so a Rust test shelling out to either would
-  have no way to run there. `just tokens-check` runs it. What `cargo test` does hold: the stylesheet the pages serve
-  starts with the committed `tokens.css`, byte for byte (`crates/cake/tests/parts.rs`).
+- The token tests (`gen-tokens.test.ts`: no drift between `tokens.json` and `tokens.css`, and every
+  colour pair cake draws text in passes WCAG AA in both themes) run under bun, as the first step of
+  the `test` merge gate in `.github/workflows/check.yml`; `just tokens-check` runs the same thing.
+  `cargo test` also holds the stylesheet the pages serve to the committed `tokens.css`, byte for
+  byte (`crates/cake/tests/parts.rs`).
 - `cake ui parts` is left out of `cake`'s own printed usage (`main.rs`'s `USAGE` string) on
   purpose — the codebase has no clap-style "hidden subcommand", so not advertising it in the
   printed help is the nearest honest equivalent to hiding it. It is documented in
