@@ -18,10 +18,6 @@
 1.7em 2 a how-it-works step number's round badge, as wide and tall as its line
 .1em 1 the step number badge sits a hair above the baseline
 
-# how it works: the steps lean alternately, a playful hand-placed tilt (candidates for motion tokens)
-.6deg 1 every third step leans right
--.6deg 1 every third step leans left
-
 # page proportions: shares of the screen, not sizes (still fixed, candidates for layout tokens)
 84rem 1 the widest the shop gets on a big screen
 100svh 1 the shop fills at least the whole screen
