@@ -45,6 +45,7 @@ use anyhow::{Context, Result, bail};
 use cake_core::{cut::Cut, pins::Pins};
 use serde_json::Value;
 
+use crate::mascots;
 use crate::watch::{Targets, Wip};
 
 pub(crate) mod art;
@@ -287,9 +288,11 @@ fn shell(title: &str, h1: &str, doors: &str, body: &str, dress: Dress) -> String
         confetti += "</div>";
     }
     format!(
-        "{}<body>{}{confetti}<div class=\"shop\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\">{}{doors}</header><main><h1{}>{}</h1>{body}</main></div></body></html>",
+        "{}<body>{}{confetti}<div class=\"shop{}\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\">{}{doors}</header><main><h1{}>{}</h1>{body}</main></div></body></html>",
         head(title),
         art::sprinkles_svg(),
+        // only a page whose heading is not drawn lets the shop's name spill down into `<main>`
+        if dress.quiet { " quiet" } else { "" },
         sign_name(),
         if dress.quiet { " class=\"vh\"" } else { "" },
         esc(h1)
@@ -344,6 +347,8 @@ struct Need {
     name: String,
     href: String,
     slices: Vec<SliceState>,
+    /// why it needs him, shouted: written in sentence case (`576 commits behind!`) so a screen reader says words, and the cake of the day's CSS shows it in capitals
+    loud: String,
     /// a few words for the first screen
     short: String,
     /// the whole of it: what is wrong, and the next step
@@ -510,7 +515,7 @@ fn day_look() -> String {
 }
 
 /// The cake of the day: the first thing that needs him, drawn at its grandest (five tiers, a
-/// crown, odd toppings, sparkles) under a loud name, as big as the screen allows, with almost no
+/// crown, odd toppings, sparkles) under why it needs him, shouted, as big as the screen allows, with almost no
 /// other words to see: the cake's name and a few words. The whole of it is one link to the screen
 /// that says everything, and that link's name for a screen reader is the full sentence, with the
 /// drawing told in words. With nothing that needs him, a cake and three words, and no link.
@@ -522,7 +527,7 @@ fn day_html(need: Option<&Need>) -> String {
         Some(n) => format!(
             "<a class=\"feature\" href=\"/attention\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. {} {} Open what needs you.</span></span></a>",
             art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
-            esc(&art::loud_name(&n.repo)),
+            esc(&n.loud),
             esc(&n.name),
             esc(&n.short),
             esc(&n.what),
@@ -531,7 +536,7 @@ fn day_html(need: Option<&Need>) -> String {
         None => format!(
             "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-short\">Nothing needs you.</span><span class=\"vh\"> {}</span></span></div>",
             art::cake_svg(&[], &Look::epic("cake shop"), "cake-art epic"),
-            esc(&art::loud_name("cake shop")),
+            "All caught up!",
             esc(&day_look())
         ),
     };
@@ -721,7 +726,7 @@ impl Ui {
         Ok(match parts.as_slice() {
             [""] => self.window(query, page_no),
             ["attention"] => self.attention(page_no),
-            ["how"] => Some(self.how()),
+            ["how"] => self.how(page_no),
             ["bakers"] => self.bakers_page(page_no),
             ["c", owner, name] => self.repo_page(owner, name),
             ["t", n] => {
@@ -943,12 +948,13 @@ impl Ui {
         r: &Value,
         stood: Option<Value>,
     ) -> Vec<Need> {
-        let need = |rule: u8, short: &str, what: String| Need {
+        let need = |rule: u8, loud: String, short: &str, what: String| Need {
             rule,
             repo: c.repo.clone(),
             name: c.name.clone(),
             href: c.href.clone(),
             slices: c.slices.clone(),
+            loud,
             short: short.to_string(),
             what,
         };
@@ -960,6 +966,7 @@ impl Ui {
         if r["other_wips"].as_array().is_some_and(|a| !a.is_empty()) || r["other_wips_more"] == true {
             v.push(need(
                 1,
+                "Too many wips!".to_string(),
                 "other wip branches",
                 format!(
                     "{} has other wip branches where one belongs. Next: fold them into {}.",
@@ -997,11 +1004,17 @@ impl Ui {
                 } else {
                     format!("{lag} cake stood it in its clone and could not finish: {reason}. Next: look at the wip in its clone before the next pass.")
                 };
-                v.push(need(2, &format!("behind {base}"), what));
+                let loud = if n > 0 {
+                    format!("{} BEHIND!", count(n, "commit").to_uppercase())
+                } else {
+                    "BEHIND!".to_string()
+                };
+                v.push(need(2, loud, &format!("behind {base}"), what));
             }
         } else if behind > 0 {
             v.push(need(
                 2,
+                format!("{} behind!", count(behind, "commit")),
                 &format!("behind {base}"),
                 format!(
                     "The wip of {} is {} behind {base}, so no slice can be served. Next: run cake stand, which moves the wip onto {base}.",
@@ -1015,6 +1028,7 @@ impl Ui {
         match r.get("plan_slices") {
             Some(Value::Null) if prs > 0 => v.push(need(
                 3,
+                "Where is the plan?!".to_string(),
                 "plan not in the repository",
                 format!(
                     "{} has pull requests open but its plan is not in the repository. Next: commit the plan as cake/live/pr.toml on the wip.",
@@ -1023,6 +1037,7 @@ impl Ui {
             )),
             Some(p) if prs > 0 && p.as_u64() == Some(0) => v.push(need(
                 3,
+                "A plan with no slices!".to_string(),
                 "plan has no slices",
                 format!(
                     "{} has {} open, but the plan on its wip (cake/live/pr.toml) has no slices: the whole wip is in the fridge, so no open pull request is one of its slices. Next: when the fridge's paths are ready to serve, cut them into slices in the plan; until then cake serves nothing here.",
@@ -1177,7 +1192,7 @@ impl Ui {
         let b = match needs.get(page_no - 1) {
             None => day_html(None),
             Some(n) => format!(
-                "<section class=\"day\"><div class=\"feature told\">{}<div><p class=\"day-name\">{}</p><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
+                "<section class=\"day\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{}</h2><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
                 art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
                 esc(&n.name),
                 esc(&n.what),
@@ -1218,22 +1233,21 @@ impl Ui {
         Some(self.page("cake shop: bakers", "Bakers", Door::Bakers, &b))
     }
 
-    /// `/how`: how cake works in five steps plus the handoff to Changeling. No prices, carts or
-    /// sales anywhere: this is a window to look through, not a storefront to buy from.
-    fn how(&self) -> String {
-        let mut b = String::from("<ol>");
-        b += "<li>wip: one commit holds everything in flight, on a branch named wip/&lt;you&gt;.</li>";
-        b += "<li>plan: slices carve that one commit by intent, each named for what it changes.</li>";
-        b += "<li>ice: every hunk gets a home; a plan that leaves one out is not iced.</li>";
-        b += "<li>bake: each slice builds on its own, so a broken slice never ships with the rest.</li>";
-        b += "<li>serve: pull requests open on GitHub, one per slice.</li>";
-        let changeling = match self.targets.changeling.as_deref() {
-            Some(at) => format!("<a href=\"{}\">Changeling</a>", esc(at.trim_end_matches('/'))),
-            None => "Changeling".to_string(),
-        };
-        b += &format!("<li>review and land: follow a served slice into {changeling}. cake does not grow its own review screen.</li>");
-        b += "</ol>";
-        self.page("cake shop: how cake works", "How cake works", Door::How, &b)
+    /// `/how` and `/how?page=<n>`: how cake works, from `how.toml` and the cake makers
+    /// ([`mascots::how_html`]): the steps three a screen, each acted out by a drawn cake maker,
+    /// the handoff to Changeling after the last step, then who the cake makers are. No prices,
+    /// carts or sales anywhere: this is a window to look through, not a storefront to buy from.
+    fn how(&self, page_no: usize) -> Option<String> {
+        let mut b = mascots::how_html(page_no)?;
+        if page_no == mascots::how_step_screens() {
+            let changeling = match self.targets.changeling.as_deref() {
+                Some(at) => format!("<a href=\"{}\">Changeling</a>", esc(at.trim_end_matches('/'))),
+                None => "Changeling".to_string(),
+            };
+            b += &format!("<p class=\"how-then\">Then review and land: follow a served slice into {changeling}. cake does not grow its own review screen.</p>");
+        }
+        b += &rotary("/how", page_no, page_no < mascots::how_screens(), "of how cake works");
+        Some(self.page("cake shop: how cake works", "How cake works", Door::How, &b))
     }
 
     /// `/c/<owner>/<name>`: the screen of a cake that is not a configured target, so a

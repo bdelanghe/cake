@@ -192,7 +192,7 @@ Every verb but `unpin`, `signed-serve`, `passkeys` and `serve ui` takes `--json`
 | `status --github-repo o/r` | per slice: PR, state, draft, mergeable, checks (required or not), review decision | built |
 | `shop [--owner O] [--branch B] [--html FILE]` | every repo of the owner with the branch: ahead/behind its default branch, last commit, your open PRs, the slices in its committed plan, its other `wip/` branches | built |
 | `hook pre-tool-use [--log FILE]` | log-only, run by the Claude Code plugin in `plugin/`: one `PreToolUse` event on stdin; for a `Bash` call, one JSON line per git, gh or jj write verb (tool and verb words, never arguments) appended to `$XDG_STATE_HOME/cake/vcs-writes.jsonl`. Prints nothing, refuses nothing, exits 0 on any input (plugin/README.md) | built |
-| `where [--repo DIR] [--targets FILE]...` | read-only, for the checkout you are in: its top directory, repository and branch; whether a targets file serves it (from this directory, or the same repository from another clone); the plan (the serving cake's `plan.toml`, else `cake/live/pr.toml`, else `cake/slice/pr.toml`); the wip and whether it contains the plan's base; then the next command (run it from the top directory) and why. Targets: `--targets`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists. It writes, fetches and sends nothing | built |
+| `where [--repo DIR] [--targets FILE]...` | read-only, for the checkout you are in: its top directory, repository and branch; whether a targets file serves it (from this directory, or the same repository from another clone); the plan (the serving cake's `plan.toml`, else `cake/live/pr.toml`, else `cake/slice/pr.toml`); the wip and whether it contains the plan's base; the GitHub account a targets file declares for the repository, or that none is (see "The GitHub account"); then the next command (run it from the top directory) and why. Targets: `--targets`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists. It writes, fetches and sends nothing | built |
 | `land` | merge the ready run (landing.md) | built |
 | `passkeys [status]`, `passkeys grant [--days 1..90] [--all] [--add NAME]... [--drop NAME]...` | which passkeys may approve a landing, and the one Touch ID that grants them for up to 90 days: renews the last grant's passkeys unless told otherwise (landing.md) | in review |
 | `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--flatten] [--resolve REF] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
@@ -238,6 +238,22 @@ A **chain** is a run of slices each standing on the one before; a slice whose `b
 - `--update [--open pulls.json] [--stacks stacks.json] [--remote R]` serves onto what is already open: a slice whose branch has an open PR keeps it and gets a `PATCH` for each of base, title, body that differs (an app's footer on the body is kept); a missing one is created; the Stack is kept, extended with `add`, or unstacked and made again. Every difference is named (also an open PR on a slice's branch no slice serves). `--remote R` compares each slice's tree with `R/<branch>`.
 - PR state lives in the plan: `draft`, `assignees`, `reviewers`, `labels` per slice (absent = not managed). Serving makes GitHub match (REST for assignees, reviewers, labels; GraphQL `markPullRequestReadyForReview` / `convertPullRequestToDraft` for draft, the one thing REST cannot set).
 - `[fridge] never = [...]` is what no slice may serve; `plan --from-pr-records` writes `pr/**`, `.qual`, `**/.qual`, `CLAUDE.md~qualifier` (or `--never SEL`). (`.qual` files are records of the separate `qualifier` review tool; qualifier.md describes how a slice proves records. It says itself it is a convention no code enforces.)
+
+## The GitHub account
+
+Which GitHub account cake acts as for a repository is declared in a targets file, not taken from the caller's shell (`crates/cake/src/account.rs`):
+
+```toml
+[[bakehouse]]              # every repository of this owner
+owner = "acme"
+gh_user = "dana"
+
+[[wip]]                    # one repository; beats its owner's bakehouse
+repo = "acme/lamp"
+gh_user = "lamp-bot"
+```
+
+The targets files are every `--targets FILE`, else `$CAKE_TARGETS`, else `$XDG_STATE_HOME/cake-serve/ui/targets.toml` when it exists; the first file that declares an account for the repository wins. Repository, owner and account names are compared without regard to case, as GitHub compares them. A declaration that cannot be used is an error, never a fall back to the shell's account: an empty `gh_user` or one that is not a GitHub login, a `gh_user` on a `[[wip]]` whose `repo` is not `owner/name` or on a `[[bakehouse]]` whose `owner` is not a GitHub owner, or two different accounts in one file for the same repository (or owner). `cake where` names the declared account and what declared it, or says none is declared (gh's own login decides). Declaring an account reads no token.
 
 ## Reading GitHub (`cake fetch`, `cake status`)
 
@@ -310,7 +326,7 @@ The rebase **source** is the local wip when it contains the remote wip (unpushed
 - that commit is kept on a `backup/wip-*` branch (`stand --apply` makes one), so the push leaves it somewhere;
 - the branch is not a trunk: GitHub's default branch for `--github-repo` (read now; unread, nothing is sent), the remote's recorded default, and main, master and trunk.
 
-The push is `git push -q --force-with-lease=refs/heads/<wip>:<that commit> --no-recurse-submodules --no-follow-tags -- <remote> <local commit>:refs/heads/<wip>`, with full commit ids on both sides (`cake_core::trunk::wip_push_args`; `push_args` itself refuses a `wip/*` branch without a full commit id as its lease, and gives every cake push the two `--no-*` flags, so no submodule or tag goes with it whatever the config says). The lease holds the same rule at the moment git sends, so a push made after the check is refused by git, not overwritten. When the remote does not accept the push, cake prints what git said and nothing more: it does not guess why. Afterwards the remote is read back. Once git has accepted the push it was made, so the state is `pushed` whatever the read-back finds: when the read-back fails or finds another commit, the outcome carries a `warning:` line saying so (`readback_warning` in `--json`), never a refusal. Nothing is deleted.
+The push is `git -c core.fsmonitor=false push -q --force-with-lease=refs/heads/<wip>:<that commit> --no-recurse-submodules --no-follow-tags -- <remote> <local commit>:refs/heads/<wip>`, with full commit ids on both sides (`cake_core::trunk::wip_push_args`; `push_args` itself refuses a `wip/*` branch without a full commit id as its lease, and gives every cake push the two `--no-*` flags, so no submodule or tag goes with it whatever the config says). The lease holds the same rule at the moment git sends, so a push made after the check is refused by git, not overwritten. When the remote does not accept the push, cake prints what git said and nothing more: it does not guess why. Afterwards the remote is read back. Once git has accepted the push it was made, so the state is `pushed` whatever the read-back finds: when the read-back fails or finds another commit, the outcome carries a `warning:` line saying so (`readback_warning` in `--json`), never a refusal. Nothing is deleted.
 
 ### Standing every wip (`cake stand --all`)
 

@@ -85,3 +85,41 @@ fn the_pages_carry_the_generated_tokens_byte_for_byte() {
     let css = std::fs::read_to_string(out.join("ui.css")).unwrap();
     assert!(css.starts_with(&tokens), "ui.css does not start with design/tokens.css");
 }
+
+fn design_file(rel: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)).unwrap()
+}
+
+#[test]
+fn the_wide_breakpoint_in_ui_css_is_the_token() {
+    // CSS cannot read a custom property inside @media, so ui.css writes the wide breakpoint as a
+    // literal; this holds it to design/tokens.json's bp-wide (rendered as --bp-wide).
+    let tokens = design_file("../../design/tokens.css");
+    let at = tokens.find("--bp-wide:").expect("tokens.css has --bp-wide") + "--bp-wide:".len();
+    let px: u32 = tokens[at..].split("px").next().unwrap().parse().expect("--bp-wide is a px value");
+    let css = design_file("src/ui.css");
+    assert!(css.contains(&format!("@media (min-width:{px}px)")), "ui.css's wide rule is not at --bp-wide ({px}px)");
+    assert!(css.contains(&format!("@media (max-width:{}px)", px - 1)), "ui.css's narrow rule does not end just below --bp-wide");
+    for w in css.match_indices("-width:").map(|(i, _)| &css[i..]) {
+        if let Some(n) = w.strip_prefix("-width:").and_then(|r| r.split("px)").next()).and_then(|n| n.parse::<u32>().ok()) {
+            assert!(n == px || n == px - 1, "ui.css has a media width {n}px that is not --bp-wide");
+        }
+    }
+}
+
+#[test]
+fn every_custom_property_ui_css_reads_is_defined() {
+    // a typo in a token name (var(--tilt-xxxl)) silently falls back to nothing; every var() in
+    // ui.css must name a token in tokens.css, a property ui.css sets itself, or one the pages set
+    // inline per element (--i, --dx, --dy).
+    let tokens = design_file("../../design/tokens.css");
+    let css = design_file("src/ui.css");
+    let defined = |name: &str| {
+        let decl = format!("{name}:");
+        tokens.contains(&decl) || css.contains(&decl) || ["--i", "--dx", "--dy"].contains(&name)
+    };
+    for (i, _) in css.match_indices("var(--") {
+        let name: String = css[i + 4..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        assert!(defined(&name), "ui.css reads {name}, which nothing defines");
+    }
+}

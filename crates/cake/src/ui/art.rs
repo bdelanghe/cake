@@ -196,17 +196,6 @@ fn oddities(all: &[Tier]) -> String {
     s
 }
 
-const LOUD_A: [&str; 8] = ["THE COSMIC", "THE FERAL", "THE MOLTEN", "THE ILLEGAL", "THE HAUNTED", "THE UNHINGED", "THE SCREAMING", "THE GLORIOUS"];
-const LOUD_B: [&str; 8] = ["VELVET", "NEON", "THUNDER", "WOBBLY", "CRIMSON", "TURBO", "MIDNIGHT", "GLITTER"];
-const LOUD_C: [&str; 8] = ["WOBBLER", "AVALANCHE", "MONOLITH", "CALAMITY", "DELIGHT", "TOWER", "RIOT", "GATEAU"];
-
-/// A loud name for the cake of `name`: always the same one for the same cake, in capitals, with
-/// an exclamation mark. Only the cake of the day wears it.
-pub fn loud_name(name: &str) -> String {
-    let h = hash(name);
-    let pick = |shift: u32, list: &[&'static str; 8]| list[((h >> shift) % 8) as usize];
-    format!("{} {} {}!", pick(3, &LOUD_A), pick(19, &LOUD_B), pick(37, &LOUD_C))
-}
 
 const CX: f64 = 60.0;
 
@@ -678,33 +667,48 @@ pub fn arrow_svg(next: bool) -> String {
     )
 }
 
-/// The sprinkles scattered behind every page: one tile, repeated.
+/// A plain number from design/tokens.json's `number` group (the sprinkle parameters, the tempo).
+/// Read from the one token source at build time, so a drawing and the CSS cannot disagree.
+pub(crate) fn token_number(name: &str) -> f64 {
+    static TOKENS: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    let t = TOKENS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../../design/tokens.json")).expect("design/tokens.json parses")
+    });
+    t["number"][name]["$value"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("design/tokens.json has no number token {name}"))
+}
+
+/// The sprinkles scattered behind every page: one tile, repeated. Every parameter is a token
+/// (`sprinkle-tile`, `-count`, `-stroke`, `-length`): the sprinkles fall down the tile in even
+/// rows, each row's across and each sprinkle's turn stepped by the golden ratio so no two line
+/// up or point the same way, coloured in turn from the layer colours.
 pub fn sprinkles_svg() -> String {
+    let side = token_number("sprinkle-tile");
+    let count = token_number("sprinkle-count").max(0.0) as usize;
+    let stroke = token_number("sprinkle-stroke");
+    let len = token_number("sprinkle-length");
+    let margin = len + stroke;
+    let room = (side - 2.0 * margin).max(0.0);
     let mut tile = String::new();
-    for (k, (x, y, dx, dy)) in [
-        (14.0, 18.0, 4.0, 2.0),
-        (58.0, 9.0, -3.0, 3.0),
-        (102.0, 28.0, 2.0, 4.0),
-        (34.0, 62.0, 4.0, -2.0),
-        (84.0, 74.0, -4.0, -2.0),
-        (120.0, 104.0, 3.0, 3.0),
-        (20.0, 112.0, -2.0, 4.0),
-        (66.0, 122.0, 4.0, 1.0),
-    ]
-    .iter()
-    .enumerate()
-    {
+    for k in 0..count {
+        let across = (0.5 + k as f64 * 0.618_034).fract();
+        // rows evenly spaced down the whole tile, so the gap across a seam is the same as within it
+        let down = (side * (k as f64 + 0.5) / count as f64).max(margin).min(side - margin);
+        let turn = (0.3 + k as f64 * 0.381_966).fract() * 2.0 * PI;
         tile += &format!(
-            "<path d=\"M{} {} l{} {}\" stroke=\"{}\" stroke-width=\"3\" stroke-linecap=\"round\"/>",
-            n(*x),
-            n(*y),
-            n(*dx),
-            n(*dy),
-            SPRINKLE[k % 5]
+            "<path d=\"M{} {} l{} {}\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"round\"/>",
+            n(margin + across * room),
+            n(down),
+            n(len * turn.cos()),
+            n(len * turn.sin()),
+            SPRINKLE[k % SPRINKLE.len()],
+            n(stroke)
         );
     }
+    let side = n(side);
     format!(
-        "<svg class=\"sprinkles\" aria-hidden=\"true\" focusable=\"false\"><defs><pattern id=\"sprinkle-tile\" width=\"140\" height=\"140\" patternUnits=\"userSpaceOnUse\">{tile}</pattern></defs><rect width=\"100%\" height=\"100%\" fill=\"url(#sprinkle-tile)\"/></svg>"
+        "<svg class=\"sprinkles\" aria-hidden=\"true\" focusable=\"false\"><defs><pattern id=\"sprinkle-tile\" width=\"{side}\" height=\"{side}\" patternUnits=\"userSpaceOnUse\">{tile}</pattern></defs><rect width=\"100%\" height=\"100%\" fill=\"url(#sprinkle-tile)\"/></svg>"
     )
 }
 
@@ -851,5 +855,30 @@ mod tests {
         assert_eq!(epic.matches("class=\"sparkle\"").count(), 14, "{epic}");
         assert!(epic.contains("M50 100 L43 117"), "the stand: {epic}");
         assert!(epic.contains("M49 ") && !plain.contains("M49 "), "the crown: {epic}");
+    }
+
+    #[test]
+    fn the_sprinkles_are_drawn_from_the_sprinkle_tokens() {
+        let svg = sprinkles_svg();
+        let side = token_number("sprinkle-tile");
+        let count = token_number("sprinkle-count") as usize;
+        assert_eq!(svg.matches("<path ").count(), count, "{svg}");
+        assert!(svg.contains(&format!("width=\"{}\" height=\"{}\"", n(side), n(side))), "{svg}");
+        assert_eq!(
+            svg.matches(&format!("stroke-width=\"{}\"", n(token_number("sprinkle-stroke")))).count(),
+            count,
+            "{svg}"
+        );
+        assert!(!svg.contains("stroke=\"#") && !svg.contains("NaN"), "{svg}");
+        // the whole stroke, both ends and the round cap, lies inside the tile: none is cut at a seam
+        let cap = token_number("sprinkle-stroke") / 2.0;
+        let inside = |v: f64| (cap..=side - cap).contains(&v);
+        for path in svg.split("d=\"M").skip(1) {
+            let d = path.split('"').next().unwrap().replace('l', "");
+            let v: Vec<f64> = d.split(' ').map(|v| v.parse().unwrap()).collect();
+            let (x, y, dx, dy) = (v[0], v[1], v[2], v[3]);
+            assert!(inside(x) && inside(y) && inside(x + dx) && inside(y + dy), "{d}");
+        }
+        assert_eq!(svg, sprinkles_svg(), "the same every time");
     }
 }

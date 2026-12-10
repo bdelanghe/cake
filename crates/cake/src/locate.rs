@@ -40,6 +40,9 @@ pub struct Report {
     /// the targets files that were read
     pub targets: Vec<String>,
     pub served: Vec<Served>,
+    /// the GitHub account a targets file declares for the repository (account.rs); `None`: none
+    /// is declared, and gh's own login decides
+    pub github: Option<crate::account::Declared>,
     /// the plan file, absolute
     pub plan: Option<String>,
     /// the wip branch: the checkout's branch, unless that is the plan's trunk
@@ -161,6 +164,14 @@ pub fn report(repo: &Path, targets: &[PathBuf]) -> Result<Report> {
     }
     // the serving clone first, then the targets for the branch the checkout is on
     served.sort_by_key(|s| (!s.here, Some(&s.branch) != branch.as_ref()));
+    // the account: declared for the repository origin names, else for the one served from here
+    let github = match repository
+        .as_deref()
+        .or(served.first().map(|s| s.repo.as_str()))
+    {
+        Some(r) => crate::account::declared(r, targets)?,
+        None => None,
+    };
 
     // the plan: the serving cake's (for this branch, or for this very clone), else the one in the tree
     let mut candidates: Vec<PathBuf> = served
@@ -266,6 +277,7 @@ pub fn report(repo: &Path, targets: &[PathBuf]) -> Result<Report> {
         branch,
         targets: targets.iter().map(|f| f.display().to_string()).collect(),
         served,
+        github,
         plan: plan.map(|p| p.display().to_string()),
         wip,
         base,
@@ -308,6 +320,10 @@ impl Report {
                 v.repo, v.branch, v.dir, v.targets
             );
         }
+        s += &match &self.github {
+            Some(g) => format!("github account: {} (declared by {})\n", g.account, g.by),
+            None => "github account: not declared (gh's own login decides; declare gh_user in a targets file)\n".to_string(),
+        };
         s += &format!("plan: {}\n", self.plan.as_deref().unwrap_or("none"));
         s += &match (&self.wip, &self.base, self.on_base) {
             (None, _, _) => "wip: none\n".to_string(),
