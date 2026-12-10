@@ -101,6 +101,7 @@ svg[data-shoes="grape"]{--c-shoes:var(--accent-grape)}
 .cake-art.epic{width:auto;height:min(37svh,84vw);max-width:100%}
 .words{display:block}
 .day-loud{display:block;font:900 var(--text-xl)/1.05 var(--round);text-transform:uppercase;letter-spacing:.02em;color:var(--loud);text-shadow:var(--line) var(--line) 0 var(--ink);transform:rotate(calc(var(--tilt-m)*-1));margin-bottom:var(--gap)}
+.day-kind{display:block;font:700 var(--text-s)/1.2 var(--round);color:var(--muted)}
 .day-name{display:block;font:800 var(--text-xl)/1.1 var(--round)}
 .day-short{display:block;font-weight:700;text-decoration:underline;text-underline-offset:var(--line)}
 div.feature .day-short{text-decoration:none}
