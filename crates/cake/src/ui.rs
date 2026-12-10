@@ -320,7 +320,10 @@ const WINDOW: usize = 3;
 /// Which door on the sign a page stands behind.
 #[derive(Clone, Copy, PartialEq)]
 enum Door<'a> {
+    /// a screen behind this baker's door: a cake, a slice, a fridge, the pins
     Baker(&'a str),
+    /// this baker's window: the page the door itself leads to
+    Window(&'a str),
     Bakers,
     How,
     Nowhere,
@@ -815,12 +818,20 @@ impl Ui {
     /// of a configured target, drawn as a face under a chef's hat beside the name) up to
     /// [`BAKER_DOORS`], one door to all the bakers when there are more, and how cake works (a
     /// question mark, named in full for a screen reader). `here` marks the door the page stands
-    /// behind.
+    /// behind: `aria-current="page"` when the page is the one the door leads to, `"true"` when
+    /// it is a screen further in behind that door. The navigation is named for the shop, since
+    /// it holds how cake works as well as the bakers.
     fn doors(&self, here: Door) -> String {
         let bakers = self.shop_owners();
-        let mut s = String::from("<nav aria-label=\"Bakers\"><ul class=\"doors\" role=\"list\">");
+        let mut s = String::from("<nav aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">");
         for baker in bakers.iter().take(BAKER_DOORS) {
-            let at = if here == Door::Baker(baker.as_str()) { " aria-current=\"true\"" } else { "" };
+            let at = if here == Door::Window(baker.as_str()) {
+                " aria-current=\"page\""
+            } else if here == Door::Baker(baker.as_str()) {
+                " aria-current=\"true\""
+            } else {
+                ""
+            };
             // a name with a drawn sign shows the sign, and keeps its real text for a screen reader
             let name = match art::lettering_svg(baker) {
                 Some(sign) => format!("{sign}<span class=\"vh\">{}</span>", esc(baker)),
@@ -833,8 +844,14 @@ impl Ui {
             );
         }
         if bakers.len() > BAKER_DOORS {
-            let beyond = matches!(here, Door::Baker(b) if !bakers.iter().take(BAKER_DOORS).any(|x| x.as_str() == b));
-            let at = if here == Door::Bakers || beyond { " aria-current=\"true\"" } else { "" };
+            let beyond = matches!(here, Door::Baker(b) | Door::Window(b) if !bakers.iter().take(BAKER_DOORS).any(|x| x.as_str() == b));
+            let at = if here == Door::Bakers {
+                " aria-current=\"page\""
+            } else if beyond {
+                " aria-current=\"true\""
+            } else {
+                ""
+            };
             s += &format!("<li><a class=\"how\" href=\"/bakers\"{at}><span class=\"vh\">More bakers</span><span aria-hidden=\"true\">…</span></a></li>");
         }
         let at = if here == Door::How { " aria-current=\"page\"" } else { "" };
@@ -1198,7 +1215,7 @@ impl Ui {
         Some(self.dressed(
             &format!("cake shop: cakes by {owner}"),
             &format!("Cakes by {owner}"),
-            Door::Baker(&owner),
+            Door::Window(&owner),
             &b,
             Dress { quiet: true, party: true },
         ))
