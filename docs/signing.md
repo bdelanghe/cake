@@ -70,8 +70,8 @@ refs. If origin cannot be read there is a `#` line saying so and no order.
 
 ### Where the plan is read from
 Only the target's pinned wip commit: `plan` in the targets file is a path in the repository (`cake/live/pr.toml` when it is left out),
-read with `git show <wip>:<plan>` once per run, for both forms of order. An absolute path, a path with `..`, a wip that is not a full
-commit id, or a plan that is not in that commit gets no order and nothing is sent. A plan file on the host is never read.
+read with `git show <wip>:<plan>` once per run, for both forms of order. An absolute path, a path with `..`, a wip that is neither a full
+commit id nor a wip branch (below), or a plan that is not in that commit gets no order and nothing is sent. A plan file on the host is never read.
 
 A wip that sits on a box with no push credentials is fetched by the serving clone. The target names the box:
 `box = { url = "<git url or path>", branch = "wip/<name>" }`. When the clone does not have the pinned wip commit, before the plan is
@@ -91,6 +91,21 @@ write `refs/cake/box/<branch>`, `FETCH_HEAD` and the box's objects to the servin
 `--repo`, only that repository's targets are read, so only their boxes are fetched from. The box URL and branch are printed quoted
 (`{:?}`), and every `#` line has its control characters and line breaks turned into spaces, so nothing in a box URL can print a line
 that reads as an order.
+
+### A wip that is a branch
+A target's `wip` may name a branch instead of a commit: `wip = "wip/bdelanghe"` (only `wip/*`, and not with a box, whose wip is
+a pinned commit). The commit is then chosen when the order is listed, never after it is signed. `cake signed-orders` fetches
+origin's head of that branch into the serving clone (`refs/cake/wip/<branch>`, `FETCH_HEAD` and its objects; nothing else, with the
+box fetch's limits), reads the plan from that commit, bakes and hashes from it, and writes the commit into the order line before
+`plan`, in both forms:
+
+    cake serve <owner/repo> <slice> wip <commit> plan <sha256>
+    cake serve <owner/repo> all <N> slices wip <commit> plan <sha256>
+
+So the signed text names the commit that is baked, and the hash covers what bake makes from it. `cake signed-serve` reads no
+head: it carries an order out from the commit the order names (fetched from origin's branch only when the clone lacks it), so a
+wip pushed after the listing changes nothing that was signed. For such a target an order that names no commit is refused, and
+for a pinned target an order that names a commit other than the pin is refused; nothing is sent either way.
 
 ### The plan order's hash
 `<sha256>` is the sha256 of this text, every line ending in one newline (`\n`), fields separated by one space:

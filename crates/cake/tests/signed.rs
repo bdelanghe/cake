@@ -1661,3 +1661,138 @@ fn a_box_url_holding_an_order_line_yields_no_line_that_reads_as_an_order() {
         );
     }
 }
+
+/// The world's wip made clax-shaped: a root Cargo workspace like empathic/clax's (members with a
+/// comment among them), the root manifest and lock taken by pr/1 with one crate and the other crate
+/// by pr/2. So pr/1's tree names a member it does not have, and baking it derives the slice's own
+/// workspace (`cargo metadata --offline`, then `--locked`): a real bake, which needs cargo on PATH.
+fn clax_wip(w: &World) {
+    let p = &w.work;
+    std::fs::write(
+        p.join("Cargo.toml"),
+        "[workspace]\nmembers = [\n    \"crates/clax-bot\",\n    # the fleet's crate, served on its own\n    \"crates/clax-fleet\",\n]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for c in ["clax-bot", "clax-fleet"] {
+        std::fs::create_dir_all(p.join(format!("crates/{c}/src"))).unwrap();
+        std::fs::write(
+            p.join(format!("crates/{c}/Cargo.toml")),
+            format!("[package]\nname = \"{c}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        std::fs::write(p.join(format!("crates/{c}/src/lib.rs")), "").unwrap();
+    }
+    let o = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(p)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    std::fs::write(
+        p.join(PLAN),
+        "[meta]\nbase='main'\n\
+         [[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','Cargo.toml','Cargo.lock','crates/clax-bot/**']\n\
+         [[slice]]\nid='pr/2'\ntitle='two'\ntake=['b.txt','crates/clax-fleet/**']\n\
+         [fridge]\ntake=[]\nnever=['.qual','cake/live/**']\n",
+    )
+    .unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "wip: the clax workspace"]);
+}
+
+/// The targets file's `wip` set to `to` (a commit or a branch).
+fn target_wip(w: &World, to: &str) {
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    let old = target_field(w, "wip");
+    std::fs::write(&w.targets, t.replace(&format!("wip = '{old}'"), &format!("wip = '{to}'"))).unwrap();
+}
+
+/// The commit a listing says a slice is pushed as (`... pushed as <commit>: ...`).
+fn pushed_as(listing: &str, slice: &str) -> String {
+    let l = listing
+        .lines()
+        .find(|l| l.starts_with(&format!("# o/r {slice}: branch ")))
+        .unwrap_or_else(|| panic!("no push line for {slice}: {listing}"));
+    l.split("pushed as ").nth(1).unwrap().split(':').next().unwrap().to_string()
+}
+
+#[test]
+fn a_wip_branch_is_read_at_origins_head_and_the_signed_order_bakes_that_commit() {
+    let w = world();
+    clax_wip(&w);
+    let listed = git(&w.work, &["rev-parse", "wip"]);
+    git(&w.work, &["push", "-q", "origin", "wip:refs/heads/wip/bdelanghe"]);
+    target_wip(&w, "wip/bdelanghe");
+    // both forms name the commit origin's head was when they were listed, before `plan`
+    let o = orders(&w, &["--slice", "pr/1"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let listing = String::from_utf8(o.stdout).unwrap();
+    let line = listing.lines().last().unwrap().to_string();
+    assert!(
+        line.starts_with(&format!("cake serve o/r pr/1 wip {listed} plan ")),
+        "{listing}"
+    );
+    let plan = plan_order_listing(&w);
+    assert!(
+        plan.lines()
+            .last()
+            .unwrap()
+            .starts_with(&format!("cake serve o/r all 2 slices wip {listed} plan ")),
+        "{plan}"
+    );
+    assert!(plan.contains(&format!("from wip {listed} (origin's head of wip/bdelanghe")), "{plan}");
+    // the head is kept under refs/cake/wip, never as a branch of the clone
+    assert_eq!(git(&w.work, &["rev-parse", "refs/cake/wip/wip/bdelanghe"]), listed);
+    let commit = pushed_as(&listing, "pr/1");
+    // the wip moves on origin after the listing: the signed order still bakes what it names
+    git(&w.work, &["checkout", "-qb", "later"]);
+    std::fs::write(w.work.join("a.txt"), "a\nA\nlater\n").unwrap();
+    git(&w.work, &["commit", "-qam", "wip: later"]);
+    git(&w.work, &["push", "-q", "origin", "later:refs/heads/wip/bdelanghe"]);
+    git(&w.work, &["checkout", "-q", "wip"]);
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(
+        calls.contains("chitin say --as cake-serve bobby pr/1: served https://github.com/o/r/pull/7"),
+        "{calls}"
+    );
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/cake/pr/1"]), commit, "{calls}");
+    // the clax slice's own workspace: the member it lacks is gone, its lock still loads
+    let toml = git(&w.origin, &["show", &format!("{commit}:Cargo.toml")]);
+    assert!(toml.contains("crates/clax-bot") && !toml.contains("\"crates/clax-fleet\""), "{toml}");
+    assert!(git(&w.origin, &["show", &format!("{commit}:Cargo.lock")]).contains("name = \"clax-bot\""));
+}
+
+#[test]
+fn an_order_without_the_wip_commit_of_a_wip_branch_or_naming_another_than_the_pin_sends_nothing() {
+    let w = world();
+    let pinned = target_field(&w, "wip");
+    let sha = plan_sha(&w);
+    let other = "c".repeat(40);
+    // a pinned target: an order naming another commit than the pin
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r pr/1 wip {other} plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains(&format!("names wip {other}, and o/r is pinned to {pinned}")), "{calls}");
+    // a branch target: an order naming no commit
+    git(&w.work, &["push", "-q", "origin", "wip:refs/heads/wip/bdelanghe"]);
+    target_wip(&w, "wip/bdelanghe");
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m2", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("is the branch wip/bdelanghe, so its order names the commit"), "{calls}");
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert!(git(&w.origin, &["for-each-ref", "refs/heads/cake"]).is_empty());
+    // signed-serve reads no head: nothing was fetched into the clone for it
+    assert!(git(&w.work, &["for-each-ref", "refs/cake/wip"]).is_empty());
+}
