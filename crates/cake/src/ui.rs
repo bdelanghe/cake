@@ -944,7 +944,7 @@ impl Ui {
         let w = self.targets.wips.iter().find(|w| {
             w.repo == repo && (w.stand || w.stand_record.is_some()) && branch.is_none_or(|b| w.branch == b)
         })?;
-        let rec: Value = serde_json::from_str(&std::fs::read_to_string(crate::standing::record_path(w)).ok()?).ok()?;
+        let rec = crate::standing::read_record(w)?;
         rec["at"].as_u64().filter(|&t| t > 0)?;
         Some(rec)
     }
@@ -957,7 +957,8 @@ impl Ui {
     /// Rule 2 comes from the wip's last stand (`stood`) only when that record is newer than the
     /// snapshot (`observed`, read as the end of its day when it names only a day): then a stand cake
     /// tried and could not finish raises it, with the reason, and a stood wip raises nothing.
-    /// Otherwise (no record, an unreadable one, an older one, or a snapshot with no time) the
+    /// Otherwise (no record, an unreadable one, an older one, one whose stand was only skipped
+    /// because another run held the clone or the fetch failed, or a snapshot with no time) the
     /// snapshot's own rule holds: the item is raised only when the snapshot counts commits behind.
     fn row_needs(
         c: &Cake,
@@ -995,8 +996,11 @@ impl Ui {
         }
         let behind = r["behind_by"].as_u64().unwrap_or(0);
         let snapshot_at = observed.and_then(instant);
+        // a stand skipped because another run held the clone or the fetch failed says nothing
+        // about the wip: the snapshot's own rule holds
         let fresh = stood.filter(|rec| {
             snapshot_at.is_some_and(|s| rec["at"].as_u64().is_some_and(|at| at > s))
+                && rec["transient"].as_str().is_none_or(str::is_empty)
         });
         if let Some(rec) = fresh {
             use crate::standing as st;
