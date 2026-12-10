@@ -849,7 +849,11 @@ fn effects(repo: &str, requests: &Value) -> Result<Vec<String>> {
             Ok(names.join(", "))
         };
         let rest = path.strip_prefix(&at).unwrap_or(path);
-        // `pulls/7`, `issues/{pr:pr/1}/labels`: a slice id may hold a `/`
+        // cake/slice judges the baked commit; it is not in the plan's hash, so not in its lines
+        if method == "POST" && rest.starts_with("statuses/") {
+            continue;
+        }
+        // `pulls/7`,`issues/{pr:pr/1}/labels`: a slice id may hold a `/`
         let of = |prefix: &str, suffix: &str| -> Option<String> {
             let n = rest.strip_prefix(prefix)?.strip_suffix(suffix)?;
             match n.parse::<u64>() {
@@ -917,6 +921,7 @@ fn effects(repo: &str, requests: &Value) -> Result<Vec<String>> {
                     ("PUT", _, _, Some(pr)) => {
                         format!("{pr}: labels become exactly: {}", names("labels")?)
                     }
+                    ("POST", _, _, Some(pr)) => format!("{pr}: adds labels: {}", names("labels")?),
                     ("DELETE", _, _, Some(pr)) => format!("{pr}: removes every label"),
                     _ => return Err(unknown()),
                 }

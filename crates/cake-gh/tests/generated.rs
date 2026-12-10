@@ -104,6 +104,7 @@ fn every_request_body_cake_builds_is_a_generated_request_type() {
                 serde_json::from_value::<g::PullsRemoveRequestedReviewersBody>(b).map(drop)
             }
             ("PUT", "labels") => serde_json::from_value::<g::IssuesSetLabelsBody>(b).map(drop),
+            ("POST", "labels") => serde_json::from_value::<g::IssuesAddLabelsBody>(b).map(drop),
             ("POST", "graphql") => Ok(()),
             other => panic!("no generated type for {other:?}"),
         };

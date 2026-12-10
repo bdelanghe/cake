@@ -3007,6 +3007,19 @@ fn main() -> Result<()> {
                     differences.into_iter().filter(|d| mine(&d.slice)).collect(),
                 )
             };
+            // the plan's identity: sha256 of the exact requests (as the dry run prints them in
+            // --json). --expect-plan <sha> refuses, before anything is read or sent, unless the
+            // requests about to be served are byte-for-byte the ones that were approved. The
+            // cake/slice statuses below are not in it: they judge the baked commit, which an
+            // approved order bakes after its hash was taken.
+            let plan_sha256 = cake_core::pins::sha256(&serde_json::to_string(&requests)?);
+            valued(&args, "--expect-plan")?;
+            let expect = arg(&args, "--expect-plan", "");
+            if !expect.is_empty() && expect != plan_sha256 {
+                bail!(
+                    "the plan changed since it was approved: expected {expect}, it is now {plan_sha256}; nothing was sent"
+                );
+            }
             // cake/slice: a commit status on each served slice's baked branch head. It passes only
             // when every commit since the PR's base names this slice (`Cake-Slice`) and is signed.
             let mut requests = requests;
@@ -3024,17 +3037,6 @@ fn main() -> Result<()> {
                     .unwrap_or_else(|e| Some(format!("could not read the commits: {e}")));
                 requests.push(cake_gh::slice_status(&gh_repo, &w.slice, &sha, why.as_deref()));
                 status_at.push((w.head.clone(), sha));
-            }
-            // the plan's identity: sha256 of the exact requests (as the dry run prints them in
-            // --json). --expect-plan <sha> refuses, before anything is read or sent, unless the
-            // requests about to be served are byte-for-byte the ones that were approved.
-            let plan_sha256 = cake_core::pins::sha256(&serde_json::to_string(&requests)?);
-            valued(&args, "--expect-plan")?;
-            let expect = arg(&args, "--expect-plan", "");
-            if !expect.is_empty() && expect != plan_sha256 {
-                bail!(
-                    "the plan changed since it was approved: expected {expect}, it is now {plan_sha256}; nothing was sent"
-                );
             }
             let served_heads: Vec<String> = heads_of(&cut)
                 .into_iter()
