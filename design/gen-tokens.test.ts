@@ -1,13 +1,15 @@
 // design/gen-tokens.test.ts: the drift gate for design/tokens.css: a test fails when tokens.css is
 // not what the generator produces from tokens.json. Run with `bun test design/gen-tokens.test.ts`.
 //
-// It also holds every text colour pair to WCAG AA (TEXT_PAIRS in tokens-lib.ts). It runs under bun, not
-// `cargo test`: the first step of the `test` merge gate in .github/workflows/check.yml sets up bun and
-// runs it, and `just tokens-check` runs the same.
+// It also holds every text colour pair to WCAG AA (TEXT_PAIRS in tokens-lib.ts), keeps cake parts
+// away from state colours, and keeps raw colours inside tokens.json. It runs under bun, not
+// `cargo test`: the `design` job in .github/workflows/check.yml sets up bun and runs it, and
+// `just tokens-check` runs the same.
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { TOKENS_CSS, flatten, loadTokens, render } from "./gen-tokens.ts";
-import { TEXT_PAIRS, chipBackgrounds, colorIn, contrastRatio, tokenControls } from "./tokens-lib.ts";
+import { TEXT_PAIRS, chipBackgrounds, colorIn, contrastRatio, tokenControls, tokenEntries } from "./tokens-lib.ts";
 
 test("tokens.css on disk is exactly what tokens.json renders", () => {
   const disk = readFileSync(TOKENS_CSS, "utf8");
@@ -120,6 +122,112 @@ test("no control can break WCAG AA: every colour it offers carries on-layer text
     }
   }
   expect(fails).toEqual([]);
+});
+
+// The drawn cakes and the shop front (color.cake, color.shop): carried from #180 onto this layout.
+
+const fixedColours = (t: ReturnType<typeof loadTokens>, group: "cake" | "shop" | "layer") =>
+  tokenEntries(t.color[group]).map(([name, tok]) => ({ name, hex: tok.$value }));
+/** The colours that mean a state of a slice: color.layer, less the ink drawn on them and the mark's own sponge and cream. */
+const states = (t: ReturnType<typeof loadTokens>) => fixedColours(t, "layer").filter((c) => !["on-layer", "sponge", "cream"].includes(c.name));
+
+test("every cake part and shop colour carries its on-layer outline and face at AA, and a page line shows on the page, both themes", () => {
+  const t = loadTokens();
+  const fails: string[] = [];
+  for (const theme of ["light", "dark"] as const) {
+    for (const c of [...fixedColours(t, "cake"), ...fixedColours(t, "shop")]) {
+      const r = contrastRatio(colorIn(t, theme, "on-layer"), c.hex);
+      if (r < AA) fails.push(`${theme} on-layer on ${c.name}: ${r.toFixed(2)}`);
+    }
+    const r = contrastRatio(colorIn(t, theme, "page-line"), colorIn(t, theme, "page"));
+    if (r < AA) fails.push(`${theme} page-line on page: ${r.toFixed(2)}`);
+  }
+  expect(fails).toEqual([]);
+});
+
+// art.rs rims the candles and the plates in cream, and their ink is dark on both pages.
+test("a cream rim shows on the dark page", () => {
+  const t = loadTokens();
+  expect(contrastRatio(colorIn(t, "dark", "cream"), colorIn(t, "dark", "page"))).toBeGreaterThanOrEqual(AA);
+});
+
+/** How far apart two colours look: straight-line distance in OKLab. */
+function distance(a: string, b: string): number {
+  const lab = (hex: string) => {
+    const [r, g, bl] = [1, 3, 5].map((i) => {
+      const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * bl);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * bl);
+    const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * bl);
+    return [
+      0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+      1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+      0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+    ];
+  };
+  const [p, q] = [lab(a), lab(b)];
+  return Math.hypot(...p.map((v, i) => v - q[i]));
+}
+
+// The sign's lettering keeps the colours it was drawn with, which are two states' colours.
+const SIGN = ["sign-board", "sign-icing"];
+
+test("no part of a cake is a state's colour, and a sponge, the biggest part, is well away from one", () => {
+  const t = loadTokens();
+  const fails: string[] = [];
+  for (const x of fixedColours(t, "cake").filter((c) => !SIGN.includes(c.name))) {
+    const least = x.name.startsWith("sponge-") ? 0.08 : 0.03;
+    for (const s of states(t)) {
+      const d = distance(x.hex, s.hex);
+      if (d < least) fails.push(`${x.name} and ${s.name}: ${d.toFixed(3)}`);
+    }
+  }
+  expect(fails).toEqual([]);
+});
+
+test("a filling shows between sponges, and a sprinkle shows on every frosting", () => {
+  const cake = fixedColours(loadTokens(), "cake");
+  const part = (prefix: string) => cake.filter((c) => c.name.startsWith(prefix));
+  const fails: string[] = [];
+  for (const f of part("filling-").filter((c) => c.name !== "filling-cream")) {
+    for (const s of part("sponge-")) if (distance(f.hex, s.hex) <= 0.1) fails.push(`${f.name}, ${s.name}`);
+  }
+  for (const s of part("sprinkle-")) {
+    for (const f of part("frosting-")) if (distance(s.hex, f.hex) <= 0.1) fails.push(`${s.name}, ${f.name}`);
+  }
+  expect(fails).toEqual([]);
+});
+
+const repo = join(dirname(TOKENS_CSS), "..");
+const source = (path: string) => readFileSync(join(repo, path), "utf8");
+const UI = ["ui.css", "ui.rs", "ui/art.rs", "parts.rs", "mascots.rs"].map((f) => `crates/cake/src/${f}`);
+const STORYBOOK = [...new Bun.Glob("design/storybook/{stories,.storybook}/**/*.{js,ts,css,html}").scanSync({ cwd: repo, dot: true })];
+const RAW = /#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b(?=["';\s])|\b(?:rgb|hsl|oklch|oklab)a?\(/g;
+
+// check-literals.sh holds ui.css and art.rs; this also holds the other page sources, the mascots and Storybook.
+test("no raw colour outside tokens.json", () => {
+  expect(STORYBOOK.length).toBeGreaterThan(0);
+  for (const path of [...UI, ...STORYBOOK]) expect(source(path).match(RAW) ?? [], path).toEqual([]);
+});
+
+test("every colour the pages and drawings name is a token", () => {
+  const known = new Set(flatten(loadTokens()).map((x) => x.cssVar));
+  // Set by a rule or a style attribute, which may be in another of these files than its use.
+  const local = new Set(UI.flatMap((p) => [...source(p).matchAll(/--([\w-]+):/g)].map((m) => m[1])));
+  const fails: string[] = [];
+  for (const path of UI) {
+    for (const [, name] of source(path).matchAll(/var\(--([\w-]+)(?=[,)])/g)) {
+      if (!known.has(name) && !local.has(name)) fails.push(`${path}: --${name}`);
+    }
+  }
+  expect(fails).toEqual([]);
+});
+
+test("a drawing names cake parts, never a state", () => {
+  const drawn = source("crates/cake/src/ui/art.rs").split("mod tests")[0];
+  for (const { name } of states(loadTokens())) expect(drawn.includes(`var(--${name})`), name).toBe(false);
 });
 
 test("tap targets and text never shrink past what people need", () => {
