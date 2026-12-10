@@ -47,6 +47,8 @@ fn writes_ui_css_and_parts_json_plus_every_part_file() {
         "plain-error",
         "status-mark",
         "mark",
+        "cake-maker",
+        "how",
     ] {
         assert!(names.contains(want), "no part named {want:?} in parts.json: {names:?}");
     }
@@ -159,6 +161,40 @@ fn assert_test_is_there(file: &str, test: &str) {
         text.contains(&format!("test(\"{test}\""))
     };
     assert!(written, "{file} has no test {test:?}");
+}
+
+#[test]
+fn every_cake_maker_has_a_part_and_how_has_both_kinds_of_screen() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("parts");
+    run(&out);
+    let index = index(&out);
+    let states = |name: &str| -> Vec<String> {
+        index
+            .iter()
+            .filter(|p| p["name"] == name)
+            .map(|p| p["state"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // every [[member]] key in mascots.toml is a cake-maker state, in the cast's order
+    let cast = design_file("src/mascots.toml");
+    let keys: Vec<String> = cast
+        .lines()
+        .filter_map(|l| l.strip_prefix("key = \""))
+        .map(|k| k.trim_end_matches('"').to_string())
+        .collect();
+    assert!(keys.len() >= 10, "read too few members from mascots.toml: {keys:?}");
+    assert_eq!(states("cake-maker"), keys, "one cake-maker part per member");
+    for k in &keys {
+        let html = std::fs::read_to_string(out.join(format!("cake-maker.{k}.html"))).unwrap();
+        assert!(html.contains(&format!("data-baker=\"{k}\"")), "cake-maker.{k}: not its figure: {html}");
+        assert!(html.contains("<svg"), "cake-maker.{k}: no drawing: {html}");
+    }
+    assert_eq!(states("how"), ["steps", "credits"]);
+    let steps = std::fs::read_to_string(out.join("how.steps.html")).unwrap();
+    assert!(steps.starts_with("<ol class=\"how-steps\" start=\"1\">"), "{steps}");
+    let credits = std::fs::read_to_string(out.join("how.credits.html")).unwrap();
+    assert!(credits.contains("<ul class=\"credits\">"), "{credits}");
 }
 
 #[test]
