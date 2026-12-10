@@ -76,6 +76,49 @@ test("every colour pair cake draws text in passes WCAG AA, light and dark", () =
   expect(fails).toEqual([]);
 });
 
+// WCAG 1.4.11: 3 to 1 for the parts of a drawing that carry its shape. A drawing's outline is
+// on-layer in both themes, and the halo ring is always drawn right against it, so the outline must
+// hold 3 to 1 against the halo; then it stands out from a surface either by itself or through the
+// ring (the halo against the surface). The surfaces are the page, the card, and the ink of the
+// current baker's door, which a baker face sits on.
+const NON_TEXT = 3;
+
+test("every drawing's outline stands out from the page and the card, light and dark", () => {
+  const t = loadTokens();
+  const fails: string[] = [];
+  for (const theme of ["light", "dark"] as const) {
+    const ink = colorIn(t, theme, "on-layer");
+    const halo = colorIn(t, theme, "halo");
+    const ring = contrastRatio(ink, halo);
+    if (ring < NON_TEXT) fails.push(`${theme} outline on its own halo: ${ring.toFixed(2)}`);
+    for (const surface of ["page", "icing", "ink"]) {
+      const bg = colorIn(t, theme, surface);
+      const alone = contrastRatio(ink, bg);
+      const through = contrastRatio(halo, bg);
+      if (Math.max(alone, through) < NON_TEXT)
+        fails.push(`${theme} outline on ${surface}: ${alone.toFixed(2)} alone, halo ${through.toFixed(2)} against it`);
+    }
+  }
+  expect(fails).toEqual([]);
+});
+
+test("ui.css puts the halo on a baker's face and a cake maker, and on nothing that has its own rim", () => {
+  const css = readFileSync(new URL("../crates/cake/src/ui.css", import.meta.url), "utf8");
+  const rule = css.split("\n").find((l) => l.includes("drop-shadow(var(--halo-w) 0 0 var(--halo))")) ?? "";
+  // a ring with no blur: a blur fades the glow into the card, so its edge would not hold 3:1.
+  // Every shadow of the rule is `x y 0 colour`: its third length is a plain 0
+  const shadows = [...rule.matchAll(/drop-shadow\(([^()]*(?:\([^()]*\))?[^()]*?) var\(--halo\)\)/g)].map((m) => m[1].trim().split(/\s+(?![^(]*\))/));
+  expect(shadows.length).toBe(4);
+  for (const s of shadows) expect(s[2]).toBe("0");
+  const selector = rule.slice(0, rule.indexOf("{"));
+  expect(selector.split(",").sort()).toEqual([".baker-art", ".cake-maker-art"]);
+});
+
+test("the halo is the page colour in light mode, so it does not show on the page", () => {
+  const t = loadTokens();
+  expect(colorIn(t, "light", "halo")).toBe(colorIn(t, "light", "page"));
+});
+
 test("every token ui.css sets text colour from is in the checked pairs", () => {
   const css = readFileSync(new URL("../crates/cake/src/ui.css", import.meta.url), "utf8");
   const used = new Set([...css.matchAll(/(?<![-\w])color:var\(--([\w-]+)\)/g)].map((m) => m[1]));

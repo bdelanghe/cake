@@ -3,14 +3,14 @@
 
 ## Tokens
 
-161 tokens, 98 of them colours. The least contrast of any text pair, in either theme, is 4.65.
+163 tokens, 99 of them colours. The least contrast of any text pair, in either theme, is 4.65.
 
-- themed (8): A light and a dark value each. `--ink`, `--icing`, `--page`, `--muted`, `--bad`, `--ok`, `--loud`, `--page-line`
+- themed (9): A light and a dark value each. `--ink`, `--icing`, `--page`, `--muted`, `--bad`, `--ok`, `--loud`, `--page-line`, `--halo`
 - layer (10): One colour per state of a slice, taken from the cake mark's own layers. `--wip`, `--bake`, `--pin`, `--iced`, `--fridge`, `--serve`, `--bad-chip`, `--on-layer`, `--sponge`, `--cream`
 - mascot (34): The cake makers' own palette (crates/cake/src/mascots.rs): sweet names for the fills and strokes of the sixteen drawings. `--m-ice`, `--m-frost`, `--m-cloud`, `--m-sky`, `--m-blueberry`, `--m-blueberry-deep`, `--m-teal`, `--m-seafoam`, `--m-mint`, `--m-pistachio`, `--m-leaf`, `--m-stem`, `--m-lemon`, `--m-butter`, `--m-apricot`, `--m-caramel`, `--m-tangerine`, `--m-vanilla`, `--m-milk`, `--m-biscuit`, `--m-toast`, `--m-lavender`, `--m-lilac`, `--m-violet`, `--m-grape`, `--m-steam`, `--m-blush`, `--m-candy`, `--m-rose`, `--m-petal`, `--m-cheek`, `--m-nose`, `--m-bubblegum`, `--m-sparkle`
 - cake (44): The parts of a drawn cake, PART-FLAVOUR (crates/cake/src/ui/art.rs, through the svg[data-…] rules in ui.css). `--sponge-lemon`, `--sponge-honey`, `--sponge-berry`, `--sponge-grape`, `--sponge-sky`, `--sponge-mint`, `--filling-berry`, `--filling-cream`, `--filling-cherry`, `--filling-grape`, `--frosting-cream`, `--frosting-berry`, `--frosting-lemon`, `--frosting-sky`, `--frosting-grape`, `--drip-cream`, `--drip-berry`, `--drip-lemon`, `--drip-sky`, `--drip-grape`, `--sprinkle-berry`, `--sprinkle-mint`, `--sprinkle-sky`, `--sprinkle-gold`, `--sprinkle-grape`, `--glove-cream`, `--glove-cherry`, `--glove-lemon`, `--glove-sky`, `--plate`, `--doily`, `--cheek`, `--cheek-red`, `--tongue`, `--crown`, `--accent-cherry`, `--accent-leaf`, `--accent-golden`, `--accent-honey`, `--accent-berry`, `--accent-sky`, `--accent-grape`, `--sign-board`, `--sign-icing`
 - shop (2): The shop front around the cakes. `--door`, `--awning`
-- dimension (16): `--r`, `--b`, `--pill`, `--tap`, `--gap`, `--text-s`, `--text-m`, `--text-l`, `--text-xl`, `--line`, `--plank`, `--stripe`, `--face`, `--arrow`, `--cake`, `--bp-wide`
+- dimension (17): `--r`, `--b`, `--pill`, `--tap`, `--gap`, `--text-s`, `--text-m`, `--text-l`, `--text-xl`, `--line`, `--halo-w`, `--plank`, `--stripe`, `--face`, `--arrow`, `--cake`, `--bp-wide`
 - duration (23): `--dur-hover`, `--dur-beat`, `--dur-squash`, `--dur-fork`, `--dur-wiggle`, `--dur-land`, `--dur-pop`, `--dur-boing`, `--dur-pull`, `--dur-twinkle`, `--dur-fall`, `--dur-bob`, `--dur-blink`, `--dur-wave`, `--dur-wave-topper`, `--dur-stagger-confetti`, `--dur-stagger-burst`, `--at-pop`, `--at-pull`, `--at-twinkle`, `--at-land`, `--at-squash`, `--at-fork`
 - cubicBezier (4): `--ease-swing`, `--ease-bounce`, `--ease-spring`, `--ease-pop`
 - angle (10): `--tilt-xs`, `--tilt-s`, `--tilt-m`, `--tilt-l`, `--tilt-xl`, `--tilt-wave`, `--tilt-xxl`, `--tilt-fork`, `--burst-spread`, `--confetti-spin`

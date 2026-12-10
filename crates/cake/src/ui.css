@@ -94,6 +94,12 @@ svg[data-shoes="cherry"]{--c-shoes:var(--accent-cherry)}svg[data-shoes="leaf"]{-
 svg[data-shoes="golden"]{--c-shoes:var(--accent-golden)}svg[data-shoes="honey"]{--c-shoes:var(--accent-honey)}
 svg[data-shoes="berry"]{--c-shoes:var(--accent-berry)}svg[data-shoes="sky"]{--c-shoes:var(--accent-sky)}
 svg[data-shoes="grape"]{--c-shoes:var(--accent-grape)}
+/* a baker's face and a cake maker are outlined in on-layer, which nearly vanishes on the dark card: a
+   ring the colour of --halo sits around each, four sharp copies pushed out by --halo-w (no blur, which
+   would fade into the card); it is the page colour in light mode, so it does not show on the page.
+   Cakes and slices need none: their fills hold against on-layer and their thin shapes carry a cream
+   rim of their own (ui/art.rs), so a drawing has one way of showing its edge, not two */
+.baker-art,.cake-maker-art{--halo-o:calc(var(--halo-w)*-1);filter:drop-shadow(var(--halo-w) 0 0 var(--halo)) drop-shadow(var(--halo-o) 0 0 var(--halo)) drop-shadow(0 var(--halo-w) 0 var(--halo)) drop-shadow(0 var(--halo-o) 0 var(--halo))}
 /* the window: the cake of the day takes all the room the shelf and the rotary leave */
 .window{flex:1;min-height:0;display:grid;gap:var(--gap);grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto auto}
 .day{min-height:0;display:flex;flex-direction:column}
