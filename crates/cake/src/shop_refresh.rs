@@ -25,16 +25,26 @@ pub fn ask(dir: &Path, owner: &str) -> std::io::Result<()> {
     std::fs::write(marker(dir, owner), b"")
 }
 
+/// The owner a shop snapshot's file name is for: `shop-<owner>.json`, where the owner is a GitHub
+/// login (letters, digits, hyphens, and the underscore of an enterprise managed user). Anything
+/// else in the folder (the targets file, a `shop-o.json.want` marker, a half-written
+/// `shop-o.json.tmp123`) is not a snapshot.
+pub fn snapshot_owner(file: &str) -> Option<String> {
+    let owner = file.strip_prefix("shop-")?.strip_suffix(".json")?;
+    let login = !owner.is_empty() && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    login.then(|| owner.to_string())
+}
+
 /// Asks for every owner that already has a snapshot in `dir`. Errors are dropped: a marker that
 /// could not be left only means the loop's own interval refreshes it.
 pub fn ask_all(dir: &Path) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name();
-        let Some(owner) = name.to_str().and_then(|n| n.strip_prefix("shop-")).and_then(|n| n.strip_suffix(".json")) else {
+        let Some(owner) = name.to_str().and_then(snapshot_owner) else {
             continue;
         };
-        let _ = ask(dir, owner);
+        let _ = ask(dir, &owner);
     }
 }
 
