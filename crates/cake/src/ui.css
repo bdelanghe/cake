@@ -36,7 +36,7 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
    stay reachable), and the page never scrolls sideways for it */
 html,body{overflow-x:clip}
 .sign .name{position:relative;z-index:3;pointer-events:none;line-height:0;margin:calc(var(--face)*.3) 0 calc(var(--gap)/2) 0}
-.sign .wordmark{height:calc(var(--face)*3.2);width:auto;rotate:calc(var(--tilt-l)*-1);scale:1.12;transform-origin:left center;filter:drop-shadow(var(--drop))}
+.sign .wordmark{height:calc(var(--face)*3.2);width:auto;rotate:calc(var(--tilt-l)*-1);scale:1.12;transform-origin:left center}
 .ink-dark{display:none}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .ink-light{display:none}:root:not([data-theme="light"]) .ink-dark{display:inline}}
 :root[data-theme="dark"] .ink-light{display:none}:root[data-theme="dark"] .ink-dark{display:inline}
