@@ -8,6 +8,12 @@
 //! `Connection: close`. Anything that takes an API base URL can use the loopback TCP listener
 //! instead, and names itself with `X-Cake-Caller`.
 //!
+//! Who may call: the socket is this user's alone (a 0600 file in a 0700 directory, and the
+//! kernel's peer uid must be this user's). A TCP caller must send the hub's key, a random value
+//! written 0600 beside the socket at each start, in `X-Cake-Hub-Key`, with a Host that names this
+//! machine; a request a browser sent (`Origin`, `Sec-Fetch-Site`) is refused on either listener.
+//! The key is never forwarded.
+//!
 //! The handling is a Tower stack, `caller → Who → Spend → Forward → upstream`, over
 //! `http::Request` and `http::Response` with an [`http_body_util`] boxed body, and no cake type
 //! in the layer signatures, so the same layers can mount in another Tower proxy.
@@ -16,10 +22,12 @@ mod forward;
 mod spend;
 mod who;
 
+use std::convert::Infallible;
 use std::ffi::OsString;
 use std::future::Future;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,26 +36,32 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use bytes::Bytes;
-use http::header::{CONTENT_TYPE, HeaderValue};
+use http::header::{CONTENT_TYPE, HeaderValue, USER_AGENT};
 use http::{Request, Response, StatusCode};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::net::{TcpListener, UnixListener};
 use tower_layer::Layer;
 use tower_service::Service;
 
-pub use forward::{Forward, strip_hop_by_hop};
+pub use forward::{Forward, UPLOADS, is_local, strip_hop_by_hop};
 pub use spend::{Book, Entry, Rate, SPEND_PATH, Spend, SpendLayer, graphql_operation, named_operation, rate, totals};
-pub use who::{CALLER_HEADER, Caller, Peer, Who, WhoLayer, process_name};
+pub use who::{CALLER_HEADER, Caller, KEY_HEADER, Peer, Who, WhoLayer, admit, process_name};
 
 /// Where the hub forwards to unless told otherwise.
 pub const GITHUB: &str = "https://api.github.com";
 
+/// How long the upstream may take to send an answer's head before the hub answers 504.
+pub const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a caller may take to send a request's head before the hub hangs up.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Any error a body or a layer may carry.
-pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// The one body type through the stack, both ways: streamed, never buffered (Spend reads a small
 /// GraphQL request whole, and hands the same bytes on).
@@ -67,6 +81,18 @@ pub fn plain(status: StatusCode, text: impl Into<String>) -> Response<Body> {
     *r.status_mut() = status;
     r.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    r
+}
+
+/// Marks an answer the hub made itself (a refusal, a 502, a 504), on the response's extensions,
+/// so Spend logs it as the hub's and not the upstream's. Never sent on the wire.
+#[derive(Debug, Clone, Copy)]
+pub struct ByHub;
+
+/// The hub's own answer: [`plain`], marked [`ByHub`].
+pub fn refuse(status: StatusCode, text: impl Into<String>) -> Response<Body> {
+    let mut r = plain(status, text);
+    r.extensions_mut().insert(ByHub);
     r
 }
 
@@ -106,6 +132,72 @@ pub fn default_log(socket: &Path) -> PathBuf {
     socket.with_file_name("spend.jsonl")
 }
 
+/// The default key file for TCP callers, beside the socket: `hub.key`.
+pub fn default_key(socket: &Path) -> PathBuf {
+    socket.with_file_name("hub.key")
+}
+
+/// The directory `p` is in, when it names one.
+fn dir_of(p: &Path) -> Option<&Path> {
+    p.parent().filter(|d| !d.as_os_str().is_empty())
+}
+
+/// This process's real uid.
+fn my_uid() -> u32 {
+    // SAFETY: getuid takes no arguments, cannot fail, and touches no memory of ours.
+    unsafe { libc::getuid() }
+}
+
+/// Whether a socket peer whose uid the kernel gave as `peer` (none when it could not say) is
+/// this user `me`.
+fn same_user(peer: Option<u32>, me: u32) -> bool {
+    peer == Some(me)
+}
+
+/// Make `d` (and any missing parent) with mode 0700, and refuse it unless it is a directory of
+/// this user's that group and others cannot enter. An existing directory is never loosened or
+/// taken over: one that is wrong is an error to fix by hand.
+fn private_dir(d: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
+    let meta = std::fs::metadata(d)?;
+    let why = if !meta.is_dir() {
+        "is not a directory"
+    } else if meta.uid() != my_uid() {
+        "belongs to another user"
+    } else if meta.mode() & 0o077 != 0 {
+        "is open to group or others (chmod 700 it)"
+    } else {
+        return Ok(());
+    };
+    Err(std::io::Error::other(format!(
+        "{} {why}: the hub keeps its socket, key and log only in a directory of this user's alone",
+        d.display()
+    )))
+}
+
+/// A fresh key for TCP callers: 32 bytes from the system's random source, as hex.
+fn new_key() -> std::io::Result<String> {
+    let mut b = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Write `key` to `p`, readable and writable by this user only, replacing a key an earlier hub
+/// left. The file is made new (never opened through a link), in a directory [`private_dir`]
+/// has already checked.
+fn write_key(p: &Path, key: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(p)?;
+    f.write_all(key.as_bytes())
+}
+
 /// The hub's token, read once at start: `GH_TOKEN`, else `gh auth token`. Never printed.
 pub fn token() -> Result<String> {
     if let Some(t) = std::env::var("GH_TOKEN").ok().map(|t| t.trim().to_string()) {
@@ -136,6 +228,10 @@ pub struct Options {
     pub token: Option<String>,
     /// the JSONL spend log; none keeps the totals in memory only
     pub log: Option<PathBuf>,
+    /// where the key TCP callers must send is written at start; needed with `listen`
+    pub key: Option<PathBuf>,
+    /// how long the upstream may take to answer ([`UPSTREAM_TIMEOUT`]) before the hub says 504
+    pub upstream_timeout: Duration,
 }
 
 /// A hub with its listeners bound, not yet serving.
@@ -143,19 +239,16 @@ pub struct Hub {
     unix: Option<(UnixListener, PathBuf)>,
     tcp: Option<TcpListener>,
     log: Option<PathBuf>,
+    /// the key file and the key in it, when there is a TCP listener
+    key: Option<(PathBuf, Arc<str>)>,
+    book: Arc<Book>,
     stack: Stack,
 }
 
-/// Bind the socket at `p`, readable and writable by this user only. A socket file left by a
-/// hub that is gone is replaced; one that a live hub answers on is an error.
+/// Bind the socket at `p`, readable and writable by this user only, in a directory
+/// [`private_dir`] has already checked. A socket file left by a hub that is gone is replaced;
+/// one that a live hub answers on is an error.
 fn bind_socket(p: &Path) -> Result<UnixListener> {
-    if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(d)
-            .with_context(|| format!("making {}", d.display()))?;
-    }
     if let Ok(meta) = std::fs::symlink_metadata(p) {
         if !meta.file_type().is_socket() {
             bail!("{} is there and is not a socket; not replacing it", p.display());
@@ -173,7 +266,21 @@ fn bind_socket(p: &Path) -> Result<UnixListener> {
 impl Hub {
     /// Bind what `o` names. Must run inside a tokio runtime.
     pub async fn bind(o: Options) -> Result<Hub> {
-        let forward = Forward::new(&o.upstream, o.token.as_deref())?;
+        if let Some(a) = o.listen.filter(|a| !a.ip().is_loopback()) {
+            bail!("--listen {a} is not a loopback address; the hub answers this machine only");
+        }
+        let key_file = match (o.listen, &o.key) {
+            (Some(a), None) => bail!("--listen {a} needs a key file, for the key TCP callers must send"),
+            (Some(_), Some(k)) => Some(k.clone()),
+            (None, _) => None,
+        };
+        // every directory the hub writes in is this user's alone, checked before anything opens
+        for p in [o.socket.as_deref(), o.log.as_deref(), key_file.as_deref()].into_iter().flatten() {
+            if let Some(d) = dir_of(p) {
+                private_dir(d).with_context(|| format!("making {}", d.display()))?;
+            }
+        }
+        let forward = Forward::new(&o.upstream, o.token.as_deref())?.with_timeout(o.upstream_timeout);
         let book = Book::open(o.log.as_deref()).with_context(|| match &o.log {
             Some(p) => format!("opening the spend log {}", p.display()),
             None => "opening the spend log".into(),
@@ -183,21 +290,36 @@ impl Hub {
             None => None,
         };
         let tcp = match o.listen {
-            Some(a) if !a.ip().is_loopback() => {
-                bail!("--listen {a} is not a loopback address; the hub answers this machine only")
-            }
             Some(a) => Some(TcpListener::bind(a).await.with_context(|| format!("binding {a}"))?),
             None => None,
         };
         if unix.is_none() && tcp.is_none() {
             bail!("the hub has nothing to listen on: give it a socket or a loopback address");
         }
+        // last, once both listeners are bound: a hub that failed to start never replaces the key
+        // a running one gave out
+        let key = match key_file {
+            Some(p) => {
+                let k = new_key().context("reading the system's random source")?;
+                write_key(&p, &k).with_context(|| format!("writing the key file {}", p.display()))?;
+                Some((p, Arc::from(k)))
+            }
+            None => None,
+        };
+        let book = Arc::new(book);
         Ok(Hub {
             unix,
             tcp,
             log: o.log,
-            stack: stack(forward, Arc::new(book)),
+            key,
+            book: book.clone(),
+            stack: stack(forward, book),
         })
+    }
+
+    /// The file TCP callers read the key from, when there is a TCP listener.
+    pub fn key_file(&self) -> Option<&Path> {
+        self.key.as_ref().map(|(p, _)| p.as_path())
     }
 
     /// The socket's path, when there is one.
@@ -217,14 +339,17 @@ impl Hub {
             on.push(p.display().to_string());
         }
         if let Some(a) = self.tcp_addr() {
-            on.push(format!("http://{a}"));
+            match self.key_file() {
+                Some(k) => on.push(format!("http://{a} (send {KEY_HEADER} with the key in {})", k.display())),
+                None => on.push(format!("http://{a}")),
+            }
         }
         let log = self
             .log
             .as_ref()
             .map_or("nowhere (memory only)".to_string(), |p| p.display().to_string());
         format!(
-            "cake hub proxy: serving {}; forwarding to {upstream}; logging to {log}; {SPEND_PATH} has the last hour's totals. Logs and passes through only: nothing is refused or cached.",
+            "cake hub proxy: serving {}; forwarding to {upstream}; logging to {log}; {SPEND_PATH} has the last hour's totals. Beyond its guards (the key, the Host, no browsers) it logs and passes through: nothing is held back or cached.",
             on.join(" and ")
         )
     }
@@ -233,10 +358,11 @@ impl Hub {
     pub async fn run(self) {
         let mut tasks = vec![];
         if let Some((l, _)) = self.unix {
-            tasks.push(tokio::spawn(accept_unix(l, self.stack.clone())));
+            tasks.push(tokio::spawn(accept_unix(l, self.stack.clone(), self.book.clone())));
         }
         if let Some(l) = self.tcp {
-            tasks.push(tokio::spawn(accept_tcp(l, self.stack.clone())));
+            let key = self.key.as_ref().map(|(_, k)| k.clone());
+            tasks.push(tokio::spawn(accept_tcp(l, key, self.stack.clone(), self.book.clone())));
         }
         for t in tasks {
             let _ = t.await;
@@ -256,49 +382,86 @@ pub fn serve(o: Options, ready: impl FnOnce(&Hub)) -> Result<()> {
     })
 }
 
-/// One connection's way into the stack: puts the [`Peer`] on each request and boxes its body.
+/// One connection's way into the stack: lets each request in or refuses it ([`admit`]; a refusal
+/// is logged as the hub's own answer), takes the key off it, puts the [`Peer`] on it and boxes
+/// its body.
 #[derive(Clone)]
-struct Conn<S> {
+struct Conn {
     peer: Peer,
-    inner: S,
+    /// the key a TCP caller must send; none on the socket
+    key: Option<Arc<str>>,
+    book: Arc<Book>,
+    inner: Stack,
 }
 
-impl<S> Service<Request<Incoming>> for Conn<S>
-where
-    S: Service<Request<Body>>,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = S::Future;
+impl Service<Request<Incoming>> for Conn {
+    type Response = Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Result<Response<Body>, Infallible>>;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<Incoming>) -> S::Future {
+    fn call(&mut self, req: Request<Incoming>) -> Self::Future {
         let (mut parts, body) = req.into_parts();
+        // the key is the hub's alone: off every request, on either listener, before anything
+        // else reads it
+        let sent = parts.headers.remove(KEY_HEADER);
+        let admitted = admit(
+            &self.peer,
+            &parts.headers,
+            sent.as_ref().map(HeaderValue::as_bytes),
+            self.key.as_deref().map(str::as_bytes),
+        );
+        if let Err((status, why)) = admitted {
+            let caller = who::name(
+                Some(&self.peer),
+                parts.headers.get(CALLER_HEADER).and_then(|v| v.to_str().ok()),
+                parts.headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+                process_name,
+            );
+            self.book.record(Entry {
+                ts: now(),
+                caller,
+                method: parts.method.to_string(),
+                path: parts.uri.path().to_string(),
+                op: None,
+                status: status.as_u16(),
+                from: spend::BY_HUB,
+                rate: Rate::default(),
+                ms: 0,
+            });
+            return Box::pin(async move { Ok(refuse(status, why)) });
+        }
         parts.extensions.insert(self.peer.clone());
         let body = body.map_err(|e| Box::new(e) as BoxError).boxed_unsync();
-        self.inner.call(Request::from_parts(parts, body))
+        Box::pin(self.inner.call(Request::from_parts(parts, body)))
     }
 }
 
 /// Serve one connection over HTTP/1.1. A caller that hangs up mid-answer is not an error of the
-/// hub's.
-async fn serve_connection<I>(io: I, peer: Peer, stack: Stack)
+/// hub's; one that takes longer than [`HEADER_READ_TIMEOUT`] to send a request's head is hung up
+/// on.
+async fn serve_connection<I>(io: I, conn: Conn)
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let svc = TowerToHyperService::new(Conn { peer, inner: stack });
-    let _ = hyper::server::conn::http1::Builder::new()
-        .serve_connection(TokioIo::new(io), svc)
-        .await;
+    let svc = TowerToHyperService::new(conn);
+    let serving = {
+        let mut http = hyper::server::conn::http1::Builder::new();
+        // hyper keeps a header read timeout only when it has a timer to keep it with
+        http.timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);
+        http.serve_connection(TokioIo::new(io), svc)
+    };
+    let _ = serving.await;
 }
 
 /// Pause after a failed accept (out of file descriptors, say) instead of spinning.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
-async fn accept_unix(l: UnixListener, stack: Stack) {
+async fn accept_unix(l: UnixListener, stack: Stack, book: Arc<Book>) {
+    let me = my_uid();
     loop {
         let stream = match l.accept().await {
             Ok((s, _)) => s,
@@ -308,12 +471,26 @@ async fn accept_unix(l: UnixListener, stack: Stack) {
                 continue;
             }
         };
-        let pid = stream.peer_cred().ok().and_then(|c| c.pid());
-        tokio::spawn(serve_connection(stream, Peer::Socket { pid }, stack.clone()));
+        let cred = stream.peer_cred().ok();
+        let uid = cred.map(|c| c.uid());
+        // the socket file is this user's alone; the kernel's word on who connected must agree
+        if !same_user(uid, me) {
+            eprintln!("cake hub: refused a socket connection from uid {uid:?}, not this user's");
+            continue;
+        }
+        let conn = Conn {
+            peer: Peer::Socket {
+                pid: cred.and_then(|c| c.pid()),
+            },
+            key: None,
+            book: book.clone(),
+            inner: stack.clone(),
+        };
+        tokio::spawn(serve_connection(stream, conn));
     }
 }
 
-async fn accept_tcp(l: TcpListener, stack: Stack) {
+async fn accept_tcp(l: TcpListener, key: Option<Arc<str>>, stack: Stack, book: Arc<Book>) {
     loop {
         let (stream, addr) = match l.accept().await {
             Ok(s) => s,
@@ -323,7 +500,13 @@ async fn accept_tcp(l: TcpListener, stack: Stack) {
                 continue;
             }
         };
-        tokio::spawn(serve_connection(stream, Peer::Tcp(addr), stack.clone()));
+        let conn = Conn {
+            peer: Peer::Tcp(addr),
+            key: key.clone(),
+            book: book.clone(),
+            inner: stack.clone(),
+        };
+        tokio::spawn(serve_connection(stream, conn));
     }
 }
 
@@ -345,5 +528,55 @@ mod tests {
             default_log(Path::new("/st/cake-hub/github.sock")),
             PathBuf::from("/st/cake-hub/spend.jsonl")
         );
+        assert_eq!(
+            default_key(Path::new("/st/cake-hub/github.sock")),
+            PathBuf::from("/st/cake-hub/hub.key")
+        );
+    }
+
+    #[test]
+    fn a_socket_peer_is_let_in_only_as_this_user() {
+        let me = my_uid();
+        assert!(same_user(Some(me), me));
+        assert!(!same_user(Some(me.wrapping_add(1)), me), "another uid");
+        assert!(!same_user(None, me), "the kernel could not say");
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().mode() & 0o777
+    }
+
+    #[test]
+    fn a_private_dir_is_made_0700_and_an_open_one_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("a/b");
+        private_dir(&d).unwrap();
+        assert_eq!(mode(&d), 0o700);
+        assert_eq!(mode(&tmp.path().join("a")), 0o700, "a parent it made too");
+        private_dir(&d).unwrap();
+
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let e = private_dir(&d).unwrap_err().to_string();
+        assert!(e.contains("open to group or others"), "{e}");
+        assert_eq!(mode(&d), 0o750, "never loosened or tightened by the hub");
+
+        let f = tmp.path().join("file");
+        std::fs::write(&f, "").unwrap();
+        assert!(private_dir(&f).is_err());
+    }
+
+    #[test]
+    fn a_key_is_64_hex_digits_written_0600_and_new_at_each_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("hub.key");
+        let (a, b) = (new_key().unwrap(), new_key().unwrap());
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_ne!(a, b);
+        std::fs::write(&p, "old").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_key(&p, &a).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), a);
+        assert_eq!(mode(&p), 0o600, "a new file, not the old one's mode");
     }
 }
