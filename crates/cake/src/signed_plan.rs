@@ -143,10 +143,7 @@ fn run_within(
         if std::time::Instant::now() >= end {
             // the group's id is the child's pid (process_group(0)), and the child is not yet
             // reaped, so the id is still its own: this kills git and the ssh it started
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", child.id())])
-                .stderr(std::process::Stdio::null())
-                .status();
+            cake_core::check::kill_group(child.id());
             let _ = child.kill();
             let _ = child.wait();
             return Ok(None);
@@ -258,14 +255,19 @@ mod tests {
         assert!(out.is_none(), "a stalled command was reported as finished: {out:?}");
         assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
         let pid = std::fs::read_to_string(&pid).unwrap();
-        // killed, it is reaped by init shortly after; until then `kill -0` still finds it
+        // killed, it stays a zombie until something reaps it, and `kill -0` still finds a zombie;
+        // where nothing reaps orphans (a build sandbox, a container with no init) it stays one,
+        // so a zombie (state Z in /proc, where there is a /proc) counts as gone
         let gone = (0..50).any(|_| {
-            let alive = Command::new("kill")
-                .args(["-0", pid.trim()])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success();
+            let zombie = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+                .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')));
+            let alive = !zombie
+                && Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success();
             if alive {
                 std::thread::sleep(Duration::from_millis(100));
             }
