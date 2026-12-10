@@ -1315,6 +1315,109 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_200_to_the_caches_own_request_replaces_what_was_kept() {
+        // "v1" for the first two requests, "v2" from the third on
+        let up = Fake::new(|_, h, n| {
+            let etag = if n < 3 { "\"v1\"" } else { "\"v2\"" };
+            if h.get(IF_NONE_MATCH).is_some_and(|v| v == etag) {
+                answer(StatusCode::NOT_MODIFIED, &[("etag", etag)], String::new(), n)
+            } else {
+                answer(StatusCode::OK, &[("etag", etag)], format!("answer {n}"), n)
+            }
+        });
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+        assert_eq!(send(&mut svc, Method::GET, "/user", &[], "", BG).await.2, "answer 1");
+        // it changed: GitHub's 200 goes to the caller as it came, and is kept in place of v1
+        let (status, h, body) = send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+        assert_eq!(up.if_none_match(2).as_deref(), Some("\"v1\""));
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "answer 3"));
+        assert!(h.get(CACHE_HEADER).is_none());
+        let (_, h, body) = send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+        assert_eq!(up.if_none_match(3).as_deref(), Some("\"v2\""));
+        assert_eq!(body, "answer 3");
+        assert_eq!(h[CACHE_HEADER], REVALIDATED);
+        assert_eq!(svc.store.counts()["rest"]["kept"], 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_given_back_only_to_a_request_that_matches_its_vary() {
+        let up = Fake::new(|_, h, n| {
+            if h.get(IF_NONE_MATCH).is_some_and(|v| v == "\"v1\"") {
+                answer(StatusCode::NOT_MODIFIED, &[("etag", "\"v1\"")], String::new(), n)
+            } else {
+                answer(StatusCode::OK, &[("etag", "\"v1\""), ("vary", "X-Team")], format!("answer {n}"), n)
+            }
+        });
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        let (a, b) = ([("x-team", "a")], [("x-team", "b")]);
+        assert_eq!(send(&mut svc, Method::GET, "/user", &a, "", BG).await.2, "answer 1");
+        // another X-Team: not revalidated against a's answer
+        let (_, h, body) = send(&mut svc, Method::GET, "/user", &b, "", BG).await;
+        assert_eq!(up.if_none_match(1), None);
+        assert_eq!(body, "answer 2");
+        assert!(h.get(CACHE_HEADER).is_none());
+        // b's answer is kept in its place
+        assert_eq!(send(&mut svc, Method::GET, "/user", &b, "", BG).await.2, "answer 2");
+        assert_eq!(up.if_none_match(2).as_deref(), Some("\"v1\""));
+        send(&mut svc, Method::GET, "/user", &a, "", BG).await;
+        assert_eq!(up.if_none_match(3), None);
+    }
+
+    /// A body that comes in these frames, one at a time: text, or an error.
+    struct Frames(std::collections::VecDeque<Result<Bytes, BoxError>>);
+
+    impl HttpBody for Frames {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            Poll::Ready(self.0.pop_front().map(|f| f.map(Frame::data)))
+        }
+    }
+
+    fn frames(parts: &[Result<&'static str, &'static str>]) -> Body {
+        let parts = parts
+            .iter()
+            .map(|p| match p {
+                Ok(text) => Ok(Bytes::from(text.to_string())),
+                Err(why) => Err(BoxError::from(*why)),
+            })
+            .collect();
+        Frames(parts).boxed_unsync()
+    }
+
+    #[tokio::test]
+    async fn a_body_in_many_frames_is_kept_whole_and_one_that_fails_partway_is_not() {
+        let up = Fake::new(|_, h, n| {
+            if h.get(IF_NONE_MATCH).is_some_and(|v| v == "\"v1\"") {
+                return answer(StatusCode::NOT_MODIFIED, &[("etag", "\"v1\"")], String::new(), n);
+            }
+            let mut r = answer(StatusCode::OK, &[("etag", "\"v1\"")], String::new(), n);
+            *r.body_mut() = frames(&[Ok("ans"), Ok("wer "), Ok("1")]);
+            r
+        });
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        assert_eq!(send(&mut svc, Method::GET, "/user", &[], "", BG).await.2, "answer 1");
+        let (_, h, body) = send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+        assert_eq!(up.if_none_match(1).as_deref(), Some("\"v1\""));
+        assert_eq!(body, "answer 1", "kept whole");
+        assert_eq!(h[CACHE_HEADER], REVALIDATED);
+
+        let up = Fake::new(|_, _, n| {
+            let mut r = answer(StatusCode::OK, &[("etag", "\"v1\"")], String::new(), n);
+            *r.body_mut() = frames(&[Ok("ans"), Err("the connection was reset")]);
+            r
+        });
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        let res = request(&mut svc, Method::GET, "/user", &[], "", BG).await;
+        assert!(res.into_body().collect().await.is_err(), "the caller sees the error");
+        assert_eq!(svc.store.counts()["rest"]["kept"], 0);
+        let _ = request(&mut svc, Method::GET, "/user", &[], "", BG).await;
+        assert_eq!(up.if_none_match(1), None, "nothing kept to revalidate");
+    }
+
     #[test]
     fn a_late_304_does_not_overwrite_a_newer_answer() {
         let s = Arc::new(CacheStore::new(CacheOptions::default()));
@@ -1627,13 +1730,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_graphql_answer_with_errors_is_not_kept() {
+        // a partial answer: data, and errors beside it
         let up = Fake::new(|_, _, n| {
-            answer(StatusCode::OK, &[], r#"{"data":null,"errors":[{"type":"RATE_LIMITED"}]}"#.into(), n)
+            let body = r#"{"data":{"viewer":{"login":"octocat"}},"errors":[{"type":"RATE_LIMITED"}]}"#;
+            answer(StatusCode::OK, &[], body.into(), n)
         });
         let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
         send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
         send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
         assert_eq!(up.sent(), 2);
+        assert_eq!(svc.store.counts()["graphql"]["kept"], 0);
     }
 
     #[tokio::test]
