@@ -481,30 +481,40 @@ async fn an_open_log_is_tightened_and_an_open_dir_is_refused() {
 async fn tcp_without_the_key_is_refused_and_nothing_is_sent() {
     let hub = start().await;
     let host = hub.tcp.addr.to_string();
-    let (status, _, body) = on_tcp_as(hub.tcp, &host, "GET", "/user", &[]).await;
+    // each names itself as gh would: a caller without the key is never named by its header
+    let gh = ("X-Cake-Caller", "gh");
+    let (status, _, body) = on_tcp_as(hub.tcp, &host, "GET", "/user", &[gh]).await;
     assert_eq!(status, 403);
     assert!(body.contains("no X-Cake-Hub-Key"), "{body}");
     let wrong = "0".repeat(64);
-    let (status, _, body) = on_tcp_as(hub.tcp, &host, "GET", "/user", &[("X-Cake-Hub-Key", wrong.as_str())]).await;
+    let (status, _, body) = on_tcp_as(hub.tcp, &host, "GET", "/user", &[gh, ("X-Cake-Hub-Key", wrong.as_str())]).await;
     assert_eq!(status, 403);
     assert!(body.contains("not this hub's"), "{body}");
     // the totals are behind the key too
-    let (status, _, _) = on_tcp_as(hub.tcp, &host, "GET", "/_cake/spend", &[]).await;
+    let (status, _, _) = on_tcp_as(hub.tcp, &host, "GET", "/_cake/spend", &[gh]).await;
     assert_eq!(status, 403);
     assert!(hub.seen.lock().unwrap().is_empty(), "nothing reached GitHub");
 
+    // one line for the three (the rest are counted on the next line, a minute on at the
+    // soonest), named by the address alone
     let logged = lines(&hub.log);
-    assert_eq!(logged.len(), 3);
-    for l in &logged {
-        assert_eq!(l["status"], 403, "{l}");
-        assert_eq!(l["from"], "hub", "{l}");
-    }
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let l = &logged[0];
+    assert_eq!(l["status"], 403, "{l}");
+    assert_eq!(l["from"], "hub", "{l}");
+    assert_eq!(l["refused"], 1, "{l}");
+    assert_eq!(l["caller"], "127.0.0.1", "{l}");
+    assert_eq!(l["agent"], Value::Null, "{l}");
+    let (_, _, body) = on_tcp(hub.tcp, "GET", "/_cake/spend", &[], "").await;
+    let t: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(t["calls"], 0, "no refusal is in the totals: {t}");
 
     // with the key, the same call goes through
-    let (status, _, _) = on_tcp(hub.tcp, "GET", "/user", &[], "").await;
+    let (status, _, _) = on_tcp(hub.tcp, "GET", "/user", &[gh], "").await;
     assert_eq!(status, 200);
     assert_eq!(hub.seen.lock().unwrap().len(), 1);
-    assert_eq!(lines(&hub.log)[3]["from"], "upstream");
+    let l = &lines(&hub.log)[1];
+    assert_eq!((l["from"].as_str(), l["caller"].as_str()), (Some("upstream"), Some("gh")), "{l}");
 }
 
 #[tokio::test]
@@ -541,8 +551,11 @@ async fn a_host_off_the_list_is_refused_and_never_sent() {
         assert!(body.contains(host), "{body}");
     }
     assert_eq!(hub.seen.lock().unwrap().len(), 1, "only the github.localhost call was sent");
+    // the two on the socket each a line; the two on TCP were not let in, so one line for both
+    // (the second is counted on the next such line)
     let logged = lines(&hub.log);
-    assert_eq!(logged.iter().filter(|l| l["status"] == 421 && l["from"] == "hub").count(), 4);
+    assert_eq!(logged.iter().filter(|l| l["status"] == 421 && l["from"] == "hub").count(), 3, "{logged:?}");
+    assert_eq!(logged.iter().filter(|l| l["refused"] == 1).count(), 1, "{logged:?}");
 }
 
 #[tokio::test]
