@@ -60,6 +60,9 @@ main :is(.card,pre,.doors){text-shadow:none}
 main>.day{flex:1}
 main>.rotary:last-child{margin-top:auto}
 .cake-art{flex:none;display:block;width:var(--cake);height:auto}
+/* every drawing is outlined in on-layer, which nearly vanishes on the dark card: a glow the colour
+   of --halo sits around it (the page colour in light mode, so nothing shows there) */
+.cake-art,.slice-art,.baker-art,.cake-maker-art{filter:drop-shadow(0 0 var(--halo-w) var(--halo))}
 /* the window: the cake of the day takes all the room the shelf and the rotary leave */
 .window{flex:1;min-height:0;display:grid;gap:var(--gap);grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto auto}
 .day{min-height:0;display:flex;flex-direction:column}

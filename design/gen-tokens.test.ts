@@ -74,6 +74,34 @@ test("every colour pair cake draws text in passes WCAG AA, light and dark", () =
   expect(fails).toEqual([]);
 });
 
+// WCAG 1.4.11: 3 to 1 for the parts of a drawing that carry its shape. A drawing's outline is
+// on-layer in both themes; it stands out from a surface either by itself, or through the halo
+// glow around it (the outline against the halo, and the halo against the surface).
+const NON_TEXT = 3;
+
+test("every drawing's outline stands out from the page and the card, light and dark", () => {
+  const t = loadTokens();
+  const fails: string[] = [];
+  for (const theme of ["light", "dark"] as const) {
+    const ink = colorIn(t, theme, "on-layer");
+    const halo = colorIn(t, theme, "halo");
+    for (const surface of ["page", "icing"]) {
+      const bg = colorIn(t, theme, surface);
+      const alone = contrastRatio(ink, bg);
+      const glowing = Math.min(contrastRatio(ink, halo), contrastRatio(halo, bg));
+      if (Math.max(alone, glowing) < NON_TEXT)
+        fails.push(`${theme} outline on ${surface}: ${alone.toFixed(2)} alone, ${glowing.toFixed(2)} through the halo`);
+    }
+  }
+  expect(fails).toEqual([]);
+});
+
+test("ui.css puts the halo on every kind of drawing", () => {
+  const css = readFileSync(new URL("../crates/cake/src/ui.css", import.meta.url), "utf8");
+  const rule = css.split("\n").find((l) => l.includes("drop-shadow(0 0 var(--halo-w) var(--halo))")) ?? "";
+  for (const art of [".cake-art", ".slice-art", ".baker-art", ".cake-maker-art"]) expect(rule).toContain(art);
+});
+
 test("every token ui.css sets text colour from is in the checked pairs", () => {
   const css = readFileSync(new URL("../crates/cake/src/ui.css", import.meta.url), "utf8");
   const used = new Set([...css.matchAll(/(?<![-\w])color:var\(--([\w-]+)\)/g)].map((m) => m[1]));
