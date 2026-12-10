@@ -491,6 +491,9 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     assert!(b.contains("The drawing: a cake with a face, a crown"), "{b}");
     // the last screen holds the configured target, and only a way back
     let last = get(&s, "/?baker=o&page=2");
+    // a later screen says which one it is, in the tab's title and the heading alike
+    assert!(last.contains("<title>cake shop: cakes by o, screen 2</title>"), "{last}");
+    assert!(last.contains("<h1 class=\"vh\">Cakes by o, screen 2</h1>"), "{last}");
     assert!(last.contains("<a class=\"cake\" href=\"/t/0\">"), "{last}");
     assert!(last.contains("9 slices planned, none served yet."), "{last}");
     assert!(last.contains("<a class=\"arrow\" href=\"/?baker=o\">") && last.contains("<span class=\"vh\">Earlier cakes by o</span>"), "{last}");
@@ -776,6 +779,8 @@ fn how_cake_works_has_its_own_screen_and_no_page_has_commerce_words() {
     assert_eq!(b.matches("<figure class=\"cake-maker\"").count(), 3, "{b}");
     assert!(b.contains("<a class=\"arrow next\" href=\"/how?page=2\"><span class=\"vh\">More of how cake works</span>"), "{b}");
     let two = get(&s, "/how?page=2");
+    assert!(two.contains("<title>cake shop: how cake works, screen 2</title>"), "{two}");
+    assert!(two.contains("<h1>How cake works, screen 2</h1>"), "{two}");
     for step in ["cut", "plate", "serve"] {
         assert!(two.contains(&format!("</span> {step}</h2>")), "how-it-works step {step:?} missing: {two}");
     }

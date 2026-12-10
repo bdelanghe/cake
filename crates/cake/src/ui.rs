@@ -850,6 +850,23 @@ impl Ui {
         shell(title, h1, &self.doors(here), body, dress)
     }
 
+    /// One screen of a rotary, under the shared layout. The first screen is named as given; every
+    /// later one says which screen it is after its name, in the tab's title and in the `<h1>`
+    /// alike (`Cakes by empathic, screen 2`), so no two screens of a rotary are named the same to
+    /// a screen reader or in a list of tabs. Which screen, never how many.
+    fn paged(&self, page_no: usize, title: &str, h1: &str, here: Door, body: &str, dress: Dress) -> String {
+        if page_no <= 1 {
+            return self.dressed(title, h1, here, body, dress);
+        }
+        self.dressed(
+            &format!("{title}, screen {page_no}"),
+            &format!("{h1}, screen {page_no}"),
+            here,
+            body,
+            dress,
+        )
+    }
+
     /// How many links the sign holds: never more than `BAKER_DOORS + 2`.
     fn door_count(&self) -> usize {
         let bakers = self.shop_owners().len();
@@ -1188,7 +1205,8 @@ impl Ui {
             ),
         };
         b += "</div></div>";
-        Some(self.dressed(
+        Some(self.paged(
+            page_no,
             &format!("cake shop: cakes by {owner}"),
             &format!("Cakes by {owner}"),
             Door::Window(&owner),
@@ -1219,7 +1237,7 @@ impl Ui {
             ),
         };
         let dress = Dress { quiet: false, party: !needs.is_empty() };
-        Some(self.dressed("cake shop: what needs you", "What needs you", Door::Nowhere, &b, dress))
+        Some(self.paged(page_no, "cake shop: what needs you", "What needs you", Door::Nowhere, &b, dress))
     }
 
     /// `/bakers` and `/bakers?page=<n>`: every baker, as many a screen as the budget leaves, in a
@@ -1247,7 +1265,7 @@ impl Ui {
             b += "</ul>";
         }
         b += &rotary("/bakers", page_no, start.saturating_add(per) < bakers.len(), "bakers");
-        Some(self.page("cake shop: bakers", "Bakers", Door::Bakers, &b))
+        Some(self.paged(page_no, "cake shop: bakers", "Bakers", Door::Bakers, &b, Dress::default()))
     }
 
     /// `/how` and `/how?page=<n>`: how cake works, from `how.toml` and the cake makers
@@ -1264,7 +1282,7 @@ impl Ui {
             b += &format!("<p class=\"how-then\">Then review and land: follow a served slice into {changeling}. cake does not grow its own review screen.</p>");
         }
         b += &rotary("/how", page_no, page_no < mascots::how_screens(), "of how cake works");
-        Some(self.page("cake shop: how cake works", "How cake works", Door::How, &b))
+        Some(self.paged(page_no, "cake shop: how cake works", "How cake works", Door::How, &b, Dress::default()))
     }
 
     /// `/c/<owner>/<name>`: the screen of a cake that is not a configured target, so a
@@ -1452,11 +1470,13 @@ impl Ui {
             esc(name),
             esc(name)
         );
-        Ok(Some(self.page(
+        Ok(Some(self.paged(
+            page_no,
             &format!("{} {}", w.repo, w.branch),
             &format!("The {} cake", w.repo),
             Door::Baker(owner),
             &b,
+            Dress::default(),
         )))
     }
 
@@ -1597,11 +1617,13 @@ impl Ui {
             "<p class=\"acts\"><a href=\"/t/{i}\">Back to the {} cake</a></p>",
             esc(name)
         );
-        Ok(Some(self.page(
+        Ok(Some(self.paged(
+            page_no,
             &format!("fridge: {}", w.repo),
             &format!("The {} fridge", w.repo),
             Door::Baker(owner),
             &b,
+            Dress::default(),
         )))
     }
 
@@ -1645,11 +1667,13 @@ impl Ui {
             "<p class=\"acts\"><a href=\"/t/{i}\">Back to the {} cake</a></p>",
             esc(name)
         );
-        Ok(Some(self.page(
+        Ok(Some(self.paged(
+            page_no,
             &format!("pins: {}", w.repo),
             &format!("Pinned on {}", w.repo),
             Door::Baker(owner),
             &b,
+            Dress::default(),
         )))
     }
 
