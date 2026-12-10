@@ -1132,7 +1132,8 @@ impl Ui {
 
     /// What of one snapshot row needs him, each with its rule: (1) the repository has other wip
     /// branches where one belongs, (2) its wip is behind its default branch, so nothing can be
-    /// served, (3) pull requests are open but the plan is not committed on the wip. Rules 1 and 3
+    /// served, (3) pull requests are open but the plan is not committed on the wip. (Rule 5, a slice
+    /// cut and never served, is raised by `shelf`, from the snapshot's `loose`, not from a row.) Rules 1 and 3
     /// read fields only a newer `cake shop` writes; an older snapshot simply raises neither.
     ///
     /// Rule 2 comes from the wip's last stand (`stood`) only when that record is newer than the
@@ -1281,6 +1282,40 @@ impl Ui {
             {
                 cakes.push(c);
             }
+        }
+        // rule 5, after everything a wip itself needs: a slice that was cut and never served (the
+        // snapshot's `loose` branches of a cake on this shelf; only those it names, not the old ones)
+        let loose = self.shop_list(owner, "loose");
+        for c in &cakes {
+            let Some(l) = loose.iter().find(|l| l["repo"].as_str() == Some(c.name.as_str())) else {
+                continue;
+            };
+            let Some(first) = l["branches"][0]["name"].as_str() else {
+                continue;
+            };
+            let n = l["branches"].as_array().map_or(0, Vec::len) as u64;
+            // the slice is the subject, not the repository: this says what happened to some work
+            let what = if n == 1 {
+                format!(
+                    "1 slice of {} was cut and never served: {first}, a branch that is pushed and ahead with no pull request. Next: serve it as a pull request, or delete the branch if it is done with.",
+                    c.repo
+                )
+            } else {
+                format!(
+                    "{n} slices of {} were cut and never served: each is a branch that is pushed and ahead with no pull request, such as {first}. Next: serve one as a pull request, or delete its branch if it is done with.",
+                    c.repo
+                )
+            };
+            needs.push(Need {
+                rule: 5,
+                repo: c.repo.clone(),
+                name: c.name.clone(),
+                href: c.href.clone(),
+                slices: c.slices.clone(),
+                loud: "Cut and never served!".to_string(),
+                short: "a slice cut and never served".to_string(),
+                what,
+            });
         }
         Shelf {
             cakes,
