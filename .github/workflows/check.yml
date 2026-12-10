@@ -1,6 +1,6 @@
 name: check
-# CI green is the merge gate. On a pull request two jobs run: `test`, static checks and the cake gates, and `sign`,
-# the land signature's own tests. On a wip push, `test` then `eat`. The workspace tests and the nix build run on main,
+# CI green is the merge gate. On a pull request three jobs run: `test`, static checks and the cake gates, `sign`,
+# the land signature's own tests, and `standing`, the tests of the verbs that stand and push wips unattended. On a wip push, `test` then `eat`. The workspace tests and the nix build run on main,
 # after a merge.
 #
 # cake lands itself: every change goes on wip/bdelanghe, is cut by cake/live/pr.toml (the live
@@ -100,6 +100,32 @@ jobs:
         run: |
           cargo test -p cake-sign --features test-signers --locked
           cargo test -p cake --test land_sign --features test-signers --locked
+
+  # The standing tests, on every pull request, as `sign` is for the land signature: `cake stand --all` force-pushes
+  # wips unattended, so its tests must run BEFORE a merge, not first on main in `unit` (2026-12-09: the review of the
+  # standing PRs found none of their tests had ever run). Narrow, like `sign`: cake's standing test files only.
+  # Not a required context: main's ruleset names `test` only, and this file changes no ruleset.
+  standing:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: standing
+      - name: git identity for the tests' own commits
+        run: |
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+      - name: cargo test (the standing tests)
+        run: |
+          cargo test -p cake --locked --test stand_all --test stand_push --test stand
 
   # The workspace tests, on main after a merge: off the merge path, and off the wip (a wip push runs only `test` and
   # `eat`, so the newest wip is eaten in minutes).

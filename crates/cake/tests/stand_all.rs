@@ -1,0 +1,462 @@
+//! `cake stand --all`: every wip of a targets file is stood on its own. A wip that main left
+//! behind is flattened onto it, re-iced and pushed with a lease through `cake stand --push`'s
+//! steps; one that would conflict is left exactly as it was and reported; one not behind is
+//! skipped; an Empathic one is stood in its clone and never pushed. Every test builds throwaway
+//! repos in a temp dir: per target a bare `origin`, a `seed` clone that plays everyone else, a
+//! `work` clone on the wip (the serving clone) and the cake's directory beside it (outside the
+//! clone, so the clone stays clean), plus a fake gh that answers the one read the push makes.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+const ENV: [(&str, &str); 6] = [
+    ("GIT_AUTHOR_NAME", "t"),
+    ("GIT_AUTHOR_EMAIL", "t@example.com"),
+    ("GIT_COMMITTER_NAME", "t"),
+    ("GIT_COMMITTER_EMAIL", "t@example.com"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+];
+
+const PLAN: &str = "[meta]\nbase='origin/main'\ntrunk='main'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\n";
+
+/// The fake gh: the repository read answers with main as the default branch and the asked name
+/// as GitHub's own; anything else is a 404. Every call is logged.
+const GH: &str = r#"#!/bin/sh
+echo "gh $*" >> 'ROOT/calls.log'
+cat > /dev/null
+r=''
+for a in "$@"; do case "$a" in repos/*) r="${a#repos/}" ;; esac; done
+case "$*" in
+  *\ repos/*\ -i) printf 'HTTP/2.0 200 OK\n\n{"default_branch":"main","full_name":"%s"}' "$r" ;;
+  *) printf 'HTTP/2.0 404 Not Found\n\n{}' ;;
+esac
+"#;
+
+fn git(d: &Path, a: &[&str]) -> String {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(d)
+        .args(a)
+        .envs(ENV)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{a:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+fn commit(d: &Path, f: &str, text: &str, msg: &str) -> String {
+    std::fs::write(d.join(f), text).unwrap();
+    git(d, &["add", f]);
+    git(d, &["commit", "-q", "-m", msg]);
+    git(d, &["rev-parse", "HEAD"])
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+struct Target {
+    repo: String,
+    origin: PathBuf,
+    seed: PathBuf,
+    work: PathBuf,
+    dir: PathBuf,
+}
+
+impl Target {
+    fn origin_wip(&self) -> String {
+        git(&self.origin, &["rev-parse", "refs/heads/wip/bob"])
+    }
+    fn origin_refs(&self) -> String {
+        git(
+            &self.origin,
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        )
+    }
+    /// the clone's own branches and its checkout: what "left exactly as it was" means
+    fn work_state(&self) -> String {
+        format!(
+            "{}\n{}\n{}",
+            git(
+                &self.work,
+                &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]
+            ),
+            git(&self.work, &["rev-parse", "HEAD"]),
+            git(&self.work, &["status", "--porcelain", "--untracked-files=all"])
+        )
+    }
+    fn local_wip(&self) -> String {
+        git(&self.work, &["rev-parse", "refs/heads/wip/bob"])
+    }
+    fn is_ancestor(&self, a: &str, b: &str) -> bool {
+        Command::new("git")
+            .arg("-C")
+            .arg(&self.work)
+            .args(["merge-base", "--is-ancestor", a, b])
+            .envs(ENV)
+            .status()
+            .unwrap()
+            .success()
+    }
+}
+
+struct W {
+    t: tempfile::TempDir,
+    gh: PathBuf,
+    targets: Vec<Target>,
+}
+
+/// How main moves after the wip was pushed: not at all, by a new file (the stand is clean), or by
+/// a change to the line the wip changed (the stand conflicts).
+#[derive(Clone, Copy, PartialEq)]
+enum Main {
+    Still,
+    Clean,
+    Conflict,
+}
+
+fn world(specs: &[(&str, Main)]) -> W {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let gh = root.join("gh");
+    std::fs::write(&gh, GH.replace("ROOT", &root.display().to_string())).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut targets = vec![];
+    for (i, (repo, main)) in specs.iter().enumerate() {
+        let origin = root.join(format!("origin{i}.git"));
+        let seed = root.join(format!("seed{i}"));
+        let work = root.join(format!("work{i}"));
+        let dir = root.join(format!("cake{i}"));
+        git(
+            root,
+            &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()],
+        );
+        git(root, &["init", "-q", "-b", "main", seed.to_str().unwrap()]);
+        git(&seed, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        commit(&seed, "a.txt", "a\n", "base a");
+        commit(&seed, "b.txt", "b\n", "base b");
+        git(&seed, &["push", "-q", "origin", "main"]);
+        git(&seed, &["checkout", "-q", "-b", "wip/bob"]);
+        commit(&seed, "a.txt", "a\nwip a\n", "wip: a");
+        commit(&seed, "b.txt", "b\nwip b\n", "wip: b");
+        git(&seed, &["push", "-q", "origin", "wip/bob"]);
+        git(
+            root,
+            &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()],
+        );
+        git(&work, &["checkout", "-q", "wip/bob"]);
+        git(&seed, &["checkout", "-q", "main"]);
+        match main {
+            Main::Still => {}
+            Main::Clean => {
+                commit(&seed, "d.txt", "d\n", "main: d");
+            }
+            Main::Conflict => {
+                commit(&seed, "a.txt", "a\nmain a\n", "main: a");
+            }
+        }
+        git(&seed, &["push", "-q", "origin", "main"]);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plan.toml"), PLAN).unwrap();
+        targets.push(Target {
+            repo: repo.to_string(),
+            origin,
+            seed,
+            work,
+            dir,
+        });
+    }
+    let file: String = targets
+        .iter()
+        .map(|x| {
+            format!(
+                "[[wip]]\nrepo = '{}'\nclone = '{}'\nbranch = 'wip/bob'\ndir = '{}'\n\n",
+                x.repo,
+                x.work.display(),
+                x.dir.display()
+            )
+        })
+        .collect();
+    std::fs::write(root.join("targets.toml"), file).unwrap();
+    W { t, gh, targets }
+}
+
+impl W {
+    fn cake(&self, more: &[&str]) -> Output {
+        let targets = self.t.path().join("targets.toml");
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(self.t.path())
+            .args(["stand", "--all", "--targets", targets.to_str().unwrap()])
+            .args(["--now", "1795953600"])
+            .args(more)
+            .env("CAKE_GH", &self.gh)
+            .envs(ENV)
+            .output()
+            .unwrap()
+    }
+    fn json(&self, more: &[&str]) -> (bool, Value) {
+        let mut a = vec!["--json"];
+        a.extend(more);
+        let o = self.cake(&a);
+        let v = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&o)));
+        (o.status.success(), v)
+    }
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.t.path().join("calls.log")).unwrap_or_default()
+    }
+}
+
+#[test]
+fn a_conflicting_wip_is_left_as_it_was_and_the_next_one_is_stood_and_pushed() {
+    let w = world(&[("o/b", Main::Conflict), ("o/a", Main::Clean)]);
+    let (b, a) = (&w.targets[0], &w.targets[1]);
+    let a_old = a.origin_wip();
+    let (b_origin, b_work) = (b.origin_refs(), b.work_state());
+
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(!ok, "a wip left untouched makes the exit nonzero: {v}");
+
+    // the conflicting wip: reported with its reason, nothing moved, no side ref written
+    assert_eq!(v[0]["repo"], "o/b", "{v}");
+    assert_eq!(v[0]["state"], "left-untouched", "{v}");
+    let why = v[0]["reason"].as_str().unwrap();
+    assert!(why.contains("conflict") && why.contains("a.txt"), "{why}");
+    assert_eq!(b.origin_refs(), b_origin, "origin of the conflicting wip unchanged");
+    assert_eq!(b.work_state(), b_work, "its clone's branches and checkout unchanged");
+    assert!(!b.dir.join("cake.lock").exists(), "and nothing was re-iced");
+
+    // the other one, after it: stood on the new main, re-iced, pushed with a lease
+    assert_eq!(v[1]["repo"], "o/a", "{v}");
+    assert_eq!(v[1]["state"], "stood-and-pushed", "{v}");
+    assert_eq!(v[1]["from"], a_old.as_str());
+    let new = a.origin_wip();
+    assert_ne!(new, a_old);
+    assert_eq!(v[1]["to"], new.as_str());
+    assert_eq!(a.local_wip(), new, "origin holds the clone's stood wip");
+    let main = git(&a.seed, &["rev-parse", "main"]);
+    assert!(a.is_ancestor(&main, &new), "the stood wip has the new main");
+    assert_eq!(
+        git(&a.work, &["show", &format!("{new}:a.txt")]),
+        "a\nwip a",
+        "the wip's change is kept"
+    );
+    assert_eq!(git(&a.work, &["show", &format!("{new}:d.txt")]), "d");
+    assert!(a.dir.join("cake.lock").is_file(), "re-iced after the stand");
+    // the backups keep the old tip, and are named in the outcome
+    let backups = v[1]["backups"].as_array().unwrap();
+    assert!(!backups.is_empty(), "{v}");
+    let kept = git(
+        &a.work,
+        &[
+            "for-each-ref",
+            "--points-at",
+            &a_old,
+            "--format=%(refname:short)",
+            "refs/heads/backup/",
+        ],
+    );
+    assert!(kept.starts_with("backup/wip-20261129-120000"), "{kept}");
+    assert!(w.calls().contains("repos/o/a -i"), "{}", w.calls());
+    assert!(!w.calls().contains("repos/o/b"), "{}", w.calls());
+}
+
+#[test]
+fn a_wip_that_is_not_behind_is_skipped_and_nothing_is_pushed() {
+    let w = world(&[("o/r", Main::Still)]);
+    let x = &w.targets[0];
+    let (origin, work) = (x.origin_refs(), x.work_state());
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "not-behind", "{v}");
+    assert_eq!(x.origin_refs(), origin);
+    assert_eq!(x.work_state(), work);
+    assert_eq!(w.calls(), "", "GitHub was not asked anything");
+    let o = w.cake(&["--apply"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("o/r wip/bob: not behind origin/main"), "{}", text(&o));
+}
+
+/// A dry run fetches (objects and the two remote-tracking refs), and changes no branch of the
+/// clone, no plan file and nothing on origin.
+#[test]
+fn a_dry_run_moves_no_branch_no_plan_file_and_nothing_on_origin() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let (origin, work) = (x.origin_refs(), x.work_state());
+    let (ok, v) = w.json(&[]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "would-stand", "{v}");
+    assert_eq!(x.origin_refs(), origin);
+    assert_eq!(x.work_state(), work);
+    assert_eq!(std::fs::read_to_string(x.dir.join("plan.toml")).unwrap(), PLAN);
+    assert!(!x.dir.join("cake.lock").exists());
+}
+
+/// A local wip with a commit origin never had is not stood: the flatten would carry it and the
+/// push would publish it. Nothing moves, here or on origin.
+#[test]
+fn a_local_commit_origin_never_had_is_left_for_its_owner() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let mine = commit(&x.work, "c.txt", "mine\n", "not pushed");
+    let (origin, work) = (x.origin_refs(), x.work_state());
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(!ok, "{v}");
+    assert_eq!(v[0]["state"], "left-untouched", "{v}");
+    let why = v[0]["reason"].as_str().unwrap();
+    assert!(why.contains("lacks") && why.contains(&mine[..12]), "{why}");
+    assert_eq!(x.origin_refs(), origin);
+    assert_eq!(x.work_state(), work);
+    assert_eq!(w.calls(), "", "GitHub was not asked anything");
+}
+
+/// The re-ice fails (a lock file `cake sync` cannot read): the stand is undone, the wip and its
+/// checkout are back where they were, the plan files are as they were, the backups stay, and
+/// nothing is pushed.
+#[test]
+fn a_failed_re_ice_undoes_the_stand() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    std::fs::write(x.dir.join("cake.lock"), "not a lock\n").unwrap();
+    let (origin, old) = (x.origin_refs(), x.local_wip());
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(!ok, "{v}");
+    assert_eq!(v[0]["state"], "reice-failed", "{v}");
+    let why = v[0]["reason"].as_str().unwrap();
+    assert!(why.contains("the stand was undone"), "{why}");
+    assert_eq!(x.local_wip(), old);
+    assert_eq!(git(&x.work, &["rev-parse", "HEAD"]), old);
+    assert_eq!(git(&x.work, &["status", "--porcelain"]), "", "the checkout went back too");
+    assert_eq!(
+        std::fs::read_to_string(x.dir.join("cake.lock")).unwrap(),
+        "not a lock\n"
+    );
+    assert_eq!(x.origin_refs(), origin, "nothing pushed");
+    assert!(!v[0]["backups"].as_array().unwrap().is_empty(), "{v}");
+}
+
+/// Another standing run holds the clone (its lock names a running process): this one leaves the
+/// wip to it. A lock whose holder is gone is taken over.
+#[test]
+fn a_clone_another_run_holds_is_left_to_it() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let lock = x.work.join(".git/cake-stand.lock");
+    std::fs::write(&lock, format!("{}\n", std::process::id())).unwrap();
+    let (origin, work) = (x.origin_refs(), x.work_state());
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(!ok, "{v}");
+    assert_eq!(v[0]["state"], "left-untouched", "{v}");
+    assert!(v[0]["reason"].as_str().unwrap().contains("another standing run"), "{v}");
+    assert_eq!(x.origin_refs(), origin);
+    assert_eq!(x.work_state(), work);
+    assert!(lock.exists(), "the holder's lock is not removed");
+    // the holder is gone: the lock is taken over and the stand goes on
+    std::fs::write(&lock, "999999999\n").unwrap();
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "stood-and-pushed", "{v}");
+    assert!(!lock.exists(), "released after the run");
+}
+
+#[test]
+fn a_second_run_is_a_no_op() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "stood-and-pushed", "{v}");
+    let (origin, work) = (x.origin_refs(), x.work_state());
+    let lock = std::fs::read(x.dir.join("cake.lock")).unwrap();
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "not-behind", "{v}");
+    assert_eq!(x.origin_refs(), origin);
+    assert_eq!(x.work_state(), work);
+    assert_eq!(std::fs::read(x.dir.join("cake.lock")).unwrap(), lock);
+}
+
+#[test]
+fn origin_moved_between_the_read_and_the_push_is_refused_and_origin_keeps_theirs() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    // someone else's commit, on origin under another branch
+    git(&x.seed, &["checkout", "-q", "-b", "theirs", "main"]);
+    let theirs = commit(&x.seed, "e.txt", "e\n", "theirs");
+    git(&x.seed, &["push", "-q", "origin", "theirs"]);
+    // the race: after cake read origin and before git sends, origin's wip moves. A pre-push hook
+    // in the clone runs exactly then.
+    let hook = x.work.join(".git/hooks/pre-push");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ngit --git-dir='{}' update-ref refs/heads/wip/bob {theirs}\nexit 0\n",
+            x.origin.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(!ok, "{v}");
+    assert_eq!(v[0]["state"], "stood-push-refused", "{v}");
+    let why = v[0]["reason"].as_str().unwrap();
+    assert!(why.contains("did not accept"), "{why}");
+    assert_eq!(x.origin_wip(), theirs, "origin keeps the commit pushed in the race");
+}
+
+#[test]
+fn an_empathic_wip_is_stood_in_its_clone_and_never_pushed() {
+    let w = world(&[("empathic/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let (old, origin) = (x.origin_wip(), x.origin_refs());
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "the push waiting for a signature is not a failure: {v}");
+    assert_eq!(v[0]["state"], "stood-push-waits-signature", "{v}");
+    assert!(v[0]["reason"].as_str().unwrap().contains("signature"), "{v}");
+    assert_eq!(x.origin_refs(), origin, "nothing was pushed");
+    let stood = x.local_wip();
+    assert_ne!(stood, old);
+    let main = git(&x.seed, &["rev-parse", "main"]);
+    assert!(x.is_ancestor(&main, &stood), "stood on the new main in the clone");
+    assert!(x.dir.join("cake.lock").is_file(), "and re-iced");
+    assert!(!v[0]["backups"].as_array().unwrap().is_empty(), "{v}");
+    // again: not stood a second time, still waiting, still not pushed
+    let work = x.work_state();
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "stood-push-waits-signature", "{v}");
+    assert_eq!(x.work_state(), work);
+    assert_eq!(x.origin_refs(), origin);
+    assert_eq!(w.calls(), "", "GitHub was not asked anything: no push was prepared");
+}
+
+#[test]
+fn a_flag_of_the_one_wip_stand_is_refused_with_all() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let origin = x.origin_refs();
+    for f in ["--push", "--flatten", "--fetch"] {
+        let o = w.cake(&[f, "--apply"]);
+        assert!(!o.status.success());
+        assert!(text(&o).contains("is not taken with it"), "{f}: {}", text(&o));
+    }
+    assert_eq!(x.origin_refs(), origin);
+}
