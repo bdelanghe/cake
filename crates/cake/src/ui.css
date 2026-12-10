@@ -82,6 +82,35 @@ div.feature .day-short{text-decoration:none}
 .acts{display:flex;flex-wrap:wrap;justify-content:center;gap:0 calc(var(--gap)*2);margin:0}
 .acts a{display:inline-flex;align-items:center;min-height:var(--tap);font-weight:700}
 .facts{margin:0;text-align:center}
+/* how cake works: each step a card of icing, acted out by a drawn cake maker, its number in a
+   bright bead, its name big; three a screen, beside each other on a wide one. Then who the cake
+   makers are, four small portraits a screen. The step's words come first for a screen reader;
+   its drawing is shown first by order:-1 */
+.how-steps{list-style:none;margin:0;padding:0;display:grid;gap:var(--gap);grid-template-columns:minmax(0,1fr)}
+.how-steps>li{display:flex;align-items:flex-start;gap:calc(var(--gap)*.75);background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(--r);box-shadow:var(--drop);padding:calc(var(--gap)/2) var(--gap)}
+.how-steps>li:nth-child(3n+2){rotate:.6deg}.how-steps>li:nth-child(3n+1){rotate:-.6deg}
+.cake-maker{flex:none;order:-1;margin:0;width:calc(var(--cake)*.8);text-align:center}
+.cake-maker-art{display:block;width:calc(var(--cake)*.55);height:auto;margin:0 auto}
+.cake-maker figcaption{font:700 var(--text-s)/1.15 var(--round)}
+.how-words{min-width:0}
+.how-words h2{margin:0;font-size:var(--text-l);text-transform:capitalize}
+.how-words p{margin:calc(var(--gap)/3) 0 0;font-size:var(--text-s);line-height:1.3}
+.how-n{display:inline-flex;align-items:center;justify-content:center;width:1.7em;height:1.7em;margin-right:calc(var(--gap)/3);border:var(--b) solid var(--ink);border-radius:var(--pill);background:var(--wip);color:var(--on-layer);vertical-align:.1em}
+.how-steps>li:nth-child(3n+2) .how-n{background:var(--iced)}.how-steps>li:nth-child(3n) .how-n{background:var(--bake)}
+.how-verb{font-size:var(--text-s)}
+.how-then{font-weight:700;font-size:var(--text-s);margin:calc(var(--gap)/2) 0 0}
+.credits{list-style:none;margin:calc(var(--gap)/2) 0 0;padding:0;display:grid;gap:var(--gap);grid-template-columns:repeat(2,minmax(0,1fr))}
+.credits li{display:flex;flex-direction:column;align-items:center;text-align:center;font-size:var(--text-s);line-height:1.3}
+.credits .cake-maker-art{width:calc(var(--cake)*.6)}
+.credits p{margin:0}
+@media (min-width:900px){
+ .how-steps{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .how-steps>li{flex-direction:column;justify-content:flex-start;text-align:center;padding:var(--gap)}
+ .cake-maker{width:calc(var(--cake)*1.4)}.cake-maker-art{width:100%}
+ .how-words p{font-size:var(--text-m)}.how-words .how-verb{font-size:var(--text-s)}
+ .credits{grid-template-columns:repeat(4,minmax(0,1fr))}
+ .credits .cake-maker-art{width:calc(var(--cake)*.8)}
+}
 .confetti{position:fixed;inset:0;z-index:2;overflow:hidden;pointer-events:none}
 .confetti i{position:absolute;top:0;left:calc(var(--i)*5.4% + 2%);width:var(--gap);height:calc(var(--gap)*1.3);border-radius:var(--b);opacity:0;background:var(--wip)}
 .confetti i:nth-child(5n+1){background:var(--iced)}.confetti i:nth-child(5n+2){background:var(--fridge)}

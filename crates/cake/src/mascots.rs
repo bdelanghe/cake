@@ -8,8 +8,9 @@
 //! one cake keeps one baker.
 //!
 //! Every drawing is original and only nods to its mascot (each member's `licence` says why that
-//! is fine). A drawing is an image with its own name (`role="img"` and an `aria-label` of the
-//! member's `alt`), and its figure's caption carries the callout as text. The hat's little
+//! is fine). Like every drawing in the shop, a drawing is hidden from a screen reader
+//! (`aria-hidden`); the member's `alt` is said in words beside it, in its figure's caption with
+//! the callout, or in its credit. The hat's little
 //! wiggle runs only under `prefers-reduced-motion: no-preference`.
 //!
 //! The hook for the page: [`figure`] for one cake's baker, [`how_html`] for the body of `/how`.
@@ -153,12 +154,14 @@ pub fn callout(m: &Member, step: &Step, cake: &str) -> String {
         .replace("{cake}", cake)
 }
 
-/// One cake maker with its callout under it: the hook a cake's page places.
+/// One cake maker with its callout under it: the hook a cake's page places. A screen reader
+/// hears the drawing told in words (the member's `alt`), then the callout.
 pub fn figure(m: &Member, callout: &str) -> String {
     format!(
-        "<figure class=\"cake-maker\" data-baker=\"{}\">{}<figcaption>{}</figcaption></figure>",
+        "<figure class=\"cake-maker\" data-baker=\"{}\">{}<figcaption><span class=\"vh\">{}. </span>{}</figcaption></figure>",
         esc(&m.key),
         svg(m),
+        esc(&m.alt),
         esc(callout)
     )
 }
@@ -189,32 +192,64 @@ fn verb_html(step: &Step) -> String {
     }
 }
 
-/// The body of `/how`: the steps in order, each acted out by the next member of the whole cast,
-/// each with the cake verb that does it; then who every cake maker is and whose they are.
-pub fn how_html() -> String {
+/// How many steps one screen of `/how` holds: three, each drawn big with its sentence.
+const STEPS_A_SCREEN: usize = 3;
+/// How many cake makers one screen of their credits holds: four small portraits, since a credit
+/// carries its licence in full and six of them do not fit a phone's window.
+const MAKERS_A_SCREEN: usize = 4;
+
+/// How many screens of `/how` hold the steps; the cake makers come after them.
+pub fn how_step_screens() -> usize {
+    steps().len().div_ceil(STEPS_A_SCREEN)
+}
+
+/// How many screens `/how` has: the steps, then who the cake makers are.
+pub fn how_screens() -> usize {
+    how_step_screens() + cast().len().div_ceil(MAKERS_A_SCREEN)
+}
+
+/// Screen `n` (from 1) of `/how`, or `None` past the last. First the steps in order, three a
+/// screen, each acted out by the next member of the whole cast, with its number, its one sentence
+/// and the cake verb that does it; then who every cake maker is and whose they are, four a screen,
+/// each drawn.
+pub fn how_html(n: usize) -> Option<String> {
     let h = how_data();
     let all = cast();
-    let mut b = String::from("<ol class=\"how-steps\">");
-    for (i, s) in h.step.iter().enumerate() {
-        let m = &all[i % all.len()];
-        b += &format!(
-            "<li><h2>{}</h2><p>{}</p><p>{}</p>{}</li>",
-            esc(&s.name),
-            esc(&s.says),
-            verb_html(s),
-            figure(m, &callout(m, s, &h.cake))
-        );
+    let first = n.checked_sub(1)?.saturating_mul(STEPS_A_SCREEN);
+    if n <= how_step_screens() {
+        let mut b = format!("<ol class=\"how-steps\" start=\"{}\">", first + 1);
+        for (i, s) in h.step.iter().enumerate().skip(first).take(STEPS_A_SCREEN) {
+            let m = &all[i % all.len()];
+            b += &format!(
+                "<li><div class=\"how-words\"><h2><span class=\"how-n\">{}</span> {}</h2><p>{}</p><p class=\"how-verb\">{}</p></div>{}</li>",
+                i + 1,
+                esc(&s.name),
+                esc(&s.says),
+                verb_html(s),
+                figure(m, &callout(m, s, &h.cake))
+            );
+        }
+        return Some(b + "</ol>");
     }
-    b += &format!("</ol><h2>{}</h2><ul class=\"credits\">", esc(&h.credits));
-    for m in all {
+    let first = (n - how_step_screens() - 1).saturating_mul(MAKERS_A_SCREEN);
+    if first >= all.len() {
+        return None;
+    }
+    let mut b = format!("<h2>{}</h2><ul class=\"credits\">", esc(&h.credits));
+    for m in all.iter().skip(first).take(MAKERS_A_SCREEN) {
         let line = h
             .credit
             .replace("{name}", &m.name)
             .replace("{nod}", &m.nod)
             .replace("{licence}", &m.licence);
-        b += &format!("<li>{}</li>", esc(&line));
+        b += &format!(
+            "<li>{}<p><span class=\"vh\">{}. </span>{}</p></li>",
+            svg(m),
+            esc(&m.alt),
+            esc(&line)
+        );
     }
-    b + "</ul>"
+    Some(b + "</ul>")
 }
 
 const INK: &str = "var(--on-layer, #2b2350)";
@@ -541,15 +576,14 @@ fn body(key: &str) -> (String, f64) {
     }
 }
 
-/// The member's drawing: an image with the member's `alt` as its name.
+/// The member's drawing. Like every drawing in the shop it is hidden from a screen reader, which
+/// hears the member's `alt` in words beside it instead (see [`figure`]).
 pub fn svg(m: &Member) -> String {
     let b = dressed(&m.key);
     format!(
-        "<svg class=\"cake-maker-art\" viewBox=\"0 0 64 64\" role=\"img\" aria-label=\"{alt}\" focusable=\"false\">\
-<title>{alt}</title>\
+        "<svg class=\"cake-maker-art\" viewBox=\"0 0 64 64\" aria-hidden=\"true\" focusable=\"false\">\
 <style>@media (prefers-reduced-motion: no-preference) {{ .cm-hat {{ transform-box: fill-box; transform-origin: 50% 100%; animation: cm-wiggle 2.6s ease-in-out infinite; }} }} @keyframes cm-wiggle {{ 0%, 100% {{ rotate: 0deg; }} 50% {{ rotate: -7deg; }} }}</style>\
-{b}</svg>",
-        alt = esc(&m.alt),
+{b}</svg>"
     )
 }
 
@@ -626,8 +660,13 @@ mod tests {
         let ferris = cast().iter().find(|m| m.key == "ferris").unwrap();
         assert_eq!(callout(ferris, step("ice").unwrap(), "lemon-drizzle"), "Ferris is icing lemon-drizzle");
         let f = figure(ferris, "Ferris is icing lemon-drizzle");
-        assert!(f.contains("<figcaption>Ferris is icing lemon-drizzle</figcaption>"));
-        assert!(f.contains(&format!("role=\"img\" aria-label=\"{}\"", esc(&ferris.alt))));
+        // the drawing is hidden from a screen reader, which hears it told in words, then the callout
+        assert!(f.contains(&format!(
+            "<figcaption><span class=\"vh\">{}. </span>Ferris is icing lemon-drizzle</figcaption>",
+            esc(&ferris.alt)
+        )));
+        assert!(f.contains("<svg class=\"cake-maker-art\" viewBox=\"0 0 64 64\" aria-hidden=\"true\""));
+        assert!(!f.contains("role=\"img\""));
     }
 
     #[test]
@@ -675,16 +714,31 @@ mod tests {
                 assert!(crate::USAGE.contains(&format!("\n  {verb} [{flag}")), "cake {v} is in the usage");
             }
         }
-        let h = how_html();
-        assert_eq!(h.matches("<li><h2>").count(), 6);
+        // three a screen: the six steps on two, then the cake makers, and nothing past the last
+        assert_eq!(how_step_screens(), 2);
+        assert_eq!(how_screens(), 2 + cast().len().div_ceil(4));
+        assert!(how_html(0).is_none() && how_html(how_screens() + 1).is_none());
+        let screens: Vec<String> = (1..=how_screens()).map(|n| how_html(n).unwrap()).collect();
+        let h = screens.concat();
+        for s in &screens[..2] {
+            assert_eq!(s.matches("</div><figure class=\"cake-maker\"").count(), 3, "{s}");
+        }
+        // the list keeps counting on its second screen
+        assert!(screens[1].starts_with("<ol class=\"how-steps\" start=\"4\">"), "{}", screens[1]);
+        assert!(h.contains("<h2><span class=\"how-n\">4</span> cut</h2>"), "{h}");
         assert_eq!(h.matches("<li>").count(), 6 + cast().len(), "six steps, then one credit each");
         assert!(!h.contains("<a "), "no links: the page names no host");
         assert!(h.contains("is icing your cake"));
-        assert!(h.contains("<p><code>cake bake --apply</code></p>"));
-        assert!(h.contains("<p>No cake verb does this yet: the batter bake is not built.</p>"));
+        assert!(h.contains("<p class=\"how-verb\"><code>cake bake --apply</code></p>"));
+        assert!(h.contains("<p class=\"how-verb\">No cake verb does this yet: the batter bake is not built.</p>"));
         assert!(h.contains("<code>cake plate</code> (also <code>cake pin</code>)"));
-        assert!(h.contains("<p><code>cake ice</code></p>"));
-        assert_eq!(h.matches("<ul class=\"credits\">").count(), 1);
+        assert!(h.contains("<p class=\"how-verb\"><code>cake ice</code></p>"));
+        assert_eq!(h.matches("<ul class=\"credits\">").count(), cast().len().div_ceil(4));
         assert!(h.contains("Ferris, for Rust: Ferris is CC0"));
+        // every drawing is hidden from a screen reader, and every cake maker is told in words
+        assert_eq!(h.matches("<svg ").count(), h.matches("aria-hidden=\"true\"").count(), "{h}");
+        for m in cast() {
+            assert!(h.contains(&format!("<span class=\"vh\">{}. </span>", esc(&m.alt))), "{}", m.key);
+        }
     }
 }

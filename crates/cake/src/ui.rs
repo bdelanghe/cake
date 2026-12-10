@@ -45,6 +45,7 @@ use anyhow::{Context, Result, bail};
 use cake_core::{cut::Cut, pins::Pins};
 use serde_json::Value;
 
+use crate::mascots;
 use crate::watch::{Targets, Wip};
 
 pub(crate) mod art;
@@ -721,7 +722,7 @@ impl Ui {
         Ok(match parts.as_slice() {
             [""] => self.window(query, page_no),
             ["attention"] => self.attention(page_no),
-            ["how"] => Some(self.how()),
+            ["how"] => self.how(page_no),
             ["bakers"] => self.bakers_page(page_no),
             ["c", owner, name] => self.repo_page(owner, name),
             ["t", n] => {
@@ -1214,22 +1215,21 @@ impl Ui {
         Some(self.page("cake shop: bakers", "Bakers", Door::Bakers, &b))
     }
 
-    /// `/how`: how cake works in five steps plus the handoff to Changeling. No prices, carts or
-    /// sales anywhere: this is a window to look through, not a storefront to buy from.
-    fn how(&self) -> String {
-        let mut b = String::from("<ol>");
-        b += "<li>wip: one commit holds everything in flight, on a branch named wip/&lt;you&gt;.</li>";
-        b += "<li>plan: slices carve that one commit by intent, each named for what it changes.</li>";
-        b += "<li>ice: every hunk gets a home; a plan that leaves one out is not iced.</li>";
-        b += "<li>bake: each slice builds on its own, so a broken slice never ships with the rest.</li>";
-        b += "<li>serve: pull requests open on GitHub, one per slice.</li>";
-        let changeling = match self.targets.changeling.as_deref() {
-            Some(at) => format!("<a href=\"{}\">Changeling</a>", esc(at.trim_end_matches('/'))),
-            None => "Changeling".to_string(),
-        };
-        b += &format!("<li>review and land: follow a served slice into {changeling}. cake does not grow its own review screen.</li>");
-        b += "</ol>";
-        self.page("cake shop: how cake works", "How cake works", Door::How, &b)
+    /// `/how` and `/how?page=<n>`: how cake works, from `how.toml` and the cake makers
+    /// ([`mascots::how_html`]): the steps three a screen, each acted out by a drawn cake maker,
+    /// the handoff to Changeling after the last step, then who the cake makers are. No prices,
+    /// carts or sales anywhere: this is a window to look through, not a storefront to buy from.
+    fn how(&self, page_no: usize) -> Option<String> {
+        let mut b = mascots::how_html(page_no)?;
+        if page_no == mascots::how_step_screens() {
+            let changeling = match self.targets.changeling.as_deref() {
+                Some(at) => format!("<a href=\"{}\">Changeling</a>", esc(at.trim_end_matches('/'))),
+                None => "Changeling".to_string(),
+            };
+            b += &format!("<p class=\"how-then\">Then review and land: follow a served slice into {changeling}. cake does not grow its own review screen.</p>");
+        }
+        b += &rotary("/how", page_no, page_no < mascots::how_screens(), "of how cake works");
+        Some(self.page("cake shop: how cake works", "How cake works", Door::How, &b))
     }
 
     /// `/c/<owner>/<name>`: the screen of a cake that is not a configured target, so a
