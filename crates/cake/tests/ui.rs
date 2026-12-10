@@ -1018,6 +1018,18 @@ fn there_are_no_write_endpoints() {
     assert_eq!(request(&s, "HEAD", "/").0, 200);
 }
 
+/// The screen for what is not there gives the way back as a link in the page itself, named for
+/// where it leads: not a pointer to something seen ("the doors on the sign") that a screen reader
+/// cannot find by that name.
+#[test]
+fn the_screen_for_what_is_not_there_links_back_to_the_cakes() {
+    let s = start();
+    let (st, b) = request(&s, "GET", "/nope");
+    assert_eq!(st, 404);
+    assert!(b.contains("<p>There is no such screen in the cake shop. <a href=\"/\">Back to the cakes</a></p>"), "{b}");
+    assert!(!b.contains("doors on the sign"), "{b}");
+}
+
 #[test]
 fn page_text_is_escaped() {
     let s = start();
