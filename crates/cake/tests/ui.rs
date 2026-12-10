@@ -1323,3 +1323,34 @@ fn an_owner_with_only_a_snapshot_is_a_baker_after_the_owners_of_targets() {
     assert!(p.contains("href=\"/c/p/pie\""), "p's cake is not on its shelf: {p}");
     assert!(get(&s, "/c/p/pie").contains("<h1>The p/pie cake</h1>"));
 }
+
+/// A repository with no wip where his pull requests are open is a cake too (the snapshot's
+/// `no_wip`): it stands on the baker's shelf, and its own screen lists those pull requests in
+/// words, a few of them and then "And more."
+#[test]
+fn a_repository_with_no_wip_is_a_cake_whose_slices_are_his_open_pull_requests() {
+    let s = start_with(|root| {
+        let pulls: Vec<serde_json::Value> = (1..=7)
+            .map(|n| serde_json::json!({ "number": n, "title": format!("A <new> mark {n}"), "draft": n == 1, "head_ref": format!("mark-{n}") }))
+            .collect();
+        let others = serde_json::json!([
+            { "repo": "loose", "default_branch": "main", "pulls": pulls, "private": false, "description": "Marks & more" },
+            // a row with no pull request is not a cake
+            { "repo": "bare", "default_branch": "main", "pulls": [], "private": false },
+        ]);
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": [], "no_wip": others });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let shelf = get(&s, "/?baker=o");
+    assert!(shelf.contains("<a class=\"cake\" href=\"/c/o/loose\">"), "{shelf}");
+    assert!(shelf.contains("<span class=\"cake-name\">loose</span><span class=\"vh\">: 7 pull requests open, and no wip here.</span>"), "{shelf}");
+    assert!(!shelf.contains("/c/o/bare"), "{shelf}");
+    let b = get(&s, "/c/o/loose");
+    assert!(b.contains("<h1>The o/loose cake</h1>"), "{b}");
+    assert!(b.contains("<p>Marks &amp; more</p><p>7 pull requests open, and no wip here.</p>"), "{b}");
+    assert!(b.contains("<li>Pull request 1: A &lt;new&gt; mark 1, still in draft.</li><li>Pull request 2: A &lt;new&gt; mark 2, ready for review.</li>"), "{b}");
+    // five of the seven, then that there are more: never how many
+    assert_eq!(b.matches("<li>Pull request ").count(), 5, "{b}");
+    assert!(b.contains("</ul><p>And more.</p>"), "{b}");
+    assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"true\">"), "{b}");
+}
