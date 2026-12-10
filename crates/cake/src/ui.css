@@ -30,16 +30,18 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
 .sign img{height:var(--face);width:auto}
 .name{font:800 var(--text-l)/1.2 var(--round);margin:0}
 /* the shop's name bursts out of the sign: bigger than the sign's own height, tilted, spilling up
-   over the awning and past the page's edge. It and its sprinkles take no clicks (the doors beside
-   it stay reachable), and the page never scrolls sideways for it */
+   over the awning, its sprinkles popping out in an arc over the top. It stays inside the page's edges, so no sprinkle of it is cut in half there.
+   It spills down into the main element only on a page whose heading is not drawn (.quiet, wide screens
+   only), so it never lands on words. It and its sprinkles take no clicks (the doors beside it
+   stay reachable), and the page never scrolls sideways for it */
 html,body{overflow-x:clip}
-.sign .name{position:relative;z-index:3;pointer-events:none;line-height:0;margin:calc(var(--face)*.3) 0 calc(var(--face)*-1.6) 0}
+.sign .name{position:relative;z-index:3;pointer-events:none;line-height:0;margin:calc(var(--face)*.3) 0 calc(var(--gap)/2) 0}
 .sign .wordmark{height:calc(var(--face)*3.2);width:auto;rotate:-4deg;scale:1.12;transform-origin:left center;filter:drop-shadow(var(--drop))}
 .ink-dark{display:none}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .ink-light{display:none}:root:not([data-theme="light"]) .ink-dark{display:inline}}
 :root[data-theme="dark"] .ink-light{display:none}:root[data-theme="dark"] .ink-dark{display:inline}
 .burst{position:absolute;inset:0;pointer-events:none}
-.burst i{position:absolute;left:calc(18% + var(--i)*6.5%);top:calc(50% + (var(--i) - 5.5)*var(--i)*1.4%);width:calc(var(--gap)*.9);height:calc(var(--gap)*.38);border-radius:var(--pill);background:var(--wip);rotate:calc(var(--i)*47deg);translate:calc((var(--i) - 5.5)*var(--gap)*.9) calc(var(--gap)*-2.4 + var(--i)*var(--gap)*.45)}
+.burst i{position:absolute;left:calc(18% + var(--i)*6.5%);top:calc(8% + (var(--i) - 5.5)*(var(--i) - 5.5)*1.4%);width:calc(var(--gap)*.9);height:calc(var(--gap)*.38);border-radius:var(--pill);background:var(--wip);rotate:calc(var(--i)*47deg);translate:calc((var(--i) - 5.5)*var(--gap)*.5) calc(var(--gap)*-2.4)}
 .burst i:nth-child(4n+1){background:var(--iced)}.burst i:nth-child(4n+2){background:var(--bake)}.burst i:nth-child(4n+3){background:var(--serve)}
 .burst i:nth-child(3n){width:calc(var(--gap)*.5);height:calc(var(--gap)*.5)}
 .sign nav{margin-left:auto}
@@ -49,6 +51,14 @@ html,body{overflow-x:clip}
 .doors a.how{justify-content:center;padding:0;font-size:var(--text-l)}
 .baker-art{flex:none;width:var(--face);height:var(--face)}
 main{flex:1;min-height:0;display:flex;flex-direction:column;padding:0 var(--gap) var(--gap)}
+/* the words keep a halo of the page around them, so no sprinkle behind is drawn through a letter */
+main{text-shadow:0 0 var(--line) var(--page),0 0 calc(var(--line)*2) var(--page)}
+/* words on a box of their own colour stand on that box, not on the page, so no halo of the page */
+main :is(.card,pre,.doors){text-shadow:none}
+/* a screen of one thing (what needs you): it takes the room left, and a rotary that ends a
+   screen sits at the foot of the window as on the shop's own, so no empty band hangs below */
+main>.day{flex:1}
+main>.rotary:last-child{margin-top:auto}
 .cake-art{flex:none;display:block;width:var(--cake);height:auto}
 /* the window: the cake of the day takes all the room the shelf and the rotary leave */
 .window{flex:1;min-height:0;display:grid;gap:var(--gap);grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto auto}
@@ -61,6 +71,10 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;padding:0 var(--gap)
 .day-short{display:block;font-weight:700;text-decoration:underline;text-underline-offset:var(--line)}
 div.feature .day-short{text-decoration:none}
 .told{flex-direction:row;gap:var(--gap);text-align:left}
+/* the words beside the cake keep a line short enough to read, and its action lines up with them */
+.told>div{max-width:calc(var(--cake)*5)}
+.told .day-name{margin:calc(var(--gap)/3) 0}
+.told .acts{justify-content:flex-start}
 .shelf{list-style:none;margin:0;padding:0 0 calc(var(--gap)/2);display:grid;gap:var(--gap);grid-template-columns:repeat(3,minmax(0,1fr));align-items:end;border-bottom:var(--plank) solid var(--ink);border-radius:0 0 var(--r) var(--r)}
 .cake{display:flex;flex-direction:column;align-items:center;text-align:center;min-height:var(--tap);text-decoration:none}
 .cake .cake-art{width:min(100%,24svh)}
@@ -121,13 +135,21 @@ div.feature .day-short{text-decoration:none}
  .cake-art.epic{height:min(62svh,42vw)}
  .shelf{align-self:end}
  .told .cake-art.epic{height:min(50svh,34vw)}
+ .quiet .sign .name{margin-bottom:calc(var(--face)*-1.6)}
  .stand{grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
  .cake-art.big{height:min(56svh,40vw)}
  .slice-art{width:min(calc(var(--cake)*1.5),70%,20svh)}
 }
 @media (max-width:899px){
- .sign{padding:calc(var(--gap)/3) var(--gap)}.sign nav{margin-left:0;width:100%}.sign .name{margin-bottom:calc(var(--gap)/2)}
+ /* a narrow screen is one column down the middle: the sign and its doors are centred, and on a
+    screen of one thing so is its heading, over the centred cake; a page of words keeps its
+    heading at the left edge with them */
+ .sign{padding:calc(var(--gap)/3) var(--gap);justify-content:center}.sign nav{margin-left:0;width:100%}
+ .sign .wordmark{transform-origin:center}
+ .sign .doors{justify-content:center}
+ main:has(>.day)>h1{text-align:center}
  .told{flex-direction:column;text-align:center}
+ .told .acts{justify-content:center}
 }
 /* a served piece, drawn in its place in the cake: at rest it is gone, and the gap shows */
 .piece{opacity:0}
