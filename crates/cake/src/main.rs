@@ -56,7 +56,7 @@ macro_rules! print {
 const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/slice/cut.toml (or pr.toml, its first name)] [--out DIR] [--json]
   hook pre-tool-use [--log FILE]   log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input
   budget [--for background|key-run] [--pool rest|graphql] [--github gh] [--json]   read-only (GET /rate_limit is outside the hourly limits; do not poll it in a tight loop): what is left of GitHub's hourly REST and GraphQL limits and when each resets, one line per pool, result first. The last 1500 of each pool (or half its limit, if less) are kept for runs under the owner's key (a landing, a signed serve): for a background caller (the default) a pool at or under that says `wait:`; for key-run a pool says `wait:` only when it is empty. --pool asks about the one pool a caller uses. Exit 0 go, 1 wait, 2 could not read. Before reading GitHub in a script: cake budget --pool rest || stop
-  hub proxy [--socket PATH] [--listen 127.0.0.1:PORT] [--upstream URL] [--log FILE]   a logging passthrough to GitHub, serving until stopped: gh reaches it by its http_unix_socket setting (PATH, default $XDG_STATE_HOME/cake-hub/github.sock, this user only), anything else by the loopback address, naming itself with an X-Cake-Caller header. Each call goes on to URL (default https://api.github.com) under the hub's own token (GH_TOKEN, else `gh auth token`, read once; the caller's token is dropped, and the hub's is never printed) and its answer streams back. One JSON line per call to FILE (default spend.jsonl beside the socket): time, caller (on the socket the process name and pid, on TCP the header or the address), user agent, method, path (never the query), GraphQL operation, status and GitHub's x-ratelimit-* headers. GET /_cake/spend answers the last hour's totals per caller and per resource, and is never forwarded. It only logs and passes through: nothing is refused or cached yet
+  hub proxy [--socket PATH] [--listen 127.0.0.1:PORT] [--upstream URL] [--log FILE] [--loop-limit N] [--on-reserve CMD]   a logging proxy to GitHub that keeps the reserve for key runs, serving until stopped: gh reaches it by its http_unix_socket setting (PATH, default $XDG_STATE_HOME/cake-hub/github.sock, this user only), anything else by the loopback address, naming itself with an X-Cake-Caller header. Each call goes on to URL (default https://api.github.com) under the hub's own token (GH_TOKEN, else `gh auth token`, read once; the caller's token is dropped, and the hub's is never printed) and its answer streams back. One JSON line per call to FILE (default spend.jsonl beside the socket): time, caller (on the socket the process name and pid, on TCP the header or the address), user agent, method, path (never the query), GraphQL operation, status and GitHub's x-ratelimit-* headers. GET /_cake/spend answers the last hour's totals per caller and per resource, refusals per caller, and is never forwarded. Each caller is a key run or background: on the socket a key run is a process that holds, or descends from one that holds, a lease (a file named by its pid in key-runs beside the socket, under 12 hours old); on TCP one that sends X-Cake-Caller-Kind: key-run. A background call to a pool (core, graphql, search, ...) whose last x-ratelimit-* answer left `cake budget`'s reserve or less, in a window not yet over, gets a 429 (GitHub budget reserve reached: N of M <pool> left until HH:MMZ; key runs only.) with Retry-After and is never sent; a pool not yet seen is no reason to refuse. A background caller sending one request (method, path and query; a GraphQL body) more than N times a minute (default 20, 0 never) gets a 429 that says it is looping. Each refusal is logged with refused: reserve or loop. The first answer in a window that puts a pool at its reserve runs CMD (split on spaces, no shell) with the pool, remaining and reset appended, never waited for; the fleet points it at chitin say. Nothing is cached yet
   where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]]; declared only, not yet used to act; a [[bakehouse]] gh_user is the shop's reading token and declares nothing; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
@@ -1164,11 +1164,14 @@ fn main() -> Result<()> {
             }
         }
         Some("hub") => {
-            // `cake hub proxy` (cake-gh src/hub): the GitHub network proxy. Names the caller, logs
-            // what each call spent, passes it on; refuses nothing, caches nothing. Serves until stopped.
+            // `cake hub proxy` (cake-gh src/hub): the GitHub network proxy. Names the caller, keeps
+            // the reserve for key runs, refuses loops, logs what each call spent, passes it on;
+            // caches nothing. Serves until stopped.
             use cake_gh::hub;
             if args.get(1).map(String::as_str) != Some("proxy") {
-                bail!("usage: cake hub proxy [--socket PATH] [--listen 127.0.0.1:PORT] [--upstream URL] [--log FILE]");
+                bail!(
+                    "usage: cake hub proxy [--socket PATH] [--listen 127.0.0.1:PORT] [--upstream URL] [--log FILE] [--loop-limit N] [--on-reserve CMD]"
+                );
             }
             let socket = match arg(&args, "--socket", "").as_str() {
                 "" => hub::default_socket(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
@@ -1187,12 +1190,24 @@ fn main() -> Result<()> {
                 f => PathBuf::from(f),
             };
             let upstream = arg(&args, "--upstream", hub::GITHUB);
+            let loop_limit = match arg(&args, "--loop-limit", "").as_str() {
+                "" => hub::LOOP_LIMIT,
+                n => n
+                    .parse::<usize>()
+                    .map_err(|_| anyhow::anyhow!("--loop-limit takes a whole number (0 turns it off), not {n:?}"))?,
+            };
+            // a program and its first words, split on whitespace (no shell); the hub appends the
+            // pool's name, remaining and reset
+            let on_reserve: Vec<String> = arg(&args, "--on-reserve", "").split_whitespace().map(str::to_string).collect();
             let opts = hub::Options {
+                leases: Some(hub::default_leases(&socket)),
                 socket: Some(socket),
                 listen,
                 upstream: upstream.clone(),
                 token: Some(hub::token()?),
                 log: Some(log),
+                loop_limit,
+                on_reserve: (!on_reserve.is_empty()).then_some(on_reserve),
             };
             hub::serve(opts, |h| eprintln!("{}", h.describe(&upstream)))?;
         }

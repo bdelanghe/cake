@@ -6,8 +6,16 @@
 //! else it is its peer address. The header is stripped here, so GitHub never sees it. The
 //! User-Agent is kept (gh's says `Agent/claude-code_…` when an agent is calling), and forwarded
 //! as it came.
+//!
+//! Who also says what kind of caller it is, for the Budget layer: a key run, or background. On
+//! the socket a caller is a key run when it or an ancestor holds a key-run lease ([`super::lease`]);
+//! on TCP when it sends `X-Cake-Caller-Kind: key-run`. That header is never believed on the
+//! socket, where the kernel names the caller, and it is stripped too. Everything else is
+//! background.
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use http::Request;
@@ -16,8 +24,15 @@ use serde::Serialize;
 use tower_layer::Layer;
 use tower_service::Service;
 
+use super::lease;
+use crate::reserve::Caller as Kind;
+
 /// The header a TCP caller names itself with. Stripped before anything is forwarded.
 pub const CALLER_HEADER: &str = "x-cake-caller";
+
+/// The header a TCP caller says it is a key run with (`key-run`). Believed on TCP only; stripped
+/// on both listeners.
+pub const KIND_HEADER: &str = "x-cake-caller-kind";
 
 /// The longest caller name kept from the header.
 const NAME_MAX: usize = 80;
@@ -46,6 +61,8 @@ pub struct Caller {
     pub peer: Option<String>,
     /// the request's User-Agent
     pub agent: Option<String>,
+    /// `key-run` or `background`, for the reserve
+    pub kind: Kind,
 }
 
 /// A header value as a name: trimmed, control characters dropped, at most [`NAME_MAX`]
@@ -71,8 +88,8 @@ pub fn name(
                 label: process.clone().unwrap_or_else(|| format!("pid {pid}")),
                 pid: Some(*pid),
                 process,
-                peer: None,
                 agent,
+                ..Caller::default()
             }
         }
         Some(Peer::Socket { pid: None }) => Caller {
@@ -120,15 +137,45 @@ pub fn process_name(_pid: i32) -> Option<String> {
     None
 }
 
-/// The Who layer: puts a [`Caller`] on each request and strips `X-Cake-Caller`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WhoLayer;
+/// The kind of one request's caller: a key run when a TCP caller says `key-run` in
+/// [`KIND_HEADER`], or when a socket caller (or an ancestor) holds a lease in `leases`;
+/// background otherwise, and always when there is no lease directory and no TCP header.
+pub fn kind(peer: Option<&Peer>, header: Option<&str>, leases: Option<&Path>) -> Kind {
+    match peer {
+        Some(Peer::Tcp(_)) if header.is_some_and(|h| h.trim().eq_ignore_ascii_case("key-run")) => {
+            Kind::KeyRun
+        }
+        Some(Peer::Socket { pid: Some(pid) }) if leases.is_some_and(|d| lease::held(d, *pid)) => {
+            Kind::KeyRun
+        }
+        _ => Kind::Background,
+    }
+}
+
+/// The Who layer: puts a [`Caller`] on each request and strips `X-Cake-Caller` and
+/// `X-Cake-Caller-Kind`. `leases` is the key-run lease directory; none makes every socket
+/// caller background.
+#[derive(Debug, Clone, Default)]
+pub struct WhoLayer {
+    leases: Option<Arc<PathBuf>>,
+}
+
+impl WhoLayer {
+    pub fn new(leases: Option<PathBuf>) -> Self {
+        WhoLayer {
+            leases: leases.map(Arc::new),
+        }
+    }
+}
 
 impl<S> Layer<S> for WhoLayer {
     type Service = Who<S>;
 
     fn layer(&self, inner: S) -> Who<S> {
-        Who { inner }
+        Who {
+            inner,
+            leases: self.leases.clone(),
+        }
     }
 }
 
@@ -136,6 +183,7 @@ impl<S> Layer<S> for WhoLayer {
 #[derive(Debug, Clone)]
 pub struct Who<S> {
     inner: S,
+    leases: Option<Arc<PathBuf>>,
 }
 
 impl<S, B> Service<Request<B>> for Who<S>
@@ -153,11 +201,17 @@ where
     fn call(&mut self, mut req: Request<B>) -> S::Future {
         // `remove` takes every value of the header and returns the first
         let header = req.headers_mut().remove(CALLER_HEADER);
-        let caller = name(
+        let kind_header = req.headers_mut().remove(KIND_HEADER);
+        let mut caller = name(
             req.extensions().get::<Peer>(),
             header.as_ref().and_then(|v| v.to_str().ok()),
             req.headers().get(USER_AGENT).and_then(|v| v.to_str().ok()),
             process_name,
+        );
+        caller.kind = kind(
+            req.extensions().get::<Peer>(),
+            kind_header.as_ref().and_then(|v| v.to_str().ok()),
+            self.leases.as_deref().map(PathBuf::as_path),
         );
         req.extensions_mut().insert(caller);
         self.inner.call(req)
@@ -205,6 +259,26 @@ mod tests {
         assert_eq!(c.label, "127.0.0.1");
         let c = name(Some(&Peer::Tcp(addr)), Some("x".repeat(200).as_str()), None, gh);
         assert_eq!(c.label.len(), NAME_MAX);
+    }
+
+    #[test]
+    fn a_key_run_is_a_tcp_caller_that_says_so_or_a_socket_caller_with_a_lease() {
+        let addr: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        let tcp = Peer::Tcp(addr);
+        assert_eq!(kind(Some(&tcp), Some(" Key-Run "), None), Kind::KeyRun);
+        assert_eq!(kind(Some(&tcp), Some("background"), None), Kind::Background);
+        assert_eq!(kind(Some(&tcp), None, None), Kind::Background);
+
+        let me = Peer::Socket {
+            pid: Some(std::process::id() as i32),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(kind(Some(&me), Some("key-run"), Some(dir.path())), Kind::Background, "never on the socket");
+        let _lease = lease::hold(dir.path()).unwrap();
+        assert_eq!(kind(Some(&me), None, Some(dir.path())), Kind::KeyRun);
+        assert_eq!(kind(Some(&me), None, None), Kind::Background, "no lease directory");
+        assert_eq!(kind(Some(&Peer::Socket { pid: None }), None, Some(dir.path())), Kind::Background);
+        assert_eq!(kind(None, Some("key-run"), Some(dir.path())), Kind::Background);
     }
 
     #[test]

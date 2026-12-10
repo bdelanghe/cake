@@ -2,11 +2,12 @@
 //! fake plain-http GitHub, driven with raw HTTP/1.1 the way gh sends it over `http_unix_socket`.
 #![cfg(feature = "hub")]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use cake_gh::hub::{Hub, Options};
+use cake_gh::hub::{Hub, LOOP_LIMIT, Options, lease, now};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
@@ -48,30 +49,66 @@ async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> String {
     }
 }
 
+/// What the fake GitHub says is left of each pool, as (remaining, reset), out of 5000: 4321
+/// left, resetting at 1797002411, unless a test sets it.
+#[derive(Clone, Default)]
+struct Rates(Arc<Mutex<HashMap<&'static str, (u64, u64)>>>);
+
+impl Rates {
+    fn set(&self, resource: &'static str, remaining: u64, reset: u64) {
+        self.0.lock().unwrap().insert(resource, (remaining, reset));
+    }
+
+    fn get(&self, resource: &str) -> (u64, u64) {
+        self.0.lock().unwrap().get(resource).copied().unwrap_or((4321, 1_797_002_411))
+    }
+}
+
 /// A fake GitHub on loopback, plain http: answers every request with GitHub's rate-limit
-/// headers (`graphql` for `POST /graphql`, `core` otherwise), 404 under `/missing`, and keeps
-/// each request it saw, whole.
-async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+/// headers from `Rates` (`graphql` for `POST /graphql`, `core` otherwise), 404 under
+/// `/missing`, `GET /rate_limit` with the `core` and `graphql` pools in its body and no
+/// rate-limit headers, and keeps each request it saw, whole.
+async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let rates = Rates::default();
     let kept = seen.clone();
+    let left = rates.clone();
     tokio::spawn(async move {
         loop {
             let (mut s, _) = l.accept().await.unwrap();
             let kept = kept.clone();
+            let left = left.clone();
             tokio::spawn(async move {
                 let req = read_request(&mut s).await;
+                let pool = |name: &str| {
+                    let (remaining, reset) = left.get(name);
+                    format!(r#"{{"limit":5000,"used":{},"remaining":{remaining},"reset":{reset}}}"#, 5000 - remaining)
+                };
                 let (status, resource, body) = if req.starts_with("POST /graphql ") {
-                    ("200 OK", "graphql", r#"{"data":{"viewer":{"login":"octocat"}}}"#)
+                    ("200 OK", Some("graphql"), r#"{"data":{"viewer":{"login":"octocat"}}}"#.to_string())
+                } else if req.starts_with("GET /rate_limit ") {
+                    let body = format!(r#"{{"resources":{{"core":{},"graphql":{}}}}}"#, pool("core"), pool("graphql"));
+                    ("200 OK", None, body)
                 } else if req.starts_with("GET /missing") {
-                    ("404 Not Found", "core", r#"{"message":"Not Found"}"#)
+                    ("404 Not Found", Some("core"), r#"{"message":"Not Found"}"#.to_string())
                 } else {
-                    ("200 OK", "core", r#"{"login":"octocat"}"#)
+                    ("200 OK", Some("core"), r#"{"login":"octocat"}"#.to_string())
                 };
                 kept.lock().unwrap().push(req);
+                let headers = match resource {
+                    Some(r) => {
+                        let (remaining, reset) = left.get(r);
+                        format!(
+                            "X-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Used: {}\r\nX-RateLimit-Reset: {reset}\r\nX-RateLimit-Resource: {r}\r\n",
+                            5000 - remaining
+                        )
+                    }
+                    None => String::new(),
+                };
                 let res = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4321\r\nX-RateLimit-Used: 679\r\nX-RateLimit-Reset: 1797002411\r\nX-RateLimit-Resource: {resource}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
                     body.len()
                 );
                 s.write_all(res.as_bytes()).await.unwrap();
@@ -79,29 +116,46 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
             });
         }
     });
-    (addr, seen)
+    (addr, seen, rates)
 }
 
 struct Running {
     socket: PathBuf,
     tcp: SocketAddr,
     log: PathBuf,
+    leases: PathBuf,
     seen: Arc<Mutex<Vec<String>>>,
+    rates: Rates,
     _dir: tempfile::TempDir,
+}
+
+impl Running {
+    fn sent(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
 }
 
 /// A hub on a temp socket and a free loopback port, in front of a fresh fake GitHub.
 async fn start() -> Running {
-    let (upstream, seen) = fake_github().await;
+    start_with(LOOP_LIMIT, None).await
+}
+
+/// [`start`], with this loop limit and `--on-reserve` command.
+async fn start_with(loop_limit: usize, on_reserve: Option<Vec<String>>) -> Running {
+    let (upstream, seen, rates) = fake_github().await;
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("hub/github.sock");
     let log = dir.path().join("hub/spend.jsonl");
+    let leases = dir.path().join("hub/key-runs");
     let hub = Hub::bind(Options {
         socket: Some(socket.clone()),
         listen: Some("127.0.0.1:0".parse().unwrap()),
         upstream: format!("http://{upstream}"),
         token: Some(HUB_TOKEN.into()),
         log: Some(log.clone()),
+        leases: Some(leases.clone()),
+        loop_limit,
+        on_reserve,
     })
     .await
     .unwrap();
@@ -111,7 +165,9 @@ async fn start() -> Running {
         socket,
         tcp,
         log,
+        leases,
         seen,
+        rates,
         _dir: dir,
     }
 }
@@ -284,6 +340,9 @@ async fn an_upstream_that_cannot_be_reached_is_a_502_and_still_logged() {
         upstream: format!("http://{free}"),
         token: Some(HUB_TOKEN.into()),
         log: Some(log.clone()),
+        leases: None,
+        loop_limit: LOOP_LIMIT,
+        on_reserve: None,
     })
     .await
     .unwrap();
@@ -305,6 +364,9 @@ async fn the_hub_refuses_a_listener_off_this_machine_and_a_live_socket() {
         upstream: "http://127.0.0.1:9".into(),
         token: None,
         log: None,
+        leases: None,
+        loop_limit: LOOP_LIMIT,
+        on_reserve: None,
     };
     let e = Hub::bind(opts(None, "0.0.0.0:0")).await.err().unwrap();
     assert!(format!("{e}").contains("not a loopback address"), "{e}");
@@ -316,4 +378,245 @@ async fn the_hub_refuses_a_listener_off_this_machine_and_a_live_socket() {
     drop(first);
     // the hub that bound it is gone: its socket file is replaced
     Hub::bind(opts(Some(socket), "127.0.0.1:0")).await.unwrap();
+}
+
+/// `HH:MMZ` of a Unix time, as the refusal says it.
+fn clock(unix: u64) -> String {
+    format!("{:02}:{:02}Z", unix % 86_400 / 3600, unix % 3600 / 60)
+}
+
+/// The `Retry-After` of a (lowercased) head, in seconds.
+fn retry_after(head: &str) -> u64 {
+    head.lines()
+        .find_map(|l| l.strip_prefix("retry-after:"))
+        .unwrap_or_else(|| panic!("no retry-after: {head}"))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+const KEY_RUN: (&str, &str) = ("X-Cake-Caller-Kind", "key-run");
+
+#[tokio::test]
+async fn a_background_call_at_the_reserve_gets_a_429_and_github_never_sees_it() {
+    let hub = start().await;
+    let reset = now() + 600;
+    hub.rates.set("core", 1500, reset);
+
+    // the first call finds the pool unseen, so it goes; its answer says 1500 are left
+    let (status, _, _) = on_socket(&hub.socket, "GET", "/user", &[], "").await;
+    assert_eq!(status, 200);
+    assert_eq!(hub.sent(), 1);
+
+    let (status, head, body) = on_socket(&hub.socket, "GET", "/repos/o/r/pulls/7", &[], "").await;
+    assert_eq!(status, 429);
+    assert_eq!(hub.sent(), 1, "GitHub never saw it");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    let wait = retry_after(&head);
+    assert!(wait > 0 && wait <= 600, "{head}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["message"],
+        format!("GitHub budget reserve reached: 1500 of 5000 core left until {}; key runs only.", clock(reset))
+    );
+    assert_eq!(v["refused"], "reserve");
+    assert_eq!(v["resource"], "core");
+    assert_eq!(v["remaining"], 1500);
+    assert_eq!(v["reserve"], 1500);
+    assert_eq!(v["reset"], reset);
+
+    // a TCP caller is background unless it says otherwise
+    let (status, _, _) = on_tcp(hub.tcp, "GET", "/user", &[("X-Cake-Caller", "fleet-watch")], "").await;
+    assert_eq!(status, 429);
+    assert_eq!(hub.sent(), 1);
+
+    let logged = lines(&hub.log);
+    assert_eq!(logged.len(), 3);
+    assert!(logged[0].get("refused").is_none(), "{}", logged[0]);
+    assert_eq!(logged[0]["kind"], "background");
+    for l in &logged[1..] {
+        assert_eq!(l["refused"], "reserve", "{l}");
+        assert_eq!(l["status"], 429, "{l}");
+        assert_eq!(l["resource"], "core", "{l}");
+        assert_eq!(l["remaining"], 1500, "{l}");
+    }
+    assert_eq!(logged[1]["path"], "/repos/o/r/pulls/7");
+
+    let (_, _, body) = on_tcp(hub.tcp, "GET", "/_cake/spend", &[], "").await;
+    let t: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(t["calls"], 1, "{t}");
+    assert_eq!(t["refused"], 2, "{t}");
+    assert_eq!(t["callers"]["fleet-watch"]["calls"], 0, "{t}");
+    assert_eq!(t["callers"]["fleet-watch"]["refused"]["reserve"], 1, "{t}");
+}
+
+#[tokio::test]
+async fn a_key_run_spends_the_reserve_by_its_lease_or_on_tcp_by_its_header() {
+    let hub = start().await;
+    hub.rates.set("core", 1500, now() + 600);
+    assert_eq!(on_socket(&hub.socket, "GET", "/user", &[], "").await.0, 200);
+    assert_eq!(on_socket(&hub.socket, "GET", "/user", &[], "").await.0, 429);
+
+    // on the socket the kernel names the caller: the header is not believed
+    assert_eq!(on_socket(&hub.socket, "GET", "/user", &[KEY_RUN], "").await.0, 429);
+    assert_eq!(hub.sent(), 1);
+
+    // a lease held by this process (the socket's peer) makes it a key run, until it is dropped
+    let held = lease::hold(&hub.leases).unwrap();
+    assert_eq!(on_socket(&hub.socket, "GET", "/user", &[KEY_RUN], "").await.0, 200);
+    assert_eq!(hub.sent(), 2);
+    drop(held);
+    assert_eq!(on_socket(&hub.socket, "GET", "/user", &[], "").await.0, 429);
+    assert_eq!(hub.sent(), 2);
+
+    // on TCP the header is believed
+    let (status, _, _) = on_tcp(hub.tcp, "GET", "/user", &[("X-Cake-Caller", "cake-land"), KEY_RUN], "").await;
+    assert_eq!(status, 200);
+    assert_eq!(hub.sent(), 3);
+
+    // and GitHub never sees it
+    for up in hub.seen.lock().unwrap().iter() {
+        assert!(!up.to_ascii_lowercase().contains("x-cake-caller-kind"), "{up}");
+    }
+    let logged = lines(&hub.log);
+    let kinds: Vec<(&str, Option<&str>)> = logged
+        .iter()
+        .map(|l| (l["kind"].as_str().unwrap(), l["refused"].as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("background", None),
+            ("background", Some("reserve")),
+            ("background", Some("reserve")),
+            ("key-run", None),
+            ("background", Some("reserve")),
+            ("key-run", None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_pool_not_yet_seen_is_no_reason_to_refuse() {
+    let hub = start().await;
+    hub.rates.set("core", 10, now() + 600);
+    assert_eq!(on_socket(&hub.socket, "GET", "/user", &[], "").await.0, 200);
+    assert_eq!(on_socket(&hub.socket, "GET", "/user", &[], "").await.0, 429);
+    // core is at its reserve; graphql has not been seen
+    let q = r#"{"query":"{ viewer { login } }"}"#;
+    assert_eq!(on_socket(&hub.socket, "POST", "/graphql", &[], q).await.0, 200);
+    // and GET /rate_limit spends nothing, so it always goes
+    assert_eq!(on_socket(&hub.socket, "GET", "/rate_limit", &[], "").await.0, 200);
+    assert_eq!(hub.sent(), 3);
+}
+
+#[tokio::test]
+async fn a_rate_limit_answer_passing_through_updates_every_pool() {
+    let hub = start().await;
+    let reset = now() + 900;
+    hub.rates.set("graphql", 100, reset);
+    let who = [("X-Cake-Caller", "fleet-watch")];
+    let (status, _, body) = on_tcp(hub.tcp, "GET", "/rate_limit", &who, "").await;
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["resources"]["graphql"]["remaining"], 100, "the answer comes back as it was: {body}");
+
+    // the body was the only reading of graphql, and it holds the next background query
+    let q = r#"{"query":"query PullsAndChecks { viewer { login } }"}"#;
+    let (status, _, body) = on_tcp(hub.tcp, "POST", "/graphql", &who, q).await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(hub.sent(), 1);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["message"],
+        format!("GitHub budget reserve reached: 100 of 5000 graphql left until {}; key runs only.", clock(reset))
+    );
+    assert_eq!(lines(&hub.log)[1]["op"], "PullsAndChecks");
+}
+
+#[tokio::test]
+async fn a_caller_repeating_one_request_is_refused_as_a_loop_and_a_key_run_is_not() {
+    let hub = start_with(3, None).await;
+    let poller = ("X-Cake-Caller", "poller");
+    for _ in 0..3 {
+        assert_eq!(on_tcp(hub.tcp, "GET", "/repos/o/r/pulls/7", &[poller], "").await.0, 200);
+    }
+    let (status, head, body) = on_tcp(hub.tcp, "GET", "/repos/o/r/pulls/7", &[poller], "").await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(hub.sent(), 3, "GitHub never saw the fourth");
+    let wait = retry_after(&head);
+    assert!(wait > 0 && wait <= 60, "{head}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["message"],
+        "Looping: GET /repos/o/r/pulls/7 was sent more than 3 times in 60 seconds by poller; refused until it slows down."
+    );
+    assert_eq!(v["refused"], "loop");
+    assert_eq!(v["request"], "GET /repos/o/r/pulls/7");
+
+    // another request, or another caller, is not this loop
+    assert_eq!(on_tcp(hub.tcp, "GET", "/repos/o/r/pulls/8", &[poller], "").await.0, 200);
+    assert_eq!(on_tcp(hub.tcp, "GET", "/repos/o/r/pulls/7", &[("X-Cake-Caller", "other")], "").await.0, 200);
+
+    // one GraphQL query sent again and again is a loop; another query is not
+    let q1 = r#"{"query":"query Q1 { viewer { login } }"}"#;
+    for _ in 0..3 {
+        assert_eq!(on_tcp(hub.tcp, "POST", "/graphql", &[poller], q1).await.0, 200);
+    }
+    let (status, _, body) = on_tcp(hub.tcp, "POST", "/graphql", &[poller], q1).await;
+    assert_eq!(status, 429);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["request"], "POST /graphql (Q1)");
+    let q2 = r#"{"query":"query Q2 { viewer { login } }"}"#;
+    assert_eq!(on_tcp(hub.tcp, "POST", "/graphql", &[poller], q2).await.0, 200);
+    assert_eq!(hub.sent(), 9);
+
+    // a key run is exempt
+    for _ in 0..5 {
+        assert_eq!(on_tcp(hub.tcp, "GET", "/repos/o/r/pulls/7", &[poller, KEY_RUN], "").await.0, 200);
+    }
+    assert_eq!(hub.sent(), 14);
+
+    let refused: Vec<String> = lines(&hub.log)
+        .iter()
+        .filter_map(|l| l["refused"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(refused, ["loop", "loop"]);
+    let (_, _, body) = on_tcp(hub.tcp, "GET", "/_cake/spend", &[], "").await;
+    let t: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(t["callers"]["poller"]["refused"]["loop"], 2, "{t}");
+}
+
+#[tokio::test]
+async fn the_reserve_command_runs_once_a_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("events");
+    let script = format!("echo \"$@\" >> '{}'", out.display());
+    let hub = start_with(LOOP_LIMIT, Some(vec!["sh".into(), "-c".into(), script, "on-reserve".into()])).await;
+    let land = [("X-Cake-Caller", "cake-land"), KEY_RUN];
+    let first = now() + 600;
+    hub.rates.set("core", 1400, first);
+    assert_eq!(on_tcp(hub.tcp, "GET", "/user", &land, "").await.0, 200);
+    // lower again in the same window: no second event
+    hub.rates.set("core", 1399, first);
+    assert_eq!(on_tcp(hub.tcp, "GET", "/user", &land, "").await.0, 200);
+    assert_eq!(on_tcp(hub.tcp, "GET", "/user", &[("X-Cake-Caller", "fleet-watch")], "").await.0, 429);
+    // the next window, at its reserve again: one more
+    let next = first + 3600;
+    hub.rates.set("core", 1300, next);
+    assert_eq!(on_tcp(hub.tcp, "GET", "/user", &land, "").await.0, 200);
+
+    // the command runs on its own thread: wait for it, then a little longer for any extra
+    let read = || std::fs::read_to_string(&out).unwrap_or_default();
+    for _ in 0..200 {
+        if read().lines().count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let text = read();
+    let mut got: Vec<&str> = text.lines().collect();
+    got.sort();
+    assert_eq!(got, [format!("core 1300 {next}"), format!("core 1400 {first}")]);
 }

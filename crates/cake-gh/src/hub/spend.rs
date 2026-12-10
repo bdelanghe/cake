@@ -4,7 +4,8 @@
 //! GraphQL operation's name when there is one), the status, and GitHub's rate-limit headers on
 //! the answer (`x-ratelimit-resource`, `-limit`, `-remaining`, `-used`, `-reset`). The query
 //! string is never logged: its values may hold anything. A request for [`SPEND_PATH`] is
-//! answered here and never forwarded.
+//! answered here and never forwarded. The Budget layer, above this one, writes each call it
+//! refuses into the same [`Book`], marked `refused`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -14,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use bytes::Bytes;
 use http::header::CONTENT_LENGTH;
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
@@ -81,6 +83,10 @@ pub struct Entry {
     pub rate: Rate,
     /// how long the answer's head took, milliseconds
     pub ms: u64,
+    /// why the hub refused the call itself, never sending it: `reserve` or `loop` (the Budget
+    /// layer); absent for a call that went on
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 /// The name of a named GraphQL operation (`query Name …`, `mutation Name …`), skipping leading
@@ -119,16 +125,24 @@ pub fn graphql_operation(body: &[u8]) -> Option<String> {
 
 /// The totals of `entries` over the hour before `now`: calls per caller (and per resource
 /// within each caller), and per resource the calls and the last rate-limit numbers seen.
-/// Calls whose answer had no `x-ratelimit-resource` count under `none`.
+/// Calls whose answer had no `x-ratelimit-resource` count under `none`. A call the hub refused
+/// was never sent, so it is not a call: it counts under its caller's `refused`, by reason, and
+/// in the overall `refused`.
 pub fn totals<'a>(entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Value {
     let since = now.saturating_sub(WINDOW);
     let mut calls = 0u64;
-    let mut callers: BTreeMap<String, (u64, BTreeMap<String, u64>)> = BTreeMap::new();
+    let mut refused = 0u64;
+    let mut callers: BTreeMap<String, (u64, BTreeMap<String, u64>, BTreeMap<String, u64>)> = BTreeMap::new();
     let mut resources: BTreeMap<String, (u64, Rate)> = BTreeMap::new();
     for e in entries.into_iter().filter(|e| e.ts >= since && e.ts <= now) {
+        let c = callers.entry(e.caller.label.clone()).or_default();
+        if let Some(why) = &e.refused {
+            refused += 1;
+            *c.2.entry(why.clone()).or_default() += 1;
+            continue;
+        }
         calls += 1;
         let resource = e.rate.resource.clone().unwrap_or_else(|| "none".into());
-        let c = callers.entry(e.caller.label.clone()).or_default();
         c.0 += 1;
         *c.1.entry(resource.clone()).or_default() += 1;
         let r = resources.entry(resource).or_default();
@@ -139,7 +153,7 @@ pub fn totals<'a>(entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Val
     }
     let callers: Map<String, Value> = callers
         .into_iter()
-        .map(|(name, (n, by))| (name, json!({"calls": n, "resources": by})))
+        .map(|(name, (n, by, no))| (name, json!({"calls": n, "resources": by, "refused": no})))
         .collect();
     let resources: Map<String, Value> = resources
         .into_iter()
@@ -158,6 +172,7 @@ pub fn totals<'a>(entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Val
         "since": since,
         "now": now,
         "calls": calls,
+        "refused": refused,
         "callers": callers,
         "resources": resources,
     })
@@ -242,11 +257,12 @@ pub struct Spend<S> {
     book: Arc<Book>,
 }
 
-/// A small GraphQL request, read whole for its operation's name and handed on as the same bytes;
-/// any other request as it came.
-async fn peek_operation(
+/// A small GraphQL request, read whole and handed on as the same bytes, with those bytes; any
+/// other request as it came, with none. Spend reads the operation's name from them, Budget
+/// tells one query from another by them.
+pub(super) async fn peek_graphql(
     req: Request<Body>,
-) -> Result<(Request<Body>, Option<String>), Response<Body>> {
+) -> Result<(Request<Body>, Option<Bytes>), Response<Body>> {
     let small = req.method() == Method::POST
         && req.uri().path().ends_with("/graphql")
         && req
@@ -266,8 +282,7 @@ async fn peek_operation(
             return Err(plain(StatusCode::BAD_REQUEST, why));
         }
     };
-    let op = graphql_operation(&bytes);
-    Ok((Request::from_parts(parts, full(bytes)), op))
+    Ok((Request::from_parts(parts, full(bytes.clone())), Some(bytes)))
 }
 
 impl<S> Service<Request<Body>> for Spend<S>
@@ -300,8 +315,8 @@ where
             });
             let method = req.method().to_string();
             let path = req.uri().path().to_string();
-            let (req, op) = match peek_operation(req).await {
-                Ok(peeked) => peeked,
+            let (req, op) = match peek_graphql(req).await {
+                Ok((req, body)) => (req, body.as_deref().and_then(graphql_operation)),
                 Err(refused) => return Ok(refused),
             };
             let res = inner.call(req).await;
@@ -318,6 +333,7 @@ where
                 status,
                 rate,
                 ms: started.elapsed().as_millis() as u64,
+                refused: None,
             });
             res
         })
@@ -398,7 +414,28 @@ mod tests {
                 ..Rate::default()
             },
             ms: 1,
+            refused: None,
         }
+    }
+
+    #[test]
+    fn a_refused_call_counts_under_its_caller_and_not_as_a_call() {
+        let now = 1_797_000_000;
+        let mut reserve = entry(now - 20, "gh", Some("core"), Some(1500));
+        reserve.refused = Some("reserve".into());
+        let mut looped = entry(now - 10, "gh", None, None);
+        looped.refused = Some("loop".into());
+        let mut again = looped.clone();
+        again.ts = now - 5;
+        let es = [entry(now - 30, "gh", Some("core"), Some(1500)), reserve, looped, again];
+        let t = totals(&es, now);
+        assert_eq!(t["calls"], 1);
+        assert_eq!(t["refused"], 3);
+        assert_eq!(t["callers"]["gh"]["calls"], 1);
+        assert_eq!(t["callers"]["gh"]["refused"], json!({"reserve": 1, "loop": 2}));
+        assert_eq!(t["resources"]["core"]["calls"], 1);
+        assert_eq!(serde_json::to_value(&es[1]).unwrap()["refused"], "reserve");
+        assert!(serde_json::to_value(&es[0]).unwrap().get("refused").is_none(), "absent when sent");
     }
 
     #[test]

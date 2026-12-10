@@ -22,6 +22,7 @@ pub mod hub;
 pub mod land;
 pub mod phase;
 pub mod read;
+pub mod reserve;
 pub mod shop;
 // written by cake-gh-gen (prettyplease); rustfmt would make it differ from what the generator writes
 #[rustfmt::skip]

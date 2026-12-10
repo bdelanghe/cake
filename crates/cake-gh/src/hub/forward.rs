@@ -24,7 +24,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use tower_service::Service;
 
-use super::who::CALLER_HEADER;
+use super::who::{CALLER_HEADER, KIND_HEADER};
 use super::{Body, BoxError, BoxFuture, plain};
 
 /// Drop the hop-by-hop headers: the fixed list, and any the `Connection` header names.
@@ -146,6 +146,7 @@ impl Service<Request<Body>> for Forward {
         parts.headers.remove(HOST);
         parts.headers.remove(AUTHORIZATION);
         parts.headers.remove(CALLER_HEADER);
+        parts.headers.remove(KIND_HEADER);
         if let Some(t) = &self.token {
             parts.headers.insert(AUTHORIZATION, t.clone());
         }
