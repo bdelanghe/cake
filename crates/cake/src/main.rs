@@ -4,6 +4,7 @@ mod approvers;
 mod bakehouses;
 mod budget;
 mod gh_read;
+mod gh_write;
 mod heads;
 mod hook;
 mod land_prs;
@@ -58,6 +59,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   hook pre-tool-use [--log FILE] [--reads-log FILE]     log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input. A gh call that reads GitHub (a fixed list of read verbs, and gh api GET) goes the same way to --reads-log FILE (default gh-reads.jsonl beside the write log); gh api graphql is a POST and stays in the write log
   budget [--for background|key-run] [--pool rest|graphql] [--github gh] [--json]   read-only (GET /rate_limit is outside the hourly limits; do not poll it in a tight loop): what is left of GitHub's hourly REST and GraphQL limits and when each resets, one line per pool, result first. The last 1500 of each pool (or half its limit, if less) are kept for runs under the owner's key (a landing, a signed serve): for a background caller (the default) a pool at or under that says `wait:`; for key-run a pool says `wait:` only when it is empty. --pool asks about the one pool a caller uses. Exit 0 go, 1 wait, 2 could not read. Before reading GitHub in a script: cake budget --pool rest || stop
   gh read --github-repo o/r [--pr N]... [--head BRANCH]... [--for background|key-run] [--github gh] [--json]   read-only, for jobs (Praxis): many pull requests in ONE GraphQL query (state, merged, draft, review decision, reviews, the head's check rollup) and each branch's open pull requests; spends only under budget's rule on the GraphQL pool (read first from GET /rate_limit): a read that would cut into the reserve is refused with exit 75, the shared GitHub budget is spent, saying what is left and when it resets, and nothing is sent
+  gh write comment --github-repo o/r --pr N (--body-file F | --body-stdin) | labels --github-repo o/r --pr N [--add L]... [--remove L]... | draft-pr --github-repo o/r --head BRANCH [--base B] --title T --body-file F   [--for background|key-run] [--github gh] [--json]   for jobs (Praxis): a comment (prints its URL), labels that already exist added or removed, or a DRAFT pull request (an open one on the head is printed and nothing is created); no merge, ready, review, close or push. Only owners in a compiled list (bdelanghe), never an Empathic repository, a body of at most 64 KiB, a one-line title: else exit 2 and nothing is sent. Spends under budget's rule on the REST pool (draft-pr: GraphQL too), else exit 75 as gh read. Each write at most once: its key, the sha256 of the verb, repository, target and normalized payload, is recorded in $XDG_STATE_HOME/cake/gh-writes.jsonl as sending before the write and done after it (never the body); a done key prints the first result and sends nothing, and a key left at sending is looked for on GitHub first (a comment carries it as a hidden last line, <!-- cake-write:KEY -->)
   where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]]; declared only, not yet used to act; a [[bakehouse]] gh_user is the shop's reading token and declares nothing; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
@@ -1130,7 +1132,9 @@ fn main() -> Result<()> {
             }
         }
         Some("gh") => {
-            // read-only, for jobs (gh_read.rs): many pull requests in one query, under budget's rule
+            // for jobs: `gh read` (gh_read.rs), many pull requests in one query, and `gh write`
+            // (gh_write.rs), a comment, labels or a draft pull request each at most once; both
+            // under budget's rule
             let code = gh_read::main(&args, ts, as_json)?;
             if code != 0 {
                 std::process::exit(code);

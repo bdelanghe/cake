@@ -11,7 +11,8 @@
 //! `cake gh read --github-repo o/r [--pr N]... [--head BRANCH]... [--for background|key-run]
 //! [--github gh] [--json]`: state, merged, draft, review decision, reviews (author and link) and
 //! the head commit's check rollup of each pull request; and for each head branch its open pull
-//! requests. There is no `cake gh` for writes: a job writes through cake's own verbs.
+//! requests. A job's few writes go through `cake gh write` (gh_write.rs), each at most once; there
+//! is no `cake gh call` passthrough.
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -109,13 +110,16 @@ pub fn may_read(pools: &[budget::Pool], who: budget::Caller, now: u64) -> Result
     }
 }
 
-/// `cake gh read ...`: the status to exit with.
+/// `cake gh read ...` (and `cake gh write ...`, handed to gh_write.rs): the status to exit with.
 pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
-    if args.get(1).map(String::as_str) != Some("read") {
-        bail!(
-            "usage: cake gh read --github-repo o/r [--pr N]... [--head BRANCH]... [--for background|key-run] [--github gh] [--json] (there is no `cake gh {}`: a job writes through cake's own verbs)",
-            args.get(1).map(String::as_str).unwrap_or("")
-        );
+    match args.get(1).map(String::as_str) {
+        Some("read") => {}
+        // the few writes a job makes, each at most once (gh_write.rs)
+        Some("write") => return crate::gh_write::main(args, now, as_json),
+        other => bail!(
+            "usage: cake gh read --github-repo o/r [--pr N]... [--head BRANCH]... [--for background|key-run] [--github gh] [--json], or cake gh write comment|labels|draft-pr ... (there is no `cake gh {}`: a job writes through cake gh write or cake's own verbs)",
+            other.unwrap_or("")
+        ),
     }
     let flag = |name: &str| -> Vec<String> {
         args.windows(2).filter(|w| w[0] == name).map(|w| w[1].clone()).collect()
