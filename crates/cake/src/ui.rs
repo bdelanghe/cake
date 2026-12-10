@@ -1398,7 +1398,7 @@ impl Ui {
             Ok(cut) => cut,
             Err(e) if page_no == 1 => {
                 return Ok(Some(self.page(
-                    &format!("{} {}", w.repo, w.branch),
+                    &format!("cake shop: {} {}", w.repo, w.branch),
                     &format!("The {} cake", w.repo),
                     Door::Baker(owner),
                     &format!(
@@ -1496,7 +1496,7 @@ impl Ui {
             esc(name)
         );
         Ok(Some(self.page(
-            &format!("{} {}", w.repo, w.branch),
+            &format!("cake shop: {} {}", w.repo, w.branch),
             &format!("The {} cake", w.repo),
             Door::Baker(owner),
             &b,
@@ -1592,7 +1592,7 @@ impl Ui {
             Err(e) => b += &plain_error("This slice's pull request text", &e),
         }
         Ok(Some(self.page(
-            &format!("{id}: {}", sl.title),
+            &format!("cake shop: {id}: {}", sl.title),
             &sl.title,
             Door::Baker(owner),
             &b,
@@ -1641,7 +1641,7 @@ impl Ui {
             esc(name)
         );
         Ok(Some(self.page(
-            &format!("fridge: {}", w.repo),
+            &format!("cake shop: the {} fridge", w.repo),
             &format!("The {} fridge", w.repo),
             Door::Baker(owner),
             &b,
@@ -1689,7 +1689,7 @@ impl Ui {
             esc(name)
         );
         Ok(Some(self.page(
-            &format!("pins: {}", w.repo),
+            &format!("cake shop: pinned on {}", w.repo),
             &format!("Pinned on {}", w.repo),
             Door::Baker(owner),
             &b,
