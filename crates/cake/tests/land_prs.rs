@@ -16,6 +16,8 @@ const GH: &str = r#"#!/bin/sh
 D='@D@'
 O='@O@'
 echo "$*" >> "$D/gh.log"
+# the repository read is asked of github.com (`api --hostname github.com ...`): drop the host
+if [ "$2" = --hostname ]; then a=$1; shift 3; set -- "$a" "$@"; fi
 body=$(cat)
 reply() { printf 'HTTP/2.0 %s\n\n' "$1"; }
 if [ "$2" = graphql ]; then
