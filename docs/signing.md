@@ -83,7 +83,11 @@ read the clone fetches that branch from the box into `refs/cake/box/<branch>` (n
 url is passed after `--`; one starting with `-`, holding whitespace or a control character, or equal to the name of one of the
 clone's remotes is refused). The fetch speaks only file, ssh and https (`GIT_ALLOW_PROTOCOL=file:ssh:https`, set over any inherited
 value), so an `ext::` URL or a `<helper>::<address>` URL runs nothing; it never prompts (`GIT_TERMINAL_PROMPT=0`, ssh with
-`-oBatchMode=yes`). The fetched commit must be exactly the pinned `wip`; anything else gives the target no order, and nothing of it
+`-oBatchMode=yes`). It never stalls the pass either: ssh gives up on a box it cannot reach in 10 seconds and on one that stops
+answering in 30 (`-oConnectTimeout=10 -oServerAliveInterval=10 -oServerAliveCountMax=3`), and https gives up after 20 seconds
+under 1000 bytes a second (`http.lowSpeedLimit=1000`, `http.lowSpeedTime=20`), and the whole fetch, with the ssh it started, is
+killed after 120 seconds whatever it is waiting on, so one dead or stuck box fails its own target and holds the listing for
+at most 120 seconds (boxes are fetched one after another). The fetched commit must be exactly the pinned `wip`; anything else gives the target no order, and nothing of it
 is sent. A clone that already has the commit fetches nothing. Nothing is ever pushed to the box.
 
 Listing orders is not read-only for a target with a box: when the clone lacks the pinned wip, `signed-orders` (and `signed-serve`)
@@ -183,13 +187,17 @@ pass with `stand = true`, the wip that pass has just stood and re-iced is pushed
 - **What it pushes:** only the entry's wip, only when its `branch` is literally the declared value, the value is a `wip/*` branch
   and no trunk (GitHub's default branch, the remote's, the plan's, main, master, trunk), GitHub's `full_name` is the entry's
   repository, and the remote has one push URL, equal to its fetch URL, which reads (as `git remote get-url --push origin`
-  gives it, after `insteadOf`) as exactly `github.com/<the entry's repository>`: `https://github.com/o/r` or
-  `git@github.com:o/r`, with or without `.git`, case aside. A local path, another host, an ssh host alias or a mirror is
-  refused. The push is `cake stand --push`'s: an explicit refspec `<commit>:refs/heads/<wip>`, leased on the full commit id
+  gives it, after `insteadOf`) as exactly `github.com/<the entry's repository>` in one of three spellings:
+  `https://github.com/o/r`, `ssh://git@github.com/o/r` or `git@github.com:o/r`, with or without `.git`, case aside. A local
+  path, another host, an ssh host alias, a mirror, a remote helper (`<helper>::<url>`), any other scheme (`file://`,
+  `git://`, `http://`), a `#` or `?`, userinfo other than ssh's `git@`, a port or a `%` escape is refused. This check reads
+  the URL's text only: where the push really goes still follows `~/.ssh/config` (a `Host github.com` block), `core.sshCommand`,
+  `GIT_SSH_COMMAND` and `http.proxy`, which it does not see. The push is `cake stand --push`'s: an explicit refspec `<commit>:refs/heads/<wip>`, leased on the full commit id
   the pass fetched, over a `backup/wip-*` branch that keeps origin's old commit.
 - **Only what was stood, from what origin had:** a stand under the declaration starts only when the local wip is origin's
-  wip or behind it, so the push carries nothing origin never had. When a stand and its re-ice both finish, the stood commit
-  is recorded in the clone as `refs/cake/stood/<wip>`; the push is made only when the local wip is that commit (this pass's
+  wip or behind it, so the push carries nothing origin never had. When a stand and its re-ice both finish in `cake watch`'s
+  own pass, and the entry has a plan.toml that was re-iced, the stood commit is recorded in the clone as
+  `refs/cake/stood/<wip>` (`cake stand --all` records nothing); the push is made only when the local wip is that commit (this pass's
   stand, or an earlier pass's whose push did not happen). Otherwise it waits for the signed order, with the reason.
 - **Hooks:** cake never passes `--no-verify` and never sets `core.hooksPath`, so git runs the pre-push hook the clone's own
   config names: `.git/hooks/pre-push`, unless the clone (or the user's global or system config) points `core.hooksPath`

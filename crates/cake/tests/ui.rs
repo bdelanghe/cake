@@ -452,16 +452,18 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     assert!(b.contains("<span class=\"day-name\">gamma</span>"), "{b}");
     assert!(b.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{b}");
     // the cake of the day is the grand one: a crown and sparkles, and confetti when the page opens
-    assert_eq!(b.matches("class=\"sparkle\"").count(), 14, "{b}");
+    assert_eq!(b.matches("class=\"sparkle\"").count(), 4, "{b}");
     assert!(b.contains("<div class=\"confetti\" aria-hidden=\"true\">"), "{b}");
     // three cakes, each drawn and each one link to its own screen; only its name to see, the
     // sentence about it in the link's name
     assert_eq!(b.matches("<a class=\"cake\" ").count(), 3, "{b}");
+    // the shelf has a heading of its own, so its cakes are not heard under "Cake of the day"
+    assert!(b.contains("</section><h2 class=\"vh\">On the shelf</h2><ul class=\"shelf\" role=\"list\">"), "{b}");
     assert!(b.contains("<span class=\"cake-name\">alpha</span><span class=\"vh\">: 3 slices planned in its own tree.</span>"), "{b}");
     assert!(b.contains("<a class=\"cake\" href=\"/c/o/alpha\"><svg class=\"cake-art\""), "{b}");
     assert!(b.contains("<a class=\"cake\" href=\"/c/o/beta\"><svg class=\"cake-art\""), "{b}");
-    // always more, never how many
-    assert!(b.contains("<a class=\"arrow next\" href=\"/?baker=o&amp;page=2\"><span class=\"vh\">More cakes by o</span><svg "), "{b}");
+    // always more, never how many; the navigation is named for what it is, not after its one link
+    assert!(b.contains("<nav class=\"rotary\" aria-label=\"Other screens\"><a class=\"arrow next\" href=\"/?baker=o&amp;page=2\"><span class=\"vh\">More cakes by o</span><svg "), "{b}");
     assert!(!b.contains("Earlier"), "the first screen has nothing before it: {b}");
     assert!(
         b.contains("<span class=\"vh\">Read from GitHub on </span><time datetime=\"2026-11-22T03:10:00Z\" data-local>22 November</time>"),
@@ -474,10 +476,19 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     // it shouts why it needs him, from what was found, not a name made up from the cake's own,
     // and a screen reader hears the drawing in words
     assert!(b.contains("<span class=\"day-loud\">Too many wips!</span>"), "{b}");
-    assert!(b.contains("a five-tier cake on a stand, wearing a crown, with a heart, an eyeball, a lightning bolt, a flag, a crescent moon and a lollipop"), "{b}");
+    assert!(b.contains("The cake of the day wears a crown, with sparkles all around."), "{b}");
     // both bakers have a door on the sign, each a drawn baker and the name
-    assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"true\"><svg class=\"baker-art\""), "{b}");
+    // the window is the very page its baker's door leads to; a cake's screen is further in behind it
+    assert!(b.contains("<nav aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">"), "{b}");
+    assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"page\"><svg class=\"baker-art\""), "{b}");
     assert!(b.contains("<a href=\"/?baker=p\"><svg class=\"baker-art\""), "{b}");
+    let inside = get(&s, "/t/0/pins");
+    assert!(inside.contains("<a href=\"/?baker=o\" aria-current=\"true\"><svg class=\"baker-art\""), "{inside}");
+    // the name is drawn as a sign, over its real text
+    assert!(b.contains("<svg class=\"lettering\""), "{b}");
+    assert!(b.contains("</svg><span class=\"vh\">o</span></a>"), "{b}");
+    // and the mascot is told in words
+    assert!(b.contains("The drawing: a cake with a face, a crown"), "{b}");
     // the last screen holds the configured target, and only a way back
     let last = get(&s, "/?baker=o&page=2");
     assert!(last.contains("<a class=\"cake\" href=\"/t/0\">"), "{last}");
@@ -583,14 +594,36 @@ fn a_wip_that_stands_itself_needs_him_only_when_its_stand_did_not_finish() {
     let s = standing_page(3, T, "wip/x", on, at, rec("reice-failed", 3, "re-ice failed: x; the stand was NOT undone: y", NEW));
     let a = get(&s, "/attention");
     assert!(a.contains("could not finish: re-ice failed") && !a.contains("as it was"), "{a}");
-    // a stand whose fetch failed counts 0 behind: the sentence takes the snapshot's count
-    let s = standing_page(3, T, "wip/x", on, at, rec("left-untouched", 0, "fetch failed", NEW));
+    // a stand whose fetch kept failing (skipped passes in a row, no longer transient) counts 0
+    // behind: the sentence takes the snapshot's count
+    let s = standing_page(3, T, "wip/x", on, at, rec("left-untouched", 0, "fetch failed; the stand was skipped 3 passes in a row", NEW));
     let a = get(&s, "/attention");
     assert!(a.contains("The wip of o/r is 3 commits behind main. cake tried"), "{a}");
-    // a stuck stand newer than a snapshot that says 0 behind is still the item, without a count
-    let s = standing_page(0, T, "wip/x", on, at, rec("left-untouched", 0, "fetch failed", NEW));
-    let a = get(&s, "/attention");
-    assert!(a.contains("The wip of o/r is behind main. cake tried"), "{a}");
+    // a stuck stand newer than a snapshot that says 0 behind is still the item, without a count:
+    // the fetch that kept failing, and origin without the wip
+    for why in ["fetch failed; the stand was skipped 3 passes in a row", "origin has no wip/x, never pushed or deleted there"] {
+        let s = standing_page(0, T, "wip/x", on, at, rec("left-untouched", 0, why, NEW));
+        let a = get(&s, "/attention");
+        assert!(a.contains("The wip of o/r is behind main. cake tried") && a.contains(why), "{why}: {a}");
+    }
+}
+
+/// A stand skipped only because another run held the clone, or because the fetch failed, says
+/// nothing about the wip: it raises no item of its own, and the snapshot's rule holds.
+#[test]
+fn a_stand_skipped_for_the_lock_or_the_fetch_leaves_the_snapshots_rule() {
+    let at = "cake-x/stand.json";
+    let on = "stand = true\n";
+    for cause in ["lock", "fetch"] {
+        let r = Some(
+            serde_json::json!({ "state": "left-untouched", "behind": 0, "reason": "skipped", "at": NEW, "transient": cause })
+                .to_string(),
+        );
+        let a = get(&standing_page(0, T, "wip/x", on, at, r.clone()), "/attention");
+        assert!(a.contains("Nothing needs you.") && !a.contains("behind main"), "{cause}: {a}");
+        let a = get(&standing_page(3, T, "wip/x", on, at, r), "/attention");
+        assert!(a.contains(SNAPSHOT_ITEM) && !a.contains("cake tried"), "{cause}: {a}");
+    }
 }
 
 /// The record decides only when it is readable and newer than the snapshot; otherwise the
@@ -615,9 +648,10 @@ fn a_missing_unreadable_or_stale_stand_record_falls_back_to_the_snapshot() {
     // a stale stuck record beside a snapshot that says 0 behind: nothing
     let a = get(&standing_page(0, T, "wip/x", on, at, rec("left-untouched", 3, "conflict", OLD)), "/attention");
     assert!(a.contains("Nothing needs you.") && !a.contains("behind main"), "{a}");
-    // a record for another wip branch than the snapshot's is not this row's
+    // a record for another wip branch than the snapshot's is not this row's: the fresh not-behind
+    // record would hide the item if it were read, so the snapshot's own item shows the filter
     let a = get(&standing_page(3, T, "wip/y", on, at, rec("not-behind", 0, "", NEW)), "/attention");
-    assert!(!a.contains("cake tried"), "{a}");
+    assert!(a.contains(SNAPSHOT_ITEM), "{a}");
 }
 
 /// `stand_record`: the page reads the record where the entry says, and an entry with only
@@ -785,6 +819,21 @@ fn how_cake_works_has_its_own_screen_and_no_page_has_commerce_words() {
     }
 }
 
+/// A cake is a wip: slices stacked on main, drawn as a tower of tiers. No page calls it a monolith,
+/// which says one solid block (Bobby, 2026-12-10: "because its a wip it should be a tower not a
+/// monolits"). The made-up nicknames that had the word are gone (#206); this keeps it from coming back.
+#[test]
+fn a_wip_is_never_called_a_monolith() {
+    // the full shop: a cake of the day that needs him, a shelf of two screens, three things on /attention
+    let s = start_full();
+    let how: Vec<String> = (1..=6).map(|n| format!("/how?page={n}")).collect();
+    let window = ["/", "/?baker=o&page=2", "/attention", "/attention?page=2", "/attention?page=3"];
+    for p in window.iter().copied().chain(how.iter().map(String::as_str)) {
+        let lower = get(&s, p).to_ascii_lowercase();
+        assert!(!lower.contains("monolith"), "{p} calls a wip a monolith");
+    }
+}
+
 #[test]
 fn the_shop_window_reads_its_github_snapshot_file_never_the_network() {
     let snapshot = serde_json::json!({
@@ -870,7 +919,11 @@ fn every_page_follows_the_clax_page_contract() {
 fn the_cake_screen_has_its_parts_and_no_raw_dump() {
     let s = start();
     let b = get(&s, "/t/0");
-    assert!(b.contains("<title>o/r wip/x</title>"), "the tab names the branch too: {b}");
+    assert!(b.contains("<title>cake shop: o/r wip/x</title>"), "the tab names the shop, and the branch too: {b}");
+    // a cake's other screens start with the shop's name too, like every other page
+    assert!(get(&s, "/t/0/fridge").contains("<title>cake shop: the o/r fridge</title>"));
+    assert!(get(&s, "/t/0/pins").contains("<title>cake shop: pinned on o/r</title>"));
+    assert!(get(&s, "/t/0/s/one").contains("<title>cake shop: one: feat: one</title>"));
     assert!(b.contains("<h1>The o/r cake</h1>"), "{b}");
     assert!(!b.contains("<pre"), "no raw dump on the cake screen: {b}");
     assert!(b.contains("<a href=\"/t/0/fridge\"><span class=\"vh\">The r </span>fridge</a>"), "{b}");
@@ -984,6 +1037,18 @@ fn there_are_no_write_endpoints() {
     assert_eq!(request(&s, "HEAD", "/").0, 200);
 }
 
+/// The screen for what is not there gives the way back as a link in the page itself, named for
+/// where it leads: not a pointer to something seen ("the doors on the sign") that a screen reader
+/// cannot find by that name.
+#[test]
+fn the_screen_for_what_is_not_there_links_back_to_the_cakes() {
+    let s = start();
+    let (st, b) = request(&s, "GET", "/nope");
+    assert_eq!(st, 404);
+    assert!(b.contains("<p>There is no such screen in the cake shop. <a href=\"/\">Back to the cakes</a></p>"), "{b}");
+    assert!(!b.contains("doors on the sign"), "{b}");
+}
+
 #[test]
 fn page_text_is_escaped() {
     let s = start();
@@ -1079,13 +1144,16 @@ fn the_pages_say_which_wip_commit_and_how_old_the_snapshot_is() {
     let s = start();
     let b = get(&s, "/t/0");
     assert!(b.contains("no GitHub snapshot (cake fetch writes it)"), "{b}");
-    assert!(b.contains("wip <code>"), "{b}");
+    assert!(b.contains("wip commit <code>"), "{b}");
+    // the dot between the facts is for the eye; a screen reader hears a full stop
+    assert!(b.contains("</code><span class=\"vh\">.</span> <span aria-hidden=\"true\">·</span> no GitHub snapshot"), "{b}");
     std::fs::write(s.dir.join("github.pulls.json"), "[]").unwrap();
     let b = get(&s, "/t/0/s/one");
-    // fresh: seconds old (never a fixed number; a loaded machine takes its time)
+    // fresh: seconds old, in whole words (never a fixed number; a loaded machine takes its time)
     let at = b.find("GitHub snapshot ").unwrap_or_else(|| panic!("{b}")) + "GitHub snapshot ".len();
     let age = b[at..].split(" old").next().unwrap();
-    assert!(age.ends_with('s') && age[..age.len() - 1].parse::<u32>().is_ok(), "{age:?}");
+    let n = age.strip_suffix(" seconds").or_else(|| age.strip_suffix(" second"));
+    assert!(n.is_some_and(|n| n.parse::<u32>().is_ok()), "{age:?}");
 }
 
 /// The reply to `method path` as raw bytes (the images are not text).
@@ -1186,4 +1254,72 @@ fn the_sign_wordmark_is_the_readme_wordmark_with_shop_added() {
         assert!(shop.contains("<title id=\"t\">cake shop</title>"));
         assert!(shop.contains("the word \"shop\": made by make-wordmark-shop.ts"));
     }
+}
+
+/// A page opened on a shop snapshot older than a minute asks for a fresh one: it leaves
+/// `shop-<owner>.json.want` beside the snapshot for the host loop, and says in words that what it
+/// shows may be behind. It reads nothing from GitHub, and a fresh snapshot asks for nothing.
+#[test]
+fn a_page_on_an_old_snapshot_asks_for_a_fresh_one_and_says_so() {
+    let s = start_with(|root| {
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "repos": [{
+            "repo": "r", "default_branch": "main", "ahead_by": 1, "behind_by": 3,
+            "prs_ready": 0, "prs_draft": 0, "plan_slices": 2,
+            "other_wips": [], "other_wips_more": false,
+        }]});
+        let f = root.join("shop-o.json");
+        std::fs::write(&f, snapshot.to_string()).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
+    });
+    let root = s.dir.parent().unwrap().to_path_buf();
+    let want = root.join("shop-o.json.want");
+    assert!(!want.exists());
+    let a = get(&s, "/attention");
+    assert!(a.contains("The wip of o/r is 3 commits behind main"), "{a}");
+    // only what is true: how old the reading is and that an ask was made, never a promise of when
+    // a fresh one comes (only the host loop reads GitHub, and it may not be running)
+    assert!(a.contains("What GitHub showed here was read 2 hours ago, so it may be behind."), "{a}");
+    assert!(a.contains("A fresh reading has been asked for."), "{a}");
+    assert!(!a.contains("open this page again"), "{a}");
+    // never a reload
+    assert!(!a.contains("http-equiv=\"refresh\"") && !a.contains("location.reload"), "{a}");
+    assert!(want.exists(), "the page left no marker");
+    // the shop window asks too
+    std::fs::remove_file(&want).unwrap();
+    get(&s, "/");
+    assert!(want.exists(), "the window left no marker");
+
+    // a snapshot written just now asks for nothing, and the page says nothing about it
+    let s = start_full();
+    let root = s.dir.parent().unwrap().to_path_buf();
+    let a = get(&s, "/attention?page=2");
+    assert!(!a.contains("A fresh reading has been asked for"), "{a}");
+    assert!(!a.contains("What GitHub showed here was read"), "{a}");
+    get(&s, "/");
+    assert!(!root.join("shop-o.json.want").exists());
+}
+
+/// A baker is any owner whose work the shop can read: the owner of a target, and an owner with
+/// only a snapshot (`cake shop --owner p --out shop-p.json`, a bakehouse with no target). The
+/// owners of targets keep their place, so the window opens on the same baker as before.
+#[test]
+fn an_owner_with_only_a_snapshot_is_a_baker_after_the_owners_of_targets() {
+    let s = start_with(|root| {
+        let repos = serde_json::json!([{ "repo": "pie", "default_branch": "main", "ahead_by": 1, "behind_by": 0,
+            "status": "ahead", "last_commit": "2026-11-20T00:00:00Z", "prs_ready": 0, "prs_draft": 0, "private": false }]);
+        let snapshot = serde_json::json!({ "owner": "p", "branch": "wip/x", "observed": "2026-11-22", "repos": repos });
+        std::fs::write(root.join("shop-p.json"), snapshot.to_string()).unwrap();
+        // not snapshots: a half-written file, and a name that is no GitHub login
+        std::fs::write(root.join("shop-q.json.tmp7"), "{}").unwrap();
+        std::fs::write(root.join("shop-a b.json"), "{}").unwrap();
+    });
+    let home = get(&s, "/");
+    assert!(home.contains("<a href=\"/?baker=o\" aria-current=\"page\">"), "the window still opens on o: {home}");
+    assert!(home.contains("<a href=\"/?baker=p\">"), "p has no door: {home}");
+    assert!(!home.contains("baker=q") && !home.contains("baker=a"), "{home}");
+    let p = get(&s, "/?baker=p");
+    assert!(p.contains("<a href=\"/?baker=p\" aria-current=\"page\">"), "{p}");
+    assert!(p.contains("href=\"/c/p/pie\""), "p's cake is not on its shelf: {p}");
+    assert!(get(&s, "/c/p/pie").contains("<h1>The p/pie cake</h1>"));
 }

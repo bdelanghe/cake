@@ -24,6 +24,9 @@ pub struct ShopRow {
     /// open PRs by the user in this repo
     pub prs_ready: u64,
     pub prs_draft: u64,
+    /// Each of those open PRs, in GitHub's order: what the counts above count. A reader of an older
+    /// snapshot, which has no such field, has only the counts.
+    pub pulls: Vec<Pull>,
     /// From the repo listing already fetched by `repos`: no extra call per repo.
     pub private: bool,
     pub description: Option<String>,
@@ -41,6 +44,16 @@ pub struct ShopRow {
     /// The plan's slices labelled [`TAKE_AWAY`]`<repo>`: ideas cut here for another repo, never
     /// served here. Empty when the plan has none, is absent, or does not parse.
     pub take_aways: Vec<TakeAway>,
+}
+
+/// One open pull request by the user: a slice that is out of the cake, whether or not a plan cut it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Pull {
+    pub number: u64,
+    pub title: String,
+    pub draft: bool,
+    /// the branch it is served from (GitHub's `head.ref`)
+    pub head_ref: String,
 }
 
 /// The label that makes a slice a take-away for another repo: `take-away:<repo>`.
@@ -196,20 +209,29 @@ pub fn other_wips(get: Get, repo: &str, branch: &str) -> Result<(Vec<String>, bo
     Ok((names, more))
 }
 
+/// The open PRs of `repo` whose author is `user`, in GitHub's order.
+pub fn open_pulls(get: Get, repo: &str, user: &str) -> Result<Vec<Pull>> {
+    Ok(get_all(get, &format!("/repos/{repo}/pulls?state=open"), None)?
+        .iter()
+        .filter(|p| p["user"]["login"] == user)
+        .map(|p| Pull {
+            number: p["number"].as_u64().unwrap_or(0),
+            title: p["title"].as_str().unwrap_or("").into(),
+            draft: p["draft"] == true,
+            head_ref: p["head"]["ref"].as_str().unwrap_or("").into(),
+        })
+        .collect())
+}
+
+/// (ready, draft): how many of `pulls` are ready for review and how many are drafts.
+pub fn count_pulls(pulls: &[Pull]) -> (u64, u64) {
+    let draft = pulls.iter().filter(|p| p.draft).count() as u64;
+    (pulls.len() as u64 - draft, draft)
+}
+
 /// (ready, draft): the open PRs of `repo` whose author is `user`.
 pub fn open_prs(get: Get, repo: &str, user: &str) -> Result<(u64, u64)> {
-    let (mut ready, mut draft) = (0, 0);
-    for p in get_all(get, &format!("/repos/{repo}/pulls?state=open"), None)? {
-        if p["user"]["login"] != user {
-            continue;
-        }
-        if p["draft"] == true {
-            draft += 1;
-        } else {
-            ready += 1;
-        }
-    }
-    Ok((ready, draft))
+    Ok(count_pulls(&open_pulls(get, repo, user)?))
 }
 
 /// One row per repo of `owner` that has `branch`; a repo without it is skipped (its branch lookup
@@ -226,7 +248,8 @@ pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopR
             Err(e) => return Err(e),
         };
         let cmp = get(&compare_path(&repo, &default, branch))?;
-        let (prs_ready, prs_draft) = open_prs(get, &repo, user)?;
+        let pulls = open_pulls(get, &repo, user)?;
+        let (prs_ready, prs_draft) = count_pulls(&pulls);
         let plan = plan_text(get, &repo, branch)?;
         let (wips, wips_more) = other_wips(get, &repo, branch)?;
         rows.push(ShopRow {
@@ -241,6 +264,7 @@ pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopR
                 .into(),
             prs_ready,
             prs_draft,
+            pulls,
             private: r["private"].as_bool().unwrap_or(false),
             description: r["description"].as_str().map(str::to_string),
             language: r["language"].as_str().map(str::to_string),

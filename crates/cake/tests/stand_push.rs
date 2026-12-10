@@ -10,13 +10,15 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-const ENV: [(&str, &str); 6] = [
+const ENV: [(&str, &str); 7] = [
     ("GIT_AUTHOR_NAME", "t"),
     ("GIT_AUTHOR_EMAIL", "t@example.com"),
     ("GIT_COMMITTER_NAME", "t"),
     ("GIT_COMMITTER_EMAIL", "t@example.com"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("GIT_CONFIG_NOSYSTEM", "1"),
+    // never the host's state folder: an applied stand asks for fresh shop snapshots there
+    ("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state")),
 ];
 
 fn git(d: &Path, a: &[&str]) -> String {
@@ -208,7 +210,12 @@ fn the_stood_wip_is_pushed_with_a_lease_and_the_backup_stays() {
         "{v}"
     );
     assert_eq!(w.origin_wip(), local);
-    assert!(w.calls().contains("repos/o/r -i"), "the default branch was read: {}", w.calls());
+    // asked of github.com, whatever GH_HOST the shell has
+    assert!(
+        w.calls().contains("gh api --hostname github.com -X GET repos/o/r -i"),
+        "the default branch was read from github.com: {}",
+        w.calls()
+    );
     // the backup is still there, at origin's old commit; main did not move
     assert_eq!(git(&w.work, &["rev-parse", &backup]), old);
     assert_eq!(
