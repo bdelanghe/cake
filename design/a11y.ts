@@ -122,11 +122,22 @@ async function main(args: string[]) {
   try {
     const file = join(dir, "page.html");
     writeFileSync(file, html);
-    const run = Bun.spawnSync(
-      [chrome, "--headless", "--disable-gpu", "--no-first-run", `--user-data-dir=${join(dir, "profile")}`, "--window-size=1280,900", "--virtual-time-budget=600000", "--dump-dom", pathToFileURL(file).href],
-      { stderr: "ignore", timeout: 300_000, maxBuffer: 64 * 1024 * 1024 },
-    );
-    const r = readResult(run.stdout.toString());
+    // headless Chrome now and then exits without the page's result (seen on CI 12-10, #246, on a change that
+    // touched no design file): it is asked again, up to three times, and what it said is shown when it never answers
+    let r: Result | undefined;
+    for (let attempt = 1; !r; attempt++) {
+      const run = Bun.spawnSync(
+        [chrome, "--headless", "--disable-gpu", "--no-first-run", `--user-data-dir=${join(dir, `profile-${attempt}`)}`, "--window-size=1280,900", "--virtual-time-budget=600000", "--dump-dom", pathToFileURL(file).href],
+        { stderr: "pipe", timeout: 300_000, maxBuffer: 64 * 1024 * 1024 },
+      );
+      try {
+        r = readResult(run.stdout.toString());
+      } catch (e) {
+        const said = run.stderr.toString().trim().split("\n").slice(-20).join("\n");
+        console.error(`try ${attempt}: Chrome exited ${run.exitCode ?? `by ${run.signalCode}`} with no result${said ? `; its last words:\n${said}` : ""}`);
+        if (attempt >= 3) throw e;
+      }
+    }
     const line = (f: Finding) => `  ${f.story} (${f.theme}): ${f.rule}, ${f.impact}: ${f.help}: ${f.target}`;
     // what axe could not decide is said, and is not a failure: it is neither a pass nor a fault
     console.log(`${r.checked} checks of ${r.stories} stories: ${r.violations.length} violations, ${r.incomplete.length} axe could not decide, ${r.passes} passes`);

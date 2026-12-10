@@ -229,6 +229,48 @@ pub fn count_pulls(pulls: &[Pull]) -> (u64, u64) {
     (pulls.len() as u64 - draft, draft)
 }
 
+/// How many days back a merged pull request still counts as eaten.
+pub const EATEN_DAYS: u64 = 7;
+
+/// How many eaten pull requests one snapshot names: one page of the search.
+pub const EATEN_MAX: usize = 100;
+
+/// One pull request by the user that was merged lately: a slice that has been eaten.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Eaten {
+    /// the repo's name, without its owner
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    /// the day it was merged (`YYYY-MM-DD`)
+    pub merged: String,
+}
+
+/// The pull requests of `user` in `owner`'s repos merged on or after the day [`EATEN_DAYS`] days
+/// before `now` (unix seconds), latest activity first (not in the order they merged), and whether
+/// there are more than the [`EATEN_MAX`] named or the search stopped early. One read for the whole
+/// owner (the issue search), not one per repo. The search leaves out what the token cannot see.
+pub fn eaten(get: Get, owner: &str, user: &str, now: u64) -> Result<(Vec<Eaten>, bool)> {
+    let since = iso_day(now.saturating_sub(EATEN_DAYS * 86400));
+    let q = format!("is:pr is:merged author:{user} user:{owner} merged:>={since}");
+    let path = format!("/search/issues?q={}&sort=updated&order=desc&per_page={EATEN_MAX}", enc(&q));
+    let v = get(&path)?;
+    let items = v["items"].as_array().ok_or_else(|| anyhow::anyhow!("GET {path}: no items"))?;
+    let out: Vec<Eaten> = items
+        .iter()
+        .map(|i| Eaten {
+            repo: i["repository_url"].as_str().and_then(|u| u.rsplit('/').next()).unwrap_or("").to_string(),
+            number: i["number"].as_u64().unwrap_or(0),
+            title: i["title"].as_str().unwrap_or("").to_string(),
+            merged: day(i["pull_request"]["merged_at"].as_str().or(i["closed_at"].as_str()).unwrap_or(""))
+                .to_string(),
+        })
+        .collect();
+    // a search that ran out of time says so and sends what it had: that is "more" too
+    let more = v["total_count"].as_u64().unwrap_or(0) > out.len() as u64 || v["incomplete_results"] == true;
+    Ok((out, more))
+}
+
 /// (ready, draft): the open PRs of `repo` whose author is `user`.
 pub fn open_prs(get: Get, repo: &str, user: &str) -> Result<(u64, u64)> {
     Ok(count_pulls(&open_pulls(get, repo, user)?))
