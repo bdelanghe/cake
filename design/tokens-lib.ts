@@ -139,3 +139,48 @@ export function render(t: Tokens): string {
     `:root[data-theme="dark"]{${dark.join(";")}}\n`
   );
 }
+
+/** WCAG 2.x relative luminance of a six-digit hex colour. */
+export function luminance(hex: string): number {
+  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) throw new Error(`not a six-digit hex colour: ${hex}`);
+  const [r, g, b] = [1, 3, 5]
+    .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** WCAG 2.x contrast ratio between two hex colours, from 1 to 21. AA asks 4.5 for body text. */
+export function contrastRatio(a: string, b: string): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** The colour pairs cake draws text in: [text token, background token, where]. Both themes are
+ * checked. gen-tokens.test.ts also fails if ui.css sets `color:` from a token missing here. */
+export const TEXT_PAIRS: [string, string, string][] = [
+  ["ink", "page", "body text"],
+  ["ink", "icing", "text on a card"],
+  ["muted", "page", "quiet text"],
+  ["muted", "icing", "quiet text on a card"],
+  ["bad", "page", "bad-news text"],
+  ["bad", "icing", "bad-news text on a card"],
+  ["ok", "page", "good-news text"],
+  ["ok", "icing", "good-news text on a card"],
+  ["loud", "page", "the loud line"],
+  ["loud", "icing", "the loud line on a card"],
+  ["page", "ink", "the current door in the nav, inverted"],
+];
+
+/** Every layer colour a chip can be painted in carries --on-layer text, in both themes. */
+export function chipBackgrounds(t: Tokens): string[] {
+  return tokenEntries(t.color.layer)
+    .map(([name]) => name)
+    .filter((name) => name !== "on-layer");
+}
+
+/** A token's hex in one theme: the dark override when there is one, else its one value. */
+export function colorIn(t: Tokens, theme: "light" | "dark", name: string): string {
+  const pick = t.color[theme]?.[name] ?? t.color.light[name] ?? t.color.layer?.[name];
+  if (!pick) throw new Error(`no colour token ${name}`);
+  return pick.$value;
+}
