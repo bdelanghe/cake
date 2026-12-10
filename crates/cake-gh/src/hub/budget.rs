@@ -4,25 +4,35 @@
 //! - **What is left.** The last reading of each pool (`core`, `graphql`, `search`, …), from the
 //!   `x-ratelimit-resource`, `-limit`, `-remaining` and `-reset` headers of every answer that
 //!   passes. The hub reads nothing of its own; a `GET /rate_limit` that passes (it costs nothing)
-//!   updates every pool its body names. A reading from a window already over is dropped, and in
-//!   one window the lowest `remaining` stands, so a slow answer cannot raise it.
+//!   updates every pool its body names. That request goes on without the caller's
+//!   `Accept-Encoding`, so its answer comes back uncompressed and readable (gh asks for gzip).
+//!   A reading from a window already over is dropped, and in one window the lowest `remaining`
+//!   stands, so a slow answer cannot raise it.
 //! - **The reserve.** The rule is [`crate::reserve`]'s, the same one `cake budget` applies. A
 //!   background request whose pool has been seen, whose window is not over and which has the
 //!   reserve or less left gets a 429 and is never sent. A pool not yet seen (or whose window is
 //!   over) is no reason to refuse: the request goes, and its answer says. A key run (Who's
 //!   [`Caller::kind`]) is never refused here; GitHub refuses it when the pool is empty.
-//! - **Loops.** A background caller (its name and user agent) sending the same method and path
-//!   with its query (for a small GraphQL request, the same body) more than `loop_limit` times in
-//!   [`LOOP_WINDOW`] gets a 429 that says it is looping and names the request. Refusals do not
-//!   count, so a looping caller gets `loop_limit` sends a minute through. Key runs are exempt.
+//! - **Loops.** A background caller (its name, user agent and, on the socket, its process's
+//!   session) sending the same method, path with its query, and body more than `loop_limit`
+//!   times in [`LOOP_WINDOW`] gets a 429 that says it is looping and names the request. A body is
+//!   read when it has a Content-Length of at most 64 KiB; a request whose body is not read
+//!   (chunked, or larger) cannot be told from another to the same path, so it is never counted.
+//!   Refusals do not count, so a looping caller gets `loop_limit` sends a minute through. Key
+//!   runs are exempt.
 //! - **The event.** The first reading in a reset window that puts a pool at or under its reserve
-//!   is said once on stderr and, with `--on-reserve`, runs that command with the pool's name,
-//!   remaining and reset (Unix seconds) as its last three arguments, on a thread of its own: no
-//!   request waits for it.
+//!   is said once on stderr and, with `--on-reserve`, runs that command with `--` and then the
+//!   pool's name, remaining and reset (Unix seconds) as its last arguments, on a thread of its
+//!   own: no request waits for it, and it is stopped after [`HOOK_TIMEOUT`]. It runs without any
+//!   environment variable whose name holds `TOKEN` (`GH_TOKEN`, `GITHUB_TOKEN`, …), so the hub's
+//!   token stays in the hub. A pool whose windows are shorter than an hour (`search`,
+//!   `code_search`: a minute) is said at most once per [`ANNOUNCE_GAP`].
 //!
 //! Each refusal is written into the spend [`Book`] with `refused: "reserve"` or `"loop"`.
 
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -30,14 +40,15 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{ACCEPT, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderValue, RETRY_AFTER, TRANSFER_ENCODING};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
+use hyper::body::Body as _;
 use serde_json::{Value, json};
 use tower_layer::Layer;
 use tower_service::Service;
 
-use super::spend::{Book, Entry, Rate, SPEND_PATH, graphql_operation, peek_graphql, rate};
+use super::spend::{Book, Entry, Rate, SPEND_PATH, graphql_operation, rate};
 use super::who::Caller;
 use super::{Body, BoxFuture, full, now, plain};
 use crate::reserve::{Caller as Kind, Pool, Verdict, reserve_of, verdict};
@@ -56,6 +67,22 @@ const SAME_WINDOW: u64 = 60;
 
 /// Past this many requests being counted for loops, the ones idle for a window are forgotten.
 const LOOP_KEYS: usize = 10_000;
+
+/// The loop counts are swept at most this often, so a busy minute does not scan them all on
+/// every request.
+const PRUNE_EVERY: Duration = Duration::from_secs(1);
+
+/// The largest request body read to tell one request from another.
+const BODY_MAX: u64 = 64 * 1024;
+
+/// A pool whose windows are shorter than this, in seconds, is a per-minute pool.
+const HOUR: u64 = 3600;
+
+/// The least time, in seconds, between two announcements of one per-minute pool's reserve.
+pub const ANNOUNCE_GAP: u64 = 15 * 60;
+
+/// How long the `--on-reserve` command may run before it is stopped.
+pub const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The pool a request spends from, as GitHub names it in `x-ratelimit-resource`: `graphql` for
 /// `POST …/graphql`, `code_search` and `search` under `/search/`, `core` for the rest. None for a
@@ -120,12 +147,50 @@ pub fn reserve_message(p: &Pool) -> String {
     )
 }
 
-/// The request a loop is counted by: who (name and user agent), the method, the path with its
-/// query, and the body when it was read (a small GraphQL request).
-pub fn loop_key(caller: &Caller, method: &Method, target: &str, body: Option<&[u8]>) -> u64 {
+/// The request a loop is counted by: who (name, user agent, and the session it runs in when the
+/// socket names its process), the method, the path with its query, and the body. Only a request
+/// whose body was read (or that has none) is counted at all.
+pub fn loop_key(caller: &Caller, session: Option<i32>, method: &Method, target: &str, body: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
-    (&caller.label, &caller.agent, method.as_str(), target, body).hash(&mut h);
+    (&caller.label, &caller.agent, session, method.as_str(), target, body).hash(&mut h);
     h.finish()
+}
+
+/// The session of socket caller `pid`, so one session's loop is not another's: its session id
+/// (`getsid`), else its own pid. A shell loop that starts a new gh each time stays in one session.
+pub fn session_of(pid: i32) -> i32 {
+    // SAFETY: getsid reads one process's session id; it takes no pointers
+    let sid = unsafe { libc::getsid(pid) };
+    if sid > 0 { sid } else { pid }
+}
+
+/// A request with what tells its body apart: a body of known length (its Content-Length, or none
+/// at all) of at most [`BODY_MAX`] is read whole and handed on as the same bytes; any other
+/// (chunked, or larger) streams through unread, with none.
+async fn peek_body(req: Request<Body>) -> Result<(Request<Body>, Option<Bytes>), Response<Body>> {
+    let chunked = req.headers().contains_key(TRANSFER_ENCODING);
+    let size = req.body().size_hint().exact();
+    match size {
+        _ if chunked => return Ok((req, None)),
+        Some(0) => return Ok((req, Some(Bytes::new()))),
+        Some(n) if n <= BODY_MAX => {}
+        _ => return Ok((req, None)),
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = match body.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            let why = format!("cake hub: the request body could not be read: {e}\n");
+            return Err(plain(StatusCode::BAD_REQUEST, why));
+        }
+    };
+    Ok((Request::from_parts(parts, full(bytes.clone())), Some(bytes)))
+}
+
+/// Is `name` an environment variable that may hold a token (its name holds `TOKEN`, in any
+/// case)? None of them reach the `--on-reserve` command.
+pub fn is_token_var(name: &OsStr) -> bool {
+    name.to_string_lossy().to_ascii_uppercase().contains("TOKEN")
 }
 
 fn same_window(a: u64, b: u64) -> bool {
@@ -136,10 +201,12 @@ fn same_window(a: u64, b: u64) -> bool {
 struct State {
     /// the last reading of each pool, by GitHub's name
     pools: HashMap<String, Pool>,
-    /// the reset of the window each pool's reserve was last announced in
-    announced: HashMap<String, u64>,
+    /// the reset of the window each pool's reserve was last announced in, and when (Unix seconds)
+    announced: HashMap<String, (u64, u64)>,
     /// when each request (by [`loop_key`]) was sent, within the last window
     recent: HashMap<u64, VecDeque<Instant>>,
+    /// when `recent` was last swept
+    pruned: Option<Instant>,
 }
 
 /// What the Budget layer knows, shared by every connection: the pools as last seen, and the
@@ -167,9 +234,10 @@ impl Limits {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Take in one reading of a pool. Returns the pool when this is the first reading in its
-    /// window that puts it at or under the reserve (the one to announce).
-    pub fn see(&self, p: Pool) -> Option<Pool> {
+    /// Take in one reading of a pool at `now` (Unix seconds). Returns the pool when this is the
+    /// first reading in its window that puts it at or under the reserve (the one to announce),
+    /// unless it is a per-minute pool that was announced less than [`ANNOUNCE_GAP`] ago.
+    pub fn see(&self, p: Pool, now: u64) -> Option<Pool> {
         if p.limit == 0 {
             return None;
         }
@@ -191,10 +259,16 @@ impl Limits {
         if verdict(&kept, Kind::Background) == Verdict::Go {
             return None;
         }
-        if st.announced.get(&kept.name).is_some_and(|r| same_window(*r, kept.reset)) {
-            return None;
+        if let Some(&(reset, at)) = st.announced.get(&kept.name) {
+            if same_window(reset, kept.reset) {
+                return None;
+            }
+            // windows less than an hour apart: a per-minute pool, said at most once per gap
+            if kept.reset.abs_diff(reset) < HOUR && now.saturating_sub(at) < ANNOUNCE_GAP {
+                return None;
+            }
         }
-        st.announced.insert(kept.name.clone(), kept.reset);
+        st.announced.insert(kept.name.clone(), (kept.reset, now));
         Some(kept)
     }
 
@@ -214,7 +288,8 @@ impl Limits {
             return None;
         }
         let mut st = self.lock();
-        if st.recent.len() > LOOP_KEYS {
+        if st.recent.len() > LOOP_KEYS && st.pruned.is_none_or(|t| at.duration_since(t) >= PRUNE_EVERY) {
+            st.pruned = Some(at);
             st.recent
                 .retain(|_, q| q.back().is_some_and(|t| at.duration_since(*t) < LOOP_WINDOW));
         }
@@ -231,7 +306,8 @@ impl Limits {
     }
 
     /// Say that `p` reached its reserve: one line on stderr, and the `--on-reserve` command on a
-    /// thread of its own, never waited for by a request.
+    /// thread of its own, never waited for by a request: `--`, then the pool's name, remaining
+    /// and reset, with no token variable in its environment, stopped after [`HOOK_TIMEOUT`].
     pub fn announce(&self, p: &Pool) {
         eprintln!("cake hub: {}", reserve_message(p));
         let Some(cmd) = self.on_reserve.clone() else {
@@ -242,16 +318,44 @@ impl Limits {
             let Some((program, lead)) = cmd.split_first() else {
                 return;
             };
-            let ran = std::process::Command::new(program)
-                .args(lead)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .status();
-            match ran {
-                Ok(s) if s.success() => {}
-                Ok(s) => eprintln!("cake hub: --on-reserve {program}: {s}"),
-                Err(e) => eprintln!("cake hub: --on-reserve {program} could not run: {e}"),
+            let mut c = std::process::Command::new(program);
+            // `--` first: a pool name can never be read as an option
+            c.args(lead).arg("--").args(&args).stdin(Stdio::null()).stdout(Stdio::null());
+            for (name, _) in std::env::vars_os() {
+                if is_token_var(&name) {
+                    c.env_remove(name);
+                }
+            }
+            let mut child = match c.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    eprintln!("cake hub: --on-reserve {program} could not run: {e}");
+                    return;
+                }
+            };
+            let deadline = Instant::now() + HOOK_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(s)) if s.success() => return,
+                    Ok(Some(s)) => {
+                        eprintln!("cake hub: --on-reserve {program}: {s}");
+                        return;
+                    }
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                    Ok(None) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        eprintln!(
+                            "cake hub: --on-reserve {program} ran longer than {} seconds and was stopped",
+                            HOOK_TIMEOUT.as_secs()
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("cake hub: --on-reserve {program} could not be waited for: {e}");
+                        return;
+                    }
+                }
             }
         });
     }
@@ -328,17 +432,19 @@ pub struct Budget<S> {
     book: Arc<Book>,
 }
 
+/// The inner service's call, boxed: what the Budget's future holds in place of `S::Future`.
+type Sender = Box<dyn FnOnce(Request<Body>) -> BoxFuture<Result<Response<Body>, Infallible>> + Send>;
+
 impl<S> Service<Request<Body>> for Budget<S>
 where
-    S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
+    S: Service<Request<Body>, Response = Response<Body>, Error = Infallible> + Clone + Send + 'static,
     S::Future: Send + 'static,
-    S::Error: Send + 'static,
 {
     type Response = Response<Body>;
-    type Error = S::Error;
-    type Future = BoxFuture<Result<Response<Body>, S::Error>>;
+    type Error = Infallible;
+    type Future = BoxFuture<Result<Response<Body>, Infallible>>;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
         self.inner.poll_ready(cx)
     }
 
@@ -349,6 +455,12 @@ where
         if req.uri().path() == SPEND_PATH {
             return Box::pin(inner.call(req));
         }
+        // the inner call is boxed out here, so the async block below holds neither `S` nor
+        // `S::Future` (a generic future awaited in a boxed `async move` trips rustc's "`Send` is
+        // not general enough", rust-lang/rust#102211)
+        let send: Sender = Box::new(move |req: Request<Body>| -> BoxFuture<Result<Response<Body>, Infallible>> {
+            Box::pin(inner.call(req))
+        });
         let limits = self.limits.clone();
         let book = self.book.clone();
         Box::pin(async move {
@@ -363,10 +475,25 @@ where
                 .path_and_query()
                 .map_or_else(|| path.clone(), |p| p.as_str().to_string());
             let as_json = wants_json(req.headers());
-            let (req, body): (Request<Body>, Option<Bytes>) = match peek_graphql(req).await {
+            let mut req = req;
+            if method == Method::GET && path == RATE_LIMIT_PATH {
+                // gh asks for gzip, and the hub decodes nothing: without this the body below
+                // could not be read, and only the headers' one pool would be learned
+                req.headers_mut().remove(ACCEPT_ENCODING);
+            }
+            let (req, body): (Request<Body>, Option<Bytes>) = match peek_body(req).await {
                 Ok(peeked) => peeked,
                 Err(bad) => return Ok(bad),
             };
+            let op = match resource_of(&method, &path) {
+                Some("graphql") => body.as_deref().and_then(graphql_operation),
+                _ => None,
+            };
+            // TRUST POINT: `caller.kind` is believed here. On the socket it comes from a lease;
+            // on TCP from `X-Cake-Caller-Kind: key-run` (who.rs, `kind`), which any client that
+            // reaches the loopback port can send, other local users included. It must only be
+            // believed from an authenticated caller: #270 adds TCP auth to hub/proxy, and that
+            // auth has to cover this header too. Until then a TCP key run is a claim, not a fact.
             if caller.kind == Kind::Background {
                 if let Some(p) = resource_of(&method, &path).and_then(|r| limits.held(r, now())) {
                     let message = reserve_message(&p);
@@ -385,13 +512,16 @@ where
                         used: None,
                         reset: Some(p.reset),
                     };
-                    let op = body.as_deref().and_then(graphql_operation);
                     book.record(refused(caller, &method, path, op, seen, "reserve"));
                     return Ok(refusal(as_json, &message, details, p.reset.saturating_sub(now())));
                 }
-                let key = loop_key(&caller, &method, &target, body.as_deref());
-                if let Some(wait) = limits.looping(key, Instant::now()) {
-                    let op = body.as_deref().and_then(graphql_operation);
+                // a body not read cannot be told from another to the same path: never refuse
+                // what could not be told apart, so such a request is not counted at all
+                let looping = body.as_deref().and_then(|bytes| {
+                    let session = caller.pid.map(session_of);
+                    limits.looping(loop_key(&caller, session, &method, &target, bytes), Instant::now())
+                });
+                if let Some(wait) = looping {
                     let named = match &op {
                         Some(op) => format!("{method} {path} ({op})"),
                         None => format!("{method} {path}"),
@@ -412,12 +542,12 @@ where
                     return Ok(refusal(as_json, &message, details, wait.as_secs_f64().ceil() as u64));
                 }
             }
-            let res: Response<Body> = match inner.call(req).await {
+            let res: Response<Body> = match send(req).await {
                 Ok(r) => r,
-                Err(e) => return Err::<Response<Body>, S::Error>(e),
+                Err(never) => match never {},
             };
             let mut crossed: Vec<Pool> = pool_of(&rate(res.headers()))
-                .and_then(|p| limits.see(p))
+                .and_then(|p| limits.see(p, now()))
                 .into_iter()
                 .collect();
             let res = if method == Method::GET && path == RATE_LIMIT_PATH && res.status().is_success() {
@@ -430,7 +560,7 @@ where
                     }
                 };
                 if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                    crossed.extend(rate_limit_pools(&v).into_iter().filter_map(|p| limits.see(p)));
+                    crossed.extend(rate_limit_pools(&v).into_iter().filter_map(|p| limits.see(p, now())));
                 }
                 Response::from_parts(parts, full(bytes))
             } else {
@@ -439,7 +569,7 @@ where
             for p in &crossed {
                 limits.announce(p);
             }
-            Ok(res)
+            Ok::<Response<Body>, Infallible>(res)
         })
     }
 }
@@ -516,10 +646,11 @@ mod tests {
     fn a_pool_is_held_at_the_reserve_until_its_window_ends() {
         let l = Limits::new(LOOP_LIMIT, None);
         let reset = 1_797_002_411;
+        let now = reset - 1000;
         assert_eq!(l.held("core", reset - 100), None, "not seen");
-        assert_eq!(l.see(pool("core", 1501, reset)), None);
+        assert_eq!(l.see(pool("core", 1501, reset), now), None);
         assert_eq!(l.held("core", reset - 100), None, "over the reserve");
-        assert_eq!(l.see(pool("core", 1500, reset)), Some(pool("core", 1500, reset)), "announced");
+        assert_eq!(l.see(pool("core", 1500, reset), now), Some(pool("core", 1500, reset)), "announced");
         assert_eq!(l.held("core", reset - 100), Some(pool("core", 1500, reset)));
         assert_eq!(l.held("core", reset), None, "the window is over");
         assert_eq!(l.held("graphql", reset - 100), None);
@@ -529,12 +660,13 @@ mod tests {
     fn a_late_answer_does_not_raise_what_is_left_and_a_new_window_does() {
         let l = Limits::new(LOOP_LIMIT, None);
         let reset = 1_797_002_411;
-        l.see(pool("core", 1400, reset));
-        assert_eq!(l.see(pool("core", 1450, reset + 1)), None, "same window, a slower answer");
+        let now = reset - 1000;
+        l.see(pool("core", 1400, reset), now);
+        assert_eq!(l.see(pool("core", 1450, reset + 1), now), None, "same window, a slower answer");
         assert_eq!(l.held("core", reset - 100).unwrap().remaining, 1400);
-        assert_eq!(l.see(pool("core", 4999, reset - 3600)), None, "a window already over");
+        assert_eq!(l.see(pool("core", 4999, reset - 3600), now), None, "a window already over");
         assert_eq!(l.held("core", reset - 100).unwrap().remaining, 1400);
-        assert_eq!(l.see(pool("core", 4999, reset + 3600)), None, "a new window, well over the reserve");
+        assert_eq!(l.see(pool("core", 4999, reset + 3600), now), None, "a new window, well over the reserve");
         assert_eq!(l.held("core", reset + 100), None);
     }
 
@@ -542,17 +674,36 @@ mod tests {
     fn the_reserve_is_announced_once_per_window() {
         let l = Limits::new(LOOP_LIMIT, None);
         let reset = 1_797_002_411;
-        assert!(l.see(pool("core", 1500, reset)).is_some());
-        assert!(l.see(pool("core", 1499, reset)).is_none());
-        assert!(l.see(pool("core", 10, reset)).is_none());
-        assert!(l.see(pool("graphql", 3, reset)).is_some(), "each pool its own");
-        assert!(l.see(pool("core", 1200, reset + 3600)).is_some(), "the next window");
-        assert!(l.see(pool("core", 0, 0)).is_none(), "an old window");
+        let now = reset - 1000;
+        assert!(l.see(pool("core", 1500, reset), now).is_some());
+        assert!(l.see(pool("core", 1499, reset), now).is_none());
+        assert!(l.see(pool("core", 10, reset), now).is_none());
+        assert!(l.see(pool("graphql", 3, reset), now).is_some(), "each pool its own");
+        assert!(l.see(pool("core", 1200, reset + 3600), now + 1200).is_some(), "the next window");
+        assert!(l.see(pool("core", 0, 0), now).is_none(), "an old window");
         let empty = Pool {
             limit: 0,
             ..pool("odd", 0, reset)
         };
-        assert!(l.see(empty).is_none(), "a pool with no limit is no reading");
+        assert!(l.see(empty, now).is_none(), "a pool with no limit is no reading");
+    }
+
+    #[test]
+    fn a_per_minute_pool_is_announced_at_most_once_a_quarter_hour() {
+        let l = Limits::new(LOOP_LIMIT, None);
+        // search: 30 a minute, so its reserve is 15
+        let search = |remaining, reset| Pool {
+            name: "search".into(),
+            limit: 30,
+            remaining,
+            reset,
+        };
+        let t = 1_797_000_000;
+        assert!(l.see(search(15, t + 60), t).is_some());
+        assert!(l.see(search(14, t + 60), t + 10).is_none(), "the same window");
+        assert!(l.see(search(15, t + 120), t + 61).is_none(), "the next minute's window");
+        assert!(l.see(search(15, t + 180), t + 121).is_none(), "and the one after");
+        assert!(l.see(search(15, t + 60 + ANNOUNCE_GAP), t + ANNOUNCE_GAP).is_some(), "a quarter hour on");
     }
 
     #[test]
@@ -580,15 +731,36 @@ mod tests {
             agent: Some("GitHub CLI 2.98.0 Agent/claude-code_b_agent".into()),
             ..gh.clone()
         };
-        let k = |c: &Caller, m: &Method, t: &str, b: Option<&[u8]>| loop_key(c, m, t, b);
-        let base = k(&gh, &Method::GET, "/repos/o/r/pulls/7", None);
-        assert_eq!(base, k(&gh, &Method::GET, "/repos/o/r/pulls/7", None));
-        assert_ne!(base, k(&other, &Method::GET, "/repos/o/r/pulls/7", None));
-        assert_ne!(base, k(&gh, &Method::GET, "/repos/o/r/pulls/7?page=2", None));
-        assert_ne!(base, k(&gh, &Method::PATCH, "/repos/o/r/pulls/7", None));
-        let q1 = k(&gh, &Method::POST, "/graphql", Some(br#"{"query":"{ a }"}"#));
-        let q2 = k(&gh, &Method::POST, "/graphql", Some(br#"{"query":"{ b }"}"#));
+        let none: &[u8] = &[];
+        let get = Method::GET;
+        let base = loop_key(&gh, Some(100), &get, "/repos/o/r/pulls/7", none);
+        assert_eq!(base, loop_key(&gh, Some(100), &get, "/repos/o/r/pulls/7", none));
+        assert_ne!(base, loop_key(&other, Some(100), &get, "/repos/o/r/pulls/7", none));
+        assert_ne!(base, loop_key(&gh, Some(200), &get, "/repos/o/r/pulls/7", none), "another session");
+        assert_ne!(base, loop_key(&gh, Some(100), &get, "/repos/o/r/pulls/7?page=2", none));
+        assert_ne!(base, loop_key(&gh, Some(100), &Method::PATCH, "/repos/o/r/pulls/7", none));
+        let q1 = loop_key(&gh, None, &Method::POST, "/graphql", br#"{"query":"{ a }"}"#.as_slice());
+        let q2 = loop_key(&gh, None, &Method::POST, "/graphql", br#"{"query":"{ b }"}"#.as_slice());
         assert_ne!(q1, q2);
+        let c1 = loop_key(&gh, None, &Method::POST, "/repos/o/r/issues/7/comments", br#"{"body":"one"}"#.as_slice());
+        let c2 = loop_key(&gh, None, &Method::POST, "/repos/o/r/issues/7/comments", br#"{"body":"two"}"#.as_slice());
+        assert_ne!(c1, c2, "a REST write's body counts too");
+    }
+
+    #[test]
+    fn this_process_is_in_a_session() {
+        let me = std::process::id() as i32;
+        assert!(session_of(me) > 0);
+    }
+
+    #[test]
+    fn no_token_variable_reaches_the_reserve_command() {
+        for name in ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "npm_token"] {
+            assert!(is_token_var(OsStr::new(name)), "{name}");
+        }
+        for name in ["PATH", "HOME", "XDG_STATE_HOME", "GH_HOST"] {
+            assert!(!is_token_var(OsStr::new(name)), "{name}");
+        }
     }
 
     #[test]

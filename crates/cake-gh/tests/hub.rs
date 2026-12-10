@@ -67,7 +67,8 @@ impl Rates {
 /// A fake GitHub on loopback, plain http: answers every request with GitHub's rate-limit
 /// headers from `Rates` (`graphql` for `POST /graphql`, `core` otherwise), 404 under
 /// `/missing`, `GET /rate_limit` with the `core` and `graphql` pools in its body and no
-/// rate-limit headers, and keeps each request it saw, whole.
+/// rate-limit headers (compressed, as GitHub does, when the request accepts gzip: here a body
+/// that is not JSON, with `Content-Encoding: gzip`), and keeps each request it saw, whole.
 async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -86,8 +87,11 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                     let (remaining, reset) = left.get(name);
                     format!(r#"{{"limit":5000,"used":{},"remaining":{remaining},"reset":{reset}}}"#, 5000 - remaining)
                 };
+                let gzip = req.to_ascii_lowercase().contains("\r\naccept-encoding: gzip");
                 let (status, resource, body) = if req.starts_with("POST /graphql ") {
                     ("200 OK", Some("graphql"), r#"{"data":{"viewer":{"login":"octocat"}}}"#.to_string())
+                } else if req.starts_with("GET /rate_limit ") && gzip {
+                    ("200 OK", None, "gzipped bytes, not JSON".to_string())
                 } else if req.starts_with("GET /rate_limit ") {
                     let body = format!(r#"{{"resources":{{"core":{},"graphql":{}}}}}"#, pool("core"), pool("graphql"));
                     ("200 OK", None, body)
@@ -97,7 +101,7 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                     ("200 OK", Some("core"), r#"{"login":"octocat"}"#.to_string())
                 };
                 kept.lock().unwrap().push(req);
-                let headers = match resource {
+                let mut headers = match resource {
                     Some(r) => {
                         let (remaining, reset) = left.get(r);
                         format!(
@@ -107,6 +111,9 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                     }
                     None => String::new(),
                 };
+                if gzip && req.starts_with("GET /rate_limit ") {
+                    headers.push_str("Content-Encoding: gzip\r\n");
+                }
                 let res = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
                     body.len()
@@ -175,7 +182,7 @@ async fn start_with(loop_limit: usize, on_reserve: Option<Vec<String>>) -> Runni
 /// One request the way gh sends it (`Connection: close`, its own token), plus `extra` headers;
 /// returns the status, the head (lowercased) and the body.
 async fn send<S: AsyncRead + AsyncWrite + Unpin>(
-    mut s: S,
+    s: S,
     method: &str,
     path: &str,
     extra: &[(&str, &str)],
@@ -192,6 +199,25 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     }
     req.push_str("\r\n");
     req.push_str(body);
+    send_raw(s, &req).await
+}
+
+/// [`send`] over TCP with the body chunked (no Content-Length), as a client that streams its
+/// body sends it.
+async fn on_tcp_chunked(a: SocketAddr, method: &str, path: &str, extra: &[(&str, &str)], body: &str) -> (u16, String, String) {
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: api.github.com\r\nUser-Agent: {AGENT}\r\nAccept: application/vnd.github+json\r\nConnection: close\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+    );
+    for (k, v) in extra {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str(&format!("\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len()));
+    send_raw(TcpStream::connect(a).await.unwrap(), &req).await
+}
+
+/// Write `req` whole and read the answer to its end: the status, the head (lowercased) and the
+/// body.
+async fn send_raw<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, req: &str) -> (u16, String, String) {
     s.write_all(req.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).await.unwrap();
@@ -535,6 +561,27 @@ async fn a_rate_limit_answer_passing_through_updates_every_pool() {
 }
 
 #[tokio::test]
+async fn a_rate_limit_answer_is_read_when_the_caller_asks_for_gzip() {
+    let hub = start().await;
+    let reset = now() + 900;
+    hub.rates.set("graphql", 100, reset);
+    // gh's Go transport asks for gzip; GitHub would compress the answer, and the hub decodes nothing
+    let who = [("X-Cake-Caller", "fleet-watch"), ("Accept-Encoding", "gzip")];
+    let (status, head, body) = on_tcp(hub.tcp, "GET", "/rate_limit", &who, "").await;
+    assert_eq!(status, 200);
+    assert!(!head.contains("content-encoding"), "{head}");
+    let v: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    assert_eq!(v["resources"]["graphql"]["remaining"], 100, "{body}");
+    let up = hub.seen.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(!up.contains("accept-encoding"), "{up}");
+
+    // graphql was learned from the body, so the next background query is held
+    let q = r#"{"query":"{ viewer { login } }"}"#;
+    assert_eq!(on_tcp(hub.tcp, "POST", "/graphql", &[("X-Cake-Caller", "fleet-watch")], q).await.0, 429);
+    assert_eq!(hub.sent(), 1);
+}
+
+#[tokio::test]
 async fn a_caller_repeating_one_request_is_refused_as_a_loop_and_a_key_run_is_not() {
     let hub = start_with(3, None).await;
     let poller = ("X-Cake-Caller", "poller");
@@ -588,10 +635,42 @@ async fn a_caller_repeating_one_request_is_refused_as_a_loop_and_a_key_run_is_no
 }
 
 #[tokio::test]
+async fn a_request_whose_body_was_not_read_is_never_counted_as_a_loop() {
+    let hub = start_with(3, None).await;
+    let poller = ("X-Cake-Caller", "poller");
+    // a streamed (chunked) GraphQL body is not read: different queries, and the same one again,
+    // cannot be told apart, so none of them is refused
+    for i in 0..5 {
+        let q = format!(r#"{{"query":"query Q{i} {{ viewer {{ login }} }}"}}"#);
+        assert_eq!(on_tcp_chunked(hub.tcp, "POST", "/graphql", &[poller], &q).await.0, 200, "query {i}");
+    }
+    let same = r#"{"query":"query Same { viewer { login } }"}"#;
+    for i in 0..5 {
+        assert_eq!(on_tcp_chunked(hub.tcp, "POST", "/graphql", &[poller], same).await.0, 200, "send {i}");
+    }
+    assert_eq!(hub.sent(), 10);
+    assert!(hub.seen.lock().unwrap()[9].ends_with("0\r\n\r\n"), "the body went on chunked");
+
+    // a REST write's small body is read: different comments are different requests
+    let comments = "/repos/o/r/issues/7/comments";
+    for i in 0..5 {
+        let c = format!(r#"{{"body":"comment {i}"}}"#);
+        assert_eq!(on_tcp(hub.tcp, "POST", comments, &[poller], &c).await.0, 200, "comment {i}");
+    }
+    // and one comment sent again and again is a loop
+    let c = r#"{"body":"again"}"#;
+    for _ in 0..3 {
+        assert_eq!(on_tcp(hub.tcp, "POST", comments, &[poller], c).await.0, 200);
+    }
+    assert_eq!(on_tcp(hub.tcp, "POST", comments, &[poller], c).await.0, 429);
+    assert_eq!(hub.sent(), 18);
+}
+
+#[tokio::test]
 async fn the_reserve_command_runs_once_a_window() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("events");
-    let script = format!("echo \"$@\" >> '{}'", out.display());
+    let script = format!("printf '%s\\n' \"$*\" >> '{}'", out.display());
     let hub = start_with(LOOP_LIMIT, Some(vec!["sh".into(), "-c".into(), script, "on-reserve".into()])).await;
     let land = [("X-Cake-Caller", "cake-land"), KEY_RUN];
     let first = now() + 600;
@@ -618,5 +697,5 @@ async fn the_reserve_command_runs_once_a_window() {
     let text = read();
     let mut got: Vec<&str> = text.lines().collect();
     got.sort();
-    assert_eq!(got, [format!("core 1300 {next}"), format!("core 1400 {first}")]);
+    assert_eq!(got, [format!("-- core 1300 {next}"), format!("-- core 1400 {first}")]);
 }
