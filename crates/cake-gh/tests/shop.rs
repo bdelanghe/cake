@@ -5,7 +5,7 @@
 
 mod common;
 
-use cake_gh::shop::{count_slices, html, iso_day, loose, open_prs, open_pulls, other_wips, plan_slices, render, repos, shop, shop_all};
+use cake_gh::shop::{count_slices, counter, html, iso_day, loose, open_prs, open_pulls, other_wips, plan_slices, render, repos, shop, shop_all};
 use common::golden;
 use serde_json::{Value, json};
 
@@ -426,4 +426,81 @@ fn a_loose_branch_is_his_ahead_and_has_never_had_a_pull_request() {
     assert!(loose(&mut post, "bdelanghe", &repos, "wip/bdelanghe", "bdelanghe", 1_796_860_800).unwrap().is_empty());
     let mut post = |_: &Value| -> anyhow::Result<Value> { Ok(json!({ "repository": { "refs": null } })) };
     assert!(loose(&mut post, "bdelanghe", &repos, "wip/bdelanghe", "bdelanghe", 1_796_860_800).is_err());
+}
+
+/// A pull request is on the counter when it waits only on his key: his, ready, on the default
+/// branch, no conflict, no review in its way, its checks passed, the branch's rules ask for signed
+/// commits, and one of its commits is unsigned.
+#[test]
+fn a_pull_request_on_the_counter_waits_only_on_his_key() {
+    let pr = |number: u64, login: &str, draft: bool, base: &str, state: &str, signed: Value| {
+        json!({
+            "number": number, "isDraft": draft, "baseRefName": base, "author": { "login": login },
+            "mergeable": "MERGEABLE", "reviewDecision": null,
+            "all": { "totalCount": 1, "nodes": [{ "commit": { "signature": signed } }] },
+            "head": { "nodes": [{ "commit": { "statusCheckRollup": { "state": state } } }] },
+        })
+    };
+    let with = |mut p: Value, key: &str, value: Value| {
+        p[key] = value;
+        p
+    };
+    let valid = || json!({ "commit": { "signature": { "isValid": true } } });
+    let pulls = json!([
+        // the head is signed (a merge made on GitHub) but an earlier commit is not: still his key
+        with(pr(13, "bdelanghe", false, "main", "SUCCESS", Value::Null), "all", json!({ "totalCount": 2, "nodes": [{ "commit": { "signature": null } }, valid()] })),
+        // more commits than the page read: not known to be all signed, so it counts
+        with(pr(12, "bdelanghe", false, "main", "SUCCESS", Value::Null), "all", json!({ "totalCount": 101, "nodes": [valid()] })),
+        // mergeable not worked out yet, and an approval: neither is in the way
+        with(with(pr(11, "bdelanghe", false, "main", "SUCCESS", Value::Null), "mergeable", json!("UNKNOWN")), "reviewDecision", json!("APPROVED")),
+        pr(9, "BDelanghe", false, "main", "SUCCESS", Value::Null),
+        pr(8, "bdelanghe", false, "main", "SUCCESS", json!({ "isValid": false })),
+        // each of these waits on something else, or on nothing
+        with(pr(16, "bdelanghe", false, "main", "SUCCESS", Value::Null), "mergeable", json!("CONFLICTING")),
+        with(pr(15, "bdelanghe", false, "main", "SUCCESS", Value::Null), "reviewDecision", json!("REVIEW_REQUIRED")),
+        with(pr(14, "bdelanghe", false, "main", "SUCCESS", Value::Null), "reviewDecision", json!("CHANGES_REQUESTED")),
+        pr(7, "bdelanghe", true, "main", "SUCCESS", Value::Null),
+        pr(6, "bdelanghe", false, "main", "PENDING", Value::Null),
+        pr(5, "bdelanghe", false, "main", "FAILURE", Value::Null),
+        pr(4, "bdelanghe", false, "main", "SUCCESS", json!({ "isValid": true })),
+        pr(3, "bdelanghe", false, "some-stack", "SUCCESS", Value::Null),
+        pr(2, "someone-else", false, "main", "SUCCESS", Value::Null),
+        // no check has run at all: not passed
+        json!({ "number": 1, "isDraft": false, "baseRefName": "main", "author": { "login": "bdelanghe" },
+            "mergeable": "MERGEABLE", "reviewDecision": null,
+            "all": { "totalCount": 1, "nodes": [{ "commit": { "signature": null } }] },
+            "head": { "nodes": [{ "commit": { "statusCheckRollup": null } }] } }),
+    ]);
+    let mut asked = vec![];
+    let mut post = |q: &Value| -> anyhow::Result<Value> {
+        let name = q["variables"]["name"].as_str().unwrap().to_string();
+        asked.push(q["variables"].clone());
+        Ok(match name.as_str() {
+            // signed commits required: the five that wait only on his key
+            "cake" => json!({ "repository": {
+                "defaultBranchRef": { "name": "main", "rules": { "nodes": [{ "type": "PULL_REQUEST" }, { "type": "REQUIRED_SIGNATURES" }] } },
+                "pullRequests": { "totalCount": 140, "nodes": pulls },
+            } }),
+            // no such rule: nothing there waits on a key
+            "brand" => json!({ "repository": {
+                "defaultBranchRef": { "name": "main", "rules": { "nodes": [{ "type": "PULL_REQUEST" }] } },
+                "pullRequests": { "totalCount": 9, "nodes": pulls },
+            } }),
+            // gone since it was listed
+            _ => json!({ "repository": null }),
+        })
+    };
+    let names = vec!["cake".to_string(), "brand".to_string(), "gone".to_string()];
+    let rows = counter(&mut post, "bounded-systems", &names, "bdelanghe").unwrap();
+    drop(post);
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[0], json!({ "owner": "bounded-systems", "name": "cake" }));
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].repo.as_str(), rows[0].numbers.clone(), rows[0].more), ("cake", vec![13, 12, 11, 9, 8], true));
+    assert_eq!(serde_json::to_value(&rows[0]).unwrap()["numbers"], json!([13, 12, 11, 9, 8]));
+    assert_eq!(serde_json::to_value(&rows[0]).unwrap()["more"], json!(true));
+
+    // a reply with no pull request list is an error, never an empty counter
+    let mut post = |_: &Value| -> anyhow::Result<Value> { Ok(json!({ "repository": { "pullRequests": null } })) };
+    assert!(counter(&mut post, "o", &names, "u").is_err());
 }

@@ -1377,6 +1377,14 @@ fn main() -> Result<()> {
                 Ok(loose) => snapshot["loose"] = json!(loose),
                 Err(e) => snapshot["loose_error"] = json!(e.to_string()),
             }
+            // `counter`: his pull requests that wait only on his key, one GraphQL read for each repo
+            // where a pull request of his is ready. It fails soft, like the two above.
+            let mut plated: Vec<String> = rows.iter().filter(|r| r.prs_ready > 0).map(|r| r.repo.clone()).collect();
+            plated.extend(no_wip.iter().filter(|r| r.pulls.iter().any(|p| !p.draft)).map(|r| r.repo.clone()));
+            match cake_gh::shop::counter(&mut |q: &serde_json::Value| gh_graphql(&url, q), &owner, &plated, &user) {
+                Ok(counter) => snapshot["counter"] = json!(counter),
+                Err(e) => snapshot["counter_error"] = json!(e.to_string()),
+            }
             let html_path = arg(&args, "--html", "");
             if !html_path.is_empty() {
                 let page = cake_gh::shop::html(&owner, &branch, &rows, &cake_gh::shop::iso_day(ts));
