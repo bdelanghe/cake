@@ -82,6 +82,7 @@ fn world_on(trunk: &str) -> World {
              *repos/o/r/branches/*) b=${{4#repos/o/r/branches/}}; b=${{b%% *}}\n\
                if c=$(git --git-dir='{origin}' rev-parse -q --verify \"refs/heads/$b\"); then t=$(git --git-dir='{origin}' rev-parse \"$c^{{tree}}\"); printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"%s\",\"commit\":{{\"tree\":{{\"sha\":\"%s\"}}}}}}}}' \"$c\" \"$t\"; else printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; fi ;;\n\
              *\\ repos/o/r\\ -i) if [ -e '{root}/no-default' ]; then printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; else printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"{trunk}\",\"full_name\":\"o/r\"}}'; fi ;;\n\
+             *\\ repos/empathic/r\\ -i) d=$(cat '{root}/default' 2>/dev/null || echo {trunk}); n=$(cat '{root}/full_name' 2>/dev/null || echo empathic/r); printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"%s\",\"full_name\":\"%s\"}}' \"$d\" \"$n\" ;;\n\
              *-X\\ GET*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n\
              esac\n",
@@ -360,6 +361,182 @@ fn without_stand_a_wip_main_left_behind_is_left_as_today() {
     assert_eq!(v[0]["state"], "unchanged", "{v}");
     assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), old);
     assert!(!w.root.join("cake-x/stand.json").exists());
+}
+
+/// No write call reached GitHub: the log holds reads only.
+fn no_gh_writes(w: &World) {
+    let c = calls(w);
+    for m in ["POST", "PATCH", "PUT", "DELETE"] {
+        assert!(!c.contains(&format!("-X {m}")), "{c}");
+    }
+    assert!(!c.contains("pulls"), "{c}");
+}
+
+/// A pre-push hook in the clone: runs after cake read origin and before git sends.
+fn pre_push(w: &World, body: &str) {
+    std::fs::create_dir_all(w.work.join(".git/hooks")).unwrap();
+    script(
+        &w.work.join(".git/hooks/pre-push"),
+        &format!("#!/bin/sh\n{body}\n"),
+    );
+}
+
+/// The audit file of pushes without a signature, in the watch state directory.
+fn audit(w: &World) -> PathBuf {
+    w.root.join("state/unattended-wip-push.jsonl")
+}
+
+/// `unattended_wip_push` declared, and equal to the entry's wip, but origin is not the declared
+/// repository on github.com (here: a local bare repository, as in every test). The push is
+/// refused before anything is written or sent: no audit line, git never runs the push (the
+/// pre-push hook never fires), origin is as it was. The stand and its re-ice stay in the clone,
+/// recorded as stood; the next pass is refused the same way and moves nothing. The passing path,
+/// a push to github.com, cannot run in a test: it is tested up to this check.
+#[test]
+fn a_declared_empathic_wip_whose_origin_is_not_the_repository_on_github_is_refused() {
+    let w = world();
+    let t = standing(
+        &w,
+        "empathic/r",
+        "stand = true\nserve = true\nunattended_wip_push = 'wip/x'\n",
+    );
+    let fired = w.root.join("hook-fired");
+    pre_push(&w, &format!("touch '{}'\nexit 0", fired.display()));
+    move_main(&w, "d.txt", "d\n");
+    let before = heads(&w);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-push-refused", "{v}");
+    assert_eq!(v[0]["state"], "failed", "never served: {v}");
+    let why = v[0]["stand"]["reason"].as_str().unwrap();
+    assert!(why.contains("which is not github.com/empathic/r"), "{why}");
+    assert_eq!(v[0]["stand"]["unsigned"], false, "{v}");
+    assert_eq!(heads(&w), before, "nothing pushed");
+    assert!(!fired.exists(), "git push never ran");
+    assert!(!audit(&w).exists(), "nothing was about to be sent, so nothing was written down");
+    no_gh_writes(&w);
+    let stood = git(&w.work, &["rev-parse", "wip/x"]);
+    assert_eq!(git(&w.work, &["rev-parse", "refs/cake/stood/wip/x"]), stood, "the finished stand is recorded");
+    // the next pass: the stood wip is not stood again, and the push is refused the same way
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-push-refused", "{v}");
+    assert!(v[0]["stand"]["reason"].as_str().unwrap().contains("not github.com/empathic/r"), "{v}");
+    assert_eq!(git(&w.work, &["rev-parse", "wip/x"]), stood);
+    assert_eq!(heads(&w), before);
+    assert!(!fired.exists() && !audit(&w).exists());
+}
+
+/// S3: under the declaration only a wip whose stand AND re-ice finished in this clone is pushed.
+/// A local wip that is not the recorded stand (here the record is gone) waits for the signature,
+/// with the reason, and nothing is sent.
+#[test]
+fn a_declared_wip_no_finished_stand_recorded_waits_for_the_signature() {
+    let w = world();
+    let t = standing(&w, "empathic/r", "stand = true\nunattended_wip_push = 'wip/x'\n");
+    move_main(&w, "d.txt", "d\n");
+    let before = heads(&w);
+    watch(&w, &t);
+    git(&w.work, &["update-ref", "-d", "refs/cake/stood/wip/x"]);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-push-waits-signature", "{v}");
+    let why = v[0]["stand"]["reason"].as_str().unwrap();
+    assert!(why.contains("refs/cake/stood/wip/x") && why.contains("signed order"), "{why}");
+    assert_eq!(heads(&w), before);
+    assert!(!audit(&w).exists());
+}
+
+/// S4: under the declaration a stand starts only from what origin had. After a pass stood the
+/// wip in the clone (and its push did not happen), main moves again: the local wip is now ahead of
+/// origin's, so it is left for its owner, unmoved.
+#[test]
+fn a_declared_wip_ahead_of_origin_is_not_stood_again() {
+    let w = world();
+    let t = standing(&w, "empathic/r", "stand = true\nunattended_wip_push = 'wip/x'\n");
+    move_main(&w, "d.txt", "d\n");
+    watch(&w, &t);
+    let stood = git(&w.work, &["rev-parse", "wip/x"]);
+    move_main(&w, "e.txt", "e\n");
+    let before = heads(&w);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "left-untouched", "{v}");
+    let why = v[0]["stand"]["reason"].as_str().unwrap();
+    assert!(why.contains("neither origin's wip/x") && why.contains("unattended_wip_push"), "{why}");
+    assert_eq!(git(&w.work, &["rev-parse", "wip/x"]), stood, "the wip did not move");
+    assert_eq!(heads(&w), before);
+}
+
+/// A declaration that is not this entry's wip, or not a wip at all, pushes nothing: the stand
+/// stays in the clone, origin is as it was, and the refusal is the attention item, each with its
+/// own reason.
+#[test]
+fn a_declaration_other_than_the_entrys_wip_is_refused_and_origin_is_unchanged() {
+    for (declared, said) in [("wip/other", "only the declared branch"), ("main", "not a wip/* branch")] {
+        let w = world();
+        let t = standing(
+            &w,
+            "empathic/r",
+            &format!("stand = true\nunattended_wip_push = '{declared}'\n"),
+        );
+        move_main(&w, "d.txt", "d\n");
+        let before = heads(&w);
+        let v = watch(&w, &t);
+        assert_eq!(v[0]["stand"]["state"], "stood-push-refused", "{declared}: {v}");
+        assert_eq!(v[0]["state"], "failed", "{declared}: {v}");
+        let why = v[0]["stand"]["reason"].as_str().unwrap();
+        assert!(why.contains("unattended_wip_push"), "{why}");
+        assert!(why.contains(declared) && why.contains(said), "{why}");
+        assert_eq!(heads(&w), before, "{declared}: nothing pushed");
+        no_gh_writes(&w);
+        assert_eq!(record(&w)["state"], "stood-push-refused");
+    }
+}
+
+/// The declared wip is GitHub's default branch: a trunk, so never pushed, declaration or not.
+#[test]
+fn a_declared_wip_that_is_the_trunk_is_refused() {
+    let w = world();
+    std::fs::write(w.root.join("default"), "wip/x").unwrap();
+    let t = standing(&w, "empathic/r", "stand = true\nunattended_wip_push = 'wip/x'\n");
+    move_main(&w, "d.txt", "d\n");
+    let before = heads(&w);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-push-refused", "{v}");
+    let why = v[0]["stand"]["reason"].as_str().unwrap();
+    assert!(why.contains("is a trunk"), "{why}");
+    assert_eq!(heads(&w), before);
+    no_gh_writes(&w);
+}
+
+/// GitHub names the declared repository as another one (renamed or transferred): refused.
+#[test]
+fn a_declared_wip_whose_repository_github_names_otherwise_is_refused() {
+    let w = world();
+    std::fs::write(w.root.join("full_name"), "empathic/elsewhere").unwrap();
+    let t = standing(&w, "empathic/r", "stand = true\nunattended_wip_push = 'wip/x'\n");
+    move_main(&w, "d.txt", "d\n");
+    let before = heads(&w);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-push-refused", "{v}");
+    assert!(
+        v[0]["stand"]["reason"].as_str().unwrap().contains("empathic/elsewhere"),
+        "{v}"
+    );
+    assert_eq!(heads(&w), before);
+}
+
+/// A declaration without `stand = true` changes nothing: the Empathic entry is never watched, as
+/// today, and nothing is pushed or asked of GitHub.
+#[test]
+fn a_declaration_without_stand_is_today_s_behaviour() {
+    let w = world();
+    let t = standing(&w, "empathic/r", "unattended_wip_push = 'wip/x'\n");
+    move_main(&w, "d.txt", "d\n");
+    let before = heads(&w);
+    let v = watch(&w, &t);
+    assert!(v[0].get("stand").is_none(), "{v}");
+    assert_eq!(v[0]["state"], "failed", "{v}");
+    assert!(v[0]["detail"].as_str().unwrap().contains("never watched"), "{v}");
+    assert_eq!(heads(&w), before);
+    assert!(calls(&w).is_empty(), "{}", calls(&w));
 }
 
 #[test]

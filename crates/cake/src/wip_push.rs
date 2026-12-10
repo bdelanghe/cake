@@ -17,6 +17,13 @@
 //!   transfer): nothing there is pushed without Bobby's signature, and this step has none. A URL
 //!   on GitHub must name the `--github-repo` repository, and GitHub's `full_name` for it must be
 //!   that same name, so the default branch read is the pushed repository's.
+//!   The one exception is [`Opts::unattended_wip_push`], which only `cake watch` passes, from an
+//!   entry's `unattended_wip_push` declaration, for the push after a stand and re-ice: then the
+//!   Empathic wip is pushed only when the wip is literally the declared branch, the declared
+//!   branch is a `wip/*` branch and no trunk, GitHub's `full_name` is the declared repository, the
+//!   remote's push URL is exactly that repository on github.com ([`is_github_repo`]), and a line
+//!   saying so is on disk in the audit file ([`Opts::audit`]) before git sends (docs/signing.md,
+//!   "Unattended wip push"). Every other rule here holds for it unchanged.
 //! - The remote has one URL: exactly one push URL, the same as the URL it is read from, so the
 //!   place the lease was checked is the place the push goes.
 //! - One branch and nothing with it: every push carries `--no-recurse-submodules` and
@@ -40,12 +47,20 @@ pub struct Opts<'a> {
     /// the plan's trunk, when the caller has a plan: never pushed to either
     pub plan_trunk: Option<&'a str>,
     pub apply: bool,
+    /// the branch a `cake watch` entry declares may be pushed in its Empathic repository without
+    /// a signature (`unattended_wip_push`). `None` from `cake stand --push` and `cake stand
+    /// --all`, which refuse every Empathic push.
+    pub unattended_wip_push: Option<&'a str>,
     /// the commit the caller checked and means to send (`cake stand --all`: the commit it stood):
     /// refused, nothing sent, when the local wip is anything else
     pub expect_source: Option<&'a str>,
     /// the commit the caller read for origin's wip and means to lease on: refused when origin's
     /// wip, as fetched and as origin says now, is anything else
     pub expect_lease: Option<&'a str>,
+    /// under `unattended_wip_push`: the file each unsigned push is appended to, one JSON line
+    /// before git sends (refused, nothing sent, when it cannot be written) and one after. Required
+    /// for such a push; ignored for every other
+    pub audit: Option<&'a Path>,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,6 +78,11 @@ pub struct Outcome {
     pub state: String,
     /// the git command, as run or as it would run (empty when nothing is to be sent)
     pub command: String,
+    /// true for a push made under `unattended_wip_push`: no signature covers it
+    pub unsigned: bool,
+    /// the audit line after the push could not be written (the push itself was made)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_error: Option<String>,
 }
 
 impl Outcome {
@@ -157,18 +177,73 @@ pub fn one_url(repo: &Path, remote: &str) -> Result<String> {
     Ok(p[0].to_string())
 }
 
+/// Whether `declared` lets `wip` of the Empathic `gr` be pushed without a signature: it must be a
+/// `wip/*` branch, and literally the wip. (That it is no trunk is checked where every push is, in
+/// `wip_push_args`, before anything is sent.)
+fn declared_allows(declared: &str, wip: &str, gr: &str) -> Result<()> {
+    if !declared.starts_with("wip/") || declared.len() <= "wip/".len() {
+        bail!(
+            "{gr} declares unattended_wip_push = {declared:?}, which is not a wip/* branch: only a wip is ever pushed without a signature; nothing was sent"
+        );
+    }
+    if declared != wip {
+        bail!(
+            "{gr} declares unattended_wip_push = {declared:?}, and this entry's wip is {wip:?}: only the declared branch, exactly, is pushed without a signature; nothing was sent"
+        );
+    }
+    Ok(())
+}
+
+/// Whether `url` (as git pushes to it, after `insteadOf`) is exactly the GitHub repository `gr`:
+/// `https://github.com/<gr>` or `git@github.com:<gr>` (or `ssh://git@github.com/<gr>`), with or
+/// without `.git`, case aside. A local path, another host, an ssh alias or another repository is
+/// not.
+pub fn is_github_repo(url: &str, gr: &str) -> bool {
+    github_name(url).is_some_and(|n| n == gr.to_ascii_lowercase())
+}
+
+/// Seconds since the Unix epoch, now.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Append one JSON line to `file`, creating it and its directory; the line is on disk (synced)
+/// when this returns Ok.
+pub fn append_line(file: &Path, line: &serde_json::Value) -> Result<()> {
+    use std::io::Write;
+    if let Some(d) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    f.write_all(format!("{line}\n").as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
+
 /// Refuses an Empathic target: `github_repo` itself, or the remote's URL when it names an
-/// `empathic` owner (on GitHub or anywhere else). A URL that mentions GitHub must name
-/// `github_repo`, and one that mentions GitHub but cannot be read as a GitHub repository is
-/// refused rather than skipped.
-fn not_empathic(repo: &Path, remote: &str, github_repo: &str) -> Result<String> {
+/// `empathic` owner (on GitHub or anywhere else), unless `declared` allows this wip
+/// ([`declared_allows`]). A URL that mentions GitHub must name `github_repo`, and one that
+/// mentions GitHub but cannot be read as a GitHub repository is refused rather than skipped.
+/// Returns the repository's name, and whether it is Empathic (pushed under the declaration).
+fn not_empathic(
+    repo: &Path,
+    remote: &str,
+    github_repo: &str,
+    wip: &str,
+    declared: Option<&str>,
+) -> Result<(String, bool)> {
     let gr = cake_sign::repo_name(github_repo)?;
     let url = one_url(repo, remote)?;
     let named = github_name(&url);
-    if gr.starts_with("empathic/")
+    let empathic = gr.starts_with("empathic/")
         || url.to_ascii_lowercase().contains("empathic/")
-        || named.as_deref().is_some_and(|n| n.starts_with("empathic/"))
-    {
+        || named.as_deref().is_some_and(|n| n.starts_with("empathic/"));
+    if empathic && let Some(d) = declared {
+        declared_allows(d, wip, &gr)?;
+    } else if empathic {
         bail!(
             "{} is an Empathic repository: nothing there is pushed without Bobby's signature, and cake stand --push has none. Queue the signed order instead (cake signed-orders --plan-order); nothing was sent",
             if gr.starts_with("empathic/") { &gr } else { &url }
@@ -183,21 +258,23 @@ fn not_empathic(repo: &Path, remote: &str, github_repo: &str) -> Result<String> 
         ),
         _ => {}
     }
-    Ok(gr)
+    Ok((gr, empathic))
 }
 
 /// Refuses unless GitHub, asked for `gr` now, answers with that same repository: GitHub follows a
 /// renamed or transferred repository's old name, so a name that passed every check above could
 /// still land in an Empathic repository, or another one. The answer's `full_name` must be `gr`
-/// (case aside) and must not be an Empathic one. Returns the default branch GitHub gave.
-fn github_says(github: &str, gr: &str) -> Result<String> {
+/// (case aside) and must not be an Empathic one, unless `declared` (the push is under an Empathic
+/// entry's `unattended_wip_push`), when it must be exactly the declared repository `gr`. Returns
+/// the default branch GitHub gave.
+fn github_says(github: &str, gr: &str, declared: bool) -> Result<String> {
     let r = cake_gh::client::repository(github, gr)?;
     let Some(full) = r.full_name.map(|n| n.to_ascii_lowercase()) else {
         bail!(
             "GitHub did not say which repository {gr} is (no full_name), so a rename or transfer cannot be ruled out; nothing was sent"
         );
     };
-    if full.starts_with("empathic/") {
+    if full.starts_with("empathic/") && !declared {
         bail!(
             "GitHub answers {gr} with {full}, an Empathic repository (renamed or transferred): nothing there is pushed without Bobby's signature, and cake stand --push has none; nothing was sent"
         );
@@ -222,7 +299,9 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     {
         bail!("`{wip}` is not a wip branch (wip/*): cake stand --push pushes only a wip; nothing was sent");
     }
-    let gr = not_empathic(repo, remote, o.github_repo)?;
+    let (gr, empathic) = not_empathic(repo, remote, o.github_repo, wip, o.unattended_wip_push)?;
+    // past `not_empathic`, an Empathic push is one under the declaration
+    let declared = empathic && o.unattended_wip_push.is_some();
     let Some(local) = commit_of(repo, &format!("refs/heads/{wip}")) else {
         bail!("there is no local branch {wip}; nothing was sent");
     };
@@ -261,6 +340,8 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         backups: vec![],
         state: "nothing to push".into(),
         command: String::new(),
+        unsigned: false,
+        audit_error: None,
     };
     if local == lease {
         return Ok(out);
@@ -286,7 +367,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     }
     // the trunk as GitHub names it now, for the repository GitHub says it is: unread, nothing is
     // sent; a plan's own trunk, when the caller knows one, is a trunk too
-    let default = github_says(o.github, &gr)?;
+    let default = github_says(o.github, &gr, declared)?;
     let plan_trunk = o.plan_trunk.filter(|t| !t.is_empty()).unwrap_or(default.as_str());
     let trunks = cake_core::trunk::trunks(repo, remote, plan_trunk, &default)?;
     let args = cake_core::trunk::wip_push_args(
@@ -300,18 +381,59 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         &trunks,
     )?;
     out.command = format!("git {}", args.join(" "));
+    // under the declaration, the push goes to exactly the declared repository on GitHub, and is
+    // written down before it is made
+    let audit = if declared {
+        let url = one_url(repo, remote)?;
+        if !is_github_repo(&url, &gr) {
+            bail!(
+                "{gr} declares unattended_wip_push, and {remote} pushes to {url:?}, which is not github.com/{gr}: a push without a signature goes only to the declared repository on GitHub; nothing was sent"
+            );
+        }
+        let Some(file) = o.audit else {
+            bail!(
+                "{gr} declares unattended_wip_push, and this run has no audit file to record a push without a signature in; nothing was sent"
+            );
+        };
+        Some(file)
+    } else {
+        None
+    };
     if !o.apply {
         out.state = "would push".into();
         return Ok(out);
     }
+    let line = |phase: &str, result: Option<&str>| {
+        serde_json::json!({
+            "time": now_secs(), "repo": gr, "branch": wip, "old": lease, "new": local,
+            "unsigned": true, "phase": phase, "result": result,
+        })
+    };
+    if let Some(file) = audit
+        && let Err(e) = append_line(file, &line("attempt", None))
+    {
+        bail!(
+            "the push of {wip} without a signature could not be recorded in {} ({e:#}), so it is not made; nothing was sent",
+            file.display()
+        );
+    }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     if let Err(e) = git(repo, &a) {
+        if let Some(file) = audit {
+            let _ = append_line(file, &line("result", Some(&format!("refused: {e}"))));
+        }
         // git's own words; why it refused (a lease, a hook, a protected branch, the network) is
         // for them to say, not for cake to guess
         bail!(
             "{remote} did not accept the push of {wip}. git said: {e}\n{lease} is kept on {}",
             out.backups.join(", ")
         );
+    }
+    out.unsigned = declared;
+    if let Some(file) = audit
+        && let Err(e) = append_line(file, &line("result", Some("pushed")))
+    {
+        out.audit_error = Some(format!("the push was made, and its result line was not written to {}: {e:#}", file.display()));
     }
     let after = on_remote(repo, remote, wip)?;
     if after.as_deref() != Some(local.as_str()) {
@@ -327,7 +449,65 @@ pub fn run(o: &Opts) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::github_name;
+    use super::{append_line, declared_allows, github_name, is_github_repo};
+
+    /// Under `unattended_wip_push` the push URL must be the declared repository on github.com:
+    /// https or ssh, `.git` or not, any case. A local path, another host, an ssh alias, another
+    /// owner or repository is refused.
+    #[test]
+    fn only_the_declared_repository_on_github_takes_an_unsigned_push() {
+        for url in [
+            "https://github.com/empathic/r",
+            "https://github.com/Empathic/R.git",
+            "git@github.com:empathic/r.git",
+            "ssh://git@github.com/empathic/r",
+        ] {
+            assert!(is_github_repo(url, "empathic/r"), "{url}");
+        }
+        for url in [
+            "/tmp/origin.git",
+            "file:///tmp/empathic/r.git",
+            "https://example.com/empathic/r.git",
+            "github-work:empathic/r.git",
+            "git@github.com:empathic/other.git",
+            "git@github.com:someone/r.git",
+            "https://github.com/empathic/r/extra",
+        ] {
+            assert!(!is_github_repo(url, "empathic/r"), "{url}");
+        }
+    }
+
+    /// The declaration must be a `wip/*` branch and exactly the entry's wip; each is its own
+    /// reason.
+    #[test]
+    fn a_declaration_is_a_wip_branch_and_exactly_the_entrys_wip() {
+        let not_wip = declared_allows("main", "wip/x", "empathic/r").unwrap_err().to_string();
+        assert!(not_wip.contains("not a wip/* branch"), "{not_wip}");
+        let bare = declared_allows("wip/", "wip/", "empathic/r").unwrap_err().to_string();
+        assert!(bare.contains("not a wip/* branch"), "{bare}");
+        let other = declared_allows("wip/other", "wip/x", "empathic/r").unwrap_err().to_string();
+        assert!(other.contains("only the declared branch"), "{other}");
+        declared_allows("wip/x", "wip/x", "empathic/r").unwrap();
+    }
+
+    /// The audit file: lines are appended, its directory made; a file that cannot be written is an
+    /// error (the push is then not made).
+    #[test]
+    fn the_audit_file_takes_one_line_per_call_and_says_when_it_cannot() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("state/unattended-wip-push.jsonl");
+        append_line(&f, &serde_json::json!({"phase": "attempt"})).unwrap();
+        append_line(&f, &serde_json::json!({"phase": "result"})).unwrap();
+        let text = std::fs::read_to_string(&f).unwrap();
+        let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["phase"], "attempt");
+        assert_eq!(lines[1]["phase"], "result");
+        // a directory where the file should be: not writable as a file
+        let blocked = d.path().join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(append_line(&blocked, &serde_json::json!({})).is_err());
+    }
 
     #[test]
     fn a_github_url_names_its_repository_and_nothing_else_does() {
