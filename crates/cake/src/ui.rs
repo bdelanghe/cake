@@ -796,7 +796,8 @@ impl Ui {
     }
 
     /// The doors on the sign, the one navigation every page carries: a door per baker (an owner
-    /// of a configured target, drawn as a face under a chef's hat beside the name) up to
+    /// of a configured target, drawn as a face under a chef's hat beside the name, and named
+    /// `Cakes by <baker>` for a screen reader, so the link says where it leads on its own) up to
     /// [`BAKER_DOORS`], one door to all the bakers when there are more, and how cake works (a
     /// question mark, named in full for a screen reader). `here` marks the door the page stands
     /// behind: `aria-current="page"` when the page is the one the door leads to, `"true"` when
@@ -819,7 +820,7 @@ impl Ui {
                 None => esc(baker),
             };
             s += &format!(
-                "<li><a href=\"/?baker={}\"{at}>{}{name}</a></li>",
+                "<li><a href=\"/?baker={}\"{at}>{}<span class=\"vh\">Cakes by </span>{name}</a></li>",
                 ref_path(baker),
                 art::baker_svg(baker)
             );
