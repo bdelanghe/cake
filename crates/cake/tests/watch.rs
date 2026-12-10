@@ -595,6 +595,46 @@ fn a_slice_whose_number_changes_keeps_its_branch() {
     assert_ne!(git(&w.origin, &["rev-parse", "stack/2-two"]), first);
 }
 
+/// Every cake the watch starts gets the watch's own targets file, absolute, as `$CAKE_TARGETS`,
+/// whatever the caller's is: the serve's gh calls see it. Only the watch's own read of the
+/// default branch runs with the caller's.
+#[test]
+fn each_cake_the_watch_starts_gets_its_targets_file() {
+    let w = world();
+    let t = targets(&w, "o/r", true);
+    let seen = w.root.join("targets.seen");
+    let gh = w.root.join("gh-seen");
+    script(
+        &gh,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$CAKE_TARGETS\" >> '{}'\nexec '{}' \"$@\"\n",
+            seen.display(),
+            w.gh.display()
+        ),
+    );
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.work)
+        .env("CAKE_GH", &gh)
+        .env("CAKE_TARGETS", w.root.join("elsewhere.toml"))
+        .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
+        .arg(w.root.join("state"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v[0]["state"], "served", "{v}");
+    let seen = std::fs::read_to_string(&seen).unwrap();
+    let t = t.canonicalize().unwrap();
+    let lines: Vec<&str> = seen.lines().collect();
+    assert!(lines.contains(&t.to_str().unwrap()), "{seen}");
+    assert_eq!(
+        lines.iter().filter(|l| l.ends_with("elsewhere.toml")).count(),
+        1,
+        "{seen}"
+    );
+}
+
 #[test]
 fn a_wip_the_plan_no_longer_cuts_sends_nothing() {
     let w = world();
