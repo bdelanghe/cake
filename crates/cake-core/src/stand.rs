@@ -2,8 +2,9 @@
 //!
 //! cake's other verbs never rewrite the wip (`sync` waits until the author has rebased it). This
 //! is the one verb that does the rebase, and it is deliberately separate: `sync` never runs it,
-//! and the only caller besides a person is `cake stand --all` (`cake/src/standing.rs`), which
-//! runs a flatten only when it is clean and checked. It only ever moves the local wip branch. Its
+//! and the only caller besides a person is `cake/src/standing.rs` (`cake stand --all`, and
+//! `cake watch` for an entry with `stand = true`), which runs a flatten only when it is clean
+//! and checked. It only ever moves the local wip branch. Its
 //! rules:
 //! - A stale local copy is PROVEN stale, never assumed: every commit that is on the local wip but
 //!   not on the remote wip is classified by `git patch-id` (patch-equal to a commit on the remote
