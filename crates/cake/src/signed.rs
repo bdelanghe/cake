@@ -134,6 +134,9 @@ fn is_repo(s: &str) -> bool {
     s.split('/').count() == 2
 }
 
+#[path = "signed_queue.rs"]
+pub mod queue;
+
 /// 64 lowercase hex digits.
 fn is_sha256(s: &str) -> bool {
     s.len() == 64
