@@ -13,7 +13,8 @@ pub const RESERVE: u64 = 1500;
 /// One of GitHub's hourly pools, as `GET /rate_limit` gives it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Pool {
-    /// `rest` (GitHub's `core`) or `graphql`
+    /// `cake budget` names `rest` (GitHub's `core`) and `graphql`; the hub keeps GitHub's own
+    /// names (`core`, `graphql`, `search`, …)
     pub name: String,
     pub limit: u64,
     pub remaining: u64,
