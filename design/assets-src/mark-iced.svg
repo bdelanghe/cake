@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 130 130" role="img" aria-labelledby="mark-iced-t mark-iced-d">
+  <title id="mark-iced-t">check mark icon</title>
+  <desc id="mark-iced-d">A green check mark in a ring, shown beside the word iced.</desc>
+  <circle cx="70" cy="61" r="56" fill="{{cream}}"/><circle cx="70" cy="61" r="36.5" fill="none" stroke="{{art-icon-check}}" stroke-width="8"/><path d="M54 61L66 73L86 50" fill="none" stroke="{{art-icon-check}}" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

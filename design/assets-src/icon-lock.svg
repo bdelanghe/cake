@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="130" viewBox="0 0 120 130" role="img" aria-labelledby="icon-lock-t icon-lock-d">
+  <title id="icon-lock-t">yellow padlock icon</title>
+  <desc id="icon-lock-d">A closed yellow padlock with a dark purple shackle.</desc>
+  <path d="M20 52H34V35C34 12 74 12 74 35V52H88V108H20Z" fill="{{cream}}" stroke="{{cream}}" stroke-width="22" stroke-linejoin="round" stroke-linecap="round"/><path d="M34 54V38C34 14 74 14 74 38V54" fill="none" stroke="{{on-layer}}" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/><rect x="18" y="52" width="72" height="56" rx="13" fill="{{art-lock}}" stroke="{{on-layer}}" stroke-width="8"/><path d="M25 72C25 63 28 61 34 60" fill="none" stroke="{{art-lock-shine}}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="54" cy="75" r="6" fill="{{art-keyhole}}"/><path d="M54 79V89" fill="none" stroke="{{art-keyhole-slot}}" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

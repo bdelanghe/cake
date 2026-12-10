@@ -18,7 +18,7 @@ function swatch(css) {
 
 function row(t) {
   return (
-    `<tr><td><code>--${esc(t.cssVar)}</code></td>` +
+    `<tr><td><code>${t.inCss === false ? "" : "--"}${esc(t.cssVar)}</code></td>` +
     `<td>${t.type === "color" ? swatch(t.light) : ""}<code>${esc(t.light)}</code></td>` +
     `<td>${t.type === "color" && t.dark !== t.light ? swatch(t.dark) : ""}<code>${esc(t.dark)}</code></td>` +
     `<td>${esc(t.description)}</td></tr>`
