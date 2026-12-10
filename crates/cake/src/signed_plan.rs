@@ -118,7 +118,9 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 /// The fetch speaks only file, ssh and https (`GIT_ALLOW_PROTOCOL`, set here over any value the
 /// caller had), so an `ext::` URL or a `<helper>::<address>` URL runs no command; it never prompts
 /// (`GIT_TERMINAL_PROMPT=0`, ssh in batch mode), so a box that asks for a password fails at once
-/// instead of holding every listing. A URL that is the name of one of the clone's remotes is
+/// instead of holding every listing. Nor does a box that stalls hold it: ssh gives up on a box it
+/// cannot reach in 10 seconds and on one that stops answering in 30, and https gives up after 20
+/// seconds under 1000 bytes a second. A URL that is the name of one of the clone's remotes is
 /// refused: git would fetch from that remote, not from the box the targets file meant.
 fn from_box(t: &Target, b: &WipBox) -> Result<()> {
     let present = git(&t.clone, &["cat-file", "-e", &format!("{}^{{commit}}", t.wip)]).is_ok();
@@ -145,12 +147,17 @@ fn from_box(t: &Target, b: &WipBox) -> Result<()> {
     let o = Command::new("git")
         .arg("-C")
         .arg(&t.clone)
-        .args(["-c", "protocol.ext.allow=never", "fetch", "-q", "--no-tags", "--"])
+        .args(["-c", "protocol.ext.allow=never"])
+        .args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20"])
+        .args(["fetch", "-q", "--no-tags", "--"])
         .arg(url)
         .arg(format!("+refs/heads/{branch}:{kept}"))
         .env("GIT_ALLOW_PROTOCOL", "file:ssh:https")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -oBatchMode=yes -oConnectTimeout=10 -oServerAliveInterval=10 -oServerAliveCountMax=3",
+        )
         .stdin(std::process::Stdio::null())
         .output()?;
     if !o.status.success() {
