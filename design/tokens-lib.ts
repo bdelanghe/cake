@@ -18,7 +18,13 @@ export type DurationToken = { $type: "duration"; $value: string; $description?: 
 export type CubicBezierToken = { $type: "cubicBezier"; $value: [number, number, number, number]; $description?: string };
 /** Not a DTCG type (DTCG has no angle yet): cake's own, a CSS angle such as "6deg". */
 export type AngleToken = { $type: "angle"; $value: string; $description?: string };
-export type NumberToken = { $type: "number"; $value: number; $description?: string };
+export type NumberToken = {
+  $type: "number";
+  $value: number;
+  $description?: string;
+  /** A Storybook control range, for the numbers the stylesheet reads live (not the drawing's build-time numbers). */
+  $extensions?: { "place.cake.control"?: { min: number; max: number; step: number } };
+};
 
 export interface Tokens {
   color: {
@@ -183,4 +189,52 @@ export function colorIn(t: Tokens, theme: "light" | "dark", name: string): strin
   const pick = t.color[theme]?.[name] ?? t.color.light[name] ?? t.color.layer?.[name];
   if (!pick) throw new Error(`no colour token ${name}`);
   return pick.$value;
+}
+
+/** One Storybook control: which token it sets, how, and over what range. */
+export interface TokenControl {
+  name: string;
+  category: "motion" | "size" | "colour";
+  description: string;
+  value: number | string;
+  unit: string;
+  range?: { min: number; max: number; step: number };
+  options?: string[];
+}
+
+/** The smallest a size control goes: half, except where that would fail people. A tap target
+ * never shrinks below its token (44px, above WCAG 2.5.8's 24px), and text never below 0.75rem. */
+function sizeFloor(name: string, v: number): number {
+  if (name === "tap") return v;
+  if (name.startsWith("text-")) return Math.min(v, Math.max(v / 2, 0.75));
+  return v / 2;
+}
+
+/** The knobs a story offers, all from tokens.json: the live numbers that declare a range (tempo,
+ * sprinkle opacity), every tilt and turn from none to twice its value, every size from half to
+ * twice (tap targets and text floored, see sizeFloor; the breakpoint excepted: @media cannot read a custom property), and every chip colour as
+ * a choice among the chip colours, so no choice can break on-layer text contrast. */
+export function tokenControls(t: Tokens): TokenControl[] {
+  const out: TokenControl[] = [];
+  for (const [name, tok] of tokenEntries(t.number)) {
+    const range = tok.$extensions?.["place.cake.control"];
+    if (range) out.push({ name, category: "motion", description: tok.$description ?? "", value: tok.$value, unit: "", range });
+  }
+  for (const [name, tok] of tokenEntries(t.angle)) {
+    const v = parseFloat(tok.$value);
+    out.push({ name, category: "motion", description: tok.$description ?? "", value: v, unit: "deg", range: { min: 0, max: v * 2, step: v >= 20 ? 1 : 0.1 } });
+  }
+  for (const [name, tok] of tokenEntries(t.dimension)) {
+    if (name === "bp-wide") continue;
+    const m = tok.$value.match(/^(-?[\d.]+)([a-z%]*)$/);
+    if (!m) continue;
+    const v = parseFloat(m[1]);
+    out.push({ name, category: "size", description: tok.$description ?? "", value: v, unit: m[2], range: { min: sizeFloor(name, v), max: v * 2, step: m[2] === "px" ? 0.5 : 0.05 } });
+  }
+  const chips = chipBackgrounds(t);
+  const palette = [...new Set(chips.map((n) => t.color.layer[n].$value))];
+  for (const name of chips) {
+    out.push({ name, category: "colour", description: t.color.layer[name].$description ?? "", value: t.color.layer[name].$value, unit: "", options: palette });
+  }
+  return out;
 }
