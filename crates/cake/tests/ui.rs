@@ -401,6 +401,8 @@ fn every_route_keeps_the_same_rules() {
         "/t/0/pins?page=2",
         "/t/0/pins?page=3",
         "/t/1",
+        "/how?page=2",
+        "/how?page=5",
     ] {
         assert!(seen.iter().any(|(q, _, _)| q == p), "{p} was not reached: {seen:?}");
     }
@@ -409,7 +411,7 @@ fn every_route_keeps_the_same_rules() {
 #[test]
 fn a_screen_past_the_end_of_a_rotary_is_not_found() {
     let s = start_full();
-    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/t/0?page=4", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q"] {
+    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/t/0?page=4", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q", "/how?page=6", "/how?page=0"] {
         assert_eq!(request(&s, "GET", p).0, 404, "{p}");
     }
 }
@@ -586,9 +588,19 @@ fn how_cake_works_has_its_own_screen_and_no_page_has_commerce_words() {
     let s = start();
     let b = get(&s, "/how");
     assert!(b.contains("<h1>How cake works</h1>"));
-    for step in ["wip", "plan", "ice", "bake", "serve", "Changeling"] {
-        assert!(b.contains(step), "how-it-works step {step:?} missing: {b}");
+    // the real flow, from how.toml, three steps a screen, each acted out by a drawn cake maker;
+    // the handoff to Changeling after the last step, then who the cake makers are
+    for step in ["batter", "bake", "ice"] {
+        assert!(b.contains(&format!("</span> {step}</h2>")), "how-it-works step {step:?} missing: {b}");
     }
+    assert_eq!(b.matches("<figure class=\"cake-maker\"").count(), 3, "{b}");
+    assert!(b.contains("<a class=\"arrow next\" href=\"/how?page=2\"><span class=\"vh\">More of how cake works</span>"), "{b}");
+    let two = get(&s, "/how?page=2");
+    for step in ["cut", "plate", "serve"] {
+        assert!(two.contains(&format!("</span> {step}</h2>")), "how-it-works step {step:?} missing: {two}");
+    }
+    assert!(two.contains("Then review and land: follow a served slice into <a href=\"https://changeling.example\">Changeling</a>."), "{two}");
+    assert!(get(&s, "/how?page=3").contains("<ul class=\"credits\">"));
     assert!(
         b.contains("<a class=\"how\" href=\"/how\" aria-current=\"page\"><span aria-hidden=\"true\">?</span><span class=\"vh\">How it works</span></a>"),
         "{b}"
@@ -663,9 +675,10 @@ fn a_shop_told_where_no_changeling_is_draws_no_link_to_one() {
     for p in ["/t/0", "/c/o/other"] {
         assert!(!get(&s, p).contains("diff in Changeling"), "{p}");
     }
-    let how = get(&s, "/how");
+    // the handoff comes after the last step, on the second screen of how cake works
+    let how = get(&s, "/how?page=2");
     assert!(how.contains("a served slice into Changeling."), "{how}");
-    let told = get(&start(), "/how");
+    let told = get(&start(), "/how?page=2");
     assert!(told.contains("<a href=\"https://changeling.example\">Changeling</a>"), "{told}");
 }
 

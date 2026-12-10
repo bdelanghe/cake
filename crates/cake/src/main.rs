@@ -4,7 +4,8 @@ mod bakehouses;
 mod heads;
 mod hook;
 mod locate;
-// the cake makers and /how; ui.rs places them (until then only their tests use all of it)
+// the cake makers and /how; ui.rs places /how (a cake's own baker is not placed yet, so only
+// the tests use all of it)
 #[allow(dead_code)]
 mod mascots;
 mod parts;
