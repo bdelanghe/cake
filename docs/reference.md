@@ -196,6 +196,7 @@ Every verb but `unpin`, `signed-serve`, `passkeys` and `serve ui` takes `--json`
 | `land` | merge the ready run (landing.md) | built |
 | `passkeys [status]`, `passkeys grant [--days 1..90] [--all] [--add NAME]... [--drop NAME]...` | which passkeys may approve a landing, and the one Touch ID that grants them for up to 90 days: renews the last grant's passkeys unless told otherwise (landing.md) | in review |
 | `stand [--wip W] [--onto REF] [--remote R] [--fetch] [--flatten] [--resolve REF] [--apply]` | move the wip onto its stand: patch-id proof the local copy is stale, a rebase plan with predicted conflicts, `--apply` keeps a backup (see "Moving the wip onto its stand") | built |
+| `stand --push --github-repo o/r [--wip W] [--remote R] [--apply]` | push the stood wip: leased on the commit the remote held, kept on a backup; never a trunk, never Empathic (see "Pushing the stood wip") | in review |
 | `sync [--onto REF] [--apply]` | drop what landed from the plan | built |
 | `watch --targets T --state D [--land]` | one pass over every wip that moved (landing.md) | built |
 | `signed-serve --targets T --state D` | serve one slice, or every slice of one plan, on a Bobby-signed chitin message (landing.md, signing.md) | built |
@@ -294,6 +295,21 @@ The **stand** is the branch the cake sits on (`[meta] base`, default the remote'
 The rebase **source** is the local wip when it contains the remote wip (unpushed commits are carried, so none can be lost), else the remote wip (the local copy is a stale one and is replaced, so every local-only commit must be patch-equal or `--apply` refuses). The dry run exits nonzero unless every local-only commit is patch-equal and there is nothing uncommitted, no predicted conflict and no tree mismatch.
 
 `--apply` refuses, changing nothing, and names each reason; otherwise it creates `backup/wip-<UTC date-time>` at the old local tip, points the wip at the result, leaves the checkout on it, and prints what it did **not** do: the push (`git push --force-with-lease=<wip>:<old remote tip> <remote> <wip>`) and `cake sync --onto <REF> --apply` / re-ice. It never pushes and never deletes. Run again, it finds nothing to do.
+
+### Pushing the stood wip (`cake stand --push`)
+
+`cake stand --push --github-repo o/r [--repo R] [--wip W] [--remote origin] [--github gh] [--apply] [--json]` is the push `--apply` printed, done by cake. It runs no stand: it pushes the local wip as it is, and is refused with `--onto`, `--fetch`, `--flatten`, `--from`, `--resolve` or `--restack`. A dry run by default; with `--apply` it sends one push. Before anything is sent it checks, and refuses on the first that fails, sending nothing:
+
+- the branch is a wip (`wip/*`; default the branch checked out);
+- the remote has exactly one push URL, and it is the URL the remote is read from (no `pushurl` elsewhere, no second one): the checks below read the remote there, so the push goes nowhere else;
+- the repository is not Empathic: neither `--github-repo` nor the remote's URL names an `empathic` owner. Nothing in an Empathic repository is pushed without Bobby's signature, and this step has none: queue the signed order (signing.md). A URL on GitHub must name the `--github-repo` repository, and one that mentions GitHub but names no repository is refused;
+- GitHub answers `--github-repo` with that same repository: its `full_name` (read with the default branch) must equal `--github-repo`, case aside, and must not be an Empathic one. GitHub follows a renamed or transferred repository's old name, so this is what catches a repository that has moved;
+- the remote has the wip as the clone last fetched it (`refs/remotes/<remote>/<wip>`). A wip the remote does not have is refused: the first push of a wip is its owner's own;
+- the remote still holds that commit, read again with `git ls-remote`. Anything else means it moved: fetch, stand again, then push. If it already holds the local wip, there is nothing to push;
+- that commit is kept on a `backup/wip-*` branch (`stand --apply` makes one), so the push leaves it somewhere;
+- the branch is not a trunk: GitHub's default branch for `--github-repo` (read now; unread, nothing is sent), the remote's recorded default, and main, master and trunk.
+
+The push is `git push -q --force-with-lease=refs/heads/<wip>:<that commit> --no-recurse-submodules --no-follow-tags -- <remote> <local commit>:refs/heads/<wip>`, with full commit ids on both sides (`cake_core::trunk::wip_push_args`; `push_args` itself refuses a `wip/*` branch without a full commit id as its lease, and gives every cake push the two `--no-*` flags, so no submodule or tag goes with it whatever the config says). The lease holds the same rule at the moment git sends, so a push made after the check is refused by git, not overwritten. When the remote does not accept the push, cake prints what git said and nothing more: it does not guess why. Afterwards the remote is read back and must hold the local commit. Nothing is deleted.
 
 ### `--flatten`: the derived series of changes is what matters
 

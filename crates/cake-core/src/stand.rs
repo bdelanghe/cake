@@ -11,7 +11,9 @@
 //!   run, and `--apply` moves the branch only after the result is verified.
 //! - The wip stays a series of commits (a rebase, not a squash). `cake bake` and `cake ice` read
 //!   the wip's tree, so they are unaffected by the new commit ids; the plan is re-iced afterwards.
-//! - Nothing is pushed and nothing is deleted: the old tip is kept on `backup/wip-<UTC>`.
+//! - Nothing is pushed and nothing is deleted: the old tip is kept on `backup/wip-<UTC>`. The
+//!   push is a separate step, `cake stand --push` (the cake crate's `wip_push.rs`): leased on the
+//!   remote commit this kept on a backup, never to a trunk, never for an Empathic repository.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -2213,10 +2215,16 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
     }
     let mut not_done = vec![];
     match &r.remote_tip {
-        Some(rt) => not_done.push(format!(
-            "git push --force-with-lease={wip}:{rt} {} {wip}",
-            r.remote
-        )),
+        Some(rt) => {
+            not_done.push(format!(
+                "git push --force-with-lease={wip}:{rt} {} {wip}",
+                r.remote
+            ));
+            not_done.push(format!(
+                "cake stand --push --wip {wip} --remote {} --github-repo <owner/name> --apply   (the same push by cake: leased on {rt}, refused if the remote moved or is Empathic)",
+                r.remote
+            ));
+        }
         None => not_done.push(format!("git push -u {} {wip}", r.remote)),
     }
     not_done.push(format!(

@@ -121,6 +121,15 @@ pub struct Push<'a> {
 /// is read by git as a flag or a second target.
 pub fn push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
     refuse(what, p.branch, trunks)?;
+    // a wip is someone's work: it moves only over the exact commit origin was seen to hold, never
+    // with "expect no branch" (an empty lease) and never with a name git would resolve
+    if short(p.branch).starts_with("wip/") && !is_commit_id(p.lease) {
+        bail!(
+            "{what}: the wip `{}` is pushed only with a lease on the full commit id origin holds for it, and `{}` is not one; nothing was sent",
+            short(p.branch),
+            p.lease
+        );
+    }
     if p.remote.is_empty() || p.remote.starts_with('-') || p.remote.contains(char::is_whitespace) {
         bail!(
             "{what}: `{}` is not a remote's name; nothing was sent",
@@ -144,10 +153,39 @@ pub fn push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Ve
         "push".to_string(),
         "-q".to_string(),
         format!("--force-with-lease=refs/heads/{b}:{}", p.lease),
+        // one branch and nothing else: no submodule pushed along (push.recurseSubmodules) and no
+        // tag carried with it (push.followTags), whatever the clone's config says
+        "--no-recurse-submodules".to_string(),
+        "--no-follow-tags".to_string(),
         "--".to_string(),
         p.remote.to_string(),
         format!("{}:refs/heads/{b}", p.source),
     ])
+}
+
+/// A full commit id: 40 hex digits (sha1) or 64 (sha256).
+pub fn is_commit_id(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The push of a wip branch (`wip/*` only): [`push_args`], after checking that the branch is a
+/// wip and that both the lease and what is pushed are full commit ids. So a wip push always
+/// leases (the check in [`push_args`] holds it too), never goes to a trunk, and pushes the exact
+/// commit its caller verified, not whatever a ref name points at when git runs.
+pub fn wip_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
+    if !short(p.branch).starts_with("wip/") {
+        bail!(
+            "{what}: `{}` is not a wip branch (wip/*), and only a wip is pushed this way; nothing was sent",
+            p.branch
+        );
+    }
+    if !is_commit_id(p.source) {
+        bail!(
+            "{what}: `{}` is not a full commit id, and a wip is pushed only as the exact commit cake checked; nothing was sent",
+            p.source
+        );
+    }
+    push_args(what, p, trunks)
 }
 
 #[cfg(test)]
@@ -172,6 +210,8 @@ mod tests {
                 "push",
                 "-q",
                 "--force-with-lease=refs/heads/cake/one:abc",
+                "--no-recurse-submodules",
+                "--no-follow-tags",
                 "--",
                 "origin",
                 "def:refs/heads/cake/one"
@@ -301,6 +341,103 @@ mod tests {
         assert!(t.contains(&"develop".to_string()) && t.contains(&"main".to_string()));
         assert!(refuse("serve", "release/next", &t).is_err());
         assert!(refuse("serve", "cake/one", &t).is_ok());
+    }
+
+    const OLD: &str = "1111111111111111111111111111111111111111";
+    const NEW: &str = "2222222222222222222222222222222222222222";
+
+    #[test]
+    fn a_wip_is_pushed_only_with_a_lease_on_a_full_commit_id() {
+        let a = wip_push_args(
+            "stand --push",
+            &Push {
+                remote: "origin",
+                branch: "wip/bob",
+                lease: OLD,
+                source: NEW,
+            },
+            &["main"],
+        )
+        .unwrap();
+        assert_eq!(
+            a,
+            [
+                "push".to_string(),
+                "-q".to_string(),
+                format!("--force-with-lease=refs/heads/wip/bob:{OLD}"),
+                "--no-recurse-submodules".to_string(),
+                "--no-follow-tags".to_string(),
+                "--".to_string(),
+                "origin".to_string(),
+                format!("{NEW}:refs/heads/wip/bob"),
+            ]
+        );
+        // no lease, a short id or a ref name: refused, by push_args itself too
+        for lease in ["", "abc", "origin/wip/bob", &OLD[..39]] {
+            let w = Push {
+                remote: "origin",
+                branch: "wip/bob",
+                lease,
+                source: NEW,
+            };
+            let e = wip_push_args("stand --push", &w, &["main"]).unwrap_err();
+            assert!(format!("{e}").contains("only with a lease"), "{lease:?}: {e}");
+            let e = push_args("stand --push", &w, &["main"]).unwrap_err();
+            assert!(format!("{e}").contains("only with a lease"), "{lease:?}: {e}");
+        }
+        // what is pushed must be the exact commit, not a name
+        let e = wip_push_args(
+            "stand --push",
+            &Push {
+                remote: "origin",
+                branch: "wip/bob",
+                lease: OLD,
+                source: "wip/bob",
+            },
+            &["main"],
+        )
+        .unwrap_err();
+        assert!(format!("{e}").contains("not a full commit id"), "{e}");
+    }
+
+    #[test]
+    fn the_wip_push_takes_only_a_wip_and_never_a_trunk() {
+        for branch in ["main", "cake/one", "refs/heads/master", "wipx/bob"] {
+            let e = wip_push_args(
+                "stand --push",
+                &Push {
+                    remote: "origin",
+                    branch,
+                    lease: OLD,
+                    source: NEW,
+                },
+                &["main"],
+            )
+            .unwrap_err();
+            assert!(format!("{e}").contains("not a wip branch"), "{branch}: {e}");
+        }
+        // a wip that GitHub calls the default branch is a trunk, and is refused like one
+        let d = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(d.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let t = trunks(d.path(), "origin", "main", "wip/bob").unwrap();
+        let e = wip_push_args(
+            "stand --push",
+            &Push {
+                remote: "origin",
+                branch: "wip/bob",
+                lease: OLD,
+                source: NEW,
+            },
+            &t,
+        )
+        .unwrap_err();
+        assert!(format!("{e}").contains("is a trunk"), "{e}");
     }
 
     /// A tripwire, not a proof: no other source file in the workspace writes the literal

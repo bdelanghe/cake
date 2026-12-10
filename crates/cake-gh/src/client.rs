@@ -81,6 +81,20 @@ pub fn send(base: &str, req: &Request) -> Result<(u16, Value)> {
 /// trunk no push may reach, whatever a plan or the clone says. An error when GitHub does not
 /// answer with one, so a caller about to push stops instead of pushing unguarded.
 pub fn default_branch(base: &str, repo: &str) -> Result<String> {
+    Ok(repository(base, repo)?.default_branch)
+}
+
+/// What `GET /repos/{repo}` says of a repository: its default branch, and the `owner/name`
+/// GitHub answers with (`full_name`), which differs from `repo` when it was renamed or
+/// transferred (GitHub redirects the old name).
+pub struct Repository {
+    pub default_branch: String,
+    /// absent when GitHub's answer has none
+    pub full_name: Option<String>,
+}
+
+/// `default_branch`'s read, with the repository's `full_name` too. The same errors.
+pub fn repository(base: &str, repo: &str) -> Result<Repository> {
     let path = format!("/repos/{repo}");
     let unread = |why: String| {
         anyhow::anyhow!(
@@ -101,7 +115,13 @@ pub fn default_branch(base: &str, repo: &str) -> Result<String> {
         return Err(unread(format!("GET {path} -> {status}")));
     }
     match v["default_branch"].as_str() {
-        Some(b) if !b.is_empty() => Ok(b.to_string()),
+        Some(b) if !b.is_empty() => Ok(Repository {
+            default_branch: b.to_string(),
+            full_name: v["full_name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .map(String::from),
+        }),
         _ => Err(unread(format!("GET {path} named no default_branch"))),
     }
 }
