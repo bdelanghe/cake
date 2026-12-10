@@ -57,6 +57,9 @@
   border-radius: var(--r);
   margin: 0 12px 12px 0;
   text-align: center;
+  /* a figure paints its own ground, so ui.css's page-coloured halo on main's text would blur
+     the caption on the other theme's ground (axe: the dark figure's caption in the light theme) */
+  text-shadow: none;
 }
 .cake-doc figcaption {
   margin-top: 8px;
