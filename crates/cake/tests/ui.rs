@@ -1333,3 +1333,48 @@ fn a_cakes_screen_says_what_was_cut_and_never_served_and_what_was_eaten() {
     assert!(plain.contains("<li>Branch one: 1 commit ahead, last commit 1 December.</li></ul><p>There may be more: this repository has more branches than were read.</p>"), "{plain}");
     assert!(!plain.contains("<p>And more.</p>"), "{plain}");
 }
+
+/// A slice cut and never served needs him: a cake on the shelf whose repository has a loose
+/// branch the snapshot names raises it, after everything a wip itself needs (here, a cake with
+/// other wip branches comes first). Branches the snapshot only counts as old raise nothing, and
+/// neither does a repository that is not a cake. The words are about the slice, not the repository.
+#[test]
+fn a_slice_cut_and_never_served_needs_him() {
+    let s = start_with(|root| {
+        let pulls = serde_json::json!([{ "number": 1, "title": "A mark", "draft": false, "head_ref": "mark" }]);
+        let no_wip = serde_json::json!([
+            { "repo": "loose", "default_branch": "main", "pulls": pulls, "private": false },
+            { "repo": "old", "default_branch": "main", "pulls": pulls, "private": false },
+            { "repo": "single", "default_branch": "main", "pulls": pulls, "private": false },
+        ]);
+        // a wip with another wip branch beside it: the most urgent kind of need
+        let repos = serde_json::json!([
+            { "repo": "wippy", "default_branch": "main", "ahead_by": 1, "behind_by": 0, "status": "ahead", "other_wips": ["wip/older"], "plan_slices": 2 },
+        ]);
+        let loose = serde_json::json!([
+            { "repo": "single", "branches": [{ "name": "only", "ahead_by": 1, "last_commit": "2026-12-06" }], "older": 0, "more": false },
+            { "repo": "loose", "branches": [
+                { "name": "idea<1>", "ahead_by": 3, "last_commit": "2026-12-08" },
+                { "name": "idea-2", "ahead_by": 1, "last_commit": "2026-12-07" },
+            ], "older": 0, "more": false },
+            { "repo": "old", "branches": [], "older": 4, "more": false },
+            { "repo": "not-a-cake", "branches": [{ "name": "x", "ahead_by": 1, "last_commit": "2026-12-01" }], "older": 0, "more": false },
+        ]);
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": repos, "no_wip": no_wip, "loose": loose });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    // what a wip itself needs comes first: it is the cake of the day, and the first screen of /attention
+    let window = get(&s, "/?baker=o");
+    assert!(window.contains("<span class=\"day-loud\">Too many wips!</span>"), "{window}");
+    assert!(!window.contains("Cut and never served!"), "{window}");
+    let first = get(&s, "/attention");
+    assert!(first.contains("o/wippy has other wip branches"), "{first}");
+    // then the slices cut and never served, in the order of the shelf
+    let a = get(&s, "/attention?page=2");
+    assert!(a.contains("<p>2 slices of o/loose were cut and never served: each is a branch that is pushed and ahead with no pull request, such as idea&lt;1&gt;. Next: serve one as a pull request, or delete its branch if it is done with.</p>"), "{a}");
+    assert!(a.contains("<a href=\"/c/o/loose\">Open the loose cake</a>"), "{a}");
+    let one = get(&s, "/attention?page=3");
+    assert!(one.contains("<p>1 slice of o/single was cut and never served: only, a branch that is pushed and ahead with no pull request. Next: serve it as a pull request, or delete the branch if it is done with.</p>"), "{one}");
+    // and no more: nothing is raised for `old` or for a repository that is not on the shelf
+    assert_eq!(request(&s, "GET", "/attention?page=4").0, 404);
+}
