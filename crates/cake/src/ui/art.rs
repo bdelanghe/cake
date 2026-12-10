@@ -693,12 +693,13 @@ pub fn sprinkles_svg() -> String {
     let mut tile = String::new();
     for k in 0..count {
         let across = (0.5 + k as f64 * 0.618_034).fract();
-        let down = (k as f64 + 0.5) / count as f64;
+        // rows evenly spaced down the whole tile, so the gap across a seam is the same as within it
+        let down = (side * (k as f64 + 0.5) / count as f64).max(margin).min(side - margin);
         let turn = (0.3 + k as f64 * 0.381_966).fract() * 2.0 * PI;
         tile += &format!(
             "<path d=\"M{} {} l{} {}\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"round\"/>",
             n(margin + across * room),
-            n(margin + down * room),
+            n(down),
             n(len * turn.cos()),
             n(len * turn.sin()),
             SPRINKLE[k % SPRINKLE.len()],
@@ -868,12 +869,15 @@ mod tests {
             count,
             "{svg}"
         );
-        assert!(!svg.contains('#') && !svg.contains("NaN"), "{svg}");
-        // every sprinkle starts inside the tile, clear of its edges, so none is cut at a seam
-        for start in svg.split("d=\"M").skip(1) {
-            let mut xy = start.split(' ').take(2).map(|v| v.parse::<f64>().unwrap());
-            let (x, y) = (xy.next().unwrap(), xy.next().unwrap());
-            assert!((0.0..=side).contains(&x) && (0.0..=side).contains(&y), "{x} {y}");
+        assert!(!svg.contains("stroke=\"#") && !svg.contains("NaN"), "{svg}");
+        // the whole stroke, both ends and the round cap, lies inside the tile: none is cut at a seam
+        let cap = token_number("sprinkle-stroke") / 2.0;
+        let inside = |v: f64| (cap..=side - cap).contains(&v);
+        for path in svg.split("d=\"M").skip(1) {
+            let d = path.split('"').next().unwrap().replace('l', "");
+            let v: Vec<f64> = d.split(' ').map(|v| v.parse().unwrap()).collect();
+            let (x, y, dx, dy) = (v[0], v[1], v[2], v[3]);
+            assert!(inside(x) && inside(y) && inside(x + dx) && inside(y + dy), "{d}");
         }
         assert_eq!(svg, sprinkles_svg(), "the same every time");
     }
