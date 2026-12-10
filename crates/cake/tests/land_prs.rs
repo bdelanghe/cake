@@ -706,7 +706,13 @@ fn a_pull_request_whose_base_has_not_landed_is_stopped_not_landed_with_its_paren
         assert!(!o.status.success(), "{prs}: {}", all(&o));
         let text = out(&o);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], stop, "{prs}");
+        // with 7 queued after it, the run knows 8's parent and names it
+        let want = if prs == "8,7" {
+            "stopped: 8 it stands on pull request 7, which has not landed on main: land 7 first (put it earlier in the queue)"
+        } else {
+            stop
+        };
+        assert_eq!(lines[0], want, "{prs}");
         if prs == "8,7" {
             assert_eq!(lines[1], "not reached: 7", "{text}");
         }
