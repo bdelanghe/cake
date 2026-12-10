@@ -226,6 +226,29 @@ pub fn wip_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Resul
     push_args(what, p, trunks)
 }
 
+/// The push of one exact commit over one exact commit, to a branch that is no trunk
+/// (`cake land --queue`: the signed commit onto a pull request's branch): [`push_args`], after
+/// checking that both the lease and what is pushed are full commit ids. So the branch moves only
+/// from the commit its caller read to the commit its caller made, never from "no branch", never
+/// from or to a name git would resolve when it runs, and never on a trunk.
+pub fn commit_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
+    if !is_commit_id(p.lease) {
+        bail!(
+            "{what}: `{}` is moved only with a lease on the full commit id it was read at, and `{}` is not one; nothing was sent",
+            short(p.branch),
+            p.lease
+        );
+    }
+    if !is_commit_id(p.source) {
+        bail!(
+            "{what}: `{}` is not a full commit id, and `{}` is pushed only as the exact commit cake made; nothing was sent",
+            p.source,
+            short(p.branch)
+        );
+    }
+    push_args(what, p, trunks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,6 +538,89 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{e}").contains("is a trunk"), "{e}");
+    }
+
+    #[test]
+    fn an_exact_commit_is_pushed_over_an_exact_commit_to_one_branch() {
+        let a = commit_push_args(
+            "land",
+            &Push {
+                remote: "origin",
+                branch: "fix/one",
+                lease: OLD,
+                source: NEW,
+            },
+            &["main"],
+        )
+        .unwrap();
+        assert_eq!(
+            a,
+            [
+                "-c".to_string(),
+                "core.fsmonitor=false".to_string(),
+                "push".to_string(),
+                "-q".to_string(),
+                format!("--force-with-lease=refs/heads/fix/one:{OLD}"),
+                "--no-recurse-submodules".to_string(),
+                "--no-follow-tags".to_string(),
+                "--".to_string(),
+                "origin".to_string(),
+                format!("{NEW}:refs/heads/fix/one"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_exact_commit_push_takes_no_name_no_missing_lease_and_no_trunk() {
+        // no lease ("expect no branch"), a short id or a ref name: refused
+        for lease in ["", "abc", "origin/fix/one", &OLD[..39]] {
+            let e = commit_push_args(
+                "land",
+                &Push {
+                    remote: "origin",
+                    branch: "fix/one",
+                    lease,
+                    source: NEW,
+                },
+                &["main"],
+            )
+            .unwrap_err();
+            assert!(format!("{e}").contains("only with a lease"), "{lease:?}: {e}");
+        }
+        // what is pushed is a commit id, never a name
+        for source in ["", "HEAD", "fix/one", &NEW[..39]] {
+            let e = commit_push_args(
+                "land",
+                &Push {
+                    remote: "origin",
+                    branch: "fix/one",
+                    lease: OLD,
+                    source,
+                },
+                &["main"],
+            )
+            .unwrap_err();
+            assert!(format!("{e}").contains("not a full commit id"), "{source:?}: {e}");
+        }
+        // a trunk, by any of its names, and whatever GitHub calls the default branch
+        for (branch, trunks) in [
+            ("main", ["main"]),
+            ("refs/heads/master", ["develop"]),
+            ("develop", ["develop"]),
+        ] {
+            let e = commit_push_args(
+                "land",
+                &Push {
+                    remote: "origin",
+                    branch,
+                    lease: OLD,
+                    source: NEW,
+                },
+                &trunks,
+            )
+            .unwrap_err();
+            assert!(format!("{e}").contains("is a trunk"), "{branch}: {e}");
+        }
     }
 
     /// A tripwire, not a proof: no other source file in the workspace writes the literal
