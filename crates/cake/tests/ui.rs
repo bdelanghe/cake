@@ -452,7 +452,7 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     assert!(b.contains("<span class=\"day-name\">gamma</span>"), "{b}");
     assert!(b.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{b}");
     // the cake of the day is the grand one: a crown and sparkles, and confetti when the page opens
-    assert_eq!(b.matches("class=\"sparkle\"").count(), 14, "{b}");
+    assert_eq!(b.matches("class=\"sparkle\"").count(), 4, "{b}");
     assert!(b.contains("<div class=\"confetti\" aria-hidden=\"true\">"), "{b}");
     // three cakes, each drawn and each one link to its own screen; only its name to see, the
     // sentence about it in the link's name
@@ -474,10 +474,15 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     // it shouts why it needs him, from what was found, not a name made up from the cake's own,
     // and a screen reader hears the drawing in words
     assert!(b.contains("<span class=\"day-loud\">Too many wips!</span>"), "{b}");
-    assert!(b.contains("a five-tier cake on a stand, wearing a crown, with a heart, an eyeball, a lightning bolt, a flag, a crescent moon and a lollipop"), "{b}");
+    assert!(b.contains("The cake of the day wears a crown, with sparkles all around."), "{b}");
     // both bakers have a door on the sign, each a drawn baker and the name
     assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"true\"><svg class=\"baker-art\""), "{b}");
     assert!(b.contains("<a href=\"/?baker=p\"><svg class=\"baker-art\""), "{b}");
+    // the name is drawn as a sign, over its real text
+    assert!(b.contains("<svg class=\"lettering\""), "{b}");
+    assert!(b.contains("</svg><span class=\"vh\">o</span></a>"), "{b}");
+    // and the mascot is told in words
+    assert!(b.contains("The drawing: a cake with a face, a crown"), "{b}");
     // the last screen holds the configured target, and only a way back
     let last = get(&s, "/?baker=o&page=2");
     assert!(last.contains("<a class=\"cake\" href=\"/t/0\">"), "{last}");

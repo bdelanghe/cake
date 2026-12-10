@@ -113,7 +113,7 @@ pub(crate) fn esc(s: &str) -> String {
 /// missing and, where the cause is one a person can act on, that cause. The command's own output (a git
 /// error, a path, a stack of contexts) is never put on the page: it goes to this server's stderr, the
 /// service's log, for whoever keeps it.
-fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
+pub(crate) fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
     let text = format!("{e:#}");
     eprintln!("{what}: {text}");
     let why = if text.contains("bad object") || text.contains("unknown revision") {
@@ -148,7 +148,7 @@ fn ref_path(r: &str) -> String {
 /// `owner/name`. The link text names the repository, so a list of them reads apart. `at` is where
 /// Changeling is (the targets file's `changeling`; it serves GitHub's paths under `/gh`): unset,
 /// there is no link.
-fn changeling_diff(at: Option<&str>, repo: &str, base: Option<&str>, branch: &str) -> Option<String> {
+pub(crate) fn changeling_diff(at: Option<&str>, repo: &str, base: Option<&str>, branch: &str) -> Option<String> {
     let spec = match base {
         Some(b) => format!("{}...{}", ref_path(b), ref_path(branch)),
         None => ref_path(branch),
@@ -175,7 +175,7 @@ fn diff_word(v: &Value) -> String {
 
 /// The same difference, in full, for the slice page: a `body` difference shows both whole texts
 /// (never truncated), anything else states both sides in words.
-fn diff_detail(d: &Value) -> String {
+pub(crate) fn diff_detail(d: &Value) -> String {
     let field = d["field"].as_str().unwrap_or("?");
     if field == "body" {
         return format!(
@@ -236,7 +236,7 @@ pub(crate) fn mark_img(class: &str, file: &str, alt: &str) -> String {
 
 /// A status mark with its own alt text (a screen reader says what the picture is; the word beside
 /// it says what it means).
-fn mark(file: &str, alt: &str) -> String {
+pub(crate) fn mark(file: &str, alt: &str) -> String {
     mark_img("mark", file, alt)
 }
 
@@ -340,19 +340,19 @@ struct Cake {
 }
 
 /// One thing that needs him, about one cake.
-struct Need {
+pub(crate) struct Need {
     /// which rule found it: the lower, the more urgent
-    rule: u8,
-    repo: String,
-    name: String,
-    href: String,
-    slices: Vec<SliceState>,
+    pub(crate) rule: u8,
+    pub(crate) repo: String,
+    pub(crate) name: String,
+    pub(crate) href: String,
+    pub(crate) slices: Vec<SliceState>,
     /// why it needs him, shouted: written in sentence case (`576 commits behind!`) so a screen reader says words, and the cake of the day's CSS shows it in capitals
-    loud: String,
+    pub(crate) loud: String,
     /// a few words for the first screen
-    short: String,
+    pub(crate) short: String,
     /// the whole of it: what is wrong, and the next step
-    what: String,
+    pub(crate) what: String,
 }
 
 /// Every cake of one baker, what of it needs him, and how the baker was read.
@@ -506,38 +506,35 @@ pub(crate) fn rotary(base: &str, page_no: usize, more: bool, what: &str) -> Stri
     s + "</nav>"
 }
 
-/// The cake of the day in words, for a screen reader: it matches the drawing.
-fn day_look() -> String {
-    format!(
-        "The cake of the day is a five-tier cake on a stand, wearing a crown, with {}, and sparkles all around.",
-        art::ODDITIES
-    )
-}
+/// What sets the cake of the day apart, in words, for a screen reader: it matches the drawing.
+const DAY_LOOK: &str = "The cake of the day wears a crown, with sparkles all around.";
 
-/// The cake of the day: the first thing that needs him, drawn at its grandest (five tiers, a
-/// crown, odd toppings, sparkles) under why it needs him, shouted, as big as the screen allows, with almost no
+/// The cake of the day: the first thing that needs him, its own cake with a crown on and
+/// sparkles around it, under why it needs him, shouted, as big as the screen allows, with almost no
 /// other words to see: the cake's name and a few words. The whole of it is one link to the screen
 /// that says everything, and that link's name for a screen reader is the full sentence, with the
 /// drawing told in words. With nothing that needs him, a cake and three words, and no link.
-fn day_html(need: Option<&Need>) -> String {
+pub(crate) fn day_html(need: Option<&Need>) -> String {
     let mut s = String::from(
         "<section class=\"day\" aria-labelledby=\"day\"><h2 id=\"day\" class=\"vh\">Cake of the day</h2>",
     );
     s += &match need {
         Some(n) => format!(
-            "<a class=\"feature\" href=\"/attention\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. {} {} Open what needs you.</span></span></a>",
+            "<a class=\"feature\" href=\"/attention\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. {} {} {} Open what needs you.</span></span></a>",
             art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
             esc(&n.loud),
             esc(&n.name),
             esc(&n.short),
             esc(&n.what),
-            esc(&day_look())
+            DAY_LOOK,
+            esc(&art::cake_told(&n.slices, &Look::epic(&n.repo)))
         ),
         None => format!(
-            "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-short\">Nothing needs you.</span><span class=\"vh\"> {}</span></span></div>",
+            "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-short\">Nothing needs you.</span><span class=\"vh\"> {} {}</span></span></div>",
             art::cake_svg(&[], &Look::epic("cake shop"), "cake-art epic"),
             "All caught up!",
-            esc(&day_look())
+            DAY_LOOK,
+            esc(&art::cake_told(&[], &Look::epic("cake shop")))
         ),
     };
     s + "</section>"
@@ -824,11 +821,15 @@ impl Ui {
         let mut s = String::from("<nav aria-label=\"Bakers\"><ul class=\"doors\" role=\"list\">");
         for baker in bakers.iter().take(BAKER_DOORS) {
             let at = if here == Door::Baker(baker.as_str()) { " aria-current=\"true\"" } else { "" };
+            // a name with a drawn sign shows the sign, and keeps its real text for a screen reader
+            let name = match art::lettering_svg(baker) {
+                Some(sign) => format!("{sign}<span class=\"vh\">{}</span>", esc(baker)),
+                None => esc(baker),
+            };
             s += &format!(
-                "<li><a href=\"/?baker={}\"{at}>{}{}</a></li>",
+                "<li><a href=\"/?baker={}\"{at}>{}{name}</a></li>",
                 ref_path(baker),
-                art::baker_svg(baker),
-                esc(baker)
+                art::baker_svg(baker)
             );
         }
         if bakers.len() > BAKER_DOORS {
@@ -1152,11 +1153,12 @@ impl Ui {
             b += "<ul class=\"shelf\" role=\"list\">";
             for c in cakes.iter().skip(start).take(WINDOW) {
                 b += &format!(
-                    "<li><a class=\"cake\" href=\"{}\">{}<span class=\"cake-name\">{}</span><span class=\"vh\">: {}</span></a></li>",
+                    "<li><a class=\"cake\" href=\"{}\">{}<span class=\"cake-name\">{}</span><span class=\"vh\">: {}</span><span class=\"vh\"> {}</span></a></li>",
                     c.href,
                     art::cake_svg(&c.slices, &Look::of(&c.repo), "cake-art"),
                     esc(&c.name),
-                    esc(&c.line)
+                    esc(&c.line),
+                    esc(&art::cake_told(&c.slices, &Look::of(&c.repo)))
                 );
             }
             b += "</ul>";
@@ -1215,9 +1217,10 @@ impl Ui {
         let b = match needs.get(page_no - 1) {
             None => day_html(None),
             Some(n) => format!(
-                "<section class=\"day\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{}</h2><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
+                "<section class=\"day\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{}</h2><span class=\"vh\">{}</span><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
                 art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
                 esc(&n.name),
+                esc(&art::cake_told(&n.slices, &Look::epic(&n.repo))),
                 esc(&n.what),
                 n.href,
                 esc(&n.name),
@@ -1304,8 +1307,9 @@ impl Ui {
         let (ahead, behind) = (r["ahead_by"].as_u64().unwrap_or(0), r["behind_by"].as_u64().unwrap_or(0));
         let (ready, draft) = (r["prs_ready"].as_u64().unwrap_or(0), r["prs_draft"].as_u64().unwrap_or(0));
         let mut b = format!(
-            "<div class=\"stand\">{}<div>",
-            art::cake_svg(&c.slices, &Look::of(&c.repo), "cake-art big")
+            "<div class=\"stand\">{}<div><span class=\"vh\">{}</span>",
+            art::cake_svg(&c.slices, &Look::of(&c.repo), "cake-art big"),
+            esc(&art::cake_told(&c.slices, &Look::of(&c.repo)))
         );
         let stood = self.stood(&c.repo, branch.as_deref());
         for n in Self::row_needs(&c, branch.as_deref(), observed.as_deref(), r, stood) {
@@ -1412,8 +1416,9 @@ impl Ui {
             .map(|pr| if pr.is_some() { SliceState::Served } else { SliceState::Planned })
             .collect();
         b += &format!(
-            "<div class=\"stand\">{}",
-            art::cake_svg(&states, &look, "cake-art big")
+            "<div class=\"stand\">{}<span class=\"vh\">{}</span>",
+            art::cake_svg(&states, &look, "cake-art big"),
+            esc(&art::cake_told(&states, &look))
         );
         if cut.slices.is_empty() {
             b += "<p>No slices yet: the whole wip is in the fridge.</p>";
@@ -1436,11 +1441,12 @@ impl Ui {
                     stands += ", pinned";
                 }
                 b += &format!(
-                    "<li{lands}><a class=\"slice\" href=\"/t/{i}/s/{}\">{}<span class=\"slice-name\">{}</span><span class=\"vh\">: {}</span></a></li>",
+                    "<li{lands}><a class=\"slice\" href=\"/t/{i}/s/{}\">{}<span class=\"slice-name\">{}</span><span class=\"vh\">: {}</span><span class=\"vh\">. {}</span></a></li>",
                     esc(&sl.id),
                     art::slice_svg(states[n], &look),
                     esc(sl.outcome.as_deref().unwrap_or(&sl.title)),
-                    esc(&stands)
+                    esc(&stands),
+                    art::slice_told(states[n])
                 );
             }
             b += "</ul>";
