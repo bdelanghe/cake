@@ -1,7 +1,8 @@
 name: check
-# CI green is the merge gate. On a pull request three jobs run: `test`, static checks and the cake gates, `sign`,
-# the land signature's own tests, and `standing`, the tests of the verbs that stand and push wips unattended. On a wip push, `test` then `eat`. The workspace tests and the nix build run on main,
-# after a merge.
+# CI green is the merge gate. On a pull request four jobs run: `test`, static checks and the cake gates, `sign`,
+# the land signature's own tests, `standing`, the tests of the verbs that stand and push wips unattended, and `unit`,
+# the workspace tests (not required). On a wip push, `test` then `eat`. The nix build runs on main, after a merge, and
+# so does `unit` again.
 #
 # cake lands itself: every change goes on wip/bdelanghe, is cut by cake/live/pr.toml (the live
 # plan, which lives on the wip only: it is in its own fridge's `never`), and is baked, served and
@@ -35,7 +36,8 @@ jobs:
   # and the cake gates. The gates need the cake binary, so `cargo run` makes an incremental debug build of the one
   # crate (the runner keeps its target dir); that is the only compile here. `cargo fmt --check` is not a step yet:
   # 214 diffs in 20 files on 2026-12-02, so it needs one reformat slice first.
-  # The tests and the nix build run on main after a merge, in `unit` and `nix` below, and never block a merge.
+  # The tests run in `unit` below (on the pull request and again on main) and the nix build in `nix` (on main only);
+  # neither blocks a merge.
   #
   # GitHub-hosted, every job in this file (2026-12-02: cake is public, so hosted runners are free and parallel; Bobby:
   # "we'll need to speed up ci"). No job here reaches a self-hosted runner: a fork's pull request runs only on GitHub's
@@ -49,6 +51,21 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # The design checks: static, first, seconds. Each runs once its files are on the branch (the design system
+      # lands in its own slices), the way the cake/live step below runs only when a live plan is there.
+      # oven-sh/setup-bun v2.2.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        if: hashFiles('design/gen-tokens.ts') != ''
+        with:
+          bun-version: 1.3.13
+      # tokens.css matches tokens.json, and every text colour pair passes WCAG AA
+      - name: design tokens (no drift, WCAG AA contrast)
+        if: hashFiles('design/gen-tokens.ts') != ''
+        run: bun design/gen-tokens.ts --check && bun test design/gen-tokens.test.ts
+      # colours, sizes, times and turns come from design/tokens.json
+      - name: design literals (ui.css and the drawings take their values from the tokens)
+        if: hashFiles('design/check-literals.sh') != ''
+        run: design/check-literals.sh && bash design/check-literals.test.sh
       # cachix/install-nix-action v32.1.0 (flakes on)
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
       - run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -130,10 +147,12 @@ jobs:
         run: |
           cargo test -p cake --locked --bin cake -- wip_push:: standing::
 
-  # The workspace tests, on main after a merge: off the merge path, and off the wip (a wip push runs only `test` and
-  # `eat`, so the newest wip is eaten in minutes).
+  # The workspace tests, on every pull request and on main after a merge. Not a required context: main's ruleset names
+  # `test` only, so the merge gate stays the fast static one, but a pull request's new tests now run before the merge
+  # instead of first on main (2026-12-09: the cake shop PRs added tests that only compiled on their PRs). Off the wip
+  # (a wip push runs only `test` and `eat`, so the newest wip is eaten in minutes).
   unit:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
