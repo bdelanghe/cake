@@ -16,6 +16,11 @@
 //!   does not say `mutation` or `subscription` anywhere is a query here ([`is_query`]), and only
 //!   an answer with `data` and no `errors` is kept. A key run's query always goes to GitHub and
 //!   its answer is not kept.
+//! - **Writes.** A request that may write (anything but a `GET` or `HEAD`, and of GraphQL anything
+//!   but a query the cache could read whole: a mutation, from any caller) drops every kept
+//!   GraphQL answer when it is sent and again when it is done, whatever its answer. A query sent
+//!   before a write is done is not kept, so a read after a write never gets the state from
+//!   before it. REST needs none of this: every repeat is revalidated.
 //! - **Never kept.** Anything but a `GET` (and those GraphQL queries); `GET /rate_limit`; uploads;
 //!   a request that says `Cache-Control: no-store` or `no-cache`; an answer that is not a 200,
 //!   says `Cache-Control: no-store`, sets a cookie, says `Vary: *`, or whose body is over
@@ -312,12 +317,20 @@ impl<K: Hash + Eq + Clone, V: Clone> Lru<K, V> {
     fn len(&self) -> usize {
         self.map.len()
     }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
 }
 
 #[derive(Debug)]
 struct Tables {
     rest: Lru<Key, Arc<Kept>>,
     graphql: Lru<Key, Arc<Kept>>,
+    /// moves on at each start and end of a request that may write; a GraphQL answer is kept only
+    /// when it has not moved since its query was sent
+    generation: u64,
     /// 304s answered with a kept 200
     revalidated: u64,
     /// GraphQL queries answered from the cache
@@ -341,6 +354,7 @@ impl CacheStore {
             tables: Mutex::new(Tables {
                 rest: Lru::new(o.entries, o.bytes_max),
                 graphql: Lru::new(o.entries, o.bytes_max),
+                generation: 0,
                 revalidated: 0,
                 ttl_hits: 0,
             }),
@@ -390,6 +404,29 @@ impl CacheStore {
         self.lock().rest.remove(key);
     }
 
+    /// A write may have gone through, or be going: every kept GraphQL answer may be stale. Drops
+    /// them all and moves the generation on, so an answer to a query sent before now is not kept.
+    fn wrote(&self) {
+        let mut t = self.lock();
+        t.graphql.clear();
+        t.generation += 1;
+    }
+
+    /// The generation to send a GraphQL query under; see [`CacheStore::keep_graphql`].
+    fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// Keep a GraphQL answer, unless a write started or ended since its query was sent under
+    /// generation `since`.
+    fn keep_graphql(&self, since: u64, key: Key, kept: Kept) {
+        let size = kept.size(&key);
+        let mut t = self.lock();
+        if t.generation == since {
+            t.graphql.put(key, Arc::new(kept), size);
+        }
+    }
+
     /// Counts, for `/_cake/spend`.
     pub fn counts(&self) -> Value {
         let t = self.lock();
@@ -404,13 +441,9 @@ impl CacheStore {
         })
     }
 
-    /// The key of a background GraphQL request with body `body`, when it is a query.
-    fn graphql_key(&self, token: u64, req: &Request<Body>, body: &[u8]) -> Option<Key> {
-        let v: Value = serde_json::from_slice(body).ok()?;
-        let query = v.get("query")?.as_str()?;
-        if !is_query(query) {
-            return None;
-        }
+    /// The key of a background GraphQL query, `v` its body ([`graphql_query`]).
+    fn graphql_key(&self, token: u64, req: &Request<Body>, v: &Value) -> Key {
+        let query = v.get("query").and_then(Value::as_str).unwrap_or("");
         let variables = v
             .get("variables")
             .filter(|x| !x.is_null())
@@ -419,12 +452,12 @@ impl CacheStore {
         let op = v.get("operationName").and_then(Value::as_str).unwrap_or("");
         let mut h = self.hasher.build_hasher();
         (query, variables.as_str(), op).hash(&mut h);
-        Some(Key {
+        Key {
             token,
             target: req.uri().path().to_string(),
             headers: keyed(req.headers()),
             document: Some(h.finish()),
-        })
+        }
     }
 
     /// GitHub's answer to a REST GET: the kept 200 for a 304 to the cache's own conditional
@@ -479,8 +512,15 @@ impl CacheStore {
         })
     }
 
-    /// GitHub's answer to a background GraphQL query, kept as it streams by when it may be.
-    fn answered_graphql(self: &Arc<Self>, key: Key, asked: &HeaderMap, res: Response<Body>) -> Response<Body> {
+    /// GitHub's answer to a background GraphQL query sent under generation `since`, kept as it
+    /// streams by when it may be.
+    fn answered_graphql(
+        self: &Arc<Self>,
+        key: Key,
+        since: u64,
+        asked: &HeaderMap,
+        res: Response<Body>,
+    ) -> Response<Body> {
         if !keepable(&res, self.o.body_max) {
             return res;
         }
@@ -507,9 +547,33 @@ impl CacheStore {
                     validator: None,
                     at: Instant::now(),
                 };
-                store.put(true, key, kept);
+                store.keep_graphql(since, key, kept);
             }
         })
+    }
+}
+
+/// The body of a `POST …/graphql` when it is one query ([`is_query`]), parsed; none for a
+/// mutation, a subscription, or a body that is not one JSON query.
+fn graphql_query(body: &[u8]) -> Option<Value> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    is_query(v.get("query")?.as_str()?).then_some(v)
+}
+
+/// A request that may write, in flight: the kept GraphQL answers are dropped when it is sent and
+/// again when it is done (answered, failed or dropped), so none kept meanwhile outlives it.
+struct Writing(Arc<CacheStore>);
+
+impl Writing {
+    fn start(store: Arc<CacheStore>) -> Writing {
+        store.wrote();
+        Writing(store)
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.0.wrote();
     }
 }
 
@@ -619,8 +683,11 @@ enum Plan {
     Pass,
     /// a REST GET, kept by this key
     Rest(Key),
-    /// a background caller's `POST …/graphql`; a query or not is known once its body is read
-    Graphql,
+    /// a `POST …/graphql`; a query or not is known once its body is read. `keep`: a background
+    /// caller's query that may be answered from the cache and kept
+    Graphql { keep: bool },
+    /// any other request but a GET or HEAD: it may write
+    Write,
 }
 
 /// The Cache layer: see the module. Sits between Budget and Spend.
@@ -665,12 +732,19 @@ pub struct Cache<S> {
 impl<S> Cache<S> {
     fn plan(&self, req: &Request<Body>) -> Plan {
         let o = self.store.o;
-        let path = req.uri().path();
-        let h = req.headers();
-        if !o.on || says(h, "no-store") || says(h, "no-cache") {
+        if !o.on {
             return Plan::Pass;
         }
-        if req.method() == Method::GET {
+        let path = req.uri().path();
+        let h = req.headers();
+        // a caller that wants it fresh is neither answered from the cache nor kept; a write of its
+        // still drops what is kept
+        let fresh = says(h, "no-store") || says(h, "no-cache");
+        let method = req.method();
+        if method == Method::GET {
+            if fresh {
+                return Plan::Pass;
+            }
             let conditional = [IF_NONE_MATCH, IF_MODIFIED_SINCE, IF_MATCH, IF_UNMODIFIED_SINCE, IF_RANGE, RANGE]
                 .into_iter()
                 .any(|n| h.contains_key(n));
@@ -694,14 +768,20 @@ impl<S> Cache<S> {
                 document: None,
             });
         }
-        let background = req
-            .extensions()
-            .get::<Caller>()
-            .is_some_and(|c| c.kind == Kind::Background);
-        if req.method() == Method::POST && path.ends_with("/graphql") && background && !o.graphql_ttl.is_zero() {
-            return Plan::Graphql;
+        // a HEAD reads; with no GraphQL TTL there is nothing kept that a write could make stale
+        if method == Method::HEAD || o.graphql_ttl.is_zero() {
+            return Plan::Pass;
         }
-        Plan::Pass
+        if method == Method::POST && path.ends_with("/graphql") {
+            let background = req
+                .extensions()
+                .get::<Caller>()
+                .is_some_and(|c| c.kind == Kind::Background);
+            return Plan::Graphql {
+                keep: background && !fresh,
+            };
+        }
+        Plan::Write
     }
 }
 
@@ -752,7 +832,16 @@ where
                     }
                 })
             }
-            Plan::Graphql => {
+            Plan::Write => {
+                let writing = Writing::start(store);
+                let sent: BoxFuture<Result<Response<Body>, S::Error>> = Box::pin(inner.call(req));
+                Box::pin(async move {
+                    let res = sent.await;
+                    drop(writing);
+                    res
+                })
+            }
+            Plan::Graphql { keep } => {
                 let book = self.book.clone();
                 let token = self.token;
                 Box::pin(async move {
@@ -760,10 +849,19 @@ where
                         Ok(peeked) => peeked,
                         Err(bad) => return Ok(bad),
                     };
-                    let Some(key) = body.as_deref().and_then(|b| store.graphql_key(token, &req, b)) else {
+                    let Some(query) = body.as_deref().and_then(graphql_query) else {
+                        // a mutation, or a body not read whole: it may write
+                        let writing = Writing::start(store.clone());
+                        let sent: BoxFuture<Result<Response<Body>, S::Error>> = Box::pin(inner.call(req));
+                        let res = sent.await;
+                        drop(writing);
+                        return res;
+                    };
+                    if !keep {
                         let sent: BoxFuture<Result<Response<Body>, S::Error>> = Box::pin(inner.call(req));
                         return sent.await;
-                    };
+                    }
+                    let key = store.graphql_key(token, &req, &query);
                     if let Some(kept) = store.lookup(true, &key, req.headers(), Instant::now()) {
                         let caller = req.extensions().get::<Caller>().cloned().unwrap_or_else(|| Caller {
                             label: "unknown".into(),
@@ -784,9 +882,12 @@ where
                         return Ok(replay(kept.body.clone(), kept.headers.clone(), TTL_HIT));
                     }
                     let asked = req.headers().clone();
+                    // read before it is sent: a write that starts or ends after this keeps the
+                    // answer out
+                    let since = store.generation();
                     let sent: BoxFuture<Result<Response<Body>, S::Error>> = Box::pin(inner.call(req));
                     match sent.await {
-                        Ok(res) => Ok(store.answered_graphql(key, &asked, res)),
+                        Ok(res) => Ok(store.answered_graphql(key, since, &asked, res)),
                         Err(e) => Err(e),
                     }
                 })
@@ -885,15 +986,15 @@ mod tests {
         Arc::new(CacheStore::new(o))
     }
 
-    /// Send one request through `svc` as a caller of `kind`; the status, headers and body.
-    async fn send<S>(
+    /// Send one request through `svc` as a caller of `kind`; the answer, its body not yet read.
+    async fn request<S>(
         svc: &mut S,
         method: Method,
         path: &str,
         headers: &[(&str, &str)],
         body: &str,
         kind: Kind,
-    ) -> (StatusCode, HeaderMap, String)
+    ) -> Response<Body>
     where
         S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>,
     {
@@ -908,7 +1009,22 @@ mod tests {
             ..Caller::default()
         });
         std::future::poll_fn(|cx| svc.poll_ready(cx)).await.unwrap();
-        let res = svc.call(req).await.unwrap();
+        svc.call(req).await.unwrap()
+    }
+
+    /// [`request`], read whole: the status, headers and body.
+    async fn send<S>(
+        svc: &mut S,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        kind: Kind,
+    ) -> (StatusCode, HeaderMap, String)
+    where
+        S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>,
+    {
+        let res = request(svc, method, path, headers, body, kind).await;
         let (parts, body) = res.into_parts();
         let bytes = body.collect().await.unwrap().to_bytes();
         (parts.status, parts.headers, String::from_utf8(bytes.to_vec()).unwrap())
@@ -1176,6 +1292,62 @@ mod tests {
         }
         assert_eq!(up.sent(), 2);
         assert_eq!(svc.store.counts()["graphql"]["kept"], 0);
+    }
+
+    const MUTATION: &str = r#"{"query":"mutation M { addComment(input: {subjectId: \"x\", body: \"y\"}) { clientMutationId } }"}"#;
+
+    #[tokio::test]
+    async fn after_a_write_the_same_query_goes_to_github() {
+        let up = graphql();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        assert_eq!(up.sent(), 1, "the second was answered from the cache");
+
+        // a mutation, even a key run's, within the TTL
+        send(&mut svc, Method::POST, "/graphql", &[], MUTATION, Kind::KeyRun).await;
+        let (_, h, body) = send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        assert_eq!(up.sent(), 3, "the query after the mutation went to GitHub");
+        assert!(h.get(CACHE_HEADER).is_none());
+        assert!(body.contains(r#""n":3"#), "{body}");
+
+        // a REST write does the same
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        assert_eq!(up.sent(), 3, "kept again");
+        send(&mut svc, Method::POST, "/repos/o/r/issues/7/comments", &[], r#"{"body":"x"}"#, BG).await;
+        let (_, h, _) = send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        assert_eq!(up.sent(), 5, "the query after the REST POST went to GitHub");
+        assert!(h.get(CACHE_HEADER).is_none());
+
+        // whatever the write's answer
+        let up = Fake::new(|_, _, n| {
+            if n == 2 {
+                return answer(StatusCode::BAD_GATEWAY, &[], "down".into(), n);
+            }
+            let body = format!(r#"{{"data":{{"viewer":{{"n":{n}}}}}}}"#);
+            answer(StatusCode::OK, &[], body, n)
+        });
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        let (status, _, _) = send(&mut svc, Method::POST, "/graphql", &[], MUTATION, BG).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        assert_eq!(up.sent(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_query_answered_across_a_write_is_not_kept() {
+        let up = graphql();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        // the query is answered, its body still on its way, when a write goes through
+        let res = request(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        send(&mut svc, Method::PATCH, "/repos/o/r/pulls/7", &[], "{}", BG).await;
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(body.starts_with(br#"{"data""#), "{body:?}");
+        assert_eq!(svc.store.counts()["graphql"]["kept"], 0, "sent before the write, so not kept");
+        let (_, h, _) = send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        assert!(h.get(CACHE_HEADER).is_none());
+        assert_eq!(up.sent(), 3);
     }
 
     #[tokio::test]
