@@ -473,16 +473,38 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         );
     }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    // set when git reported an error and the remote holds the pushed commit all the same
+    let mut made_despite: Option<String> = None;
     if let Err(e) = git(repo, &a) {
-        if let Some(file) = audit {
-            let _ = append_line(file, &line("result", Some(&format!("refused: {e}"))));
+        // An error from git is not proof that nothing was sent: the connection can drop after the
+        // remote took the push and before git heard so. The remote itself says which it was.
+        match on_remote(repo, remote, wip) {
+            Ok(Some(c)) if c == local => made_despite = Some(format!("{e}")),
+            // the commit it had, another one, or no branch: it does not hold what was sent, so
+            // the push was refused (a lease that no longer held is another pusher's commit there)
+            Ok(_) => {
+                if let Some(file) = audit {
+                    let _ = append_line(file, &line("result", Some(&format!("refused: {e}"))));
+                }
+                // git's own words; why it refused (a lease, a hook, a protected branch, the
+                // network) is for them to say, not for cake to guess
+                bail!(
+                    "{remote} did not accept the push of {wip}. git said: {e}\n{lease} is kept on {}",
+                    out.backups.join(", ")
+                );
+            }
+            Err(r) => {
+                // no answer from the remote: not known, and said so
+                let holds = format!("{remote}'s {wip} could not be read to tell ({r:#})");
+                if let Some(file) = audit {
+                    let _ = append_line(file, &line("result", Some(&format!("unconfirmed: {e}; {holds}"))));
+                }
+                bail!(
+                    "git reported an error pushing {wip}, and {holds}: whether the push was made is not known. git said: {e}\n{lease} is kept on {}",
+                    out.backups.join(", ")
+                );
+            }
         }
-        // git's own words; why it refused (a lease, a hook, a protected branch, the network) is
-        // for them to say, not for cake to guess
-        bail!(
-            "{remote} did not accept the push of {wip}. git said: {e}\n{lease} is kept on {}",
-            out.backups.join(", ")
-        );
     }
     out.unsigned = declared;
     if let Some(file) = audit
@@ -494,6 +516,14 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     // read-back only adds a warning when it cannot confirm it (a network blip, a rate limit, or a
     // second pusher that moved the branch since)
     out.state = "pushed".into();
+    if let Some(e) = made_despite {
+        // the remote was just read and holds the pushed commit: no second read-back
+        out.readback_warning = Some(format!(
+            "git reported an error, and {remote} holds the pushed {local} for {wip}, so the push was made. git said: {e}; {lease} is kept on {}",
+            out.backups.join(", ")
+        ));
+        return Ok(out);
+    }
     match on_remote(repo, remote, wip) {
         Ok(after) if after.as_deref() == Some(local.as_str()) => {}
         Ok(after) => {
@@ -766,6 +796,97 @@ mod tests {
         assert!(out.unsigned);
         let w = out.readback_warning.as_deref().expect("a warning");
         assert!(w.contains(&format!("now holds {lease}")) && w.contains(&format!("not the pushed {local}")), "{w}");
+    }
+
+    /// An unattended push of the stood wip where git itself reports an error. Origin's
+    /// receive-pack is a stand-in that exits 1: after really taking the push (`takes`), or without
+    /// taking it; with `unreadable`, origin cannot be read once the stand-in has run. Returns what
+    /// `run` gave, the last audit line's `result`, the commit origin's wip/x holds at the end, and
+    /// (lease, local).
+    fn push_that_errors(takes: bool, unreadable: bool) -> (anyhow::Result<Outcome>, String, String, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, origin, work, lease, local) = stood_wip();
+        let root = t.path();
+        let exec = |p: &Path, body: String| {
+            std::fs::write(p, body).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let marker = root.join("ran");
+        let receive = root.join("receive-pack");
+        exec(
+            &receive,
+            format!(
+                "#!/bin/sh\n{}touch '{}'\nexit 1\n",
+                if takes { "git-receive-pack \"$@\"\n" } else { "" },
+                marker.display()
+            ),
+        );
+        g(&work, &["config", "remote.origin.receivepack", receive.to_str().unwrap()]);
+        if unreadable {
+            let up = root.join("upload-pack");
+            exec(
+                &up,
+                format!("#!/bin/sh\nif [ -e '{}' ]; then echo 'read refused' >&2; exit 1; fi\nexec git-upload-pack \"$@\"\n", marker.display()),
+            );
+            g(&work, &["config", "remote.origin.uploadpack", up.to_str().unwrap()]);
+        }
+        TEST_GITHUB_URL.with(|u| *u.borrow_mut() = Some(origin.to_str().unwrap().to_string()));
+        let github = fakehub("empathic/r");
+        let audit = root.join("audit.jsonl");
+        let out = run(&Opts {
+            repo: &work,
+            remote: "origin",
+            wip: "wip/x",
+            github_repo: "empathic/r",
+            github: &github,
+            plan_trunk: Some("main"),
+            apply: true,
+            unattended_wip_push: Some("wip/x"),
+            expect_source: Some(&local),
+            expect_lease: Some(&lease),
+            audit: Some(&audit),
+        });
+        let last: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&audit).unwrap().lines().last().unwrap()).unwrap();
+        let result = last["result"].as_str().unwrap_or_default().to_string();
+        let now = g(&origin, &["rev-parse", "refs/heads/wip/x"]);
+        (out, result, now, lease, local)
+    }
+
+    /// git can report an error after origin took the push (the connection dropped before git heard
+    /// so). Origin holds the pushed commit, so the push was made: `pushed`, marked unsigned, the
+    /// audit line says `pushed`, and a warning carries what git said. Never a refusal.
+    #[test]
+    fn a_push_git_reports_as_failed_that_origin_took_is_pushed_with_a_warning() {
+        let (out, result, now, _, local) = push_that_errors(true, false);
+        assert_eq!(now, local, "origin took the push");
+        let out = out.expect("a push origin holds is not an error");
+        assert_eq!(out.state, "pushed");
+        assert!(out.unsigned, "a declared push stays marked unsigned");
+        assert_eq!(result, "pushed");
+        let w = out.readback_warning.as_deref().expect("a warning");
+        assert!(w.contains("git reported an error") && w.contains("the push was made"), "{w}");
+    }
+
+    /// git reports an error and origin still holds the commit it had: the push was refused, and
+    /// the audit line says so.
+    #[test]
+    fn a_push_git_reports_as_failed_that_origin_did_not_take_is_refused() {
+        let (out, result, now, lease, _) = push_that_errors(false, false);
+        assert_eq!(now, lease, "origin is as it was");
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(e.contains("did not accept the push"), "{e}");
+        assert!(result.starts_with("refused: "), "{result}");
+    }
+
+    /// git reports an error and origin cannot be read to tell: neither `pushed` nor `refused` is
+    /// claimed. The error and the audit line both say it is not known.
+    #[test]
+    fn a_push_git_reports_as_failed_with_origin_unreadable_is_recorded_as_unconfirmed() {
+        let (out, result, _, _, _) = push_that_errors(true, true);
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(e.contains("whether the push was made is not known"), "{e}");
+        assert!(result.starts_with("unconfirmed: "), "{result}");
     }
 
     /// Without the test-only URL, the same local origin is refused before anything is written or

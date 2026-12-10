@@ -210,8 +210,9 @@ pass with `stand = true`, the wip that pass has just stood and re-iced is pushed
 - **Who pushes:** whatever git credentials the clone has (the machine's gh credential helper); cake adds none.
 - **The record:** before git is asked to push, one JSON line is appended (and synced) to `unattended-wip-push.jsonl` in the
   watch's `--state` directory: `{time, repo, branch, old, new, unsigned: true, phase: "attempt"}`. If that line cannot be
-  written, the push is not made. After git answers, a second line with `phase: "result"` and `result` (`pushed`, or
-  `refused: ` and git's words) follows; if that one cannot be written after a push was made, the stand's reason says so.
+  written, the push is not made. After git answers, a second line with `phase: "result"` and `result` follows: `pushed`,
+  `refused: ` and git's words, or `unconfirmed: ` and git's words when git reported an error and the remote cannot be read
+  to tell. An error from git with the pushed commit on the remote is `pushed`; if that one cannot be written after a push was made, the stand's reason says so.
   The file is only appended to; cake never rewrites or prunes it. The push is also one line in the pass's detail and in
   the target's stand record (`unsigned: true`, repository, branch, the old and the new commit, and the words "pushed
   WITHOUT A SIGNATURE, under this entry's declaration"), but the stand record is overwritten each pass: the `.jsonl` file is
