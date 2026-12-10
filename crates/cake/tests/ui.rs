@@ -670,11 +670,14 @@ fn what_needs_him_keeps_the_sign_off_its_heading_and_its_arrow_at_the_foot() {
     assert!(!burst.contains("var(--i)*var(--gap)"), "{burst}");
     // one thing a screen takes the room left, and its arrow sits at the foot
     assert!(css.contains("main>.day{flex:1}"), "{css}");
-    assert!(css.contains("main>.rotary{margin-top:auto}"), "{css}");
-    // on a narrow screen the heading is centred over the centred cake
+    // only a rotary that ends the screen: one with words after it keeps them together
+    assert!(css.contains("main>.rotary:last-child{margin-top:auto}"), "{css}");
+    // words on a box of their own carry no halo of the page
+    assert!(css.contains("main :is(.card,pre,.doors){text-shadow:none}"), "{css}");
+    // on a narrow screen the sign's doors are centred, and the heading only over a centred cake
     let narrow = &css[css.find("@media (max-width:899px)").unwrap()..];
-    assert!(narrow.contains("main>h1{text-align:center}"), "{narrow}");
-    assert!(narrow.contains(".doors{justify-content:center}"), "{narrow}");
+    assert!(narrow.contains("main:has(>.day)>h1{text-align:center}"), "{narrow}");
+    assert!(narrow.contains(".sign .doors{justify-content:center}"), "{narrow}");
 }
 
 #[test]

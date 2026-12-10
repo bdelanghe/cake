@@ -53,10 +53,12 @@ html,body{overflow-x:clip}
 main{flex:1;min-height:0;display:flex;flex-direction:column;padding:0 var(--gap) var(--gap)}
 /* the words keep a halo of the page around them, so no sprinkle behind is drawn through a letter */
 main{text-shadow:0 0 var(--line) var(--page),0 0 calc(var(--line)*2) var(--page)}
-/* a screen of one thing (what needs you, a fridge, the bakers): it takes the room left, its
-   rotary sits at the foot of the window as on the shop's own, and no empty band hangs below */
+/* words on a box of their own colour stand on that box, not on the page, so no halo of the page */
+main :is(.card,pre,.doors){text-shadow:none}
+/* a screen of one thing (what needs you): it takes the room left, and a rotary that ends a
+   screen sits at the foot of the window as on the shop's own, so no empty band hangs below */
 main>.day{flex:1}
-main>.rotary{margin-top:auto}
+main>.rotary:last-child{margin-top:auto}
 .cake-art{flex:none;display:block;width:var(--cake);height:auto}
 /* the window: the cake of the day takes all the room the shelf and the rotary leave */
 .window{flex:1;min-height:0;display:grid;gap:var(--gap);grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto auto}
@@ -139,12 +141,13 @@ div.feature .day-short{text-decoration:none}
  .slice-art{width:min(calc(var(--cake)*1.5),70%,20svh)}
 }
 @media (max-width:899px){
- /* a narrow screen is one column down the middle: the sign, its doors and the heading are
-    centred over the centred cake, not left at the edge */
+ /* a narrow screen is one column down the middle: the sign and its doors are centred, and on a
+    screen of one thing so is its heading, over the centred cake; a page of words keeps its
+    heading at the left edge with them */
  .sign{padding:calc(var(--gap)/3) var(--gap);justify-content:center}.sign nav{margin-left:0;width:100%}
  .sign .wordmark{transform-origin:center}
- .doors{justify-content:center}
- main>h1{text-align:center}
+ .sign .doors{justify-content:center}
+ main:has(>.day)>h1{text-align:center}
  .told{flex-direction:column;text-align:center}
  .told .acts{justify-content:center}
 }
