@@ -40,6 +40,12 @@ pub struct Opts<'a> {
     /// the plan's trunk, when the caller has a plan: never pushed to either
     pub plan_trunk: Option<&'a str>,
     pub apply: bool,
+    /// the commit the caller checked and means to send (`cake stand --all`: the commit it stood):
+    /// refused, nothing sent, when the local wip is anything else
+    pub expect_source: Option<&'a str>,
+    /// the commit the caller read for origin's wip and means to lease on: refused when origin's
+    /// wip, as fetched and as origin says now, is anything else
+    pub expect_lease: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -225,6 +231,20 @@ pub fn run(o: &Opts) -> Result<Outcome> {
             "{remote} has no {wip} as this clone last fetched it: the first push of a wip is its owner's own (git push -u {remote} {wip}); nothing was sent"
         );
     };
+    if let Some(s) = o.expect_source
+        && s != local
+    {
+        bail!(
+            "the local {wip} is {local}, not {s}, the commit that was stood and checked: something moved it since; nothing was sent"
+        );
+    }
+    if let Some(l) = o.expect_lease
+        && l != lease
+    {
+        bail!(
+            "{remote}'s {wip} was {l} when this run read it and is {lease} now: {remote} moved, so the stand is not over what {remote} holds; nothing was sent"
+        );
+    }
     let now = on_remote(repo, remote, wip)?;
     if now.as_deref() != Some(lease.as_str()) {
         bail!(

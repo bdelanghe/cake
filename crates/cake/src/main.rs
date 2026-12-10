@@ -13,6 +13,7 @@ mod signed;
 mod signed_plan;
 mod ui;
 mod release;
+mod standing;
 mod watch;
 mod wip_push;
 
@@ -72,6 +73,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) one PR at a time from the bottom, each with one squash merge-async (expected head sha); a dry run unless --apply
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes (that is stand --push, below), never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
   stand --push --github-repo o/r [--repo R] [--wip W] [--remote origin] [--github gh] [--apply]   push the stood wip (W, default the checked-out branch; wip/* only): reads origin again (git ls-remote) and refuses, sending nothing, unless it still holds the commit the clone last fetched, that commit is kept on a backup/wip-* branch (stand --apply makes it), and the repository is not Empathic (--github-repo or a push URL naming empathic/; those need Bobby's signed order); then one push with --force-with-lease on that full commit id, never to a trunk (GitHub's default branch, read now), and origin read back. A remote with no such wip is refused (the first push is yours). A dry run unless --apply; deletes nothing
+  stand --all --targets T [--github gh] [--apply] [--json]   stand every wip of the targets file, each on its own: fetch origin in its clone; skip it, saying so, when origin's wip already has its stand (origin/<the plan's trunk>, else origin's default branch); else stand --flatten onto it (same proof, tree check and backups); a refusal, predicted conflict (no side ref written), failed tree check or uncommitted change leaves that wip exactly as it was; after a stand, cake sync --apply (with a cake.lock) and cake ice on its plan files, and a failed re-ice puts the plan files and the wip back; then stand --push's steps, leased on the commit just fetched; an Empathic repository is stood and re-iced in the clone and never pushed (the push waits for the owner's signed order). One line per wip; exit 1 when any wip was left untouched, its re-ice failed or its push was refused. A dry run unless --apply
   pr-slice --wip COMMIT --pr-base REF --head REF [--plan PATH] [--base REF]   is a pull request exactly one planned slice, with its intent recorded? the plan (PATH, default cake/live/pr.toml) and the records are read from the pinned wip commit, never from the pull request: an extra or missing hunk, a need of a later slice, no intent record or a wrong one fails; reads only
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
   bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author at the base's date (same wip + plan = same commits, and a slice the wip leaves alone keeps its commit); --apply points the local branches, nothing is pushed
@@ -2153,6 +2155,55 @@ fn main() -> Result<()> {
                 .iter()
                 .any(|a| a == "--onto")
                 .then(|| arg(&args, "--onto", ""));
+            if args.iter().any(|a| a == "--all") {
+                // every wip of a targets file, each on its own (standing.rs)
+                for f in [
+                    "--push", "--onto", "--wip", "--fetch", "--flatten", "--from", "--resolve",
+                    "--restack",
+                ] {
+                    if args.iter().any(|a| a == f) {
+                        bail!(
+                            "cake stand --all stands every wip of --targets by its own plan and remote; {f} is not taken with it; nothing was done"
+                        );
+                    }
+                }
+                valued(&args, "--targets")?;
+                let t = arg(&args, "--targets", "");
+                if t.is_empty() {
+                    bail!(
+                        "usage: cake stand --all --targets <toml> [--github gh] [--apply] [--json]"
+                    );
+                }
+                let targets = ui::load_targets(std::path::Path::new(&t))?;
+                let cake = std::env::current_exe()?.to_string_lossy().to_string();
+                let github = arg(&args, "--github", "gh");
+                let opts = standing::Opts {
+                    cake: &cake,
+                    github: &github,
+                    apply,
+                    now: ts,
+                };
+                let done: Vec<standing::Outcome> = targets
+                    .wips
+                    .iter()
+                    .map(|w| standing::stand_target(w, &opts))
+                    .collect();
+                if as_json {
+                    show(serde_json::to_value(&done)?);
+                } else {
+                    for o in &done {
+                        out(&format!("{}\n", o.line()));
+                    }
+                }
+                let n = done.iter().filter(|o| o.needs_attention()).count();
+                if n > 0 {
+                    bail!(
+                        "{n} of {} wip(s) need their owner (see above): left untouched, or stood and not finished",
+                        done.len()
+                    );
+                }
+                return Ok(());
+            }
             if args.iter().any(|a| a == "--push") {
                 // the step --apply leaves: push the stood wip, leased, never a trunk (wip_push.rs)
                 for f in ["--onto", "--fetch", "--flatten", "--from", "--resolve", "--restack"] {
@@ -2190,6 +2241,9 @@ fn main() -> Result<()> {
                     // a stand has no plan, so no plan trunk beyond GitHub's and the remote's
                     plan_trunk: None,
                     apply,
+                    // by hand: the local wip and origin's wip as this clone last fetched it
+                    expect_source: None,
+                    expect_lease: None,
                 })?;
                 if as_json {
                     show(serde_json::to_value(&done)?);
