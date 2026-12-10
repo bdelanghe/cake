@@ -822,6 +822,9 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
             if let Some(e) = &p.audit_error {
                 out.reason = format!("{}; {e}", out.reason);
             }
+            if let Some(w) = &p.readback_warning {
+                out.reason = format!("{}; {w}", out.reason);
+            }
             Ok(())
         }
         Err(e) => {
