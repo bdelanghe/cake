@@ -84,7 +84,7 @@ The other signed words above (`--approval` with `--accept-failed` or approver cl
 5. pushes the slice branches with a lease;
 6. serves with `--update`.
 
-With `--land`, it then lands the ready run. `empathic/*` is never served. A scheduler (launchd) starts it; it does not poll.
+With `--land`, it then lands the ready run. `empathic/*` is never served. A scheduler (launchd) starts it; it does not poll. Every cake it starts to serve (sync, ice, bake, serve, land) gets `T`, as an absolute path, in `$CAKE_TARGETS`, so each reads the same targets file as the watch that started it.
 
 ### Standing in each pass (`stand = true`)
 

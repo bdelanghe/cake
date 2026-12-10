@@ -26,6 +26,11 @@
 //! it can. An entry with `serve = false`, and any Empathic entry, is stand-only: no slice branch
 //! is pushed, no PR opened or edited, nothing landed; an Empathic wip is stood in its clone and
 //! never pushed (it waits for the owner's signed order).
+//!
+//! Every cake the serving steps start (1 to 6, and land) gets the targets file it was given as
+//! `$CAKE_TARGETS` (absolute), so a child reads the same declarations as the watch that started
+//! it, whatever the caller's shell set. The stand's own re-ice (`standing.rs`) keeps the watch's
+//! environment.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -90,9 +95,14 @@ pub struct Outcome {
 }
 
 fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
+    run_env(dir, prog, args, &[])
+}
+
+fn run_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
     let o = Command::new(prog)
         .current_dir(dir)
         .args(args)
+        .envs(env.iter().copied())
         .output()
         .with_context(|| format!("run {prog}"))?;
     if !o.status.success() {
@@ -136,8 +146,15 @@ fn served_file(state: &Path, w: &Wip) -> PathBuf {
     state.join(format!("{name}.served"))
 }
 
-/// One pass over every wip.
-pub fn watch_once(cake: &str, t: &Targets, state: &Path, land: bool) -> Result<Vec<Outcome>> {
+/// One pass over every wip of `t`, read from the file `targets` (absolute: each cake started
+/// here gets it as `$CAKE_TARGETS`).
+pub fn watch_once(
+    cake: &str,
+    t: &Targets,
+    targets: &Path,
+    state: &Path,
+    land: bool,
+) -> Result<Vec<Outcome>> {
     std::fs::create_dir_all(state)?;
     let mut out = vec![];
     for w in &t.wips {
@@ -168,7 +185,7 @@ pub fn watch_once(cake: &str, t: &Targets, state: &Path, land: bool) -> Result<V
                 "",
                 "serve = false and stand is off: nothing to do",
             ),
-            _ => match one(cake, w, state, land) {
+            _ => match one(cake, w, targets, state, land) {
                 Ok(o) => o,
                 Err(e) => not_served("failed", "", &format!("{e:#}")),
             },
@@ -212,7 +229,7 @@ fn stand(cake: &str, w: &Wip, state: &Path) -> crate::standing::Outcome {
     o
 }
 
-fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
+fn one(cake: &str, w: &Wip, targets: &Path, state: &Path, land: bool) -> Result<Outcome> {
     // GitHub names a repository without regard to case: `Empathic/x` is empathic's too
     if crate::standing::is_empathic(w)? {
         bail!(
@@ -266,9 +283,10 @@ fn one(cake: &str, w: &Wip, state: &Path, land: bool) -> Result<Outcome> {
             .chain(common.iter().cloned())
             .collect()
     };
+    // each cake started here reads the declarations this watch read
     let call = |v: Vec<String>| -> Result<String> {
         let a: Vec<&str> = v.iter().map(String::as_str).collect();
-        run(c, cake, &a)
+        run_env(c, cake, &a, &[("CAKE_TARGETS", targets)])
     };
     // the lease for step 5: what the slice branches are before anything is baked
     let leases = slice_heads(c)?;
