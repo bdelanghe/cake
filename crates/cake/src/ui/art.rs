@@ -196,17 +196,6 @@ fn oddities(all: &[Tier]) -> String {
     s
 }
 
-const LOUD_A: [&str; 8] = ["THE COSMIC", "THE FERAL", "THE MOLTEN", "THE ILLEGAL", "THE HAUNTED", "THE UNHINGED", "THE SCREAMING", "THE GLORIOUS"];
-const LOUD_B: [&str; 8] = ["VELVET", "NEON", "THUNDER", "WOBBLY", "CRIMSON", "TURBO", "MIDNIGHT", "GLITTER"];
-const LOUD_C: [&str; 8] = ["WOBBLER", "AVALANCHE", "MONOLITH", "CALAMITY", "DELIGHT", "TOWER", "RIOT", "GATEAU"];
-
-/// A loud name for the cake of `name`: always the same one for the same cake, in capitals, with
-/// an exclamation mark. Only the cake of the day wears it.
-pub fn loud_name(name: &str) -> String {
-    let h = hash(name);
-    let pick = |shift: u32, list: &[&'static str; 8]| list[((h >> shift) % 8) as usize];
-    format!("{} {} {}!", pick(3, &LOUD_A), pick(19, &LOUD_B), pick(37, &LOUD_C))
-}
 
 const CX: f64 = 60.0;
 
