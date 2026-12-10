@@ -1423,9 +1423,19 @@ fn a_plan_order_lists_every_stack_request_on_its_own_line() {
 fn served_from_a_box(w: &World, on_box: &str, url: Option<&str>) -> std::path::PathBuf {
     let root = w.state.parent().unwrap();
     let serving = root.join("serving");
+    // `-b main`: the bare origin's HEAD names git's default branch, which is `master` where
+    // init.defaultBranch is unset (CI's runner); without it the clone has no local `main`, and
+    // the plan's base check refuses the plan before anything is fetched from the box
     git(
         root,
-        &["clone", "-q", w.origin.to_str().unwrap(), serving.to_str().unwrap()],
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            w.origin.to_str().unwrap(),
+            serving.to_str().unwrap(),
+        ],
     );
     git(&serving, &["config", "user.email", "t@t"]);
     git(&serving, &["config", "user.name", "t"]);
