@@ -1270,7 +1270,8 @@ fn main() -> Result<()> {
             };
             let owner = arg(&args, "--owner", "empathic");
             let branch = arg(&args, "--branch", &format!("wip/{user}"));
-            let rows = cake_gh::shop::shop(get, &owner, &branch, &user)?;
+            // `no_wip`: the repos without the branch where the user has open PRs (work that is not a wip)
+            let (rows, no_wip) = cake_gh::shop::shop_all(get, &owner, &branch, &user)?;
             let policy = cake_gh::bakehouse::Policy {
                 no_forks: args.iter().any(|a| a == "--no-forks"),
                 no_mirrors: args.iter().any(|a| a == "--no-mirrors"),
@@ -1287,6 +1288,7 @@ fn main() -> Result<()> {
             let at = format!("{}T{:02}:{:02}:{:02}Z", cake_gh::shop::iso_day(ts), ts % 86400 / 3600, ts % 3600 / 60, ts % 60);
             let mut snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "observed_at": at, "repos": rows});
             snapshot["bakehouse"] = json!(bakehouse);
+            snapshot["no_wip"] = json!(no_wip);
             let html_path = arg(&args, "--html", "");
             if !html_path.is_empty() {
                 let page = cake_gh::shop::html(&owner, &branch, &rows, &cake_gh::shop::iso_day(ts));
