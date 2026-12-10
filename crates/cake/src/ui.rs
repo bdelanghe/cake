@@ -724,8 +724,14 @@ impl Ui {
             return Ok(None);
         };
         Ok(match parts.as_slice() {
-            [""] => self.window(query, page_no),
-            ["attention"] => self.attention(page_no),
+            [""] => {
+                self.ask_fresh();
+                self.window(query, page_no)
+            }
+            ["attention"] => {
+                let asked = self.ask_fresh();
+                self.attention(page_no, asked)
+            }
             ["how"] => self.how(page_no),
             ["bakers"] => self.bakers_page(page_no),
             ["c", owner, name] => self.repo_page(owner, name),
@@ -744,6 +750,19 @@ impl Ui {
             ["t", n, "pins"] => self.pins_page(self.idx(n)?, page_no)?,
             _ => None,
         })
+    }
+
+    /// A page that reads the shop snapshots asks for fresh ones when they are older than a minute
+    /// (shop_refresh.rs): it leaves a marker for the host loop, and reads nothing from GitHub
+    /// itself. `true` when a fresh reading of any baker has been asked for.
+    fn ask_fresh(&self) -> bool {
+        let Some(dir) = &self.shop_dir else { return false };
+        let now = std::time::SystemTime::now();
+        let mut asked = false;
+        for o in self.shop_owners() {
+            asked |= crate::shop_refresh::ask_if_old(dir, &o, now);
+        }
+        asked
     }
 
     fn idx(&self, n: &str) -> Result<usize> {
@@ -1180,7 +1199,7 @@ impl Ui {
     /// `/attention` and `/attention?page=<n>`: one thing that needs him per screen, with every
     /// word of it to see (the first screen's cake of the day shows only a name and a few words,
     /// and links here), its one action, and a rotary to the rest. `None` (a 404) past the end.
-    fn attention(&self, page_no: usize) -> Option<String> {
+    fn attention(&self, page_no: usize, asked: bool) -> Option<String> {
         let needs = self.needs();
         if page_no > 1 && page_no > needs.len() {
             return None;
@@ -1196,6 +1215,12 @@ impl Ui {
                 esc(&n.name),
                 rotary("/attention", page_no, page_no < needs.len(), "that needs you")
             ),
+        };
+        // what GitHub showed may be behind it already: say so in words, and never reload the page
+        let b = if asked && !needs.is_empty() {
+            b + "<p class=\"muted small read\">What GitHub showed here is more than a minute old. A fresh reading has been asked for; open this page again in a minute to see it.</p>"
+        } else {
+            b
         };
         let dress = Dress { quiet: false, party: !needs.is_empty() };
         Some(self.dressed("cake shop: what needs you", "What needs you", Door::Nowhere, &b, dress))
