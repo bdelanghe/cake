@@ -442,6 +442,8 @@ async fn the_dir_the_socket_the_log_and_the_key_are_this_users_alone() {
     assert_eq!(mode(&hub.dir), 0o700);
     assert_eq!(mode(&hub.socket), 0o600);
     assert_eq!(mode(&hub.key), 0o600);
+    assert_eq!(mode(&hub.dir.join("hub.key.lock")), 0o600);
+    assert!(!hub.dir.join("hub.key.new").exists(), "renamed into place");
     // the log is opened at bind, before any call
     assert_eq!(mode(&hub.log), 0o600);
     assert_eq!(std::fs::metadata(&hub.dir).unwrap().uid(), std::fs::metadata(&hub.socket).unwrap().uid());
@@ -711,8 +713,18 @@ async fn the_hub_refuses_a_listener_off_this_machine_and_a_live_socket() {
     let socket = dir.join("github.sock");
     let first = Hub::bind(opts(Some(socket.clone()), "127.0.0.1:0")).await.unwrap();
     let key = std::fs::read_to_string(dir.join("hub.key")).unwrap();
-    let e = Hub::bind(opts(Some(socket.clone()), "127.0.0.1:0")).await.err().unwrap();
+    // the same socket, without a TCP listener (so no key file): the socket is live
+    let e = Hub::bind(Options { listen: None, ..opts(Some(socket.clone()), "127.0.0.1:0") })
+        .await
+        .err()
+        .unwrap();
     assert!(format!("{e}").contains("already served"), "{e}");
+    // another socket in the same directory would write the same key file: refused while the
+    // first runs, before it binds anything
+    let other = dir.join("other.sock");
+    let e = Hub::bind(opts(Some(other.clone()), "127.0.0.1:0")).await.err().unwrap();
+    assert!(format!("{e}").contains("key file of another hub"), "{e}");
+    assert!(!other.exists(), "nothing bound");
     assert_eq!(
         std::fs::read_to_string(dir.join("hub.key")).unwrap(),
         key,
