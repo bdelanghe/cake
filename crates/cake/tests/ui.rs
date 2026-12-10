@@ -819,6 +819,21 @@ fn how_cake_works_has_its_own_screen_and_no_page_has_commerce_words() {
     }
 }
 
+/// A cake is a wip: slices stacked on main, drawn as a tower of tiers. No page calls it a monolith,
+/// which says one solid block (Bobby, 2026-12-10: "because its a wip it should be a tower not a
+/// monolits"). The made-up nicknames that had the word are gone (#206); this keeps it from coming back.
+#[test]
+fn a_wip_is_never_called_a_monolith() {
+    // the full shop: a cake of the day that needs him, a shelf of two screens, three things on /attention
+    let s = start_full();
+    let how: Vec<String> = (1..=6).map(|n| format!("/how?page={n}")).collect();
+    let window = ["/", "/?baker=o&page=2", "/attention", "/attention?page=2", "/attention?page=3"];
+    for p in window.iter().copied().chain(how.iter().map(String::as_str)) {
+        let lower = get(&s, p).to_ascii_lowercase();
+        assert!(!lower.contains("monolith"), "{p} calls a wip a monolith");
+    }
+}
+
 #[test]
 fn the_shop_window_reads_its_github_snapshot_file_never_the_network() {
     let snapshot = serde_json::json!({
