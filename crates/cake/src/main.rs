@@ -2,6 +2,7 @@ mod accept;
 mod account;
 mod approvers;
 mod bakehouses;
+mod budget;
 mod heads;
 mod hook;
 mod land_prs;
@@ -53,6 +54,7 @@ macro_rules! print {
 
 const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/slice/cut.toml (or pr.toml, its first name)] [--out DIR] [--json]
   hook pre-tool-use [--log FILE]   log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input
+  budget [--for background|key-run] [--github gh] [--json]   read-only and free (GET /rate_limit counts against no limit): what is left of GitHub's hourly REST and GraphQL limits and when each resets, one line per pool, result first. The last 1500 of each pool are kept for runs under the owner's key (a landing, a signed serve): for a background caller (the default) a pool at or under that says `wait:` and the exit is 1; for key-run a pool says `wait:` only when it is empty. Before reading GitHub in a script: cake budget || stop
   where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]], else in its owner's [[bakehouse]]; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
@@ -1110,6 +1112,38 @@ fn main() -> Result<()> {
             };
             if let Some(log) = log {
                 let _ = hook::append(&log, &hook::lines(&event, ts));
+            }
+        }
+        Some("budget") => {
+            // read-only (budget.rs): what is left of GitHub's hourly limits, and whether this
+            // caller may spend it. `GET /rate_limit` itself costs nothing.
+            let who = match arg(&args, "--for", "background").as_str() {
+                "background" => budget::Caller::Background,
+                "key-run" => budget::Caller::KeyRun,
+                other => bail!("--for takes `background` or `key-run`, not {other:?}"),
+            };
+            let pools = budget::read(&arg(&args, "--github", "gh"))?;
+            let go = pools.iter().all(|p| budget::verdict(p, who) == budget::Verdict::Go);
+            if as_json {
+                show(json!({
+                    "for": if who == budget::Caller::KeyRun { "key-run" } else { "background" },
+                    "go": go,
+                    "pools": pools.iter().map(|p| json!({
+                        "name": p.name,
+                        "limit": p.limit,
+                        "remaining": p.remaining,
+                        "reset": p.reset,
+                        "reserve": budget::reserve_of(p),
+                        "go": budget::verdict(p, who) == budget::Verdict::Go,
+                    })).collect::<Vec<_>>(),
+                }));
+            } else {
+                for p in &pools {
+                    println!("{}", budget::line(p, who, ts));
+                }
+            }
+            if !go {
+                std::process::exit(1);
             }
         }
         Some("where") => {
