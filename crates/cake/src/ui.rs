@@ -1150,7 +1150,9 @@ impl Ui {
         if shelf.cakes.is_empty() {
             b += &format!("<p>No repository of {who} has your wip branch yet.</p>");
         } else if !cakes.is_empty() {
-            b += "<ul class=\"shelf\" role=\"list\">";
+            // a heading of its own, for a screen reader: without one the shelf's cakes are heard
+            // as part of the cake of the day, the only heading before them
+            b += "<h2 class=\"vh\">On the shelf</h2><ul class=\"shelf\" role=\"list\">";
             for c in cakes.iter().skip(start).take(WINDOW) {
                 b += &format!(
                     "<li><a class=\"cake\" href=\"{}\">{}<span class=\"cake-name\">{}</span><span class=\"vh\">: {}</span><span class=\"vh\"> {}</span></a></li>",
