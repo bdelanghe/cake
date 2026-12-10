@@ -8,6 +8,27 @@
   font-size: 0.85rem;
   margin-top: 10px;
 }
+.cake-parts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.cake-parts li {
+  width: 120px;
+  text-align: center;
+}
+.cake-parts .cake-art {
+  width: 100%;
+}
+.cake-doc dt {
+  font-weight: 700;
+}
+.cake-doc dd {
+  overflow-wrap: anywhere;
+}
 .cake-doc-swatch {
   display: inline-block;
   width: 1em;
@@ -36,6 +57,9 @@
   border-radius: var(--r);
   margin: 0 12px 12px 0;
   text-align: center;
+  /* a figure paints its own ground, so ui.css's page-coloured halo on main's text would blur
+     the caption on the other theme's ground (axe: the dark figure's caption in the light theme) */
+  text-shadow: none;
 }
 .cake-doc figcaption {
   margin-top: 8px;

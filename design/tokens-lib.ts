@@ -32,6 +32,8 @@ export interface Tokens {
     dark: Record<string, ColorToken>;
     layer: Record<string, ColorToken>;
     mascot: Record<string, ColorToken>;
+    cake: Record<string, ColorToken>;
+    shop: Record<string, ColorToken>;
   };
   dimension: Record<string, DimensionToken>;
   duration: Record<string, DurationToken>;
@@ -47,8 +49,8 @@ export function cubicBezierValue(v: [number, number, number, number]): string {
 }
 
 /** Every token whose CSS value is the same in both themes, in tokens.css order after the
- * light colours: the layer and mascot colours, then the scalar groups. One list, so render()
- * and flatten() cannot disagree about which groups exist. */
+ * light colours: the layer, mascot, cake and shop colours, then the scalar groups. One list, so
+ * render() and flatten() cannot disagree about which groups exist. */
 function fixedTokens(t: Tokens): { name: string; value: string; description: string; type: string }[] {
   const out: { name: string; value: string; description: string; type: string }[] = [];
   const add = (group: Record<string, { $value: unknown; $description?: string }>, type: string, value: (v: any) => string) => {
@@ -56,6 +58,8 @@ function fixedTokens(t: Tokens): { name: string; value: string; description: str
   };
   add(t.color.layer, "color", String);
   add(t.color.mascot, "color", String);
+  add(t.color.cake, "color", String);
+  add(t.color.shop, "color", String);
   add(t.dimension, "dimension", String);
   add(t.duration, "duration", String);
   add(t.cubicBezier, "cubicBezier", cubicBezierValue);
@@ -186,7 +190,7 @@ export function chipBackgrounds(t: Tokens): string[] {
 
 /** A token's hex in one theme: the dark override when there is one, else its one value. */
 export function colorIn(t: Tokens, theme: "light" | "dark", name: string): string {
-  const pick = t.color[theme]?.[name] ?? t.color.light[name] ?? t.color.layer?.[name];
+  const pick = t.color[theme]?.[name] ?? t.color.light[name] ?? t.color.layer?.[name] ?? t.color.cake?.[name] ?? t.color.shop?.[name];
   if (!pick) throw new Error(`no colour token ${name}`);
   return pick.$value;
 }
