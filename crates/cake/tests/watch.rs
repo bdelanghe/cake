@@ -216,14 +216,79 @@ fn main_moving_between_two_passes_is_stood_pushed_and_served_by_the_next_pass() 
     assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), new);
 }
 
+/// Another standing run holds the clone, pass after pass, after a stand that conflicted. Each
+/// skipped pass says so in its detail (not "did not finish") and keeps the conflict's record, so
+/// the page still shows the real failure; only the skip count moves. The third skip in a row is
+/// no blip: it is recorded as a stand that did not finish.
+#[test]
+fn skipped_stands_keep_the_last_real_record_until_the_third_in_a_row() {
+    let w = world();
+    let t = standing(&w, "o/r", "stand = true\n");
+    assert_eq!(watch(&w, &t)[0]["state"], "served");
+    move_main(&w, "a.txt", "a\nM\n");
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "left-untouched", "{v}");
+    let conflict = record(&w);
+    assert!(conflict["reason"].as_str().unwrap().contains("conflict"), "{conflict}");
+    let lock = w.work.join(".git/cake-stand.lock");
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+        .unwrap();
+    holder.lock().unwrap();
+    for n in 1..=2u64 {
+        let v = watch(&w, &t);
+        assert_eq!(v[0]["stand"]["transient"], "lock", "{v}");
+        assert!(
+            v[0]["detail"].as_str().unwrap().starts_with("the stand was skipped this pass"),
+            "{v}"
+        );
+        let r = record(&w);
+        assert_eq!(r["reason"], conflict["reason"], "the real failure stays: {r}");
+        assert_eq!(r["at"], conflict["at"], "{r}");
+        assert!(r.get("transient").is_none(), "{r}");
+        assert_eq!(r["skips"], n, "{r}");
+        assert!(r["last_skip"].as_str().unwrap().contains("another standing run"), "{r}");
+    }
+    let v = watch(&w, &t);
+    assert!(v[0]["stand"].get("transient").is_none(), "{v}");
+    assert!(v[0]["detail"].as_str().unwrap().starts_with("the stand did not finish"), "{v}");
+    let r = record(&w);
+    assert_eq!(r["state"], "left-untouched", "{r}");
+    assert!(r.get("transient").is_none(), "{r}");
+    assert_eq!(r["skips"], 3, "{r}");
+    assert!(r["reason"].as_str().unwrap().contains("skipped 3 passes in a row"), "{r}");
+}
+
+/// Origin no longer has the wip: a real failure, not a skip. The record carries no `transient`
+/// (so the page raises the item) and the pass says the stand did not finish.
+#[test]
+fn origin_without_the_wip_is_recorded_as_a_real_failure() {
+    let w = world();
+    let t = standing(&w, "o/r", "stand = true\n");
+    assert_eq!(watch(&w, &t)[0]["state"], "served");
+    git(&w.origin, &["update-ref", "-d", "refs/heads/wip/x"]);
+    let v = watch(&w, &t);
+    assert!(v[0]["stand"].get("transient").is_none(), "{v}");
+    assert!(v[0]["detail"].as_str().unwrap().starts_with("the stand did not finish"), "{v}");
+    let r = record(&w);
+    assert_eq!(r["state"], "left-untouched", "{r}");
+    assert!(r.get("transient").is_none(), "{r}");
+    assert!(r["reason"].as_str().unwrap().contains("origin has no wip/x"), "{r}");
+}
+
 /// Another standing run holds the clone: the pass skips the stand, says so in its detail as
-/// skipped and tried again next pass (not "did not finish"), and the record carries
-/// `transient: "lock"`, so the page raises no item of its own for it.
+/// skipped and tried again next pass (not "did not finish"), and with no earlier record the
+/// record written carries `transient: "lock"`, so the page raises no item of its own for it.
 #[test]
 fn a_stand_skipped_for_a_held_lock_is_named_as_skipped_in_the_pass() {
     let w = world();
     let t = standing(&w, "o/r", "stand = true\n");
     assert_eq!(watch(&w, &t)[0]["state"], "served");
+    std::fs::remove_file(w.root.join("cake-x/stand.json")).unwrap();
     move_main(&w, "d.txt", "d\n");
     let lock = w.work.join(".git/cake-stand.lock");
     let holder = std::fs::OpenOptions::new()

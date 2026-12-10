@@ -572,10 +572,6 @@ mod tests {
         format!("http://127.0.0.1:{port}")
     }
 
-    /// A real push under `unattended_wip_push`, end to end, to a local origin taken as the
-    /// declared repository through the test-only `TEST_GITHUB_URL`: the attempt line is on disk
-    /// before git sends (a pre-push hook copies the audit file at that moment), the result line is
-    /// after it, origin holds the new commit, and the outcome says `unsigned`.
     /// A local origin with `wip/x` pushed, a clone whose `wip/x` is one commit past it (the stand),
     /// and origin's commit kept on a backup branch: (temp root, origin, clone, lease, local).
     fn stood_wip() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf, String, String) {
@@ -602,6 +598,10 @@ mod tests {
         (t, origin, work, lease, local)
     }
 
+    /// A real push under `unattended_wip_push`, end to end, to a local origin taken as the
+    /// declared repository through the test-only `TEST_GITHUB_URL`: the attempt line is on disk
+    /// before git sends (a pre-push hook copies the audit file at that moment), the result line is
+    /// after it, origin holds the new commit, and the outcome says `unsigned`.
     #[test]
     fn an_unattended_push_is_written_down_before_and_after_and_marked_unsigned() {
         let (t, origin, work, lease, local) = stood_wip();

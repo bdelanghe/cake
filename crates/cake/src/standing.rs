@@ -77,6 +77,16 @@ pub fn record_path(w: &Wip) -> std::path::PathBuf {
 /// Write `o` as the target's one stand record, whole or not at all (a reader sees the old record or
 /// the new), creating its directory. The temporary file is this process's own.
 pub fn record(w: &Wip, o: &Outcome) -> Result<()> {
+    write_record(w, &serde_json::to_value(o)?)
+}
+
+/// The record as it is on disk, if it is there and parses.
+pub fn read_record(w: &Wip) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(record_path(w)).ok()?).ok()
+}
+
+/// [`record`] for a record already in JSON (a kept record with its skip count updated).
+pub fn write_record(w: &Wip, v: &serde_json::Value) -> Result<()> {
     let at = record_path(w);
     let dir = at
         .parent()
@@ -85,7 +95,7 @@ pub fn record(w: &Wip, o: &Outcome) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let name = at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string(o)?)?;
+    std::fs::write(&tmp, v.to_string())?;
     std::fs::rename(&tmp, &at).with_context(|| format!("write {}", at.display()))?;
     Ok(())
 }
@@ -148,7 +158,20 @@ pub struct Outcome {
     /// from origin failed). The page then keeps the snapshot's own rule for the "behind" item.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transient: Option<String>,
+    /// `cake watch` only: how many passes in a row the stand was skipped, this one included (0,
+    /// and absent, when it was not). At [`SKIPS_BEFORE_ATTENTION`] the skip is no longer transient.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub skips: u64,
 }
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// How many passes in a row `cake watch` may skip a stand (the clone's lock held, origin not
+/// reached) before the skip needs the owner like any other stand that did not finish: a lock
+/// that is never let go, or a credential or repository that is gone, is not a blip.
+pub const SKIPS_BEFORE_ATTENTION: u64 = 3;
 
 /// [`Outcome::transient`]: another standing run holds the clone.
 pub const TRANSIENT_LOCK: &str = "lock";
@@ -156,9 +179,11 @@ pub const TRANSIENT_LOCK: &str = "lock";
 pub const TRANSIENT_FETCH: &str = "fetch";
 
 impl Outcome {
-    /// Whether this target needs its owner: it was left untouched, or stood but not finished.
+    /// Whether this target needs its owner: it was left untouched, or stood but not finished. A
+    /// stand only skipped this time ([`Outcome::transient`]) does not.
     pub fn needs_attention(&self) -> bool {
-        [UNTOUCHED, REICE_FAILED, PUSH_REFUSED, STAND_FAILED].contains(&self.state.as_str())
+        self.transient.is_none()
+            && [UNTOUCHED, REICE_FAILED, PUSH_REFUSED, STAND_FAILED].contains(&self.state.as_str())
     }
 
     /// One plain line.
@@ -502,6 +527,7 @@ pub fn stand_target(w: &Wip, o: &Opts) -> Outcome {
         at: o.now,
         unsigned: false,
         transient: None,
+        skips: 0,
     };
     let done = match Lock::take(&w.clone) {
         Ok(Taken::Mine(_lock)) => attempt(w, o, &mut out),
@@ -546,6 +572,24 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
     let plan = w.dir.join("plan.toml");
     let trunk = stand_branch(c, &plan)?;
     out.stand = format!("origin/{trunk}");
+    // 0. origin is asked which of the two it has. Not reaching it at all (the network, or a
+    // credential or repository that is gone: the watch counts the passes) is a skip; a branch it
+    // does not have is a real failure, said as such
+    let (wip_ref, trunk_ref) = (format!("refs/heads/{wip}"), format!("refs/heads/{trunk}"));
+    let heads = match git(c, &["ls-remote", "--", "origin", &wip_ref, &trunk_ref]) {
+        Ok(h) => h,
+        Err(e) => {
+            out.transient = Some(TRANSIENT_FETCH.into());
+            return Err(e.context("origin could not be read (git ls-remote), so the wip and the stand are unknown this time"));
+        }
+    };
+    let has = |r: &str| heads.lines().any(|l| l.split('\t').nth(1) == Some(r));
+    if !has(&trunk_ref) {
+        bail!("origin has no {trunk}, the stand");
+    }
+    if !has(&wip_ref) {
+        bail!("origin has no {wip}: the first push of a wip is its owner's own (or it was deleted on origin)");
+    }
     // 1. one fetch, of the stand and origin's wip only, by explicit refspecs: origin's wip is the
     // lease of the push below
     let fetched = git(
@@ -563,7 +607,7 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
     if fetched.is_err() {
         out.transient = Some(TRANSIENT_FETCH.into());
     }
-    fetched.context("git fetch of the stand and the wip from origin failed (origin must have both; the first push of a wip is its owner's own), so they would be stale")?;
+    fetched.context("git fetch of the stand and the wip from origin failed just after origin said it has both, so they would be stale")?;
     let Some(stand_tip) = commit_of(c, &format!("refs/remotes/origin/{trunk}")) else {
         bail!("origin has no {trunk}, the stand");
     };
@@ -669,6 +713,19 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
                             bail!("{e:#}; the wip moved to {now}, and {not}");
                         }
                     }
+                }
+                // the stand's commit is there, with another hand's work on top: the stand moved
+                // the wip and is not undone (that would drop their commit)
+                Some(now)
+                    if made
+                        .as_deref()
+                        .is_some_and(|m| git(c, &["merge-base", "--is-ancestor", m, &now]).is_ok()) =>
+                {
+                    out.state = STAND_FAILED.into();
+                    bail!(
+                        "{e:#}; the stand moved {wip} to {}, and another hand committed on top of it ({now}): the stand was NOT undone, since that would drop their commit; {wip} is left as it is, and the old tip is on the backups",
+                        made.as_deref().unwrap_or_default()
+                    );
                 }
                 now => bail!(
                     "{e:#}; {wip} moved while it was being stood: it is {} now, neither {} (its tip before the stand) nor {} (the commit the stand was making), so another hand moved it and it is left as it is; any backups stay",

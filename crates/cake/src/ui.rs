@@ -920,7 +920,7 @@ impl Ui {
         let w = self.targets.wips.iter().find(|w| {
             w.repo == repo && (w.stand || w.stand_record.is_some()) && branch.is_none_or(|b| w.branch == b)
         })?;
-        let rec: Value = serde_json::from_str(&std::fs::read_to_string(crate::standing::record_path(w)).ok()?).ok()?;
+        let rec = crate::standing::read_record(w)?;
         rec["at"].as_u64().filter(|&t| t > 0)?;
         Some(rec)
     }

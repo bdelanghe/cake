@@ -577,14 +577,18 @@ fn a_wip_that_stands_itself_needs_him_only_when_its_stand_did_not_finish() {
     let s = standing_page(3, T, "wip/x", on, at, rec("reice-failed", 3, "re-ice failed: x; the stand was NOT undone: y", NEW));
     let a = get(&s, "/attention");
     assert!(a.contains("could not finish: re-ice failed") && !a.contains("as it was"), "{a}");
-    // a stand that stopped before it counted says 0 behind: the sentence takes the snapshot's count
-    let s = standing_page(3, T, "wip/x", on, at, rec("left-untouched", 0, "origin has no main", NEW));
+    // a stand whose fetch kept failing (skipped passes in a row, no longer transient) counts 0
+    // behind: the sentence takes the snapshot's count
+    let s = standing_page(3, T, "wip/x", on, at, rec("left-untouched", 0, "fetch failed; the stand was skipped 3 passes in a row", NEW));
     let a = get(&s, "/attention");
     assert!(a.contains("The wip of o/r is 3 commits behind main. cake tried"), "{a}");
-    // a stuck stand newer than a snapshot that says 0 behind is still the item, without a count
-    let s = standing_page(0, T, "wip/x", on, at, rec("left-untouched", 0, "origin has no main", NEW));
-    let a = get(&s, "/attention");
-    assert!(a.contains("The wip of o/r is behind main. cake tried"), "{a}");
+    // a stuck stand newer than a snapshot that says 0 behind is still the item, without a count:
+    // the fetch that kept failing, and origin without the wip
+    for why in ["fetch failed; the stand was skipped 3 passes in a row", "origin has no wip/x, never pushed or deleted there"] {
+        let s = standing_page(0, T, "wip/x", on, at, rec("left-untouched", 0, why, NEW));
+        let a = get(&s, "/attention");
+        assert!(a.contains("The wip of o/r is behind main. cake tried") && a.contains(why), "{why}: {a}");
+    }
 }
 
 /// A stand skipped only because another run held the clone, or because the fetch failed, says

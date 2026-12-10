@@ -2198,7 +2198,15 @@ fn main() -> Result<()> {
                         out(&format!("{}\n", o.line()));
                     }
                 }
-                let n = done.iter().filter(|o| o.needs_attention()).count();
+                // a clone another run holds is that run's: not a failure here. Origin not
+                // reached is one: this run keeps no count of passes to tell a blip from a loss
+                let n = done
+                    .iter()
+                    .filter(|o| {
+                        o.needs_attention()
+                            || o.transient.as_deref() == Some(standing::TRANSIENT_FETCH)
+                    })
+                    .count();
                 if n > 0 {
                     bail!(
                         "{n} of {} wip(s) need their owner (see above): left untouched, or stood and not finished",

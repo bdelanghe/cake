@@ -362,7 +362,7 @@ fn a_clone_another_run_holds_is_left_to_it() {
     holder.lock().unwrap();
     let (origin, work) = (x.origin_refs(), x.work_state());
     let (ok, v) = w.json(&["--apply"]);
-    assert!(!ok, "{v}");
+    assert!(ok, "a clone another run holds is that run's, not a failure: {v}");
     assert_eq!(v[0]["state"], "left-untouched", "{v}");
     assert_eq!(v[0]["transient"], "lock", "{v}");
     assert!(v[0]["reason"].as_str().unwrap().contains("another standing run"), "{v}");
@@ -380,6 +380,71 @@ fn a_clone_another_run_holds_is_left_to_it() {
     assert_eq!(v[0]["state"], "stood-and-pushed", "{v}");
     assert!(v[0].get("transient").is_none(), "{v}");
     assert_eq!(std::fs::read_to_string(&lock).unwrap(), "", "released after the run, the file kept");
+}
+
+/// Origin has no wip (never pushed, or deleted there): a real failure, not a skip. No
+/// `transient`, the exit is nonzero, and nothing moves.
+#[test]
+fn origin_without_the_wip_is_a_real_failure_not_a_skip() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    git(&x.origin, &["update-ref", "-d", "refs/heads/wip/bob"]);
+    let work = x.work_state();
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(!ok, "{v}");
+    assert_eq!(v[0]["state"], "left-untouched", "{v}");
+    assert!(v[0].get("transient").is_none(), "{v}");
+    assert!(v[0]["reason"].as_str().unwrap().contains("origin has no wip/bob"), "{v}");
+    assert_eq!(x.work_state(), work);
+}
+
+/// Origin cannot be read at all: a skip (`transient: "fetch"`), which `cake stand --all`, keeping
+/// no count of passes, still exits nonzero for.
+#[test]
+fn origin_that_cannot_be_read_is_a_skip_that_still_fails_stand_all() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    git(&x.work, &["remote", "set-url", "origin", "/nonexistent/origin.git"]);
+    let work = x.work_state();
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(!ok, "{v}");
+    assert_eq!(v[0]["transient"], "fetch", "{v}");
+    assert_eq!(x.work_state(), work);
+}
+
+/// The stand moved the wip, and another hand committed on top of the stand's commit before the
+/// stand checked it: `stand-failed`, NOT undone (that would drop their commit), and the reason
+/// says so. The wip is not checked out anywhere here, so nothing resets it back.
+#[test]
+fn a_commit_on_top_of_the_stand_is_kept_and_the_stand_reported_failed() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    git(&x.work, &["checkout", "-q", "--detach"]);
+    let origin = x.origin_refs();
+    let marker = w.t.path().join("on-top");
+    let hook = x.work.join(".git/hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\n[ -e '{m}' ] && exit 0\nwhile read old new ref; do\n  if [ \"$ref\" = refs/heads/wip/bob ]; then\n    : > '{m}'\n    c=$(git commit-tree \"$new^{{tree}}\" -p \"$new\" -m 'theirs, on top')\n    git update-ref refs/heads/wip/bob \"$c\" \"$new\"\n    echo \"$c\" > '{m}'\n  fi\ndone\n",
+            m = marker.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(!ok, "{v}");
+    let theirs = std::fs::read_to_string(&marker).unwrap().trim().to_string();
+    assert!(!theirs.is_empty(), "the hook ran");
+    assert_eq!(v[0]["state"], "stand-failed", "{v}");
+    let why = v[0]["reason"].as_str().unwrap();
+    assert!(why.contains("committed on top") && why.contains("NOT undone"), "{why}");
+    assert_eq!(x.local_wip(), theirs, "their commit is kept");
+    assert_eq!(x.origin_refs(), origin, "nothing pushed");
 }
 
 /// Someone commits on the wip after the report and before the stand moves it: apply's

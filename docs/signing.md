@@ -160,7 +160,9 @@ pass with `stand = true`, the wip that pass has just stood and re-iced is pushed
   gives it, after `insteadOf`) as exactly `github.com/<the entry's repository>` in one of three spellings:
   `https://github.com/o/r`, `ssh://git@github.com/o/r` or `git@github.com:o/r`, with or without `.git`, case aside. A local
   path, another host, an ssh host alias, a mirror, a remote helper (`<helper>::<url>`), any other scheme (`file://`,
-  `git://`, `http://`), a `#` or `?`, userinfo other than ssh's `git@`, a port or a `%` escape is refused. The push is `cake stand --push`'s: an explicit refspec `<commit>:refs/heads/<wip>`, leased on the full commit id
+  `git://`, `http://`), a `#` or `?`, userinfo other than ssh's `git@`, a port or a `%` escape is refused. This check reads
+  the URL's text only: where the push really goes still follows `~/.ssh/config` (a `Host github.com` block), `core.sshCommand`,
+  `GIT_SSH_COMMAND` and `http.proxy`, which it does not see. The push is `cake stand --push`'s: an explicit refspec `<commit>:refs/heads/<wip>`, leased on the full commit id
   the pass fetched, over a `backup/wip-*` branch that keeps origin's old commit.
 - **Only what was stood, from what origin had:** a stand under the declaration starts only when the local wip is origin's
   wip or behind it, so the push carries nothing origin never had. When a stand and its re-ice both finish, the stood commit
