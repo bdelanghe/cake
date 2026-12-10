@@ -390,6 +390,17 @@ fn page_no(query: &str) -> Option<usize> {
     }
 }
 
+/// What a cake with a need of this rule has, to follow "N cakes with": the kinds of need in words.
+fn need_kind(rule: u8) -> &'static str {
+    match rule {
+        1 => "other wip branches to fold in",
+        2 => "a wip behind its base",
+        3 => "a plan to put right",
+        5 => "a slice cut and never served",
+        _ => "something that needs you",
+    }
+}
+
 /// `1 slice`, `3 slices`.
 fn count(n: u64, what: &str) -> String {
     if n == 1 {
@@ -740,6 +751,10 @@ impl Ui {
             ["attention"] => {
                 let old = self.ask_fresh();
                 self.attention(page_no, &old)
+            }
+            ["mine"] if page_no == 1 => {
+                let old = self.ask_fresh();
+                Some(self.mine(&old))
             }
             ["how"] => self.how(page_no),
             ["bakers"] => self.bakers_page(page_no),
@@ -1328,10 +1343,24 @@ impl Ui {
     /// Everything that needs him, most urgent first, from the same data as the window. Within a
     /// rule, in the order of the bakers and of each baker's shelf.
     fn needs(&self) -> Vec<Need> {
-        let mut found: Vec<Need> = vec![];
-        for owner in self.shop_owners() {
-            found.extend(self.shelf(&owner).needs);
-        }
+        Self::ordered(self.shelves().into_iter().flat_map(|(_, s)| s.needs))
+    }
+
+    /// Every baker with its shelf, in the order of the bakers.
+    fn shelves(&self) -> Vec<(String, Shelf)> {
+        self.shop_owners()
+            .into_iter()
+            .map(|owner| {
+                let shelf = self.shelf(&owner);
+                (owner, shelf)
+            })
+            .collect()
+    }
+
+    /// Needs in the one order every screen shows them: most urgent rule first, and within a rule
+    /// as they came. `/attention` pages through this order, and `/mine` links into it by number.
+    fn ordered(needs: impl Iterator<Item = Need>) -> Vec<Need> {
+        let mut found: Vec<Need> = needs.collect();
         found.sort_by_key(|n| n.rule);
         found
     }
@@ -1467,6 +1496,90 @@ impl Ui {
         };
         let dress = Dress { quiet: false, party: !needs.is_empty() };
         Some(self.dressed("cake shop: what needs you", "What needs you", Door::Nowhere, &b, dress))
+    }
+
+    /// `/mine`: all of his work on one screen, in words. The heading says how many things need
+    /// him; under it one link per kind of need, most urgent first, each to the first screen of
+    /// that kind in `/attention` (whose rotary carries on to the rest); then the bakers, each a
+    /// link to its window with how many cakes it has and how many of them need him. A baker not
+    /// read from GitHub yet is said to be so, never counted as nothing. No drawing carries a
+    /// fact here: it is the list to hear first.
+    ///
+    /// `old`: the bakers whose snapshot is older than a minute (from `ask_fresh`).
+    fn mine(&self, old: &[(String, std::time::Duration, bool)]) -> String {
+        let shelves = self.shelves();
+        // (baker, its cakes, how many of them need him, whether GitHub has been read for it)
+        let bakers: Vec<(String, usize, usize, bool)> = shelves
+            .iter()
+            .map(|(owner, shelf)| {
+                let mut waiting: Vec<&str> = shelf.needs.iter().map(|n| n.repo.as_str()).collect();
+                waiting.sort_unstable();
+                waiting.dedup();
+                (owner.clone(), shelf.cakes.len(), waiting.len(), shelf.readable)
+            })
+            .collect();
+        let needs = Self::ordered(shelves.into_iter().flat_map(|(_, s)| s.needs));
+        // (rule, its first screen in `/attention`, how many)
+        let mut kinds: Vec<(u8, usize, u64)> = vec![];
+        for (i, n) in needs.iter().enumerate() {
+            match kinds.last_mut() {
+                Some(k) if k.0 == n.rule => k.2 += 1,
+                _ => kinds.push((n.rule, i + 1, 1)),
+            }
+        }
+        let unread = bakers.iter().any(|b| !b.3);
+        let h1 = match needs.len() {
+            0 if unread => "Not every baker has been read yet".to_string(),
+            0 => "Nothing needs you".to_string(),
+            1 => "1 thing needs you".to_string(),
+            n => format!("{n} things need you"),
+        };
+        let mut b = String::new();
+        if kinds.is_empty() {
+            b += if unread { "<p>Nothing is known to need you so far.</p>" } else { "<p>All caught up.</p>" };
+        } else {
+            b += "<h2 id=\"mine-needs\">What needs you</h2><ul role=\"list\" aria-labelledby=\"mine-needs\">";
+            for (rule, first, n) in &kinds {
+                b += &format!(
+                    "<li><a href=\"/attention?page={first}\">{} with {}</a></li>",
+                    count(*n, "cake"),
+                    need_kind(*rule)
+                );
+            }
+            b += "</ul>";
+        }
+        if !bakers.is_empty() {
+            b += "<h2 id=\"mine-bakers\">Bakers</h2><ul role=\"list\" aria-labelledby=\"mine-bakers\">";
+            // what the budget leaves after the sign and the kinds of need above
+            let room = self.room(kinds.len());
+            for (owner, cakes, waiting, readable) in bakers.iter().take(room) {
+                let says = if !*readable {
+                    "not read from GitHub yet".to_string()
+                } else {
+                    let waiting = match waiting {
+                        0 => "none needs you".to_string(),
+                        1 => "1 needs you".to_string(),
+                        n => format!("{n} need you"),
+                    };
+                    format!("{}, {waiting}", count(*cakes as u64, "cake"))
+                };
+                b += &format!(
+                    "<li><a href=\"/?baker={}\">Cakes by {}</a>: {says}.</li>",
+                    ref_path(owner),
+                    esc(owner)
+                );
+            }
+            b += "</ul>";
+            if bakers.len() > room {
+                b += "<p>And more.</p>";
+            }
+        }
+        // what GitHub showed may be behind it already: say so in words, as `/attention` does
+        if let Some(mins) = old.iter().map(|(_, age, _)| age.as_secs() / 60).max() {
+            let age = if mins < 120 { count(mins, "minute") } else { count(mins / 60, "hour") };
+            b += &format!("<p class=\"muted small read\">The oldest reading from GitHub here is {age} old, so this may be behind.</p>");
+        }
+        self.page("cake shop: all my work", &h1, Door::Nowhere, &b)
     }
 
     /// `/bakers` and `/bakers?page=<n>`: every baker, as many a screen as the budget leaves, in a
