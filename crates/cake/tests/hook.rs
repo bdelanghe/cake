@@ -53,7 +53,7 @@ fn a_write_verb_is_appended_to_the_default_log_and_nothing_is_printed() {
 fn a_read_or_another_tool_writes_no_log_at_all() {
     let d = tempfile::tempdir().unwrap();
     let other = serde_json::json!({"tool_name": "Read", "tool_input": {"file_path": "git push"}});
-    for e in [event("git log && gh pr view 3 && jj st"), other.to_string()] {
+    for e in [event("git log && gh auth status && jj st"), other.to_string()] {
         assert!(hook(d.path(), &e, &[]).status.success());
     }
     assert!(!d.path().join("state").exists());
@@ -92,4 +92,37 @@ fn the_log_flag_names_the_file() {
         "{\"cwd\":\"/w\",\"session\":\"s1\",\"tool\":\"jj\",\"ts\":7,\"verb\":\"git push\"}\n"
     );
     assert!(!d.path().join("state").exists());
+}
+
+/// A gh call that reads GitHub is appended to its own log, beside the write log, and nothing is
+/// printed: this is how the sessions still reading GitHub by hand are counted.
+#[test]
+fn a_gh_read_goes_to_its_own_log_and_the_write_log_stays_for_writes() {
+    let d = tempfile::tempdir().unwrap();
+    for c in ["gh pr view 3", "gh pr checks 3 --watch", "gh pr merge 3"] {
+        let o = hook(d.path(), &event(c), &[]);
+        assert!(o.status.success());
+        assert!(o.stdout.is_empty() && o.stderr.is_empty());
+    }
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("state/cake/gh-reads.jsonl")).unwrap(),
+        "{\"cwd\":\"/w\",\"session\":\"s1\",\"tool\":\"gh\",\"ts\":7,\"verb\":\"pr view\"}\n\
+         {\"cwd\":\"/w\",\"session\":\"s1\",\"tool\":\"gh\",\"ts\":7,\"verb\":\"pr checks watch\"}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("state/cake/vcs-writes.jsonl")).unwrap(),
+        "{\"cwd\":\"/w\",\"session\":\"s1\",\"tool\":\"gh\",\"ts\":7,\"verb\":\"pr merge\"}\n"
+    );
+    // --reads-log names the file
+    let named = d.path().join("elsewhere/r.jsonl");
+    hook(d.path(), &event("gh run list"), &["--reads-log", named.to_str().unwrap()]);
+    assert!(std::fs::read_to_string(&named).unwrap().contains("\"verb\":\"run list\""));
+    // with --log alone, the reads go beside that file
+    let w = d.path().join("other/w.jsonl");
+    hook(d.path(), &event("gh run view 9"), &["--log", w.to_str().unwrap()]);
+    assert!(
+        std::fs::read_to_string(d.path().join("other/gh-reads.jsonl"))
+            .unwrap()
+            .contains("\"verb\":\"run view\"")
+    );
 }
