@@ -19,6 +19,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::mascots;
 use crate::ui;
 use crate::ui::art::{self, Look, SliceState};
 
@@ -54,7 +55,7 @@ fn slices(served: usize, planned: usize) -> Vec<SliceState> {
 /// Every part `cake ui parts` writes.
 pub fn parts() -> Vec<Part> {
     let look = Look::of("empathic/toolpath");
-    vec![
+    let mut v = vec![
         // cake: one drawing function, four states of being sliced
         part(
             "cake",
@@ -134,6 +135,44 @@ pub fn parts() -> Vec<Part> {
             "inline",
             "The cake mark at the size of the text beside it.",
             ui::mark_img("mark", "mark.svg", ui::MARK_ALT),
+        ),
+    ];
+    v.extend(cake_makers());
+    v.extend(how());
+    v
+}
+
+/// One part per cake maker in the cast, each drawn by `mascots::figure` the way a cake's page
+/// places it: the drawing, then what it says it is doing. Its description is its own `alt`, the
+/// words a screen reader hears for the drawing on the real page.
+fn cake_makers() -> Vec<Part> {
+    let ice = mascots::step("ice").expect("how.toml has an ice step");
+    mascots::cast()
+        .iter()
+        .map(|m| {
+            let html = mascots::figure(m, &mascots::callout(m, ice, "lemon-drizzle"));
+            part("cake-maker", &m.key, &m.alt, html)
+        })
+        .collect()
+}
+
+/// `/how`'s two kinds of screen: its first screen of steps, and its first screen of credits.
+fn how() -> Vec<Part> {
+    let steps = mascots::how_html(1).expect("/how has a first screen");
+    let credits =
+        mascots::how_html(mascots::how_step_screens() + 1).expect("/how has a credits screen");
+    vec![
+        part(
+            "how",
+            "steps",
+            "The first screen of how cake works: three steps, each with its number, its sentence, the cake verb that does it, and a cake maker acting it out.",
+            steps,
+        ),
+        part(
+            "how",
+            "credits",
+            "The first screen of who the cake makers are: each one drawn, with its name, whose it is, and its licence.",
+            credits,
         ),
     ]
 }
