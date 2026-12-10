@@ -73,6 +73,21 @@ Only the target's pinned wip commit: `plan` in the targets file is a path in the
 read with `git show <wip>:<plan>` once per run, for both forms of order. An absolute path, a path with `..`, a wip that is not a full
 commit id, or a plan that is not in that commit gets no order and nothing is sent. A plan file on the host is never read.
 
+A wip that sits on a box with no push credentials is fetched by the serving clone. The target names the box:
+`box = { url = "<git url or path>", branch = "wip/<name>" }`. When the clone does not have the pinned wip commit, before the plan is
+read the clone fetches that branch from the box into `refs/cake/box/<branch>` (never a branch of its own, never origin's refs; the
+url is passed after `--`; one starting with `-`, holding whitespace or a control character, or equal to the name of one of the
+clone's remotes is refused). The fetch speaks only file, ssh and https (`GIT_ALLOW_PROTOCOL=file:ssh:https`, set over any inherited
+value), so an `ext::` URL or a `<helper>::<address>` URL runs nothing; it never prompts (`GIT_TERMINAL_PROMPT=0`, ssh with
+`-oBatchMode=yes`). The fetched commit must be exactly the pinned `wip`; anything else gives the target no order, and nothing of it
+is sent. A clone that already has the commit fetches nothing. Nothing is ever pushed to the box.
+
+Listing orders is not read-only for a target with a box: when the clone lacks the pinned wip, `signed-orders` (and `signed-serve`)
+write `refs/cake/box/<branch>`, `FETCH_HEAD` and the box's objects to the serving clone. Nothing else is written there. With
+`--repo`, only that repository's targets are read, so only their boxes are fetched from. The box URL and branch are printed quoted
+(`{:?}`), and every `#` line has its control characters and line breaks turned into spaces, so nothing in a box URL can print a line
+that reads as an order.
+
 ### The plan order's hash
 `<sha256>` is the sha256 of this text, every line ending in one newline (`\n`), fields separated by one space:
 1. the line `cake plan order v2` (v1 hashed the stack requests and sent none of them; no order signed as v1 matches);

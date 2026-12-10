@@ -1037,8 +1037,12 @@ fn main() -> Result<()> {
                 );
             }
             let mut targets: signed::Targets = toml::from_str(&std::fs::read_to_string(&t)?)?;
-            let _plans = signed_plan::pin(&mut targets)?;
             let (repo, slice) = (arg(&args, "--repo", ""), arg(&args, "--slice", ""));
+            // only the targets --repo names are listed, so only theirs are read (and fetched from a box)
+            if !repo.is_empty() {
+                targets.targets.retain(|t| t.repo == repo);
+            }
+            let _plans = signed_plan::pin(&mut targets)?;
             let me = std::env::current_exe()?;
             // --plan-order: one order per target that covers its whole plan, after `#` lines
             // listing what that one signature causes
