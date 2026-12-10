@@ -98,7 +98,9 @@ test("every drawing's outline stands out from the page and the card, light and d
 
 test("ui.css puts the halo on every kind of drawing", () => {
   const css = readFileSync(new URL("../crates/cake/src/ui.css", import.meta.url), "utf8");
-  const rule = css.split("\n").find((l) => l.includes("drop-shadow(0 0 var(--halo-w) var(--halo))")) ?? "";
+  const rule = css.split("\n").find((l) => l.includes("drop-shadow(var(--halo-w) 0 0 var(--halo))")) ?? "";
+  // a ring with no blur: a blur fades the glow into the card, so its edge would not hold 3:1
+  expect(rule).not.toMatch(/drop-shadow\([^)]*var\(--halo-w\) var\(--halo\)\)/);
   for (const art of [".cake-art", ".slice-art", ".baker-art", ".cake-maker-art"]) expect(rule).toContain(art);
 });
 
