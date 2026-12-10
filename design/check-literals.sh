@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The design gate: cake's pages take their colours, sizes, times and turns from design/tokens.json.
 # Fails when a drawn file holds a value the tokens should own:
-#   - any colour literal (#hex, rgb(), hsl(), oklch() and kin, or a named colour in a CSS colour
-#     property) in the files below;
+#   - any colour literal (#hex, rgb(), hsl(), oklch() and kin, or a named colour) in ui.css's
+#     declaration values or in art.rs's string literals (selectors, token names and Rust code are not colours);
 #   - any length, angle or time literal (px rem em ch vw svh vmin deg turn s ms and kin) in ui.css
 #     that design/literals-allowed.txt does not list, with how many times and why.
 # Comments are ignored. Percentages and fr are proportions (keyframe stops, layout shares) and are
@@ -14,6 +14,10 @@ css=crates/cake/src/ui.css
 drawn=("$css" crates/cake/src/ui/art.rs)
 allow=design/literals-allowed.txt
 fail=0
+for f in "${drawn[@]}" "$allow" design/colour-scan.pl; do
+  # a moved or renamed file must fail the gate, never pass it by scanning nothing
+  [ -f "$f" ] || { echo "::error::$f is missing: update design/check-literals.sh"; exit 1; }
+done
 
 # a file's text with /* */ and // comments blanked, line numbers kept, each line as "file:line:text"
 code() {
@@ -24,21 +28,20 @@ code() {
   ' "$1"
 }
 
-hex='#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b'
-funcs='\b(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color-mix|color)\('
-named='(color|background|background-color|fill|stroke|border|border-[a-z-]+|outline|outline-color|text-shadow|box-shadow|caret-color|accent-color|text-decoration-color)[ \t]*:[^;}]*\b(white|black|red|green|blue|yellow|orange|pink|purple|gray|grey|silver|gold|navy|teal|maroon)\b'
-# a hex colour follows a value boundary (`:`, `=`, `"`, `,`, space), never `(`: url(#fade) is an id
-colours=$( { for f in "${drawn[@]}"; do code "$f"; done; } \
-  | grep -E "^[^:]+:[0-9]+:.*(([:=\"', ]|^)$hex|$funcs)" || true)
-named_hits=$(code "$css" | grep -iE "$named" || true)
-colours=$(printf "%s\n%s" "$colours" "$named_hits" | grep . || true)
+# Colours: only where a colour can be. In ui.css, the declaration values (selectors such as #id or
+# .a:hover are blanked, and so are quoted strings); in art.rs, the string literals (the SVG it draws;
+# Rust names such as fn color() are not scanned). Then var(--token) names and url(#id) references are
+# blanked, so neither --m-teal nor url(#fade) reads as a colour. Line numbers are kept throughout.
+colour_scan() { code "$1" | perl design/colour-scan.pl "$2"; }  # <file> <css|rs>; see design/colour-scan.pl
+colours=$(colour_scan "$css" css; colour_scan crates/cake/src/ui/art.rs rs)
+colours=$(grep . <<<"$colours" || true)
 if [ -n "$colours" ]; then
   printf '%s\n' "$colours"
   echo "::error::colour literals above: use a token (var(--name)) from design/tokens.json"
   fail=1
 fi
 
-units='px|rem|em|ex|ch|lh|vw|vh|svw|svh|dvw|dvh|lvw|lvh|vmin|vmax|cqw|cqh|cqi|cqb|deg|grad|rad|turn|ms|s'
+units='px|rem|em|ex|ch|lh|rlh|ic|cap|pt|pc|in|cm|mm|q|vw|vh|vi|vb|svw|svh|svi|svb|dvw|dvh|dvi|dvb|lvw|lvh|lvi|lvb|vmin|vmax|svmin|svmax|dvmin|dvmax|lvmin|lvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|deg|grad|rad|turn|ms|s'
 found=$(code "$css" | cut -d: -f3- \
   | { grep -oiE "(^|[^a-zA-Z0-9_.-])-?([0-9]+\.?[0-9]*|\.[0-9]+)(e-?[0-9]+)?($units)\b" || true; } \
   | sed -E 's/^[^-.0-9]//' | tr 'A-Z' 'a-z' | sort | uniq -c | awk '{print $2, $1}')
