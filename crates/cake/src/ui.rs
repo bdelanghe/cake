@@ -1785,7 +1785,7 @@ impl Ui {
                         "cake shop: not on the shelf",
                         "Not on the shelf",
                         Door::Nowhere,
-                        "<p>There is no such screen in the cake shop. The doors on the sign lead back in.</p>",
+                        "<p>There is no such screen in the cake shop. <a href=\"/\">Back to the cakes</a></p>",
                     ),
                 ),
                 Err(e) => (
