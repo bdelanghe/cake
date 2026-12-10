@@ -5,7 +5,7 @@
 
 mod common;
 
-use cake_gh::shop::{count_slices, html, iso_day, open_prs, other_wips, plan_slices, render, repos, shop};
+use cake_gh::shop::{count_slices, html, iso_day, open_prs, open_pulls, other_wips, plan_slices, render, repos, shop};
 use common::golden;
 use serde_json::{Value, json};
 
@@ -55,6 +55,7 @@ fn the_shop_has_one_row_per_unarchived_repo_that_has_the_branch() {
     assert_eq!((r.ahead_by, r.behind_by, r.status.as_str()), (3, 16, "diverged"));
     assert_eq!(r.last_commit, "2026-11-10T02:52:36Z");
     assert_eq!((r.prs_ready, r.prs_draft), (0, 0));
+    assert!(r.pulls.is_empty());
     // from the repo listing already fetched by `repos`, no extra call per repo
     assert!(r.private);
     assert_eq!(r.description.as_deref(), Some("The unhinged wip planning tool"));
@@ -190,6 +191,14 @@ fn open_prs_count_the_users_ready_and_draft_ones_only() {
     let mut get = |_: &str| -> anyhow::Result<Value> { Ok(all.clone()) };
     assert_eq!(open_prs(&mut get, "empathic/toolpath", "bdelanghe").unwrap(), (1, 11));
     assert_eq!(open_prs(&mut get, "empathic/toolpath", "someone-else").unwrap(), (0, 0));
+    // the same pull requests one by one: what the counts count, each with its number, title and branch
+    let pulls = open_pulls(&mut get, "empathic/toolpath", "bdelanghe").unwrap();
+    assert_eq!(pulls.len(), 12);
+    assert_eq!(pulls.iter().filter(|p| p.draft).count(), 11);
+    assert!(pulls.iter().all(|p| p.number > 0 && !p.title.is_empty() && !p.head_ref.is_empty()), "{pulls:?}");
+    // the first of the stack as recorded: #359, the one that is ready, from its own branch
+    assert_eq!((pulls[0].number, pulls[0].draft, pulls[0].head_ref.as_str()), (359, false, "pr/01-convo-breakdowns"));
+    assert!(open_pulls(&mut get, "empathic/toolpath", "someone-else").unwrap().is_empty());
 }
 
 #[test]

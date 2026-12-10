@@ -236,6 +236,7 @@ fn row(repo: &str, plan: Option<&str>) -> ShopRow {
         last_commit: String::new(),
         prs_ready: 0,
         prs_draft: 0,
+        pulls: vec![],
         private: true,
         description: None,
         language: None,
