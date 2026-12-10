@@ -274,6 +274,7 @@ dependencies = [
  "cake-gh",
  "cake-sign",
  "jj-verbs",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
