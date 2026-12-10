@@ -316,6 +316,8 @@ const PINS: usize = 3;
 const FRIDGE: usize = 4;
 /// The cakes on one screen of the window's shelf.
 const WINDOW: usize = 3;
+/// The pull requests listed on the screen of a cake with no wip; past them, "And more."
+const OTHER_PULLS: usize = 5;
 
 /// Which door on the sign a page stands behind.
 #[derive(Clone, Copy, PartialEq)]
@@ -326,7 +328,8 @@ enum Door<'a> {
     Nowhere,
 }
 
-/// One cake in the window: a repository with the wip branch.
+/// One cake in the window: a repository with the wip branch, or one with none where his pull
+/// requests are open.
 struct Cake {
     /// `owner/name`
     repo: String,
@@ -954,6 +957,75 @@ impl Ui {
         }
     }
 
+    /// The snapshot's `no_wip` for one baker: the repositories without the wip branch where he
+    /// has open pull requests (`cake shop` writes them beside `repos`). Empty for a snapshot that
+    /// is missing, does not parse, or was written by an older `cake shop`, which has no such field.
+    fn shop_others(&self, owner: &str) -> Vec<Value> {
+        let Some(dir) = self.shop_dir.as_ref() else {
+            return vec![];
+        };
+        let Ok(text) = std::fs::read_to_string(dir.join(format!("shop-{owner}.json"))) else {
+            return vec![];
+        };
+        serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v["no_wip"].as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    /// The cake for a repository with no wip: its slices are his open pull requests there, each
+    /// one served (a pull request is a slice out of the cake, whether or not a plan cut it).
+    /// `None` for a row with no name or no pull request.
+    fn other_cake(owner: &str, r: &Value) -> Option<Cake> {
+        let name = r["repo"].as_str().filter(|n| !n.is_empty())?;
+        let open = r["pulls"].as_array().map(Vec::len).filter(|n| *n > 0)?;
+        Some(Cake {
+            repo: format!("{owner}/{name}"),
+            name: name.to_string(),
+            href: format!("/c/{}/{}", ref_path(owner), ref_path(name)),
+            slices: vec![SliceState::Served; open.min(art::SCORES_MAX)],
+            line: format!("{} open, and no wip here.", count(open as u64, "pull request")),
+        })
+    }
+
+    /// `/c/<owner>/<name>` for a repository with no wip: the cake drawn, and his open pull
+    /// requests there in words, the first [`OTHER_PULLS`] of them. Read from the snapshot's
+    /// `no_wip`; `None` (a 404) when it does not hold the repository.
+    fn other_page(&self, owner: &str, name: &str) -> Option<String> {
+        let others = self.shop_others(owner);
+        let r = others.iter().find(|r| r["repo"].as_str() == Some(name))?;
+        let c = Self::other_cake(owner, r)?;
+        let mut b = format!(
+            "<div class=\"stand\">{}<div>",
+            art::cake_svg(&c.slices, &Look::of(&c.repo), "cake-art big")
+        );
+        if let Some(d) = r["description"].as_str().filter(|d| !d.is_empty()) {
+            b += &format!("<p>{}</p>", esc(d));
+        }
+        b += &format!("<p>{}</p>", esc(&c.line));
+        b += "<p>Its slices are your open pull requests:</p><ul>";
+        let pulls: Vec<&Value> = r["pulls"].as_array().into_iter().flatten().collect();
+        for p in pulls.iter().take(OTHER_PULLS) {
+            let state = if p["draft"] == true { "still in draft" } else { "ready for review" };
+            b += &format!(
+                "<li>Pull request {}: {}, {state}.</li>",
+                p["number"].as_u64().unwrap_or(0),
+                esc(p["title"].as_str().unwrap_or(""))
+            );
+        }
+        b += "</ul>";
+        if pulls.len() > OTHER_PULLS {
+            b += "<p>And more.</p>";
+        }
+        b += "</div></div>";
+        Some(self.page(
+            &format!("cake shop: {}", c.repo),
+            &format!("The {} cake", c.repo),
+            Door::Baker(owner),
+            &b,
+        ))
+    }
+
     /// The last stand of a configured target whose record is kept (`stand = true` or a
     /// `stand_record`), for the snapshot's wip branch (any branch when the snapshot names none):
     /// the record `cake watch` overwrites each pass, at the entry's `stand_record` or beside the
@@ -1106,6 +1178,14 @@ impl Ui {
         for (i, w) in self.targets.wips.iter().enumerate() {
             if w.repo.starts_with(&prefix) && !cakes.iter().any(|c| c.repo == w.repo) {
                 cakes.push(self.target_cake(i, w));
+            }
+        }
+        // last, the repositories with no wip where his pull requests are open
+        for o in self.shop_others(owner) {
+            if let Some(c) = Self::other_cake(owner, &o)
+                && !cakes.iter().any(|k| k.repo == c.repo)
+            {
+                cakes.push(c);
             }
         }
         Shelf {
@@ -1312,7 +1392,10 @@ impl Ui {
             return None;
         }
         let (rows, observed, branch) = self.shop_rows(owner).ok()?;
-        let r = rows.iter().find(|r| r["repo"].as_str() == Some(name))?;
+        let Some(r) = rows.iter().find(|r| r["repo"].as_str() == Some(name)) else {
+            // not a wip: a repository where only his pull requests are open
+            return self.other_page(owner, name);
+        };
         let c = self.row_cake(owner, r)?;
         let base = r["default_branch"].as_str().filter(|d| !d.is_empty());
         let base_name = base.unwrap_or("its default branch");
