@@ -6,6 +6,18 @@ use cake_core::diff::{hunk_id, parse};
 use cake_core::resolve::{Problem, glob, resolve};
 use cake_core::tree::{tree_check, units};
 
+/// `$XDG_STATE_HOME` for every cake run here, never the host's: a served slice, a stand and a
+/// landing ask for fresh shop snapshots beside the ones in `$XDG_STATE_HOME/cake-serve/ui`, and
+/// none live here.
+const NO_STATE: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state");
+
+/// The cake binary, with [`NO_STATE`] as its state folder.
+fn cake_bin() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
+    c.env("XDG_STATE_HOME", NO_STATE);
+    c
+}
+
 fn git(d: &Path, a: &[&str]) {
     let o = Command::new("git")
         .arg("-C")
@@ -399,7 +411,7 @@ fn ice_check_is_read_only_and_fails_without_a_matching_lock() {
     let d = repo();
     std::fs::write(d.path().join("plan.toml"), PLAN).unwrap();
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(d.path())
             .args(["ice", "--repo", ".", "--wip", "wip", "--plan", "plan.toml"])
             .args(extra)
@@ -419,7 +431,7 @@ fn ice_check_is_read_only_and_fails_without_a_matching_lock() {
 }
 
 fn cake_json(d: &Path, verb: &[&str]) -> (bool, serde_json::Value) {
-    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let o = cake_bin()
         .current_dir(d)
         .args(verb)
         .args([
@@ -601,7 +613,7 @@ fn the_cli_has_plan_show_and_move() {
         us.iter().find(|u| u.path == "a.txt").unwrap().id
     );
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(d.path())
             .args(args)
             .args([
@@ -661,7 +673,7 @@ fn a_closed_stdout_ends_the_verb_quietly() {
     std::fs::write(p.join("big.txt"), after).unwrap();
     git(p, &["commit", "-qam", "wip"]);
     // ~3000 hunks: the list is far larger than a pipe buffer
-    let mut c = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let mut c = cake_bin()
         .current_dir(p)
         .args(["list", "--repo", ".", "--wip", "wip"])
         .stdout(Stdio::piped())
@@ -731,7 +743,7 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
     };
     std::fs::write(p.join("plan.toml"), plan("fix(a): a5 survives")).unwrap();
     let cake = |a: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(p)
             .args(a)
             .args(["--wip", "wip", "--plan", "plan.toml"])
@@ -795,7 +807,7 @@ fn expect_plan_refuses_unless_the_requests_are_the_approved_ones() {
     let p = d.path();
     std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(p)
             .args([
                 "serve",
@@ -835,7 +847,7 @@ fn a_gate_flag_given_without_a_value_refuses_instead_of_opening_the_gate() {
     let p = d.path();
     std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
     let run = |verb: &[&str], extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(p)
             .args(verb)
             .args(["--wip", "wip", "--plan", "plan.toml", "--json"])
@@ -883,7 +895,7 @@ fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
     let d = repo();
     std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\nreviewers=['octo']\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\noutcome='Second thing'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
     let run = |extra: &[&str]| {
-        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        let o = cake_bin()
             .current_dir(d.path())
             .args([
                 "serve",
@@ -929,7 +941,7 @@ fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
 fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_the_body() {
     let d = repo();
     std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='fix(a): a5 survives'\noutcome='A5 is kept'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let o = cake_bin()
         .current_dir(d.path())
         .args([
             "serve",
@@ -965,7 +977,7 @@ fn serve_pr_dry_run_prints_the_requests_and_sends_nothing() {
     let d = repo();
     std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(d.path())
             .args([
                 "serve",
@@ -1030,7 +1042,7 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         .unwrap();
     std::fs::write(p.join("open.json"), open.to_string()).unwrap();
     // origin/cake/pr/1 holds exactly pr/1's tree; origin/cake/pr/2 is missing
-    let lock = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let lock = cake_bin()
         .current_dir(p)
         .args(["ice", "--wip", "wip", "--plan", "plan.toml", "--json"])
         .output()
@@ -1047,7 +1059,7 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         p,
         &["update-ref", "refs/remotes/origin/cake/pr/1", c.trim()],
     );
-    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let o = cake_bin()
         .current_dir(p)
         .args([
             "serve",
@@ -1113,7 +1125,7 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         .collect();
     assert_eq!(states, ["same", "missing"]);
     // --update with neither --open nor --github has nothing to compare against
-    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let o = cake_bin()
         .current_dir(p)
         .args([
             "serve",
@@ -1143,7 +1155,7 @@ fn a_branch_github_rewrote_with_the_same_tree_is_reconciled_and_a_different_tree
     )
     .unwrap();
     let cake = |a: &[&str], gh: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(p)
             .env("CAKE_GH", gh)
             .args(a)
@@ -1201,7 +1213,7 @@ fn serve_pr_stops_when_a_slice_branch_requires_signed_commits() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(p)
             .env("CAKE_GH", &gh)
             .args([
@@ -1254,7 +1266,7 @@ fn serve_pr_to_github_sends_nothing_until_every_slice_branch_is_pushed() {
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let o = cake_bin()
         .current_dir(p)
         .env("CAKE_GH", &gh)
         .args([
@@ -1317,7 +1329,7 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
     let serve = |extra: &[&str]| {
         let mut a = vec!["serve", "pr", "--wip", "wip", "--plan", "plan.toml", "--github-repo", "o/r"];
         a.extend_from_slice(extra);
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(p)
             .env("CAKE_GH", &gh)
             .args(&a)
@@ -1367,7 +1379,7 @@ fn ice_check_fails_when_github_drifted_from_what_the_cake_derives() {
     let p = d.path();
     std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\nreviewers=['octo']\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
     let cake = |a: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(p)
             .args(a)
             .args(["--wip", "wip", "--plan", "plan.toml"])
@@ -1510,6 +1522,7 @@ fn serve_pr_against_a_spawned_fakehub() {
     };
     let t = Instant::now();
     let o = Command::new(cake)
+        .env("XDG_STATE_HOME", NO_STATE)
         .args([
             "serve", "pr", "--repo", &repo_dir, "--base", &base, "--wip", &wip, "--plan", &plan,
         ])
@@ -1574,7 +1587,7 @@ fn shelf_cake(extra: &str) -> tempfile::TempDir {
 }
 
 fn cake_at(d: &Path, verb: &[&str], now: u64) -> (bool, String, serde_json::Value) {
-    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let o = cake_bin()
         .current_dir(d)
         .args(verb)
         .args([
@@ -1810,7 +1823,7 @@ fn new_from_pop_drafts_a_plan_for_the_pops_work_on_its_own_stand() {
     let pop = pop_repo();
     let out = tempfile::tempdir().unwrap();
     let plan_path = out.path().join("plan.toml");
-    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let o = cake_bin()
         .args([
             "new",
             "--from-pop",
@@ -1834,7 +1847,7 @@ fn new_from_pop_drafts_a_plan_for_the_pops_work_on_its_own_stand() {
     );
     assert!(plan.contains("src/**"), "{plan}");
     // and the drafted plan is iced as written
-    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let o = cake_bin()
         .current_dir(out.path())
         .args([
             "ice",
@@ -1859,7 +1872,7 @@ fn a_pop_that_edited_a_stick_file_does_not_graduate() {
     git(p, &["add", "-A"]);
     git(p, &["commit", "-qm", "touched the stick"]);
     let out = tempfile::tempdir().unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let o = cake_bin()
         .args([
             "new",
             "--from-pop",
@@ -1992,7 +2005,7 @@ fn hunk_ids_survive_edits_elsewhere_and_a_rewritten_hunk_is_named() {
 fn list_query_picks_hunks_with_the_hunk_query_language() {
     let d = repo();
     let list = |q: &str, json: bool| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
+        let mut c = cake_bin();
         c.current_dir(d.path())
             .args(["list", "--base", "main", "--wip", "wip", "--query", q]);
         if json {
@@ -2034,7 +2047,7 @@ fn list_query_picks_hunks_with_the_hunk_query_language() {
     // a query that does not parse is an error naming it, and the plain list is unchanged
     let o = list("nonsense(", false);
     assert!(!o.status.success());
-    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+    let o = cake_bin()
         .current_dir(d.path())
         .args(["list", "--base", "main", "--wip", "wip"])
         .output()
@@ -2084,7 +2097,7 @@ fn serve_sends_a_branch_as_the_base_and_refuses_an_empty_slice() {
     let p = d.path();
     git(p, &["update-ref", "refs/remotes/origin/main", "main"]);
     let cake = |a: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(p)
             .args(a)
             .output()
@@ -2171,7 +2184,7 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cake = |a: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_cake"))
+        cake_bin()
             .current_dir(p)
             .env("CAKE_GH", &gh)
             .args(a)
@@ -2255,7 +2268,7 @@ fn cake_select_prints_a_selection_and_ice_records_and_reuses_it() {
     )
     .unwrap();
     let cake = |a: &[&str]| {
-        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        let o = cake_bin()
             .current_dir(p)
             .args(a)
             .args(["--repo", ".", "--wip", "wip", "--plan", "plan.toml"])
@@ -2391,7 +2404,7 @@ fn cake_ice_and_show_print_the_pressure() {
     };
     plan("\"src/**\"");
     let cake = |a: &[&str]| {
-        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        let o = cake_bin()
             .current_dir(p)
             .args(a)
             .args(["--repo", ".", "--wip", "wip", "--plan", "plan.toml"])
@@ -2541,7 +2554,7 @@ fn cake_red_commits_the_record_and_its_selector_onto_the_base_and_pushes_nothing
         std::env::var("PATH").unwrap_or_default()
     );
     let cake = |a: &[&str]| {
-        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        let o = cake_bin()
             .current_dir(p)
             .env("PATH", &path)
             .args(a)

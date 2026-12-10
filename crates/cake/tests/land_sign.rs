@@ -104,6 +104,8 @@ fn land(w: &World, repo: &str) -> std::process::Output {
 fn land_signing(w: &World, repo: &str, env: &[(&str, &str)]) -> std::process::Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
     c.current_dir(&w.dir)
+        // never the host's state folder: a landing asks for fresh shop snapshots there
+        .env("XDG_STATE_HOME", w.dir.join("xdg-state"))
         .env("CAKE_GH", &w.gh)
         .env("CAKE_SIGN_SEAT", w.dir.join("no-seat.json"))
         .env("CAKE_SIGN_CREDENTIALS", w.dir.join("creds.json"))
@@ -261,6 +263,7 @@ fn the_old_merge_approval_flag_lands_nothing() {
     let w = world();
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.dir)
+        .env("XDG_STATE_HOME", w.dir.join("xdg-state"))
         .env("CAKE_GH", &w.gh)
         .env("CAKE_SIGN_SEAT", w.dir.join("no-seat.json"))
         .env_remove("CAKE_SE_SIGNER")

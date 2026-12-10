@@ -5,6 +5,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// `$XDG_STATE_HOME` for every cake run here, never the host's: a watch pass asks for fresh shop
+/// snapshots beside the ones in `$XDG_STATE_HOME/cake-serve/ui`, and none live here.
+const NO_STATE: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state");
+
 fn git(d: &Path, a: &[&str]) -> String {
     let o = Command::new("git")
         .arg("-C")
@@ -127,6 +131,7 @@ fn targets_with(w: &World, repo: &str, plan: Option<&str>) -> PathBuf {
 fn watch(w: &World, t: &Path) -> serde_json::Value {
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.work)
+        .env("XDG_STATE_HOME", NO_STATE)
         .env("CAKE_GH", &w.gh)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
@@ -614,6 +619,7 @@ fn each_cake_the_watch_starts_gets_its_targets_file() {
     );
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.work)
+        .env("XDG_STATE_HOME", NO_STATE)
         .env("CAKE_GH", &gh)
         .env("CAKE_TARGETS", w.root.join("elsewhere.toml"))
         .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
@@ -735,6 +741,7 @@ fn a_default_branch_github_does_not_give_means_nothing_is_pushed() {
     let t = targets(&w, "o/r", true);
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.work)
+        .env("XDG_STATE_HOME", NO_STATE)
         .env("CAKE_GH", &w.gh)
         .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
         .arg(w.root.join("state"))
@@ -767,6 +774,7 @@ fn a_slice_branch_that_is_the_trunk_is_never_pushed() {
     let t = targets_with(&w, "o/r", Some(&plan));
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.work)
+        .env("XDG_STATE_HOME", NO_STATE)
         .env("CAKE_GH", &w.gh)
         .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
         .arg(w.root.join("state"))

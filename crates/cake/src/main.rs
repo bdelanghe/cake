@@ -11,6 +11,7 @@ mod locate;
 mod mascots;
 mod parts;
 mod pr_slice;
+mod shop_refresh;
 mod signed;
 mod signed_plan;
 mod ui;
@@ -604,6 +605,8 @@ fn main() -> Result<()> {
     let verb = args
         .first()
         .map(|v| VERB_ALIASES.iter().find(|(a, _)| a == v).map_or(v.as_str(), |(_, to)| to));
+    // a verb that changes what GitHub shows asks for a fresh shop snapshot when it ends
+    let _ask_shop = shop_refresh::AskOnExit::for_verb(verb, &args);
     match verb {
         Some("ice") => {
             let text = std::fs::read_to_string(&plan)?;

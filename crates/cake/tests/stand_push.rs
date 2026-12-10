@@ -10,13 +10,15 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-const ENV: [(&str, &str); 6] = [
+const ENV: [(&str, &str); 7] = [
     ("GIT_AUTHOR_NAME", "t"),
     ("GIT_AUTHOR_EMAIL", "t@example.com"),
     ("GIT_COMMITTER_NAME", "t"),
     ("GIT_COMMITTER_EMAIL", "t@example.com"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("GIT_CONFIG_NOSYSTEM", "1"),
+    // never the host's state folder: an applied stand asks for fresh shop snapshots there
+    ("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state")),
 ];
 
 fn git(d: &Path, a: &[&str]) -> String {

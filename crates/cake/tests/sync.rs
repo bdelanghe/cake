@@ -26,6 +26,8 @@ fn write(d: &Path, f: &str, text: &str) {
 fn cake(d: &Path, a: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(d)
+        // never the host's state folder: a served slice asks for fresh shop snapshots there
+        .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
         .args(a)
         .args(["--wip", "wip", "--plan", "plan.toml"])
         .output()
