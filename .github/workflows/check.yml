@@ -125,7 +125,7 @@ jobs:
           git config --global user.name ci
       - name: cargo test (the standing tests)
         run: |
-          cargo test -p cake --locked --test stand_all --test stand_push --test stand --test watch --test ui
+          cargo test -p cake --locked --test stand_all --test stand_push --test stand --test watch --test ui --test signed
       - name: cargo test (the standing unit tests, in the binary)
         run: |
           cargo test -p cake --locked --bin cake -- wip_push:: standing::

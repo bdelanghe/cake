@@ -246,7 +246,13 @@ fn target_field(w: &World, key: &str) -> String {
 /// What `signed-orders --plan-order` prints.
 fn plan_order_listing(w: &World) -> String {
     let o = orders(w, &["--plan-order"]);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // the `#` lines on stdout say why a plan is not whole; stderr only says that it is not
+    assert!(
+        o.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stderr),
+        String::from_utf8_lossy(&o.stdout)
+    );
     String::from_utf8(o.stdout).unwrap()
 }
 
