@@ -641,6 +641,7 @@ fn the_page_reads_the_stand_record_where_the_entry_names_it() {
         std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
     });
     assert!(get(&s, "/attention").contains("The wip of o/r is 3 commits behind main, so no slice can be served."));
+}
 
 /// The layout of the screen of what needs him: the shop's name never lands on its drawn heading,
 /// the thing that needs him is a heading a screen reader can jump to, and the one thing takes the
