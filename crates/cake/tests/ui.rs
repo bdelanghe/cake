@@ -1187,3 +1187,47 @@ fn the_sign_wordmark_is_the_readme_wordmark_with_shop_added() {
         assert!(shop.contains("the word \"shop\": made by make-wordmark-shop.ts"));
     }
 }
+
+/// A page opened on a shop snapshot older than a minute asks for a fresh one: it leaves
+/// `shop-<owner>.json.want` beside the snapshot for the host loop, and says in words that what it
+/// shows may be behind. It reads nothing from GitHub, and a fresh snapshot asks for nothing.
+#[test]
+fn a_page_on_an_old_snapshot_asks_for_a_fresh_one_and_says_so() {
+    let s = start_with(|root| {
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "repos": [{
+            "repo": "r", "default_branch": "main", "ahead_by": 1, "behind_by": 3,
+            "prs_ready": 0, "prs_draft": 0, "plan_slices": 2,
+            "other_wips": [], "other_wips_more": false,
+        }]});
+        let f = root.join("shop-o.json");
+        std::fs::write(&f, snapshot.to_string()).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
+    });
+    let root = s.dir.parent().unwrap().to_path_buf();
+    let want = root.join("shop-o.json.want");
+    assert!(!want.exists());
+    let a = get(&s, "/attention");
+    assert!(a.contains("The wip of o/r is 3 commits behind main"), "{a}");
+    // only what is true: how old the reading is and that an ask was made, never a promise of when
+    // a fresh one comes (only the host loop reads GitHub, and it may not be running)
+    assert!(a.contains("What GitHub showed here was read 2 hours ago, so it may be behind."), "{a}");
+    assert!(a.contains("A fresh reading has been asked for."), "{a}");
+    assert!(!a.contains("open this page again"), "{a}");
+    // never a reload
+    assert!(!a.contains("http-equiv=\"refresh\"") && !a.contains("location.reload"), "{a}");
+    assert!(want.exists(), "the page left no marker");
+    // the shop window asks too
+    std::fs::remove_file(&want).unwrap();
+    get(&s, "/");
+    assert!(want.exists(), "the window left no marker");
+
+    // a snapshot written just now asks for nothing, and the page says nothing about it
+    let s = start_full();
+    let root = s.dir.parent().unwrap().to_path_buf();
+    let a = get(&s, "/attention?page=2");
+    assert!(!a.contains("A fresh reading has been asked for"), "{a}");
+    assert!(!a.contains("What GitHub showed here was read"), "{a}");
+    get(&s, "/");
+    assert!(!root.join("shop-o.json.want").exists());
+}
