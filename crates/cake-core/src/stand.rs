@@ -168,6 +168,11 @@ pub struct Rebase {
     /// the tree `git merge-tree` gives for old wip + stand
     pub merge_tree: Option<String>,
     pub tree_matches: Option<bool>,
+    /// when the tree check fails: the paths where the replayed tree and the merge differ
+    pub tree_differs: Vec<String>,
+    /// files GitHub's merge of the old wip and the stand conflicts on that cake's own merge does
+    /// not: GitHub merges with no `.gitattributes` merge driver (`merge=union` and the like)
+    pub github_conflicts: Vec<String>,
     pub conflicts: Vec<Conflict>,
     /// paths where the old LOCAL tip has content the result lacks (checked when the remote wip is the source)
     pub local_content_missing: Vec<String>,
@@ -830,6 +835,84 @@ fn is_binary_blob(repo: &Path, oid: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `$GIT_DIR/info/attributes` sets a merge attribute. Git reads that file whatever
+/// `--attr-source` says, so a merge driver there would hide from [`github_merge_conflicts`] a
+/// conflict GitHub sees.
+fn info_attributes_set_merge(repo: &Path) -> Result<bool> {
+    let p = git(repo, &["rev-parse", "--git-path", "info/attributes"])?;
+    let p = Path::new(p.trim());
+    let p = if p.is_absolute() { p.to_path_buf() } else { repo.join(p) };
+    let Ok(text) = std::fs::read_to_string(&p) else {
+        return Ok(false);
+    };
+    Ok(text.lines().any(|l| {
+        let l = l.trim();
+        !l.starts_with('#')
+            && l.split_whitespace().skip(1).any(|a| {
+                let a = a.trim_start_matches(['-', '!']);
+                a == "merge" || a.starts_with("merge=")
+            })
+    }))
+}
+
+/// The files GitHub's own merge of `a` and `b` conflicts on. GitHub merges with no merge driver
+/// from `.gitattributes` (a `merge=union` there is ignored), so this merges with the attributes
+/// read from the empty tree, no attributes file, no system attributes, the text driver as the
+/// default and the merge settings at git's defaults. A merge attribute in
+/// `$GIT_DIR/info/attributes`, which git always reads, is an error, as is a git too old for
+/// `--attr-source` (2.40).
+fn github_merge_conflicts(repo: &Path, a: &str, b: &str) -> Result<Vec<String>> {
+    if info_attributes_set_merge(repo)? {
+        bail!(
+            "$GIT_DIR/info/attributes sets a merge attribute, which git reads whatever the attribute source, so GitHub's view of the merge cannot be checked here: move it to .gitattributes"
+        );
+    }
+    let empty = git(repo, &["hash-object", "-t", "tree", "/dev/null"])?
+        .trim()
+        .to_string();
+    let attr = format!("--attr-source={empty}");
+    let o = run_env(
+        repo,
+        &[
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "merge.default=text",
+            "-c",
+            "merge.renormalize=false",
+            "-c",
+            "merge.renames=true",
+            "-c",
+            "merge.directoryRenames=conflict",
+            &attr,
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--name-only",
+            "--no-messages",
+            a,
+            b,
+        ],
+        &[("GIT_ATTR_NOSYSTEM", "1")],
+        None,
+    )?;
+    if o.ok {
+        return Ok(vec![]);
+    }
+    let mut ls = o.out.split('\0');
+    let tree = ls.next().unwrap_or("").trim();
+    if tree.len() < 40 {
+        bail!("git merge-tree with no attributes: {}", o.err.trim());
+    }
+    let mut files: Vec<String> = vec![];
+    for f in ls.take_while(|l| !l.is_empty()) {
+        if !files.iter().any(|x| x == f) {
+            files.push(f.to_string());
+        }
+    }
+    Ok(files)
+}
+
 /// [`merge_tree_sides`] with only the conflicted paths.
 fn merge_tree(repo: &Path, source: &str, stand: &str) -> Result<(String, Vec<String>)> {
     let (t, s) = merge_tree_sides(repo, source, stand)?;
@@ -856,6 +939,8 @@ fn rebase_plan(
         predicted_tree: None,
         merge_tree: None,
         tree_matches: None,
+        tree_differs: vec![],
+        github_conflicts: vec![],
         conflicts: vec![],
         local_content_missing: vec![],
         remote_content_missing: vec![],
@@ -977,7 +1062,8 @@ fn rebase_plan(
         .trim()
         .to_string();
     let (mt, mf) = merge_tree(repo, source_tip, stand)?;
-    if !mf.is_empty() {
+    let merge_clean = mf.is_empty();
+    if !merge_clean {
         r.conflicts.push(Conflict {
             kind: "merge".into(),
             commit: None,
@@ -986,6 +1072,17 @@ fn rebase_plan(
         });
     }
     r.tree_matches = Some(mt == tree);
+    if mt != tree {
+        r.tree_differs = nul(&git(
+            repo,
+            &["diff", "--name-only", "-z", "--no-renames", &tree, &mt],
+        )?);
+    }
+    // what GitHub says of the branch as it is now (its merge uses no merge driver): information
+    // only, as the stood branch contains the stand and GitHub's merge of it is clean
+    if merge_clean {
+        r.github_conflicts = github_merge_conflicts(repo, source_tip, stand)?;
+    }
     r.merge_tree = Some(mt);
     r.predicted_commits = Some(count(repo, &[&format!("{stand}..{target}")])?);
     r.predicted_tree = Some(tree);
@@ -994,6 +1091,25 @@ fn rebase_plan(
 }
 
 // ---------------------------------------------------------------- the report
+
+/// Why a replay and a merge can disagree, with the files they disagree on.
+fn differs_why(files: &[String]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    format!(
+        "; they differ in {}. A merge driver in .gitattributes (such as merge=union) can keep in the merge what a later commit of the branch removed, which the replay does not. Nothing was changed: merge the stand into the branch instead of replaying it, or settle those files by hand",
+        files.join(", ")
+    )
+}
+
+/// GitHub's view of the branch as it is now: the files its merge with the stand conflicts on.
+fn github_why(files: &[String]) -> String {
+    format!(
+        "GitHub calls the branch as it is now conflicting in {}: its merge ignores the merge drivers of .gitattributes (such as merge=union) that cake's merge used, and a conflicting pull request runs no pull_request workflow. Standing the branch puts the stand in it, which clears that",
+        files.join(", ")
+    )
+}
 
 // ---------------------------------------------------------------- flatten
 
@@ -1235,6 +1351,8 @@ fn flatten_plan(
                     predicted_tree: None,
                     merge_tree: Some(t),
                     tree_matches: None,
+                    tree_differs: vec![],
+                    github_conflicts: vec![],
                     conflicts: vec![Conflict {
                         kind: "merge".into(),
                         commit: None,
@@ -1286,6 +1404,8 @@ fn flatten_plan(
         predicted_tree: None,
         merge_tree: Some(mt.clone()),
         tree_matches: None,
+        tree_differs: vec![],
+        github_conflicts: vec![],
         conflicts: vec![],
         local_content_missing: vec![],
         remote_content_missing: vec![],
@@ -1912,9 +2032,10 @@ pub fn report(o: &Opts) -> Result<Report> {
     }
     if rebase.tree_matches == Some(false) {
         refusals.push(format!(
-            "the rebased tree {} is not the three-way merge of the old wip and the stand {}",
+            "the rebased tree {} is not the three-way merge of the old wip and the stand {}{}",
             rebase.predicted_tree.as_deref().unwrap_or("?"),
-            rebase.merge_tree.as_deref().unwrap_or("?")
+            rebase.merge_tree.as_deref().unwrap_or("?"),
+            differs_why(&rebase.tree_differs)
         ));
     }
     let clean = (proven || flat)
@@ -2427,12 +2548,16 @@ impl Report {
                 Some(false) => {
                     let _ = writeln!(
                         s,
-                        "  tree check FAILED: result {} vs merge {}",
+                        "  tree check FAILED: result {} vs merge {}{}",
                         r.predicted_tree.as_deref().unwrap_or("?"),
-                        r.merge_tree.as_deref().unwrap_or("?")
+                        r.merge_tree.as_deref().unwrap_or("?"),
+                        differs_why(&r.tree_differs)
                     );
                 }
                 None => {}
+            }
+            if !r.github_conflicts.is_empty() {
+                let _ = writeln!(s, "  {}", github_why(&r.github_conflicts));
             }
             for c in &r.conflicts {
                 let _ = writeln!(

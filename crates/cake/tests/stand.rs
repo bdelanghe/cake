@@ -371,6 +371,43 @@ fn a_predicted_conflict_is_named_and_apply_changes_nothing() {
     assert_eq!(git(&w.work, &["worktree", "list"]).lines().count(), 1);
 }
 
+/// `*.qual merge=union` in .gitattributes: cake's own merge keeps both sides, but GitHub merges
+/// with no merge driver, calls the pull request conflicting and runs no pull_request workflow.
+/// The stand says so and names the file, as information. The replay and the merge put the two
+/// sides in a different order, so the tree check refuses, names the file, and nothing changes.
+#[test]
+fn a_conflict_only_github_sees_is_named_and_apply_changes_nothing() {
+    let w = world();
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, ".gitattributes", "*.qual merge=union\n", "union for qual");
+    commit(&w.seed, "r.qual", "1\n", "qual");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    git(&w.seed, &["rebase", "-q", "main"]);
+    commit(&w.seed, "r.qual", "1\nwip\n", "wip: qual");
+    git(&w.seed, &["push", "-q", "-f", "origin", "wip/bob"]);
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "r.qual", "1\nmain\n", "main: qual");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+    git(&w.work, &["reset", "-q", "--hard", "origin/wip/bob"]);
+    let before = w.refs();
+    let (ok, j) = json(&w.work, &[]);
+    assert!(!ok, "{j}");
+    assert_eq!(j["rebase"]["github_conflicts"], serde_json::json!(["r.qual"]), "{j}");
+    let refusals = j["refusals"].to_string();
+    // GitHub's view is information, not a refusal: the stood branch would contain the stand
+    assert!(!refusals.contains("GitHub"), "{j}");
+    assert_eq!(j["rebase"]["tree_matches"], false, "{j}");
+    assert_eq!(j["rebase"]["tree_differs"], serde_json::json!(["r.qual"]), "{j}");
+    assert!(refusals.contains("they differ in r.qual"), "{j}");
+    let o = cake(&w.work, &["--apply"]);
+    assert!(!o.status.success());
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("GitHub calls the branch as it is now conflicting in r.qual"), "{out}");
+    assert_eq!(w.refs(), before);
+}
+
 #[test]
 fn applying_twice_is_a_no_op_the_second_time() {
     let w = world();
@@ -422,6 +459,8 @@ fn json_shape() {
         "predicted_tree",
         "merge_tree",
         "tree_matches",
+        "tree_differs",
+        "github_conflicts",
         "conflicts",
     ] {
         assert!(j["rebase"].get(k).is_some(), "rebase.{k}");
