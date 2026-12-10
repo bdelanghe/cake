@@ -417,13 +417,19 @@ impl Service<Request<Incoming>> for Conn {
             self.key.as_deref().map(str::as_bytes),
         );
         if let Err((status, why)) = admitted {
-            let caller = who::name(
-                Some(&self.peer),
-                parts.headers.get(CALLER_HEADER).and_then(|v| v.to_str().ok()),
-                parts.headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
-                process_name,
-            );
-            self.book.record(Entry {
+            // a TCP caller that was not let in has shown no key: it is named by its address
+            // alone (never by a header it chose), and kept out of the totals
+            let tcp = matches!(self.peer, Peer::Tcp(_));
+            let (header, agent) = if tcp {
+                (None, None)
+            } else {
+                (
+                    parts.headers.get(CALLER_HEADER).and_then(|v| v.to_str().ok()),
+                    parts.headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+                )
+            };
+            let caller = who::name(Some(&self.peer), header, agent, process_name);
+            let entry = Entry {
                 ts: now(),
                 caller,
                 method: parts.method.to_string(),
@@ -433,7 +439,12 @@ impl Service<Request<Incoming>> for Conn {
                 from: spend::BY_HUB,
                 rate: Rate::default(),
                 ms: 0,
-            });
+            };
+            if tcp {
+                self.book.refused(entry);
+            } else {
+                self.book.record(entry);
+            }
             return Box::pin(async move { Ok(refuse(status, why)) });
         }
         parts.extensions.insert(self.peer.clone());
