@@ -1,0 +1,1217 @@
+//! Cache: answers repeat reads without spending GitHub's hourly limit. In memory, per process,
+//! bounded; nothing is written to disk.
+//!
+//! - **REST.** The 200 of a `GET` that carried an `ETag` (else a `Last-Modified`) is kept: its
+//!   status, headers and body. It is kept per token, path with its query, and the request
+//!   headers an answer depends on (`Accept`, `Accept-Encoding`, `X-Github-Api-Version`, and any
+//!   other the answer's `Vary` names). The same `GET` again goes on with `If-None-Match` (else
+//!   `If-Modified-Since`). GitHub's 304 costs nothing against the rate limit, and the caller gets
+//!   the kept 200, with the 304's own headers (the fresh `x-ratelimit-*` among them) laid over
+//!   it. Every repeat is still asked of GitHub, so nothing is answered stale. A caller that sends
+//!   its own conditional headers (`If-None-Match`, `If-Modified-Since`, `If-Match`,
+//!   `If-Unmodified-Since`, `If-Range`, `Range`) passes through untouched.
+//! - **GraphQL.** A `POST …/graphql` has no ETag. A background caller's query (Who's
+//!   [`Caller::kind`]) is answered from what the same token got for the same query, variables and
+//!   operation name less than the TTL ago (30 seconds unless told otherwise). Only a document that
+//!   does not say `mutation` or `subscription` anywhere is a query here ([`is_query`]), and only
+//!   an answer with `data` and no `errors` is kept. A key run's query always goes to GitHub and
+//!   its answer is not kept.
+//! - **Never kept.** Anything but a `GET` (and those GraphQL queries); `GET /rate_limit`; uploads;
+//!   a request that says `Cache-Control: no-store` or `no-cache`; an answer that is not a 200,
+//!   says `Cache-Control: no-store`, sets a cookie, says `Vary: *`, or whose body is over
+//!   [`BODY_MAX`]. `Cache-Control: private` answers are kept, because everything is kept per
+//!   token: an answer is only ever given back under the token it was fetched with.
+//! - **The token.** Answers are kept by a keyed hash of the token Forward sends under (not the
+//!   caller's, which Forward drops). The token itself is never kept here.
+//! - **Bounds.** At most [`ENTRIES`] REST answers and as many GraphQL answers, each table at
+//!   most [`BYTES_MAX`] in all; the least recently used goes first.
+//!
+//! Where it sits: below Budget, so a refusal still comes first and loops are counted before the
+//! cache answers; above Spend, so a 304 is logged (with `cache: "revalidated"`) as the call it
+//! was, and a GraphQL answer from the cache never reaches Spend or Forward. The cache writes that
+//! one into the spend [`Book`] itself, with `cache: "ttl"`. Its counts are added to
+//! `/_cake/spend` as `cache`.
+
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::header::{
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, ETAG, HOST, IF_MATCH,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED, RANGE, SET_COOKIE,
+    VARY,
+};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
+use serde_json::{Value, json};
+use tower_layer::Layer;
+use tower_service::Service;
+
+use super::budget::RATE_LIMIT_PATH;
+use super::spend::{Book, Entry, Rate, SPEND_PATH, graphql_operation, peek_graphql};
+use super::who::Caller;
+use super::{Body, BoxError, BoxFuture, full, json_response, now};
+use crate::reserve::Caller as Kind;
+
+/// The header the hub puts on an answer it gave from the cache: [`REVALIDATED`] or [`TTL_HIT`].
+pub const CACHE_HEADER: &str = "x-cake-cache";
+
+/// A kept 200 given back on GitHub's 304: the `cache` of its spend line, and of [`CACHE_HEADER`].
+pub const REVALIDATED: &str = "revalidated";
+
+/// A GraphQL answer given from the cache, never sent: the `cache` of its spend line, and of
+/// [`CACHE_HEADER`].
+pub const TTL_HIT: &str = "ttl";
+
+/// How long a background caller's GraphQL answer is given again, unless told otherwise.
+pub const GRAPHQL_TTL: Duration = Duration::from_secs(30);
+
+/// How many answers each table keeps.
+pub const ENTRIES: usize = 200;
+
+/// The largest body kept.
+pub const BODY_MAX: usize = 1024 * 1024;
+
+/// The most each table keeps in all: bodies, headers and paths.
+pub const BYTES_MAX: usize = 32 * 1024 * 1024;
+
+/// How the cache is set: `--no-cache` turns it off, `--graphql-ttl` sets the TTL (0 turns the
+/// GraphQL cache off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheOptions {
+    pub on: bool,
+    pub graphql_ttl: Duration,
+    pub entries: usize,
+    pub body_max: usize,
+    pub bytes_max: usize,
+}
+
+impl Default for CacheOptions {
+    fn default() -> Self {
+        CacheOptions {
+            on: true,
+            graphql_ttl: GRAPHQL_TTL,
+            entries: ENTRIES,
+            body_max: BODY_MAX,
+            bytes_max: BYTES_MAX,
+        }
+    }
+}
+
+impl CacheOptions {
+    /// Nothing cached: every request goes on as it came.
+    pub fn off() -> Self {
+        CacheOptions {
+            on: false,
+            ..CacheOptions::default()
+        }
+    }
+}
+
+/// Put on a request the cache sent on with its own `If-None-Match` or `If-Modified-Since`, so
+/// Spend can mark the 304 that comes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revalidating;
+
+/// Whether a GraphQL document is only queries. Conservative: a document that says `mutation` or
+/// `subscription` anywhere (as an operation, or only in a name or a comment) is not.
+pub fn is_query(document: &str) -> bool {
+    !document.contains("mutation") && !document.contains("subscription")
+}
+
+fn version_header() -> HeaderName {
+    HeaderName::from_static("x-github-api-version")
+}
+
+/// The request headers every answer is kept by.
+fn keyed(h: &HeaderMap) -> [Option<HeaderValue>; 3] {
+    [ACCEPT, ACCEPT_ENCODING, version_header()].map(|n| h.get(n).cloned())
+}
+
+/// Whether a `Cache-Control` header says `directive` (with or without a value).
+fn says(h: &HeaderMap, directive: &str) -> bool {
+    h.get_all(CACHE_CONTROL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|d| d.split('=').next().is_some_and(|n| n.trim().eq_ignore_ascii_case(directive)))
+}
+
+fn content_length(h: &HeaderMap) -> Option<u64> {
+    h.get(CONTENT_LENGTH)?.to_str().ok()?.trim().parse().ok()
+}
+
+/// The request headers an answer varies on, by its `Vary`, but `Authorization` (the token is in
+/// the key already); none for `Vary: *` or one that cannot be read, which is kept for no one.
+fn vary_names(h: &HeaderMap) -> Option<Vec<HeaderName>> {
+    let mut names = vec![];
+    for v in h.get_all(VARY).iter() {
+        let v = v.to_str().ok()?;
+        for n in v.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            if n == "*" {
+                return None;
+            }
+            let n = HeaderName::from_bytes(n.as_bytes()).ok()?;
+            if n != AUTHORIZATION && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    Some(names)
+}
+
+/// The conditional header to send next time, and its value: `If-None-Match` with the ETag, else
+/// `If-Modified-Since` with the Last-Modified.
+fn validator(h: &HeaderMap) -> Option<(HeaderName, HeaderValue)> {
+    if let Some(e) = h.get(ETAG) {
+        return Some((IF_NONE_MATCH, e.clone()));
+    }
+    h.get(LAST_MODIFIED).map(|l| (IF_MODIFIED_SINCE, l.clone()))
+}
+
+/// Whether an answer may be kept, as far as its head says: a 200, no `no-store`, no cookie, not
+/// `Vary: *`, and not declared over `body_max`.
+fn keepable(res: &Response<Body>, body_max: usize) -> bool {
+    let h = res.headers();
+    res.status() == StatusCode::OK
+        && !says(h, "no-store")
+        && !h.contains_key(SET_COOKIE)
+        && vary_names(h).is_some()
+        && content_length(h).is_none_or(|n| n <= body_max as u64)
+}
+
+/// Headers that describe a body, which a 304 has none of: kept from the 200.
+fn describes_body(n: &HeaderName) -> bool {
+    matches!(
+        n.as_str(),
+        "content-length" | "content-type" | "content-encoding" | "content-range" | "transfer-encoding"
+    )
+}
+
+/// The kept headers with a 304's laid over them.
+fn merged(kept: &HeaderMap, fresh: &HeaderMap) -> HeaderMap {
+    let mut h = kept.clone();
+    for name in fresh.keys() {
+        if describes_body(name) {
+            continue;
+        }
+        h.remove(name);
+        for v in fresh.get_all(name) {
+            h.append(name.clone(), v.clone());
+        }
+    }
+    h
+}
+
+/// A 200 the hub gives from the cache: these headers, this body, and [`CACHE_HEADER`].
+fn replay(body: Bytes, headers: HeaderMap, mark: &'static str) -> Response<Body> {
+    let mut r = Response::new(full(body));
+    *r.headers_mut() = headers;
+    r.headers_mut()
+        .insert(HeaderName::from_static(CACHE_HEADER), HeaderValue::from_static(mark));
+    r
+}
+
+/// What an answer is kept by.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Key {
+    /// the keyed hash of the token
+    token: u64,
+    /// REST: the path and query; GraphQL: the path
+    target: String,
+    /// [`keyed`]
+    headers: [Option<HeaderValue>; 3],
+    /// GraphQL: the keyed hash of the query, variables and operation name
+    document: Option<u64>,
+}
+
+/// One kept answer.
+#[derive(Debug)]
+struct Kept {
+    headers: HeaderMap,
+    body: Bytes,
+    /// the headers the answer's `Vary` names, as the request that fetched it sent them
+    vary: Vec<(HeaderName, Option<HeaderValue>)>,
+    /// REST: the conditional header to send, and its value
+    validator: Option<(HeaderName, HeaderValue)>,
+    /// when it was fetched (the GraphQL TTL counts from here)
+    at: Instant,
+}
+
+impl Kept {
+    fn varies_from(&self, asked: &HeaderMap) -> bool {
+        self.vary.iter().any(|(n, v)| asked.get(n) != v.as_ref())
+    }
+
+    fn size(&self, key: &Key) -> usize {
+        let headers: usize = self.headers.iter().map(|(n, v)| n.as_str().len() + v.len()).sum();
+        self.body.len() + headers + key.target.len()
+    }
+}
+
+/// A map that keeps at most `max_entries` values and `max_bytes` bytes, dropping the least
+/// recently used first. Small (hundreds), so the oldest is found by a scan.
+#[derive(Debug)]
+struct Lru<K, V> {
+    map: HashMap<K, (V, u64, usize)>,
+    tick: u64,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<K: Hash + Eq + Clone, V: Clone> Lru<K, V> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Lru {
+            map: HashMap::new(),
+            tick: 0,
+            bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, k: &K) -> Option<V> {
+        self.tick += 1;
+        let tick = self.tick;
+        let slot = self.map.get_mut(k)?;
+        slot.1 = tick;
+        Some(slot.0.clone())
+    }
+
+    fn remove(&mut self, k: &K) {
+        if let Some((_, _, size)) = self.map.remove(k) {
+            self.bytes -= size;
+        }
+    }
+
+    /// Keep `v` under `k`, making room; false when it can never fit.
+    fn put(&mut self, k: K, v: V, size: usize) -> bool {
+        self.remove(&k);
+        if self.max_entries == 0 || size > self.max_bytes {
+            return false;
+        }
+        while self.map.len() >= self.max_entries || self.bytes + size > self.max_bytes {
+            let Some(oldest) = self.map.iter().min_by_key(|(_, s)| s.1).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+        self.tick += 1;
+        self.bytes += size;
+        self.map.insert(k, (v, self.tick, size));
+        true
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+#[derive(Debug)]
+struct Tables {
+    rest: Lru<Key, Arc<Kept>>,
+    graphql: Lru<Key, Arc<Kept>>,
+    /// 304s answered with a kept 200
+    revalidated: u64,
+    /// GraphQL queries answered from the cache
+    ttl_hits: u64,
+}
+
+/// What the cache keeps, shared by every connection.
+#[derive(Debug)]
+pub struct CacheStore {
+    o: CacheOptions,
+    /// keys the token and GraphQL document hashes; new for each process
+    hasher: RandomState,
+    tables: Mutex<Tables>,
+}
+
+impl CacheStore {
+    pub fn new(o: CacheOptions) -> Self {
+        CacheStore {
+            o,
+            hasher: RandomState::new(),
+            tables: Mutex::new(Tables {
+                rest: Lru::new(o.entries, o.bytes_max),
+                graphql: Lru::new(o.entries, o.bytes_max),
+                revalidated: 0,
+                ttl_hits: 0,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Tables> {
+        self.tables.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What a token is known by here: a hash keyed for this process only.
+    fn identity(&self, token: Option<&str>) -> u64 {
+        let mut h = self.hasher.build_hasher();
+        token.hash(&mut h);
+        h.finish()
+    }
+
+    /// The kept answer for `key`, when the request `asked` matches what it varies on (and, for
+    /// GraphQL, it is younger than the TTL at `at`).
+    fn lookup(&self, graphql: bool, key: &Key, asked: &HeaderMap, at: Instant) -> Option<Arc<Kept>> {
+        let mut guard = self.lock();
+        let t = &mut *guard;
+        let table = if graphql { &mut t.graphql } else { &mut t.rest };
+        let kept = table.get(key)?;
+        if graphql && at.saturating_duration_since(kept.at) >= self.o.graphql_ttl {
+            table.remove(key);
+            return None;
+        }
+        if kept.varies_from(asked) {
+            return None;
+        }
+        if graphql {
+            t.ttl_hits += 1;
+        }
+        Some(kept)
+    }
+
+    fn put(&self, graphql: bool, key: Key, kept: Kept) {
+        let size = kept.size(&key);
+        let mut guard = self.lock();
+        let t = &mut *guard;
+        let table = if graphql { &mut t.graphql } else { &mut t.rest };
+        table.put(key, Arc::new(kept), size);
+    }
+
+    fn forget(&self, key: &Key) {
+        self.lock().rest.remove(key);
+    }
+
+    /// Counts, for `/_cake/spend`.
+    pub fn counts(&self) -> Value {
+        let t = self.lock();
+        json!({
+            "rest": {"kept": t.rest.len(), "bytes": t.rest.bytes, "revalidated": t.revalidated},
+            "graphql": {
+                "kept": t.graphql.len(),
+                "bytes": t.graphql.bytes,
+                "hits": t.ttl_hits,
+                "ttl": self.o.graphql_ttl.as_secs(),
+            },
+        })
+    }
+
+    /// The key of a background GraphQL request with body `body`, when it is a query.
+    fn graphql_key(&self, token: u64, req: &Request<Body>, body: &[u8]) -> Option<Key> {
+        let v: Value = serde_json::from_slice(body).ok()?;
+        let query = v.get("query")?.as_str()?;
+        if !is_query(query) {
+            return None;
+        }
+        let variables = v
+            .get("variables")
+            .filter(|x| !x.is_null())
+            .map(Value::to_string)
+            .unwrap_or_default();
+        let op = v.get("operationName").and_then(Value::as_str).unwrap_or("");
+        let mut h = self.hasher.build_hasher();
+        (query, variables.as_str(), op).hash(&mut h);
+        Some(Key {
+            token,
+            target: req.uri().path().to_string(),
+            headers: keyed(req.headers()),
+            document: Some(h.finish()),
+        })
+    }
+
+    /// GitHub's answer to a REST GET: the kept 200 for a 304 to the cache's own conditional
+    /// request; otherwise the answer as it came, kept as it streams by when it may be.
+    fn answered_rest(
+        self: &Arc<Self>,
+        key: Key,
+        held: Option<Arc<Kept>>,
+        asked: &HeaderMap,
+        res: Response<Body>,
+    ) -> Response<Body> {
+        if let Some(held) = held {
+            if res.status() == StatusCode::NOT_MODIFIED {
+                let headers = merged(&held.headers, res.headers());
+                let fresh = Kept {
+                    validator: validator(&headers).or_else(|| held.validator.clone()),
+                    headers: headers.clone(),
+                    body: held.body.clone(),
+                    vary: held.vary.clone(),
+                    at: Instant::now(),
+                };
+                self.put(false, key, fresh);
+                self.lock().revalidated += 1;
+                return replay(held.body.clone(), headers, REVALIDATED);
+            }
+            // it changed (or is gone): what was kept is no longer the answer
+            self.forget(&key);
+        }
+        if !keepable(&res, self.o.body_max) {
+            return res;
+        }
+        let (Some(validator), Some(names)) = (validator(res.headers()), vary_names(res.headers())) else {
+            return res;
+        };
+        let vary = names
+            .into_iter()
+            .map(|n| {
+                let v = asked.get(&n).cloned();
+                (n, v)
+            })
+            .collect();
+        let store = self.clone();
+        keep_at_end(res, self.o.body_max, move |headers, body| {
+            let kept = Kept {
+                headers,
+                body,
+                vary,
+                validator: Some(validator),
+                at: Instant::now(),
+            };
+            store.put(false, key, kept);
+        })
+    }
+
+    /// GitHub's answer to a background GraphQL query, kept as it streams by when it may be.
+    fn answered_graphql(self: &Arc<Self>, key: Key, asked: &HeaderMap, res: Response<Body>) -> Response<Body> {
+        if !keepable(&res, self.o.body_max) {
+            return res;
+        }
+        let Some(names) = vary_names(res.headers()) else {
+            return res;
+        };
+        let vary = names
+            .into_iter()
+            .map(|n| {
+                let v = asked.get(&n).cloned();
+                (n, v)
+            })
+            .collect();
+        let store = self.clone();
+        keep_at_end(res, self.o.body_max, move |headers, body| {
+            // an answer with errors (a rate limit, a timeout, a partial result) is not given again
+            let clean = serde_json::from_slice::<Value>(&body)
+                .is_ok_and(|v| v.get("data").is_some_and(|d| !d.is_null()) && v.get("errors").is_none());
+            if clean {
+                let kept = Kept {
+                    headers,
+                    body,
+                    vary,
+                    validator: None,
+                    at: Instant::now(),
+                };
+                store.put(true, key, kept);
+            }
+        })
+    }
+}
+
+/// A body that streams on as it comes and keeps a copy, up to `max` bytes. When it has all come
+/// (and was no larger), `done` gets the copy; a body that fails, is larger, or is dropped
+/// unfinished gives nothing.
+struct Tee {
+    inner: Body,
+    copy: Option<Vec<u8>>,
+    max: usize,
+    done: Option<Box<dyn FnOnce(Bytes) + Send>>,
+}
+
+impl Tee {
+    fn finish(&mut self) {
+        if let (Some(copy), Some(done)) = (self.copy.take(), self.done.take()) {
+            done(Bytes::from(copy));
+        }
+    }
+}
+
+impl HttpBody for Tee {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let fits = this.copy.as_ref().is_some_and(|c| c.len() + data.len() <= this.max);
+                    match this.copy.as_mut() {
+                        Some(c) if fits => c.extend_from_slice(data),
+                        _ => this.copy = None,
+                    }
+                }
+                // hyper stops polling once a body says it has ended, so the end is seen here too
+                if this.inner.is_end_stream() {
+                    this.finish();
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                this.copy = None;
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Ready(None) => {
+                this.finish();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// `res` as it came, its body copied as it streams by; at its end `done` gets the head's headers
+/// and the body, when the body was at most `max` bytes.
+fn keep_at_end(
+    res: Response<Body>,
+    max: usize,
+    done: impl FnOnce(HeaderMap, Bytes) + Send + 'static,
+) -> Response<Body> {
+    let (parts, body) = res.into_parts();
+    let headers = parts.headers.clone();
+    let mut tee = Tee {
+        inner: body,
+        copy: Some(Vec::new()),
+        max,
+        done: Some(Box::new(move |b: Bytes| done(headers, b))),
+    };
+    if tee.inner.is_end_stream() {
+        tee.finish();
+    }
+    Response::from_parts(parts, tee.boxed_unsync())
+}
+
+/// `/_cake/spend` with the cache's counts added as `cache`.
+async fn with_counts(res: Response<Body>, store: &CacheStore) -> Response<Body> {
+    if !res.status().is_success() {
+        return res;
+    }
+    let (parts, body) = res.into_parts();
+    let bytes = match body.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => return Response::from_parts(parts, full(Bytes::new())),
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(mut v) if v.is_object() => {
+            v["cache"] = store.counts();
+            json_response(&v)
+        }
+        _ => Response::from_parts(parts, full(bytes)),
+    }
+}
+
+/// What the cache does with one request.
+enum Plan {
+    /// on, untouched
+    Pass,
+    /// a REST GET, kept by this key
+    Rest(Key),
+    /// a background caller's `POST …/graphql`; a query or not is known once its body is read
+    Graphql,
+}
+
+/// The Cache layer: see the module. Sits between Budget and Spend.
+#[derive(Debug, Clone)]
+pub struct CacheLayer {
+    store: Arc<CacheStore>,
+    book: Arc<Book>,
+    token: u64,
+}
+
+impl CacheLayer {
+    /// Keep answers in `store`, write GraphQL answers given from it into `book`. `token` is the
+    /// one Forward sends under; only a keyed hash of it is kept.
+    pub fn new(store: Arc<CacheStore>, book: Arc<Book>, token: Option<&str>) -> Self {
+        let token = store.identity(token);
+        CacheLayer { store, book, token }
+    }
+}
+
+impl<S> Layer<S> for CacheLayer {
+    type Service = Cache<S>;
+
+    fn layer(&self, inner: S) -> Cache<S> {
+        Cache {
+            inner,
+            store: self.store.clone(),
+            book: self.book.clone(),
+            token: self.token,
+        }
+    }
+}
+
+/// See [`CacheLayer`].
+#[derive(Debug, Clone)]
+pub struct Cache<S> {
+    inner: S,
+    store: Arc<CacheStore>,
+    book: Arc<Book>,
+    token: u64,
+}
+
+impl<S> Cache<S> {
+    fn plan(&self, req: &Request<Body>) -> Plan {
+        let o = self.store.o;
+        let path = req.uri().path();
+        let h = req.headers();
+        if !o.on || says(h, "no-store") || says(h, "no-cache") {
+            return Plan::Pass;
+        }
+        if req.method() == Method::GET {
+            let conditional = [IF_NONE_MATCH, IF_MODIFIED_SINCE, IF_MATCH, IF_UNMODIFIED_SINCE, IF_RANGE, RANGE]
+                .into_iter()
+                .any(|n| h.contains_key(n));
+            let uploads = path.starts_with("/uploads")
+                || path.contains("/api/uploads/")
+                || h
+                    .get(HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("uploads."));
+            if conditional || uploads || path == RATE_LIMIT_PATH {
+                return Plan::Pass;
+            }
+            let target = req
+                .uri()
+                .path_and_query()
+                .map_or_else(|| path.to_string(), |p| p.as_str().to_string());
+            return Plan::Rest(Key {
+                token: self.token,
+                target,
+                headers: keyed(h),
+                document: None,
+            });
+        }
+        let background = req
+            .extensions()
+            .get::<Caller>()
+            .is_some_and(|c| c.kind == Kind::Background);
+        if req.method() == Method::POST && path.ends_with("/graphql") && background && !o.graphql_ttl.is_zero() {
+            return Plan::Graphql;
+        }
+        Plan::Pass
+    }
+}
+
+impl<S> Service<Request<Body>> for Cache<S>
+where
+    S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+{
+    type Response = Response<Body>;
+    type Error = S::Error;
+    type Future = BoxFuture<Result<Response<Body>, S::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: Request<Body>) -> Self::Future {
+        // the service polled ready is the one that is called; a clone stays for the next call
+        let ready = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, ready);
+        let store = self.store.clone();
+        if store.o.on && req.uri().path() == SPEND_PATH {
+            let sent: BoxFuture<Result<Response<Body>, S::Error>> = Box::pin(inner.call(req));
+            return Box::pin(async move {
+                match sent.await {
+                    Ok(res) => Ok(with_counts(res, &store).await),
+                    Err(e) => Err(e),
+                }
+            });
+        }
+        match self.plan(&req) {
+            Plan::Pass => Box::pin(inner.call(req)),
+            Plan::Rest(key) => {
+                let held = store.lookup(false, &key, req.headers(), Instant::now());
+                let asked = req.headers().clone();
+                if let Some(held) = &held {
+                    if let Some((name, value)) = &held.validator {
+                        req.headers_mut().insert(name.clone(), value.clone());
+                        req.extensions_mut().insert(Revalidating);
+                    }
+                }
+                let sent: BoxFuture<Result<Response<Body>, S::Error>> = Box::pin(inner.call(req));
+                Box::pin(async move {
+                    match sent.await {
+                        Ok(res) => Ok(store.answered_rest(key, held, &asked, res)),
+                        Err(e) => Err(e),
+                    }
+                })
+            }
+            Plan::Graphql => {
+                let book = self.book.clone();
+                let token = self.token;
+                Box::pin(async move {
+                    let (req, body) = match peek_graphql(req).await {
+                        Ok(peeked) => peeked,
+                        Err(bad) => return Ok(bad),
+                    };
+                    let Some(key) = body.as_deref().and_then(|b| store.graphql_key(token, &req, b)) else {
+                        let sent: BoxFuture<Result<Response<Body>, S::Error>> = Box::pin(inner.call(req));
+                        return sent.await;
+                    };
+                    if let Some(kept) = store.lookup(true, &key, req.headers(), Instant::now()) {
+                        let caller = req.extensions().get::<Caller>().cloned().unwrap_or_else(|| Caller {
+                            label: "unknown".into(),
+                            ..Caller::default()
+                        });
+                        book.record(Entry {
+                            ts: now(),
+                            caller,
+                            method: req.method().to_string(),
+                            path: req.uri().path().to_string(),
+                            op: body.as_deref().and_then(graphql_operation),
+                            status: Some(StatusCode::OK.as_u16()),
+                            rate: Rate::default(),
+                            ms: 0,
+                            refused: None,
+                            cache: Some(TTL_HIT.to_string()),
+                        });
+                        return Ok(replay(kept.body.clone(), kept.headers.clone(), TTL_HIT));
+                    }
+                    let asked = req.headers().clone();
+                    let sent: BoxFuture<Result<Response<Body>, S::Error>> = Box::pin(inner.call(req));
+                    match sent.await {
+                        Ok(res) => Ok(store.answered_graphql(key, &asked, res)),
+                        Err(e) => Err(e),
+                    }
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::convert::Infallible;
+
+    type Seen = Arc<Mutex<Vec<(Method, String, HeaderMap)>>>;
+    type Answer = Arc<dyn Fn(&Method, &HeaderMap, usize) -> Response<Body> + Send + Sync>;
+
+    /// A fake upstream: keeps each request's method, path and headers, and answers with
+    /// `answer(method, headers, n)`, `n` counting the requests from 1.
+    #[derive(Clone)]
+    struct Fake {
+        seen: Seen,
+        answer: Answer,
+    }
+
+    impl Fake {
+        fn new(answer: impl Fn(&Method, &HeaderMap, usize) -> Response<Body> + Send + Sync + 'static) -> Fake {
+            Fake {
+                seen: Seen::default(),
+                answer: Arc::new(answer),
+            }
+        }
+
+        fn sent(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+
+        /// The `If-None-Match` of the `i`th request (from 0).
+        fn if_none_match(&self, i: usize) -> Option<String> {
+            let seen = self.seen.lock().unwrap();
+            seen[i].2.get(IF_NONE_MATCH).map(|v| v.to_str().unwrap().to_string())
+        }
+    }
+
+    impl Service<Request<Body>> for Fake {
+        type Response = Response<Body>;
+        type Error = Infallible;
+        type Future = BoxFuture<Result<Response<Body>, Infallible>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: Request<Body>) -> Self::Future {
+            let (parts, _body) = req.into_parts();
+            let n = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push((parts.method.clone(), parts.uri.to_string(), parts.headers.clone()));
+                seen.len()
+            };
+            let res = (self.answer)(&parts.method, &parts.headers, n);
+            Box::pin(async move { Ok(res) })
+        }
+    }
+
+    /// An answer with this status, these headers and this body, and GitHub's rate-limit
+    /// remaining set to `remaining`.
+    fn answer(status: StatusCode, headers: &[(&str, &str)], body: String, remaining: usize) -> Response<Body> {
+        let mut r = Response::new(full(body));
+        *r.status_mut() = status;
+        for (k, v) in headers {
+            r.headers_mut()
+                .append(HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+        }
+        r.headers_mut()
+            .insert("x-ratelimit-remaining", HeaderValue::from(5000 - remaining));
+        r
+    }
+
+    /// GitHub, roughly: a 304 to `If-None-Match: "v1"`, else a 200 with ETag `"v1"` whose body
+    /// says which request it answered.
+    fn github() -> Fake {
+        Fake::new(|_, h, n| {
+            if h.get(IF_NONE_MATCH).is_some_and(|v| v == "\"v1\"") {
+                answer(StatusCode::NOT_MODIFIED, &[("etag", "\"v1\"")], String::new(), n)
+            } else {
+                answer(StatusCode::OK, &[("etag", "\"v1\"")], format!("answer {n}"), n)
+            }
+        })
+    }
+
+    fn layer(store: &Arc<CacheStore>, token: &str) -> CacheLayer {
+        CacheLayer::new(store.clone(), Arc::new(Book::default()), Some(token))
+    }
+
+    fn store(o: CacheOptions) -> Arc<CacheStore> {
+        Arc::new(CacheStore::new(o))
+    }
+
+    /// Send one request through `svc` as a caller of `kind`; the status, headers and body.
+    async fn send<S>(
+        svc: &mut S,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        kind: Kind,
+    ) -> (StatusCode, HeaderMap, String)
+    where
+        S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>,
+    {
+        let mut b = Request::builder().method(method).uri(path);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let mut req = b.header(CONTENT_LENGTH, body.len()).body(full(body.to_string())).unwrap();
+        req.extensions_mut().insert(Caller {
+            label: "test".into(),
+            kind,
+            ..Caller::default()
+        });
+        std::future::poll_fn(|cx| svc.poll_ready(cx)).await.unwrap();
+        let res = svc.call(req).await.unwrap();
+        let (parts, body) = res.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        (parts.status, parts.headers, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    const BG: Kind = Kind::Background;
+
+    #[tokio::test]
+    async fn a_repeat_get_sends_if_none_match_and_a_304_replays_the_kept_200() {
+        let up = github();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        let (status, h, body) = send(&mut svc, Method::GET, "/repos/o/r/pulls/7?per_page=100", &[], "", BG).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "answer 1"));
+        assert!(h.get(CACHE_HEADER).is_none());
+        assert_eq!(up.if_none_match(0), None);
+
+        let (status, h, body) = send(&mut svc, Method::GET, "/repos/o/r/pulls/7?per_page=100", &[], "", BG).await;
+        assert_eq!(up.if_none_match(1).as_deref(), Some("\"v1\""));
+        assert_eq!(status, StatusCode::OK, "the 304 is given back as the kept 200");
+        assert_eq!(body, "answer 1");
+        assert_eq!(h[CACHE_HEADER], REVALIDATED);
+        assert_eq!(h["x-ratelimit-remaining"], "4998", "the 304's fresh rate limit, not the 200's");
+        assert_eq!(h[ETAG], "\"v1\"");
+
+        // another query string is another answer
+        let (_, _, body) = send(&mut svc, Method::GET, "/repos/o/r/pulls/7?per_page=50", &[], "", BG).await;
+        assert_eq!(body, "answer 3");
+        assert_eq!(up.if_none_match(2), None);
+        // and another Accept
+        let accept = [("accept", "application/vnd.github.raw+json")];
+        send(&mut svc, Method::GET, "/repos/o/r/pulls/7?per_page=100", &accept, "", BG).await;
+        assert_eq!(up.if_none_match(3), None);
+        assert_eq!(svc.store.counts()["rest"]["revalidated"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_different_token_does_not_get_another_tokens_kept_answer() {
+        let shared = store(CacheOptions::default());
+        let up = github();
+        let mut a = layer(&shared, "token-a").layer(up.clone());
+        let mut b = layer(&shared, "token-b").layer(up.clone());
+        assert_eq!(send(&mut a, Method::GET, "/user", &[], "", BG).await.2, "answer 1");
+        let (_, h, body) = send(&mut b, Method::GET, "/user", &[], "", BG).await;
+        assert_eq!(up.if_none_match(1), None, "token b has nothing kept");
+        assert_eq!(body, "answer 2");
+        assert!(h.get(CACHE_HEADER).is_none());
+        // each token revalidates its own
+        assert_eq!(send(&mut a, Method::GET, "/user", &[], "", BG).await.2, "answer 1");
+        assert_eq!(send(&mut b, Method::GET, "/user", &[], "", BG).await.2, "answer 2");
+        assert_eq!(shared.counts()["rest"]["kept"], 2);
+        let shown = format!("{shared:?} {:?}", layer(&shared, "token-a"));
+        assert!(!shown.contains("token-a") && !shown.contains("token-b"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_callers_own_if_none_match_passes_through_untouched() {
+        let up = github();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+        let (status, h, body) = send(&mut svc, Method::GET, "/user", &[("if-none-match", "\"v0\"")], "", BG).await;
+        assert_eq!(up.if_none_match(1).as_deref(), Some("\"v0\""), "the caller's, not the kept one's");
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "answer 2"));
+        assert!(h.get(CACHE_HEADER).is_none());
+        let (status, h, body) = send(&mut svc, Method::GET, "/user", &[("if-none-match", "\"v1\"")], "", BG).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "the caller's own 304 comes back as a 304");
+        assert_eq!(body, "");
+        assert!(h.get(CACHE_HEADER).is_none());
+        assert_eq!(up.sent(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_post_is_never_kept() {
+        let up = github();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        for _ in 0..2 {
+            send(&mut svc, Method::POST, "/repos/o/r/issues", &[], r#"{"title":"x"}"#, BG).await;
+        }
+        assert_eq!(up.sent(), 2);
+        assert_eq!(up.if_none_match(1), None);
+        // nor a PATCH
+        send(&mut svc, Method::PATCH, "/repos/o/r/issues/1", &[], "{}", BG).await;
+        send(&mut svc, Method::PATCH, "/repos/o/r/issues/1", &[], "{}", BG).await;
+        assert_eq!(up.if_none_match(3), None);
+        assert_eq!(svc.store.counts()["rest"]["kept"], 0);
+    }
+
+    #[tokio::test]
+    async fn answers_that_must_not_be_kept_are_not() {
+        for (why, headers, status) in [
+            ("no-store", vec![("cache-control", "private, no-store")], StatusCode::OK),
+            ("a cookie", vec![("set-cookie", "s=1")], StatusCode::OK),
+            ("vary *", vec![("vary", "*")], StatusCode::OK),
+            ("not a 200", vec![], StatusCode::NON_AUTHORITATIVE_INFORMATION),
+        ] {
+            let up = Fake::new(move |_, _, n| {
+                let mut hs = headers.clone();
+                hs.push(("etag", "\"v1\""));
+                answer(status, &hs, format!("answer {n}"), n)
+            });
+            let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+            send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+            send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+            assert_eq!(up.if_none_match(1), None, "{why}");
+            assert_eq!(svc.store.counts()["rest"]["kept"], 0, "{why}");
+        }
+        // no validator: nothing to revalidate with
+        let up = Fake::new(|_, _, n| answer(StatusCode::OK, &[], format!("answer {n}"), n));
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+        assert_eq!(svc.store.counts()["rest"]["kept"], 0);
+        // private is kept: it is kept per token
+        let up = Fake::new(|_, h, n| {
+            if h.contains_key(IF_NONE_MATCH) {
+                answer(StatusCode::NOT_MODIFIED, &[], String::new(), n)
+            } else {
+                answer(StatusCode::OK, &[("etag", "\"v1\""), ("cache-control", "private, max-age=60")], "x".into(), n)
+            }
+        });
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+        assert_eq!(send(&mut svc, Method::GET, "/user", &[], "", BG).await.2, "x");
+        assert!(up.if_none_match(1).is_some());
+        // rate_limit and uploads go on untouched
+        let up = github();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        for path in ["/rate_limit", "/rate_limit", "/uploads/x", "/uploads/x"] {
+            send(&mut svc, Method::GET, path, &[], "", BG).await;
+        }
+        assert_eq!((up.if_none_match(1), up.if_none_match(3)), (None, None));
+    }
+
+    #[tokio::test]
+    async fn the_size_caps_hold() {
+        let o = CacheOptions {
+            entries: 2,
+            body_max: 16,
+            ..CacheOptions::default()
+        };
+        let up = Fake::new(|_, h, n| {
+            if h.get(IF_NONE_MATCH).is_some_and(|v| v == "\"v1\"") {
+                answer(StatusCode::NOT_MODIFIED, &[], String::new(), n)
+            } else {
+                answer(StatusCode::OK, &[("etag", "\"v1\"")], format!("answer {n}"), n)
+            }
+        });
+        let mut svc = layer(&store(o), "t").layer(up.clone());
+        for path in ["/a", "/b", "/c"] {
+            send(&mut svc, Method::GET, path, &[], "", BG).await;
+        }
+        assert_eq!(svc.store.counts()["rest"]["kept"], 2, "at most two");
+        // /a was the least recently used, so it went
+        send(&mut svc, Method::GET, "/a", &[], "", BG).await;
+        assert_eq!(up.if_none_match(3), None);
+        // /c was kept (and /b went for /a)
+        send(&mut svc, Method::GET, "/c", &[], "", BG).await;
+        assert_eq!(up.if_none_match(4).as_deref(), Some("\"v1\""));
+        send(&mut svc, Method::GET, "/b", &[], "", BG).await;
+        assert_eq!(up.if_none_match(5), None);
+
+        // a body over the cap is given whole and not kept, whether its length was declared or not
+        let big = "x".repeat(17);
+        let body = big.clone();
+        let up = Fake::new(move |_, _, n| answer(StatusCode::OK, &[("etag", "\"v1\"")], body.clone(), n));
+        let mut svc = layer(&store(o), "t").layer(up.clone());
+        assert_eq!(send(&mut svc, Method::GET, "/big", &[], "", BG).await.2, big);
+        send(&mut svc, Method::GET, "/big", &[], "", BG).await;
+        assert_eq!(up.if_none_match(1), None);
+        let declared = Fake::new(|_, _, n| answer(StatusCode::OK, &[("etag", "\"v1\""), ("content-length", "17")], "x".repeat(17), n));
+        let mut svc = layer(&store(o), "t").layer(declared.clone());
+        send(&mut svc, Method::GET, "/big", &[], "", BG).await;
+        send(&mut svc, Method::GET, "/big", &[], "", BG).await;
+        assert_eq!(declared.if_none_match(1), None);
+        assert_eq!(svc.store.counts()["rest"]["kept"], 0);
+    }
+
+    #[test]
+    fn the_byte_cap_drops_the_oldest_and_refuses_what_never_fits() {
+        let mut l: Lru<&str, u8> = Lru::new(10, 100);
+        assert!(l.put("a", 1, 60));
+        assert!(l.put("b", 2, 30));
+        assert!(l.put("c", 3, 30), "a goes to make room");
+        assert_eq!((l.get(&"a"), l.get(&"b"), l.get(&"c")), (None, Some(2), Some(3)));
+        assert_eq!(l.bytes, 60);
+        assert!(!l.put("d", 4, 101));
+        assert_eq!(l.len(), 2);
+    }
+
+    fn graphql() -> Fake {
+        Fake::new(|_, _, n| {
+            let body = format!(r#"{{"data":{{"viewer":{{"login":"octocat","n":{n}}}}}}}"#);
+            answer(StatusCode::OK, &[("content-type", "application/json")], body, n)
+        })
+    }
+
+    const QUERY: &str = r#"{"query":"query Viewer { viewer { login } }","variables":{"a":1}}"#;
+
+    #[tokio::test]
+    async fn a_background_graphql_query_is_answered_from_the_cache_within_the_ttl() {
+        let up = graphql();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        let (_, _, first) = send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        let (status, h, again) = send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        assert_eq!(up.sent(), 1);
+        assert_eq!((status, again.as_str()), (StatusCode::OK, first.as_str()));
+        assert_eq!(h[CACHE_HEADER], TTL_HIT);
+        // other variables are another query
+        let other = r#"{"query":"query Viewer { viewer { login } }","variables":{"a":2}}"#;
+        send(&mut svc, Method::POST, "/graphql", &[], other, BG).await;
+        assert_eq!(up.sent(), 2);
+        // and the hit was written into the book, marked
+        let t = svc.book.totals(now());
+        assert_eq!(t["cached"], 1, "{t}");
+        assert_eq!(t["calls"], 0, "the book had only the hit: {t}");
+        assert_eq!(svc.store.counts()["graphql"]["hits"], 1);
+
+        // with the GraphQL TTL off, every query goes
+        let up = graphql();
+        let o = CacheOptions {
+            graphql_ttl: Duration::ZERO,
+            ..CacheOptions::default()
+        };
+        let mut svc = layer(&store(o), "t").layer(up.clone());
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        assert_eq!(up.sent(), 2);
+    }
+
+    #[test]
+    fn a_kept_graphql_answer_is_given_until_its_ttl() {
+        let s = CacheStore::new(CacheOptions::default());
+        let key = Key {
+            token: 1,
+            target: "/graphql".into(),
+            headers: [None, None, None],
+            document: Some(7),
+        };
+        let at = Instant::now();
+        let kept = Kept {
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"{}"),
+            vary: vec![],
+            validator: None,
+            at,
+        };
+        s.put(true, key.clone(), kept);
+        let none = HeaderMap::new();
+        assert!(s.lookup(true, &key, &none, at + GRAPHQL_TTL - Duration::from_millis(1)).is_some());
+        assert!(s.lookup(true, &key, &none, at + GRAPHQL_TTL).is_none());
+        assert!(s.lookup(true, &key, &none, at).is_none(), "an expired answer is dropped");
+    }
+
+    #[tokio::test]
+    async fn a_graphql_mutation_is_never_kept() {
+        assert!(is_query("query Viewer { viewer { login } }"));
+        assert!(is_query("{ viewer { login } }"));
+        assert!(!is_query("mutation M { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"));
+        assert!(!is_query("query Q { a }\nmutation M { b }"));
+        assert!(!is_query("subscription S { a }"));
+        let up = graphql();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        let m = r#"{"query":"mutation M { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"}"#;
+        for _ in 0..2 {
+            let (_, h, _) = send(&mut svc, Method::POST, "/graphql", &[], m, BG).await;
+            assert!(h.get(CACHE_HEADER).is_none());
+        }
+        assert_eq!(up.sent(), 2);
+        assert_eq!(svc.store.counts()["graphql"]["kept"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_key_runs_graphql_query_is_not_answered_from_the_cache() {
+        let up = graphql();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        let (_, h, body) = send(&mut svc, Method::POST, "/graphql", &[], QUERY, Kind::KeyRun).await;
+        assert_eq!(up.sent(), 2, "the key run went to GitHub");
+        assert!(h.get(CACHE_HEADER).is_none());
+        assert!(body.contains(r#""n":2"#), "{body}");
+        // and a key run's answer is not kept for anyone
+        let up = graphql();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, Kind::KeyRun).await;
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        assert_eq!(up.sent(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_graphql_answer_with_errors_is_not_kept() {
+        let up = Fake::new(|_, _, n| {
+            answer(StatusCode::OK, &[], r#"{"data":null,"errors":[{"type":"RATE_LIMITED"}]}"#.into(), n)
+        });
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        assert_eq!(up.sent(), 2);
+    }
+
+    #[tokio::test]
+    async fn no_cache_passes_everything_on() {
+        let up = github();
+        let mut svc = layer(&store(CacheOptions::off()), "t").layer(up.clone());
+        send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+        send(&mut svc, Method::GET, "/user", &[], "", BG).await;
+        assert_eq!(up.if_none_match(1), None);
+    }
+}

@@ -5,7 +5,9 @@
 //! the answer (`x-ratelimit-resource`, `-limit`, `-remaining`, `-used`, `-reset`). The query
 //! string is never logged: its values may hold anything. A request for [`SPEND_PATH`] is
 //! answered here and never forwarded. The Budget layer, above this one, writes each call it
-//! refuses into the same [`Book`], marked `refused`.
+//! refuses into the same [`Book`], marked `refused`. A 304 to the Cache layer's own conditional
+//! request is marked `cache: "revalidated"`, and the Cache writes each GraphQL query it answered
+//! itself, marked `cache: "ttl"`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -24,6 +26,7 @@ use serde_json::{Map, Value, json};
 use tower_layer::Layer;
 use tower_service::Service;
 
+use super::cache::{REVALIDATED, Revalidating, TTL_HIT};
 use super::who::Caller;
 use super::{Body, BoxFuture, full, json_response, now, plain};
 
@@ -87,6 +90,11 @@ pub struct Entry {
     /// layer); absent for a call that went on
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// what the Cache layer did: `revalidated` (GitHub said 304 to its conditional request and
+    /// the caller got the kept 200) or `ttl` (it answered a GraphQL query itself, never sending
+    /// it); absent otherwise
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<String>,
 }
 
 /// The name of a named GraphQL operation (`query Name …`, `mutation Name …`), skipping leading
@@ -127,18 +135,25 @@ pub fn graphql_operation(body: &[u8]) -> Option<String> {
 /// within each caller), and per resource the calls and the last rate-limit numbers seen.
 /// Calls whose answer had no `x-ratelimit-resource` count under `none`. A call the hub refused
 /// was never sent, so it is not a call: it counts under its caller's `refused`, by reason, and
-/// in the overall `refused`.
+/// in the overall `refused`. A GraphQL query the cache answered was not sent either: it counts
+/// under its caller's `cached` and in the overall `cached`.
 pub fn totals<'a>(entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Value {
     let since = now.saturating_sub(WINDOW);
     let mut calls = 0u64;
     let mut refused = 0u64;
-    let mut callers: BTreeMap<String, (u64, BTreeMap<String, u64>, BTreeMap<String, u64>)> = BTreeMap::new();
+    let mut cached = 0u64;
+    let mut callers: BTreeMap<String, (u64, BTreeMap<String, u64>, BTreeMap<String, u64>, u64)> = BTreeMap::new();
     let mut resources: BTreeMap<String, (u64, Rate)> = BTreeMap::new();
     for e in entries.into_iter().filter(|e| e.ts >= since && e.ts <= now) {
         let c = callers.entry(e.caller.label.clone()).or_default();
         if let Some(why) = &e.refused {
             refused += 1;
             *c.2.entry(why.clone()).or_default() += 1;
+            continue;
+        }
+        if e.cache.as_deref() == Some(TTL_HIT) {
+            cached += 1;
+            c.3 += 1;
             continue;
         }
         calls += 1;
@@ -153,7 +168,7 @@ pub fn totals<'a>(entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Val
     }
     let callers: Map<String, Value> = callers
         .into_iter()
-        .map(|(name, (n, by, no))| (name, json!({"calls": n, "resources": by, "refused": no})))
+        .map(|(name, (n, by, no, hit))| (name, json!({"calls": n, "resources": by, "refused": no, "cached": hit})))
         .collect();
     let resources: Map<String, Value> = resources
         .into_iter()
@@ -173,6 +188,7 @@ pub fn totals<'a>(entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Val
         "now": now,
         "calls": calls,
         "refused": refused,
+        "cached": cached,
         "callers": callers,
         "resources": resources,
     })
@@ -315,6 +331,7 @@ where
             });
             let method = req.method().to_string();
             let path = req.uri().path().to_string();
+            let revalidating = req.extensions().get::<Revalidating>().is_some();
             let (req, op) = match peek_graphql(req).await {
                 Ok((req, body)) => (req, body.as_deref().and_then(graphql_operation)),
                 Err(refused) => return Ok(refused),
@@ -334,6 +351,7 @@ where
                 rate,
                 ms: started.elapsed().as_millis() as u64,
                 refused: None,
+                cache: (revalidating && status == Some(StatusCode::NOT_MODIFIED.as_u16())).then(|| REVALIDATED.to_string()),
             });
             res
         })
@@ -415,6 +433,7 @@ mod tests {
             },
             ms: 1,
             refused: None,
+            cache: None,
         }
     }
 

@@ -292,6 +292,7 @@ fn refused(caller: Caller, method: &Method, path: String, op: Option<String>, ra
         rate,
         ms: 0,
         refused: Some(why.to_string()),
+        cache: None,
     }
 }
 

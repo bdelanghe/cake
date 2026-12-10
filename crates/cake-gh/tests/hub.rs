@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use cake_gh::hub::{Hub, LOOP_LIMIT, Options, lease, now};
+use cake_gh::hub::{CacheOptions, Hub, LOOP_LIMIT, Options, lease, now};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
@@ -66,7 +66,8 @@ impl Rates {
 
 /// A fake GitHub on loopback, plain http: answers every request with GitHub's rate-limit
 /// headers from `Rates` (`graphql` for `POST /graphql`, `core` otherwise), 404 under
-/// `/missing`, `GET /rate_limit` with the `core` and `graphql` pools in its body and no
+/// `/missing`, ETag `"v1"` under `/cached/` (and a 304 to `If-None-Match: "v1"` there),
+/// `GET /rate_limit` with the `core` and `graphql` pools in its body and no
 /// rate-limit headers, and keeps each request it saw, whole.
 async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -93,6 +94,8 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                     ("200 OK", None, body)
                 } else if req.starts_with("GET /missing") {
                     ("404 Not Found", Some("core"), r#"{"message":"Not Found"}"#.to_string())
+                } else if req.starts_with("GET /cached/") && req.to_ascii_lowercase().contains("\r\nif-none-match: \"v1\"\r\n") {
+                    ("304 Not Modified", Some("core"), String::new())
                 } else {
                     ("200 OK", Some("core"), r#"{"login":"octocat"}"#.to_string())
                 };
@@ -107,8 +110,10 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                     }
                     None => String::new(),
                 };
+                // under /cached/, every answer has an ETag
+                let etag = if req.starts_with("GET /cached/") { "ETag: \"v1\"\r\n" } else { "" };
                 let res = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}{etag}Connection: close\r\n\r\n{body}",
                     body.len()
                 );
                 s.write_all(res.as_bytes()).await.unwrap();
@@ -156,6 +161,7 @@ async fn start_with(loop_limit: usize, on_reserve: Option<Vec<String>>) -> Runni
         leases: Some(leases.clone()),
         loop_limit,
         on_reserve,
+        cache: CacheOptions::default(),
     })
     .await
     .unwrap();
@@ -343,6 +349,7 @@ async fn an_upstream_that_cannot_be_reached_is_a_502_and_still_logged() {
         leases: None,
         loop_limit: LOOP_LIMIT,
         on_reserve: None,
+        cache: CacheOptions::default(),
     })
     .await
     .unwrap();
@@ -367,6 +374,7 @@ async fn the_hub_refuses_a_listener_off_this_machine_and_a_live_socket() {
         leases: None,
         loop_limit: LOOP_LIMIT,
         on_reserve: None,
+        cache: CacheOptions::default(),
     };
     let e = Hub::bind(opts(None, "0.0.0.0:0")).await.err().unwrap();
     assert!(format!("{e}").contains("not a loopback address"), "{e}");
@@ -569,13 +577,15 @@ async fn a_caller_repeating_one_request_is_refused_as_a_loop_and_a_key_run_is_no
     assert_eq!(v["request"], "POST /graphql (Q1)");
     let q2 = r#"{"query":"query Q2 { viewer { login } }"}"#;
     assert_eq!(on_tcp(hub.tcp, "POST", "/graphql", &[poller], q2).await.0, 200);
-    assert_eq!(hub.sent(), 9);
+    // Budget counts the loop above the cache: the second and third Q1 were answered from the
+    // cache, and still counted
+    assert_eq!(hub.sent(), 7);
 
     // a key run is exempt
     for _ in 0..5 {
         assert_eq!(on_tcp(hub.tcp, "GET", "/repos/o/r/pulls/7", &[poller, KEY_RUN], "").await.0, 200);
     }
-    assert_eq!(hub.sent(), 14);
+    assert_eq!(hub.sent(), 12);
 
     let refused: Vec<String> = lines(&hub.log)
         .iter()
@@ -619,4 +629,92 @@ async fn the_reserve_command_runs_once_a_window() {
     let mut got: Vec<&str> = text.lines().collect();
     got.sort();
     assert_eq!(got, [format!("core 1300 {next}"), format!("core 1400 {first}")]);
+}
+
+#[tokio::test]
+async fn a_repeat_get_is_revalidated_and_githubs_304_comes_back_as_the_kept_200() {
+    let hub = start().await;
+    let reset = now() + 600;
+    hub.rates.set("core", 4000, reset);
+    let path = "/cached/repos/o/r/pulls/7?per_page=100";
+    let (status, head, body) = on_socket(&hub.socket, "GET", path, &[], "").await;
+    assert_eq!((status, body.as_str()), (200, r#"{"login":"octocat"}"#));
+    assert!(!head.contains("x-cake-cache"), "{head}");
+
+    hub.rates.set("core", 3990, reset);
+    let (status, head, body) = on_socket(&hub.socket, "GET", path, &[], "").await;
+    assert_eq!(status, 200, "{head}");
+    assert_eq!(body, r#"{"login":"octocat"}"#, "the kept body: the 304 had none");
+    assert!(head.contains("\r\nx-cake-cache: revalidated"), "{head}");
+    assert!(head.contains("\r\nx-ratelimit-remaining: 3990"), "the 304's fresh numbers: {head}");
+    assert!(head.contains("\r\ncontent-type: application/json"), "{head}");
+
+    // what GitHub saw: the first plain, the second conditional, both under the hub's token
+    let seen: Vec<String> = hub.seen.lock().unwrap().iter().map(|r| r.to_ascii_lowercase()).collect();
+    assert_eq!(seen.len(), 2);
+    assert!(!seen[0].contains("if-none-match"), "{}", seen[0]);
+    assert!(seen[1].contains("\r\nif-none-match: \"v1\"\r\n"), "{}", seen[1]);
+    assert!(seen[1].contains(&format!("\r\nauthorization: token {HUB_TOKEN}\r\n")), "{}", seen[1]);
+
+    // a caller's own If-None-Match goes as it came, and GitHub's 304 comes back as a 304
+    let (status, head, _) = on_socket(&hub.socket, "GET", path, &[("If-None-Match", "\"v1\"")], "").await;
+    assert_eq!(status, 304, "{head}");
+    assert!(!head.contains("x-cake-cache"), "{head}");
+    assert_eq!(hub.sent(), 3);
+
+    // the spend log has the 304s as they were, the cache's marked
+    let logged = lines(&hub.log);
+    let got: Vec<(u64, Option<&str>)> = logged
+        .iter()
+        .map(|l| (l["status"].as_u64().unwrap(), l["cache"].as_str()))
+        .collect();
+    assert_eq!(got, [(200, None), (304, Some("revalidated")), (304, None)]);
+    assert_eq!(logged[1]["remaining"], 3990);
+
+    let (_, _, body) = on_tcp(hub.tcp, "GET", "/_cake/spend", &[], "").await;
+    let t: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(t["calls"], 3, "{t}");
+    assert_eq!(t["cache"]["rest"]["kept"], 1, "{t}");
+    assert_eq!(t["cache"]["rest"]["revalidated"], 1, "{t}");
+}
+
+#[tokio::test]
+async fn a_background_graphql_query_is_answered_from_the_cache_and_a_key_run_is_not() {
+    let hub = start().await;
+    let q = r#"{"query":"query Viewer { viewer { login } }","variables":{"n":1}}"#;
+    let bg = [("X-Cake-Caller", "fleet-watch")];
+    let (status, _, first) = on_tcp(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert_eq!(status, 200);
+    let (status, head, again) = on_tcp(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert_eq!((status, again.as_str()), (200, first.as_str()));
+    assert!(head.contains("\r\nx-cake-cache: ttl"), "{head}");
+    assert_eq!(hub.sent(), 1, "GitHub never saw the second");
+
+    // a key run's query goes
+    let land = [("X-Cake-Caller", "cake-land"), KEY_RUN];
+    let (_, head, _) = on_tcp(hub.tcp, "POST", "/graphql", &land, q).await;
+    assert!(!head.contains("x-cake-cache"), "{head}");
+    assert_eq!(hub.sent(), 2);
+
+    // a mutation is never kept
+    let m = r#"{"query":"mutation Star { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"}"#;
+    on_tcp(hub.tcp, "POST", "/graphql", &bg, m).await;
+    let (_, head, _) = on_tcp(hub.tcp, "POST", "/graphql", &bg, m).await;
+    assert!(!head.contains("x-cake-cache"), "{head}");
+    assert_eq!(hub.sent(), 4);
+
+    let logged = lines(&hub.log);
+    assert_eq!(logged.len(), 5, "the hit is logged too");
+    assert_eq!(logged[1]["cache"], "ttl");
+    assert_eq!(logged[1]["op"], "Viewer");
+    assert_eq!(logged[1]["caller"], "fleet-watch");
+    assert!(logged[0].get("cache").is_none() && logged[2].get("cache").is_none());
+
+    let (_, _, body) = on_tcp(hub.tcp, "GET", "/_cake/spend", &[], "").await;
+    let t: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(t["calls"], 4, "the hit was never sent: {t}");
+    assert_eq!(t["cached"], 1, "{t}");
+    assert_eq!(t["callers"]["fleet-watch"]["calls"], 3, "{t}");
+    assert_eq!(t["callers"]["fleet-watch"]["cached"], 1, "{t}");
+    assert_eq!(t["cache"]["graphql"]["hits"], 1, "{t}");
 }
