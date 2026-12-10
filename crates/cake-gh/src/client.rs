@@ -1,8 +1,16 @@
 //! A blocking client for `cake serve pr --github <where>`. Two transports:
 //! - `--github gh`: real GitHub through the GitHub CLI (`gh api`). gh reads its own token from its
-//!   keyring at run time; cake never reads, holds, prints or stores a credential.
+//!   keyring at run time (or the caller's `GH_TOKEN`), unless the [`Client`] was given one.
 //! - `--github http://127.0.0.1:PORT`: plain HTTP/1.1 to a LOOPBACK fakehub; any other URL is
 //!   refused before a socket is opened.
+//!
+//! A token belongs to one [`Client`], never to the process: two clients may act as two accounts.
+//! It is sent to github.com alone ([`TOKEN_HOST`]): gh gets it as its `GH_TOKEN`, in its
+//! environment only (never an argument, never the body), with `--hostname github.com` and
+//! `GH_HOST=github.com` whatever the caller's `GH_HOST` says, and without the caller's
+//! `GITHUB_TOKEN` or enterprise tokens beside it. A request path that is a URL of its own is
+//! refused, and a loopback fakehub is never given a token. Without a token nothing changes: gh
+//! decides who it is and which host it asks, as before.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -34,14 +42,87 @@ fn loopback_authority(base: &str) -> Result<String> {
     })
 }
 
-/// Send one request; returns (status, JSON body, `Null` when the body is empty or not JSON).
-pub fn send(base: &str, req: &Request) -> Result<(u16, Value)> {
-    if base == "gh" {
-        return send_gh(
-            &std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
-            req,
-        );
+/// The one host a [`Token`] is ever sent to (its API is api.github.com).
+pub const TOKEN_HOST: &str = "github.com";
+
+/// A GitHub token a [`Client`] sends with. It has no `Display`, and its `Debug` shows nothing of it.
+pub struct Token(String);
+
+impl Token {
+    pub fn new(s: impl Into<String>) -> Self {
+        Token(s.into())
     }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(***)")
+    }
+}
+
+/// Where requests go (`base`, as [`send`] takes it: `gh` or a loopback fakehub) and the token
+/// they carry, when this client has one. Make one per repository (or per account) to act as.
+#[derive(Debug)]
+pub struct Client {
+    base: String,
+    token: Option<Token>,
+}
+
+impl Client {
+    /// No token of its own: gh's keyring (or the caller's `GH_TOKEN`) decides, as [`send`] does.
+    pub fn ambient(base: &str) -> Self {
+        Client {
+            base: base.to_string(),
+            token: None,
+        }
+    }
+
+    /// Every request of this client is sent with `token`, to github.com through gh. Any other
+    /// `base` (a loopback fakehub) is refused: a token is sent to [`TOKEN_HOST`] alone.
+    pub fn with_token(base: &str, token: Token) -> Result<Self> {
+        if base != "gh" {
+            bail!("{base}: a token is sent to {TOKEN_HOST} only, through gh (--github gh)");
+        }
+        Ok(Client {
+            base: base.to_string(),
+            token: Some(token),
+        })
+    }
+
+    /// Send one request; returns (status, JSON body, `Null` when the body is empty or not JSON).
+    pub fn send(&self, req: &Request) -> Result<(u16, Value)> {
+        if self.base == "gh" {
+            return send_gh_as(
+                &std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
+                req,
+                self.token.as_ref(),
+            );
+        }
+        if self.token.is_some() {
+            bail!("{}: a token is sent to {TOKEN_HOST} only", self.base);
+        }
+        send_http(&self.base, req)
+    }
+
+    /// [`default_branch`], asked by this client.
+    pub fn default_branch(&self, repo: &str) -> Result<String> {
+        Ok(repository_of(self, repo)?.default_branch)
+    }
+
+    /// [`run_plan`], sent by this client.
+    pub fn run_plan(&self, reqs: &[Request]) -> Result<Vec<(String, u64)>> {
+        run_plan_of(self, reqs)
+    }
+}
+
+/// Send one request; returns (status, JSON body, `Null` when the body is empty or not JSON).
+/// No token of cake's: gh decides who it is ([`Client::ambient`]).
+pub fn send(base: &str, req: &Request) -> Result<(u16, Value)> {
+    Client::ambient(base).send(req)
+}
+
+/// One request to a loopback fakehub.
+fn send_http(base: &str, req: &Request) -> Result<(u16, Value)> {
     let addr = loopback_authority(base)?;
     let payload = if req.body.is_null() {
         String::new()
@@ -95,22 +176,24 @@ pub struct Repository {
 
 /// `default_branch`'s read, with the repository's `full_name` too. The same errors.
 pub fn repository(base: &str, repo: &str) -> Result<Repository> {
+    repository_of(&Client::ambient(base), repo)
+}
+
+fn repository_of(client: &Client, repo: &str) -> Result<Repository> {
     let path = format!("/repos/{repo}");
     let unread = |why: String| {
         anyhow::anyhow!(
             "the default branch of {repo} could not be read from GitHub ({why}), so cake cannot tell which branch is its trunk; nothing is pushed"
         )
     };
-    let (status, v) = send(
-        base,
-        &Request {
+    let (status, v) = client
+        .send(&Request {
             method: "GET".into(),
             path: path.clone(),
             body: Value::Null,
             slice: None,
-        },
-    )
-    .map_err(|e| unread(format!("{e:#}")))?;
+        })
+        .map_err(|e| unread(format!("{e:#}")))?;
     if status >= 300 {
         return Err(unread(format!("GET {path} -> {status}")));
     }
@@ -144,12 +227,16 @@ fn dechunk(mut s: &str) -> String {
 /// Run a plan against `base`: PRs first, then stacks with the real numbers. Stops at the first
 /// non-2xx. Returns (slice id, PR number) in creation order.
 pub fn run_plan(base: &str, reqs: &[Request]) -> Result<Vec<(String, u64)>> {
+    run_plan_of(&Client::ambient(base), reqs)
+}
+
+fn run_plan_of(client: &Client, reqs: &[Request]) -> Result<Vec<(String, u64)>> {
     let mut made: Vec<(String, u64)> = Vec::new();
     for r in reqs {
         let mut sent = r.clone();
         substitute(&mut sent.body, &made)?;
         sent.path = substitute_path(&sent.path, &made)?;
-        let (status, reply) = send(base, &sent)?;
+        let (status, reply) = client.send(&sent)?;
         // GraphQL reports a failure as a 200 with `errors`
         if status >= 300 || reply.get("errors").is_some_and(|e| !e.is_null()) {
             bail!("{} {} -> {status}: {reply}", r.method, r.path);
@@ -165,13 +252,39 @@ pub fn run_plan(base: &str, reqs: &[Request]) -> Result<Vec<(String, u64)>> {
 /// PATH -i [--input -]`; `/graphql`: `gh api graphql -i --input -`. The status comes from the `-i`
 /// status line, so a 4xx is an answer, not an error.
 pub fn send_gh(gh: &str, req: &Request) -> Result<(u16, Value)> {
+    send_gh_as(gh, req, None)
+}
+
+/// [`send_gh`], with `token` (when given) as gh's `GH_TOKEN`, for github.com alone: gh is run
+/// with `--hostname github.com` and `GH_HOST=github.com`, without the caller's `GITHUB_TOKEN`,
+/// `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`, and a path that is not a plain API path
+/// (a URL, `//host/…`) is refused before gh is started. With `None` it is [`send_gh`] unchanged.
+pub fn send_gh_as(gh: &str, req: &Request, token: Option<&Token>) -> Result<(u16, Value)> {
     use std::process::{Command, Stdio};
+    if token.is_some()
+        && (!req.path.starts_with('/') || req.path.starts_with("//") || req.path.contains("://"))
+    {
+        bail!(
+            "{}: not an API path on {TOKEN_HOST}; a token is sent to {TOKEN_HOST} only, so nothing was sent",
+            req.path
+        );
+    }
     let mut c = Command::new(gh);
+    if let Some(t) = token {
+        c.env("GH_TOKEN", &t.0)
+            .env("GH_HOST", TOKEN_HOST)
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_ENTERPRISE_TOKEN")
+            .env_remove("GITHUB_ENTERPRISE_TOKEN");
+    }
     c.arg("api");
     if req.path == "/graphql" {
         c.arg("graphql");
     } else {
         c.args(["-X", &req.method, req.path.trim_start_matches('/')]);
+    }
+    if token.is_some() {
+        c.args(["--hostname", TOKEN_HOST]);
     }
     c.arg("-i");
     let body = (!req.body.is_null()).then(|| req.body.to_string());

@@ -220,6 +220,57 @@ fn a_targets_file_says_whether_and_from_where_it_is_served() {
     assert!(text.contains("served: no (not named in "), "{text}");
 }
 
+/// The GitHub account: the one a targets file declares for the repository (a `[[wip]]` that names
+/// it, else its owner's `[[bakehouse]]`), names compared without regard to case; a declaration
+/// that cannot be used is an error, not the shell's account.
+#[test]
+fn it_names_the_github_account_the_repository_acts_as() {
+    let w = world();
+    write_plan(&w);
+    // none declared
+    let v = json(&w, &[]);
+    assert_eq!(v["github"], serde_json::Value::Null);
+    let text = String::from_utf8(cake_where(&w, &w.work, &[]).stdout).unwrap();
+    assert!(text.contains("github account: not declared ("), "{text}");
+    // the owner's, spelled in another case
+    let t = w.root.join("accounts.toml");
+    let ts = t.to_str().unwrap();
+    std::fs::write(&t, "[[bakehouse]]\nowner = 'ACME'\ngh_user = 'dana'\n").unwrap();
+    let v = json(&w, &["--targets", ts]);
+    assert_eq!(v["github"]["account"], "dana");
+    let text = String::from_utf8(cake_where(&w, &w.work, &["--targets", ts]).stdout).unwrap();
+    assert!(
+        text.contains("github account: dana (declared by [[bakehouse]] owner = \"ACME\" in "),
+        "{text}"
+    );
+    // the repository's own beats its owner's
+    std::fs::write(
+        &t,
+        "[[bakehouse]]\nowner = 'acme'\ngh_user = 'dana'\n\n[[wip]]\nrepo = 'Acme/Widget'\nclone = '/x'\nbranch = 'wip/x'\ndir = '/x/cake'\ngh_user = 'widget-bot'\n",
+    )
+    .unwrap();
+    let v = json(&w, &["--targets", ts]);
+    assert_eq!(v["github"]["account"], "widget-bot");
+    assert!(
+        v["github"]["by"]
+            .as_str()
+            .unwrap()
+            .starts_with("[[wip]] repo = \"Acme/Widget\" in "),
+        "{v}"
+    );
+    // a declaration that cannot be used: an error, and no account line
+    std::fs::write(
+        &t,
+        "[[wip]]\nrepo = 'acme/widget'\nclone = '/x'\nbranch = 'wip/x'\ndir = '/x/cake'\ngh_user = ''\n",
+    )
+    .unwrap();
+    let o = cake_where(&w, &w.work, &["--targets", ts]);
+    assert!(!o.status.success());
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(said.contains("not a GitHub login"), "{said}");
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("github account:"));
+}
+
 #[test]
 fn it_answers_from_a_subdirectory_and_changes_nothing() {
     let w = world();

@@ -58,6 +58,10 @@ pub struct Target {
     /// each slice's intent from the cycles (`serve pr --intents`); absent = the wip's records alone.
     /// An order's hash covers the text rendered from it, so a changed map refuses the order.
     pub intents: Option<PathBuf>,
+    /// where the pinned wip is when this clone does not have it (a box with no push credentials):
+    /// `signed_plan::pin` fetches it from there and holds it to the pinned commit
+    #[serde(rename = "box", default)]
+    pub from_box: Option<crate::signed_plan::WipBox>,
 }
 
 impl Target {
@@ -129,6 +133,9 @@ const NOT_AN_ORDER: &str = "not an order: send exactly `cake serve <owner/repo> 
 fn is_repo(s: &str) -> bool {
     s.split('/').count() == 2
 }
+
+#[path = "signed_queue.rs"]
+pub mod queue;
 
 /// 64 lowercase hex digits.
 fn is_sha256(s: &str) -> bool {
@@ -529,8 +536,10 @@ fn slice_scope(cake: &str, t: &Target, repo: &str, slice: &str) -> Result<Branch
 /// What a plan order for `t` covers, or why there is none: the plan's base resolves here, the
 /// plan has a slice, every slice can be served on its own (the per-slice dry run `signed-orders`
 /// lists it by), and every slice bakes to a branch that may be pushed. Reads GitHub (gets only),
-/// reads origin (`git ls-remote`) and bakes dry (commits in the object store, no ref written);
-/// sends nothing.
+/// reads origin (`git ls-remote`) and bakes dry (commits in the object store, no branch written);
+/// sends nothing. A target with a box has already been read into the serving clone by
+/// `signed_plan::pin` before this runs, which writes `refs/cake/box/<branch>`, `FETCH_HEAD` and
+/// the box's objects there when the clone lacked the pinned wip.
 pub fn plan_scope(cake: &str, t: &Target, repo: &str) -> Result<PlanScope> {
     check_base(t)?;
     let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
@@ -704,9 +713,15 @@ fn push_of(b: &Branch) -> Push {
     }
 }
 
-/// One line of a `#` comment: never an order, whatever the text holds.
+/// One line of a `#` comment: never an order, whatever the text holds. Every control character
+/// and every whitespace other than a space (newlines, U+0085, U+2028, U+2029, ESC, tabs) becomes
+/// a space, so nothing a reader or a terminal shows can start another line.
 fn comment(text: &str) -> String {
-    format!("# {}", text.replace(['\n', '\r'], " "))
+    let one: String = text
+        .chars()
+        .map(|c| if c != ' ' && (c.is_control() || c.is_whitespace()) { ' ' } else { c })
+        .collect();
+    format!("# {one}")
 }
 
 /// The `#` lines that show one slice's push and everything its requests do, before it is signed.
@@ -810,7 +825,7 @@ pub fn orders(
         .filter(|t| only_repo.is_none_or(|r| t.repo == r))
     {
         if let Err(e) = check_base(t) {
-            lines.push(format!("# {}: {e:#}", t.repo));
+            lines.push(comment(&format!("{}: {e:#}", t.repo)));
             all = false;
             continue;
         }
@@ -828,7 +843,7 @@ pub fn orders(
                     lines.push(format!("cake serve {} {} plan {h}", t.repo, s.id));
                 }
                 Err(e) => {
-                    lines.push(format!("# {} {}: {e:#}", t.repo, s.id));
+                    lines.push(comment(&format!("{} {}: {e:#}", t.repo, s.id)));
                     all = false;
                 }
             }
@@ -1375,6 +1390,21 @@ mod tests {
         assert_eq!(format!("{e:#}"), "git push origin x: stale info");
         assert_eq!(reason_first(&e), "stale info (from `git push origin x`)");
         assert_eq!(reason_first(&anyhow::anyhow!("no branch")), "no branch");
+    }
+
+    #[test]
+    fn a_comment_line_never_breaks_into_another_line() {
+        let order = "cake serve o/r all 2 slices plan abc";
+        for sep in ["\n", "\r", "\u{85}", "\u{2028}", "\u{2029}", "\u{1b}[2K\r", "\t", "\u{b}", "\u{c}"] {
+            let c = comment(&format!("box{sep}{order}"));
+            assert!(c.starts_with("# box "), "{c:?}");
+            assert_eq!(c.lines().count(), 1, "{c:?}");
+            assert!(
+                !c.chars().any(|ch| ch != ' ' && (ch.is_control() || ch.is_whitespace())),
+                "{c:?}"
+            );
+            assert!(parse(&c).is_none(), "{c:?}");
+        }
     }
 
     #[test]
