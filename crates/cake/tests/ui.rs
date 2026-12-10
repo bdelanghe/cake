@@ -1378,3 +1378,59 @@ fn a_slice_cut_and_never_served_needs_him() {
     // and no more: nothing is raised for `old` or for a repository that is not on the shelf
     assert_eq!(request(&s, "GET", "/attention?page=4").0, 404);
 }
+
+/// `/mine` is all of his work in words: the one heading says how many things need him, each kind
+/// of need is one link to its first screen in `/attention`, and each baker is one link with how
+/// many cakes it has and how many of them need him. A baker not read from GitHub yet is said to
+/// be so. It stays inside the link budget and has no second page.
+#[test]
+fn mine_says_what_needs_him_and_lists_the_bakers() {
+    let s = start_with(|root| {
+        let pulls = serde_json::json!([{ "number": 1, "title": "A mark", "draft": false, "head_ref": "mark" }]);
+        // one wip with another wip branch beside it, which also has a loose branch: two needs, one cake
+        let repos = serde_json::json!([
+            { "repo": "wippy", "default_branch": "main", "ahead_by": 1, "behind_by": 0, "status": "ahead", "other_wips": ["wip/older"], "plan_slices": 2 },
+        ]);
+        let no_wip = serde_json::json!([
+            { "repo": "loose", "default_branch": "main", "pulls": pulls, "private": false },
+            { "repo": "also", "default_branch": "main", "pulls": pulls, "private": false },
+        ]);
+        let loose = serde_json::json!([
+            { "repo": "loose", "branches": [{ "name": "idea", "ahead_by": 3, "last_commit": "2026-12-08" }], "older": 0, "more": false },
+            { "repo": "also", "branches": [{ "name": "other", "ahead_by": 1, "last_commit": "2026-12-08" }], "older": 0, "more": false },
+            { "repo": "wippy", "branches": [{ "name": "third", "ahead_by": 1, "last_commit": "2026-12-08" }], "older": 0, "more": false },
+        ]);
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": repos, "no_wip": no_wip, "loose": loose });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let b = get(&s, "/mine");
+    assert!(b.contains("<h1>4 things need you</h1>"), "{b}");
+    assert_eq!(b.matches("<h1").count(), 1, "{b}");
+    // two kinds, most urgent first; the second kind starts on the second screen of /attention
+    assert!(b.contains("<h2 id=\"mine-needs\">What needs you</h2><ul role=\"list\" aria-labelledby=\"mine-needs\"><li><a href=\"/attention?page=1\">1 cake with other wip branches to fold in</a></li><li><a href=\"/attention?page=2\">3 cakes with a slice cut and never served</a></li></ul>"), "{b}");
+    assert!(get(&s, "/attention?page=1").contains("o/wippy has other wip branches"));
+    assert!(get(&s, "/attention?page=2").contains("was cut and never served"));
+    assert_eq!(request(&s, "GET", "/attention?page=4").0, 200);
+    assert_eq!(request(&s, "GET", "/attention?page=5").0, 404);
+    // four cakes on the shelf (the configured target too); three of them need him, one of them twice
+    assert!(b.contains("<li><a href=\"/?baker=o\">Cakes by o</a>: 4 cakes, 3 need you.</li>"), "{b}");
+    assert!(b.matches("<a ").count() <= 12, "{b}");
+    assert_eq!(request(&s, "GET", "/mine?page=2").0, 404);
+
+    // with nothing waiting, the heading says so
+    let quiet = start_with(|root| {
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": [] });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let b = get(&quiet, "/mine");
+    assert!(b.contains("<h1>Nothing needs you</h1>"), "{b}");
+    assert!(b.contains("<p>All caught up.</p>"), "{b}");
+    assert!(b.contains("<a href=\"/?baker=o\">Cakes by o</a>: 1 cake, none needs you.</li>"), "{b}");
+
+    // a baker GitHub has not been read for: not known, which is not the same as nothing
+    let unread = start_with(|_| {});
+    let b = get(&unread, "/mine");
+    assert!(b.contains("<h1>Not every baker has been read yet</h1>"), "{b}");
+    assert!(b.contains("<p>Nothing is known to need you so far.</p>"), "{b}");
+    assert!(b.contains("<a href=\"/?baker=o\">Cakes by o</a>: not read from GitHub yet.</li>"), "{b}");
+}
