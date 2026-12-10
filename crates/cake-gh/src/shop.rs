@@ -374,6 +374,84 @@ pub fn loose(post: Post, owner: &str, repos: &[Value], branch: &str, user: &str,
     Ok(out)
 }
 
+/// A repo's default branch with the kinds of rule on it, and one page of its open pull requests,
+/// newest first, each with its author, whether it is a draft, its base, whether it merges cleanly, what
+/// review has decided, the signature of every commit (the first 100), and its head commit's
+/// checks. Only rulesets are read; classic branch protection is not, so a repo that asks for
+/// signed commits that way has nothing on the counter.
+const COUNTER_QUERY: &str = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{name rules(first:100){nodes{type}}} pullRequests(states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:DESC}){totalCount nodes{number isDraft baseRefName mergeable reviewDecision author{login} all:commits(first:100){totalCount nodes{commit{signature{isValid}}}} head:commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}";
+
+/// The pull requests of one repo that are on the counter: plated, and waiting only for his key.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CounterRow {
+    /// the repo's name, without its owner
+    pub repo: String,
+    /// the numbers of those pull requests, newest first; never empty
+    pub numbers: Vec<u64>,
+    /// the repo has more open pull requests than the one page read (100), so there may be more
+    pub more: bool,
+}
+
+/// For each repo of `owner` named in `names`, the open pull requests of `user` that wait only on
+/// his key: ready for review, on the default branch, no conflict with it, no review asked for or
+/// asking for changes, every check that reported on the head commit passed, the default branch's
+/// rules require signed commits, and at least one of its commits has no valid signature (a pull
+/// request of over 100 commits counts as having one). One GraphQL read for each name; a repo with
+/// none is left out.
+///
+/// What this cannot see: a required check that never reported (the rollup only holds checks that
+/// did), and a stack, where every pull request targets the default branch, so a child is counted
+/// while its parent is still open. A null `repository` is skipped, but `gh` fails the whole read
+/// when a repo has gone, so in practice that is an error for the caller to report.
+pub fn counter(post: Post, owner: &str, names: &[String], user: &str) -> Result<Vec<CounterRow>> {
+    let mut out = vec![];
+    for name in names {
+        let data = post(&json!({"query": COUNTER_QUERY, "variables": {"owner": owner, "name": name}}))?;
+        let repo = &data["repository"];
+        if repo.is_null() {
+            continue;
+        }
+        let Some(nodes) = repo["pullRequests"]["nodes"].as_array() else {
+            anyhow::bail!("GraphQL repository({owner}/{name}).pullRequests: no pull requests in the reply");
+        };
+        let default = repo["defaultBranchRef"]["name"].as_str().unwrap_or("");
+        let signed_only = repo["defaultBranchRef"]["rules"]["nodes"]
+            .as_array()
+            .is_some_and(|rules| rules.iter().any(|r| r["type"] == "REQUIRED_SIGNATURES"));
+        if !signed_only {
+            continue;
+        }
+        let numbers: Vec<u64> = nodes
+            .iter()
+            .filter(|p| {
+                let head = &p["head"]["nodes"][0]["commit"];
+                let all = &p["all"];
+                let commits = all["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let unsigned = commits.is_empty()
+                    || all["totalCount"].as_u64().unwrap_or(0) > commits.len() as u64
+                    || commits.iter().any(|c| c["commit"]["signature"]["isValid"] != true);
+                p["author"]["login"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(user))
+                    && p["isDraft"] == false
+                    && p["baseRefName"] == default
+                    && p["mergeable"] != "CONFLICTING"
+                    && p["reviewDecision"] != "REVIEW_REQUIRED"
+                    && p["reviewDecision"] != "CHANGES_REQUESTED"
+                    && head["statusCheckRollup"]["state"] == "SUCCESS"
+                    && unsigned
+            })
+            .filter_map(|p| p["number"].as_u64())
+            .collect();
+        if !numbers.is_empty() {
+            out.push(CounterRow {
+                repo: name.clone(),
+                numbers,
+                more: repo["pullRequests"]["totalCount"].as_u64().unwrap_or(0) > nodes.len() as u64,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// (ready, draft): the open PRs of `repo` whose author is `user`.
 pub fn open_prs(get: Get, repo: &str, user: &str) -> Result<(u64, u64)> {
     Ok(count_pulls(&open_pulls(get, repo, user)?))
