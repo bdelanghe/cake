@@ -1477,6 +1477,53 @@ fn a_repository_with_only_a_slice_never_served_is_a_whole_cake() {
     assert!(get(&s, "/attention?page=2").contains("1 slice of o/idea was cut and never served"));
 }
 
+/// A configured cake's own screen (`/t/N`) says what the baker's snapshot holds beyond its plan,
+/// as a cake with no wip does: a need about it opens there, so there it is named. In words, with no
+/// link, so the screen's budget of slices does not move, and on the first screen only.
+#[test]
+fn a_configured_cakes_screen_names_its_slices_on_the_counter_and_never_served() {
+    // nine slices, so the cake has a second screen
+    let nine = |root: &Path| {
+        let (head, fridge) = PLAN.split_once("[fridge]").unwrap();
+        let mut plan = head.to_string();
+        for n in 3..=9 {
+            plan += &format!("[[slice]]\nid='s{n}'\ntitle='feat: s{n}'\n");
+        }
+        std::fs::write(root.join("cake-x").join("plan.toml"), plan + "[fridge]" + fridge).unwrap();
+    };
+    let s = start_with(|root| {
+        nine(root);
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": [],
+            "counter": [{ "repo": "r", "numbers": [9], "more": false }],
+            "loose": [{ "repo": "r", "branches": [{ "name": "spike", "ahead_by": 2, "last_commit": "2026-12-08" }], "older": 0, "more": false }] });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let t = get(&s, "/t/0");
+    assert!(t.contains("<p>1 slice on the counter. It is ready, with every check passed, and waits only for your key.</p><ul><li>Pull request 9.</li></ul>"), "{t}");
+    assert!(t.contains("<li>Branch spike: 2 commits ahead, last commit 8 December.</li>"), "{t}");
+    // no link was added: the screen has as many links as with the same snapshot holding nothing more
+    let bare = start_with(|root| {
+        nine(root);
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": [] });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let plain = get(&bare, "/t/0");
+    assert!(!plain.contains("on the counter") && !plain.contains("never served"), "{plain}");
+    assert_eq!(t.matches("<a ").count(), plain.matches("<a ").count(), "{t}");
+    // the second screen (there is one: `get` asserts 200) does not say it again
+    let next = get(&s, "/t/0?page=2");
+    assert!(!next.contains("on the counter") && !next.contains("never served"), "{next}");
+    // the configured target is not a second cake: its loose branch gives it no `/c` screen
+    assert_eq!(request(&s, "GET", "/c/o/r").0, 404);
+    // a new snapshot is a new page: once the slice lands and the branch goes, the screen, already
+    // built once, no longer names them
+    let root = s.dir.parent().unwrap();
+    let landed = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-23", "repos": [] });
+    std::fs::write(root.join("shop-o.json"), landed.to_string()).unwrap();
+    let after = get(&s, "/t/0");
+    assert!(!after.contains("on the counter") && !after.contains("never served"), "{after}");
+}
+
 /// A slice on the counter needs him, and only him: a cake whose repository has pull requests that
 /// wait only on his key raises it, after what a wip itself needs and before the slices cut and
 /// never served. The cake's own screen names those pull requests first.

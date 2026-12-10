@@ -715,6 +715,10 @@ impl Ui {
             rd(stacks),
             // the doors are on every page, and a baker comes and goes with its snapshot file
             self.shop_owners().join("\n"),
+            // the first screen says what the baker's snapshot holds for this cake (on the counter,
+            // cut and never served): when that changes, so does the page. Only that, not the whole
+            // snapshot, whose read time alone would rebuild every page of every cake
+            w.repo.split_once('/').map(|(o, n)| self.cut_and_eaten(o, n, false)).unwrap_or_default(),
         ]);
         let slot = (i, name.to_string());
         let hit = self
@@ -1381,8 +1385,7 @@ impl Ui {
             if n == 0 {
                 continue;
             }
-            // the need names the first few itself: a cake that is a configured target opens on its
-            // slices' screen, which does not list pull requests on the counter
+            // the need names the first few itself, so it says them wherever it is read
             let named = numbers.iter().take(COUNTER_NAMED).map(u64::to_string).collect::<Vec<_>>().join(", ");
             let more = if numbers.len() > COUNTER_NAMED { " and more" } else { "" };
             let (loud, what) = if n == 1 {
@@ -1912,6 +1915,12 @@ impl Ui {
             Ok((_, false)) => "<p class=\"vh\">No GitHub snapshot, so drift is unknown.</p>".to_string(),
             Err(e) => plain_error("The differences from GitHub", &e),
         };
+        // what the baker's snapshot says beyond the plan (on the counter, cut and never served,
+        // eaten lately), in words and with no link, on the first screen only: a need about this
+        // cake opens here, so here is where it must be named
+        if page_no == 1 {
+            b += &self.cut_and_eaten(owner, name, false);
+        }
         b += &format!(
             "<p class=\"acts\">{} <a href=\"/t/{i}/fridge\"><span class=\"vh\">The {} </span>fridge</a> <a href=\"/t/{i}/pins\">Pinned<span class=\"vh\"> on {}</span></a></p><p class=\"muted small facts\">{iced}{PROVENANCE}</p>",
             changeling_diff(self.targets.changeling.as_deref(), &w.repo, cut.meta.trunk.as_deref(), &w.branch).unwrap_or_default(),
