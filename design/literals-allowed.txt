@@ -1,0 +1,41 @@
+# The literals ui.css may still hold, checked by design/check-literals.sh.
+# Each line: value, how many times ui.css uses it, why it is not a token.
+# A new use of a listed value fails too: raise the count only with a reason.
+
+# fixed idioms
+1px 2 the visually hidden text (.vh): one device pixel, the standard screen-reader-only clip
+0deg 3 the rest rotation every landing, forking and falling animation ends or starts at
+90deg 1 the awning stripes run across: a direction, not a size
+
+# media queries cannot read custom properties; tests/parts.rs holds these to the bp-wide token
+900px 1 the wide breakpoint, equal to the bp-wide token
+899px 1 one under the wide breakpoint
+
+# relative to the text around them, so they scale with the type tokens
+1.2em 1 the cake mark is as tall as the line it sits in
+-.2em 1 the cake mark sits on the text baseline
+.02em 1 the loud line's letter spacing
+
+# page proportions: shares of the screen, not sizes (still fixed, candidates for layout tokens)
+84rem 1 the widest the shop gets on a big screen
+100svh 1 the shop fills at least the whole screen
+24svh 1 a cake card's drawing is never wider than a quarter of the screen's height
+15svh 1 a slice drawing's width, capped by the screen's height on a phone
+20svh 1 a slice drawing's width, capped by the screen's height on a wide screen
+37svh 1 the cake of the day's height on a phone
+84vw 1 the cake of the day's width cap on a phone
+21svh 1 a big cake's height on a phone
+70vw 1 a big cake's width cap on a phone
+62svh 1 the cake of the day's height on a wide screen
+42vw 1 the cake of the day's width cap on a wide screen
+50svh 1 the cake of the day's height beside a told line
+34vw 1 the cake of the day's width cap beside a told line
+56svh 1 a big cake's height on a wide screen
+40vw 1 a big cake's width cap on a wide screen
+-10svh 1 confetti starts just above the screen
+105svh 1 confetti ends just below the screen
+
+# animation start offsets (still fixed, candidates for motion tokens)
+-26px 1 a landing slice starts up and to the left, across
+-30px 1 a landing slice starts up and to the left, down
+8px 1 a fork starts just to the right of its slice
