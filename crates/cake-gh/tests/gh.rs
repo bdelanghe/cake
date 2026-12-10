@@ -203,7 +203,12 @@ fn a_client_with_a_token_never_runs_the_program_cake_gh_names() {
         under_a_callers_env(
             TEST,
             &[
-                ("PATH", format!("{}:/usr/bin:/bin", on_path.display())),
+                // the stand-in first, then the inherited PATH: the nix sandbox has no `cat`
+                // in /usr/bin or /bin
+                (
+                    "PATH",
+                    format!("{}:{}", on_path.display(), std::env::var("PATH").unwrap_or_default()),
+                ),
                 ("CAKE_GH", decoy.join("gh").display().to_string()),
             ],
         );
