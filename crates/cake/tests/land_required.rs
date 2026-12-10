@@ -100,6 +100,8 @@ fn world(required: &[&str]) -> World {
 fn land(w: &World) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.dir)
+        // never the host's state folder: a landing asks for fresh shop snapshots there
+        .env("XDG_STATE_HOME", w.dir.join("xdg-state"))
         .env("CAKE_GH", &w.gh)
         .args(["land", "--plan", "plan.toml", "--pins", "cake.pins"])
         .args(["--github", "gh", "--github-repo", "o/r", "--apply"])

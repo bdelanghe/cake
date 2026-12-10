@@ -7,13 +7,15 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-const ENV: [(&str, &str); 6] = [
+const ENV: [(&str, &str); 7] = [
     ("GIT_AUTHOR_NAME", "t"),
     ("GIT_AUTHOR_EMAIL", "t@example.com"),
     ("GIT_COMMITTER_NAME", "t"),
     ("GIT_COMMITTER_EMAIL", "t@example.com"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("GIT_CONFIG_NOSYSTEM", "1"),
+    // never the host's state folder: an applied stand asks for fresh shop snapshots there
+    ("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state")),
 ];
 
 fn git(d: &Path, a: &[&str]) -> String {
@@ -1763,9 +1765,13 @@ fn an_applied_stand_asks_for_a_fresh_shop_snapshot_and_a_dry_run_does_not() {
             .unwrap()
     };
     let want = ui.join("shop-o.json.want");
-    run(&[]);
+    let o = run(&[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(!want.exists(), "a dry run asked for a fresh snapshot");
-    run(&["--apply"]);
+    let o = run(&["--apply"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // the stand was applied: the wip now stands on the moved main
+    assert_eq!(git(&w.work, &["rev-list", "--count", "wip/bob..origin/main"]), "0");
     assert!(want.exists(), "an applied stand left no ask beside the snapshot");
     // only owners with a snapshot are asked for
     assert_eq!(std::fs::read_dir(&ui).unwrap().count(), 2);

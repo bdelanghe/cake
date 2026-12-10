@@ -148,6 +148,8 @@ fn cake(w: &World, args: &[&str]) -> std::process::Output {
     pin_the_plan(w);
     Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.work)
+        // never the host's state folder: a served slice asks for fresh shop snapshots there
+        .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
         .env("CAKE_GH", &w.gh)
         .env("CAKE_CHITIN", &w.chitin)
         .args(args)
@@ -1538,6 +1540,7 @@ fn orders_with_path(w: &World, bin: &Path) -> String {
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
         .current_dir(&w.work)
+        .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
         .env("CAKE_GH", &w.gh)
         .env("CAKE_CHITIN", &w.chitin)
         .env("PATH", path)
