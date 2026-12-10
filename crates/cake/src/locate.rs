@@ -121,7 +121,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// A word safe to paste into a shell as it is, else single-quoted.
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let plain = !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "/._-+:@=,".contains(c));

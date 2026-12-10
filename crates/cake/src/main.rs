@@ -5,6 +5,7 @@ mod bakehouses;
 mod budget;
 mod heads;
 mod hook;
+mod hub_gh_config;
 mod land_prs;
 mod locate;
 // the cake makers and /how; ui.rs places /how (a cake's own baker is not placed yet, so only
@@ -58,6 +59,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   budget [--for background|key-run] [--pool rest|graphql] [--github gh] [--json]   read-only (GET /rate_limit is outside the hourly limits; do not poll it in a tight loop): what is left of GitHub's hourly REST and GraphQL limits and when each resets, one line per pool, result first. The last 1500 of each pool (or half its limit, if less) are kept for runs under the owner's key (a landing, a signed serve): for a background caller (the default) a pool at or under that says `wait:`; for key-run a pool says `wait:` only when it is empty. --pool asks about the one pool a caller uses. Exit 0 go, 1 wait, 2 could not read. Before reading GitHub in a script: cake budget --pool rest || stop
   hub proxy [--socket PATH] [--listen 127.0.0.1:PORT] [--upstream URL] [--upstream-timeout SECS] [--log FILE]   a logging passthrough to GitHub, serving until stopped: gh reaches it by its http_unix_socket setting (PATH, default $XDG_STATE_HOME/cake-hub/github.sock, this user only: the socket 0600 in a 0700 directory, which must be this user's and closed to others, and a peer of another uid is refused), anything else by the loopback address, naming itself with an X-Cake-Caller header and sending the key from hub.key beside the socket (new at each start, 0600) in X-Cake-Hub-Key, with a Host of localhost, 127.0.0.1, [::1] or github.localhost. A request from a browser (Origin or Sec-Fetch-Site) is refused on either listener. Each call goes by its Host (api.github.com to URL, default https://api.github.com; uploads.github.com to https://uploads.github.com; any other Host is refused with 421, as are CONNECT with 405 and a target that is not a path with 400) under the hub's own token (GH_TOKEN, else `gh auth token`, read once; the caller's token is dropped, and the hub's is never printed) and its answer streams back; no answer head within SECS (default 120) is a 504. One JSON line per call to FILE (default spend.jsonl beside the socket): time, caller (on the socket the process name and pid, on TCP the header or the address), user agent, method, path (never the query), GraphQL operation, status, from (upstream, or hub for the hub's own refusals, 502s and 504s) and GitHub's x-ratelimit-* headers; the file is 0600. GET /_cake/spend answers the last hour's totals per caller and per resource, and is never forwarded. Beyond those guards it only logs and passes through: nothing is held back for the budget or cached yet
   where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]]; declared only, not yet used to act; a [[bakehouse]] gh_user is the shop's reading token and declares nothing; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
+  hub gh-config --dir D [--socket PATH] [--apply] | --dir D --check   a gh config directory that sends gh's calls to the hub: D/config.yml (0600, D 0700, by temp file and rename) holding http_unix_socket: PATH (default the socket `hub proxy` binds), with any other keys of an existing config.yml kept (one that is not YAML settings or holds a token, and a D with hosts.yml, are refused); no token and nothing of your own gh config; prints the GH_CONFIG_DIR=D line. A dry run unless --apply, ending with the apply line. --check: exit 0 when D's config names a socket where a hub answers GET /_cake/spend, else 1 with why. It changes no caller: a caller uses D once its own environment sets GH_CONFIG_DIR
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
@@ -1168,6 +1170,15 @@ fn main() -> Result<()> {
             // what each call spent, passes it on; refuses only what its guards do (no key on TCP, a
             // foreign Host, a browser), caches nothing. Serves until stopped.
             use cake_gh::hub;
+            // `cake hub gh-config` (hub_gh_config.rs): a gh config directory that sends gh's calls
+            // to the hub; changes no caller
+            if args.get(1).map(String::as_str) == Some("gh-config") {
+                let code = hub_gh_config::run(&args)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
             if args.get(1).map(String::as_str) != Some("proxy") {
                 bail!(
                     "usage: cake hub proxy [--socket PATH] [--listen 127.0.0.1:PORT] [--upstream URL] [--upstream-timeout SECS] [--log FILE]"

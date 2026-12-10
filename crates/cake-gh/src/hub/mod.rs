@@ -19,6 +19,7 @@
 //! in the layer signatures, so the same layers can mount in another Tower proxy.
 
 mod forward;
+pub mod gh_config;
 mod spend;
 mod who;
 
