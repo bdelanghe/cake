@@ -16,6 +16,8 @@ cake-core = { path = "../cake-core" }
 cake-gh = { path = "../cake-gh" }
 cake-sign = { path = "../cake-sign" }
 jj-verbs = { path = "../jj-verbs" }
+# kill, setsid, getpgid, ttyname and the process start time (runs.rs): no ps at run time
+libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

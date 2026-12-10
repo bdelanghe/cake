@@ -24,6 +24,10 @@
 //! - `land.jsonl`: one JSON line per event (signed, pushed, merged, stopped);
 //! - `message-<pr>.txt`: the message of the last commit signed for that pull request.
 //!
+//! A run also writes a record, `$RUNS_DIR/<stamp>-cake-land.json`, at each step (runs.rs), which
+//! `cake runs` lists; and no wait is silent: each retry, failed GitHub call and wait says so on
+//! stderr, a wait at least once a minute.
+//!
 //! - `lock`: locked by the operating system for the run that holds this state directory, and
 //!   let go when it ends, however it ends; it holds that run's pid. A second run stops before it
 //!   reads anything.
@@ -38,6 +42,8 @@ use serde_json::{Value, json};
 
 use cake_core::trunk;
 use cake_gh::land::Run;
+
+use crate::runs::{self, Recorder};
 
 pub const LANDED: &str = "landed";
 pub const ALREADY_LANDED: &str = "already-landed";
@@ -627,27 +633,67 @@ pub fn wait_checks(
     required: &[String],
     sleep: &mut dyn FnMut(u64),
 ) -> std::result::Result<String, String> {
+    wait_checks_noting(read, required, sleep, &mut |_| {})
+}
+
+/// [`wait_checks`] that says what it is doing: `note` gets a line for every failed read (with what
+/// GitHub answered), and one line a minute of waiting, naming the minutes elapsed and the checks
+/// still pending or not yet reported.
+pub fn wait_checks_noting(
+    read: &mut dyn FnMut() -> std::result::Result<Vec<Run>, String>,
+    required: &[String],
+    sleep: &mut dyn FnMut(u64),
+    note: &mut dyn FnMut(String),
+) -> std::result::Result<String, String> {
     let mut watch = Watch::default();
     // a read that fails is not "nothing has reported": after three in a row the wait stops
     // with what the read said (a rate limit, a token that expired)
     let mut unread = 0;
+    // seconds slept so far, and the whole minutes already said
+    let mut waited = 0u64;
+    let mut said = 0u64;
     loop {
         match read() {
             Err(e) => {
                 unread += 1;
+                note(format!(
+                    "the checks could not be read ({e}); read {unread} of 3 in a row"
+                ));
                 if unread >= 3 {
                     return Err(format!(
                         "its checks could not be read, three times in a row ({e})"
                     ));
                 }
                 sleep(20);
+                waited += 20;
             }
             Ok(runs) => {
                 unread = 0;
                 match watch.read(&runs, required) {
                     Reading::Passed(s) => return Ok(s),
                     Reading::Failed(s) => return Err(s),
-                    Reading::Wait => sleep(20),
+                    Reading::Wait => {
+                        sleep(20);
+                        waited += 20;
+                        if waited / 60 > said {
+                            said = waited / 60;
+                            let pending: Vec<&str> = runs
+                                .iter()
+                                .filter(|r| r.status != "completed")
+                                .map(|r| r.name.as_str())
+                                .collect();
+                            let missing: Vec<&str> = required
+                                .iter()
+                                .filter(|r| !runs.iter().any(|x| x.name == **r))
+                                .map(String::as_str)
+                                .collect();
+                            note(format!(
+                                "still waiting for the checks, {said} min elapsed (pending: {}; not reported: {})",
+                                or_none(&pending),
+                                or_none(&missing)
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -833,8 +879,13 @@ pub struct Report {
 impl Report {
     /// Whether the run did all it was asked: every pull request landed (`--apply`), or would.
     pub fn ok(&self) -> bool {
-        self.prs.iter().all(|o| {
-            if self.apply {
+        self.first_not_ok().is_none()
+    }
+
+    /// The first pull request that did not do what was asked.
+    pub fn first_not_ok(&self) -> Option<&Outcome> {
+        self.prs.iter().find(|o| {
+            !if self.apply {
                 matches!(o.state.as_str(), LANDED | ALREADY_LANDED)
             } else {
                 matches!(o.state.as_str(), WOULD_LAND | WOULD_SIGN | ALREADY_LANDED)
@@ -866,7 +917,7 @@ impl Sleeper {
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` of unix seconds.
-fn utc(unix: u64) -> String {
+pub(crate) fn utc(unix: u64) -> String {
     let s = unix % 86400;
     format!(
         "{}T{:02}:{:02}:{:02}Z",
@@ -877,7 +928,7 @@ fn utc(unix: u64) -> String {
     )
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1242,6 +1293,8 @@ struct Land {
     /// the commit each pull request this run merged became, from the merge reply's `sha`: a
     /// pull request read just after its merge may not show `merge_commit_sha` yet
     merged_as: BTreeMap<u64, String>,
+    /// the run's record (`cake runs` reads it)
+    rec: std::rc::Rc<Recorder>,
 }
 
 impl Land {
@@ -1380,6 +1433,11 @@ impl Land {
                 }
                 Err(e) => reason = format!("{e:#}"),
             }
+            eprintln!(
+                "{}: GitHub does not show it as verified yet ({reason}); read {} of 3",
+                short(sha),
+                i + 1
+            );
         }
         (false, reason)
     }
@@ -1543,6 +1601,7 @@ impl Land {
         let file = self.state.join(format!("message-{n}.txt"));
         std::fs::write(&file, text)
             .map_err(|e| acting(format!("cannot write {}: {e}", file.display())))?;
+        self.rec.at(n, runs::SIGNING);
         eprintln!("{n}: signing one commit (your own git signing key)");
         let signed = self.git.sign(&built.tree, onto, &file).map_err(|e| {
             acting(format!(
@@ -1609,6 +1668,7 @@ impl Land {
             }));
         }
         self.audit_after(n, "pushed", head, &signed, &view.branch);
+        self.rec.phase(runs::PUSHED);
         eprintln!("{n}: sent {} to {}", short(&signed), view.branch);
         Ok(signed)
     }
@@ -1639,9 +1699,10 @@ impl Land {
 
     /// Step 6's wait: every check of exactly `sha`.
     fn wait_for_checks(&self, n: u64, sha: &str) -> std::result::Result<(), Stop> {
+        self.rec.at(n, runs::WAITING_CHECKS);
         eprintln!("{n}: waiting for the checks of {}", short(sha));
         let path = format!("/repos/{}/commits/{sha}/check-runs", self.hub.repo);
-        let done = wait_checks(
+        let done = wait_checks_noting(
             &mut || {
                 cake_gh::land::check_runs(&mut |p: &str| self.hub.get(p), &path)
                     .and_then(|v| newest_runs(&v))
@@ -1649,6 +1710,10 @@ impl Land {
             },
             &self.required,
             &mut |secs: u64| self.sleeper.sleep(secs),
+            &mut |line: String| {
+                eprintln!("{n}: {line}");
+                self.rec.touch();
+            },
         );
         match done {
             Ok(summary) => {
@@ -1682,8 +1747,9 @@ impl Land {
 
     /// Wait until GitHub itself says the pull request can merge at `sha`: 10 minutes at most.
     fn wait_mergeable(&self, n: u64, sha: &str) -> std::result::Result<(), Stop> {
+        self.rec.at(n, runs::WAITING_MERGE);
         let mut last = String::new();
-        for _ in 0..=30 {
+        for i in 0..=30u64 {
             match self.hub.view(n) {
                 Ok(v) => match mergeable(&v.merge_state, v.head == sha) {
                     Mergeable::Yes => return Ok(()),
@@ -1698,6 +1764,14 @@ impl Land {
                 },
                 Err(e) => last = format!("it could not be read ({e:#})"),
             }
+            // a line a minute at least (each pass is 20 seconds), and at once for a failed read
+            if i % 3 == 0 || last.starts_with("it could not be read") {
+                eprintln!(
+                    "{n}: waiting for GitHub to say it can merge, {} min elapsed ({last})",
+                    i / 3
+                );
+            }
+            self.rec.touch();
             self.sleeper.sleep(20);
         }
         Err(stopped(format!(
@@ -1724,12 +1798,30 @@ impl Land {
             .as_str()
             .map(str::to_ascii_lowercase)
             .filter(|s| trunk::is_commit_id(s));
-        for i in 0..=30 {
+        self.rec.phase(runs::WAITING_MERGE);
+        for i in 0..=30u64 {
             if i > 0 {
                 self.sleeper.sleep(10);
             }
-            if self.hub.merged(n).unwrap_or(false) {
-                return Ok(became);
+            match self.hub.merged(n) {
+                Ok(true) => return Ok(became),
+                Ok(false) => {
+                    // a line a minute at least (each pass is 10 seconds)
+                    if i % 6 == 0 {
+                        eprintln!(
+                            "{n}: waiting for GitHub to show it as merged, {} min elapsed",
+                            i / 6
+                        );
+                        self.rec.touch();
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{n}: could not ask whether it is merged ({e:#}); {} min elapsed",
+                        i / 6
+                    );
+                    self.rec.touch();
+                }
             }
         }
         Err(stopped(
@@ -1749,10 +1841,13 @@ impl Land {
         // it, and stops, instead of carrying the parent's change under its own title. A view
         // that cannot be read here is read again, and said, when its turn comes.
         for e in &queue.prs {
-            if let Ok(v) = self.hub.view(e.number)
-                && v.state == "open"
-            {
-                self.note(e.number, &v.head);
+            match self.hub.view(e.number) {
+                Ok(v) if v.state == "open" => self.note(e.number, &v.head),
+                Ok(_) => {}
+                Err(err) => eprintln!(
+                    "{}: GitHub's answer could not be read yet ({err:#}); it is read again when its turn comes",
+                    e.number
+                ),
             }
         }
         let mut sim = today.clone();
@@ -1765,6 +1860,9 @@ impl Land {
         let mut halted = false;
         for e in &queue.prs {
             let mut o = Outcome::new(e);
+            if !halted {
+                self.rec.at(e.number, runs::READING);
+            }
             if halted {
                 o.state = NOT_REACHED.to_string();
             } else if let Err(stop) = self.survey_one(
@@ -1780,6 +1878,11 @@ impl Land {
                 o.detail = stop.detail;
                 s.acting_stop = stop.acting;
                 halted = true;
+            }
+            if o.state == ALREADY_LANDED {
+                self.rec.skipped();
+            } else if !apply && o.state != NOT_REACHED {
+                self.rec.at(e.number, runs::CHECKED_DRY);
             }
             // a dry run is this pass alone: each line is known here
             if !apply {
@@ -1926,12 +2029,14 @@ impl Land {
         if matches!(o.state.as_str(), STOPPED | CONFLICT | NOT_REACHED) {
             o.detail.clear();
         }
+        self.rec.at(n, runs::READING);
         let view = self.hub.view(n)?;
         if o.head.is_empty() {
             o.fill(&view);
         }
         if self.admit(o, &view)? {
             o.state = ALREADY_LANDED.to_string();
+            self.rec.skipped();
             return Ok(());
         }
         let tip = self.git.fetch_trunk(&self.trunk)?;
@@ -1974,6 +2079,7 @@ impl Land {
         let again = self.hub.view(n)?;
         if again.draft {
             self.mark_ready(n, &again)?;
+            eprintln!("{n}: waiting 15 seconds for GitHub to start the checks of the ready pull request");
             self.sleeper.sleep(15);
             self.wait_for_checks(n, &new)?;
         }
@@ -1992,6 +2098,7 @@ impl Land {
             self.merged_as.insert(n, became);
         }
         o.state = LANDED.to_string();
+        self.rec.landed();
         self.audit_after(n, "merged", &o.head, &new, "");
         eprintln!("{n}: landed on {}", self.trunk);
         Ok(())
@@ -2048,6 +2155,74 @@ impl Land {
 /// `cake land --queue` / `--prs`. Prints the lines (or `--json`'s one object); `Ok(false)` when a
 /// pull request stopped, conflicts or was not reached.
 pub fn run(args: &[String]) -> Result<bool> {
+    let rec = std::rc::Rc::new(Recorder::new(args.iter().any(|a| a == "--apply")));
+    // a panic still ends the record ("stopped"), then goes on as a panic
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_recorded(args, &rec)
+    })) {
+        Ok(result) => result,
+        Err(panic) => {
+            rec.finish(&Err(anyhow::anyhow!("cake panicked (see its stderr)")));
+            std::panic::resume_unwind(panic);
+        }
+    };
+    rec.finish(&result);
+    result
+}
+
+/// The queue the words name: `--queue FILE`, or `--github-repo` with `--prs`.
+fn load_queue(args: &[String]) -> Result<Queue> {
+    let has = |f: &str| args.iter().any(|a| a == f);
+    match (has("--queue"), has("--prs")) {
+        (true, true) => bail!("give --queue or --prs, not both; nothing was done"),
+        (true, false) => {
+            let file = crate::arg(args, "--queue", "");
+            let text = std::fs::read_to_string(&file).with_context(|| format!("read {file}"))?;
+            let q = parse_queue(&text).with_context(|| file.clone())?;
+            if has("--github-repo") {
+                let named = cake_sign::repo_name(&crate::arg(args, "--github-repo", ""))?;
+                if named != q.repo {
+                    bail!(
+                        "--github-repo {named} is not the queue's repo {}; nothing was done",
+                        q.repo
+                    );
+                }
+            }
+            Ok(q)
+        }
+        (false, true) => {
+            if !has("--github-repo") {
+                bail!("{USAGE}");
+            }
+            parse_prs(
+                &crate::arg(args, "--github-repo", ""),
+                &crate::arg(args, "--prs", ""),
+            )
+        }
+        (false, false) => bail!("{USAGE}"),
+    }
+}
+
+/// `cake land ... --apply --detach`: refused without `--apply` (a dry run is quick and stays in
+/// the foreground) and while another run is live on the repo; otherwise the run starts again, by
+/// itself, in a session of its own (runs.rs), and this returns at once.
+pub fn detach(args: &[String]) -> Result<()> {
+    if !args.iter().any(|a| a == "--apply") {
+        bail!(
+            "--detach needs --apply: a dry run is quick and stays in the foreground; nothing was done"
+        );
+    }
+    for f in ["--queue", "--prs", "--github-repo"] {
+        crate::valued(args, f)?;
+    }
+    let queue = load_queue(args)?;
+    runs::refuse_if_live(&queue.repo)?;
+    // only a check, for an early message: let go at once, as the detached run takes the lock
+    drop(runs::lock_repo(&queue.repo)?);
+    runs::start_detached()
+}
+
+fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     let has = |f: &str| args.iter().any(|a| a == f);
     for f in [
         "--queue",
@@ -2076,39 +2251,21 @@ pub fn run(args: &[String]) -> Result<bool> {
             );
         }
     }
-    let queue = match (has("--queue"), has("--prs")) {
-        (true, true) => bail!("give --queue or --prs, not both; nothing was done"),
-        (true, false) => {
-            let file = crate::arg(args, "--queue", "");
-            let text = std::fs::read_to_string(&file).with_context(|| format!("read {file}"))?;
-            let q = parse_queue(&text).with_context(|| file.clone())?;
-            if has("--github-repo") {
-                let named = cake_sign::repo_name(&crate::arg(args, "--github-repo", ""))?;
-                if named != q.repo {
-                    bail!(
-                        "--github-repo {named} is not the queue's repo {}; nothing was done",
-                        q.repo
-                    );
-                }
-            }
-            q
-        }
-        (false, true) => {
-            if !has("--github-repo") {
-                bail!("{USAGE}");
-            }
-            parse_prs(
-                &crate::arg(args, "--github-repo", ""),
-                &crate::arg(args, "--prs", ""),
-            )?
-        }
-        (false, false) => bail!("{USAGE}"),
-    };
-    let mut queue = queue;
+    let mut queue = load_queue(args)?;
     if has("--at") {
         pin_heads(&mut queue, &crate::arg(args, "--at", ""))?;
     }
     let apply = has("--apply");
+    // one live run per repo, whoever started it: refused before the run has a record. The
+    // repo's lock is held for the whole run, until its end is written (the record holds it), so
+    // two runs that start together cannot both get past the record check (neither has written
+    // its record yet), and none that starts as this one ends reads it as still running
+    if apply {
+        runs::refuse_if_live(&queue.repo)?;
+        rec.hold(runs::lock_repo(&queue.repo)?);
+    }
+    // the queue is known: from here the run has a record (`cake runs`)
+    rec.begin(&queue.repo, queue.prs.len());
     let github = crate::arg(args, "--github", "gh");
     let state = if has("--state") {
         PathBuf::from(crate::arg(args, "--state", ""))
@@ -2205,6 +2362,7 @@ pub fn run(args: &[String]) -> Result<bool> {
         sleeper: Sleeper::from_env(),
         lines: !as_json,
         merged_as: BTreeMap::new(),
+        rec: rec.clone(),
     };
     let prs = land.go(&queue, apply, has("--one-at-a-time"))?;
     let report = Report {
@@ -2229,6 +2387,9 @@ pub fn run(args: &[String]) -> Result<bool> {
             "dry run: nothing was signed, pushed or merged; to act: {}\n",
             apply_command(args, &read)
         ));
+    }
+    if let Some(o) = report.first_not_ok() {
+        rec.hint(o.line());
     }
     Ok(report.ok())
 }
@@ -2550,6 +2711,43 @@ mod tests {
         let mut slept = vec![];
         wait_checks(&mut || Ok(green.clone()), &need(&["test"]), &mut |s| slept.push(s)).unwrap();
         assert_eq!(slept, [20]);
+    }
+
+    #[test]
+    fn a_wait_for_checks_says_once_a_minute_what_it_still_waits_for() {
+        // seven readings with test running and lint not reported, then green twice: 160
+        // seconds of sleeps, and a line at the first and the second whole minute only
+        let pending = vec![run_of("test", "in_progress", "")];
+        let green = vec![
+            run_of("test", "completed", "success"),
+            run_of("lint", "completed", "success"),
+        ];
+        let mut reads = 0;
+        let mut slept = 0u64;
+        let mut notes: Vec<String> = vec![];
+        let done = wait_checks_noting(
+            &mut || {
+                reads += 1;
+                Ok(if reads <= 7 {
+                    pending.clone()
+                } else {
+                    green.clone()
+                })
+            },
+            &need(&["test", "lint"]),
+            &mut |s| slept += s,
+            &mut |n| notes.push(n),
+        );
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(reads, 9);
+        assert_eq!(slept, 160);
+        assert_eq!(
+            notes,
+            [
+                "still waiting for the checks, 1 min elapsed (pending: test; not reported: lint)",
+                "still waiting for the checks, 2 min elapsed (pending: test; not reported: lint)",
+            ]
+        );
     }
 
     #[test]

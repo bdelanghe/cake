@@ -263,6 +263,8 @@ impl World {
             .env("CAKE_GH", &self.gh)
             .env("CAKE_LAND_REMOTE", &self.origin)
             .env("CAKE_LAND_POLL_MS", "0")
+            // the run record goes in the world, not in the user's own runs directory
+            .env("RUNS_DIR", self.dir.join("runs"))
             .env("GIT_CONFIG_GLOBAL", &self.config)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GH_HOST")
@@ -410,6 +412,163 @@ fn a_dry_run_names_each_pull_request_result_first_and_signs_nothing() {
     assert_eq!((w.at("fix/one"), w.at("fix/two")), (one, two));
     assert!(!w.state().join("heads").exists());
     assert!(!w.state().join("land.jsonl").exists());
+}
+
+/// The queue file of the two independent pull requests, written in the world.
+fn two_queue(w: &World) -> String {
+    let queue = w.dir.join("queue.toml");
+    std::fs::write(&queue, "repo = \"o/r\"\n\n[[pr]]\nnumber = 7\n\n[[pr]]\nnumber = 8\n").unwrap();
+    queue.to_string_lossy().to_string()
+}
+
+#[test]
+fn a_dry_run_writes_a_run_record_that_ends_done() {
+    let w = world();
+    two_independent(&w);
+    let queue = two_queue(&w);
+    let o = w.land(&["--queue", &queue]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("run record: "), "{}", all(&o));
+    // one record, whole: no half-written file is left beside it
+    let names: Vec<String> = std::fs::read_dir(w.dir.join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    let name = &names[0];
+    assert!(name.ends_with("Z-cake-land.json") && name.len() == "20261210T120000Z-cake-land.json".len(), "{name}");
+    let path = w.dir.join("runs").join(name);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["id"], name.trim_end_matches(".json"));
+    assert_eq!(v["kind"], "cake-land");
+    assert_eq!(v["mode"], "dry");
+    assert_eq!(v["state"], "done");
+    assert_eq!(v["total"], 2);
+    assert_eq!((v["landed"].clone(), v["skipped"].clone()), (json!(0), json!(0)));
+    assert_eq!(v["phase"], "checked (dry)");
+    assert_eq!(v["current"], "o/r#8");
+    assert_eq!(v["exit_code"], 0);
+    assert!(v["reason"].is_null() && v["log"].is_null());
+    assert_eq!(v["tty"], "none");
+    assert!(v["pid"].as_u64().is_some_and(|p| p > 0));
+    assert!(v["command"].as_str().unwrap().contains("--queue"));
+    assert!(v["started"].as_str().unwrap().ends_with('Z') && v["last_update"].as_str().unwrap().ends_with('Z'));
+    // readable by others, written by the run alone
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+}
+
+#[test]
+fn a_run_record_that_cannot_be_written_does_not_stop_the_run() {
+    let w = world();
+    two_independent(&w);
+    let queue = two_queue(&w);
+    // RUNS_DIR is under a plain file, so the directory cannot be made
+    let blocker = w.dir.join("blocker");
+    std::fs::write(&blocker, "not a directory").unwrap();
+    let o = w
+        .cake()
+        .env("RUNS_DIR", blocker.join("runs"))
+        .arg("--state")
+        .arg(w.state())
+        .args(["--queue", &queue])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("would sign: 7 "), "{}", all(&o));
+    // said once, however many steps would have written it
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(err.matches("the run record is not written").count(), 1, "{err}");
+    assert!(err.contains(&blocker.join("runs").display().to_string()), "{err}");
+}
+
+/// An --apply run whose runs directory cannot be made lands all the same: neither the record nor
+/// the repo lock stops it, and each is said once.
+#[test]
+fn an_apply_run_whose_runs_directory_cannot_be_made_still_lands() {
+    let w = world();
+    two_independent(&w);
+    let queue = two_queue(&w);
+    let blocker = w.dir.join("blocker");
+    std::fs::write(&blocker, "not a directory").unwrap();
+    let o = w
+        .cake()
+        .env("RUNS_DIR", blocker.join("runs"))
+        .arg("--state")
+        .arg(w.state())
+        .args(["--queue", &queue, "--apply"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+    assert_eq!(w.signatures(), 2, "{}", all(&o));
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(err.matches("the run record is not written").count(), 1, "{err}");
+    assert_eq!(err.matches("the repo lock ").count(), 1, "{err}");
+    assert!(err.contains("o+r.lock is not taken"), "{err}");
+}
+
+/// A record as `cake land` writes it, with the fields a test varies.
+fn record(id: &str, state: &str, pid: u32) -> Value {
+    json!({
+        "version": 1, "id": id, "kind": "cake-land", "command": "cake land --queue q.toml",
+        "pid": pid, "tty": "none", "owner": "test", "mode": "apply", "log": null,
+        "started": "2026-12-10T10:00:00Z", "last_update": "2026-12-10T10:05:00Z",
+        "total": 3, "current": "o/r#8", "phase": "waiting checks", "landed": 1, "skipped": 0,
+        "state": state, "reason": null, "exit_code": null,
+    })
+}
+
+#[test]
+fn cake_runs_marks_a_running_record_whose_pid_is_gone_as_stale() {
+    let d = tempfile::tempdir().unwrap();
+    // a pid that is certainly not running: a child that has been waited for
+    let mut child = Command::new("true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let put = |name: &str, v: &Value| {
+        std::fs::write(d.path().join(name), v.to_string()).unwrap();
+    };
+    put(
+        "20261210T100000Z-cake-land.json",
+        &record("20261210T100000Z-cake-land", "running", dead),
+    );
+    put(
+        "20261209T100000Z-cake-land.json",
+        &record("20261209T100000Z-cake-land", "done", dead),
+    );
+    std::fs::write(d.path().join("20261208T100000Z-cake-land.json"), "{ not json").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .arg("runs")
+        .env("RUNS_DIR", d.path())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    // newest first; a running record with no process behind it is stale, a done one is as it said
+    assert!(
+        lines[0].starts_with("20261210T100000Z-cake-land: stale (pid ") && lines[0].contains("apply, at o/r#8, 1 landed, 0 skipped of 3, updated 2026-12-10T10:05:00Z"),
+        "{text}"
+    );
+    assert!(lines[1].starts_with("20261209T100000Z-cake-land: done, apply"), "{text}");
+    assert!(lines[2].starts_with("20261208T100000Z-cake-land.json: unreadable"), "{text}");
+    // nothing was written or removed
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn cake_runs_with_no_records_says_so() {
+    let d = tempfile::tempdir().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .arg("runs")
+        .env("RUNS_DIR", d.path().join("none"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("no runs recorded in "), "{}", all(&o));
 }
 
 #[test]
@@ -960,4 +1119,353 @@ fn the_merge_call_never_carries_bypass_rules() {
         assert_eq!(body["merge_method"], "squash");
     }
     assert!(!w.log().iter().any(|l| l.contains("bypass") || l.contains("admin")));
+}
+
+#[test]
+fn detach_without_apply_is_refused() {
+    let w = world();
+    two_independent(&w);
+    let queue = two_queue(&w);
+    let o = w
+        .cake()
+        .arg("--state")
+        .arg(w.state())
+        .args(["--queue", &queue, "--detach"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--detach needs --apply"), "{}", all(&o));
+    // nothing started: no record, no log
+    assert!(!w.dir.join("runs").exists());
+}
+
+/// A running record for the repo o/r whose pid is this test's own, and whose command is this
+/// test program's command line (its words joined, as `ps -o command=` shows them and as cake
+/// records its own): so it is alive, as far as `cake` can tell.
+fn live_record(w: &World) -> String {
+    let id = "20261210T100000Z-cake-land";
+    let mut v = record(id, "running", std::process::id());
+    v["repo"] = json!("o/r");
+    v["command"] = json!(std::env::args().collect::<Vec<_>>().join(" "));
+    std::fs::create_dir_all(w.dir.join("runs")).unwrap();
+    std::fs::write(w.dir.join("runs").join(format!("{id}.json")), v.to_string()).unwrap();
+    id.to_string()
+}
+
+#[test]
+fn a_second_live_run_on_the_same_repo_is_refused() {
+    let w = world();
+    two_independent(&w);
+    let queue = two_queue(&w);
+    let id = live_record(&w);
+    let pid = std::process::id().to_string();
+    for extra in [&["--apply"][..], &["--apply", "--detach"][..]] {
+        let o = w
+            .cake()
+            .arg("--state")
+            .arg(w.state())
+            .args(["--queue", &queue])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{}", all(&o));
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(err.contains(&id) && err.contains(&format!("pid {pid}")), "{err}");
+        assert!(err.contains("nothing was done"), "{err}");
+    }
+    // refused before any signature or call to GitHub, and no second record
+    assert!(w.log().is_empty(), "{:?}", w.log());
+    assert_eq!(std::fs::read_dir(w.dir.join("runs")).unwrap().count(), 1);
+    // a dry run is not a second run
+    let o = w.land(&["--queue", &queue]);
+    assert!(o.status.success(), "{}", all(&o));
+}
+
+/// A pid is given again to other processes (in a fresh container, the same pid with the same
+/// command line is common): a running record whose pid exists, runs its command, but started at
+/// another time is an older run's, stale, and refuses nothing. A pid that runs another command
+/// is stale too.
+#[test]
+fn a_running_record_whose_pid_was_given_again_is_stale_and_refuses_nothing() {
+    let w = world();
+    two_independent(&w);
+    let queue = two_queue(&w);
+    let id = live_record(&w);
+    let path = w.dir.join("runs").join(format!("{id}.json"));
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    v["pid_start"] = json!("1");
+    std::fs::write(&path, v.to_string()).unwrap();
+    // and one whose pid (this test's) runs another command than its own
+    let other = "20261210T090000Z-cake-land";
+    let mut o_v = record(other, "running", std::process::id());
+    o_v["repo"] = json!("o/r");
+    std::fs::write(w.dir.join("runs").join(format!("{other}.json")), o_v.to_string()).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .arg("runs")
+        .env("RUNS_DIR", w.dir.join("runs"))
+        .output()
+        .unwrap();
+    let text = out(&o);
+    assert!(text.contains(&format!("{id}: stale (pid ")), "{text}");
+    assert!(text.contains(&format!("{other}: stale (pid ")), "{text}");
+    let o = w.land(&["--queue", &queue, "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert_eq!(w.signatures(), 2, "{}", all(&o));
+}
+
+/// The repo's lock refuses a second --apply run even before the first has written its record.
+#[test]
+fn a_held_repo_lock_refuses_an_apply_run_before_anything_is_done() {
+    let w = world();
+    two_independent(&w);
+    let queue = two_queue(&w);
+    let runs = w.dir.join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    // held by this test's own process, as a run that has not written its record yet holds it
+    let held = std::fs::File::create(runs.join("o+r.lock")).unwrap();
+    held.lock().unwrap();
+    let o = w.land(&["--queue", &queue, "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(err.contains("another cake land run holds") && err.contains("o+r.lock"), "{err}");
+    assert!(err.contains("nothing was done"), "{err}");
+    assert!(w.log().is_empty(), "{:?}", w.log());
+    // no record: the lock is taken before the run has one
+    assert_eq!(std::fs::read_dir(&runs).unwrap().count(), 1);
+    // let go: the run goes ahead
+    drop(held);
+    let o = w.land(&["--queue", &queue, "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+}
+
+/// `--apply --detach` prints one line and returns; the id and the log it names are the ones the
+/// detached run's record has, and that run lands the queue by itself.
+#[test]
+fn a_detached_run_names_the_id_and_log_its_record_has() {
+    let w = world();
+    two_independent(&w);
+    let queue = two_queue(&w);
+    let o = w
+        .cake()
+        .arg("--state")
+        .arg(w.state())
+        .args(["--queue", &queue, "--apply", "--detach"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    let id = text
+        .strip_prefix("started ")
+        .and_then(|t| t.split(" (pid ").next())
+        .unwrap_or_else(|| panic!("{text}"))
+        .to_string();
+    let log = text
+        .split("Log: ")
+        .nth(1)
+        .and_then(|t| t.split(". Check: ").next())
+        .unwrap_or_else(|| panic!("{text}"))
+        .to_string();
+    // the run goes on by itself: wait (at most 60 seconds) for its record to say it ended
+    let record = w.dir.join("runs").join(format!("{id}.json"));
+    let mut v = Value::Null;
+    for _ in 0..1200 {
+        if let Some(r) = std::fs::read_to_string(&record)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        {
+            v = r;
+            if v["state"] != "running" {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let said = std::fs::read_to_string(&log).unwrap_or_default();
+    // the record and the log were claimed under one id: the one printed
+    assert!(log.ends_with(&format!("/logs/{id}.out")), "{text}");
+    assert_eq!(v["id"], id.as_str(), "{text}\n{v}\n{said}");
+    assert_eq!(v["log"], log.as_str(), "{text}\n{v}\n{said}");
+    assert_eq!(v["mode"], "apply", "{v}");
+    assert_eq!(v["state"], "done", "{v}\n{said}");
+    assert!(Path::new(&log).is_file(), "{log}");
+    assert_eq!(w.signatures(), 2, "{said}");
+}
+
+/// A detached run that stops at once (here: another run holds its state directory) is not said
+/// to have started: its record, claimed for it, says why, and the command exits 1.
+#[test]
+fn a_detached_run_that_stops_at_once_says_why_and_exits_1() {
+    let w = world();
+    two_independent(&w);
+    let queue = two_queue(&w);
+    std::fs::create_dir_all(w.state()).unwrap();
+    let path = w.state().join("lock");
+    std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+    let held = std::fs::File::open(&path).unwrap();
+    held.lock().unwrap();
+    let o = w
+        .cake()
+        .arg("--state")
+        .arg(w.state())
+        .args(["--queue", &queue, "--apply", "--detach"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", all(&o));
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(
+        err.contains(" stopped at once: ") && err.contains("another cake land is running here"),
+        "{err}"
+    );
+    assert!(!out(&o).contains("started "), "{}", all(&o));
+    // its record says so, under the id of its log
+    let records: Vec<Value> = std::fs::read_dir(w.dir.join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .map(|p| serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["state"], "stopped", "{}", records[0]);
+    let id = records[0]["id"].as_str().unwrap();
+    assert!(w.dir.join("runs").join("logs").join(format!("{id}.out")).is_file());
+    assert_eq!(w.signatures(), 0);
+    drop(held);
+}
+
+#[test]
+fn cake_runs_tail_prints_the_line_and_the_last_40_lines_of_the_log() {
+    let d = tempfile::tempdir().unwrap();
+    let id = "20261210T100000Z-cake-land";
+    let log = d.path().join("logs").join(format!("{id}.out"));
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let text: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(&log, text).unwrap();
+    let mut v = record(id, "done", 1);
+    v["log"] = json!(log.to_string_lossy());
+    std::fs::write(d.path().join(format!("{id}.json")), v.to_string()).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .args(["runs", "tail", id])
+        .env("RUNS_DIR", d.path())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(text.starts_with(&format!("{id}: done, apply")), "{text}");
+    assert!(text.contains("line 50\n") && text.contains("line 11\n"), "{text}");
+    assert!(!text.contains("line 10\n"), "{text}");
+    // read-only: the record and the log are all there is
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+    // an id nobody has is said
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .args(["runs", "tail", "nope"])
+        .env("RUNS_DIR", d.path())
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no run nope"), "{}", all(&o));
+}
+
+/// Who `cake runs stop` takes the user to be: whoever `id -un` names, else $USER, which the tests
+/// set to `tester` so a bare environment still has one.
+fn me() -> String {
+    Command::new("id")
+        .arg("-un")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tester".to_string())
+}
+
+/// `cake runs stop` signals a live run: the whole group of a run that leads its own (as a
+/// detached run does), the pid alone of one that shares a group. Asked for by pid, it takes the
+/// running record over a newer finished one with the same pid. A record naming pid 1 is refused.
+#[test]
+fn cake_runs_stop_signals_a_live_run_and_refuses_pid_one() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let d = tempfile::tempdir().unwrap();
+    let me = me();
+    let put = |id: &str, pid: u32, state: &str| {
+        let mut v = record(id, state, pid);
+        v["owner"] = json!(me);
+        // what the pid runs, word for word (no start time: held to the command)
+        v["command"] = json!("sleep 30");
+        std::fs::write(d.path().join(format!("{id}.json")), v.to_string()).unwrap();
+    };
+    let stop = |want: &str| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .args(["runs", "stop", want])
+            .env("RUNS_DIR", d.path())
+            .env("USER", "tester")
+            .output()
+            .unwrap()
+    };
+    let mut lead = Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+    let pid = lead.id();
+    put("20261210T100000Z-cake-land", pid, "running");
+    put("20261211T100000Z-cake-land", pid, "done");
+    let o = stop(&pid.to_string());
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(
+        out(&o).starts_with(&format!(
+            "sent TERM to process group {pid} of run 20261210T100000Z-cake-land"
+        )),
+        "{}",
+        all(&o)
+    );
+    assert_eq!(lead.wait().unwrap().signal(), Some(15));
+    // in this test's own group: the signal goes to the pid alone
+    let mut alone = Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = alone.id();
+    put("20261210T110000Z-cake-land", pid, "running");
+    let o = stop("20261210T110000Z-cake-land");
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with(&format!("sent TERM to pid {pid} (it shares")), "{}", all(&o));
+    assert_eq!(alone.wait().unwrap().signal(), Some(15));
+    // pid 1 would be init: refused, nothing sent
+    put("20261210T120000Z-cake-land", 1, "running");
+    let o = stop("20261210T120000Z-cake-land");
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(all(&o).contains("names pid 1,"), "{}", all(&o));
+}
+
+#[test]
+fn cake_runs_stop_refuses_a_dead_pid_and_another_owner() {
+    let d = tempfile::tempdir().unwrap();
+    let mut child = Command::new("true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let me = me();
+    let me = me.as_str();
+    let put = |id: &str, owner: &str| {
+        let mut v = record(id, "running", dead);
+        v["owner"] = json!(owner);
+        std::fs::write(d.path().join(format!("{id}.json")), v.to_string()).unwrap();
+    };
+    put("20261210T100000Z-cake-land", me);
+    put("20261209T100000Z-cake-land", "someone-else");
+    let stop = |id: &str| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .args(["runs", "stop", id])
+            .env("RUNS_DIR", d.path())
+            .env("USER", "tester")
+            .output()
+            .unwrap()
+    };
+    // the pid is gone: nothing is sent
+    let o = stop("20261210T100000Z-cake-land");
+    let text = all(&o);
+    assert!(text.contains("is stale") && text.contains("nothing to stop"), "{text}");
+    assert!(!text.contains("sent TERM"), "{text}");
+    // not the owner: refused
+    let o = stop("20261209T100000Z-cake-land");
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(all(&o).contains("belongs to someone-else"), "{}", all(&o));
+    // the records are as they were
+    let v: Value = serde_json::from_str(
+        &std::fs::read_to_string(d.path().join("20261210T100000Z-cake-land.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["state"], "running");
 }
