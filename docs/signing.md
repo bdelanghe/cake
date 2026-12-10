@@ -41,6 +41,8 @@ signed-serve acts only on a message from a sender the targets file's top-level `
 exactly `cake serve <owner/repo> <slice> plan <sha256>`. The sha256 is that one slice's;
 `cake signed-orders --targets T` prints the exact lines. The repo must be listed in the targets file. A target may name
 `intents`, a cycle map that every dry run and send passes as `--intents`; a changed map changes the hash, so the order is refused.
+A target may also name `branch`, its wip's branch on origin (`wip/*`): only a plan order uses it, to push the pinned wip there
+(below); a one-slice order never pushes the wip.
 For that one slice it:
 1. computes that hash again and stops if it differs from the signed one (a changed plan stops here);
 2. bakes the slice's branch from the target's pinned wip and pushes it (`pr/*`, `stack/*` or `cake/*` only; the repo's pre-push hook still applies);
@@ -63,6 +65,7 @@ A plan of thirteen slices would need thirteen signatures. One order can cover th
 and `<sha256>` is the plan order's hash, defined below. It is not the hash `cake serve pr --dry-run` prints: that one covers only
 the requests, and is one input to this one.
 `cake signed-orders --targets T --plan-order` prints the order line for each target. Above it are `#` lines, which are never an order:
+- when the target names its wip `branch`, one for the wip: what origin holds for it, and whether the order pushes it (below);
 - one per slice: its branch, the commit origin holds for that branch now (or `none`), the commit it will be pushed as, and whether
   that creates the branch, leaves it unchanged or force-pushes over what origin has;
 - one saying what the signature can do, what it cannot do and what voids it;
@@ -98,19 +101,25 @@ that reads as an order.
 
 ### The plan order's hash
 `<sha256>` is the sha256 of this text, every line ending in one newline (`\n`), fields separated by one space:
-1. the line `cake plan order v2` (v1 hashed the stack requests and sent none of them; no order signed as v1 matches);
+1. the line `cake plan order v3` (v1 hashed the stack requests and sent none of them; v2 had no wip line and pushed no wip; no
+   order signed as v1 or v2 matches);
 2. the whole-plan request hash: the `plan sha256` of `cake serve pr --update --github gh --dry-run` with no `--only`;
-3. one line per slice, in plan order: `<slice id> <branch> <old commit> <new commit> <slice request hash>`.
+3. the wip's line: `wip <wip branch> <origin URL> <old commit> <pinned wip>`. `<wip branch>` is the target's `branch` (a `wip/*`
+   branch), or the word `none` when the targets file names none; `<origin URL>` is the one URL the clone's `origin` is read from
+   and pushed to (`none` when no branch is named); `<old commit>` is the full commit id origin holds for it, or `none` (always
+   `none` when no branch is named); `<pinned wip>` is the target's `wip`;
+4. one line per slice, in plan order: `<slice id> <branch> <old commit> <new commit> <slice request hash>`.
 
 In a slice's line, `<branch>` is the branch `cake bake` names for the slice. `<old commit>` is the full commit id origin holds for
 that branch, or the word `none`. `<new commit>` is the full commit id `cake bake` makes for the slice from the pinned wip.
 `<slice request hash>` is the `plan sha256` of the same dry run with `--only <slice id>`: the hash a per-slice order names.
 No field holds whitespace; a plan with a slice id that does is given no plan order.
 
-For a plan of two slices, neither branch yet on origin, the text is four lines:
+For a plan of two slices, neither branch yet on origin, and no wip branch named, the text is five lines:
 
-    cake plan order v2
+    cake plan order v3
     <whole-plan request hash>
+    wip none none none <pinned wip>
     pr/1 cake/pr/1 none <commit baked for pr/1> <request hash of pr/1>
     pr/2 cake/pr/2 none <commit baked for pr/2> <request hash of pr/2>
 
@@ -131,8 +140,22 @@ its order's hash is still its own, through the commit lines.
   plan sets them. These are the requests a per-slice order sends.
 - **What it cannot do:** close or merge a pull request, delete a pull request or a branch, or push a branch outside the three
   prefixes.
-- **The wip is not pushed by it.** `cake stand --push` pushes a stood wip by hand (reference.md), leased and never to a trunk,
-  and it refuses an Empathic repository outright: it carries no signature, so the wip there is still pushed by its owner.
+- **The wip, when the target names its `branch` and origin holds another commit there.** Then the order also force-pushes the
+  pinned wip to that branch, first, before any stack is taken apart or any slice is pushed. The push leases on exactly the
+  `<old commit>` of the wip's line, and goes through the trunk guard (`cake_core::trunk::wip_push_args`), so it never reaches a
+  trunk. Before it, the serving clone fetches origin's branch, refuses the whole order with nothing sent unless it is still the
+  hashed commit, and keeps that commit on `backup/wip-origin-<first 12 hex digits>`, which nothing deletes. Only an order from
+  `bobby` pushes a wip: another sender in `senders` has the whole order refused, nothing sent. The `#` line says which case
+  holds: origin has no such branch (not pushed: a wip's first push is its owner's), origin already has the pinned wip (not
+  pushed; the order serves as before), or it is force-pushed; for a force-push it names origin's URL and how many commits
+  origin's wip has that the pinned wip lacks (the commits the push drops from the branch). The wip gets **no order** (a `#`
+  line saying why, and a nonzero exit) when that number is not zero and no stood `backup/wip-*` branch in the serving clone
+  already keeps origin's commit (`cake stand --apply` makes one, as `cake stand --push` requires); when the branch is a trunk
+  (GitHub's default branch, read at listing, the plan's trunk, the clone's `origin/HEAD`, main, master, trunk) or not a branch
+  name git takes; and when `origin` has a push URL other than its fetch URL, or more than one. The same checks run again when
+  the order is carried out, before anything is sent. To count the commits, listing fetches origin's wip commit into the serving
+  clone when it lacks it (objects and `FETCH_HEAD`; no branch is written). With no `branch` in the targets file no order pushes the wip;
+  `cake stand --push` pushes a stood wip by hand (reference.md), leased, never to a trunk, and refuses an Empathic repository.
 - **Stacks.** The plan's stack requests, exactly as the whole-plan request hash covers them, and named in the `#` line: a stack
   is taken apart before the first slice, and made or added to after the last. If a slice fails, a stack taken apart stays apart
   and the reply says so. The `#` line lists every pull request in a stack taken apart by number, and an order whose stack holds a
@@ -146,12 +169,13 @@ its order's hash is still its own, through the commit lines.
   - the wip pin in the targets file, or the commit the plan's base names in the clone (either changes the baked commits);
   - the plan (a slice added, removed, renamed, reordered, or its title, prose or files changed);
   - any slice's baked commit;
-  - what origin holds for any slice branch;
+  - what origin holds for any slice branch, or for the wip branch;
   - GitHub state that changes any request (a pull request opened, closed or edited, or a reviewer, assignee or label changed).
   A different `<N>` than the plan's slice count is refused too, as is a plan with any slice that cannot be served alone.
 
 ### Carrying it out
-The count and the hash are checked once, before anything is sent. Every value the hash covers is kept, and each slice, in plan
+The count and the hash are checked once, before anything is sent. If the order pushes the wip, that comes next, as above, and
+the reply's line after the first says so; a refusal there sends nothing. Every value the hash covers is kept, and each slice, in plan
 order, is then held to the kept values rather than to ones computed again:
 - its branch is baked again, and unless bake makes the kept branch at the kept commit nothing is pushed;
 - the kept commit id is what is pushed, with the kept old commit as the lease;
@@ -161,7 +185,7 @@ So a change made after the first check, to the clone or GitHub, stops the order 
 instead of being carried out. The first slice that fails stops the rest. The reply names every slice served, with its link; the
 slice that failed, the reason first, and whether its branch had already been pushed; and the slices not sent. A slice can fail
 after its branch was pushed and before its pull request was made: the reply says so, and that branch stays on origin at the
-signed commit. Who may order is unchanged: the `senders` list covers both forms.
+signed commit. Who may order is unchanged: the `senders` list covers both forms, except that only `bobby`'s own order pushes a wip.
 
 A per-slice order and a plan order for the same plan may both be queued. Each message is still answered once. Whichever is carried
 out second is checked against origin and GitHub as they then are. Serving a slice pushes its branch and opens its pull request,
