@@ -191,7 +191,7 @@ fn the_stood_wip_is_pushed_with_a_lease_and_the_backup_stays() {
     assert_eq!(
         cmd,
         format!(
-            "git push -q --force-with-lease=refs/heads/wip/bob:{old} --no-recurse-submodules --no-follow-tags -- origin {local}:refs/heads/wip/bob"
+            "git -c core.fsmonitor=false push -q --force-with-lease=refs/heads/wip/bob:{old} --no-recurse-submodules --no-follow-tags -- origin {local}:refs/heads/wip/bob"
         ),
         "the exact command: a lease, one branch, nothing carried with it"
     );
