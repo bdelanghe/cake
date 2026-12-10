@@ -221,10 +221,11 @@ fn a_targets_file_says_whether_and_from_where_it_is_served() {
 }
 
 /// The GitHub account: the one a targets file declares for the repository (a `[[wip]]` that names
-/// it, else its owner's `[[bakehouse]]`), names compared without regard to case; a declaration
-/// that cannot be used is an error, not the shell's account.
+/// it), names compared without regard to case, shown as declared and not yet used to act; a
+/// `[[bakehouse]] gh_user` (the shop's reading token) declares none; a declaration that cannot be
+/// used is an error, not the shell's account.
 #[test]
-fn it_names_the_github_account_the_repository_acts_as() {
+fn it_names_the_github_account_declared_for_the_repository_and_that_it_is_not_yet_used() {
     let w = world();
     write_plan(&w);
     // none declared
@@ -232,18 +233,16 @@ fn it_names_the_github_account_the_repository_acts_as() {
     assert_eq!(v["github"], serde_json::Value::Null);
     let text = String::from_utf8(cake_where(&w, &w.work, &[]).stdout).unwrap();
     assert!(text.contains("github account: not declared ("), "{text}");
-    // the owner's, spelled in another case
+    // a bakehouse's gh_user reads the shop; it is no account to act as
     let t = w.root.join("accounts.toml");
     let ts = t.to_str().unwrap();
     std::fs::write(&t, "[[bakehouse]]\nowner = 'ACME'\ngh_user = 'dana'\n").unwrap();
     let v = json(&w, &["--targets", ts]);
-    assert_eq!(v["github"]["account"], "dana");
+    assert_eq!(v["github"], serde_json::Value::Null, "{v}");
     let text = String::from_utf8(cake_where(&w, &w.work, &["--targets", ts]).stdout).unwrap();
-    assert!(
-        text.contains("github account: dana (declared by [[bakehouse]] owner = \"ACME\" in "),
-        "{text}"
-    );
-    // the repository's own beats its owner's
+    assert!(text.contains("github account: not declared ("), "{text}");
+    assert!(!text.contains("dana"), "{text}");
+    // the repository's own [[wip]], spelled in another case; the bakehouse beside it changes nothing
     std::fs::write(
         &t,
         "[[bakehouse]]\nowner = 'acme'\ngh_user = 'dana'\n\n[[wip]]\nrepo = 'Acme/Widget'\nclone = '/x'\nbranch = 'wip/x'\ndir = '/x/cake'\ngh_user = 'widget-bot'\n",
@@ -258,6 +257,18 @@ fn it_names_the_github_account_the_repository_acts_as() {
             .starts_with("[[wip]] repo = \"Acme/Widget\" in "),
         "{v}"
     );
+    let text = String::from_utf8(cake_where(&w, &w.work, &["--targets", ts]).stdout).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("github account: "))
+        .unwrap_or_default();
+    assert!(
+        line.starts_with("github account: widget-bot declared (by [[wip]] repo = \"Acme/Widget\" in ")
+            && line.ends_with(
+                "), not yet used to act: pushes and GitHub calls still run as gh's own login"
+            ),
+        "{text}"
+    );
     // a declaration that cannot be used: an error, and no account line
     std::fs::write(
         &t,
@@ -269,6 +280,31 @@ fn it_names_the_github_account_the_repository_acts_as() {
     let said = String::from_utf8_lossy(&o.stderr);
     assert!(said.contains("not a GitHub login"), "{said}");
     assert!(!String::from_utf8_lossy(&o.stdout).contains("github account:"));
+}
+
+/// The example in docs/reference.md, "The GitHub account", is a targets file `cake where` reads:
+/// copied as it is (its repository named as this checkout's), it declares its account.
+#[test]
+fn the_docs_example_of_the_account_is_a_targets_file_that_parses() {
+    let w = world();
+    write_plan(&w);
+    let docs = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference.md"),
+    )
+    .unwrap();
+    let section = docs.split("\n## The GitHub account\n").nth(1).unwrap();
+    let example = section
+        .split("```toml\n")
+        .nth(1)
+        .and_then(|s| s.split("```").next())
+        .unwrap();
+    assert!(example.contains("repo = \"acme/lamp\""), "{example}");
+    let t = w.root.join("docs-example.toml");
+    std::fs::write(&t, example.replace("acme/lamp", "acme/widget")).unwrap();
+    let o = cake_where(&w, &w.work, &["--targets", t.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(text.contains("github account: lamp-bot declared (by [[wip]]"), "{text}");
 }
 
 #[test]

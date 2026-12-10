@@ -9,8 +9,10 @@
 //! environment only (never an argument, never the body), with `--hostname github.com` and
 //! `GH_HOST=github.com` whatever the caller's `GH_HOST` says, and without the caller's
 //! `GITHUB_TOKEN` or enterprise tokens beside it. A request path that is a URL of its own is
-//! refused, and a loopback fakehub is never given a token. Without a token nothing changes: gh
-//! decides who it is and which host it asks, as before.
+//! refused, and a loopback fakehub is never given a token. A client with a token runs the gh on
+//! PATH; `CAKE_GH` (a stand-in gh) is honoured only by a client without one. Without a token gh
+//! decides who it is, and which host it asks, except for the repository read ([`repository`],
+//! [`default_branch`]) that guards a push to github.com: that one is always asked of github.com.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -91,12 +93,20 @@ impl Client {
 
     /// Send one request; returns (status, JSON body, `Null` when the body is empty or not JSON).
     pub fn send(&self, req: &Request) -> Result<(u16, Value)> {
+        self.send_to(req, false)
+    }
+
+    /// [`Client::send`]; with `on_github`, gh is asked about github.com whatever the caller's
+    /// `GH_HOST` says, token or not.
+    fn send_to(&self, req: &Request, on_github: bool) -> Result<(u16, Value)> {
         if self.base == "gh" {
-            return send_gh_as(
-                &std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
-                req,
-                self.token.as_ref(),
-            );
+            // `CAKE_GH` (a stand-in gh) is honoured only without a token: a token goes to the gh
+            // on PATH, never to whatever program an environment variable names
+            let gh = match self.token {
+                Some(_) => "gh".to_string(),
+                None => std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
+            };
+            return send_gh_on(&gh, req, self.token.as_ref(), on_github);
         }
         if self.token.is_some() {
             bail!("{}: a token is sent to {TOKEN_HOST} only", self.base);
@@ -160,7 +170,9 @@ fn send_http(base: &str, req: &Request) -> Result<(u16, Value)> {
 
 /// The default branch of `repo` (`owner/name`) as GitHub says it now (`GET /repos/{repo}`): the
 /// trunk no push may reach, whatever a plan or the clone says. An error when GitHub does not
-/// answer with one, so a caller about to push stops instead of pushing unguarded.
+/// answer with one, so a caller about to push stops instead of pushing unguarded. Through gh it is
+/// asked of github.com (`--hostname github.com`, `GH_HOST=github.com`), whatever host the caller's
+/// `GH_HOST` names: the push it guards goes to github.com.
 pub fn default_branch(base: &str, repo: &str) -> Result<String> {
     Ok(repository(base, repo)?.default_branch)
 }
@@ -186,13 +198,17 @@ fn repository_of(client: &Client, repo: &str) -> Result<Repository> {
             "the default branch of {repo} could not be read from GitHub ({why}), so cake cannot tell which branch is its trunk; nothing is pushed"
         )
     };
+    // the gate on a push to github.com: asked of github.com, never of a caller's GH_HOST
     let (status, v) = client
-        .send(&Request {
-            method: "GET".into(),
-            path: path.clone(),
-            body: Value::Null,
-            slice: None,
-        })
+        .send_to(
+            &Request {
+                method: "GET".into(),
+                path: path.clone(),
+                body: Value::Null,
+                slice: None,
+            },
+            true,
+        )
         .map_err(|e| unread(format!("{e:#}")))?;
     if status >= 300 {
         return Err(unread(format!("GET {path} -> {status}")));
@@ -260,7 +276,15 @@ pub fn send_gh(gh: &str, req: &Request) -> Result<(u16, Value)> {
 /// `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`, and a path that is not a plain API path
 /// (a URL, `//host/…`) is refused before gh is started. With `None` it is [`send_gh`] unchanged.
 pub fn send_gh_as(gh: &str, req: &Request, token: Option<&Token>) -> Result<(u16, Value)> {
+    send_gh_on(gh, req, token, false)
+}
+
+/// [`send_gh_as`]; with `on_github` gh is pointed at github.com (`--hostname github.com` and
+/// `GH_HOST=github.com`) even without a token, for a read about a repository on github.com that a
+/// caller's `GH_HOST` must not send to another host. A token always points it there.
+fn send_gh_on(gh: &str, req: &Request, token: Option<&Token>, on_github: bool) -> Result<(u16, Value)> {
     use std::process::{Command, Stdio};
+    let on_github = on_github || token.is_some();
     if token.is_some()
         && (!req.path.starts_with('/') || req.path.starts_with("//") || req.path.contains("://"))
     {
@@ -272,19 +296,21 @@ pub fn send_gh_as(gh: &str, req: &Request, token: Option<&Token>) -> Result<(u16
     let mut c = Command::new(gh);
     if let Some(t) = token {
         c.env("GH_TOKEN", &t.0)
-            .env("GH_HOST", TOKEN_HOST)
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_ENTERPRISE_TOKEN")
             .env_remove("GITHUB_ENTERPRISE_TOKEN");
     }
+    if on_github {
+        c.env("GH_HOST", TOKEN_HOST);
+    }
     c.arg("api");
+    if on_github {
+        c.args(["--hostname", TOKEN_HOST]);
+    }
     if req.path == "/graphql" {
         c.arg("graphql");
     } else {
         c.args(["-X", &req.method, req.path.trim_start_matches('/')]);
-    }
-    if token.is_some() {
-        c.args(["--hostname", TOKEN_HOST]);
     }
     c.arg("-i");
     let body = (!req.body.is_null()).then(|| req.body.to_string());

@@ -113,7 +113,7 @@ pub(crate) fn esc(s: &str) -> String {
 /// missing and, where the cause is one a person can act on, that cause. The command's own output (a git
 /// error, a path, a stack of contexts) is never put on the page: it goes to this server's stderr, the
 /// service's log, for whoever keeps it.
-fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
+pub(crate) fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
     let text = format!("{e:#}");
     eprintln!("{what}: {text}");
     let why = if text.contains("bad object") || text.contains("unknown revision") {
@@ -148,7 +148,7 @@ fn ref_path(r: &str) -> String {
 /// `owner/name`. The link text names the repository, so a list of them reads apart. `at` is where
 /// Changeling is (the targets file's `changeling`; it serves GitHub's paths under `/gh`): unset,
 /// there is no link.
-fn changeling_diff(at: Option<&str>, repo: &str, base: Option<&str>, branch: &str) -> Option<String> {
+pub(crate) fn changeling_diff(at: Option<&str>, repo: &str, base: Option<&str>, branch: &str) -> Option<String> {
     let spec = match base {
         Some(b) => format!("{}...{}", ref_path(b), ref_path(branch)),
         None => ref_path(branch),
@@ -175,7 +175,7 @@ fn diff_word(v: &Value) -> String {
 
 /// The same difference, in full, for the slice page: a `body` difference shows both whole texts
 /// (never truncated), anything else states both sides in words.
-fn diff_detail(d: &Value) -> String {
+pub(crate) fn diff_detail(d: &Value) -> String {
     let field = d["field"].as_str().unwrap_or("?");
     if field == "body" {
         return format!(
@@ -236,7 +236,7 @@ pub(crate) fn mark_img(class: &str, file: &str, alt: &str) -> String {
 
 /// A status mark with its own alt text (a screen reader says what the picture is; the word beside
 /// it says what it means).
-fn mark(file: &str, alt: &str) -> String {
+pub(crate) fn mark(file: &str, alt: &str) -> String {
     mark_img("mark", file, alt)
 }
 
@@ -320,7 +320,10 @@ const WINDOW: usize = 3;
 /// Which door on the sign a page stands behind.
 #[derive(Clone, Copy, PartialEq)]
 enum Door<'a> {
+    /// a screen behind this baker's door: a cake, a slice, a fridge, the pins
     Baker(&'a str),
+    /// this baker's window: the page the door itself leads to
+    Window(&'a str),
     Bakers,
     How,
     Nowhere,
@@ -340,19 +343,19 @@ struct Cake {
 }
 
 /// One thing that needs him, about one cake.
-struct Need {
+pub(crate) struct Need {
     /// which rule found it: the lower, the more urgent
-    rule: u8,
-    repo: String,
-    name: String,
-    href: String,
-    slices: Vec<SliceState>,
+    pub(crate) rule: u8,
+    pub(crate) repo: String,
+    pub(crate) name: String,
+    pub(crate) href: String,
+    pub(crate) slices: Vec<SliceState>,
     /// why it needs him, shouted: written in sentence case (`576 commits behind!`) so a screen reader says words, and the cake of the day's CSS shows it in capitals
-    loud: String,
+    pub(crate) loud: String,
     /// a few words for the first screen
-    short: String,
+    pub(crate) short: String,
     /// the whole of it: what is wrong, and the next step
-    what: String,
+    pub(crate) what: String,
 }
 
 /// Every cake of one baker, what of it needs him, and how the baker was read.
@@ -481,14 +484,16 @@ fn screen(base: &str, p: usize) -> String {
 /// A rotary's arrows, like the turning cake display at a diner: one on to the next screen when
 /// there is `more`, one back when this is not the first. Always more, never how many. `what`
 /// names what turns (`cakes by empathic`): each arrow is a round button with an arrow drawn on it
-/// and its whole name for a screen reader (`More cakes by empathic`). Nothing at all when there is
-/// one screen.
+/// and its whole name for a screen reader (`More cakes by empathic`). The navigation itself is
+/// named for what it is (`Other screens`), not with the words of one of its links, so the
+/// landmark and the link are not heard as the same thing twice, and the name is as true on a
+/// later screen, where the first link leads back. Nothing at all when there is one screen.
 pub(crate) fn rotary(base: &str, page_no: usize, more: bool, what: &str) -> String {
     if page_no <= 1 && !more {
         return String::new();
     }
     let what = esc(what);
-    let mut s = format!("<nav class=\"rotary\" aria-label=\"More {what}\">");
+    let mut s = String::from("<nav class=\"rotary\" aria-label=\"Other screens\">");
     if page_no > 1 {
         s += &format!(
             "<a class=\"arrow\" href=\"{}\">{}<span class=\"vh\">Earlier {what}</span></a>",
@@ -506,49 +511,47 @@ pub(crate) fn rotary(base: &str, page_no: usize, more: bool, what: &str) -> Stri
     s + "</nav>"
 }
 
-/// The cake of the day in words, for a screen reader: it matches the drawing.
-fn day_look() -> String {
-    format!(
-        "The cake of the day is a five-tier cake on a stand, wearing a crown, with {}, and sparkles all around.",
-        art::ODDITIES
-    )
-}
+/// What sets the cake of the day apart, in words, for a screen reader: it matches the drawing.
+const DAY_LOOK: &str = "The cake of the day wears a crown, with sparkles all around.";
 
-/// The cake of the day: the first thing that needs him, drawn at its grandest (five tiers, a
-/// crown, odd toppings, sparkles) under why it needs him, shouted, as big as the screen allows, with almost no
+/// The cake of the day: the first thing that needs him, its own cake with a crown on and
+/// sparkles around it, under why it needs him, shouted, as big as the screen allows, with almost no
 /// other words to see: the cake's name and a few words. The whole of it is one link to the screen
 /// that says everything, and that link's name for a screen reader is the full sentence, with the
 /// drawing told in words. With nothing that needs him, a cake and three words, and no link.
-fn day_html(need: Option<&Need>) -> String {
+pub(crate) fn day_html(need: Option<&Need>) -> String {
     let mut s = String::from(
         "<section class=\"day\" aria-labelledby=\"day\"><h2 id=\"day\" class=\"vh\">Cake of the day</h2>",
     );
     s += &match need {
         Some(n) => format!(
-            "<a class=\"feature\" href=\"/attention\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. {} {} Open what needs you.</span></span></a>",
+            "<a class=\"feature\" href=\"/attention\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. {} {} {} Open what needs you.</span></span></a>",
             art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
             esc(&n.loud),
             esc(&n.name),
             esc(&n.short),
             esc(&n.what),
-            esc(&day_look())
+            DAY_LOOK,
+            esc(&art::cake_told(&n.slices, &Look::epic(&n.repo)))
         ),
         None => format!(
-            "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-short\">Nothing needs you.</span><span class=\"vh\"> {}</span></span></div>",
+            "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-short\">Nothing needs you.</span><span class=\"vh\"> {} {}</span></span></div>",
             art::cake_svg(&[], &Look::epic("cake shop"), "cake-art epic"),
             "All caught up!",
-            esc(&day_look())
+            DAY_LOOK,
+            esc(&art::cake_told(&[], &Look::epic("cake shop")))
         ),
     };
     s + "</section>"
 }
 
+/// An age in whole words (`45 seconds`, `15 days`): a screen reader says `15d` as "fifteen d".
 fn age(secs: u64) -> String {
     match secs {
-        0..=119 => format!("{secs}s"),
-        120..=7199 => format!("{}m", secs / 60),
-        7200..=172799 => format!("{}h", secs / 3600),
-        _ => format!("{}d", secs / 86400),
+        0..=119 => count(secs, "second"),
+        120..=7199 => count(secs / 60, "minute"),
+        7200..=172799 => count(secs / 3600, "hour"),
+        _ => count(secs / 86400, "day"),
     }
 }
 
@@ -585,7 +588,8 @@ impl Ui {
         bail!("{}: neither {0} nor origin/{0} exists in {}", w.branch, w.clone.display())
     }
 
-    /// One line saying what a page is a view of: the wip commit and the snapshot's age.
+    /// One line saying what a page is a view of: the wip commit and the snapshot's age. The dot
+    /// between the two is for the eye only; a screen reader hears a full stop there instead.
     fn provenance(&self, w: &Wip) -> String {
         let sha = self.rev(w).unwrap_or_default();
         let snap = match self.snapshot(w).and_then(|(p, _)| std::fs::metadata(p).ok()) {
@@ -596,7 +600,7 @@ impl Ui {
             None => "no GitHub snapshot (cake fetch writes it)".into(),
         };
         format!(
-            "wip <code>{}</code> · {}",
+            "wip commit <code>{}</code><span class=\"vh\">.</span> <span aria-hidden=\"true\">·</span> {}",
             esc(sha.get(..12).unwrap_or("?")),
             esc(&snap)
         )
@@ -696,6 +700,8 @@ impl Ui {
             rd(w.dir.join("cake.pins")),
             rd(pulls),
             rd(stacks),
+            // the doors are on every page, and a baker comes and goes with its snapshot file
+            self.shop_owners().join("\n"),
         ]);
         let slot = (i, name.to_string());
         let hit = self
@@ -724,8 +730,14 @@ impl Ui {
             return Ok(None);
         };
         Ok(match parts.as_slice() {
-            [""] => self.window(query, page_no),
-            ["attention"] => self.attention(page_no),
+            [""] => {
+                self.ask_fresh();
+                self.window(query, page_no)
+            }
+            ["attention"] => {
+                let old = self.ask_fresh();
+                self.attention(page_no, &old)
+            }
             ["how"] => self.how(page_no),
             ["bakers"] => self.bakers_page(page_no),
             ["c", owner, name] => self.repo_page(owner, name),
@@ -746,6 +758,19 @@ impl Ui {
         })
     }
 
+    /// A page that reads the shop snapshots asks for fresh ones when they are older than a minute
+    /// (shop_refresh.rs): it leaves a marker for the host loop, and reads nothing from GitHub
+    /// itself. Every baker whose snapshot is older than a minute: its age, and whether a fresh
+    /// reading has been asked for.
+    fn ask_fresh(&self) -> Vec<(String, std::time::Duration, bool)> {
+        let Some(dir) = &self.shop_dir else { return vec![] };
+        let now = std::time::SystemTime::now();
+        self.shop_owners()
+            .into_iter()
+            .filter_map(|o| crate::shop_refresh::ask_if_old(dir, &o, now).map(|(age, asked)| (o, age, asked)))
+            .collect()
+    }
+
     fn idx(&self, n: &str) -> Result<usize> {
         let i: usize = n.parse().context("target number")?;
         self.wip(i)?;
@@ -754,7 +779,10 @@ impl Ui {
 
     /// The owners of the configured targets (e.g. `bdelanghe`, `empathic`), each repo's `owner`
     /// before the `/`, deduplicated: the shop window shows every repo of each one with the wip
-    /// branch, not only the targets already set up.
+    /// branch, not only the targets already set up. After them, every other owner `cake shop` has
+    /// written a snapshot for (`<shop_dir>/shop-<owner>.json`, a `[[bakehouse]]` with no target):
+    /// an owner whose work is read from GitHub is a baker too. The owners of targets come first,
+    /// so the baker the window opens on does not change when a snapshot appears.
     fn shop_owners(&self) -> Vec<String> {
         let mut v: Vec<String> = self
             .targets
@@ -764,6 +792,20 @@ impl Ui {
             .collect();
         v.sort();
         v.dedup();
+        let mut read: Vec<String> = self
+            .shop_dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| crate::shop_refresh::snapshot_owner(&e.file_name().to_string_lossy()))
+            // GitHub logins are not case-sensitive: a target's owner is not a second baker
+            .filter(|o| !v.iter().any(|t| t.eq_ignore_ascii_case(o)))
+            .collect();
+        read.sort();
+        read.dedup();
+        v.extend(read);
         v
     }
 
@@ -799,22 +841,40 @@ impl Ui {
     /// of a configured target, drawn as a face under a chef's hat beside the name) up to
     /// [`BAKER_DOORS`], one door to all the bakers when there are more, and how cake works (a
     /// question mark, named in full for a screen reader). `here` marks the door the page stands
-    /// behind.
+    /// behind: `aria-current="page"` when the page is the one the door leads to, `"true"` when
+    /// it is a screen further in behind that door. The navigation is named for the shop, since
+    /// it holds how cake works as well as the bakers.
     fn doors(&self, here: Door) -> String {
         let bakers = self.shop_owners();
-        let mut s = String::from("<nav aria-label=\"Bakers\"><ul class=\"doors\" role=\"list\">");
+        let mut s = String::from("<nav aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">");
         for baker in bakers.iter().take(BAKER_DOORS) {
-            let at = if here == Door::Baker(baker.as_str()) { " aria-current=\"true\"" } else { "" };
+            let at = if here == Door::Window(baker.as_str()) {
+                " aria-current=\"page\""
+            } else if here == Door::Baker(baker.as_str()) {
+                " aria-current=\"true\""
+            } else {
+                ""
+            };
+            // a name with a drawn sign shows the sign, and keeps its real text for a screen reader
+            let name = match art::lettering_svg(baker) {
+                Some(sign) => format!("{sign}<span class=\"vh\">{}</span>", esc(baker)),
+                None => esc(baker),
+            };
             s += &format!(
-                "<li><a href=\"/?baker={}\"{at}>{}{}</a></li>",
+                "<li><a href=\"/?baker={}\"{at}>{}{name}</a></li>",
                 ref_path(baker),
-                art::baker_svg(baker),
-                esc(baker)
+                art::baker_svg(baker)
             );
         }
         if bakers.len() > BAKER_DOORS {
-            let beyond = matches!(here, Door::Baker(b) if !bakers.iter().take(BAKER_DOORS).any(|x| x.as_str() == b));
-            let at = if here == Door::Bakers || beyond { " aria-current=\"true\"" } else { "" };
+            let beyond = matches!(here, Door::Baker(b) | Door::Window(b) if !bakers.iter().take(BAKER_DOORS).any(|x| x.as_str() == b));
+            let at = if here == Door::Bakers {
+                " aria-current=\"page\""
+            } else if beyond {
+                " aria-current=\"true\""
+            } else {
+                ""
+            };
             s += &format!("<li><a class=\"how\" href=\"/bakers\"{at}><span class=\"vh\">More bakers</span><span aria-hidden=\"true\">…</span></a></li>");
         }
         let at = if here == Door::How { " aria-current=\"page\"" } else { "" };
@@ -925,7 +985,7 @@ impl Ui {
         let w = self.targets.wips.iter().find(|w| {
             w.repo == repo && (w.stand || w.stand_record.is_some()) && branch.is_none_or(|b| w.branch == b)
         })?;
-        let rec: Value = serde_json::from_str(&std::fs::read_to_string(crate::standing::record_path(w)).ok()?).ok()?;
+        let rec = crate::standing::read_record(w)?;
         rec["at"].as_u64().filter(|&t| t > 0)?;
         Some(rec)
     }
@@ -938,7 +998,8 @@ impl Ui {
     /// Rule 2 comes from the wip's last stand (`stood`) only when that record is newer than the
     /// snapshot (`observed`, read as the end of its day when it names only a day): then a stand cake
     /// tried and could not finish raises it, with the reason, and a stood wip raises nothing.
-    /// Otherwise (no record, an unreadable one, an older one, or a snapshot with no time) the
+    /// Otherwise (no record, an unreadable one, an older one, one whose stand was only skipped
+    /// because another run held the clone or the fetch failed, or a snapshot with no time) the
     /// snapshot's own rule holds: the item is raised only when the snapshot counts commits behind.
     fn row_needs(
         c: &Cake,
@@ -976,8 +1037,11 @@ impl Ui {
         }
         let behind = r["behind_by"].as_u64().unwrap_or(0);
         let snapshot_at = observed.and_then(instant);
+        // a stand skipped because another run held the clone or the fetch failed says nothing
+        // about the wip: the snapshot's own rule holds
         let fresh = stood.filter(|rec| {
             snapshot_at.is_some_and(|s| rec["at"].as_u64().is_some_and(|at| at > s))
+                && rec["transient"].as_str().is_none_or(str::is_empty)
         });
         if let Some(rec) = fresh {
             use crate::standing as st;
@@ -1126,14 +1190,17 @@ impl Ui {
         if shelf.cakes.is_empty() {
             b += &format!("<p>No repository of {who} has your wip branch yet.</p>");
         } else if !cakes.is_empty() {
-            b += "<ul class=\"shelf\" role=\"list\">";
+            // a heading of its own, for a screen reader: without one the shelf's cakes are heard
+            // as part of the cake of the day, the only heading before them
+            b += "<h2 class=\"vh\">On the shelf</h2><ul class=\"shelf\" role=\"list\">";
             for c in cakes.iter().skip(start).take(WINDOW) {
                 b += &format!(
-                    "<li><a class=\"cake\" href=\"{}\">{}<span class=\"cake-name\">{}</span><span class=\"vh\">: {}</span></a></li>",
+                    "<li><a class=\"cake\" href=\"{}\">{}<span class=\"cake-name\">{}</span><span class=\"vh\">: {}</span><span class=\"vh\"> {}</span></a></li>",
                     c.href,
                     art::cake_svg(&c.slices, &Look::of(&c.repo), "cake-art"),
                     esc(&c.name),
-                    esc(&c.line)
+                    esc(&c.line),
+                    esc(&art::cake_told(&c.slices, &Look::of(&c.repo)))
                 );
             }
             b += "</ul>";
@@ -1171,7 +1238,7 @@ impl Ui {
         Some(self.dressed(
             &format!("cake shop: cakes by {owner}"),
             &format!("Cakes by {owner}"),
-            Door::Baker(&owner),
+            Door::Window(&owner),
             &b,
             Dress { quiet: true, party: true },
         ))
@@ -1180,7 +1247,11 @@ impl Ui {
     /// `/attention` and `/attention?page=<n>`: one thing that needs him per screen, with every
     /// word of it to see (the first screen's cake of the day shows only a name and a few words,
     /// and links here), its one action, and a rotary to the rest. `None` (a 404) past the end.
-    fn attention(&self, page_no: usize) -> Option<String> {
+    ///
+    /// `old`: the bakers whose snapshot is older than a minute (from `ask_fresh`). The card on
+    /// screen says how old its own baker's reading is, and that a fresh one was asked for when it
+    /// was; it never promises when one comes, since only the host loop reads GitHub.
+    fn attention(&self, page_no: usize, old: &[(String, std::time::Duration, bool)]) -> Option<String> {
         let needs = self.needs();
         if page_no > 1 && page_no > needs.len() {
             return None;
@@ -1188,14 +1259,28 @@ impl Ui {
         let b = match needs.get(page_no - 1) {
             None => day_html(None),
             Some(n) => format!(
-                "<section class=\"day\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{}</h2><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
+                "<section class=\"day\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{}</h2><span class=\"vh\">{}</span><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
                 art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
                 esc(&n.name),
+                esc(&art::cake_told(&n.slices, &Look::epic(&n.repo))),
                 esc(&n.what),
                 n.href,
                 esc(&n.name),
                 rotary("/attention", page_no, page_no < needs.len(), "that needs you")
             ),
+        };
+        // what GitHub showed may be behind it already: say so in words, and never reload the page
+        let baker = needs.get(page_no - 1).and_then(|n| n.repo.split('/').next());
+        let b = match old.iter().find(|(o, _, _)| Some(o.as_str()) == baker) {
+            Some((_, age, asked)) => {
+                let mins = age.as_secs() / 60;
+                let age = if mins < 120 { count(mins, "minute") } else { count(mins / 60, "hour") };
+                let ask = if *asked { " A fresh reading has been asked for." } else { "" };
+                b + &format!(
+                    "<p class=\"muted small read\">What GitHub showed here was read {age} ago, so it may be behind.{ask}</p>"
+                )
+            }
+            None => b,
         };
         let dress = Dress { quiet: false, party: !needs.is_empty() };
         Some(self.dressed("cake shop: what needs you", "What needs you", Door::Nowhere, &b, dress))
@@ -1264,8 +1349,9 @@ impl Ui {
         let (ahead, behind) = (r["ahead_by"].as_u64().unwrap_or(0), r["behind_by"].as_u64().unwrap_or(0));
         let (ready, draft) = (r["prs_ready"].as_u64().unwrap_or(0), r["prs_draft"].as_u64().unwrap_or(0));
         let mut b = format!(
-            "<div class=\"stand\">{}<div>",
-            art::cake_svg(&c.slices, &Look::of(&c.repo), "cake-art big")
+            "<div class=\"stand\">{}<div><span class=\"vh\">{}</span>",
+            art::cake_svg(&c.slices, &Look::of(&c.repo), "cake-art big"),
+            esc(&art::cake_told(&c.slices, &Look::of(&c.repo)))
         );
         let stood = self.stood(&c.repo, branch.as_deref());
         for n in Self::row_needs(&c, branch.as_deref(), observed.as_deref(), r, stood) {
@@ -1333,7 +1419,7 @@ impl Ui {
             Ok(cut) => cut,
             Err(e) if page_no == 1 => {
                 return Ok(Some(self.page(
-                    &format!("{} {}", w.repo, w.branch),
+                    &format!("cake shop: {} {}", w.repo, w.branch),
                     &format!("The {} cake", w.repo),
                     Door::Baker(owner),
                     &format!(
@@ -1356,7 +1442,7 @@ impl Ui {
             Ok(v) if v["iced"] == true => (
                 String::new(),
                 format!(
-                    "<span class=\"ok\">{} Iced<span class=\"vh\">: every hunk has a home.</span></span> · ",
+                    "<span class=\"ok\">{} Iced<span class=\"vh\">: every hunk has a home.</span></span> <span aria-hidden=\"true\">·</span> ",
                     mark("mark-iced.png", "check mark icon")
                 ),
             ),
@@ -1372,8 +1458,9 @@ impl Ui {
             .map(|pr| if pr.is_some() { SliceState::Served } else { SliceState::Planned })
             .collect();
         b += &format!(
-            "<div class=\"stand\">{}",
-            art::cake_svg(&states, &look, "cake-art big")
+            "<div class=\"stand\">{}<span class=\"vh\">{}</span>",
+            art::cake_svg(&states, &look, "cake-art big"),
+            esc(&art::cake_told(&states, &look))
         );
         if cut.slices.is_empty() {
             b += "<p>No slices yet: the whole wip is in the fridge.</p>";
@@ -1396,11 +1483,12 @@ impl Ui {
                     stands += ", pinned";
                 }
                 b += &format!(
-                    "<li{lands}><a class=\"slice\" href=\"/t/{i}/s/{}\">{}<span class=\"slice-name\">{}</span><span class=\"vh\">: {}</span></a></li>",
+                    "<li{lands}><a class=\"slice\" href=\"/t/{i}/s/{}\">{}<span class=\"slice-name\">{}</span><span class=\"vh\">: {}</span><span class=\"vh\">. {}</span></a></li>",
                     esc(&sl.id),
                     art::slice_svg(states[n], &look),
                     esc(sl.outcome.as_deref().unwrap_or(&sl.title)),
-                    esc(&stands)
+                    esc(&stands),
+                    art::slice_told(states[n])
                 );
             }
             b += "</ul>";
@@ -1429,7 +1517,7 @@ impl Ui {
             esc(name)
         );
         Ok(Some(self.page(
-            &format!("{} {}", w.repo, w.branch),
+            &format!("cake shop: {} {}", w.repo, w.branch),
             &format!("The {} cake", w.repo),
             Door::Baker(owner),
             &b,
@@ -1525,7 +1613,7 @@ impl Ui {
             Err(e) => b += &plain_error("This slice's pull request text", &e),
         }
         Ok(Some(self.page(
-            &format!("{id}: {}", sl.title),
+            &format!("cake shop: {id}: {}", sl.title),
             &sl.title,
             Door::Baker(owner),
             &b,
@@ -1574,7 +1662,7 @@ impl Ui {
             esc(name)
         );
         Ok(Some(self.page(
-            &format!("fridge: {}", w.repo),
+            &format!("cake shop: the {} fridge", w.repo),
             &format!("The {} fridge", w.repo),
             Door::Baker(owner),
             &b,
@@ -1622,7 +1710,7 @@ impl Ui {
             esc(name)
         );
         Ok(Some(self.page(
-            &format!("pins: {}", w.repo),
+            &format!("cake shop: pinned on {}", w.repo),
             &format!("Pinned on {}", w.repo),
             Door::Baker(owner),
             &b,
@@ -1718,7 +1806,7 @@ impl Ui {
                         "cake shop: not on the shelf",
                         "Not on the shelf",
                         Door::Nowhere,
-                        "<p>There is no such screen in the cake shop. The doors on the sign lead back in.</p>",
+                        "<p>There is no such screen in the cake shop. <a href=\"/\">Back to the cakes</a></p>",
                     ),
                 ),
                 Err(e) => (

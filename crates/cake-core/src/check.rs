@@ -249,15 +249,18 @@ fn exec(dir: &Path, cmd: &mut Command, timeout: Duration) -> Result<(bool, Strin
 
 /// Kill the whole process group `pid` leads (`pid` is both the leading process's id and, since
 /// [`exec`] put it in a fresh group of its own, the group id): `kill -KILL -<pid>`, a plain `kill`
-/// call rather than a new dependency, since std has no "signal a process group" of its own.
+/// call rather than a new dependency, since std has no "signal a process group" of its own. The
+/// `--` keeps the negative id from being read as an option. Also used by the signed pass's box
+/// fetch.
 #[cfg(unix)]
-fn kill_group(pid: u32) {
+pub fn kill_group(pid: u32) {
     let _ = Command::new("kill")
-        .args(["-KILL", &format!("-{pid}")])
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stderr(std::process::Stdio::null())
         .status();
 }
 #[cfg(not(unix))]
-fn kill_group(_pid: u32) {}
+pub fn kill_group(_pid: u32) {}
 
 /// `tree` extracted whole into `dir` (a plain `tar -x`, no `src/` subdirectory: the check runs
 /// as if it were the slice's own checkout).
