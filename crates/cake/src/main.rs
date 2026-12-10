@@ -2182,6 +2182,9 @@ fn main() -> Result<()> {
                     github: &github,
                     apply,
                     now: ts,
+                    // an Empathic wip waits for its signed order here, declaration or not
+                    unattended: false,
+                    audit: None,
                 };
                 let done: Vec<standing::Outcome> = targets
                     .wips
@@ -2241,9 +2244,12 @@ fn main() -> Result<()> {
                     // a stand has no plan, so no plan trunk beyond GitHub's and the remote's
                     plan_trunk: None,
                     apply,
+                    // never: an Empathic wip is pushed here only with the owner's signed order
+                    unattended_wip_push: None,
                     // by hand: the local wip and origin's wip as this clone last fetched it
                     expect_source: None,
                     expect_lease: None,
+                    audit: None,
                 })?;
                 if as_json {
                     show(serde_json::to_value(&done)?);

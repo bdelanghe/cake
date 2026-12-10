@@ -149,3 +149,38 @@ carried out as signed.
 
 After a plan order stops part way, the same message is not acted on again (its id is recorded) and its hash no longer matches.
 `cake signed-orders --plan-order` prints a new line for the plan as it then stands.
+
+## Unattended wip push: the one thing in Empathic cake pushes without a signature
+
+A `cake watch` entry for an Empathic repository may declare `unattended_wip_push = "wip/bdelanghe"`. Then, and only in a watch
+pass with `stand = true`, the wip that pass has just stood and re-iced is pushed **without a signature**. Nothing else changes:
+- **What it pushes:** only the entry's wip, only when its `branch` is literally the declared value, the value is a `wip/*` branch
+  and no trunk (GitHub's default branch, the remote's, the plan's, main, master, trunk), GitHub's `full_name` is the entry's
+  repository, and the remote has one push URL, equal to its fetch URL, which reads (as `git remote get-url --push origin`
+  gives it, after `insteadOf`) as exactly `github.com/<the entry's repository>`: `https://github.com/o/r` or
+  `git@github.com:o/r`, with or without `.git`, case aside. A local path, another host, an ssh host alias or a mirror is
+  refused. The push is `cake stand --push`'s: an explicit refspec `<commit>:refs/heads/<wip>`, leased on the full commit id
+  the pass fetched, over a `backup/wip-*` branch that keeps origin's old commit.
+- **Only what was stood, from what origin had:** a stand under the declaration starts only when the local wip is origin's
+  wip or behind it, so the push carries nothing origin never had. When a stand and its re-ice both finish, the stood commit
+  is recorded in the clone as `refs/cake/stood/<wip>`; the push is made only when the local wip is that commit (this pass's
+  stand, or an earlier pass's whose push did not happen). Otherwise it waits for the signed order, with the reason.
+- **Hooks:** cake never passes `--no-verify` and never sets `core.hooksPath`, so git runs the pre-push hook the clone's own
+  config names: `.git/hooks/pre-push`, unless the clone (or the user's global or system config) points `core.hooksPath`
+  somewhere else, when it is the hook there. A refusal (by the hook, the lease or anything else) is reported with git's words
+  and origin's wip is left as it was. Anything else is refused, nothing is sent, and the attention page has the "behind"
+  item with the reason.
+- **What it does not touch:** slice branches, `cake signed-serve`, `cake serve`, `cake land` and every other push in Empathic
+  still need the signature. watch never serves an Empathic entry. `cake stand --push` and `cake stand --all` ignore the
+  declaration and keep refusing.
+- **Who pushes:** whatever git credentials the clone has (the machine's gh credential helper); cake adds none.
+- **The record:** before git is asked to push, one JSON line is appended (and synced) to `unattended-wip-push.jsonl` in the
+  watch's `--state` directory: `{time, repo, branch, old, new, unsigned: true, phase: "attempt"}`. If that line cannot be
+  written, the push is not made. After git answers, a second line with `phase: "result"` and `result` (`pushed`, or
+  `refused: ` and git's words) follows; if that one cannot be written after a push was made, the stand's reason says so.
+  The file is only appended to; cake never rewrites or prunes it. The push is also one line in the pass's detail and in
+  the target's stand record (`unsigned: true`, repository, branch, the old and the new commit, and the words "pushed
+  WITHOUT A SIGNATURE, under this entry's declaration"), but the stand record is overwritten each pass: the `.jsonl` file is
+  the lasting record.
+- **Turning it off:** remove the `unattended_wip_push` line from the entry. Without it, the stood wip waits for the signed
+  order as before.

@@ -26,10 +26,14 @@
 //!    commit step 1 read and sending only the commit this run stood (or found stood): if the
 //!    local wip or origin's wip is anything else by then, nothing is sent. The re-ice runs before
 //!    the push, so a refused push leaves plan files iced against a wip only the clone has. An
-//!    Empathic repository is never pushed here: the stand and the re-ice
+//!    Empathic repository is never pushed by `cake stand --all`: the stand and the re-ice
 //!    happen in the clone, and the push waits for the owner's signed order. No flag or option
-//!    of this module changes that; Empathic is recognised by the name, the remote's URL and
-//!    GitHub's answer (`wip_push`), the last read through the configured GitHub.
+//!    of `cake stand --all` changes that; Empathic is recognised by the name, the remote's URL and
+//!    GitHub's answer (`wip_push`), the last read through the configured GitHub. The one
+//!    exception is not `cake stand --all`'s: a `cake watch` entry that declares
+//!    `unattended_wip_push = "<its wip>"` has that one wip pushed without a signature, through the
+//!    same `wip_push::run`, which checks the declaration (docs/signing.md, "Unattended wip push").
+//!    The outcome then says so, with both commits, and `unsigned` is true.
 //!
 //! A wip stood in an earlier run whose push did not happen (refused, or Empathic) is not stood
 //! again: the stand finds nothing to do and the push step runs again.
@@ -94,6 +98,21 @@ pub struct Opts<'a> {
     pub apply: bool,
     /// unix seconds: names the backup branches
     pub now: u64,
+    /// honour an Empathic entry's `unattended_wip_push` declaration: `cake watch` only. `cake
+    /// stand --all` passes false, so there an Empathic wip always waits for the signed order.
+    pub unattended: bool,
+    /// where a push under `unattended_wip_push` is written down before it is made
+    /// (`<watch state>/unattended-wip-push.jsonl`); without it, no such push is made
+    pub audit: Option<&'a Path>,
+}
+
+/// The audit file of pushes without a signature, in `cake watch`'s state directory.
+pub const AUDIT: &str = "unattended-wip-push.jsonl";
+
+/// Where a stand whose re-ice finished is recorded in the clone: the stood commit. Under
+/// `unattended_wip_push`, only a wip equal to it is pushed.
+fn stood_ref(wip: &str) -> String {
+    format!("refs/cake/stood/{wip}")
 }
 
 /// What standing one target did.
@@ -122,6 +141,8 @@ pub struct Outcome {
     pub reason: String,
     /// unix seconds of the stand: a reader tells a fresh record from a stale one by it
     pub at: u64,
+    /// true when the wip was pushed under `unattended_wip_push`: no signature covers that push
+    pub unsigned: bool,
 }
 
 impl Outcome {
@@ -160,7 +181,15 @@ impl Outcome {
                 "{who}: stood earlier on {}; dry run, would push {a} -> {b}; nothing sent",
                 self.stand
             ),
-            STOOD_PUSHED => format!("{who}: stood on {} and pushed {a} -> {b}{kept}", self.stand),
+            STOOD_PUSHED => format!(
+                "{who}: stood on {} and pushed {a} -> {b}{kept}{}",
+                self.stand,
+                if self.reason.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {}", self.reason)
+                }
+            ),
             WAITS_SIGNATURE => format!(
                 "{who}: stood on {} in the clone, {a} -> {b}{kept}; the push waits for the owner's signed order: {}",
                 self.stand, self.reason
@@ -458,6 +487,7 @@ pub fn stand_target(w: &Wip, o: &Opts) -> Outcome {
         backups_in_clone: 0,
         reason: String::new(),
         at: o.now,
+        unsigned: false,
     };
     let done = Lock::take(&w.clone).and_then(|_lock| attempt(w, o, &mut out));
     if let Err(e) = done {
@@ -559,6 +589,20 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
     };
     let mut rep = cake_core::stand::report(&opts)?;
     let empathic = is_empathic(w)?;
+    // under `unattended_wip_push` a stand starts only from what origin had: the local wip is
+    // origin's wip or behind it, so the push can publish nothing origin never had (a wip an
+    // earlier pass stood is the no-op path, checked against its record before the push)
+    let under = empathic && o.unattended && w.unattended_wip_push.is_some();
+    if under
+        && !rep.rebase.noop
+        && let Some(local) = rep.local_tip.as_deref()
+        && local != origin_tip
+        && git(c, &["merge-base", "--is-ancestor", local, &origin_tip]).is_err()
+    {
+        bail!(
+            "the local {wip} ({local}) is neither origin's {wip} ({origin_tip}) nor behind it: under unattended_wip_push a stand starts only from what origin had, so the wip is left for its owner"
+        );
+    }
     // the one commit step 6 may send: the stand this run made, or the one an earlier run made
     let stood;
     if rep.rebase.noop {
@@ -612,16 +656,37 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
             bail!("{e:#}; {undo}");
         }
         stood = a.new_tip.clone();
+        // the stand and its re-ice both finished: recorded in the clone. A failure here only
+        // means a declared push waits for the signature below
+        let _ = git(c, &["update-ref", &stood_ref(wip), &stood]);
     }
     out.to = stood.clone();
-    // 6. the push, through `cake stand --push`'s steps only; never for Empathic
-    if empathic {
-        out.state = WAITS_SIGNATURE.into();
-        out.reason = format!(
-            "{} is an Empathic repository, and nothing there is pushed without the owner's signature (cake signed-orders --plan-order)",
-            w.repo
-        );
-        return Ok(());
+    // 6. the push, through `cake stand --push`'s steps only; never for Empathic, except the one
+    // branch an entry declares, and only when `cake watch` runs this
+    let declared = match (&w.unattended_wip_push, o.unattended) {
+        (Some(d), true) if empathic => Some(d.as_str()),
+        _ if empathic => {
+            out.state = WAITS_SIGNATURE.into();
+            out.reason = format!(
+                "{} is an Empathic repository, and nothing there is pushed without the owner's signature (cake signed-orders --plan-order)",
+                w.repo
+            );
+            return Ok(());
+        }
+        _ => None,
+    };
+    // under the declaration, only a wip this pass or an earlier one stood AND re-iced is pushed
+    if declared.is_some() {
+        let recorded = commit_of(c, &stood_ref(wip));
+        if recorded.as_deref() != Some(stood.as_str()) {
+            out.state = WAITS_SIGNATURE.into();
+            out.reason = format!(
+                "the local {wip} is {stood}, and the last stand whose re-ice finished in this clone is {} ({}): under unattended_wip_push only that commit is pushed without a signature, so this push waits for the owner's signed order",
+                recorded.as_deref().unwrap_or("none"),
+                stood_ref(wip)
+            );
+            return Ok(());
+        }
     }
     let p = crate::wip_push::run(&crate::wip_push::Opts {
         repo: c,
@@ -631,9 +696,11 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
         github: o.github,
         plan_trunk: Some(&trunk),
         apply: o.apply,
+        unattended_wip_push: declared,
         // only the commit stood above, over only the commit read in step 1
         expect_source: Some(&stood),
         expect_lease: Some(&origin_tip),
+        audit: o.audit,
     });
     match p {
         Ok(p) => {
@@ -650,6 +717,17 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
                 }
             }
             .into();
+            if let Some(d) = declared.filter(|_| p.state == "pushed") {
+                // the record of a push no signature covers: repository, branch, old and new commit
+                out.reason = format!(
+                    "{} {wip}: {} -> {} pushed WITHOUT A SIGNATURE, under this entry's declaration unattended_wip_push = {d:?}",
+                    w.repo, p.origin, p.local
+                );
+            }
+            out.unsigned = p.unsigned;
+            if let Some(e) = &p.audit_error {
+                out.reason = format!("{}; {e}", out.reason);
+            }
             Ok(())
         }
         Err(e) => {

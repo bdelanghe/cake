@@ -51,6 +51,11 @@ pub struct Wip {
     /// serve its slices (the steps above); `false` makes the entry stand-only. On when absent
     #[serde(default = "on")]
     pub serve: bool,
+    /// Empathic only: the one branch cake may push there WITHOUT A SIGNATURE, after a stand and
+    /// re-ice in a watch pass, e.g. `"wip/bdelanghe"`. Absent, never (docs/signing.md,
+    /// "Unattended wip push"); `cake stand --push` and `cake stand --all` ignore it.
+    #[serde(default)]
+    pub unattended_wip_push: Option<String>,
     /// where `cake watch` writes this wip's stand record, and where `cake serve ui` reads it;
     /// `<dir>/stand.json` when absent. Setting it alone never stands the wip
     #[serde(default)]
@@ -137,7 +142,7 @@ pub fn watch_once(cake: &str, t: &Targets, state: &Path, land: bool) -> Result<V
     let mut out = vec![];
     for w in &t.wips {
         // first the stand, so what is served below is the stood wip
-        let stood = w.stand.then(|| stand(cake, w));
+        let stood = w.stand.then(|| stand(cake, w, state));
         // by name or by where origin points, as `cake stand --all` decides it; unreadable counts as empathic
         let empathic = crate::standing::is_empathic(w).unwrap_or(true);
         let not_served = |state: &str, head: &str, why: &str| Outcome {
@@ -183,11 +188,12 @@ pub fn watch_once(cake: &str, t: &Targets, state: &Path, land: bool) -> Result<V
 
 /// The stand at the start of a pass, applied, through the one function `cake stand --all` runs;
 /// its outcome becomes the target's stand record.
-fn stand(cake: &str, w: &Wip) -> crate::standing::Outcome {
+fn stand(cake: &str, w: &Wip, state: &Path) -> crate::standing::Outcome {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let audit = state.join(crate::standing::AUDIT);
     let mut o = crate::standing::stand_target(
         w,
         &crate::standing::Opts {
@@ -195,6 +201,9 @@ fn stand(cake: &str, w: &Wip) -> crate::standing::Outcome {
             github: "gh",
             apply: true,
             now,
+            // the one caller that honours an entry's `unattended_wip_push`
+            unattended: true,
+            audit: Some(&audit),
         },
     );
     if let Err(e) = crate::standing::record(w, &o) {

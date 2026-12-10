@@ -448,6 +448,24 @@ fn an_empathic_wip_is_stood_in_its_clone_and_never_pushed() {
     assert_eq!(w.calls(), "", "GitHub was not asked anything: no push was prepared");
 }
 
+/// `unattended_wip_push` is `cake watch`'s alone: `cake stand --all` reads the same targets file
+/// and still leaves the declared Empathic wip waiting for the signed order.
+#[test]
+fn stand_all_ignores_an_unattended_wip_push_declaration() {
+    let w = world(&[("empathic/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let file = w.t.path().join("targets.toml");
+    let mut s = std::fs::read_to_string(&file).unwrap();
+    s += "unattended_wip_push = 'wip/bob'\n";
+    std::fs::write(&file, s).unwrap();
+    let origin = x.origin_refs();
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "stood-push-waits-signature", "{v}");
+    assert_eq!(x.origin_refs(), origin, "nothing was pushed");
+    assert_eq!(w.calls(), "", "GitHub was not asked anything");
+}
+
 #[test]
 fn a_flag_of_the_one_wip_stand_is_refused_with_all() {
     let w = world(&[("o/r", Main::Clean)]);

@@ -126,6 +126,9 @@ jobs:
       - name: cargo test (the standing tests)
         run: |
           cargo test -p cake --locked --test stand_all --test stand_push --test stand --test watch --test ui
+      - name: cargo test (the standing unit tests, in the binary)
+        run: |
+          cargo test -p cake --locked --bin cake -- wip_push:: standing::
 
   # The workspace tests, on main after a merge: off the merge path, and off the wip (a wip push runs only `test` and
   # `eat`, so the newest wip is eaten in minutes).
