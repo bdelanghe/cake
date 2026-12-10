@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="130" viewBox="0 0 120 130" role="img" aria-labelledby="icon-branch-t icon-branch-d">
+  <title id="icon-branch-t">git branch icon</title>
+  <desc id="icon-branch-d">A dark purple git branch: two nodes in a line and a third joined by a curve.</desc>
+  <path d="M39 45V77M39 65H70C81 63 87 55 87 46" fill="none" stroke="{{cream}}" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/><circle cx="39" cy="34" r="22" fill="{{cream}}"/><circle cx="87" cy="34" r="22" fill="{{cream}}"/><circle cx="39" cy="88" r="22" fill="{{cream}}"/><path d="M39 45V77M39 65H70C81 63 87 55 87 46" fill="none" stroke="{{art-branch}}" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="39" cy="34" r="9.5" fill="{{cream}}" stroke="{{art-branch}}" stroke-width="7"/><circle cx="87" cy="34" r="9.5" fill="{{cream}}" stroke="{{art-branch}}" stroke-width="7"/><circle cx="39" cy="88" r="9.5" fill="{{cream}}" stroke="{{art-branch}}" stroke-width="7"/>
+</svg>

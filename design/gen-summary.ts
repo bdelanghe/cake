@@ -53,14 +53,15 @@ export function summary({ tokens, parts, guide, generator }: Sources): string {
   // the themed colours have a light and a dark value; each fixed group has its own description
   const groups: [string, string, Record<string, unknown>][] = [
     ["themed", "A light and a dark value each.", tokens.color.light],
-    ...(["layer", "mascot", "cake", "shop"] as const).map((g): [string, string, Record<string, unknown>] => [
+    ...(["layer", "mascot", "cake", "shop", "mark", "art"] as const).map((g): [string, string, Record<string, unknown>] => [
       g,
       String(tokens.color[g].$description ?? "").split(/(?<=\.)\s/)[0],
       tokens.color[g],
     ]),
   ];
   for (const [group, says, members] of groups) {
-    const names = tokenEntries(members).map(([n]) => `--${n}`);
+    // the art colours are no custom properties (the drawn files read them from tokens.json): named bare
+    const names = tokenEntries(members).map(([n]) => (group === "art" ? n : `--${n}`));
     out.push(`- ${group} (${names.length}): ${says} ${code(names)}`);
   }
   for (const type of ["dimension", "duration", "cubicBezier", "angle", "number", "shadow", "fontFamily"]) {

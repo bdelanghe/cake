@@ -12,7 +12,8 @@ test("SUMMARY.md on disk is exactly what its sources render", () => {
 test("every token, part and layer is in it", () => {
   const s = sources();
   const text = summary(s);
-  for (const t of flatten(s.tokens)) expect(text.includes(`\`--${t.cssVar}\``), t.name).toBe(true);
+  // a token that is no custom property (the art colours) is named bare, without the two dashes
+  for (const t of flatten(s.tokens)) expect(text.includes(t.inCss === false ? `\`${t.name}\`` : `\`--${t.cssVar}\``), t.name).toBe(true);
   for (const p of s.parts) expect(text.includes(`### ${p.name}\n`), p.name).toBe(true);
   for (const l of s.generator.layers) expect(text.includes(`- ${l.name}: ${l.parts.join(", ")}.`), l.name).toBe(true);
 });

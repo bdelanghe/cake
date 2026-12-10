@@ -6,10 +6,11 @@
 // `cargo test`: the `test` job in .github/workflows/check.yml (its design steps) sets up bun and
 // runs it, and `just tokens-check` runs the same.
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { TOKENS_CSS, flatten, loadTokens, render } from "./gen-tokens.ts";
-import { TEXT_PAIRS, chipBackgrounds, colorIn, contrastRatio, tokenControls, tokenEntries } from "./tokens-lib.ts";
+import { ASSETS_OUT, ASSETS_SRC, renderAll } from "./gen-assets.ts";
+import { ASSETS, ASSETS_NOT_RENDERED, TEXT_PAIRS, renderAsset, chipBackgrounds, colorIn, contrastRatio, tokenControls, tokenEntries } from "./tokens-lib.ts";
 
 test("tokens.css on disk is exactly what tokens.json renders", () => {
   const disk = readFileSync(TOKENS_CSS, "utf8");
@@ -74,6 +75,49 @@ test("every colour pair cake draws text in passes WCAG AA, light and dark", () =
     }
   }
   expect(fails).toEqual([]);
+});
+
+// WCAG 1.4.11: 3 to 1 for the parts of a drawing that carry its shape. A drawing's outline is
+// on-layer in both themes, and the halo ring is always drawn right against it, so the outline must
+// hold 3 to 1 against the halo; then it stands out from a surface either by itself or through the
+// ring (the halo against the surface). The surfaces are the page, the card, and the ink of the
+// current baker's door, which a baker face sits on.
+const NON_TEXT = 3;
+
+test("every drawing's outline stands out from the page and the card, light and dark", () => {
+  const t = loadTokens();
+  const fails: string[] = [];
+  for (const theme of ["light", "dark"] as const) {
+    const ink = colorIn(t, theme, "on-layer");
+    const halo = colorIn(t, theme, "halo");
+    const ring = contrastRatio(ink, halo);
+    if (ring < NON_TEXT) fails.push(`${theme} outline on its own halo: ${ring.toFixed(2)}`);
+    for (const surface of ["page", "icing", "ink"]) {
+      const bg = colorIn(t, theme, surface);
+      const alone = contrastRatio(ink, bg);
+      const through = contrastRatio(halo, bg);
+      if (Math.max(alone, through) < NON_TEXT)
+        fails.push(`${theme} outline on ${surface}: ${alone.toFixed(2)} alone, halo ${through.toFixed(2)} against it`);
+    }
+  }
+  expect(fails).toEqual([]);
+});
+
+test("ui.css puts the halo on a baker's face and a cake maker, and on nothing that has its own rim", () => {
+  const css = readFileSync(new URL("../crates/cake/src/ui.css", import.meta.url), "utf8");
+  const rule = css.split("\n").find((l) => l.includes("drop-shadow(var(--halo-w) 0 0 var(--halo))")) ?? "";
+  // a ring with no blur: a blur fades the glow into the card, so its edge would not hold 3:1.
+  // Every shadow of the rule is `x y 0 colour`: its third length is a plain 0
+  const shadows = [...rule.matchAll(/drop-shadow\(([^()]*(?:\([^()]*\))?[^()]*?) var\(--halo\)\)/g)].map((m) => m[1].trim().split(/\s+(?![^(]*\))/));
+  expect(shadows.length).toBe(4);
+  for (const s of shadows) expect(s[2]).toBe("0");
+  const selector = rule.slice(0, rule.indexOf("{"));
+  expect(selector.split(",").sort()).toEqual([".baker-art", ".cake-maker-art"]);
+});
+
+test("the halo is the page colour in light mode, so it does not show on the page", () => {
+  const t = loadTokens();
+  expect(colorIn(t, "light", "halo")).toBe(colorIn(t, "light", "page"));
 });
 
 test("every token ui.css sets text colour from is in the checked pairs", () => {
@@ -213,7 +257,8 @@ test("no raw colour outside tokens.json", () => {
 });
 
 test("every colour the pages and drawings name is a token", () => {
-  const known = new Set(flatten(loadTokens()).map((x) => x.cssVar));
+  // a token that is no custom property (the art colours) is not one a page or a drawing in code may name
+  const known = new Set(flatten(loadTokens()).filter((x) => x.inCss !== false).map((x) => x.cssVar));
   // Set by a rule or a style attribute, which may be in another of these files than its use.
   const local = new Set(UI.flatMap((p) => [...source(p).matchAll(/--([\w-]+):/g)].map((m) => m[1])));
   const fails: string[] = [];
@@ -234,4 +279,53 @@ test("tap targets and text never shrink past what people need", () => {
   const byName = Object.fromEntries(tokenControls(loadTokens()).map((c) => [c.name, c]));
   expect(byName.tap.range!.min).toBe(byName.tap.value);
   for (const n of ["text-s", "text-m", "text-l", "text-xl"]) expect(byName[n].range!.min).toBeGreaterThanOrEqual(0.75);
+});
+
+test("the mark, the wordmarks and the sticker art on disk are exactly what their templates and tokens.json render", () => {
+  for (const { out, text } of renderAll()) expect(readFileSync(out, "utf8")).toBe(text);
+});
+
+test("the art colours are tokens for the drawn files only: none is a custom property in tokens.css", () => {
+  const css = render(loadTokens());
+  for (const name of Object.keys(loadTokens().color.art)) if (!name.startsWith("$")) expect(css).not.toContain(`--${name}:`);
+  // and the colours the pages do read are all still there
+  expect(css).toContain("--mark-ray-coral:");
+});
+
+test("every drawn .svg in assets/ is rendered from a template, or listed with why not", () => {
+  const rendered = new Set(ASSETS.map((a) => a.out));
+  const drawn = readdirSync(ASSETS_OUT).filter((f) => f.endsWith(".svg"));
+  expect(drawn.filter((f) => !rendered.has(f) && !Object.hasOwn(ASSETS_NOT_RENDERED, f))).toEqual([]);
+  // nothing is both rendered and excused, and nothing excused has gone away
+  for (const f of Object.keys(ASSETS_NOT_RENDERED)) { expect(rendered.has(f)).toBe(false); expect(drawn).toContain(f); }
+});
+
+test("every art colour is used by a template", () => {
+  const all = [...new Set(ASSETS.map((a) => a.template))].map((name) => readFileSync(join(ASSETS_SRC, name), "utf8")).join("\n");
+  for (const name of Object.keys(loadTokens().color.art)) if (!name.startsWith("$")) expect(all).toContain(`{{${name}}}`);
+});
+
+test("the art palette is only colours, every one a six-digit hex no other token already holds", () => {
+  const t = loadTokens();
+  const { art, ...others } = t.color;
+  const taken = new Set(Object.values(others).flatMap((g) => Object.entries(g).filter(([k]) => !k.startsWith("$")).map(([, v]) => v.$value)));
+  for (const [k, v] of Object.entries(art)) if (!k.startsWith("$")) {
+    expect(k.startsWith("art-")).toBe(true);
+    expect(v.$value).toMatch(/^#[0-9a-f]{6}$/);
+    // an art shade that equals an existing token is that token: the template names it instead
+    expect(taken.has(v.$value)).toBe(false);
+  }
+});
+
+test("a brand template holds no colour of its own: every colour is a token", () => {
+  for (const name of new Set(ASSETS.map((a) => a.template))) {
+    const src = readFileSync(join(ASSETS_SRC, name), "utf8");
+    expect(src).not.toMatch(/#[0-9a-fA-F]{6}\b/);
+    expect(src).toMatch(/\{\{[\w-]+\}\}/);
+  }
+  expect(() => renderAsset(loadTokens(), '<path fill="#ff0000"/>', "light")).toThrow();
+  for (const bad of [`<path fill='#ff0000'/>`, '<path fill = "#ffff"/>', '<path stroke="red"/>', '<stop style="stop-color: rgb(1,2,3)"/>',
+    '<path fill="{{no-such-token}}"/>', '<path fill="{{constructor}}"/>', '<path fill="{{ ink }}"/>'])
+    expect(() => renderAsset(loadTokens(), bad, "light")).toThrow();
+  expect(renderAsset(loadTokens(), '<use href="#bad" fill="url(#base)" stroke="{{ink}}"/>', "light")).toContain('stroke="#');
 });

@@ -26,7 +26,10 @@ const glyphs = [...outlined.matchAll(/<path[^>]*\sd="([^"]+)"[^>]*>/g)]
   .map((m) => m[1]);
 if (glyphs.length === 0) throw new Error("usvg set no glyphs: is NUNITO the Nunito variable font?");
 
-for (const [name, ink] of [["wordmark.svg", "#2a1a4a"], ["wordmark-dark.svg", "#fdf3df"]] as const) {
+// the word's ink in each theme comes from design/tokens.json (color.light.ink, color.dark.ink); after a
+// run, copy the "shop" group into design/assets-src/wordmark-shop.svg and run `bun design/gen-assets.ts`
+const tokens = await Bun.file(`${dir}/../design/tokens.json`).json();
+for (const [name, ink] of [["wordmark.svg", tokens.color.light.ink.$value], ["wordmark-dark.svg", tokens.color.dark.ink.$value]] as const) {
   let src = await Bun.file(`${dir}/${name}`).text();
   const word = `<g fill="${ink}">`;
   if (!src.includes(word)) throw new Error(`${name}: no "${word}" (the word's group) to match`);

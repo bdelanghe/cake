@@ -8,6 +8,7 @@ tokens:
 # the drift gate: the committed design/tokens.css is exactly what design/tokens.json renders
 tokens-check:
     bun design/gen-tokens.ts --check
+    bun design/gen-assets.ts --check
     bun test design/gen-tokens.test.ts
 
 # the components as fragments, by cake's own renderer: design/parts/ (cake = a built cake binary)
