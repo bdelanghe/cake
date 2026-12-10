@@ -183,7 +183,7 @@ fn a_token_goes_to_github_com_alone_in_ghs_environment() {
         Some(&tok),
     )
     .unwrap();
-    assert_eq!(read("argv"), "api\ngraphql\n--hostname\ngithub.com\n-i\n--input\n-\n");
+    assert_eq!(read("argv"), "api\n--hostname\ngithub.com\ngraphql\n-i\n--input\n-\n");
 }
 
 /// A client with a token runs the gh on PATH, never the program `CAKE_GH` names: a `CAKE_GH`
