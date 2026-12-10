@@ -194,11 +194,29 @@ pub fn totals<'a>(entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Val
     })
 }
 
+/// A call refused to a TCP caller that was not let in is logged at most once in this many
+/// seconds.
+pub const REFUSED_EVERY: u64 = 60;
+
+/// The `refused` reason of a line about callers that were not let in (beside the Budget layer's
+/// `reserve` and `loop`).
+pub const NOT_LET_IN: &str = "not let in";
+
+/// The refusals of callers that were not let in, since the last line about them.
+#[derive(Debug, Default)]
+struct Refused {
+    /// when the last line was written, Unix seconds
+    last: Option<u64>,
+    /// refusals since then
+    count: u64,
+}
+
 /// Where calls are written: the JSONL log (when there is one) and the last hour in memory.
 #[derive(Debug, Default)]
 pub struct Book {
     log: Option<Mutex<File>>,
     recent: Mutex<VecDeque<Entry>>,
+    refused: Mutex<Refused>,
 }
 
 impl Book {
@@ -208,14 +226,16 @@ impl Book {
     pub fn open(log: Option<&Path>) -> std::io::Result<Book> {
         let log = match log {
             Some(p) => {
-                if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                // absolute first: a bare file name's directory is the current one, and is checked
+                let p = std::path::absolute(p)?;
+                if let Some(d) = p.parent() {
                     private_dir(d)?;
                 }
                 let f = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .mode(0o600)
-                    .open(p)?;
+                    .open(&p)?;
                 f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
                 Some(Mutex::new(f))
             }
@@ -224,7 +244,33 @@ impl Book {
         Ok(Book {
             log,
             recent: Mutex::default(),
+            refused: Mutex::default(),
         })
+    }
+
+    /// Note a call refused to a caller that was not let in (a TCP caller without the key, or
+    /// with a Host off the list). It never enters the last hour, so it is in no total; and it is
+    /// written to the log at most once per [`REFUSED_EVERY`] seconds, as `e` with `refused`
+    /// [`NOT_LET_IN`] and `times`: how many were refused since the last such line, this one
+    /// included. So a caller without the key can neither fill the log nor write into what
+    /// `/_cake/spend` says. (`refused` is always a reason, as the Budget layer writes it.)
+    pub fn refused(&self, e: Entry) {
+        let count = {
+            let mut r = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+            r.count += 1;
+            if r.last.is_some_and(|t| e.ts < t.saturating_add(REFUSED_EVERY)) {
+                return;
+            }
+            r.last = Some(e.ts);
+            std::mem::take(&mut r.count)
+        };
+        let (Some(f), Ok(mut line)) = (&self.log, serde_json::to_value(&e)) else {
+            return;
+        };
+        line["refused"] = NOT_LET_IN.into();
+        line["times"] = count.into();
+        let mut f = f.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = f.write_all(format!("{line}\n").as_bytes());
     }
 
     /// Write one call: a line to the log (a write that fails is dropped; the call is not), and
@@ -545,5 +591,31 @@ mod tests {
         let t = book.totals(10_000);
         assert_eq!(t["calls"], 1);
         assert!(t["callers"].get("old").is_none());
+    }
+
+    #[test]
+    fn refusals_of_callers_not_let_in_are_counted_in_few_lines_and_never_in_the_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("hub/spend.jsonl");
+        let book = Book::open(Some(log.as_path())).unwrap();
+        let t0 = 1_797_000_000;
+        let refusal = |ts| Entry {
+            status: 403,
+            from: BY_HUB,
+            ..entry(ts, "127.0.0.1", None, None)
+        };
+        book.refused(refusal(t0)); // written: the first
+        book.refused(refusal(t0 + 1)); // within the minute: counted, not written
+        book.refused(refusal(t0 + REFUSED_EVERY - 1));
+        book.refused(refusal(t0 + REFUSED_EVERY)); // a minute on: written, with the three since
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(lines[0]["refused"], 1);
+        assert_eq!(lines[0]["ts"], t0);
+        assert_eq!(lines[1]["refused"], 3);
+        assert_eq!(lines[1]["caller"], "127.0.0.1");
+        assert_eq!(lines[1]["status"], 403);
+        assert_eq!(book.totals(t0 + REFUSED_EVERY)["calls"], 0, "no refusal is in the totals");
     }
 }
