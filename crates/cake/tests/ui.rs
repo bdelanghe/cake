@@ -462,8 +462,8 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     assert!(b.contains("<span class=\"cake-name\">alpha</span><span class=\"vh\">: 3 slices planned in its own tree.</span>"), "{b}");
     assert!(b.contains("<a class=\"cake\" href=\"/c/o/alpha\"><svg class=\"cake-art\""), "{b}");
     assert!(b.contains("<a class=\"cake\" href=\"/c/o/beta\"><svg class=\"cake-art\""), "{b}");
-    // always more, never how many
-    assert!(b.contains("<a class=\"arrow next\" href=\"/?baker=o&amp;page=2\"><span class=\"vh\">More cakes by o</span><svg "), "{b}");
+    // always more, never how many; the navigation is named for what it is, not after its one link
+    assert!(b.contains("<nav class=\"rotary\" aria-label=\"Other screens\"><a class=\"arrow next\" href=\"/?baker=o&amp;page=2\"><span class=\"vh\">More cakes by o</span><svg "), "{b}");
     assert!(!b.contains("Earlier"), "the first screen has nothing before it: {b}");
     assert!(
         b.contains("<span class=\"vh\">Read from GitHub on </span><time datetime=\"2026-11-22T03:10:00Z\" data-local>22 November</time>"),
