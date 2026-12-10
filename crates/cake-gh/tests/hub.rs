@@ -49,6 +49,29 @@ async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> String {
     }
 }
 
+/// `data` as gzip, as GitHub sends it to a request that accepts gzip: one stored (uncompressed)
+/// deflate block, which every gzip reader takes. At most 64 KiB.
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let crc = !data.iter().fold(!0u32, |mut c, &b| {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 == 1 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+        c
+    });
+    let len = u16::try_from(data.len()).unwrap();
+    // magic, deflate, no flags, no time, no extra flags, unknown OS
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    // the final block, stored
+    out.push(1);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
 /// What the fake GitHub says is left of each pool, as (remaining, reset), out of 5000: 4321
 /// left, resetting at 1797002411, unless a test sets it.
 #[derive(Clone, Default)]
@@ -99,7 +122,6 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                 } else {
                     ("200 OK", Some("core"), r#"{"login":"octocat"}"#.to_string())
                 };
-                kept.lock().unwrap().push(req);
                 let headers = match resource {
                     Some(r) => {
                         let (remaining, reset) = left.get(r);
@@ -112,11 +134,23 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                 };
                 // under /cached/, every answer has an ETag
                 let etag = if req.starts_with("GET /cached/") { "ETag: \"v1\"\r\n" } else { "" };
-                let res = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}{etag}Connection: close\r\n\r\n{body}",
+                // GraphQL answers vary as GitHub's do, and come gzipped when the request accepts it
+                let graphql = req.starts_with("POST /graphql ");
+                let vary = if graphql { "Vary: Accept, Accept-Encoding, X-Requested-With\r\n" } else { "" };
+                let gzipped = graphql && req.to_ascii_lowercase().contains("\r\naccept-encoding: gzip");
+                kept.lock().unwrap().push(req);
+                let (body, encoding) = if gzipped {
+                    (gzip(body.as_bytes()), "Content-Encoding: gzip\r\n")
+                } else {
+                    (body.into_bytes(), "")
+                };
+                let mut res = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}{etag}{vary}{encoding}Connection: close\r\n\r\n",
                     body.len()
-                );
-                s.write_all(res.as_bytes()).await.unwrap();
+                )
+                .into_bytes();
+                res.extend_from_slice(&body);
+                s.write_all(&res).await.unwrap();
                 let _ = s.shutdown().await;
             });
         }
@@ -201,7 +235,8 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     s.write_all(req.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).await.unwrap();
-    let text = String::from_utf8(raw).unwrap();
+    // lossy: a gzipped body is not text
+    let text = String::from_utf8_lossy(&raw).into_owned();
     let (head, body) = text.split_once("\r\n\r\n").unwrap();
     let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
     (status, head.to_ascii_lowercase(), body.to_string())
@@ -717,4 +752,29 @@ async fn a_background_graphql_query_is_answered_from_the_cache_and_a_key_run_is_
     assert_eq!(t["callers"]["fleet-watch"]["calls"], 3, "{t}");
     assert_eq!(t["callers"]["fleet-watch"]["cached"], 1, "{t}");
     assert_eq!(t["cache"]["graphql"]["hits"], 1, "{t}");
+}
+
+#[tokio::test]
+async fn a_gh_query_that_accepts_gzip_is_kept_and_given_again_uncompressed() {
+    let hub = start().await;
+    let q = r#"{"query":"query Viewer { viewer { login } }"}"#;
+    // gh's Go transport asks for gzip by itself
+    let gh = [("X-Cake-Caller", "fleet-watch"), ("Accept-Encoding", "gzip")];
+    let (status, head, first) = on_tcp(hub.tcp, "POST", "/graphql", &gh, q).await;
+    assert_eq!((status, first.as_str()), (200, r#"{"data":{"viewer":{"login":"octocat"}}}"#), "{head}");
+    assert!(!head.contains("content-encoding"), "{head}");
+    let seen = hub.seen.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(!seen.contains("accept-encoding"), "GitHub was asked plain: {seen}");
+
+    let (status, head, again) = on_tcp(hub.tcp, "POST", "/graphql", &gh, q).await;
+    assert_eq!((status, again.as_str()), (200, first.as_str()));
+    assert!(head.contains("\r\nx-cake-cache: ttl"), "{head}");
+    assert_eq!(hub.sent(), 1, "GitHub never saw the second");
+
+    // a key run's query goes as it came, and GitHub gzips the answer
+    let land = [("X-Cake-Caller", "cake-land"), KEY_RUN, ("Accept-Encoding", "gzip")];
+    let (status, head, _) = on_tcp(hub.tcp, "POST", "/graphql", &land, q).await;
+    assert_eq!(status, 200, "{head}");
+    assert!(head.contains("\r\ncontent-encoding: gzip"), "{head}");
+    assert_eq!(hub.sent(), 2);
 }

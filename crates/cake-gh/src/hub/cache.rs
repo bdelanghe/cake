@@ -14,8 +14,10 @@
 //!   [`Caller::kind`]) is answered from what the same token got for the same query, variables and
 //!   operation name less than the TTL ago (30 seconds unless told otherwise). Only a document that
 //!   does not say `mutation` or `subscription` anywhere is a query here ([`is_query`]), and only
-//!   an answer with `data` and no `errors` is kept. A key run's query always goes to GitHub and
-//!   its answer is not kept.
+//!   an answer with `data` and no `errors` is kept. Such a query goes to GitHub without the
+//!   caller's `Accept-Encoding`, so the answer comes plain, can be read for errors, and is given
+//!   to every caller plain. A key run's query always goes to GitHub as it came and its answer is
+//!   not kept.
 //! - **Writes.** A request that may write (anything but a `GET` or `HEAD`, and of GraphQL anything
 //!   but a query the cache could read whole: a mutation, from any caller) drops every kept
 //!   GraphQL answer when it is sent and again when it is done, whatever its answer. A query sent
@@ -845,7 +847,7 @@ where
                 let book = self.book.clone();
                 let token = self.token;
                 Box::pin(async move {
-                    let (req, body) = match peek_graphql(req).await {
+                    let (mut req, body) = match peek_graphql(req).await {
                         Ok(peeked) => peeked,
                         Err(bad) => return Ok(bad),
                     };
@@ -861,6 +863,9 @@ where
                         let sent: BoxFuture<Result<Response<Body>, S::Error>> = Box::pin(inner.call(req));
                         return sent.await;
                     }
+                    // asked plain, so the answer can be read for errors and kept; the caller (gh's
+                    // Go transport asks for gzip by itself) takes it uncompressed
+                    req.headers_mut().remove(ACCEPT_ENCODING);
                     let key = store.graphql_key(token, &req, &query);
                     if let Some(kept) = store.lookup(true, &key, req.headers(), Instant::now()) {
                         let caller = req.extensions().get::<Caller>().cloned().unwrap_or_else(|| Caller {
@@ -1212,9 +1217,20 @@ mod tests {
         assert_eq!(l.len(), 2);
     }
 
+    /// GitHub's GraphQL, roughly: a JSON answer that says which request it answered, compressed
+    /// when the request accepts gzip (here a stand-in that is not JSON, marked
+    /// `Content-Encoding: gzip`; tests/hub.rs sends real gzip).
     fn graphql() -> Fake {
-        Fake::new(|_, _, n| {
+        Fake::new(|_, h, n| {
             let body = format!(r#"{{"data":{{"viewer":{{"login":"octocat","n":{n}}}}}}}"#);
+            let gzip = h
+                .get(ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("gzip"));
+            if gzip {
+                let headers = [("content-type", "application/json"), ("content-encoding", "gzip")];
+                return answer(StatusCode::OK, &headers, format!("\u{1f}gzip {body}"), n);
+            }
             answer(StatusCode::OK, &[("content-type", "application/json")], body, n)
         })
     }
@@ -1348,6 +1364,31 @@ mod tests {
         let (_, h, _) = send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
         assert!(h.get(CACHE_HEADER).is_none());
         assert_eq!(up.sent(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_gh_query_that_accepts_gzip_is_sent_plain_kept_and_given_again() {
+        let up = graphql();
+        let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
+        let gzip = [("accept-encoding", "gzip")];
+        let (status, h, first) = send(&mut svc, Method::POST, "/graphql", &gzip, QUERY, BG).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(h.get("content-encoding").is_none(), "{h:?}");
+        assert!(first.starts_with(r#"{"data""#), "{first}");
+        assert!(up.seen.lock().unwrap()[0].2.get(ACCEPT_ENCODING).is_none(), "GitHub was asked plain");
+        assert_eq!(svc.store.counts()["graphql"]["kept"], 1);
+
+        let (_, h, again) = send(&mut svc, Method::POST, "/graphql", &gzip, QUERY, BG).await;
+        assert_eq!(h[CACHE_HEADER], TTL_HIT);
+        assert_eq!(again, first);
+        // and to a caller that did not ask for gzip
+        let (_, h, _) = send(&mut svc, Method::POST, "/graphql", &[], QUERY, BG).await;
+        assert_eq!(h[CACHE_HEADER], TTL_HIT);
+        assert_eq!(up.sent(), 1);
+
+        // a key run's query goes as it came, and GitHub compresses it
+        let (_, h, _) = send(&mut svc, Method::POST, "/graphql", &gzip, QUERY, Kind::KeyRun).await;
+        assert_eq!(h["content-encoding"], "gzip");
     }
 
     #[tokio::test]
