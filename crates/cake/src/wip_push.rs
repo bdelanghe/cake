@@ -480,7 +480,9 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         // remote took the push and before git heard so. The remote itself says which it was.
         match on_remote(repo, remote, wip) {
             Ok(Some(c)) if c == local => made_despite = Some(format!("{e}")),
-            Ok(Some(c)) if c == lease => {
+            // the commit it had, another one, or no branch: it does not hold what was sent, so
+            // the push was refused (a lease that no longer held is another pusher's commit there)
+            Ok(_) => {
                 if let Some(file) = audit {
                     let _ = append_line(file, &line("result", Some(&format!("refused: {e}"))));
                 }
@@ -491,13 +493,9 @@ pub fn run(o: &Opts) -> Result<Outcome> {
                     out.backups.join(", ")
                 );
             }
-            after => {
-                // neither the commit it had nor the one sent, or no answer: not known, and said so
-                let holds = match &after {
-                    Ok(Some(c)) => format!("{remote} now holds {c} for {wip}, neither the pushed {local} nor {lease}"),
-                    Ok(None) => format!("{remote} now has no {wip}"),
-                    Err(r) => format!("{remote}'s {wip} could not be read to tell ({r:#})"),
-                };
+            Err(r) => {
+                // no answer from the remote: not known, and said so
+                let holds = format!("{remote}'s {wip} could not be read to tell ({r:#})");
                 if let Some(file) = audit {
                     let _ = append_line(file, &line("result", Some(&format!("unconfirmed: {e}; {holds}"))));
                 }
