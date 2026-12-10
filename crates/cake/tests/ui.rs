@@ -457,6 +457,8 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     // three cakes, each drawn and each one link to its own screen; only its name to see, the
     // sentence about it in the link's name
     assert_eq!(b.matches("<a class=\"cake\" ").count(), 3, "{b}");
+    // the shelf has a heading of its own, so its cakes are not heard under "Cake of the day"
+    assert!(b.contains("</section><h2 class=\"vh\">On the shelf</h2><ul class=\"shelf\" role=\"list\">"), "{b}");
     assert!(b.contains("<span class=\"cake-name\">alpha</span><span class=\"vh\">: 3 slices planned in its own tree.</span>"), "{b}");
     assert!(b.contains("<a class=\"cake\" href=\"/c/o/alpha\"><svg class=\"cake-art\""), "{b}");
     assert!(b.contains("<a class=\"cake\" href=\"/c/o/beta\"><svg class=\"cake-art\""), "{b}");
