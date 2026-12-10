@@ -904,7 +904,11 @@ fn every_page_follows_the_clax_page_contract() {
 fn the_cake_screen_has_its_parts_and_no_raw_dump() {
     let s = start();
     let b = get(&s, "/t/0");
-    assert!(b.contains("<title>o/r wip/x</title>"), "the tab names the branch too: {b}");
+    assert!(b.contains("<title>cake shop: o/r wip/x</title>"), "the tab names the shop, and the branch too: {b}");
+    // a cake's other screens start with the shop's name too, like every other page
+    assert!(get(&s, "/t/0/fridge").contains("<title>cake shop: the o/r fridge</title>"));
+    assert!(get(&s, "/t/0/pins").contains("<title>cake shop: pinned on o/r</title>"));
+    assert!(get(&s, "/t/0/s/one").contains("<title>cake shop: one: feat: one</title>"));
     assert!(b.contains("<h1>The o/r cake</h1>"), "{b}");
     assert!(!b.contains("<pre"), "no raw dump on the cake screen: {b}");
     assert!(b.contains("<a href=\"/t/0/fridge\"><span class=\"vh\">The r </span>fridge</a>"), "{b}");
