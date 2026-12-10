@@ -8,7 +8,9 @@
 //! told to wait until the pool resets, and a key run is never told to wait while anything is
 //! left.
 //!
-//! Reading the budget is free: `GET /rate_limit` does not count against any limit.
+//! Reading the budget costs none of the hourly limits: `GET /rate_limit` is outside them. GitHub
+//! may still count it toward its secondary limits, so it is read once per pass, never in a tight
+//! loop.
 //!
 //! This is the rule and the command only. Nothing here makes another cake verb wait yet; the
 //! verbs that read GitHub take it up one by one.
