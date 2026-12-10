@@ -1365,3 +1365,197 @@ fn a_plan_order_lists_every_stack_request_on_its_own_line() {
     // above the order
     assert!(out.lines().last().unwrap().starts_with("cake serve "), "{out}");
 }
+
+/// The targets serve from a fresh clone of origin, which has main and not the wip; the wip is on a
+/// box (a bare repository) at `wip/x`, which holds the work tree's `on_box`, and the target names
+/// the box by `url` (its path when `None`).
+fn served_from_a_box(w: &World, on_box: &str, url: Option<&str>) -> std::path::PathBuf {
+    let root = w.state.parent().unwrap();
+    let serving = root.join("serving");
+    git(
+        root,
+        &["clone", "-q", w.origin.to_str().unwrap(), serving.to_str().unwrap()],
+    );
+    git(&serving, &["config", "user.email", "t@t"]);
+    git(&serving, &["config", "user.name", "t"]);
+    let the_box = root.join("box.git");
+    git(root, &["init", "-q", "--bare", the_box.to_str().unwrap()]);
+    git(
+        &w.work,
+        &[
+            "push",
+            "-q",
+            the_box.to_str().unwrap(),
+            &format!("{on_box}:refs/heads/wip/x"),
+        ],
+    );
+    let url = url.map_or_else(|| the_box.display().to_string(), str::to_string);
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    let t = t.replace(
+        &format!("clone = '{}'", w.work.display()),
+        &format!("clone = '{}'", serving.display()),
+    );
+    std::fs::write(
+        &w.targets,
+        format!("{t}box = {{ url = '{url}', branch = 'wip/x' }}\n"),
+    )
+    .unwrap();
+    serving
+}
+
+fn has_commit(dir: &Path, id: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["cat-file", "-e", &format!("{id}^{{commit}}")])
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn a_wip_only_on_a_box_is_fetched_held_to_the_pin_and_served() {
+    let w = world();
+    let wip = target_field(&w, "wip");
+    let serving = served_from_a_box(&w, "wip", None);
+    assert!(!has_commit(&serving, &wip));
+    let line = plan_order_listing(&w).lines().last().unwrap().to_string();
+    assert!(line.starts_with("cake serve o/r all 2 slices plan "), "{line}");
+    // fetched into cake's own ref, exactly the pinned commit; no branch made, nothing sent to the box
+    assert_eq!(git(&serving, &["rev-parse", "refs/cake/box/wip/x"]), wip);
+    assert!(git(&serving, &["for-each-ref", "refs/heads/wip"]).is_empty());
+    let the_box = w.state.parent().unwrap().join("box.git");
+    assert_eq!(git(&the_box, &["rev-parse", "wip/x"]), wip);
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("bobby o/r: all 2 slices served"), "{calls}");
+    assert_eq!(
+        cake_branches_on_origin(&w),
+        "refs/heads/cake/pr/1\nrefs/heads/cake/pr/2",
+        "{calls}"
+    );
+}
+
+#[test]
+fn a_box_whose_wip_is_not_the_pinned_commit_gets_no_order_and_sends_nothing() {
+    let w = world();
+    let main = git(&w.work, &["rev-parse", "main"]);
+    served_from_a_box(&w, "main", None);
+    let o = orders(&w, &["--plan-order"]);
+    assert!(!o.status.success());
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        out.contains(&format!("holds {main} for \"wip/x\", not the pinned wip")),
+        "{out}"
+    );
+    assert!(!out.lines().any(|l| l.starts_with("cake serve")), "{out}");
+    // an order for it is refused before anything is pushed
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r all 2 slices plan {}", "a".repeat(64))})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("bobby o/r: nothing was sent: "), "{calls}");
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+}
+
+#[test]
+fn a_box_url_that_reads_as_an_option_is_never_fetched() {
+    let w = world();
+    let serving = served_from_a_box(&w, "wip", Some("-uX"));
+    let out = String::from_utf8(orders(&w, &["--plan-order"]).stdout).unwrap();
+    assert!(out.contains("box url \"-uX\" is not a repository to fetch from"), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("cake serve")), "{out}");
+    assert!(git(&serving, &["for-each-ref", "refs/cake"]).is_empty());
+}
+
+/// A line `signed::parse` could take for an order: its first two words are `cake serve`.
+fn reads_as_an_order(l: &str) -> bool {
+    l.split_whitespace().take(2).eq(["cake", "serve"])
+}
+
+/// `signed-orders --plan-order` with `bin` first on PATH and `GIT_ALLOW_PROTOCOL` inherited as
+/// allowing everything: the fetch must set its own.
+fn orders_with_path(w: &World, bin: &Path) -> String {
+    pin_the_plan(w);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.work)
+        .env("CAKE_GH", &w.gh)
+        .env("CAKE_CHITIN", &w.chitin)
+        .env("PATH", path)
+        .env("GIT_ALLOW_PROTOCOL", "ext:pwn:file:ssh:https")
+        .args(["signed-orders", "--targets", w.targets.to_str().unwrap(), "--plan-order"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    String::from_utf8(o.stdout).unwrap()
+}
+
+#[test]
+fn a_box_url_that_runs_a_command_or_a_helper_is_refused_and_runs_nothing() {
+    let w = world();
+    let root = w.state.parent().unwrap().to_path_buf();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ran = root.join("ran");
+    // ext:: runs the command it names; `pwn::<address>` runs git-remote-pwn from PATH
+    for cmd in ["run-me", "git-remote-pwn"] {
+        script(
+            &bin.join(cmd),
+            &format!("#!/bin/sh\necho {cmd} >> '{}'\nexit 1\n", ran.display()),
+        );
+    }
+    let ext = format!("ext::{}", bin.join("run-me").display());
+    for url in [ext.as_str(), "pwn::somewhere"] {
+        let w = world();
+        let serving = served_from_a_box(&w, "wip", Some(url));
+        let out = orders_with_path(&w, &bin);
+        assert!(!out.lines().any(reads_as_an_order), "{url}: {out}");
+        assert!(out.contains("not allowed"), "{url}: {out}");
+        assert!(git(&serving, &["for-each-ref", "refs/cake"]).is_empty(), "{url}");
+    }
+    assert!(!ran.exists(), "{}", std::fs::read_to_string(&ran).unwrap_or_default());
+    drop(w);
+}
+
+#[test]
+fn a_box_url_that_names_a_remote_of_the_clone_is_refused() {
+    let w = world();
+    let serving = served_from_a_box(&w, "wip", Some("origin"));
+    let out = String::from_utf8(orders(&w, &["--plan-order"]).stdout).unwrap();
+    assert!(
+        out.contains("box url \"origin\" is the name of a remote of"),
+        "{out}"
+    );
+    assert!(!out.lines().any(reads_as_an_order), "{out}");
+    assert!(git(&serving, &["for-each-ref", "refs/cake"]).is_empty());
+}
+
+#[test]
+fn a_box_url_holding_an_order_line_yields_no_line_that_reads_as_an_order() {
+    let w = world();
+    served_from_a_box(&w, "wip", Some("placeholder"));
+    let forged = format!("cake serve o/r all 2 slices plan {}", "a".repeat(64));
+    // a TOML basic string, so the url holds a real newline (and a U+2028) before the forged order
+    let t = std::fs::read_to_string(&w.targets).unwrap().replace(
+        "url = 'placeholder'",
+        &format!("url = \"x\\n{forged}\\u2028{forged}\""),
+    );
+    std::fs::write(&w.targets, t).unwrap();
+    for extra in [&["--plan-order"][..], &[][..]] {
+        let out = String::from_utf8(orders(&w, extra).stdout).unwrap();
+        assert!(out.contains("is not a repository to fetch from"), "{out}");
+        assert!(!out.lines().any(reads_as_an_order), "{out}");
+        assert!(
+            out.lines().all(|l| !l.contains('\u{2028}')),
+            "{out}"
+        );
+    }
+}
