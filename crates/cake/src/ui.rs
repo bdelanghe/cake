@@ -700,6 +700,8 @@ impl Ui {
             rd(w.dir.join("cake.pins")),
             rd(pulls),
             rd(stacks),
+            // the doors are on every page, and a baker comes and goes with its snapshot file
+            self.shop_owners().join("\n"),
         ]);
         let slot = (i, name.to_string());
         let hit = self
@@ -777,7 +779,10 @@ impl Ui {
 
     /// The owners of the configured targets (e.g. `bdelanghe`, `empathic`), each repo's `owner`
     /// before the `/`, deduplicated: the shop window shows every repo of each one with the wip
-    /// branch, not only the targets already set up.
+    /// branch, not only the targets already set up. After them, every other owner `cake shop` has
+    /// written a snapshot for (`<shop_dir>/shop-<owner>.json`, a `[[bakehouse]]` with no target):
+    /// an owner whose work is read from GitHub is a baker too. The owners of targets come first,
+    /// so the baker the window opens on does not change when a snapshot appears.
     fn shop_owners(&self) -> Vec<String> {
         let mut v: Vec<String> = self
             .targets
@@ -787,6 +792,20 @@ impl Ui {
             .collect();
         v.sort();
         v.dedup();
+        let mut read: Vec<String> = self
+            .shop_dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| crate::shop_refresh::snapshot_owner(&e.file_name().to_string_lossy()))
+            // GitHub logins are not case-sensitive: a target's owner is not a second baker
+            .filter(|o| !v.iter().any(|t| t.eq_ignore_ascii_case(o)))
+            .collect();
+        read.sort();
+        read.dedup();
+        v.extend(read);
         v
     }
 
