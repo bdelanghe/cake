@@ -23,7 +23,7 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
 /* the whole screen, always: the shop is as tall as the window and its middle takes what is left.
    One screen by budget, not by clipping: each screen renders a fixed few things and a rotary to
    the rest; when the text is enlarged past the budget the page scrolls, it never hides anything */
-.sprinkles{position:fixed;inset:0;width:100%;height:100%;z-index:0;opacity:.4;pointer-events:none}
+.sprinkles{position:fixed;inset:0;width:100%;height:100%;z-index:0;opacity:var(--sprinkle-opacity);pointer-events:none}
 .shop{position:relative;z-index:1;min-height:100svh;display:flex;flex-direction:column;max-width:84rem;margin:0 auto}
 .awning{flex:none;height:var(--gap);background:repeating-linear-gradient(90deg,var(--wip) 0 var(--stripe),var(--cream) var(--stripe) calc(var(--stripe)*2));border-bottom:var(--b) solid var(--ink)}
 .sign{flex:none;display:flex;align-items:center;gap:calc(var(--gap)/2) var(--gap);flex-wrap:wrap;padding:calc(var(--gap)/2) var(--gap)}
@@ -36,12 +36,12 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
    stay reachable), and the page never scrolls sideways for it */
 html,body{overflow-x:clip}
 .sign .name{position:relative;z-index:3;pointer-events:none;line-height:0;margin:calc(var(--face)*.3) 0 calc(var(--gap)/2) 0}
-.sign .wordmark{height:calc(var(--face)*3.2);width:auto;rotate:-4deg;scale:1.12;transform-origin:left center;filter:drop-shadow(var(--drop))}
+.sign .wordmark{height:calc(var(--face)*3.2);width:auto;rotate:calc(var(--tilt-l)*-1);scale:1.12;transform-origin:left center;filter:drop-shadow(var(--drop))}
 .ink-dark{display:none}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .ink-light{display:none}:root:not([data-theme="light"]) .ink-dark{display:inline}}
 :root[data-theme="dark"] .ink-light{display:none}:root[data-theme="dark"] .ink-dark{display:inline}
 .burst{position:absolute;inset:0;pointer-events:none}
-.burst i{position:absolute;left:calc(18% + var(--i)*6.5%);top:calc(8% + (var(--i) - 5.5)*(var(--i) - 5.5)*1.4%);width:calc(var(--gap)*.9);height:calc(var(--gap)*.38);border-radius:var(--pill);background:var(--wip);rotate:calc(var(--i)*47deg);translate:calc((var(--i) - 5.5)*var(--gap)*.5) calc(var(--gap)*-2.4)}
+.burst i{position:absolute;left:calc(18% + var(--i)*6.5%);top:calc(8% + (var(--i) - 5.5)*(var(--i) - 5.5)*1.4%);width:calc(var(--gap)*.9);height:calc(var(--gap)*.38);border-radius:var(--pill);background:var(--wip);rotate:calc(var(--i)*var(--burst-spread));translate:calc((var(--i) - 5.5)*var(--gap)*.5) calc(var(--gap)*-2.4)}
 .burst i:nth-child(4n+1){background:var(--iced)}.burst i:nth-child(4n+2){background:var(--bake)}.burst i:nth-child(4n+3){background:var(--serve)}
 .burst i:nth-child(3n){width:calc(var(--gap)*.5);height:calc(var(--gap)*.5)}
 .sign nav{margin-left:auto}
@@ -66,7 +66,7 @@ main>.rotary:last-child{margin-top:auto}
 .feature{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;text-decoration:none}
 .cake-art.epic{width:auto;height:min(37svh,84vw);max-width:100%}
 .words{display:block}
-.day-loud{display:block;font:900 var(--text-xl)/1.05 var(--round);text-transform:uppercase;letter-spacing:.02em;color:var(--wip);text-shadow:var(--line) var(--line) 0 var(--ink);transform:rotate(-2deg);margin-bottom:var(--gap)}
+.day-loud{display:block;font:900 var(--text-xl)/1.05 var(--round);text-transform:uppercase;letter-spacing:.02em;color:var(--wip);text-shadow:var(--line) var(--line) 0 var(--ink);transform:rotate(calc(var(--tilt-m)*-1));margin-bottom:var(--gap)}
 .day-name{display:block;font:800 var(--text-xl)/1.1 var(--round)}
 .day-short{display:block;font-weight:700;text-decoration:underline;text-underline-offset:var(--line)}
 div.feature .day-short{text-decoration:none}
@@ -102,7 +102,7 @@ div.feature .day-short{text-decoration:none}
    its drawing is shown first by order:-1 */
 .how-steps{list-style:none;margin:0;padding:0;display:grid;gap:var(--gap);grid-template-columns:minmax(0,1fr)}
 .how-steps>li{display:flex;align-items:flex-start;gap:calc(var(--gap)*.75);background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(--r);box-shadow:var(--drop);padding:calc(var(--gap)/2) var(--gap)}
-.how-steps>li:nth-child(3n+2){rotate:.6deg}.how-steps>li:nth-child(3n+1){rotate:-.6deg}
+.how-steps>li:nth-child(3n+2){rotate:var(--tilt-xs)}.how-steps>li:nth-child(3n+1){rotate:calc(var(--tilt-xs)*-1)}
 .cake-maker{flex:none;order:-1;margin:0;width:calc(var(--cake)*.8);text-align:center}
 .cake-maker-art{display:block;width:calc(var(--cake)*.55);height:auto;margin:0 auto}
 .cake-maker figcaption{font:700 var(--text-s)/1.15 var(--round)}
@@ -156,30 +156,30 @@ div.feature .day-short{text-decoration:none}
 /* things move only for a reader who has not asked for stillness */
 @media (prefers-reduced-motion:no-preference){
  /* a cake's own screen: each served piece slides out of the cake, then lands on its plate */
- .cake-art.big .piece{animation:pull 1s cubic-bezier(.5,0,.3,1) both;animation-delay:calc(.4s + var(--i)*.25s)}
+ .cake-art.big .piece{animation:pull calc(var(--dur-pull)*var(--tempo)) var(--ease-swing) both;animation-delay:calc((var(--at-pull) + var(--i)*var(--dur-beat))*var(--tempo))}
  .served .wedge,.served .fork,.served .plate{transform-box:fill-box;transform-origin:center}
- .served .plate{transform-origin:center bottom;animation:squash .35s ease-out both;animation-delay:calc(1.35s + var(--i)*.25s)}
- .served .wedge{animation:land .6s cubic-bezier(.3,1.5,.5,1) both;animation-delay:calc(1s + var(--i)*.25s)}
- .served .fork{animation:fork .4s cubic-bezier(.3,1.6,.5,1) both;animation-delay:calc(1.5s + var(--i)*.25s)}
- .feature .cake-art{animation:bob 3.2s ease-in-out infinite}
- .sparkle{transform-box:fill-box;transform-origin:center;animation:twinkle 1.7s ease-in-out infinite}
- .sparkle:nth-of-type(2n){animation-delay:.6s}
- .cake:hover .cake-art,.cake:focus-visible .cake-art{animation:wiggle .5s ease-in-out}
- .slice-art,.arrow,.doors a{transition:translate .15s,rotate .15s}
- .slice:hover .slice-art,.slice:focus-visible .slice-art{translate:0 calc(var(--gap)/-2);rotate:-6deg}
- .arrow:hover,.arrow:focus-visible{rotate:-14deg}.arrow.next:hover,.arrow.next:focus-visible{rotate:14deg}
+ .served .plate{transform-origin:center bottom;animation:squash calc(var(--dur-squash)*var(--tempo)) ease-out both;animation-delay:calc((var(--at-squash) + var(--i)*var(--dur-beat))*var(--tempo))}
+ .served .wedge{animation:land calc(var(--dur-land)*var(--tempo)) var(--ease-bounce) both;animation-delay:calc((var(--at-land) + var(--i)*var(--dur-beat))*var(--tempo))}
+ .served .fork{animation:fork calc(var(--dur-fork)*var(--tempo)) var(--ease-spring) both;animation-delay:calc((var(--at-fork) + var(--i)*var(--dur-beat))*var(--tempo))}
+ .feature .cake-art{animation:bob calc(var(--dur-bob)*var(--tempo)) ease-in-out infinite}
+ .sparkle{transform-box:fill-box;transform-origin:center;animation:twinkle calc(var(--dur-twinkle)*var(--tempo)) ease-in-out infinite}
+ .sparkle:nth-of-type(2n){animation-delay:calc(var(--at-twinkle)*var(--tempo))}
+ .cake:hover .cake-art,.cake:focus-visible .cake-art{animation:wiggle calc(var(--dur-wiggle)*var(--tempo)) ease-in-out}
+ .slice-art,.arrow,.doors a{transition:translate calc(var(--dur-hover)*var(--tempo)),rotate calc(var(--dur-hover)*var(--tempo))}
+ .slice:hover .slice-art,.slice:focus-visible .slice-art{translate:0 calc(var(--gap)/-2);rotate:calc(var(--tilt-xl)*-1)}
+ .arrow:hover,.arrow:focus-visible{rotate:calc(var(--tilt-xxl)*-1)}.arrow.next:hover,.arrow.next:focus-visible{rotate:var(--tilt-xxl)}
  .doors a:hover{translate:0 calc(var(--gap)/-4)}
- .confetti i{animation:fall 2.8s linear both;animation-delay:calc(var(--i)*.08s)}
- .sign .wordmark{animation:boing .9s cubic-bezier(.3,1.6,.5,1) both}
- .burst i{animation:pop .8s cubic-bezier(.2,1.4,.4,1) both;animation-delay:calc(.15s + var(--i)*.03s)}
+ .confetti i{animation:fall calc(var(--dur-fall)*var(--tempo)) linear both;animation-delay:calc(var(--i)*calc(var(--dur-stagger-confetti)*var(--tempo)))}
+ .sign .wordmark{animation:boing calc(var(--dur-boing)*var(--tempo)) var(--ease-spring) both}
+ .burst i{animation:pop calc(var(--dur-pop)*var(--tempo)) var(--ease-pop) both;animation-delay:calc((var(--at-pop) + var(--i)*var(--dur-stagger-burst))*var(--tempo))}
 }
-@keyframes boing{0%{scale:.6;rotate:6deg}60%{scale:1.2;rotate:-6deg}100%{scale:1.12;rotate:-4deg}}
+@keyframes boing{0%{scale:.6;rotate:var(--tilt-xl)}60%{scale:1.2;rotate:calc(var(--tilt-xl)*-1)}100%{scale:1.12;rotate:calc(var(--tilt-l)*-1)}}
 @keyframes pop{0%{translate:0 0;scale:0;opacity:0}100%{opacity:1}}
-@keyframes bob{50%{translate:0 -2%;rotate:1.5deg}}
-@keyframes wiggle{25%{rotate:-6deg}75%{rotate:6deg}}
+@keyframes bob{50%{translate:0 -2%;rotate:var(--tilt-s)}}
+@keyframes wiggle{25%{rotate:calc(var(--tilt-xl)*-1)}75%{rotate:var(--tilt-xl)}}
 @keyframes twinkle{50%{scale:.55;opacity:.6}}
-@keyframes fall{0%{translate:0 -10svh;rotate:0turn;opacity:1}85%{opacity:1}100%{translate:0 105svh;rotate:2turn;opacity:0}}
+@keyframes fall{0%{translate:0 -10svh;rotate:0deg;opacity:1}85%{opacity:1}100%{translate:0 105svh;rotate:var(--confetti-spin);opacity:0}}
 @keyframes pull{0%{opacity:1;translate:0 0}50%{opacity:1;translate:var(--dx) var(--dy)}100%{opacity:0;translate:calc(var(--dx)*1.7) calc(var(--dy)*1.7)}}
-@keyframes land{0%{opacity:0;translate:-26px -30px;rotate:-14deg}100%{opacity:1;translate:0 0;rotate:0deg}}
+@keyframes land{0%{opacity:0;translate:-26px -30px;rotate:calc(var(--tilt-xxl)*-1)}100%{opacity:1;translate:0 0;rotate:0deg}}
 @keyframes squash{40%{scale:1.12 .75}}
-@keyframes fork{0%{opacity:0;translate:8px 0;rotate:30deg}100%{opacity:1;translate:0 0;rotate:0deg}}
+@keyframes fork{0%{opacity:0;translate:8px 0;rotate:var(--tilt-fork)}100%{opacity:1;translate:0 0;rotate:0deg}}
