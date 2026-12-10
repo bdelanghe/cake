@@ -108,6 +108,8 @@ its order's hash is still its own, through the commit lines.
   plan sets them. These are the requests a per-slice order sends.
 - **What it cannot do:** close or merge a pull request, delete a pull request or a branch, or push a branch outside the three
   prefixes.
+- **The wip is not pushed by it.** `cake stand --push` pushes a stood wip by hand (reference.md), leased and never to a trunk,
+  and it refuses an Empathic repository outright: it carries no signature, so the wip there is still pushed by its owner.
 - **Stacks.** The plan's stack requests, exactly as the whole-plan request hash covers them, and named in the `#` line: a stack
   is taken apart before the first slice, and made or added to after the last. If a slice fails, a stack taken apart stays apart
   and the reply says so. The `#` line lists every pull request in a stack taken apart by number, and an order whose stack holds a
