@@ -519,13 +519,15 @@ const DAY_LOOK: &str = "The cake of the day wears a crown, with sparkles all aro
 /// name, the few words and where it leads. The full sentence, with the drawing told in words, is
 /// a paragraph after the link that describes it (`aria-describedby`), so a list of links stays
 /// short and nothing is lost. With nothing that needs him, a cake and three words, and no link.
+/// A space stands between the shout and what follows it: each is a block to the eye, but a screen
+/// reader that joins the blocks without one runs the shout's last word into the name.
 pub(crate) fn day_html(need: Option<&Need>) -> String {
     let mut s = String::from(
         "<section class=\"day\" aria-labelledby=\"day\"><h2 id=\"day\" class=\"vh\">Cake of the day</h2>",
     );
     s += &match need {
         Some(n) => format!(
-            "<a class=\"feature\" href=\"/attention\" aria-describedby=\"day-more\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. Open what needs you.</span></span></a><p id=\"day-more\" class=\"vh\">{} {} {}</p>",
+            "<a class=\"feature\" href=\"/attention\" aria-describedby=\"day-more\">{}<span class=\"words\"><span class=\"day-loud\">{}</span> <span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. Open what needs you.</span></span></a><p id=\"day-more\" class=\"vh\">{} {} {}</p>",
             art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
             esc(&n.loud),
             esc(&n.name),
@@ -535,7 +537,7 @@ pub(crate) fn day_html(need: Option<&Need>) -> String {
             esc(&art::cake_told(&n.slices, &Look::epic(&n.repo)))
         ),
         None => format!(
-            "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-short\">Nothing needs you.</span><span class=\"vh\"> {} {}</span></span></div>",
+            "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-loud\">{}</span> <span class=\"day-short\">Nothing needs you.</span><span class=\"vh\"> {} {}</span></span></div>",
             art::cake_svg(&[], &Look::epic("cake shop"), "cake-art epic"),
             "All caught up!",
             DAY_LOOK,

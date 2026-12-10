@@ -481,6 +481,8 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     // it shouts why it needs him, from what was found, not a name made up from the cake's own,
     // and a screen reader hears the drawing in words
     assert!(b.contains("<span class=\"day-loud\">Too many wips!</span>"), "{b}");
+    // a space after the shout, so a screen reader never runs "wips!" into the name
+    assert!(b.contains("Too many wips!</span> <span class=\"day-name\">"), "{b}");
     assert!(b.contains("The cake of the day wears a crown, with sparkles all around."), "{b}");
     // both bakers have a door on the sign, each a drawn baker and the name
     // the window is the very page its baker's door leads to; a cake's screen is further in behind it
@@ -534,6 +536,7 @@ fn what_needs_him_is_one_thing_a_screen_with_every_word_and_one_action() {
     let b = get(&s, "/");
     assert!(b.contains("Nothing needs you.") && !b.contains("href=\"/attention\""), "{b}");
     assert!(b.contains("<span class=\"day-loud\">All caught up!</span>"), "{b}");
+    assert!(b.contains("All caught up!</span> <span class=\"day-short\">Nothing needs you.</span>"), "{b}");
     assert!(get(&s, "/attention").contains("Nothing needs you."));
 }
 
