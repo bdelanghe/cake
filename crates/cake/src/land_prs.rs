@@ -24,8 +24,9 @@
 //! - `land.jsonl`: one JSON line per event (signed, pushed, merged, stopped);
 //! - `message-<pr>.txt`: the message of the last commit signed for that pull request.
 //!
-//! - `lock`: the pid of the run that holds this state directory. A second run stops before it
-//!   reads anything; a lock whose holder is gone (a killed run) is taken over.
+//! - `lock`: locked by the operating system for the run that holds this state directory, and
+//!   let go when it ends, however it ends; it holds that run's pid. A second run stops before it
+//!   reads anything.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -47,7 +48,7 @@ pub const CONFLICT: &str = "conflict";
 pub const STOPPED: &str = "stopped";
 pub const NOT_REACHED: &str = "not-reached";
 
-const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--github gh]";
+const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--github gh]";
 
 // ---------------------------------------------------------------- the queue
 
@@ -336,11 +337,48 @@ pub fn other_host(github: &str, gh_host: Option<&str>) -> Option<String> {
         .then(|| h.to_string())
 }
 
-/// The command that does what a dry run showed: the same words, then `--apply`. A word with
-/// anything but plain characters in it is quoted for a shell.
-pub fn apply_command(args: &[String]) -> String {
+/// `--at 218@<head>,219@<head>`: the head each named pull request must still have, as a queue
+/// file's `head` would say. Every number must be in the queue, and a head the queue already names
+/// must be the same one.
+pub fn pin_heads(queue: &mut Queue, list: &str) -> Result<()> {
+    for word in list.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+        let Some((digits, head)) = word.split_once('@') else {
+            bail!("--at takes N@<head commit> separated by commas, and `{word}` is not one; nothing was done");
+        };
+        let number: u64 = digits.parse().map_err(|_| {
+            anyhow::anyhow!("--at: `{digits}` is not a pull request's number; nothing was done")
+        })?;
+        let head = head.trim().to_ascii_lowercase();
+        if !trunk::is_commit_id(&head) {
+            bail!("--at: pull request {number}'s head `{head}` is not a full commit id; nothing was done");
+        }
+        let Some(e) = queue.prs.iter_mut().find(|e| e.number == number) else {
+            bail!("--at names pull request {number}, which is not in the queue; nothing was done");
+        };
+        match &e.head {
+            Some(h) if *h != head => bail!(
+                "pull request {number}: --at says {head} and the queue says {h}; nothing was done"
+            ),
+            _ => e.head = Some(head),
+        }
+    }
+    Ok(())
+}
+
+/// The command that does what a dry run showed: the same words, an `--at` naming the head the
+/// dry run read for each pull request still to land (so the run that acts signs only what was
+/// shown), then `--apply`. A word with anything but plain characters in it is quoted for a shell.
+pub fn apply_command(args: &[String], read: &[(u64, String)]) -> String {
     let mut words = vec!["cake".to_string()];
+    let mut skip = false;
     for a in args {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if a == "--at" {
+            skip = true;
+            continue;
+        }
         let plain = !a.is_empty()
             && a.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-_./,:@=+".contains(c));
@@ -350,60 +388,60 @@ pub fn apply_command(args: &[String]) -> String {
             format!("'{}'", a.replace('\'', "'\\''"))
         });
     }
+    let at: Vec<String> = read
+        .iter()
+        .filter(|(_, h)| trunk::is_commit_id(h))
+        .map(|(n, h)| format!("{n}@{h}"))
+        .collect();
+    if !at.is_empty() {
+        words.push("--at".to_string());
+        words.push(at.join(","));
+    }
     words.push("--apply".to_string());
     words.join(" ")
 }
 
-/// The lock on a state directory: `<state>/lock`, created exclusively, holding the holder's pid.
-/// A lock whose holder is no longer running is taken over. Removed when dropped; a run that is
-/// killed leaves it, and the next run takes it over.
-struct Lock(PathBuf);
+/// The lock on a state directory: an exclusive lock the operating system holds on `<state>/lock`
+/// for as long as this run's file is open. It is let go when the run ends, however it ends (a
+/// killed run included), so there is no holder to check and nothing to take over. The file
+/// stays; it holds the last holder's pid, for the message only.
+struct Lock(#[allow(dead_code)] std::fs::File);
 
 impl Lock {
     fn take(state: &Path) -> Result<Lock> {
-        use std::io::Write;
+        use std::io::{Read, Seek, Write};
         let path = state.join("lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut f) => {
-                    writeln!(f, "{}", std::process::id())?;
-                    return Ok(Lock(path));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let pid = std::fs::read_to_string(&path).unwrap_or_default();
-                    let pid = pid.trim();
-                    let alive = !pid.is_empty()
-                        && pid.chars().all(|c| c.is_ascii_digit())
-                        && Command::new("kill")
-                            .args(["-0", pid])
-                            .stderr(Stdio::null())
-                            .status()
-                            .is_ok_and(|s| s.success());
-                    if alive {
-                        bail!(
-                            "another cake land is running here (pid {pid}, lock {}); nothing was done",
-                            path.display()
-                        );
-                    }
-                    // its holder is gone: take it over
-                    let _ = std::fs::remove_file(&path);
-                }
-                Err(e) => {
-                    return Err(e).with_context(|| format!("create the lock {}", path.display()));
-                }
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open the lock {}", path.display()))?;
+        match f.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let mut pid = String::new();
+                let _ = f.read_to_string(&mut pid);
+                let pid = pid.trim();
+                let who = if pid.is_empty() {
+                    String::new()
+                } else {
+                    format!("pid {pid}, ")
+                };
+                bail!(
+                    "another cake land is running here ({who}lock {}); nothing was done",
+                    path.display()
+                );
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("lock {}", path.display()));
             }
         }
-        bail!("could not take the lock {}", path.display())
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        f.set_len(0)?;
+        f.rewind()?;
+        writeln!(f, "{}", std::process::id())?;
+        Ok(Lock(f))
     }
 }
 
@@ -1201,6 +1239,9 @@ struct Land {
     sleeper: Sleeper,
     /// print each pull request's line when it is known (text output; `--json` prints at the end)
     lines: bool,
+    /// the commit each pull request this run merged became, from the merge reply's `sha`: a
+    /// pull request read just after its merge may not show `merge_commit_sha` yet
+    merged_as: BTreeMap<u64, String>,
 }
 
 impl Land {
@@ -1271,11 +1312,16 @@ impl Land {
     /// must be the trunk, and the commit it became must be in `onto`'s history.
     fn landed_on_trunk(&self, m: u64, onto: &str) -> Result<bool> {
         let v = self.hub.view(m)?;
+        let became = if trunk::is_commit_id(&v.merge_commit) {
+            v.merge_commit.clone()
+        } else {
+            self.merged_as.get(&m).cloned().unwrap_or_default()
+        };
         Ok(v.merged
             && v.base == self.trunk
-            && trunk::is_commit_id(&v.merge_commit)
-            && self.git.has(&v.merge_commit)
-            && self.git.is_ancestor(&v.merge_commit, onto)?)
+            && trunk::is_commit_id(&became)
+            && self.git.has(&became)
+            && self.git.is_ancestor(&became, onto)?)
     }
 
     /// A pull request whose base is not the trunk may be landed only as the child of a pull
@@ -1292,7 +1338,7 @@ impl Land {
         };
         if parent_branch != view.base {
             return Err(stopped(format!(
-                "its base is {}, which is not landed and not earlier in this queue: land that first or put it before this one",
+                "its base is {}, which this run does not know as landed and is not earlier in this queue: land that first or put it before this one; if it was landed by the old landing script, add --heads-from with that script's record, or let GitHub re-point this pull request to the trunk and run again",
                 view.base
             )));
         }
@@ -1660,7 +1706,8 @@ impl Land {
     }
 
     /// Step 7: one squash merge of exactly `sha`, then wait until GitHub says it is merged.
-    fn merge(&self, n: u64, sha: &str) -> std::result::Result<(), Stop> {
+    /// Gives the commit the merge reply says it became, when it says one.
+    fn merge(&self, n: u64, sha: &str) -> std::result::Result<Option<String>, Stop> {
         let (st, v) = self.hub.send(
             "PUT",
             format!("/repos/{}/pulls/{n}/merge", self.hub.repo),
@@ -1673,12 +1720,16 @@ impl Land {
                 said(&v)
             )));
         }
+        let became = v["sha"]
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .filter(|s| trunk::is_commit_id(s));
         for i in 0..=30 {
             if i > 0 {
                 self.sleeper.sleep(10);
             }
             if self.hub.merged(n).unwrap_or(false) {
-                return Ok(());
+                return Ok(became);
             }
         }
         Err(stopped(
@@ -1926,7 +1977,9 @@ impl Land {
                 last.base, self.trunk
             )));
         }
-        self.merge(n, &new)?;
+        if let Some(became) = self.merge(n, &new)? {
+            self.merged_as.insert(n, became);
+        }
         o.state = LANDED.to_string();
         self.audit_after(n, "merged", &o.head, &new, "");
         eprintln!("{n}: landed on {}", self.trunk);
@@ -2040,6 +2093,10 @@ pub fn run(args: &[String]) -> Result<bool> {
         }
         (false, false) => bail!("{USAGE}"),
     };
+    let mut queue = queue;
+    if has("--at") {
+        pin_heads(&mut queue, &crate::arg(args, "--at", ""))?;
+    }
     let apply = has("--apply");
     let github = crate::arg(args, "--github", "gh");
     let state = if has("--state") {
@@ -2136,6 +2193,7 @@ pub fn run(args: &[String]) -> Result<bool> {
         heads,
         sleeper: Sleeper::from_env(),
         lines: !as_json,
+        merged_as: BTreeMap::new(),
     };
     let prs = land.go(&queue, apply, has("--one-at-a-time"))?;
     let report = Report {
@@ -2149,10 +2207,16 @@ pub fn run(args: &[String]) -> Result<bool> {
         crate::out(&format!("{}\n", serde_json::to_value(&report)?));
     } else if !apply {
         // each pull request's line was printed when it was known; the last line of a dry run
-        // names the exact command that acts
+        // names the exact command that acts, pinned to the heads this dry run read
+        let read: Vec<(u64, String)> = report
+            .prs
+            .iter()
+            .filter(|o| o.state != LANDED && o.state != ALREADY_LANDED)
+            .map(|o| (o.number, o.head.clone()))
+            .collect();
         crate::out(&format!(
             "dry run: nothing was signed, pushed or merged; to act: {}\n",
-            apply_command(args)
+            apply_command(args, &read)
         ));
     }
     Ok(report.ok())
@@ -2294,9 +2358,37 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(
-            apply_command(&args),
+            apply_command(&args, &[]),
             "cake land --queue 'my queue.toml' --state /tmp/s --apply"
         );
+        // the heads the dry run read are pinned; an earlier --at is replaced, and a pull request
+        // with no head read is left unpinned
+        let args: Vec<String> = ["land", "--github-repo", "o/r", "--prs", "7,8", "--at", "7@x"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            apply_command(&args, &[(7, A.to_string()), (8, String::new())]),
+            format!("cake land --github-repo o/r --prs 7,8 --at 7@{A} --apply")
+        );
+    }
+
+    #[test]
+    fn at_pins_heads_of_queued_pull_requests_only() {
+        let mut q = parse_prs("o/r", &format!("7,8@{B}")).unwrap();
+        pin_heads(&mut q, &format!("7@{A}, 8@{B}")).unwrap();
+        assert_eq!(q.prs[0].head.as_deref(), Some(A));
+        assert_eq!(q.prs[1].head.as_deref(), Some(B));
+        for (list, says) in [
+            (format!("9@{A}"), "not in the queue"),
+            (format!("8@{A}"), "the queue says"),
+            ("7@abc".to_string(), "not a full commit id"),
+            ("7".to_string(), "N@<head commit>"),
+        ] {
+            let mut q = parse_prs("o/r", &format!("7,8@{B}")).unwrap();
+            let e = pin_heads(&mut q, &list).unwrap_err().to_string();
+            assert!(e.contains(says), "{list}: {e}");
+        }
     }
 
     #[test]

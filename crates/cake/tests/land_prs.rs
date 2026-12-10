@@ -375,6 +375,8 @@ fn a_dry_run_names_each_pull_request_result_first_and_signs_nothing() {
         "{text}"
     );
     assert!(lines[2].contains(" --queue ") && lines[2].ends_with(" --apply"), "{text}");
+    // pinned to the heads this dry run read, so the run that acts signs only what was shown
+    assert!(lines[2].contains(" --at 7@") && lines[2].contains(",8@"), "{text}");
     // the same as one JSON object, for a page to read
     let o = w.land(&["--queue", &queue, "--json"]);
     assert!(o.status.success(), "{}", all(&o));
@@ -444,8 +446,10 @@ fn apply_signs_one_commit_pushes_it_with_a_lease_and_merges_exactly_that_head() 
         out(&o).lines().collect::<Vec<_>>(),
         ["landed: 7 Shout the second line (1 file, +1 -1; signed at the start)"]
     );
-    // the lock is gone when the run is over
-    assert!(!w.state().join("lock").exists());
+    // the lock is let go when the run is over: a lock taken now is granted
+    let lock = std::fs::File::open(w.state().join("lock")).unwrap();
+    lock.try_lock().unwrap();
+    drop(lock);
     // one signature, recorded with the head it replaced
     assert_eq!(w.signatures(), 1);
     let heads = w.heads();
@@ -693,7 +697,7 @@ fn a_pull_request_whose_base_has_not_landed_is_stopped_not_landed_with_its_paren
     let two = w.branch("stack/two", "stack/one", &[("two.txt", "2\n")], "add two");
     w.pr(7, "Add one", "stack/one", "main", false);
     w.pr(8, "Add two", "stack/two", "stack/one", false);
-    let stop = "stopped: 8 its base is stack/one, which is not landed and not earlier in this queue: land that first or put it before this one";
+    let stop = "stopped: 8 its base is stack/one, which this run does not know as landed and is not earlier in this queue: land that first or put it before this one; if it was landed by the old landing script, add --heads-from with that script's record, or let GitHub re-point this pull request to the trunk and run again";
     let o = w.land(&["--github-repo", "o/r", "--prs", "8"]);
     assert!(!o.status.success(), "{}", all(&o));
     assert_eq!(out(&o).lines().next(), Some(stop));
@@ -875,16 +879,19 @@ fn a_base_that_is_not_the_trunk_just_before_the_merge_stops_it() {
     );
 }
 
-/// One run per state directory: a lock held by a live process stops a second run before it
-/// reads anything; a lock left by a process that is gone is taken over, and removed at the end.
+/// One run per state directory: while another process holds the lock, a second run stops
+/// before it reads anything and names the holder's pid; once the holder lets go (as the
+/// operating system does when a run ends, killed or not), a run goes ahead.
 #[test]
-fn a_live_lock_stops_the_run_and_a_dead_one_is_taken_over() {
+fn a_held_lock_stops_the_run_and_one_let_go_does_not() {
     let w = world();
     two_independent(&w);
     std::fs::create_dir_all(w.state()).unwrap();
-    let lock = w.state().join("lock");
-    // held by this test's own process, which is alive
-    std::fs::write(&lock, format!("{}\n", std::process::id())).unwrap();
+    let path = w.state().join("lock");
+    // held by this test's own process
+    std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+    let held = std::fs::File::open(&path).unwrap();
+    held.lock().unwrap();
     let o = w.land(&["--github-repo", "o/r", "--prs", "7,8"]);
     assert!(!o.status.success(), "{}", all(&o));
     assert!(
@@ -894,15 +901,11 @@ fn a_live_lock_stops_the_run_and_a_dead_one_is_taken_over() {
         all(&o)
     );
     assert_eq!(w.log(), Vec::<String>::new());
-    assert!(lock.exists());
-    // held by a process that has ended
-    let mut gone = Command::new("true").spawn().unwrap();
-    let pid = gone.id();
-    gone.wait().unwrap();
-    std::fs::write(&lock, format!("{pid}\n")).unwrap();
+    // let go, as a killed run's lock is: the file is left behind, and that is no obstacle
+    drop(held);
+    assert!(path.exists());
     let o = w.land(&["--github-repo", "o/r", "--prs", "7,8"]);
     assert!(o.status.success(), "{}", all(&o));
-    assert!(!lock.exists());
 }
 
 #[test]
