@@ -7,8 +7,10 @@
 //! answered here and never forwarded.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
@@ -23,7 +25,7 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 use super::who::Caller;
-use super::{Body, BoxFuture, full, json_response, now, plain};
+use super::{Body, BoxFuture, ByHub, full, json_response, now, private_dir, refuse};
 
 /// The path the hub answers itself, on either listener: the last hour's totals.
 pub const SPEND_PATH: &str = "/_cake/spend";
@@ -75,12 +77,25 @@ pub struct Entry {
     pub path: String,
     /// the GraphQL operation's name
     pub op: Option<String>,
-    /// none when nothing answered
-    pub status: Option<u16>,
+    pub status: u16,
+    /// who answered: [`BY_UPSTREAM`] (GitHub, or the test's fake), or [`BY_HUB`] when the hub
+    /// answered itself (a refusal, a 502, a 504)
+    pub from: &'static str,
     #[serde(flatten)]
     pub rate: Rate,
     /// how long the answer's head took, milliseconds
     pub ms: u64,
+}
+
+/// [`Entry::from`] of an answer the upstream sent.
+pub const BY_UPSTREAM: &str = "upstream";
+
+/// [`Entry::from`] of an answer the hub made itself.
+pub const BY_HUB: &str = "hub";
+
+/// Who answered `r`: the hub when it marked the answer [`ByHub`], else the upstream.
+fn answered_by(r: &Response<Body>) -> &'static str {
+    if r.extensions().get::<ByHub>().is_some() { BY_HUB } else { BY_UPSTREAM }
 }
 
 /// The name of a named GraphQL operation (`query Name …`, `mutation Name …`), skipping leading
@@ -171,15 +186,21 @@ pub struct Book {
 }
 
 impl Book {
-    /// A book that appends to `log` (its directory made if missing), or keeps calls in memory
-    /// only.
+    /// A book that appends to `log`, or keeps calls in memory only. The log is this user's
+    /// alone: its directory is made 0700 if missing and refused if others may enter it, and the
+    /// file is made 0600, or tightened to 0600 if it was there.
     pub fn open(log: Option<&Path>) -> std::io::Result<Book> {
         let log = match log {
             Some(p) => {
                 if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(d)?;
+                    private_dir(d)?;
                 }
-                let f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+                let f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(p)?;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
                 Some(Mutex::new(f))
             }
             None => None,
@@ -263,35 +284,43 @@ async fn peek_operation(
         Ok(c) => c.to_bytes(),
         Err(e) => {
             let why = format!("cake hub: the request body could not be read: {e}\n");
-            return Err(plain(StatusCode::BAD_REQUEST, why));
+            return Err(refuse(StatusCode::BAD_REQUEST, why));
         }
     };
     let op = graphql_operation(&bytes);
     Ok((Request::from_parts(parts, full(bytes)), op))
 }
 
+/// The inner service never fails (Forward answers every request, a 502 or 504 included), so
+/// every call has a status to log.
 impl<S> Service<Request<Body>> for Spend<S>
 where
-    S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
+    S: Service<Request<Body>, Response = Response<Body>, Error = Infallible> + Clone + Send + 'static,
     S::Future: Send + 'static,
-    S::Error: Send + 'static,
 {
     type Response = Response<Body>;
-    type Error = S::Error;
-    type Future = BoxFuture<Result<Response<Body>, S::Error>>;
+    type Error = Infallible;
+    type Future = BoxFuture<Result<Response<Body>, Infallible>>;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let book = self.book.clone();
         if req.uri().path() == SPEND_PATH {
-            return Box::pin(async move { Ok::<_, S::Error>(json_response(&book.totals(now()))) });
+            return Box::pin(async move { Ok::<_, Infallible>(json_response(&book.totals(now()))) });
         }
         // the service polled ready is the one that is called; a clone stays for the next call
         let ready = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, ready);
+        // the inner call is boxed out here, so the async block below holds no generic `S` or
+        // `S::Future` across an await: holding one costs it its `Send` proof ("implementation of
+        // `Send` is not general enough", rustc #102211)
+        let send: Box<dyn FnOnce(Request<Body>) -> BoxFuture<Result<Response<Body>, Infallible>> + Send> =
+            Box::new(move |req: Request<Body>| -> BoxFuture<Result<Response<Body>, Infallible>> {
+                Box::pin(inner.call(req))
+            });
         Box::pin(async move {
             let started = Instant::now();
             let caller = req.extensions().get::<Caller>().cloned().unwrap_or_else(|| Caller {
@@ -300,14 +329,13 @@ where
             });
             let method = req.method().to_string();
             let path = req.uri().path().to_string();
-            let (req, op) = match peek_operation(req).await {
-                Ok(peeked) => peeked,
-                Err(refused) => return Ok(refused),
-            };
-            let res = inner.call(req).await;
-            let (status, rate) = match &res {
-                Ok(r) => (Some(r.status().as_u16()), rate(r.headers())),
-                Err(_) => (None, Rate::default()),
+            // a body that cannot be read is the hub's 400, logged like any other answer
+            let (res, op) = match peek_operation(req).await {
+                Ok((req, op)) => match send(req).await {
+                    Ok(res) => (res, op),
+                    Err(never) => match never {},
+                },
+                Err(refused) => (refused, None),
             };
             book.record(Entry {
                 ts: now(),
@@ -315,11 +343,12 @@ where
                 method,
                 path,
                 op,
-                status,
-                rate,
+                status: res.status().as_u16(),
+                from: answered_by(&res),
+                rate: rate(res.headers()),
                 ms: started.elapsed().as_millis() as u64,
             });
-            res
+            Ok::<_, Infallible>(res)
         })
     }
 }
@@ -391,7 +420,8 @@ mod tests {
             method: "GET".into(),
             path: "/user".into(),
             op: None,
-            status: Some(200),
+            status: 200,
+            from: BY_UPSTREAM,
             rate: Rate {
                 resource: resource.map(str::to_string),
                 remaining,
@@ -433,6 +463,36 @@ mod tests {
         assert_eq!(v["resource"], "core");
         assert_eq!(v["remaining"], 4000);
         assert_eq!(v["path"], "/user");
+        assert_eq!(v["status"], 200);
+        assert_eq!(v["from"], "upstream");
+    }
+
+    #[test]
+    fn the_log_is_made_0600_and_an_open_one_is_tightened() {
+        use std::os::unix::fs::MetadataExt;
+        fn mode(p: &Path) -> u32 {
+            std::fs::metadata(p).unwrap().mode() & 0o777
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("new/spend.jsonl");
+        Book::open(Some(fresh.as_path())).unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+        assert_eq!(mode(fresh.parent().unwrap()), 0o700);
+
+        let old = dir.path().join("old/spend.jsonl");
+        std::fs::create_dir(old.parent().unwrap()).unwrap();
+        std::fs::set_permissions(old.parent().unwrap(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&old, "{}\n").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Book::open(Some(old.as_path())).unwrap();
+        assert_eq!(mode(&old), 0o600);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "{}\n", "appended to, never truncated");
+
+        let open = dir.path().join("open/spend.jsonl");
+        std::fs::create_dir(open.parent().unwrap()).unwrap();
+        std::fs::set_permissions(open.parent().unwrap(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Book::open(Some(open.as_path())).is_err(), "a directory others may enter is refused");
+        assert!(!open.exists(), "and nothing is made in it");
     }
 
     #[test]
