@@ -729,8 +729,8 @@ impl Ui {
                 self.window(query, page_no)
             }
             ["attention"] => {
-                let asked = self.ask_fresh();
-                self.attention(page_no, asked)
+                let old = self.ask_fresh();
+                self.attention(page_no, &old)
             }
             ["how"] => self.how(page_no),
             ["bakers"] => self.bakers_page(page_no),
@@ -754,15 +754,15 @@ impl Ui {
 
     /// A page that reads the shop snapshots asks for fresh ones when they are older than a minute
     /// (shop_refresh.rs): it leaves a marker for the host loop, and reads nothing from GitHub
-    /// itself. `true` when a fresh reading of any baker has been asked for.
-    fn ask_fresh(&self) -> bool {
-        let Some(dir) = &self.shop_dir else { return false };
+    /// itself. Every baker whose snapshot is older than a minute: its age, and whether a fresh
+    /// reading has been asked for.
+    fn ask_fresh(&self) -> Vec<(String, std::time::Duration, bool)> {
+        let Some(dir) = &self.shop_dir else { return vec![] };
         let now = std::time::SystemTime::now();
-        let mut asked = false;
-        for o in self.shop_owners() {
-            asked |= crate::shop_refresh::ask_if_old(dir, &o, now);
-        }
-        asked
+        self.shop_owners()
+            .into_iter()
+            .filter_map(|o| crate::shop_refresh::ask_if_old(dir, &o, now).map(|(age, asked)| (o, age, asked)))
+            .collect()
     }
 
     fn idx(&self, n: &str) -> Result<usize> {
@@ -1199,7 +1199,11 @@ impl Ui {
     /// `/attention` and `/attention?page=<n>`: one thing that needs him per screen, with every
     /// word of it to see (the first screen's cake of the day shows only a name and a few words,
     /// and links here), its one action, and a rotary to the rest. `None` (a 404) past the end.
-    fn attention(&self, page_no: usize, asked: bool) -> Option<String> {
+    ///
+    /// `old`: the bakers whose snapshot is older than a minute (from `ask_fresh`). The card on
+    /// screen says how old its own baker's reading is, and that a fresh one was asked for when it
+    /// was; it never promises when one comes, since only the host loop reads GitHub.
+    fn attention(&self, page_no: usize, old: &[(String, std::time::Duration, bool)]) -> Option<String> {
         let needs = self.needs();
         if page_no > 1 && page_no > needs.len() {
             return None;
@@ -1217,10 +1221,17 @@ impl Ui {
             ),
         };
         // what GitHub showed may be behind it already: say so in words, and never reload the page
-        let b = if asked && !needs.is_empty() {
-            b + "<p class=\"muted small read\">What GitHub showed here is more than a minute old. A fresh reading has been asked for; open this page again in a minute to see it.</p>"
-        } else {
-            b
+        let baker = needs.get(page_no - 1).and_then(|n| n.repo.split('/').next());
+        let b = match old.iter().find(|(o, _, _)| Some(o.as_str()) == baker) {
+            Some((_, age, asked)) => {
+                let mins = age.as_secs() / 60;
+                let age = if mins < 120 { count(mins, "minute") } else { count(mins / 60, "hour") };
+                let ask = if *asked { " A fresh reading has been asked for." } else { "" };
+                b + &format!(
+                    "<p class=\"muted small read\">What GitHub showed here was read {age} ago, so it may be behind.{ask}</p>"
+                )
+            }
+            None => b,
         };
         let dress = Dress { quiet: false, party: !needs.is_empty() };
         Some(self.dressed("cake shop: what needs you", "What needs you", Door::Nowhere, &b, dress))

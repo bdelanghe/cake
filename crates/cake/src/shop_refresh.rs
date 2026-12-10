@@ -40,15 +40,16 @@ pub fn ask_all(dir: &Path) {
 
 /// For a page request: asks for `owner` when its snapshot is older than [`FLOOR`] and no ask is
 /// waiting yet. A missing snapshot asks for nothing (the loop writes a missing one anyway).
-/// `true` when a fresh snapshot has been asked for, now or before.
-pub fn ask_if_old(dir: &Path, owner: &str, now: SystemTime) -> bool {
-    let Ok(at) = std::fs::metadata(dir.join(format!("shop-{owner}.json"))).and_then(|m| m.modified()) else {
-        return false;
-    };
-    if now.duration_since(at).unwrap_or_default() < FLOOR {
-        return false;
+/// `None` when the snapshot is missing or younger than [`FLOOR`]; else its age, and `true` when a
+/// fresh snapshot has been asked for, now or before. An ask says only that one was made: whether
+/// a fresh snapshot comes is up to the host loop.
+pub fn ask_if_old(dir: &Path, owner: &str, now: SystemTime) -> Option<(Duration, bool)> {
+    let at = std::fs::metadata(dir.join(format!("shop-{owner}.json"))).and_then(|m| m.modified()).ok()?;
+    let age = now.duration_since(at).unwrap_or_default();
+    if age < FLOOR {
+        return None;
     }
-    marker(dir, owner).exists() || ask(dir, owner).is_ok()
+    Some((age, marker(dir, owner).exists() || ask(dir, owner).is_ok()))
 }
 
 /// Where `cake serve ui` and the host loop keep the shop snapshots: `$XDG_STATE_HOME`, else

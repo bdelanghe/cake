@@ -1207,8 +1207,12 @@ fn a_page_on_an_old_snapshot_asks_for_a_fresh_one_and_says_so() {
     assert!(!want.exists());
     let a = get(&s, "/attention");
     assert!(a.contains("The wip of o/r is 3 commits behind main"), "{a}");
-    assert!(a.contains("A fresh reading has been asked for"), "{a}");
-    // never a reload: the page asks him to open it again, in words
+    // only what is true: how old the reading is and that an ask was made, never a promise of when
+    // a fresh one comes (only the host loop reads GitHub, and it may not be running)
+    assert!(a.contains("What GitHub showed here was read 2 hours ago, so it may be behind."), "{a}");
+    assert!(a.contains("A fresh reading has been asked for."), "{a}");
+    assert!(!a.contains("open this page again"), "{a}");
+    // never a reload
     assert!(!a.contains("http-equiv=\"refresh\"") && !a.contains("location.reload"), "{a}");
     assert!(want.exists(), "the page left no marker");
     // the shop window asks too
@@ -1221,6 +1225,7 @@ fn a_page_on_an_old_snapshot_asks_for_a_fresh_one_and_says_so() {
     let root = s.dir.parent().unwrap().to_path_buf();
     let a = get(&s, "/attention?page=2");
     assert!(!a.contains("A fresh reading has been asked for"), "{a}");
+    assert!(!a.contains("What GitHub showed here was read"), "{a}");
     get(&s, "/");
     assert!(!root.join("shop-o.json.want").exists());
 }
