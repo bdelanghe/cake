@@ -716,6 +716,28 @@ fn a_pull_request_whose_base_has_not_landed_is_stopped_not_landed_with_its_paren
     assert_eq!(w.at("stack/two"), two);
 }
 
+/// 8 was cut from 7's branch, and GitHub already points it at the trunk. Queued before 7, its
+/// tree on the trunk would carry 7's change under 8's title. Every queued head is read before
+/// any is built, so 8 is seen as standing on 7, and stops before any signature.
+#[test]
+fn a_child_queued_before_its_parent_stops_even_when_its_base_is_the_trunk() {
+    let w = world();
+    w.branch("stack/one", "main", &[("one.txt", "1\n")], "add one");
+    w.branch("stack/two", "stack/one", &[("two.txt", "2\n")], "add two");
+    w.pr(7, "Add one", "stack/one", "main", false);
+    w.pr(8, "Add two", "stack/two", "main", false);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "8,7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert_eq!(
+        text.lines().next(),
+        Some("stopped: 8 it stands on pull request 7, which has not landed on main: land 7 first (put it earlier in the queue)"),
+        "{text}"
+    );
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(w.writes(), Vec::<String>::new());
+}
+
 /// `--prs 7@<head>` (the queue file's `head`): the head it was queued at. A session pushed
 /// since: nothing is signed. Queued at the head it has, it lands, and the signed commit that
 /// replaces that head on the way is still the queued one.

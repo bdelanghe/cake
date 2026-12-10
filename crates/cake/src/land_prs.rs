@@ -1744,6 +1744,17 @@ impl Land {
     /// start, back to back, and not once per wait.
     fn survey(&mut self, queue: &Queue, apply: bool, ahead: bool) -> Result<Survey> {
         let today = self.git.fetch_trunk(&self.trunk)?;
+        // every queued pull request's head is noted before any is built, so a child queued
+        // before its parent (even one whose base is already the trunk) is seen as standing on
+        // it, and stops, instead of carrying the parent's change under its own title. A view
+        // that cannot be read here is read again, and said, when its turn comes.
+        for e in &queue.prs {
+            if let Ok(v) = self.hub.view(e.number)
+                && v.state == "open"
+            {
+                self.note(e.number, &v.head);
+            }
+        }
         let mut sim = today.clone();
         let mut pretend: Vec<u64> = vec![];
         let mut s = Survey {
