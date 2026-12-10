@@ -1271,7 +1271,9 @@ fn main() -> Result<()> {
             let owner = arg(&args, "--owner", "empathic");
             let branch = arg(&args, "--branch", &format!("wip/{user}"));
             // `no_wip`: the repos without the branch where the user has open PRs (work that is not a wip)
-            let (rows, no_wip) = cake_gh::shop::shop_all(get, &owner, &branch, &user)?;
+            // the repo listing is read once, for the rows and for `loose` below
+            let listed = cake_gh::shop::repos(get, &owner, &user)?;
+            let (rows, no_wip) = cake_gh::shop::shop_of(get, &owner, &branch, &user, &listed)?;
             let policy = cake_gh::bakehouse::Policy {
                 no_forks: args.iter().any(|a| a == "--no-forks"),
                 no_mirrors: args.iter().any(|a| a == "--no-mirrors"),
@@ -1298,6 +1300,20 @@ fn main() -> Result<()> {
                     snapshot["eaten_more"] = json!(eaten_more);
                 }
                 Err(e) => snapshot["eaten_error"] = json!(e.to_string()),
+            }
+            // `loose`: his branches that are ahead and never had a pull request, one GraphQL read for
+            // each repo pushed to lately. When that fails the rest of the snapshot is still written,
+            // with why in `loose_error` and no `loose`.
+            match cake_gh::shop::loose(
+                &mut |q: &serde_json::Value| gh_graphql(&url, q),
+                &owner,
+                &listed,
+                &branch,
+                &user,
+                ts,
+            ) {
+                Ok(loose) => snapshot["loose"] = json!(loose),
+                Err(e) => snapshot["loose_error"] = json!(e.to_string()),
             }
             let html_path = arg(&args, "--html", "");
             if !html_path.is_empty() {

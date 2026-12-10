@@ -5,7 +5,7 @@
 
 mod common;
 
-use cake_gh::shop::{count_slices, html, iso_day, open_prs, open_pulls, other_wips, plan_slices, render, repos, shop, shop_all};
+use cake_gh::shop::{count_slices, html, iso_day, loose, open_prs, open_pulls, other_wips, plan_slices, render, repos, shop, shop_all};
 use common::golden;
 use serde_json::{Value, json};
 
@@ -345,4 +345,85 @@ fn eaten_is_one_search_for_the_owner_and_names_the_repo_and_the_day() {
     // a reply with no `items` is an error, never an empty plate
     let mut get = |_: &str| -> anyhow::Result<Value> { Ok(json!({ "message": "Validation Failed" })) };
     assert!(cake_gh::shop::eaten(&mut get, "o", "u", 1_796_860_800).is_err());
+}
+
+/// A branch of his that is ahead of the default branch and never had a pull request was cut and
+/// never served. Only a repo pushed to lately is asked; an old loose branch is counted, not named;
+/// one pushed within the day is given time; cake's own branches never count; latest tip first.
+#[test]
+fn a_loose_branch_is_his_ahead_and_has_never_had_a_pull_request() {
+    let me = json!({ "user": { "login": "bdelanghe" } });
+    let them = json!({ "user": { "login": "someone-else" } });
+    let node = |name: &str, pulls: u64, ahead: u64, at: &str, who: &Value| {
+        json!({
+            "name": name,
+            "associatedPullRequests": { "totalCount": pulls },
+            "compare": { "behindBy": ahead },
+            "target": { "committedDate": at, "author": who, "committer": who },
+        })
+    };
+    let mut asked = vec![];
+    let mut post = |q: &Value| -> anyhow::Result<Value> {
+        asked.push(q["variables"].clone());
+        Ok(json!({ "repository": { "refs": { "totalCount": 13, "nodes": [
+            // GitHub's order is not by date: the newest of his loose branches comes back last here
+            node("queue-member-invites", 0, 3, "2026-12-08T10:00:00Z", &me),
+            node("served-already", 1, 2, "2026-12-08T10:00:00Z", &me),
+            node("merged-long-ago", 0, 0, "2026-12-08T10:00:00Z", &me),
+            node("not-his", 0, 4, "2026-12-08T10:00:00Z", &them),
+            node("main", 0, 0, "2026-12-08T10:00:00Z", &me),
+            node("wip/bdelanghe", 0, 72, "2026-12-08T10:00:00Z", &me),
+            node("wip/old", 0, 5, "2026-12-08T10:00:00Z", &me),
+            node("forgotten", 0, 1, "2026-09-01T10:00:00Z", &me),
+            // pushed three hours before the reading: its pull request may be on its way
+            node("just-pushed", 0, 2, "2026-12-09T21:00:00Z", &me),
+            // cake's own: the backup of a wip, the side ref of a stand
+            node("backup/wip-20261208T000000Z", 0, 9, "2026-12-08T00:00:00Z", &me),
+            node("stand/wip-bdelanghe", 0, 9, "2026-12-08T00:00:00Z", &me),
+            // GitHub compares logins without regard to case
+            node("newest", 0, 2, "2026-12-08T23:00:00Z", &json!({ "user": { "login": "BDelanghe" } })),
+            // committed by him, written by someone else: his session's work
+            json!({
+                "name": "committed-by-him",
+                "associatedPullRequests": { "totalCount": 0 },
+                "compare": { "behindBy": 1 },
+                "target": { "committedDate": "2026-11-20T00:00:00Z", "author": { "user": null }, "committer": me },
+            }),
+        ] } } }))
+    };
+    let repos = vec![
+        // pushed to within thirty days of 2026-12-10: asked
+        json!({ "name": "cake", "default_branch": "main", "pushed_at": "2026-12-09T02:52:36Z" }),
+        // not pushed to since October: never asked
+        json!({ "name": "brand", "default_branch": "main", "pushed_at": "2026-10-01T00:00:00Z" }),
+        json!({ "name": "never-pushed", "default_branch": "main", "pushed_at": null }),
+    ];
+    let rows = loose(&mut post, "bounded-systems", &repos, "wip/bdelanghe", "bdelanghe", 1_796_860_800).unwrap();
+    drop(post);
+    assert_eq!(asked, vec![json!({ "owner": "bounded-systems", "name": "cake", "default": "main" })]);
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!((r.repo.as_str(), r.older, r.more), ("cake", 1, false));
+    let named: Vec<(&str, u64, &str)> =
+        r.branches.iter().map(|b| (b.name.as_str(), b.ahead_by, b.last_commit.as_str())).collect();
+    assert_eq!(
+        named,
+        vec![("newest", 2, "2026-12-08"), ("queue-member-invites", 3, "2026-12-08"), ("committed-by-him", 1, "2026-11-20")]
+    );
+    assert_eq!(serde_json::to_value(r).unwrap()["branches"][0]["ahead_by"], json!(2));
+
+    // a repo with no loose branch is left out, and one with more branches than the page says so
+    let mut post = |_: &Value| -> anyhow::Result<Value> {
+        Ok(json!({ "repository": { "refs": { "totalCount": 120, "nodes": [node("main", 0, 0, "2026-12-08T10:00:00Z", &me)] } } }))
+    };
+    assert!(loose(&mut post, "bdelanghe", &repos, "wip/bdelanghe", "bdelanghe", 1_796_860_800).unwrap().is_empty());
+    let mut post = |_: &Value| -> anyhow::Result<Value> {
+        Ok(json!({ "repository": { "refs": { "totalCount": 120, "nodes": [node("idea", 0, 1, "2026-12-08T10:00:00Z", &me)] } } }))
+    };
+    assert!(loose(&mut post, "bdelanghe", &repos, "wip/bdelanghe", "bdelanghe", 1_796_860_800).unwrap()[0].more);
+    // a repo that has gone since it was listed is skipped; a reply with no branch list is an error
+    let mut post = |_: &Value| -> anyhow::Result<Value> { Ok(json!({ "repository": null })) };
+    assert!(loose(&mut post, "bdelanghe", &repos, "wip/bdelanghe", "bdelanghe", 1_796_860_800).unwrap().is_empty());
+    let mut post = |_: &Value| -> anyhow::Result<Value> { Ok(json!({ "repository": { "refs": null } })) };
+    assert!(loose(&mut post, "bdelanghe", &repos, "wip/bdelanghe", "bdelanghe", 1_796_860_800).is_err());
 }

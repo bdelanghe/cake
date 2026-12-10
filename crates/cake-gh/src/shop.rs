@@ -6,8 +6,9 @@
 
 use anyhow::Result;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::bakehouse::Post;
 use crate::read::{Get, enc, get_all};
 
 /// One repo that has the branch.
@@ -271,6 +272,108 @@ pub fn eaten(get: Get, owner: &str, user: &str, now: u64) -> Result<(Vec<Eaten>,
     Ok((out, more))
 }
 
+/// How many days back a loose branch's tip still gets it named; an older one is only counted.
+pub const LOOSE_DAYS: u64 = 30;
+
+/// How old a branch's tip must be before the branch can be loose: a branch just pushed is given
+/// the time to get its pull request.
+pub const LOOSE_GRACE_SECS: u64 = 86400;
+
+/// Branches that are never loose, by prefix: the wip branches (the shop names those already) and
+/// the ones cake makes for itself (a backup of a wip, the side ref of a stand).
+pub const LOOSE_NOT: [&str; 3] = ["wip/", "backup/", "stand/"];
+
+/// One page of a repo's branches, in GitHub's order (which is not by date), each with how many
+/// pull requests (of any state) it has had, how far it is ahead of the default branch, and who made its tip.
+/// `compare` runs from the branch to the default branch, so its `behindBy` is what the branch has
+/// that the default branch does not.
+const LOOSE_QUERY: &str = "query($owner:String!,$name:String!,$default:String!){repository(owner:$owner,name:$name){refs(refPrefix:\"refs/heads/\",first:100,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){totalCount nodes{name associatedPullRequests(first:1){totalCount} compare(headRef:$default){behindBy} target{... on Commit{committedDate author{user{login}} committer{user{login}}}}}}}}";
+
+/// A branch that was cut and never served: commits ahead of the default branch, no pull request.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LooseBranch {
+    pub name: String,
+    /// commits it has that the default branch does not
+    pub ahead_by: u64,
+    /// the day of its tip commit (`YYYY-MM-DD`)
+    pub last_commit: String,
+}
+
+/// The loose branches of one repo.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LooseRow {
+    /// the repo's name, without its owner
+    pub repo: String,
+    /// those whose tip is from the last [`LOOSE_DAYS`] days, latest tip first
+    pub branches: Vec<LooseBranch>,
+    /// how many more are older than that: counted, never named
+    pub older: u64,
+    /// the repo has more branches than the one page read (100), so there may be more of either
+    pub more: bool,
+}
+
+/// The loose branches of `user` in `repos` (as [`repos`] lists them): a branch that is ahead of
+/// the default branch, has never had a pull request, is not `branch`, the default branch or one
+/// of [`LOOSE_NOT`], and whose tip commit `user` wrote or committed over [`LOOSE_GRACE_SECS`] ago.
+/// Only a repo pushed to in the last [`LOOSE_DAYS`] days is asked, one GraphQL read each; a repo
+/// that is gone by then (a null `repository`) is skipped, and a repo with none is left out.
+///
+/// Limits, all on the quiet side: the age is the tip commit's date, not the day it was pushed; a
+/// commit whose email GitHub ties to no account has no login, so it is nobody's; and of a repo
+/// with more than one page of branches only that page is read (`more` says so).
+pub fn loose(post: Post, owner: &str, repos: &[Value], branch: &str, user: &str, now: u64) -> Result<Vec<LooseRow>> {
+    let since = iso_day(now.saturating_sub(LOOSE_DAYS * 86400));
+    let settled = iso_second(now.saturating_sub(LOOSE_GRACE_SECS));
+    let is = |login: &Value| login.as_str().is_some_and(|l| l.eq_ignore_ascii_case(user));
+    let mut out = vec![];
+    for r in repos {
+        let (Some(name), Some(default)) = (r["name"].as_str(), r["default_branch"].as_str()) else {
+            continue;
+        };
+        if day(r["pushed_at"].as_str().unwrap_or("")) < since.as_str() {
+            continue;
+        }
+        let data = post(&json!({"query": LOOSE_QUERY, "variables": {"owner": owner, "name": name, "default": default}}))?;
+        if data["repository"].is_null() {
+            continue;
+        }
+        let refs = &data["repository"]["refs"];
+        let Some(nodes) = refs["nodes"].as_array() else {
+            anyhow::bail!("GraphQL repository({owner}/{name}).refs: no branches in the reply");
+        };
+        let mut older = 0;
+        // (the tip's whole timestamp, the branch): sorted below, since GitHub's order is not by date
+        let mut named: Vec<(&str, LooseBranch)> = vec![];
+        for n in nodes {
+            let b = n["name"].as_str().unwrap_or("");
+            let ahead_by = n["compare"]["behindBy"].as_u64().unwrap_or(0);
+            let tip = &n["target"];
+            let at = tip["committedDate"].as_str().unwrap_or("");
+            let his = is(&tip["author"]["user"]["login"]) || is(&tip["committer"]["user"]["login"]);
+            let served = n["associatedPullRequests"]["totalCount"].as_u64().unwrap_or(0) > 0;
+            let never = b.is_empty() || b == default || b == branch || LOOSE_NOT.iter().any(|p| b.starts_with(*p));
+            if never || ahead_by == 0 || !his || served || at > settled.as_str() {
+                continue;
+            }
+            if day(at) < since.as_str() {
+                older += 1;
+            } else {
+                named.push((at, LooseBranch { name: b.to_string(), ahead_by, last_commit: day(at).to_string() }));
+            }
+        }
+        named.sort_by(|a, b| b.0.cmp(a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        if !named.is_empty() || older > 0 {
+            out.push(LooseRow {
+                repo: name.to_string(),
+                branches: named.into_iter().map(|(_, b)| b).collect(),
+                older,
+                more: refs["totalCount"].as_u64().unwrap_or(0) > nodes.len() as u64,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// (ready, draft): the open PRs of `repo` whose author is `user`.
 pub fn open_prs(get: Get, repo: &str, user: &str) -> Result<(u64, u64)> {
     Ok(count_pulls(&open_pulls(get, repo, user)?))
@@ -303,9 +406,22 @@ pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopR
 /// branch; a 404 there skips the repo, any other failure is an error. The bakehouse policy does
 /// not apply to these.
 pub fn shop_all(get: Get, owner: &str, branch: &str, user: &str) -> Result<(Vec<ShopRow>, Vec<NoWipRow>)> {
+    let listed = repos(get, owner, user)?;
+    shop_of(get, owner, branch, user, &listed)
+}
+
+/// [`shop_all`] over a repo listing already read ([`repos`]), so a caller that needs the listing
+/// for something else as well reads it once.
+pub fn shop_of(
+    get: Get,
+    owner: &str,
+    branch: &str,
+    user: &str,
+    listed: &[Value],
+) -> Result<(Vec<ShopRow>, Vec<NoWipRow>)> {
     let mut rows = vec![];
     let mut no_wip = vec![];
-    for r in repos(get, owner, user)? {
+    for r in listed {
         let name = r["name"].as_str().unwrap_or_default().to_string();
         let default = r["default_branch"].as_str().unwrap_or_default().to_string();
         let repo = format!("{owner}/{name}");
@@ -362,6 +478,11 @@ pub fn shop_all(get: Get, owner: &str, branch: &str, user: &str) -> Result<(Vec<
         });
     }
     Ok((rows, no_wip))
+}
+
+/// Unix seconds as GitHub writes a moment: `YYYY-MM-DDTHH:MM:SSZ`.
+fn iso_second(unix: u64) -> String {
+    format!("{}T{:02}:{:02}:{:02}Z", iso_day(unix), unix % 86400 / 3600, unix % 3600 / 60, unix % 60)
 }
 
 /// `YYYY-MM-DD` of an ISO timestamp.
