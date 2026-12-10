@@ -345,7 +345,7 @@ struct Need {
     name: String,
     href: String,
     slices: Vec<SliceState>,
-    /// why it needs him, shouted: the cake of the day wears it in capitals (`576 COMMITS BEHIND!`)
+    /// why it needs him, shouted: written in sentence case (`576 commits behind!`) so a screen reader says words, and the cake of the day's CSS shows it in capitals
     loud: String,
     /// a few words for the first screen
     short: String,
@@ -534,7 +534,7 @@ fn day_html(need: Option<&Need>) -> String {
         None => format!(
             "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-short\">Nothing needs you.</span><span class=\"vh\"> {}</span></span></div>",
             art::cake_svg(&[], &Look::epic("cake shop"), "cake-art epic"),
-            "ALL CAUGHT UP!",
+            "All caught up!",
             esc(&day_look())
         ),
     };
@@ -963,7 +963,7 @@ impl Ui {
         if r["other_wips"].as_array().is_some_and(|a| !a.is_empty()) || r["other_wips_more"] == true {
             v.push(need(
                 1,
-                "TOO MANY WIPS!".to_string(),
+                "Too many wips!".to_string(),
                 "other wip branches",
                 format!(
                     "{} has other wip branches where one belongs. Next: fold them into {}.",
@@ -1008,7 +1008,7 @@ impl Ui {
         } else if behind > 0 {
             v.push(need(
                 2,
-                format!("{} BEHIND!", count(behind, "commit").to_uppercase()),
+                format!("{} behind!", count(behind, "commit")),
                 &format!("behind {base}"),
                 format!(
                     "The wip of {} is {} behind {base}, so no slice can be served. Next: run cake stand, which moves the wip onto {base}.",
@@ -1022,7 +1022,7 @@ impl Ui {
         match r.get("plan_slices") {
             Some(Value::Null) if prs > 0 => v.push(need(
                 3,
-                "WHERE IS THE PLAN?!".to_string(),
+                "Where is the plan?!".to_string(),
                 "plan not in the repository",
                 format!(
                     "{} has pull requests open but its plan is not in the repository. Next: commit the plan as cake/live/pr.toml on the wip.",
@@ -1031,7 +1031,7 @@ impl Ui {
             )),
             Some(p) if prs > 0 && p.as_u64() == Some(0) => v.push(need(
                 3,
-                "A PLAN WITH NO SLICES!".to_string(),
+                "A plan with no slices!".to_string(),
                 "plan has no slices",
                 format!(
                     "{} has {} open, but the plan on its wip (cake/live/pr.toml) has no slices: the whole wip is in the fridge, so no open pull request is one of its slices. Next: when the fridge's paths are ready to serve, cut them into slices in the plan; until then cake serves nothing here.",
