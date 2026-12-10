@@ -109,9 +109,9 @@ about a whole document (one `h1`, one `main`) are for the pages' own tests
 ## What is not done, or only partly
 
 - The token tests (`gen-tokens.test.ts`: no drift between `tokens.json` and `tokens.css`, contrast
-  in both themes, and the colour checks above) run under bun, not `cargo test`, in the `design`
-  job of `.github/workflows/check.yml`, with the literal gate, the summary drift test and axe;
-  `just tokens-check` runs the token tests here. `cargo test` also holds the stylesheet the pages
+  in both themes, and the colour checks above) run under bun, not `cargo test`, in the design
+  steps of the `test` job in `.github/workflows/check.yml`, with the literal gate; the `design`
+  job runs the summary drift test and axe; `just tokens-check` runs the token tests here. `cargo test` also holds the stylesheet the pages
   serve to the committed `tokens.css`, byte for byte (`crates/cake/tests/parts.rs`).
 - `cake ui parts` is left out of `cake`'s own printed usage (`main.rs`'s `USAGE` string) on
   purpose — the codebase has no clap-style "hidden subcommand", so not advertising it in the

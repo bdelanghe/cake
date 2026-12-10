@@ -3,8 +3,8 @@
 //
 // It also holds every text colour pair to WCAG AA (TEXT_PAIRS in tokens-lib.ts), keeps cake parts
 // away from state colours, and keeps raw colours inside tokens.json. It runs under bun, not
-// `cargo test`: the `design` job in .github/workflows/check.yml sets up bun and runs it, and
-// `just tokens-check` runs the same.
+// `cargo test`: the `test` job in .github/workflows/check.yml (its design steps) sets up bun and
+// runs it, and `just tokens-check` runs the same.
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
