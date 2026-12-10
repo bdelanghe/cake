@@ -157,8 +157,9 @@ fn same_user(peer: Option<u32>, me: u32) -> bool {
 }
 
 /// Make `d` (and any missing parent) with mode 0700, and refuse it unless it is a directory of
-/// this user's that group and others cannot enter. An existing directory is never loosened or
-/// taken over: one that is wrong is an error to fix by hand.
+/// this user's that group and others cannot enter, under directories no other user can swap it
+/// out of ([`safe_parents`]). An existing directory is never loosened or taken over: one that is
+/// wrong is an error to fix by hand.
 fn private_dir(d: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
     let meta = std::fs::metadata(d)?;
@@ -169,12 +170,36 @@ fn private_dir(d: &Path) -> std::io::Result<()> {
     } else if meta.mode() & 0o077 != 0 {
         "is open to group or others (chmod 700 it)"
     } else {
-        return Ok(());
+        return safe_parents(d);
     };
     Err(std::io::Error::other(format!(
         "{} {why}: the hub keeps its socket, key and log only in a directory of this user's alone",
         d.display()
     )))
+}
+
+/// Refuse `d` when another user could rename it away and put their own in its place: every
+/// directory above it (as named, and as it really is once links are followed) that group or
+/// others may write to must be sticky and belong to this user or root, as /tmp is. One that is
+/// not is refused, never changed.
+fn safe_parents(d: &Path) -> std::io::Result<()> {
+    let real = std::fs::canonicalize(d)?;
+    for a in d.ancestors().skip(1).chain(real.ancestors().skip(1)) {
+        if a.as_os_str().is_empty() {
+            continue;
+        }
+        let meta = std::fs::metadata(a)?;
+        let open = meta.mode() & 0o022 != 0;
+        let sticky = meta.mode() & 0o1000 != 0 && (meta.uid() == my_uid() || meta.uid() == 0);
+        if open && !sticky {
+            return Err(std::io::Error::other(format!(
+                "{} may be written by group or others and is not a sticky directory of this user's or root's, so another user could swap {} out: the hub keeps its socket, key and log only under directories no other user can change",
+                a.display(),
+                d.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A fresh key for TCP callers: 32 bytes from the system's random source, as hex.
@@ -267,9 +292,14 @@ fn bind_socket(p: &Path) -> Result<UnixListener> {
 
 impl Hub {
     /// Bind what `o` names. Must run inside a tokio runtime.
-    pub async fn bind(o: Options) -> Result<Hub> {
+    pub async fn bind(mut o: Options) -> Result<Hub> {
         if let Some(a) = o.listen.filter(|a| !a.ip().is_loopback()) {
             bail!("--listen {a} is not a loopback address; the hub answers this machine only");
+        }
+        // a relative path is made absolute first, so the directory checked below is the one
+        // used (the current directory for a bare file name), and is never skipped
+        for p in [&mut o.socket, &mut o.log, &mut o.key].into_iter().flatten() {
+            *p = std::path::absolute(&*p).with_context(|| format!("resolving {}", p.display()))?;
         }
         let key_file = match (o.listen, &o.key) {
             (Some(a), None) => bail!("--listen {a} needs a key file, for the key TCP callers must send"),
@@ -576,6 +606,22 @@ mod tests {
         let f = tmp.path().join("file");
         std::fs::write(&f, "").unwrap();
         assert!(private_dir(&f).is_err());
+    }
+
+    #[test]
+    fn a_private_dir_under_a_parent_others_may_write_is_refused_unless_it_is_sticky() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = tmp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let d = open.join("a/hub");
+        let e = private_dir(&d).unwrap_err().to_string();
+        assert!(e.contains("not a sticky directory") && e.contains(&open.display().to_string()), "{e}");
+        assert_eq!(mode(&open), 0o777, "never changed by the hub");
+
+        // sticky, as /tmp is (and this user's): no other user can rename what is in it
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        private_dir(&d).unwrap();
     }
 
     #[test]

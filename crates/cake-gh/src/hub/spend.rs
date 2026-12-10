@@ -206,14 +206,16 @@ impl Book {
     pub fn open(log: Option<&Path>) -> std::io::Result<Book> {
         let log = match log {
             Some(p) => {
-                if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                // absolute first: a bare file name's directory is the current one, and is checked
+                let p = std::path::absolute(p)?;
+                if let Some(d) = p.parent() {
                     private_dir(d)?;
                 }
                 let f = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .mode(0o600)
-                    .open(p)?;
+                    .open(&p)?;
                 f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
                 Some(Mutex::new(f))
             }

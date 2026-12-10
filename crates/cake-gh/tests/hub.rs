@@ -478,6 +478,31 @@ async fn an_open_log_is_tightened_and_an_open_dir_is_refused() {
 }
 
 #[tokio::test]
+async fn bare_file_names_are_checked_in_the_current_directory() {
+    // the one test that moves the process's current directory; every other test here names
+    // absolute paths, so none of them reads it
+    let tmp = tempfile::tempdir().unwrap();
+    let open = tmp.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let back = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&open).unwrap();
+    let o = Options {
+        socket: Some("github.sock".into()),
+        log: Some("spend.jsonl".into()),
+        key: Some("hub.key".into()),
+        ..options(&open, "http://127.0.0.1:9".into())
+    };
+    let bound = Hub::bind(o).await;
+    std::env::set_current_dir(back).unwrap();
+    let e = bound.err().expect("a bare file name in an open directory is refused");
+    assert!(format!("{e:#}").contains("is open to group or others"), "{e:#}");
+    for f in ["github.sock", "spend.jsonl", "hub.key"] {
+        assert!(!open.join(f).exists(), "{f} was made");
+    }
+}
+
+#[tokio::test]
 async fn tcp_without_the_key_is_refused_and_nothing_is_sent() {
     let hub = start().await;
     let host = hub.tcp.addr.to_string();
