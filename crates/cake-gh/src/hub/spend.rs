@@ -1,0 +1,451 @@
+//! Spend: one JSON line per call, and `/_cake/spend`, the last hour's totals.
+//!
+//! Each line says who called (Who's [`Caller`]), what (method, path without its query, the
+//! GraphQL operation's name when there is one), the status, and GitHub's rate-limit headers on
+//! the answer (`x-ratelimit-resource`, `-limit`, `-remaining`, `-used`, `-reset`). The query
+//! string is never logged: its values may hold anything. A request for [`SPEND_PATH`] is
+//! answered here and never forwarded.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use http::header::CONTENT_LENGTH;
+use http::{HeaderMap, Method, Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use tower_layer::Layer;
+use tower_service::Service;
+
+use super::who::Caller;
+use super::{Body, BoxFuture, full, json_response, now, plain};
+
+/// The path the hub answers itself, on either listener: the last hour's totals.
+pub const SPEND_PATH: &str = "/_cake/spend";
+
+/// What `/_cake/spend` sums over, in seconds.
+const WINDOW: u64 = 3600;
+
+/// The largest GraphQL request body read for its operation name. A larger one (or one without a
+/// Content-Length) streams through unread and is logged without a name.
+const PEEK_LIMIT: u64 = 64 * 1024;
+
+/// At most this many calls are kept in memory for the totals.
+const KEEP: usize = 100_000;
+
+/// GitHub's rate-limit headers on one answer; each is absent when GitHub did not send it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Rate {
+    /// `core`, `graphql`, `search`, …
+    pub resource: Option<String>,
+    pub limit: Option<u64>,
+    pub remaining: Option<u64>,
+    pub used: Option<u64>,
+    /// when the pool is full again, Unix seconds
+    pub reset: Option<u64>,
+}
+
+/// The `x-ratelimit-*` headers of an answer.
+pub fn rate(h: &HeaderMap) -> Rate {
+    let text = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string());
+    let num = |n: &str| text(n).and_then(|s| s.parse().ok());
+    Rate {
+        resource: text("x-ratelimit-resource").filter(|s| !s.is_empty()),
+        limit: num("x-ratelimit-limit"),
+        remaining: num("x-ratelimit-remaining"),
+        used: num("x-ratelimit-used"),
+        reset: num("x-ratelimit-reset"),
+    }
+}
+
+/// One call, as logged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    /// when the answer's head came back, Unix seconds
+    pub ts: u64,
+    #[serde(flatten)]
+    pub caller: Caller,
+    pub method: String,
+    /// the path only, never the query
+    pub path: String,
+    /// the GraphQL operation's name
+    pub op: Option<String>,
+    /// none when nothing answered
+    pub status: Option<u16>,
+    #[serde(flatten)]
+    pub rate: Rate,
+    /// how long the answer's head took, milliseconds
+    pub ms: u64,
+}
+
+/// The name of a named GraphQL operation (`query Name …`, `mutation Name …`), skipping leading
+/// `#` comments; none for an anonymous one (`{ … }`, `query { … }`).
+pub fn named_operation(query: &str) -> Option<String> {
+    let mut rest = query;
+    loop {
+        rest = rest.trim_start();
+        match rest.strip_prefix('#') {
+            Some(comment) => rest = comment.split_once('\n').map_or("", |(_, after)| after),
+            None => break,
+        }
+    }
+    let kw = ["query", "mutation", "subscription"].into_iter().find(|k| rest.starts_with(*k))?;
+    let after = &rest[kw.len()..];
+    if !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let name: String = after
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The operation a GraphQL request body names: its `operationName`, else the name in its
+/// `query`.
+pub fn graphql_operation(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    if let Some(n) = v["operationName"].as_str().filter(|n| !n.is_empty()) {
+        return Some(n.to_string());
+    }
+    named_operation(v["query"].as_str()?)
+}
+
+/// The totals of `entries` over the hour before `now`: calls per caller (and per resource
+/// within each caller), and per resource the calls and the last rate-limit numbers seen.
+/// Calls whose answer had no `x-ratelimit-resource` count under `none`.
+pub fn totals<'a>(entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Value {
+    let since = now.saturating_sub(WINDOW);
+    let mut calls = 0u64;
+    let mut callers: BTreeMap<String, (u64, BTreeMap<String, u64>)> = BTreeMap::new();
+    let mut resources: BTreeMap<String, (u64, Rate)> = BTreeMap::new();
+    for e in entries.into_iter().filter(|e| e.ts >= since && e.ts <= now) {
+        calls += 1;
+        let resource = e.rate.resource.clone().unwrap_or_else(|| "none".into());
+        let c = callers.entry(e.caller.label.clone()).or_default();
+        c.0 += 1;
+        *c.1.entry(resource.clone()).or_default() += 1;
+        let r = resources.entry(resource).or_default();
+        r.0 += 1;
+        if e.rate.remaining.is_some() {
+            r.1 = e.rate.clone();
+        }
+    }
+    let callers: Map<String, Value> = callers
+        .into_iter()
+        .map(|(name, (n, by))| (name, json!({"calls": n, "resources": by})))
+        .collect();
+    let resources: Map<String, Value> = resources
+        .into_iter()
+        .map(|(name, (n, last))| {
+            let v = json!({
+                "calls": n,
+                "limit": last.limit,
+                "remaining": last.remaining,
+                "used": last.used,
+                "reset": last.reset,
+            });
+            (name, v)
+        })
+        .collect();
+    json!({
+        "since": since,
+        "now": now,
+        "calls": calls,
+        "callers": callers,
+        "resources": resources,
+    })
+}
+
+/// Where calls are written: the JSONL log (when there is one) and the last hour in memory.
+#[derive(Debug, Default)]
+pub struct Book {
+    log: Option<Mutex<File>>,
+    recent: Mutex<VecDeque<Entry>>,
+}
+
+impl Book {
+    /// A book that appends to `log` (its directory made if missing), or keeps calls in memory
+    /// only.
+    pub fn open(log: Option<&Path>) -> std::io::Result<Book> {
+        let log = match log {
+            Some(p) => {
+                if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(d)?;
+                }
+                let f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+                Some(Mutex::new(f))
+            }
+            None => None,
+        };
+        Ok(Book {
+            log,
+            recent: Mutex::default(),
+        })
+    }
+
+    /// Write one call: a line to the log (a write that fails is dropped; the call is not), and
+    /// into the last hour.
+    pub fn record(&self, e: Entry) {
+        if let (Some(f), Ok(line)) = (&self.log, serde_json::to_string(&e)) {
+            let mut f = f.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = f.write_all(format!("{line}\n").as_bytes());
+        }
+        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        let floor = e.ts.saturating_sub(WINDOW);
+        while recent.front().is_some_and(|x| x.ts < floor) || recent.len() >= KEEP {
+            recent.pop_front();
+        }
+        recent.push_back(e);
+    }
+
+    /// [`totals`] of the calls kept, as of `now`.
+    pub fn totals(&self, now: u64) -> Value {
+        let recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        totals(recent.iter(), now)
+    }
+}
+
+/// The Spend layer: logs each call into a [`Book`] and answers [`SPEND_PATH`].
+#[derive(Debug, Clone)]
+pub struct SpendLayer {
+    book: Arc<Book>,
+}
+
+impl SpendLayer {
+    pub fn new(book: Arc<Book>) -> Self {
+        SpendLayer { book }
+    }
+}
+
+impl<S> Layer<S> for SpendLayer {
+    type Service = Spend<S>;
+
+    fn layer(&self, inner: S) -> Spend<S> {
+        Spend {
+            inner,
+            book: self.book.clone(),
+        }
+    }
+}
+
+/// See [`SpendLayer`].
+#[derive(Debug, Clone)]
+pub struct Spend<S> {
+    inner: S,
+    book: Arc<Book>,
+}
+
+/// A small GraphQL request, read whole for its operation's name and handed on as the same bytes;
+/// any other request as it came.
+async fn peek_operation(
+    req: Request<Body>,
+) -> Result<(Request<Body>, Option<String>), Response<Body>> {
+    let small = req.method() == Method::POST
+        && req.uri().path().ends_with("/graphql")
+        && req
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_some_and(|n| n <= PEEK_LIMIT);
+    if !small {
+        return Ok((req, None));
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = match body.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            let why = format!("cake hub: the request body could not be read: {e}\n");
+            return Err(plain(StatusCode::BAD_REQUEST, why));
+        }
+    };
+    let op = graphql_operation(&bytes);
+    Ok((Request::from_parts(parts, full(bytes)), op))
+}
+
+impl<S> Service<Request<Body>> for Spend<S>
+where
+    S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+{
+    type Response = Response<Body>;
+    type Error = S::Error;
+    type Future = BoxFuture<Result<Response<Body>, S::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<Body>) -> Self::Future {
+        let book = self.book.clone();
+        if req.uri().path() == SPEND_PATH {
+            return Box::pin(async move { Ok::<_, S::Error>(json_response(&book.totals(now()))) });
+        }
+        // the service polled ready is the one that is called; a clone stays for the next call
+        let ready = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, ready);
+        Box::pin(async move {
+            let started = Instant::now();
+            let caller = req.extensions().get::<Caller>().cloned().unwrap_or_else(|| Caller {
+                label: "unknown".into(),
+                ..Caller::default()
+            });
+            let method = req.method().to_string();
+            let path = req.uri().path().to_string();
+            let (req, op) = match peek_operation(req).await {
+                Ok(peeked) => peeked,
+                Err(refused) => return Ok(refused),
+            };
+            let res = inner.call(req).await;
+            let (status, rate) = match &res {
+                Ok(r) => (Some(r.status().as_u16()), rate(r.headers())),
+                Err(_) => (None, Rate::default()),
+            };
+            book.record(Entry {
+                ts: now(),
+                caller,
+                method,
+                path,
+                op,
+                status,
+                rate,
+                ms: started.elapsed().as_millis() as u64,
+            });
+            res
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_named_query_or_mutation_gives_its_name() {
+        assert_eq!(named_operation("query PullsAndChecks { viewer { login } }").as_deref(), Some("PullsAndChecks"));
+        assert_eq!(
+            named_operation("# a comment\n  mutation MarkReady($id: ID!) { x }").as_deref(),
+            Some("MarkReady")
+        );
+        assert_eq!(named_operation("query\n\tQ_1($a:Int){x}").as_deref(), Some("Q_1"));
+    }
+
+    #[test]
+    fn an_anonymous_operation_has_no_name() {
+        assert_eq!(named_operation("{ viewer { login } }"), None);
+        assert_eq!(named_operation("query { viewer { login } }"), None);
+        assert_eq!(named_operation("query($n: Int) { x }"), None);
+        assert_eq!(named_operation("queryX { x }"), None);
+        assert_eq!(named_operation(""), None);
+    }
+
+    #[test]
+    fn the_operation_name_field_wins_over_the_query_text() {
+        let b = br#"{"query":"query A { x }","operationName":"B"}"#;
+        assert_eq!(graphql_operation(b).as_deref(), Some("B"));
+        let b = br#"{"query":"query A { x }","operationName":""}"#;
+        assert_eq!(graphql_operation(b).as_deref(), Some("A"));
+        assert_eq!(graphql_operation(br#"{"query":"{ x }"}"#), None);
+        assert_eq!(graphql_operation(b"not json"), None);
+    }
+
+    #[test]
+    fn the_rate_limit_headers_are_read_and_missing_ones_are_none() {
+        let mut h = HeaderMap::new();
+        h.insert("x-ratelimit-resource", "graphql".parse().unwrap());
+        h.insert("x-ratelimit-limit", "5000".parse().unwrap());
+        h.insert("x-ratelimit-remaining", "4321".parse().unwrap());
+        h.insert("x-ratelimit-used", "679".parse().unwrap());
+        h.insert("x-ratelimit-reset", "1797002411".parse().unwrap());
+        assert_eq!(
+            rate(&h),
+            Rate {
+                resource: Some("graphql".into()),
+                limit: Some(5000),
+                remaining: Some(4321),
+                used: Some(679),
+                reset: Some(1_797_002_411),
+            }
+        );
+        h.insert("x-ratelimit-remaining", "lots".parse().unwrap());
+        h.remove("x-ratelimit-resource");
+        let r = rate(&h);
+        assert_eq!((r.resource, r.remaining, r.limit), (None, None, Some(5000)));
+    }
+
+    fn entry(ts: u64, who: &str, resource: Option<&str>, remaining: Option<u64>) -> Entry {
+        Entry {
+            ts,
+            caller: Caller {
+                label: who.into(),
+                ..Caller::default()
+            },
+            method: "GET".into(),
+            path: "/user".into(),
+            op: None,
+            status: Some(200),
+            rate: Rate {
+                resource: resource.map(str::to_string),
+                remaining,
+                ..Rate::default()
+            },
+            ms: 1,
+        }
+    }
+
+    #[test]
+    fn totals_count_the_last_hour_per_caller_and_per_resource() {
+        let now = 1_797_000_000;
+        let es = [
+            entry(now - 4000, "gh", Some("core"), Some(4999)), // over an hour ago: not counted
+            entry(now - 100, "gh", Some("core"), Some(4000)),
+            entry(now - 50, "fleet-watch", Some("core"), Some(3990)),
+            entry(now - 40, "fleet-watch", Some("graphql"), Some(4800)),
+            entry(now - 30, "gh", None, None),
+        ];
+        let t = totals(&es, now);
+        assert_eq!(t["calls"], 4);
+        assert_eq!(t["since"], now - 3600);
+        assert_eq!(t["callers"]["gh"]["calls"], 2);
+        assert_eq!(t["callers"]["gh"]["resources"], json!({"core": 1, "none": 1}));
+        assert_eq!(t["callers"]["fleet-watch"]["resources"], json!({"core": 1, "graphql": 1}));
+        assert_eq!(t["resources"]["core"]["calls"], 2);
+        assert_eq!(t["resources"]["core"]["remaining"], 3990, "the last seen, not the first");
+        assert_eq!(t["resources"]["graphql"]["remaining"], 4800);
+        assert_eq!(t["resources"]["none"]["remaining"], Value::Null);
+    }
+
+    #[test]
+    fn a_line_is_one_flat_json_object() {
+        let mut e = entry(1_797_000_000, "gh", Some("core"), Some(4000));
+        e.caller.pid = Some(42);
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["caller"], "gh");
+        assert_eq!(v["pid"], 42);
+        assert_eq!(v["resource"], "core");
+        assert_eq!(v["remaining"], 4000);
+        assert_eq!(v["path"], "/user");
+    }
+
+    #[test]
+    fn the_book_appends_lines_and_forgets_calls_older_than_the_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("deeper/spend.jsonl");
+        let book = Book::open(Some(log.as_path())).unwrap();
+        book.record(entry(1_000, "old", Some("core"), Some(1)));
+        book.record(entry(10_000, "gh", Some("core"), Some(2)));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        let t = book.totals(10_000);
+        assert_eq!(t["calls"], 1);
+        assert!(t["callers"].get("old").is_none());
+    }
+}

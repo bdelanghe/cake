@@ -13,7 +13,7 @@ test-signers = ["cake-sign/test-signers"]
 [dependencies]
 anyhow.workspace = true
 cake-core = { path = "../cake-core" }
-cake-gh = { path = "../cake-gh" }
+cake-gh = { path = "../cake-gh", features = ["hub"] }
 cake-sign = { path = "../cake-sign" }
 jj-verbs = { path = "../jj-verbs" }
 serde.workspace = true
