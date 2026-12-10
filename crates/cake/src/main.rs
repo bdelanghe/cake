@@ -1289,6 +1289,16 @@ fn main() -> Result<()> {
             let mut snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "observed_at": at, "repos": rows});
             snapshot["bakehouse"] = json!(bakehouse);
             snapshot["no_wip"] = json!(no_wip);
+            // `eaten`: his pull requests merged in the last days, for the whole owner in one search
+            // The search has its own, smaller rate limit: when it fails the rest of the snapshot is
+            // still written, with why in `eaten_error` and no `eaten` (a reader then says nothing of it).
+            match cake_gh::shop::eaten(get, &owner, &user, ts) {
+                Ok((eaten, eaten_more)) => {
+                    snapshot["eaten"] = json!(eaten);
+                    snapshot["eaten_more"] = json!(eaten_more);
+                }
+                Err(e) => snapshot["eaten_error"] = json!(e.to_string()),
+            }
             let html_path = arg(&args, "--html", "");
             if !html_path.is_empty() {
                 let page = cake_gh::shop::html(&owner, &branch, &rows, &cake_gh::shop::iso_day(ts));

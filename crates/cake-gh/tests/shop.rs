@@ -292,3 +292,57 @@ fn a_repo_without_the_branch_comes_beside_the_rows_when_the_user_has_an_open_pr_
     };
     assert!(shop_all(&mut get, "bdelanghe", "wip/bdelanghe", "bdelanghe").is_err());
 }
+
+/// His pull requests merged in the last seven days are one search for the whole owner; each comes
+/// with its repo's name and the day it was merged, and a full page says there are more.
+#[test]
+fn eaten_is_one_search_for_the_owner_and_names_the_repo_and_the_day() {
+    let mut asked = vec![];
+    let mut get = |p: &str| -> anyhow::Result<Value> {
+        asked.push(p.to_string());
+        Ok(json!({
+            "total_count": 2,
+            "items": [
+                {
+                    "number": 219, "title": "ci: run the unit tests",
+                    "repository_url": "https://api.github.com/repos/bdelanghe/cake",
+                    "closed_at": "2026-12-09T15:00:00Z",
+                    "pull_request": { "merged_at": "2026-12-09T14:59:58Z" },
+                },
+                {
+                    "number": 4, "title": "A new mark",
+                    "repository_url": "https://api.github.com/repos/bdelanghe/brand",
+                    "closed_at": "2026-12-04T01:02:03Z",
+                    "pull_request": {},
+                },
+            ],
+        }))
+    };
+    // 2026-12-10T00:00:00Z
+    let (eaten, more) = cake_gh::shop::eaten(&mut get, "bounded-systems", "bdelanghe", 1_796_860_800).unwrap();
+    assert!(!more);
+    let got: Vec<(&str, u64, &str, &str)> =
+        eaten.iter().map(|e| (e.repo.as_str(), e.number, e.title.as_str(), e.merged.as_str())).collect();
+    assert_eq!(
+        got,
+        vec![("cake", 219, "ci: run the unit tests", "2026-12-09"), ("brand", 4, "A new mark", "2026-12-04")]
+    );
+    assert_eq!(serde_json::to_value(&eaten[0]).unwrap()["merged"], json!("2026-12-09"));
+    drop(get);
+    assert_eq!(
+        asked,
+        vec![
+            "/search/issues?q=is%3Apr%20is%3Amerged%20author%3Abdelanghe%20user%3Abounded-systems%20merged%3A%3E%3D2026-12-03&sort=updated&order=desc&per_page=100"
+        ]
+    );
+
+    // more matches than the page holds: said, not hidden
+    let mut get = |_: &str| -> anyhow::Result<Value> { Ok(json!({ "total_count": 140, "items": [] })) };
+    assert!(cake_gh::shop::eaten(&mut get, "o", "u", 1_796_860_800).unwrap().1);
+    // a search that stopped early says so: that is more too
+    let mut get = |_: &str| -> anyhow::Result<Value> { Ok(json!({ "total_count": 0, "incomplete_results": true, "items": [] })) };
+    assert!(cake_gh::shop::eaten(&mut get, "o", "u", 1_796_860_800).unwrap().1);
+    // a reply with no `items` is an error, never an empty plate
+    let mut get = |_: &str| -> anyhow::Result<Value> { Ok(json!({ "message": "Validation Failed" })) };
+    assert!(cake_gh::shop::eaten(&mut get, "o", "u", 1_796_860_800).is_err());
+}
