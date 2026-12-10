@@ -77,6 +77,16 @@ pub fn record_path(w: &Wip) -> std::path::PathBuf {
 /// Write `o` as the target's one stand record, whole or not at all (a reader sees the old record or
 /// the new), creating its directory. The temporary file is this process's own.
 pub fn record(w: &Wip, o: &Outcome) -> Result<()> {
+    write_record(w, &serde_json::to_value(o)?)
+}
+
+/// The record as it is on disk, if it is there and parses.
+pub fn read_record(w: &Wip) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(record_path(w)).ok()?).ok()
+}
+
+/// [`record`] for a record already in JSON (a kept record with its skip count updated).
+pub fn write_record(w: &Wip, v: &serde_json::Value) -> Result<()> {
     let at = record_path(w);
     let dir = at
         .parent()
@@ -85,7 +95,7 @@ pub fn record(w: &Wip, o: &Outcome) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let name = at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string(o)?)?;
+    std::fs::write(&tmp, v.to_string())?;
     std::fs::rename(&tmp, &at).with_context(|| format!("write {}", at.display()))?;
     Ok(())
 }
@@ -143,12 +153,37 @@ pub struct Outcome {
     pub at: u64,
     /// true when the wip was pushed under `unattended_wip_push`: no signature covers that push
     pub unsigned: bool,
+    /// set on a `left-untouched` outcome that says nothing about the wip itself, so the next pass
+    /// simply tries again: `lock` (another standing run holds the clone) or `fetch` (the fetch
+    /// from origin failed). The page then keeps the snapshot's own rule for the "behind" item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transient: Option<String>,
+    /// `cake watch` only: how many passes in a row the stand was skipped, this one included (0,
+    /// and absent, when it was not). At [`SKIPS_BEFORE_ATTENTION`] the skip is no longer transient.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub skips: u64,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// How many passes in a row `cake watch` may skip a stand (the clone's lock held, origin not
+/// reached) before the skip needs the owner like any other stand that did not finish: a lock
+/// that is never let go, or a credential or repository that is gone, is not a blip.
+pub const SKIPS_BEFORE_ATTENTION: u64 = 3;
+
+/// [`Outcome::transient`]: another standing run holds the clone.
+pub const TRANSIENT_LOCK: &str = "lock";
+/// [`Outcome::transient`]: the fetch from origin failed.
+pub const TRANSIENT_FETCH: &str = "fetch";
+
 impl Outcome {
-    /// Whether this target needs its owner: it was left untouched, or stood but not finished.
+    /// Whether this target needs its owner: it was left untouched, or stood but not finished. A
+    /// stand only skipped this time ([`Outcome::transient`]) does not.
     pub fn needs_attention(&self) -> bool {
-        [UNTOUCHED, REICE_FAILED, PUSH_REFUSED, STAND_FAILED].contains(&self.state.as_str())
+        self.transient.is_none()
+            && [UNTOUCHED, REICE_FAILED, PUSH_REFUSED, STAND_FAILED].contains(&self.state.as_str())
     }
 
     /// One plain line.
@@ -270,56 +305,59 @@ fn stand_branch(clone: &Path, plan: &Path) -> Result<String> {
 }
 
 /// The lock that keeps two standing runs (`cake stand --all`, `cake watch`) off one clone at
-/// once: a file created exclusively in the clone's git directory, holding the holder's pid. A
-/// lock whose holder is no longer running is taken over. Removed when dropped.
-struct Lock(std::path::PathBuf);
+/// once: an exclusive `flock` on `cake-stand.lock` in the clone's git directory. The kernel holds
+/// it for the open file and drops it when the holder exits, however it exits, so there is no
+/// stale lock to take over and no gap between creating the file and claiming it. The file itself
+/// is never removed (removing it would let a second run lock a new file while a third still waits
+/// on the old one); while held it says the holder's pid, for a person reading it, and it is
+/// emptied before the lock is let go.
+struct Lock(std::fs::File);
+
+/// What [`Lock::take`] found: the lock is this run's, or another run holds it (the words say who).
+enum Taken {
+    Mine(Lock),
+    Held(String),
+}
 
 impl Lock {
-    fn take(clone: &Path) -> Result<Lock> {
+    fn take(clone: &Path) -> Result<Taken> {
         let dir = git(clone, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
         let path = Path::new(&dir).join("cake-stand.lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    writeln!(f, "{}", std::process::id())?;
-                    return Ok(Lock(path));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let pid = std::fs::read_to_string(&path).unwrap_or_default();
-                    let pid = pid.trim();
-                    let alive = !pid.is_empty()
-                        && pid.chars().all(|c| c.is_ascii_digit())
-                        && Command::new("kill")
-                            .args(["-0", pid])
-                            .stderr(std::process::Stdio::null())
-                            .status()
-                            .is_ok_and(|s| s.success());
-                    if alive {
-                        bail!(
-                            "another standing run holds this clone (pid {pid}, lock {}); the wip is left for it",
-                            path.display()
-                        );
-                    }
-                    // its holder is gone: take it over
-                    let _ = std::fs::remove_file(&path);
-                }
-                Err(e) => {
-                    return Err(e).with_context(|| format!("create the lock {}", path.display()));
-                }
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open the lock {}", path.display()))?;
+        match f.try_lock() {
+            Ok(()) => {
+                use std::io::Write;
+                // the pid is only for a person reading the file: the flock is the lock
+                let _ = f.set_len(0);
+                let _ = (&f).write_all(format!("{}\n", std::process::id()).as_bytes());
+                Ok(Taken::Mine(Lock(f)))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let pid = std::fs::read_to_string(&path).unwrap_or_default();
+                let pid = pid.trim();
+                Ok(Taken::Held(format!(
+                    "another standing run holds this clone (pid {}, lock {}); the wip is left for it",
+                    if pid.is_empty() { "not written yet" } else { pid },
+                    path.display()
+                )))
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("lock {}", path.display()))
             }
         }
-        bail!("could not take the lock {}", path.display())
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        // still held here: the pid is cleared before the lock goes with the file
+        let _ = self.0.set_len(0);
     }
 }
 
@@ -488,8 +526,17 @@ pub fn stand_target(w: &Wip, o: &Opts) -> Outcome {
         reason: String::new(),
         at: o.now,
         unsigned: false,
+        transient: None,
+        skips: 0,
     };
-    let done = Lock::take(&w.clone).and_then(|_lock| attempt(w, o, &mut out));
+    let done = match Lock::take(&w.clone) {
+        Ok(Taken::Mine(_lock)) => attempt(w, o, &mut out),
+        Ok(Taken::Held(why)) => {
+            out.transient = Some(TRANSIENT_LOCK.into());
+            Err(anyhow!("{why}"))
+        }
+        Err(e) => Err(e),
+    };
     if let Err(e) = done {
         if out.state.is_empty() {
             out.state = UNTOUCHED.into();
@@ -525,9 +572,27 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
     let plan = w.dir.join("plan.toml");
     let trunk = stand_branch(c, &plan)?;
     out.stand = format!("origin/{trunk}");
+    // 0. origin is asked which of the two it has. Not reaching it at all (the network, or a
+    // credential or repository that is gone: the watch counts the passes) is a skip; a branch it
+    // does not have is a real failure, said as such
+    let (wip_ref, trunk_ref) = (format!("refs/heads/{wip}"), format!("refs/heads/{trunk}"));
+    let heads = match git(c, &["ls-remote", "--", "origin", &wip_ref, &trunk_ref]) {
+        Ok(h) => h,
+        Err(e) => {
+            out.transient = Some(TRANSIENT_FETCH.into());
+            return Err(e.context("origin could not be read (git ls-remote), so the wip and the stand are unknown this time"));
+        }
+    };
+    let has = |r: &str| heads.lines().any(|l| l.split('\t').nth(1) == Some(r));
+    if !has(&trunk_ref) {
+        bail!("origin has no {trunk}, the stand");
+    }
+    if !has(&wip_ref) {
+        bail!("origin has no {wip}: the first push of a wip is its owner's own (or it was deleted on origin)");
+    }
     // 1. one fetch, of the stand and origin's wip only, by explicit refspecs: origin's wip is the
     // lease of the push below
-    git(
+    let fetched = git(
         c,
         &[
             "fetch",
@@ -538,8 +603,11 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
             &format!("+refs/heads/{trunk}:refs/remotes/origin/{trunk}"),
             &format!("+refs/heads/{wip}:refs/remotes/origin/{wip}"),
         ],
-    )
-    .context("git fetch of the stand and the wip from origin failed (origin must have both; the first push of a wip is its owner's own), so they would be stale")?;
+    );
+    if fetched.is_err() {
+        out.transient = Some(TRANSIENT_FETCH.into());
+    }
+    fetched.context("git fetch of the stand and the wip from origin failed just after origin said it has both, so they would be stale")?;
     let Some(stand_tip) = commit_of(c, &format!("refs/remotes/origin/{trunk}")) else {
         bail!("origin has no {trunk}, the stand");
     };
@@ -632,13 +700,39 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
             if now == old_local {
                 bail!("{e:#}");
             }
-            let now = now.unwrap_or_default();
-            match undo_stand(c, wip, old_local.as_deref(), &now) {
-                Ok(undone) => bail!("{e:#}; {undone}"),
-                Err(not) => {
-                    out.state = STAND_FAILED.into();
-                    bail!("{e:#}; the wip moved to {now}, and {not}");
+            // only the commit this stand was making is undone: a wip that is anything else moved
+            // by another hand (a commit made after the report, which apply's compare-and-swap
+            // refused to overwrite), and that work stays
+            let made = rep.rebase.predicted_tip.clone();
+            match now {
+                Some(now) if Some(&now) == made.as_ref() => {
+                    match undo_stand(c, wip, old_local.as_deref(), &now) {
+                        Ok(undone) => bail!("{e:#}; {undone}"),
+                        Err(not) => {
+                            out.state = STAND_FAILED.into();
+                            bail!("{e:#}; the wip moved to {now}, and {not}");
+                        }
+                    }
                 }
+                // the stand's commit is there, with another hand's work on top: the stand moved
+                // the wip and is not undone (that would drop their commit)
+                Some(now)
+                    if made
+                        .as_deref()
+                        .is_some_and(|m| git(c, &["merge-base", "--is-ancestor", m, &now]).is_ok()) =>
+                {
+                    out.state = STAND_FAILED.into();
+                    bail!(
+                        "{e:#}; the stand moved {wip} to {}, and another hand committed on top of it ({now}): the stand was NOT undone, since that would drop their commit; {wip} is left as it is, and the old tip is on the backups",
+                        made.as_deref().unwrap_or_default()
+                    );
+                }
+                now => bail!(
+                    "{e:#}; {wip} moved while it was being stood: it is {} now, neither {} (its tip before the stand) nor {} (the commit the stand was making), so another hand moved it and it is left as it is; any backups stay",
+                    now.as_deref().unwrap_or("gone"),
+                    old_local.as_deref().unwrap_or("no local wip"),
+                    made.as_deref().unwrap_or("unknown")
+                ),
             }
         }
         let a = rep
@@ -734,5 +828,84 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
             out.state = PUSH_REFUSED.into();
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lock, Taken};
+
+    fn repo() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(d.path())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        d
+    }
+
+    fn mine(t: Taken) -> Lock {
+        match t {
+            Taken::Mine(l) => l,
+            Taken::Held(why) => panic!("held: {why}"),
+        }
+    }
+
+    /// One run holds the clone; a second (its own open file, as another process has) finds it
+    /// held, and takes it once the first lets go. The file is never removed, so a run waiting on
+    /// it and a later one lock the same file.
+    #[test]
+    fn one_run_holds_the_clone_and_the_next_takes_it_after() {
+        let d = repo();
+        let path = d.path().join(".git/cake-stand.lock");
+        let first = mine(Lock::take(d.path()).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n", std::process::id()),
+            "the holder's pid, for a person reading the file"
+        );
+        match Lock::take(d.path()).unwrap() {
+            Taken::Held(why) => {
+                assert!(why.contains("another standing run") && why.contains(&std::process::id().to_string()), "{why}")
+            }
+            Taken::Mine(_) => panic!("two runs held the clone at once"),
+        }
+        drop(first);
+        assert!(path.exists(), "the lock file stays");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "", "its pid is cleared");
+        let _second = mine(Lock::take(d.path()).unwrap());
+    }
+
+    /// A lock file nobody holds is free, whatever it says: an empty one (a reader between create
+    /// and write), a pid that is gone, or a pid that is running (a reused pid). Only the flock
+    /// counts, so there is nothing to take over and no race in taking it over.
+    #[test]
+    fn a_lock_file_nobody_holds_is_free_whatever_it_says() {
+        for text in ["", "999999999\n", &format!("{}\n", std::process::id()), "garbage"] {
+            let d = repo();
+            std::fs::write(d.path().join(".git/cake-stand.lock"), text).unwrap();
+            let _l = mine(Lock::take(d.path()).unwrap());
+        }
+    }
+
+    /// A lock another holder has (here a plain flock on the file, as a run in another process
+    /// has) is held, and dropping a run that never had it removes and clears nothing.
+    #[test]
+    fn a_lock_held_elsewhere_is_left_and_untouched() {
+        let d = repo();
+        let path = d.path().join(".git/cake-stand.lock");
+        std::fs::write(&path, "4242\n").unwrap();
+        let other = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        other.lock().unwrap();
+        match Lock::take(d.path()).unwrap() {
+            Taken::Held(why) => assert!(why.contains("pid 4242"), "{why}"),
+            Taken::Mine(_) => panic!("took a held lock"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "4242\n", "the holder's file is as it was");
+        other.unlock().unwrap();
+        let _l = mine(Lock::take(d.path()).unwrap());
     }
 }

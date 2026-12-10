@@ -194,12 +194,58 @@ fn declared_allows(declared: &str, wip: &str, gr: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `url` (as git pushes to it, after `insteadOf`) is exactly the GitHub repository `gr`:
-/// `https://github.com/<gr>` or `git@github.com:<gr>` (or `ssh://git@github.com/<gr>`), with or
-/// without `.git`, case aside. A local path, another host, an ssh alias or another repository is
-/// not.
+/// Whether `url` (as git pushes to it, after `insteadOf`) is exactly the GitHub repository `gr`,
+/// in one of three spellings and nothing else: `https://github.com/<gr>`,
+/// `ssh://git@github.com/<gr>` or `git@github.com:<gr>`, each with or without `.git`, case aside.
+/// Unlike [`github_name`] (which reads a name out of any URL that mentions GitHub, to refuse it),
+/// this is the allow rule, so anything git could read another way is refused: a remote helper
+/// (`<helper>::<url>`), `file://` or any other scheme, a fragment or query (`#`, `?`), userinfo
+/// other than ssh's `git@`, a port, `%` escapes, whitespace or a backslash, and a name that is not
+/// plain `owner/name`. A local path, another host, an ssh alias or another repository is not it.
 pub fn is_github_repo(url: &str, gr: &str) -> bool {
-    github_name(url).is_some_and(|n| n == gr.to_ascii_lowercase())
+    exact_github_name(url).is_some_and(|n| n == gr.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only, and only in this crate's own unit tests: one push URL (a local origin) taken as
+    /// the declared repository on GitHub, so a test can drive a real push under
+    /// `unattended_wip_push` end to end. It does not exist in any build but `cargo test`'s.
+    static TEST_GITHUB_URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The unattended push's URL rule: [`is_github_repo`], plus, in unit tests only,
+/// `TEST_GITHUB_URL`.
+fn pushes_to_declared(url: &str, gr: &str) -> bool {
+    #[cfg(test)]
+    if TEST_GITHUB_URL.with(|t| t.borrow().as_deref() == Some(url)) {
+        return true;
+    }
+    is_github_repo(url, gr)
+}
+
+/// `owner/name` (lowercase) when `url` is spelled exactly as [`is_github_repo`] allows.
+fn exact_github_name(url: &str) -> Option<String> {
+    if url.contains("::")
+        || url
+            .chars()
+            .any(|c| matches!(c, '#' | '?' | '%' | '\\') || c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let u = url.to_ascii_lowercase();
+    let path = ["https://github.com/", "ssh://git@github.com/", "git@github.com:"]
+        .iter()
+        .find_map(|p| u.strip_prefix(p))?;
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (o, n) = path.split_once('/')?;
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    (plain(o) && plain(n)).then(|| format!("{o}/{n}"))
 }
 
 /// Seconds since the Unix epoch, now.
@@ -385,7 +431,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     // written down before it is made
     let audit = if declared {
         let url = one_url(repo, remote)?;
-        if !is_github_repo(&url, &gr) {
+        if !pushes_to_declared(&url, &gr) {
             bail!(
                 "{gr} declares unattended_wip_push, and {remote} pushes to {url:?}, which is not github.com/{gr}: a push without a signature goes only to the declared repository on GitHub; nothing was sent"
             );
@@ -449,7 +495,206 @@ pub fn run(o: &Opts) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_line, declared_allows, github_name, is_github_repo};
+    use super::{Opts, TEST_GITHUB_URL, append_line, declared_allows, github_name, is_github_repo, run};
+    use std::path::Path;
+
+    /// The three ways past a scheme-blind reading, and their kin: a remote helper, another
+    /// scheme, a fragment or query, userinfo, a port. Each names empathic/r somewhere, and none is
+    /// it.
+    #[test]
+    fn a_url_that_only_looks_like_the_declared_repository_is_refused() {
+        for url in [
+            "foo::https://github.com/empathic/r",
+            "ext::ssh git@github.com:empathic/r",
+            "file://github.com/empathic/r",
+            "git://github.com/empathic/r",
+            "http://github.com/empathic/r",
+            "https://evil.com#@github.com/empathic/r",
+            "https://evil.com?@github.com/empathic/r",
+            "https://github.com/empathic/r?x=1",
+            "https://github.com/empathic/r#x",
+            "https://user@github.com/empathic/r",
+            "https://github.com@evil.com/empathic/r",
+            "https://github.com:443/empathic/r",
+            "ssh://git@github.com:22/empathic/r",
+            "ssh://evil@github.com/empathic/r",
+            "ssh://github.com/empathic/r",
+            "evil@github.com:empathic/r",
+            "https://github.com/empathic/%72",
+            "https://github.com/empathic/r/",
+            "https://github.com/empathic/../empathic/r",
+            " https://github.com/empathic/r",
+        ] {
+            assert!(!is_github_repo(url, "empathic/r"), "{url}");
+        }
+    }
+
+    fn g(d: &Path, a: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(d)
+            .args(a)
+            .envs([
+                ("GIT_AUTHOR_NAME", "t"),
+                ("GIT_AUTHOR_EMAIL", "t@example.com"),
+                ("GIT_COMMITTER_NAME", "t"),
+                ("GIT_COMMITTER_EMAIL", "t@example.com"),
+            ])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// A loopback fakehub that answers one repository read: `full_name` and `main` as default.
+    fn fakehub(full_name: &'static str) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut req = vec![];
+            let mut b = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut b).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&b[..n]);
+            }
+            let body = format!(r#"{{"default_branch":"main","full_name":"{full_name}"}}"#);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// A local origin with `wip/x` pushed, a clone whose `wip/x` is one commit past it (the stand),
+    /// and origin's commit kept on a backup branch: (temp root, origin, clone, lease, local).
+    fn stood_wip() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf, String, String) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let origin = root.join("origin.git");
+        let work = root.join("work");
+        g(root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
+        g(root, &["init", "-q", "-b", "main", work.to_str().unwrap()]);
+        g(&work, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        std::fs::write(work.join("a.txt"), "a\n").unwrap();
+        g(&work, &["add", "a.txt"]);
+        g(&work, &["commit", "-q", "-m", "base"]);
+        g(&work, &["push", "-q", "origin", "main"]);
+        g(&work, &["checkout", "-q", "-b", "wip/x"]);
+        std::fs::write(work.join("a.txt"), "a\nwip\n").unwrap();
+        g(&work, &["commit", "-q", "-am", "wip"]);
+        g(&work, &["push", "-q", "-u", "origin", "wip/x"]);
+        let lease = g(&work, &["rev-parse", "wip/x"]);
+        g(&work, &["branch", "backup/wip-test", &lease]);
+        std::fs::write(work.join("a.txt"), "a\nwip\nstood\n").unwrap();
+        g(&work, &["commit", "-q", "-am", "stood"]);
+        let local = g(&work, &["rev-parse", "wip/x"]);
+        (t, origin, work, lease, local)
+    }
+
+    /// A real push under `unattended_wip_push`, end to end, to a local origin taken as the
+    /// declared repository through the test-only `TEST_GITHUB_URL`: the attempt line is on disk
+    /// before git sends (a pre-push hook copies the audit file at that moment), the result line is
+    /// after it, origin holds the new commit, and the outcome says `unsigned`.
+    #[test]
+    fn an_unattended_push_is_written_down_before_and_after_and_marked_unsigned() {
+        let (t, origin, work, lease, local) = stood_wip();
+        let root = t.path();
+        // the moment git is about to send: what the audit file holds then
+        let audit = root.join("state/unattended-wip-push.jsonl");
+        let seen = root.join("seen-at-push.jsonl");
+        let hooks = root.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-push");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ncat > /dev/null\ncp '{}' '{}'\n", audit.display(), seen.display()),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        g(&work, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        TEST_GITHUB_URL.with(|u| *u.borrow_mut() = Some(origin.to_str().unwrap().to_string()));
+        let github = fakehub("empathic/r");
+        let out = run(&Opts {
+            repo: &work,
+            remote: "origin",
+            wip: "wip/x",
+            github_repo: "empathic/r",
+            github: &github,
+            plan_trunk: Some("main"),
+            apply: true,
+            unattended_wip_push: Some("wip/x"),
+            expect_source: Some(&local),
+            expect_lease: Some(&lease),
+            audit: Some(&audit),
+        })
+        .unwrap();
+        assert_eq!(out.state, "pushed");
+        assert!(out.unsigned, "a push no signature covers says so");
+        assert!(out.audit_error.is_none(), "{:?}", out.audit_error);
+        assert_eq!(g(&origin, &["rev-parse", "refs/heads/wip/x"]), local, "origin holds the stood commit");
+        let lines = |p: &Path| -> Vec<serde_json::Value> {
+            std::fs::read_to_string(p)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        // before git sent: the attempt line, and only it
+        let before = lines(&seen);
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert_eq!(before[0]["phase"], "attempt");
+        assert_eq!(before[0]["result"], serde_json::Value::Null);
+        // after: the attempt, then the result
+        let after = lines(&audit);
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1]["phase"], "result");
+        assert_eq!(after[1]["result"], "pushed");
+        for l in &after {
+            assert_eq!(l["unsigned"], true);
+            assert_eq!(l["repo"], "empathic/r");
+            assert_eq!(l["branch"], "wip/x");
+            assert_eq!(l["old"], lease.as_str());
+            assert_eq!(l["new"], local.as_str());
+        }
+    }
+
+    /// Without the test-only URL, the same local origin is refused before anything is written or
+    /// sent: the seam is the only way past the URL rule.
+    #[test]
+    fn without_the_test_url_a_local_origin_takes_no_unattended_push() {
+        let (t, origin, work, lease, _) = stood_wip();
+        let audit = t.path().join("audit.jsonl");
+        let github = fakehub("empathic/r");
+        let e = run(&Opts {
+            repo: &work,
+            remote: "origin",
+            wip: "wip/x",
+            github_repo: "empathic/r",
+            github: &github,
+            plan_trunk: Some("main"),
+            apply: true,
+            unattended_wip_push: Some("wip/x"),
+            expect_source: None,
+            expect_lease: None,
+            audit: Some(&audit),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("not github.com/empathic/r"), "{e}");
+        assert!(!audit.exists(), "nothing written");
+        assert_eq!(g(&origin, &["rev-parse", "refs/heads/wip/x"]), lease, "nothing sent");
+    }
 
     /// Under `unattended_wip_push` the push URL must be the declared repository on github.com:
     /// https or ssh, `.git` or not, any case. A local path, another host, an ssh alias, another
