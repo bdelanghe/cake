@@ -31,7 +31,7 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
 .name{font:800 var(--text-l)/1.2 var(--round);margin:0}
 /* the shop's name bursts out of the sign: bigger than the sign's own height, tilted, spilling up
    over the awning, its sprinkles popping out in an arc over the top. It stays inside the page's edges, so no sprinkle of it is cut in half there.
-   It spills down into <main> only on a page whose heading is not drawn (.quiet, wide screens
+   It spills down into the main element only on a page whose heading is not drawn (.quiet, wide screens
    only), so it never lands on words. It and its sprinkles take no clicks (the doors beside it
    stay reachable), and the page never scrolls sideways for it */
 html,body{overflow-x:clip}
