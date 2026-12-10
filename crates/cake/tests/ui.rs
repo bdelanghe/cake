@@ -497,7 +497,9 @@ fn what_needs_him_is_one_thing_a_screen_with_every_word_and_one_action() {
     assert!(a.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{a}");
     assert!(a.contains("<a href=\"/c/o/gamma\">Open the gamma cake</a>"), "{a}");
     let a = get(&s, "/attention?page=2");
-    assert!(a.contains("The wip of o/alpha is 3 commits behind main, so no slice can be served. Next: run cake stand, which moves the wip onto main."), "{a}");
+    assert!(a.contains("The wip of o/alpha is 3 commits behind main, so no slice can be served. Standing it on main is fleet work, not yours, and it is pending."), "{a}");
+    // standing is never his: no card tells him to run cake stand
+    assert!(!a.contains("run cake stand"), "{a}");
     let a = get(&s, "/attention?page=3");
     assert!(a.contains("o/beta has pull requests open but its plan is not in the repository."), "{a}");
     // a plan that is there but has no slices is not called missing, and its next step is true

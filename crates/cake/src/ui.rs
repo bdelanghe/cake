@@ -996,7 +996,7 @@ impl Ui {
                 } else if state == st::PUSH_REFUSED {
                     format!("{lag} cake stood it in its clone, but the push was refused: {reason}. Next: read what git said, then let the next pass push it again.")
                 } else if state == st::UNTOUCHED {
-                    format!("{lag} cake tried to stand it and would not, so the wip is as it was: {reason}. Next: run cake stand in its clone and make the decision cake would not.")
+                    format!("{lag} cake tried to stand it and would not, so the wip is as it was: {reason}. Standing it is fleet work, not yours: a session makes the decision cake would not, in its clone.")
                 } else {
                     format!("{lag} cake stood it in its clone and could not finish: {reason}. Next: look at the wip in its clone before the next pass.")
                 };
@@ -1013,7 +1013,7 @@ impl Ui {
                 format!("{} behind!", count(behind, "commit")),
                 &format!("behind {base}"),
                 format!(
-                    "The wip of {} is {} behind {base}, so no slice can be served. Next: run cake stand, which moves the wip onto {base}.",
+                    "The wip of {} is {} behind {base}, so no slice can be served. Standing it on {base} is fleet work, not yours, and it is pending.",
                     c.repo,
                     count(behind, "commit")
                 ),
