@@ -13,6 +13,7 @@ mod locate;
 mod mascots;
 mod parts;
 mod pr_slice;
+mod shop_refresh;
 mod signed;
 mod signed_plan;
 mod ui;
@@ -55,7 +56,7 @@ macro_rules! print {
 const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/slice/cut.toml (or pr.toml, its first name)] [--out DIR] [--json]
   hook pre-tool-use [--log FILE]   log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input
   budget [--for background|key-run] [--pool rest|graphql] [--github gh] [--json]   read-only (GET /rate_limit is outside the hourly limits; do not poll it in a tight loop): what is left of GitHub's hourly REST and GraphQL limits and when each resets, one line per pool, result first. The last 1500 of each pool (or half its limit, if less) are kept for runs under the owner's key (a landing, a signed serve): for a background caller (the default) a pool at or under that says `wait:`; for key-run a pool says `wait:` only when it is empty. --pool asks about the one pool a caller uses. Exit 0 go, 1 wait, 2 could not read. Before reading GitHub in a script: cake budget --pool rest || stop
-  where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]], else in its owner's [[bakehouse]]; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
+  where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]]; declared only, not yet used to act; a [[bakehouse]] gh_user is the shop's reading token and declares nothing; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
@@ -608,6 +609,8 @@ fn main() -> Result<()> {
     let verb = args
         .first()
         .map(|v| VERB_ALIASES.iter().find(|(a, _)| a == v).map_or(v.as_str(), |(_, to)| to));
+    // a verb that changes what GitHub shows asks for a fresh shop snapshot when it ends
+    let _ask_shop = shop_refresh::AskOnExit::for_verb(verb, &args);
     match verb {
         Some("ice") => {
             let text = std::fs::read_to_string(&plan)?;
@@ -2270,7 +2273,15 @@ fn main() -> Result<()> {
                         out(&format!("{}\n", o.line()));
                     }
                 }
-                let n = done.iter().filter(|o| o.needs_attention()).count();
+                // a clone another run holds is that run's: not a failure here. Origin not
+                // reached is one: this run keeps no count of passes to tell a blip from a loss
+                let n = done
+                    .iter()
+                    .filter(|o| {
+                        o.needs_attention()
+                            || o.transient.as_deref() == Some(standing::TRANSIENT_FETCH)
+                    })
+                    .count();
                 if n > 0 {
                     bail!(
                         "{n} of {} wip(s) need their owner (see above): left untouched, or stood and not finished",

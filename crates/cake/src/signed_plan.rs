@@ -106,6 +106,52 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+/// The longest a box fetch may take, start to end. ssh's and https's own limits end a box that
+/// stops answering; this ends one that answers too slowly to finish, a stuck disk behind an ssh
+/// server that still answers, a `file://` box on a hung mount, or an https connect that hangs.
+const BOX_FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs `cmd` with stdout discarded and stderr kept, in a process group of its own. When it has
+/// not exited within `deadline`, the whole group (it and the ssh it started) is killed and the
+/// answer is `None`; otherwise its exit status and trimmed stderr.
+fn run_within(
+    mut cmd: Command,
+    deadline: std::time::Duration,
+) -> Result<Option<(std::process::ExitStatus, String)>> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let end = std::time::Instant::now() + deadline;
+    let mut child = cmd
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let mut err = child.stderr.take().context("the child's stderr is not piped")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = err.read_to_end(&mut s);
+        let _ = tx.send(s);
+    });
+    loop {
+        if let Some(status) = child.try_wait()? {
+            // it finished; a process it left behind (an ssh ControlPersist master) may keep
+            // stderr open, so wait for the rest of stderr briefly and never fail on it
+            let e = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or_default();
+            return Ok(Some((status, String::from_utf8_lossy(&e).trim().to_string())));
+        }
+        if std::time::Instant::now() >= end {
+            // the group's id is the child's pid (process_group(0)), and the child is not yet
+            // reaped, so the id is still its own: this kills git and the ssh it started
+            cake_core::check::kill_group(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Bring the pinned wip into the serving clone from the target's box, when the clone lacks it.
 /// The box's branch is fetched into `refs/cake/box/<branch>` (never a branch, never origin's
 /// refs) and must be exactly the pinned commit; anything else is an error, and the target then
@@ -118,7 +164,10 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 /// The fetch speaks only file, ssh and https (`GIT_ALLOW_PROTOCOL`, set here over any value the
 /// caller had), so an `ext::` URL or a `<helper>::<address>` URL runs no command; it never prompts
 /// (`GIT_TERMINAL_PROMPT=0`, ssh in batch mode), so a box that asks for a password fails at once
-/// instead of holding every listing. A URL that is the name of one of the clone's remotes is
+/// instead of holding every listing. Nor does a box that stalls hold it: ssh gives up on a box it
+/// cannot reach in 10 seconds and on one that stops answering in 30, and https gives up after 20
+/// seconds under 1000 bytes a second, and the whole fetch is killed after `BOX_FETCH_DEADLINE`
+/// whatever it waits on. A URL that is the name of one of the clone's remotes is
 /// refused: git would fetch from that remote, not from the box the targets file meant.
 fn from_box(t: &Target, b: &WipBox) -> Result<()> {
     let present = git(&t.clone, &["cat-file", "-e", &format!("{}^{{commit}}", t.wip)]).is_ok();
@@ -142,22 +191,30 @@ fn from_box(t: &Target, b: &WipBox) -> Result<()> {
         bail!("the target's box branch {branch:?} is not a wip branch (wip/*); nothing was fetched");
     }
     let kept = format!("refs/cake/box/{branch}");
-    let o = Command::new("git")
+    let mut fetch = Command::new("git");
+    fetch
         .arg("-C")
         .arg(&t.clone)
-        .args(["-c", "protocol.ext.allow=never", "fetch", "-q", "--no-tags", "--"])
+        .args(["-c", "protocol.ext.allow=never"])
+        .args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20"])
+        .args(["fetch", "-q", "--no-tags", "--"])
         .arg(url)
         .arg(format!("+refs/heads/{branch}:{kept}"))
         .env("GIT_ALLOW_PROTOCOL", "file:ssh:https")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
-        .stdin(std::process::Stdio::null())
-        .output()?;
-    if !o.status.success() {
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -oBatchMode=yes -oConnectTimeout=10 -oServerAliveInterval=10 -oServerAliveCountMax=3",
+        )
+        .stdin(std::process::Stdio::null());
+    let Some((status, stderr)) = run_within(fetch, BOX_FETCH_DEADLINE)? else {
         bail!(
-            "fetch the wip {branch:?} from the box {url:?}: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
+            "fetch the wip {branch:?} from the box {url:?}: stopped after {} seconds, the most a box fetch may take",
+            BOX_FETCH_DEADLINE.as_secs()
         );
+    };
+    if !status.success() {
+        bail!("fetch the wip {branch:?} from the box {url:?}: {stderr}");
     }
     let got = git(&t.clone, &["rev-parse", "-q", "--verify", &format!("{kept}^{{commit}}")])?;
     if got != t.wip {
@@ -167,4 +224,55 @@ fn from_box(t: &Target, b: &WipBox) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_within;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    /// A command that ends within the deadline gives back its exit status and its stderr.
+    #[test]
+    fn a_command_that_ends_gives_its_status_and_stderr() {
+        let mut c = Command::new("sh");
+        c.args(["-c", "echo nope >&2; exit 3"]);
+        let (st, err) = run_within(c, Duration::from_secs(20)).unwrap().unwrap();
+        assert_eq!(st.code(), Some(3));
+        assert_eq!(err, "nope");
+    }
+
+    /// A command that has not ended at the deadline is stopped there, with what it started: the
+    /// child it left holding stderr (as git leaves ssh) is killed too, so nothing waits on it.
+    #[test]
+    fn a_command_that_stalls_is_stopped_with_what_it_started() {
+        let d = tempfile::tempdir().unwrap();
+        let pid = d.path().join("pid");
+        let mut c = Command::new("sh");
+        c.args(["-c", &format!("sleep 60 & echo $! > '{}'; wait", pid.display())]);
+        let started = Instant::now();
+        let out = run_within(c, Duration::from_secs(1)).unwrap();
+        assert!(out.is_none(), "a stalled command was reported as finished: {out:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+        let pid = std::fs::read_to_string(&pid).unwrap();
+        // killed, it stays a zombie until something reaps it, and `kill -0` still finds a zombie;
+        // where nothing reaps orphans (a build sandbox, a container with no init) it stays one,
+        // so a zombie (state Z in /proc, where there is a /proc) counts as gone
+        let gone = (0..50).any(|_| {
+            let zombie = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+                .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')));
+            let alive = !zombie
+                && Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success();
+            if alive {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            !alive
+        });
+        assert!(gone, "the child the command started ({}) still runs", pid.trim());
+    }
 }

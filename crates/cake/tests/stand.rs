@@ -7,13 +7,15 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-const ENV: [(&str, &str); 6] = [
+const ENV: [(&str, &str); 7] = [
     ("GIT_AUTHOR_NAME", "t"),
     ("GIT_AUTHOR_EMAIL", "t@example.com"),
     ("GIT_COMMITTER_NAME", "t"),
     ("GIT_COMMITTER_EMAIL", "t@example.com"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("GIT_CONFIG_NOSYSTEM", "1"),
+    // never the host's state folder: an applied stand asks for fresh shop snapshots there
+    ("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state")),
 ];
 
 fn git(d: &Path, a: &[&str]) -> String {
@@ -1735,4 +1737,42 @@ fn a_wip_that_moves_between_report_and_apply_is_a_plain_refusal_and_loses_nothin
         old,
         "the late commit is kept"
     );
+}
+
+/// A stand that was applied asks for a fresh shop snapshot when it ends: it leaves
+/// `shop-<owner>.json.want` beside every snapshot in `$XDG_STATE_HOME/cake-serve/ui`, even when a
+/// cake started by `cake watch` has another targets file as `$CAKE_TARGETS`. A dry run asks for
+/// nothing.
+#[test]
+fn an_applied_stand_asks_for_a_fresh_shop_snapshot_and_a_dry_run_does_not() {
+    let w = world();
+    w.main_moves(false);
+    let state = tempfile::tempdir().unwrap();
+    let ui = state.path().join("cake-serve/ui");
+    std::fs::create_dir_all(&ui).unwrap();
+    std::fs::write(ui.join("shop-o.json"), "{}").unwrap();
+    let elsewhere = state.path().join("watch/targets.toml");
+    let run = |a: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(&w.work)
+            .arg("stand")
+            .args(a)
+            .args(["--repo", ".", "--now", "1795953600"])
+            .envs(ENV)
+            .env("XDG_STATE_HOME", state.path())
+            .env("CAKE_TARGETS", &elsewhere)
+            .output()
+            .unwrap()
+    };
+    let want = ui.join("shop-o.json.want");
+    let o = run(&[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!want.exists(), "a dry run asked for a fresh snapshot");
+    let o = run(&["--apply"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // the stand was applied: the wip now stands on the moved main
+    assert_eq!(git(&w.work, &["rev-list", "--count", "wip/bob..origin/main"]), "0");
+    assert!(want.exists(), "an applied stand left no ask beside the snapshot");
+    // only owners with a snapshot are asked for
+    assert_eq!(std::fs::read_dir(&ui).unwrap().count(), 2);
 }

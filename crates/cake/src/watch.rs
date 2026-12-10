@@ -191,7 +191,19 @@ pub fn watch_once(
             },
         };
         if let Some(s) = &stood {
-            if s.needs_attention() {
+            if let Some(why) = &s.transient {
+                // nothing is known about the wip: no attention item, the next pass tries again
+                let cause = if why == crate::standing::TRANSIENT_LOCK {
+                    "another standing run holds the clone"
+                } else {
+                    "the fetch from origin failed"
+                };
+                o.detail = format!(
+                    "the stand was skipped this pass ({cause}) and is tried again next pass: {}; {}",
+                    s.line(),
+                    o.detail
+                );
+            } else if s.needs_attention() {
                 o.detail = format!("the stand did not finish: {}; {}", s.line(), o.detail);
             } else if s.state != crate::standing::NOT_BEHIND {
                 o.detail = format!("{}; {}", s.line(), o.detail);
@@ -223,7 +235,30 @@ fn stand(cake: &str, w: &Wip, state: &Path) -> crate::standing::Outcome {
             audit: Some(&audit),
         },
     );
-    if let Err(e) = crate::standing::record(w, &o) {
+    // a skipped stand (the lock held, origin not reached) keeps the last real record, so a stand
+    // that failed or conflicted before stays the one the page reads; only its skip count moves.
+    // After SKIPS_BEFORE_ATTENTION passes in a row the skip is a failure of its own
+    let prev = crate::standing::read_record(w);
+    let mut keep = None;
+    if o.transient.is_some() {
+        o.skips = prev.as_ref().and_then(|p| p["skips"].as_u64()).unwrap_or(0) + 1;
+        if o.skips >= crate::standing::SKIPS_BEFORE_ATTENTION {
+            o.transient = None;
+            o.reason = format!(
+                "{}; the stand was skipped {} passes in a row, so this is not a blip",
+                o.reason, o.skips
+            );
+        } else if let Some(mut p) = prev {
+            p["skips"] = o.skips.into();
+            p["last_skip"] = o.reason.clone().into();
+            keep = Some(p);
+        }
+    }
+    let written = match &keep {
+        Some(p) => crate::standing::write_record(w, p),
+        None => crate::standing::record(w, &o),
+    };
+    if let Err(e) = written {
         o.reason = format!("{} (the stand record was not written: {e:#})", o.reason);
     }
     o
