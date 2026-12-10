@@ -12,18 +12,23 @@
 //! on TCP when it sends `X-Cake-Caller-Kind: key-run`. That header is never believed on the
 //! socket, where the kernel names the caller, and it is stripped too. Everything else is
 //! background.
+//!
+//! Before any of that, [`admit`] says whether a request may come in at all: on TCP only with the
+//! hub's key and a Host of this machine, and from no browser on either listener. So a TCP
+//! caller's `X-Cake-Caller-Kind` is read only from one that sent the hub's key.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use http::Request;
-use http::header::USER_AGENT;
+use http::header::{HOST, ORIGIN, USER_AGENT};
+use http::{HeaderMap, Request, StatusCode};
 use serde::Serialize;
 use tower_layer::Layer;
 use tower_service::Service;
 
+use super::forward::is_local;
 use super::lease;
 use crate::reserve::Caller as Kind;
 
@@ -33,6 +38,50 @@ pub const CALLER_HEADER: &str = "x-cake-caller";
 /// The header a TCP caller says it is a key run with (`key-run`). Believed on TCP only; stripped
 /// on both listeners.
 pub const KIND_HEADER: &str = "x-cake-caller-kind";
+
+/// The header a TCP caller sends the hub's key in: the contents of the key file the hub writes
+/// at start. Taken off every request on either listener; never forwarded.
+pub const KEY_HEADER: &str = "x-cake-hub-key";
+
+/// Whether `a` and `b` are the same bytes, in a time that does not depend on where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Whether a request may come in at all, before any layer reads it; else the status and a plain
+/// sentence why. On either listener a request a browser sent (it carries `Origin` or
+/// `Sec-Fetch-Site`) is refused. On TCP the Host must name this machine ([`is_local`]; any other
+/// name is a DNS rebinding) and `sent` must be the hub's `key`. The socket needs no key: only
+/// this user can open it.
+pub fn admit(
+    peer: &Peer,
+    headers: &HeaderMap,
+    sent: Option<&[u8]>,
+    key: Option<&[u8]>,
+) -> Result<(), (StatusCode, String)> {
+    if headers.contains_key(ORIGIN) || headers.contains_key("sec-fetch-site") {
+        let why = "cake hub: a request from a browser (it sends Origin or Sec-Fetch-Site) is refused\n";
+        return Err((StatusCode::FORBIDDEN, why.into()));
+    }
+    if let Peer::Socket { .. } = peer {
+        return Ok(());
+    }
+    let host = headers.get(HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !is_local(host) {
+        let why = format!(
+            "cake hub: Host {host:?} is not this machine; on TCP the hub answers to localhost, 127.0.0.1, [::1] and github.localhost\n"
+        );
+        return Err((StatusCode::MISDIRECTED_REQUEST, why));
+    }
+    match (sent, key) {
+        (Some(s), Some(k)) if same(s, k) => Ok(()),
+        (None, _) => {
+            let why = "cake hub: no X-Cake-Hub-Key; on TCP send the key from the hub's key file\n";
+            Err((StatusCode::FORBIDDEN, why.into()))
+        }
+        _ => Err((StatusCode::FORBIDDEN, "cake hub: that X-Cake-Hub-Key is not this hub's\n".into())),
+    }
+}
 
 /// The longest caller name kept from the header.
 const NAME_MAX: usize = 80;
@@ -259,6 +308,52 @@ mod tests {
         assert_eq!(c.label, "127.0.0.1");
         let c = name(Some(&Peer::Tcp(addr)), Some("x".repeat(200).as_str()), None, gh);
         assert_eq!(c.label.len(), NAME_MAX);
+    }
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(*k, v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn tcp_needs_the_key_and_a_host_of_this_machine_and_no_browser_gets_in() {
+        let tcp = Peer::Tcp("127.0.0.1:5555".parse().unwrap());
+        let sock = Peer::Socket { pid: Some(1) };
+        let key = Some(&b"k3y"[..]);
+        let local = headers(&[("host", "127.0.0.1:8787")]);
+        assert_eq!(admit(&tcp, &local, key, key), Ok(()));
+        for host in ["localhost:8787", "[::1]:8787", "GitHub.localhost", "github.localhost:443"] {
+            assert_eq!(admit(&tcp, &headers(&[("host", host)]), key, key), Ok(()), "{host}");
+        }
+        let status = |r: Result<(), (StatusCode, String)>| r.unwrap_err().0;
+        assert_eq!(status(admit(&tcp, &local, None, key)), StatusCode::FORBIDDEN, "no key");
+        assert_eq!(status(admit(&tcp, &local, Some(&b"k3x"[..]), key)), StatusCode::FORBIDDEN, "another key");
+        assert_eq!(status(admit(&tcp, &local, Some(&b"k3y!"[..]), key)), StatusCode::FORBIDDEN, "longer");
+        assert_eq!(status(admit(&tcp, &local, key, None)), StatusCode::FORBIDDEN, "no key kept");
+        for host in ["evil.example:8787", "api.github.com", "127.0.0.1.evil.example", "localhost.evil"] {
+            let (s, why) = admit(&tcp, &headers(&[("host", host)]), key, key).unwrap_err();
+            assert_eq!(s, StatusCode::MISDIRECTED_REQUEST, "{host}");
+            assert!(why.contains(host), "the refusal names the host: {why}");
+        }
+        assert_eq!(status(admit(&tcp, &HeaderMap::new(), key, key)), StatusCode::MISDIRECTED_REQUEST);
+        for browser in [("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")] {
+            let h = headers(&[("host", "127.0.0.1:8787"), browser]);
+            assert_eq!(status(admit(&tcp, &h, key, key)), StatusCode::FORBIDDEN, "{browser:?}");
+            assert_eq!(status(admit(&sock, &h, None, None)), StatusCode::FORBIDDEN, "{browser:?} on the socket");
+        }
+        // the socket: no key, and gh's own Host
+        assert_eq!(admit(&sock, &headers(&[("host", "api.github.com")]), None, None), Ok(()));
+    }
+
+    #[test]
+    fn same_compares_every_byte() {
+        assert!(same(b"abc", b"abc"));
+        assert!(!same(b"abc", b"abd"));
+        assert!(!same(b"abc", b"ab"));
+        assert!(same(b"", b""));
     }
 
     #[test]

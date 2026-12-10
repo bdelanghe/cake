@@ -48,9 +48,9 @@ use serde_json::{Value, json};
 use tower_layer::Layer;
 use tower_service::Service;
 
-use super::spend::{Book, Entry, Rate, SPEND_PATH, graphql_operation, rate};
+use super::spend::{BY_HUB, Book, Entry, Rate, SPEND_PATH, graphql_operation, rate};
 use super::who::Caller;
-use super::{Body, BoxFuture, full, now, plain};
+use super::{Body, BoxFuture, ByHub, full, now, plain, refuse};
 use crate::reserve::{Caller as Kind, Pool, Verdict, reserve_of, verdict};
 
 /// GitHub's own reading of every pool; free, and read only when a caller asks.
@@ -181,7 +181,7 @@ async fn peek_body(req: Request<Body>) -> Result<(Request<Body>, Option<Bytes>),
         Ok(c) => c.to_bytes(),
         Err(e) => {
             let why = format!("cake hub: the request body could not be read: {e}\n");
-            return Err(plain(StatusCode::BAD_REQUEST, why));
+            return Err(refuse(StatusCode::BAD_REQUEST, why));
         }
     };
     Ok((Request::from_parts(parts, full(bytes.clone())), Some(bytes)))
@@ -381,22 +381,38 @@ fn refusal(as_json: bool, message: &str, mut details: Value, retry_after: u64) -
     };
     *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
     r.headers_mut().insert(RETRY_AFTER, HeaderValue::from(retry_after.max(1)));
+    r.extensions_mut().insert(ByHub);
     r
 }
 
-/// The spend line of a refused request.
-fn refused(caller: Caller, method: &Method, path: String, op: Option<String>, rate: Rate, why: &str) -> Entry {
+/// The spend line of an answer the Budget made itself and Spend never saw: `status`, from the
+/// hub, and `refused` when it is a refusal of the Budget's.
+fn hub_line(
+    caller: Caller,
+    method: &Method,
+    path: String,
+    op: Option<String>,
+    rate: Rate,
+    status: StatusCode,
+    refused: Option<&str>,
+) -> Entry {
     Entry {
         ts: now(),
         caller,
         method: method.to_string(),
         path,
         op,
-        status: Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
+        status: status.as_u16(),
+        from: BY_HUB,
         rate,
         ms: 0,
-        refused: Some(why.to_string()),
+        refused: refused.map(str::to_string),
     }
+}
+
+/// The spend line of a refused request.
+fn refused(caller: Caller, method: &Method, path: String, op: Option<String>, rate: Rate, why: &str) -> Entry {
+    hub_line(caller, method, path, op, rate, StatusCode::TOO_MANY_REQUESTS, Some(why))
 }
 
 /// The Budget layer: see the module. Sits between Who (it reads Who's [`Caller`]) and Spend.
@@ -483,17 +499,23 @@ where
             }
             let (req, body): (Request<Body>, Option<Bytes>) = match peek_body(req).await {
                 Ok(peeked) => peeked,
-                Err(bad) => return Ok(bad),
+                Err(bad) => {
+                    // the hub's 400, logged like any other answer: Spend never sees this request
+                    book.record(hub_line(caller, &method, path, None, Rate::default(), bad.status(), None));
+                    return Ok(bad);
+                }
             };
             let op = match resource_of(&method, &path) {
                 Some("graphql") => body.as_deref().and_then(graphql_operation),
                 _ => None,
             };
             // TRUST POINT: `caller.kind` is believed here. On the socket it comes from a lease;
-            // on TCP from `X-Cake-Caller-Kind: key-run` (who.rs, `kind`), which any client that
-            // reaches the loopback port can send, other local users included. It must only be
-            // believed from an authenticated caller: #270 adds TCP auth to hub/proxy, and that
-            // auth has to cover this header too. Until then a TCP key run is a claim, not a fact.
+            // on TCP from `X-Cake-Caller-Kind: key-run` (who.rs, `kind`). That header is covered
+            // by the hub's TCP key: `admit` runs in `Conn` (mod.rs) before the stack, and a TCP
+            // request without the key from the 0600 key file never reaches Who or this layer. So
+            // a TCP key run is a caller that could read this user's key file, not any client
+            // that reaches the loopback port; it is still not a lock against this user's own
+            // processes.
             if caller.kind == Kind::Background {
                 if let Some(p) = resource_of(&method, &path).and_then(|r| limits.held(r, now())) {
                     let message = reserve_message(&p);
@@ -556,7 +578,7 @@ where
                     Ok(c) => c.to_bytes(),
                     Err(e) => {
                         let why = format!("cake hub: GitHub's rate limit answer could not be read: {e}\n");
-                        return Ok(plain(StatusCode::BAD_GATEWAY, why));
+                        return Ok(refuse(StatusCode::BAD_GATEWAY, why));
                     }
                 };
                 if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {

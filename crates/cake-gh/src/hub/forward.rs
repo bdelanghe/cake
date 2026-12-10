@@ -2,30 +2,56 @@
 //! back.
 //!
 //! The caller's `Authorization` is dropped and the hub's token set in its place, so a caller
-//! needs no token of its own. `Host` is set from the upstream, and hop-by-hop headers (gh sends
-//! `Connection: close`) are dropped both ways; everything else (`User-Agent`,
-//! `X-Github-Api-Version`, `Accept`, the body) goes on as it came. Bodies stream both ways; only
-//! Spend ever reads one, and only a small GraphQL request. The token is never logged and is
-//! marked sensitive on the header it rides in.
+//! needs no token of its own. Where a request goes is read from its `Host`, from an allowlist
+//! ([`Forward::target`]): api.github.com, and this machine's own names, to the API;
+//! uploads.github.com to GitHub's uploads host; any other Host is refused, never sent. The Host
+//! that goes on is the upstream's, and hop-by-hop headers (gh sends `Connection: close`) are
+//! dropped both ways; everything else (`User-Agent`, `X-Github-Api-Version`, `Accept`, the body)
+//! goes on as it came. Bodies stream both ways; only Spend ever reads one, and only a small
+//! GraphQL request. The token is never logged and is marked sensitive on the header it rides in.
+//! An upstream that sends no answer within the timeout is a 504.
 
 use std::convert::Infallible;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use http::header::{
     AUTHORIZATION, CONNECTION, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
     TRANSFER_ENCODING, UPGRADE,
 };
-use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use tower_service::Service;
 
 use super::who::{CALLER_HEADER, KIND_HEADER};
-use super::{Body, BoxError, BoxFuture, plain};
+use super::{Body, BoxError, BoxFuture, GITHUB, UPSTREAM_TIMEOUT, refuse};
+
+/// GitHub's uploads host (`gh release upload` sends there), where uploads.github.com goes when
+/// the upstream is [`GITHUB`].
+pub const UPLOADS: &str = "https://uploads.github.com";
+
+/// A Host header's name, lowercased, without its port (`[::1]:8787` is `[::1]`).
+fn host_name(host: &str) -> String {
+    let h = host.trim().to_ascii_lowercase();
+    match h.strip_prefix('[') {
+        Some(rest) => format!("[{}]", rest.split(']').next().unwrap_or("")),
+        None => h.split(':').next().unwrap_or("").to_string(),
+    }
+}
+
+/// Whether a Host names this machine as the hub answers it: `localhost`, `127.0.0.1`, `[::1]`
+/// or `github.localhost` (the name Caddy serves it under), with any port.
+pub fn is_local(host: &str) -> bool {
+    matches!(
+        host_name(host).as_str(),
+        "localhost" | "127.0.0.1" | "[::1]" | "github.localhost"
+    )
+}
 
 /// Drop the hop-by-hop headers: the fixed list, and any the `Connection` header names.
 pub fn strip_hop_by_hop(h: &mut HeaderMap) {
@@ -48,14 +74,20 @@ pub fn strip_hop_by_hop(h: &mut HeaderMap) {
 }
 
 /// The innermost service: one upstream (`https://api.github.com`, or a plain-http fake in
-/// tests), one token. Never fails: an upstream that cannot be reached is a 502 with a plain
-/// body.
+/// tests) and its uploads host, one token. Never fails: what it will not send is refused, an
+/// upstream that cannot be reached is a 502 and one that does not answer in time a 504, each
+/// with a plain body and marked the hub's own.
 #[derive(Clone)]
 pub struct Forward {
     client: Client<HttpsConnector<HttpConnector>, Body>,
     /// scheme, authority and any path prefix of the upstream, without a trailing `/`
     base: String,
+    /// where uploads.github.com goes: [`UPLOADS`] when the upstream is [`GITHUB`], else the
+    /// upstream itself (a test's fake)
+    uploads: String,
     token: Option<HeaderValue>,
+    /// how long the upstream may take to send an answer's head
+    timeout: Duration,
 }
 
 // by hand, so the token can never be printed
@@ -63,14 +95,17 @@ impl std::fmt::Debug for Forward {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Forward")
             .field("base", &self.base)
+            .field("uploads", &self.uploads)
             .field("token", &self.token.as_ref().map(|_| "(set)"))
+            .field("timeout", &self.timeout)
             .finish()
     }
 }
 
 impl Forward {
     /// Forward to `upstream` (`http` or `https`, with an optional path prefix) with `token`
-    /// set as the `Authorization` of every request. Needs a tokio runtime to send.
+    /// set as the `Authorization` of every request, waiting [`UPSTREAM_TIMEOUT`] for each
+    /// answer. Needs a tokio runtime to send.
     pub fn new(upstream: &str, token: Option<&str>) -> Result<Forward> {
         let uri: Uri = upstream
             .parse()
@@ -87,7 +122,9 @@ impl Forward {
             .https_or_http()
             .enable_http1()
             .build();
-        let client = Client::builder(TokioExecutor::new()).build(https);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .build(https);
         let token = match token {
             Some(t) => {
                 let mut v = HeaderValue::from_str(&format!("token {}", t.trim()))
@@ -97,12 +134,59 @@ impl Forward {
             }
             None => None,
         };
-        Ok(Forward { client, base, token })
+        let uploads = if base == GITHUB { UPLOADS.to_string() } else { base.clone() };
+        Ok(Forward {
+            client,
+            base,
+            uploads,
+            token,
+            timeout: UPSTREAM_TIMEOUT,
+        })
+    }
+
+    /// The same, waiting `timeout` for each answer's head before answering 504.
+    pub fn with_timeout(mut self, timeout: Duration) -> Forward {
+        self.timeout = timeout;
+        self
     }
 
     /// Where requests go: scheme, host and any path prefix.
     pub fn base(&self) -> &str {
         &self.base
+    }
+
+    /// The URL one request goes to, by its `host` from the allowlist: api.github.com and this
+    /// machine's own names ([`super::is_local`]) to the upstream, uploads.github.com to the
+    /// uploads host; then its path and query. Else the hub's refusal, and nothing is sent:
+    /// CONNECT (405); a target that is not a path, `*` and `http://host/…` included (400); no
+    /// Host (400); a Host off the list, github.com and the hosts GitHub redirects to among them
+    /// (421).
+    pub fn target(&self, method: &Method, uri: &Uri, host: Option<&str>) -> Result<String, (StatusCode, String)> {
+        if method == Method::CONNECT {
+            return Err((StatusCode::METHOD_NOT_ALLOWED, "cake hub: CONNECT is not proxied\n".into()));
+        }
+        let path = uri
+            .path_and_query()
+            .map(|p| p.as_str())
+            .filter(|p| p.starts_with('/') && uri.scheme().is_none() && uri.authority().is_none());
+        let Some(path) = path else {
+            let why = format!("cake hub: only a path is forwarded (as in GET /user), not {:?}\n", uri.to_string());
+            return Err((StatusCode::BAD_REQUEST, why));
+        };
+        let base = match host.map(host_name).as_deref() {
+            None | Some("") => return Err((StatusCode::BAD_REQUEST, "cake hub: the request has no Host\n".into())),
+            Some("api.github.com") => &self.base,
+            Some("uploads.github.com") => &self.uploads,
+            Some(_) if host.is_some_and(is_local) => &self.base,
+            Some(_) => {
+                let why = format!(
+                    "cake hub: Host {:?} is not one the hub forwards to; it sends api.github.com and uploads.github.com only\n",
+                    host.unwrap_or("")
+                );
+                return Err((StatusCode::MISDIRECTED_REQUEST, why));
+            }
+        };
+        Ok(format!("{base}{path}"))
     }
 }
 
@@ -128,16 +212,16 @@ impl Service<Request<Body>> for Forward {
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let (mut parts, body) = req.into_parts();
-        let target = format!(
-            "{}{}",
-            self.base,
-            parts.uri.path_and_query().map_or("/", |p| p.as_str())
-        );
+        let host = parts.headers.get(HOST).and_then(|v| v.to_str().ok());
+        let target = match self.target(&parts.method, &parts.uri, host) {
+            Ok(t) => t,
+            Err((status, why)) => return Box::pin(async move { Ok::<_, Infallible>(refuse(status, why)) }),
+        };
         parts.uri = match target.parse() {
             Ok(u) => u,
             Err(_) => {
                 let why = format!("cake hub: cannot forward to {target:?}\n");
-                return Box::pin(async move { Ok::<_, Infallible>(plain(StatusCode::BAD_REQUEST, why)) });
+                return Box::pin(async move { Ok::<_, Infallible>(refuse(StatusCode::BAD_REQUEST, why)) });
             }
         };
         parts.version = Version::HTTP_11;
@@ -151,17 +235,22 @@ impl Service<Request<Body>> for Forward {
             parts.headers.insert(AUTHORIZATION, t.clone());
         }
         let sent = self.client.request(Request::from_parts(parts, body));
+        let wait = self.timeout;
         Box::pin(async move {
-            Ok::<_, Infallible>(match sent.await {
-                Ok(res) => {
+            Ok::<_, Infallible>(match tokio::time::timeout(wait, sent).await {
+                Ok(Ok(res)) => {
                     let (mut parts, body) = res.into_parts();
                     strip_hop_by_hop(&mut parts.headers);
                     let body = body.map_err(|e| Box::new(e) as BoxError).boxed_unsync();
                     Response::from_parts(parts, body)
                 }
-                Err(e) => plain(
+                Ok(Err(e)) => refuse(
                     StatusCode::BAD_GATEWAY,
                     format!("cake hub: the upstream could not be reached: {}\n", chain(&e)),
+                ),
+                Err(_) => refuse(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("cake hub: the upstream sent no answer within {wait:?}\n"),
                 ),
             })
         })
@@ -194,6 +283,41 @@ mod tests {
         let f = Forward::new("https://ghe.example/api/v3/", Some("t")).unwrap();
         assert_eq!(f.base(), "https://ghe.example/api/v3");
         assert_eq!(Forward::new("https://api.github.com", None).unwrap().base(), "https://api.github.com");
+    }
+
+    #[tokio::test]
+    async fn the_host_picks_the_upstream_from_the_allowlist() {
+        let gh = Forward::new(GITHUB, None).unwrap();
+        let get = |f: &Forward, target: &str, host: Option<&str>| f.target(&Method::GET, &target.parse().unwrap(), host);
+        let q = "/repos/o/r/releases/1/assets?name=x.tar.gz";
+        assert_eq!(get(&gh, q, Some("uploads.github.com")).unwrap(), format!("https://uploads.github.com{q}"));
+        assert_eq!(get(&gh, q, Some("api.github.com")).unwrap(), format!("https://api.github.com{q}"));
+        assert_eq!(get(&gh, "/user", Some("API.GitHub.com:443")).unwrap(), "https://api.github.com/user");
+        assert_eq!(get(&gh, "/user", Some("github.localhost:8443")).unwrap(), "https://api.github.com/user");
+        assert_eq!(get(&gh, "/user", Some("127.0.0.1:8787")).unwrap(), "https://api.github.com/user");
+        for host in ["github.com", "codeload.github.com", "objects.githubusercontent.com", "api.github.com.evil.example"] {
+            let (status, why) = get(&gh, "/x", Some(host)).unwrap_err();
+            assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{host}");
+            assert!(why.contains(host), "the refusal names the host: {why}");
+        }
+        assert_eq!(get(&gh, "/user", None).unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        // a test's fake upstream takes both hosts, and the allowlist still holds
+        let fake = Forward::new("http://127.0.0.1:9", None).unwrap();
+        assert_eq!(get(&fake, q, Some("uploads.github.com")).unwrap(), format!("http://127.0.0.1:9{q}"));
+        assert_eq!(get(&fake, "/x", Some("evil.example")).unwrap_err().0, StatusCode::MISDIRECTED_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn connect_a_star_and_an_absolute_target_are_refused() {
+        let gh = Forward::new(GITHUB, None).unwrap();
+        let api = Some("api.github.com");
+        let connect = gh.target(&Method::CONNECT, &"api.github.com:443".parse().unwrap(), api);
+        assert_eq!(connect.unwrap_err().0, StatusCode::METHOD_NOT_ALLOWED);
+        let star = gh.target(&Method::OPTIONS, &"*".parse().unwrap(), api);
+        assert_eq!(star.unwrap_err().0, StatusCode::BAD_REQUEST);
+        let absolute = gh.target(&Method::GET, &"http://evil.example/user".parse().unwrap(), api);
+        assert_eq!(absolute.unwrap_err().0, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
