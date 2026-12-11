@@ -279,6 +279,14 @@ test("tap targets and text never shrink past what people need", () => {
   const byName = Object.fromEntries(tokenControls(loadTokens()).map((c) => [c.name, c]));
   expect(byName.tap.range!.min).toBe(byName.tap.value);
   for (const n of ["text-s", "text-m", "text-l", "text-xl"]) expect(byName[n].range!.min).toBeGreaterThanOrEqual(0.75);
+  // a share of the screen never goes past the whole screen, and its slider can be walked with the arrow keys
+  const shares = Object.values(byName).filter((c) => c.unit === "svh" || c.unit === "vw");
+  expect(shares.length).toBeGreaterThan(0);
+  for (const c of shares) {
+    expect(c.range!.max).toBeLessThanOrEqual(100);
+    expect(c.range!.step).toBe(1);
+    expect((c.range!.max - c.range!.min) / c.range!.step).toBeLessThanOrEqual(100);
+  }
 });
 
 test("the mark, the wordmarks and the sticker art on disk are exactly what their templates and tokens.json render", () => {
