@@ -595,6 +595,24 @@ fn gh_graphql(url: &str, body: &serde_json::Value) -> Result<serde_json::Value> 
     Ok(v["data"].clone())
 }
 
+/// One GraphQL read of `cake shop`'s repos through `url` (as [`gh_graphql`]): a reply whose only
+/// errors are repos not found still gives its `data` ([`cake_gh::shop::heads_data`]).
+fn gh_graphql_heads(url: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+    let (st, v) = cake_gh::client::send(
+        url,
+        &cake_gh::Request {
+            method: "POST".into(),
+            path: "/graphql".into(),
+            body: body.clone(),
+            slice: None,
+        },
+    )?;
+    if st >= 300 {
+        bail!("POST /graphql -> {st}: {v}");
+    }
+    cake_gh::shop::heads_data(&v)
+}
+
 /// What is open on GitHub: recorded replies (`--open`: GET .../pulls?state=open, `--stacks`: GET
 /// .../stacks) or, without them, read through `--github` (gh, or a fakehub) for the branches
 /// `heads`. `None` when neither is given.
@@ -1436,7 +1454,14 @@ fn main() -> Result<()> {
             // `no_wip`: the repos without the branch where the user has open PRs (work that is not a wip)
             // the repo listing is read once, for the rows and for `loose` below
             let listed = cake_gh::shop::repos(get, &owner, &user)?;
-            let (rows, no_wip) = cake_gh::shop::shop_of(get, &owner, &branch, &user, &listed)?;
+            // one GraphQL read per 50 repos for the rest, never one REST call per repo
+            let (rows, no_wip) = cake_gh::shop::shop_of(
+                &mut |q: &serde_json::Value| gh_graphql_heads(&url, q),
+                &owner,
+                &branch,
+                &user,
+                &listed,
+            )?;
             let policy = cake_gh::bakehouse::Policy {
                 no_forks: args.iter().any(|a| a == "--no-forks"),
                 no_mirrors: args.iter().any(|a| a == "--no-mirrors"),
