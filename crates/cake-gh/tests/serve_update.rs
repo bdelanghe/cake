@@ -32,22 +32,28 @@ fn cut_of(prs: &[Pr], extra: &str) -> Cut {
 fn the_open_toolpath_stack_served_onto_itself_changes_no_pr_and_makes_the_native_stack() {
     let prs = toolpath_open_stack();
     let u = plan_update(&cut_of(&prs, ""), "empathic/toolpath", &prs, &[]).unwrap();
-    // every branch, base, title and body already matches: no PR is created or patched
-    assert!(
-        u.requests.iter().all(|r| r.path.ends_with("/stacks")),
-        "{:#?}",
-        u.requests
-    );
+    // every branch, base, title and body already matches: no PR is created or patched. These were
+    // cut before every PR carried the cake label, so each gets it, keeping the labels it has
+    let (labels, rest): (Vec<_>, Vec<_>) =
+        u.requests.iter().partition(|r| r.path.ends_with("/labels"));
+    assert_eq!(labels.len(), 12, "{:#?}", u.requests);
+    for (r, p) in labels.iter().zip(&prs) {
+        assert_eq!(r.method, "PUT");
+        assert_eq!(r.path, format!("/repos/empathic/toolpath/issues/{}/labels", p.number));
+        assert_eq!(r.body["labels"], json!(cake_gh::with_cake(&p.labels)));
+    }
+    assert!(rest.iter().all(|r| r.path.ends_with("/stacks")), "{rest:#?}");
     // #359..#370 is base-chained but not a native stack (golden stacks-pull_request-359.json)
-    assert_eq!(u.requests.len(), 1);
+    assert_eq!(rest.len(), 1);
     assert_eq!(
-        u.requests[0].body["pull_requests"],
+        rest[0].body["pull_requests"],
         json!((359..=370).collect::<Vec<u64>>())
     );
     let fields: Vec<&str> = u.differences.iter().map(|d| d.field.as_str()).collect();
     assert_eq!(fields.iter().filter(|f| **f == "draft").count(), 0);
     assert_eq!(fields.iter().filter(|f| **f == "stack").count(), 1);
-    assert_eq!(fields.len(), 1, "{:#?}", u.differences);
+    assert_eq!(fields.iter().filter(|f| **f == "labels").count(), 12);
+    assert_eq!(fields.len(), 13, "{:#?}", u.differences);
     for r in &u.requests {
         conforms(&spec(), r).unwrap();
     }
@@ -167,7 +173,10 @@ fn on_fakehub_a_served_cake_is_unchanged_and_a_grown_one_extends_its_stack() {
 
     let grown = plan_update(&chain(&["a", "b", "c"]), "o/r", &open, &stacks).unwrap();
     let paths: Vec<&str> = grown.requests.iter().map(|r| r.path.as_str()).collect();
-    assert_eq!(paths, ["/repos/o/r/pulls", "/repos/o/r/stacks/3/add"]);
+    assert_eq!(
+        paths,
+        ["/repos/o/r/pulls", "/repos/o/r/issues/{pr:c}/labels", "/repos/o/r/stacks/3/add"]
+    );
     f.run(&grown.requests).unwrap();
     assert_eq!(f.stacks()[0].pull_requests, [1, 2, 4]);
     let (open, stacks) = state(&mut f);
@@ -300,7 +309,8 @@ fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_matc
     for r in mine.iter().filter(|r| r.path != "/graphql") {
         conforms(&spec(), r).unwrap_or_else(|e| panic!("{} {}: {e}", r.method, r.path));
     }
-    // absent fields are not managed: no request, no difference
+    // absent fields are not managed: no request, no difference, but for the cake label, which
+    // every PR cake serves carries (added to the labels GitHub has)
     let quiet = plan_update(
         &cut_first(&prs, "draft = false"),
         "empathic/toolpath",
@@ -308,12 +318,14 @@ fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_matc
         &[],
     )
     .unwrap();
-    assert!(
-        quiet
-            .requests
-            .iter()
-            .all(|r| !r.path.contains("/359/") && r.path != "/graphql")
-    );
+    let on_359: Vec<_> = quiet
+        .requests
+        .iter()
+        .filter(|r| r.path.contains("/359/") || r.path == "/graphql")
+        .collect();
+    assert_eq!(on_359.len(), 1, "{on_359:#?}");
+    assert_eq!(on_359[0].path, "/repos/empathic/toolpath/issues/359/labels");
+    assert_eq!(on_359[0].body["labels"], json!(cake_gh::with_cake(&prs[0].labels)));
 }
 
 #[test]

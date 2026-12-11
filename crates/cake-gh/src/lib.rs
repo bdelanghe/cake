@@ -19,6 +19,7 @@ pub mod client;
 pub mod fakehub;
 pub mod land;
 pub mod phase;
+pub mod proof;
 pub mod read;
 pub mod shop;
 // written by cake-gh-gen (prettyplease); rustfmt would make it differ from what the generator writes
@@ -355,27 +356,30 @@ fn state_requests(
             }
         }
     }
-    if let Some(want) = &w.labels {
-        let (want, got) = (sorted(want), sorted(&p.labels));
-        if want != got {
-            differ("labels", json!(got), json!(want));
-            // set replaces them all; none left is a delete (set takes at least one)
-            reqs.push(if want.is_empty() {
-                req(
-                    "DELETE",
-                    format!("/repos/{repo}/issues/{n}/labels"),
-                    Value::Null,
-                )
-            } else {
-                req(
-                    "PUT",
-                    format!("/repos/{repo}/issues/{n}/labels"),
-                    json!({ "labels": want }),
-                )
-            });
-        }
+    // every PR cake serves carries the `cake` label, so what cake cut can be found and checked (Bobby,
+    // 2026-12-10): a plan that names labels gets them plus `cake`; one that names none keeps GitHub's
+    // and adds `cake`. Set replaces them all, and the list is never empty, so set is always the request.
+    let want = with_cake(w.labels.as_ref().unwrap_or(&p.labels));
+    let got = sorted(&p.labels);
+    if want != got {
+        differ("labels", json!(got), json!(want));
+        reqs.push(req(
+            "PUT",
+            format!("/repos/{repo}/issues/{n}/labels"),
+            json!({ "labels": want }),
+        ));
     }
     reqs
+}
+
+/// The label on every PR cake serves.
+pub const CAKE_LABEL: &str = "cake";
+
+/// `labels`, sorted, with [`CAKE_LABEL`] among them.
+pub fn with_cake(labels: &[String]) -> Vec<String> {
+    let mut l = labels.to_vec();
+    l.push(CAKE_LABEL.into());
+    sorted(&l)
 }
 
 /// One way GitHub differs from what the cake serves.

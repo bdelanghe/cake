@@ -51,6 +51,7 @@ fn every_request_serve_pr_makes_is_in_the_published_description() {
     let made = [("pr/1".into(), 1), ("pr/2".into(), 2), ("pr/3".into(), 3)];
     for r in &mut reqs {
         substitute(&mut r.body, &made).unwrap();
+        r.path = cake_gh::substitute_path(&r.path, &made).unwrap();
     }
     assert!(reqs.iter().any(|r| r.path.ends_with("/stacks")));
     for r in &reqs {
