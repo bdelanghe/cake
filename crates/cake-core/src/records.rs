@@ -195,7 +195,10 @@ fn q(s: &str) -> String {
 /// rest on top), and the `Base:` lines stay in the bodies only; otherwise a `Base:` naming `main`
 /// or an earlier record becomes the slice's base. `never`: what no slice may serve (`[fridge]
 /// never`); a record's selector that reaches it is narrowed to the rest (exact paths, or hunk ids
-/// where a file is partly never served).
+/// where a file is partly never served). `repo`: the repository (`owner/name`), written as `[meta]
+/// repo`; on an Empathic one an exact path of the Nix class is narrowed out as `never` is, and a
+/// glob that reaches it is kept (the fridge takes the Nix it reaches), without the class being
+/// listed ([`crate::cut::Cut::never`] adds it).
 pub fn plan(
     records: &[Record],
     hold: &[String],
@@ -203,6 +206,7 @@ pub fn plan(
     base: &str,
     linear: bool,
     never: &[String],
+    repo: Option<&str>,
 ) -> (String, Report) {
     let mut paths: Vec<&str> = units.iter().map(|u| u.path.as_str()).collect();
     paths.dedup();
@@ -284,10 +288,20 @@ pub fn plan(
     }
     let n = owners.len() - 1;
     owners[n].take.extend(rep.leftovers.iter().cloned());
-    let is_never = |u: &Unit| never.iter().any(|x| claims(x, u));
+    let nix: &[&str] = if repo.is_some_and(crate::cut::is_empathic) {
+        crate::cut::EMPATHIC_NIX
+    } else {
+        &[]
+    };
+    let own_never = |u: &Unit| never.iter().any(|x| claims(x, u));
+    let nix_never = |u: &Unit| nix.iter().any(|x| claims(x, u));
     for o in owners[..n].iter_mut() {
         let mut take: Vec<String> = vec![];
         for t in &o.take {
+            // a glob (`src/**`) that reaches the Nix class is kept: the fridge takes what it
+            // reaches there quietly (`resolve`), so a file added under it later is still claimed
+            let by_glob = t.contains('*');
+            let is_never = |u: &Unit| own_never(u) || (!by_glob && nix_never(u));
             let hits: Vec<&Unit> = units.iter().filter(|u| claims(t, u)).collect();
             if !hits.iter().any(|u| is_never(u)) {
                 take.push(t.clone());
@@ -320,6 +334,9 @@ pub fn plan(
          [meta]\nbase = {}\ntrunk = \"main\"\nhead_prefix = \"\"\n",
         q(base)
     );
+    if let Some(r) = repo {
+        out += &format!("repo = {}\n", q(r));
+    }
     if linear {
         out += "# linear: each slice stacks on the one before (pr/cut.sh order); the Base: lines are in the bodies\n";
     }

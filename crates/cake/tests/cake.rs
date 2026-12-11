@@ -542,6 +542,104 @@ fn crumbs_propose_prints_draft_slices_and_leaves_the_plan_alone() {
     assert!(ok, "{v}");
 }
 
+/// `cake plan` in a clone of an Empathic repository (origin on github.com/empathic) names the
+/// repository in `[meta] repo` and leaves its Nix to the fridge; the draft is iced as written.
+#[test]
+fn plan_in_an_empathic_clone_keeps_nix_in_the_fridge() {
+    let d = repo();
+    let p = d.path();
+    git(p, &["remote", "add", "origin", "git@github.com:empathic/clax.git"]);
+    std::fs::write(p.join("flake.nix"), "{ }\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "nix"]);
+    let (ok, v) = cake_json(p, &["plan"]);
+    assert!(ok, "{v}");
+    let text = v["plan"].as_str().unwrap();
+    assert!(text.contains("repo = \"empathic/clax\""), "{text}");
+    assert!(!text.contains("flake.nix"), "{text}");
+    std::fs::write(p.join("plan.toml"), text).unwrap();
+    let (ok, v) = cake_json(p, &["ice"]);
+    assert!(ok, "{v}");
+}
+
+/// The Nix rule is read from the plan, so `serve pr` to an Empathic repository refuses a plan that
+/// does not say it is Empathic (no `[meta] repo`, or another one) before GitHub is read or sent
+/// anything, even when that plan ices and carries `flake.nix`. An Empathic plan is served, with
+/// the Nix left to the fridge.
+#[test]
+fn serve_pr_to_an_empathic_repository_refuses_a_plan_that_is_not_empathic() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("flake.nix"), "{ }\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "nix"]);
+    // a stand-in gh that logs every call: none may be made
+    let log = p.join("gh.log");
+    let gh = p.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncat > /dev/null\nprintf 'HTTP/2.0 404 Not Found\\n\\n{{\"message\":\"Not Found\"}}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let plan = |meta: &str| {
+        let text =
+            format!("{meta}[[slice]]\nid='pr/1'\ntitle='all'\ntake=['**']\n[fridge]\ntake=[]\n");
+        std::fs::write(p.join("plan.toml"), &text).unwrap();
+        text
+    };
+    let serve = |how: &[&str]| {
+        cake_bin()
+            .current_dir(p)
+            .env("CAKE_GH", &gh)
+            .args(["serve", "pr", "--repo", ".", "--wip", "wip", "--plan", "plan.toml"])
+            .args(["--github-repo", "empathic/clax", "--json"])
+            .args(how)
+            .output()
+            .unwrap()
+    };
+    for meta in ["", "[meta]\nrepo='bdelanghe/clax'\n"] {
+        plan(meta);
+        // the plan ices as it is: only the target makes it Empathic
+        let (ok, v) = cake_json(p, &["ice"]);
+        assert!(ok, "{meta:?}: {v}");
+        let hows: [&[&str]; 2] = [&["--github", "gh"], &["--dry-run"]];
+        for how in hows {
+            let o = serve(how);
+            assert!(!o.status.success(), "{meta:?} {how:?}");
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(
+                err.contains("Empathic") && err.contains("[meta] repo = \"empathic/clax\""),
+                "{meta:?} {how:?}: {err}"
+            );
+            assert!(
+                o.stdout.is_empty(),
+                "nothing printed: {}",
+                String::from_utf8_lossy(&o.stdout)
+            );
+        }
+    }
+    assert!(
+        !log.exists(),
+        "GitHub was called: {}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+    // the same plan, Empathic: the dry run is served, and flake.nix is the fridge's
+    let text = plan("[meta]\nrepo='empathic/clax'\n");
+    let o = serve(&["--dry-run"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["requests"][0]["path"], "/repos/empathic/clax/pulls", "{v}");
+    let us = units(p, "main", "wip").unwrap();
+    let owners = cake_core::plan::show(&us, &cut(&text)).unwrap();
+    let fridge = owners.iter().find(|o| o.owner == "fridge").expect("a fridge");
+    assert!(fridge.hunks.iter().any(|h| h.path == "flake.nix"), "{owners:?}");
+}
+
 #[test]
 fn plan_drafts_a_plan_that_is_iced_as_written() {
     use cake_core::{lock::ice, plan::draft};
@@ -1859,6 +1957,51 @@ fn new_from_pop_drafts_a_plan_for_the_pops_work_on_its_own_stand() {
             plan_path.to_str().unwrap(),
             "--json",
         ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// A pop of an Empathic repository (origin on github.com/empathic) drafts as `cake plan` does
+/// there: `[meta] repo` names it, no slice names its Nix, and the plan ices with the Nix in the
+/// fridge.
+#[test]
+fn new_from_pop_of_an_empathic_repository_keeps_nix_in_the_fridge() {
+    let pop = pop_repo();
+    let p = pop.path();
+    git(p, &["remote", "add", "origin", "https://github.com/empathic/clax.git"]);
+    std::fs::create_dir_all(p.join("src/pkg")).unwrap();
+    std::fs::write(p.join("flake.nix"), "{ }\n").unwrap();
+    std::fs::write(p.join("src/pkg/default.nix"), "{ }\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "pop nix"]);
+    let out = tempfile::tempdir().unwrap();
+    let plan_path = out.path().join("plan.toml");
+    let o = cake_bin()
+        .args(["new", "--from-pop", p.to_str().unwrap(), "--wip", "work"])
+        .args(["--out", plan_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let plan = std::fs::read_to_string(&plan_path).unwrap();
+    assert!(plan.contains("repo = \"empathic/clax\""), "{plan}");
+    assert!(plan.contains("base = \"main\""), "{plan}");
+    assert!(!plan.contains(".nix"), "{plan}");
+    assert!(plan.contains("src/**"), "{plan}");
+    let c = cut(&plan);
+    let us = units(p, "main", "work").unwrap();
+    let owners = cake_core::plan::show(&us, &c).unwrap();
+    let mut fridge: Vec<&str> = owners
+        .iter()
+        .filter(|o| o.owner == "fridge")
+        .flat_map(|o| o.hunks.iter().map(|h| h.path.as_str()))
+        .collect();
+    fridge.sort();
+    assert_eq!(fridge, ["flake.nix", "src/pkg/default.nix"], "{plan}");
+    let o = cake_bin()
+        .current_dir(out.path())
+        .args(["ice", "--repo", p.to_str().unwrap(), "--wip", "work"])
+        .args(["--plan", plan_path.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));

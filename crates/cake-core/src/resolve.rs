@@ -47,12 +47,14 @@ pub enum Problem {
         words: usize,
         budget: usize,
     },
-    /// A slice claims what `[fridge] never` says no slice may serve.
+    /// A slice claims what no slice may serve ([`Cut::never`]): `never` is the selector, `why`
+    /// the reason when it is not the plan's own `[fridge] never`.
     NeverServed {
         slice: String,
         path: String,
         id: String,
         never: String,
+        why: Option<&'static str>,
     },
     /// A slice `selects` a named selector the cut carries no selection of: it was not resolved
     /// ([`crate::selector::attached`]) before the plan was.
@@ -115,9 +117,20 @@ impl std::fmt::Display for Problem {
                 path,
                 id,
                 never,
+                why: None,
             } => write!(
                 f,
                 "{slice}: carries {path}#{id}, which no slice may serve ([fridge] never: {never})"
+            ),
+            Problem::NeverServed {
+                slice,
+                path,
+                id,
+                never,
+                why: Some(why),
+            } => write!(
+                f,
+                "{slice}: carries {path}#{id}, which no slice may serve: {why} ({never})"
             ),
             Problem::UnresolvedSelector { slice, selector } => write!(
                 f,
@@ -217,6 +230,13 @@ pub fn claims(selector: &str, u: &Unit) -> bool {
     } else {
         ls.iter().any(|l| claim(selector, u, Some(l)).is_some())
     }
+}
+
+/// Whether `u` is a rename out of a path `selector` names (as an exact path or a glob): its own
+/// path is the new name, so [`claims`] does not see the old one, which serving `u` deletes.
+pub fn renamed_out_of(selector: &str, u: &Unit) -> bool {
+    let from = crate::tree::TextFile::of(u).old;
+    from != u.path && (selector == from || (selector.contains('*') && glob(selector, &from)))
 }
 
 /// Lines `js` of `u` (indices into `ls`, its [`lines`]) as selectors: removed lines first, and a
@@ -370,8 +390,14 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<Owned, Vec<Problem>> {
             }
         }
     }
+    let nevers = cut.never();
     let mut out = Owned::default();
     for (i, u) in units.iter().enumerate() {
+        // a rename out of a built-in never class is that class's too: serving it deletes the old
+        // path upstream
+        let renamed = nevers
+            .iter()
+            .find(|(n, why)| why.is_some() && renamed_out_of(n, u));
         let ls = lines(u);
         // the atoms: each changed line, or the unit itself when it is one
         let atoms: Vec<Option<&Line>> = if ls.is_empty() {
@@ -386,9 +412,21 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<Owned, Vec<Problem>> {
         let mut carried: Vec<&str> = vec![];
         for (j, &l) in atoms.iter().enumerate() {
             // never served: the fridge's, whoever else names it; a slice that does is a problem
-            if let Some(never) = cut.fridge.never.iter().find(|n| claim(n, u, l).is_some()) {
+            if let Some((never, why)) = nevers
+                .iter()
+                .find(|(n, _)| claim(n, u, l).is_some())
+                .or(renamed)
+            {
+                // a built-in class (`why`) reached only through a glob (`crates/**`) goes to the
+                // fridge quietly; naming it (a path, hunk, line or `selects`) is a problem. The
+                // plan's own `never` is its author's word: any claim of it is one
+                let weakest = if why.is_some() {
+                    Strength::Path
+                } else {
+                    Strength::Glob
+                };
                 for (owner, takes, sels) in owners.iter().filter(|(o, _, _)| *o != "fridge") {
-                    let claimed = takes.iter().any(|t| claim(t, u, l).is_some())
+                    let claimed = takes.iter().any(|t| claim(t, u, l) >= Some(weakest))
                         || selected(sels, u, l).is_some();
                     if !carried.contains(owner) && claimed {
                         carried.push(owner);
@@ -396,7 +434,8 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<Owned, Vec<Problem>> {
                             slice: owner.to_string(),
                             path: u.path.clone(),
                             id: u.id.clone(),
-                            never: never.clone(),
+                            never: never.to_string(),
+                            why: *why,
                         });
                     }
                 }

@@ -177,20 +177,21 @@ fn commit_problems(
     let mut why = vec![];
     let mut us = vec![];
     let mut owner_of = vec![];
+    let nevers = cut.never();
     for (slice, below, c) in spans {
         for u in tree::units(repo, below, c)? {
-            if let Some(n) = cut
-                .fridge
-                .never
-                .iter()
-                .find(|n| crate::resolve::claims(n, &u))
-            {
+            // a rename out of a built-in class is that class's too, as `resolve` reads it
+            if let Some((n, w)) = nevers.iter().find(|(n, w)| {
+                crate::resolve::claims(n, &u)
+                    || (w.is_some() && crate::resolve::renamed_out_of(n, &u))
+            }) {
                 why.push(
                     crate::resolve::Problem::NeverServed {
                         slice: slice.clone(),
                         path: u.path.clone(),
                         id: u.id.clone(),
-                        never: n.clone(),
+                        never: n.to_string(),
+                        why: *w,
                     }
                     .to_string(),
                 );
