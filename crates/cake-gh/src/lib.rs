@@ -17,6 +17,8 @@ pub mod bakehouse;
 pub mod client;
 #[cfg(feature = "fake")]
 pub mod fakehub;
+#[cfg(feature = "hub")]
+pub mod hub;
 pub mod land;
 pub mod phase;
 pub mod proof;
