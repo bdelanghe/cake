@@ -3165,7 +3165,7 @@ fn main() -> Result<()> {
             }
             if as_json {
                 show(
-                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies, "ready": ready, "stacks_apart": stacks_apart}),
+                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies, "held": unrendered, "ready": ready, "stacks_apart": stacks_apart}),
                 );
             } else {
                 // --bodies: each slice's derived title and body first

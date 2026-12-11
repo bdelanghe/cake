@@ -411,7 +411,7 @@ fn every_route_keeps_the_same_rules() {
 #[test]
 fn a_screen_past_the_end_of_a_rotary_is_not_found() {
     let s = start_full();
-    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/t/0?page=4", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q", "/how?page=7", "/how?page=0"] {
+    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/t/0?page=6", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q", "/how?page=7", "/how?page=0"] {
         assert_eq!(request(&s, "GET", p).0, 404, "{p}");
     }
 }
@@ -734,18 +734,18 @@ fn what_needs_him_keeps_the_sign_off_its_heading_and_its_arrow_at_the_foot() {
 #[test]
 fn a_cake_screen_lists_as_many_slices_as_the_budget_leaves_each_drawn_and_a_link() {
     let s = start_full();
-    // two bakers and how it works on the sign, three fixed links, two arrows: four slices a screen
+    // two bakers and how it works on the sign, three fixed links, two arrows: four links left,
+    // and a pull request card is two links (the slice and its review), so two cards a screen
     let b = get(&s, "/t/0");
-    assert_eq!(b.matches("<a class=\"slice\" ").count(), 4, "{b}");
-    assert!(b.contains("<a class=\"slice\" href=\"/t/0/s/one\"><svg class=\"slice-art\""), "{b}");
-    // a planned slice: only what it does to see, where it stands in the link's name
-    assert!(b.contains("<span class=\"slice-name\">Adds A</span><span class=\"vh\">: planned, pinned</span>"), "{b}");
+    assert_eq!(b.matches("<a class=\"slice pr ").count(), 2, "{b}");
+    assert!(b.contains("<a class=\"slice pr st-planned\" href=\"/t/0/s/one\"><svg class=\"sticker st-planned\""), "{b}");
+    // a planned slice: its state, then what it does, as the link's name
+    assert!(b.contains("<span class=\"badge state\">planned<span class=\"vh\">,</span></span><span class=\"badge\">pinned<span class=\"vh\">,</span></span></span><span class=\"slice-name\">Adds A</span>"), "{b}");
     // the whole cake is drawn scored for every slice, not only this screen's, and nothing is cut yet
     assert_eq!(b.matches("class=\"score\"").count(), 9, "{b}");
-    assert_eq!(b.matches("class=\"layer\"").count(), 4 * 6, "only the four drawn slices show layers: {b}");
     assert!(b.contains("<span class=\"vh\">More slices of r</span>"), "{b}");
-    let last = get(&s, "/t/0?page=3");
-    assert_eq!(last.matches("<a class=\"slice\" ").count(), 1, "{last}");
+    let last = get(&s, "/t/0?page=5");
+    assert_eq!(last.matches("<a class=\"slice pr ").count(), 1, "{last}");
     assert!(last.contains("href=\"/t/0/s/s9\""), "{last}");
     // a cake that is not a configured target has a screen here too, from the snapshot alone
     let c = get(&s, "/c/o/alpha");
@@ -940,8 +940,8 @@ fn the_cake_screen_has_its_parts_and_no_raw_dump() {
     assert!(get(&s, "/t/0/s/one").contains("<title>cake shop: one: feat: one</title>"));
     assert!(b.contains("<h1>The o/r cake</h1>"), "{b}");
     assert!(!b.contains("<pre"), "no raw dump on the cake screen: {b}");
-    assert!(b.contains("<a href=\"/t/0/fridge\"><span class=\"vh\">The r </span>fridge</a>"), "{b}");
-    assert!(b.contains("<a href=\"/t/0/pins\">Pinned<span class=\"vh\"> on r</span></a>"), "{b}");
+    assert!(b.contains("<a href=\"/t/0/fridge\">Held back (fridge)<span class=\"vh\"> on r</span>: hunks in no PR</a>"), "{b}");
+    assert!(b.contains("<a href=\"/t/0/pins\">Pinned PR bodies<span class=\"vh\"> on r</span></a>"), "{b}");
     // the wip's diff against the plan's trunk, in Changeling
     assert!(
         b.contains("<a href=\"https://changeling.example/gh/o/r/compare/main...wip/x\"><span class=\"vh\">o/r wip/x </span>diff in Changeling</a>"),
@@ -954,23 +954,174 @@ fn the_cake_screen_shows_the_slices_in_order_and_whether_it_is_iced() {
     let s = start();
     let b = get(&s, "/t/0");
     assert!(b.contains("Iced<span class=\"vh\">: every hunk has a home.</span>"), "{b}");
-    let one = b.find("<span class=\"slice-name\">Adds A</span><span class=\"vh\">: planned, pinned</span>").expect("slice one");
-    let two = b.find("<span class=\"slice-name\">feat: two</span><span class=\"vh\">: planned</span>").expect("slice two");
+    let one = b.find("<span class=\"slice-name\">Adds A</span>").expect("slice one");
+    let two = b.find("<span class=\"slice-name\">feat: two</span>").expect("slice two");
     assert!(one < two);
     assert!(b.contains("href=\"/t/0/s/one\""));
     assert!(b.contains("No GitHub snapshot, so drift is unknown."), "{b}");
 }
 
 #[test]
-fn a_slice_page_shows_its_hunks_and_its_derived_pr_body() {
+fn a_slice_page_is_a_chain_of_qualifier_selector_and_diff_and_never_hunk_ids() {
     let s = start();
     let b = get(&s, "/t/0/s/one");
-    assert!(b.contains("a.txt#"), "hunks: {b}");
-    assert!(!b.contains("b.txt#"), "only its own hunks");
-    assert!(b.contains("<h2>Pull request text</h2>"));
-    assert!(b.contains("1/2 Adds A"), "the derived title: {b}");
-    assert!(b.contains("Planned, not served, pinned."), "{b}");
+    // the heading is the title as the pull request has it; a planned slice has no number yet
+    assert!(b.contains("<h1>Adds A</h1>"), "{b}");
+    assert!(b.contains("Stack 1/2") && b.contains("Planned, not yet a pull request") && b.contains("Pinned"), "{b}");
+    assert!(b.contains("Commit subject: feat: one"), "the commit subject stays, smaller: {b}");
+    // in order: qualifier, selector, diff
+    let q = b.find("<h2>Qualifier</h2>").expect("qualifier");
+    let sel = b.find("<h2>Selector</h2>").expect("selector");
+    let d = b.find("<h2>Diff</h2>").expect("diff");
+    assert!(q < sel && sel < d, "{b}");
+    // no intent record in the fixture: the qualifier says so, and nothing is rendered or sent
+    assert!(b.contains("No claim yet: no intent record"), "{b}");
+    // the selector is a rule in words
+    assert!(b.contains("Takes <code>a.txt</code>."), "{b}");
+    // the diff is files with + and the real minus sign, never file#hash
+    assert!(b.contains("<li><code>a.txt</code><span><span class=\"plus\">+1</span> <span class=\"minus\">\u{2212}0</span></span></li>"), "{b}");
+    assert!(!b.contains("a.txt#") && !b.contains("b.txt"), "only its own files, no hunk ids: {b}");
+    assert!(b.contains("1 file, <span class=\"plus\">+1</span>"), "{b}");
     assert!(b.contains("<a href=\"/t/0\">Back to the r cake</a>"), "{b}");
+    // the page follows a changed plan
+    assert!(!b.contains("<h2>Pull request text</h2>"));
+}
+
+/// A wip whose `.qual` holds an intent for a.txt, and a plan that keeps `.qual` in the fridge's `never`.
+fn start_with_intent() -> Server {
+    let s = start_with(|root| {
+        let w = root.join("work");
+        std::fs::write(
+            w.join(".qual"),
+            "{\"metabox\":\"1\",\"type\":\"annotation\",\"subject\":\"a.txt\",\"issuer\":\"seat:t\",\"created_at\":\"2026-12-02T00:00:00Z\",\"id\":\"int1\",\"body\":{\"kind\":\"intent\",\"summary\":\"Adds the A line\",\"detail\":\"Because A was missing.\"}}\n",
+        )
+        .unwrap();
+        git(&w, &["add", "-A"]);
+        git(&w, &["commit", "-qm", "intent"]);
+    });
+    std::fs::write(s.dir.join("plan.toml"), PLAN.replace("take=['c.txt']", "take=['c.txt']\nnever=['.qual']")).unwrap();
+    s
+}
+
+#[test]
+fn the_qualifier_is_the_claim_the_title_and_body_are_rendered_from() {
+    let s = start_with_intent();
+    let b = get(&s, "/t/0/s/one");
+    assert!(b.contains("<div class=\"card qualifier\"><p><b>Adds the A line</b></p><pre>"), "{b}");
+    assert!(b.contains("Because A was missing."), "{b}");
+    assert!(b.contains("rendered from this claim and the selector below"), "{b}");
+    assert!(!b.contains("No claim yet"), "{b}");
+    // the slice with no intent record is the one that is held
+    assert!(get(&s, "/t/0/s/two").contains("No claim yet"));
+}
+
+/// A served PR for slice `one`, as the snapshot's list holds it.
+fn serve_one(s: &Server, extra: serde_json::Value) {
+    let golden = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../cake-gh/tests/golden/github/cake/pulls-create-2.json"),
+    )
+    .unwrap();
+    let mut pr: serde_json::Value = serde_json::from_str(&golden).unwrap();
+    pr["head"]["ref"] = "stack/1-one".into();
+    pr["base"]["ref"] = "main".into();
+    pr["number"] = 151.into();
+    pr["title"] = "1/2 Browser agents read threads as tools".into();
+    pr["draft"] = false.into();
+    pr["requested_reviewers"] = serde_json::json!([{ "login": "akesling" }]);
+    for (k, v) in extra.as_object().unwrap() {
+        pr[k] = v.clone();
+    }
+    std::fs::write(s.dir.join("github.pulls.json"), serde_json::json!([pr]).to_string()).unwrap();
+}
+
+#[test]
+fn a_served_slice_reads_as_a_pull_request_card_and_its_page_leads_with_the_pr() {
+    let s = start();
+    serve_one(&s, serde_json::json!({}));
+    let t = get(&s, "/t/0");
+    // a screen reader's name for the card, in order: number, state, checks, title
+    assert!(
+        t.contains("<span class=\"pr-num\"><span aria-hidden=\"true\">#</span><span class=\"vh\">PR </span>151<span class=\"vh\">,</span></span><span class=\"badges\"><span class=\"badge state\">open<span class=\"vh\">,</span></span><span class=\"badge\">checks not fetched<span class=\"vh\">,</span></span><span class=\"badge\">pinned<span class=\"vh\">,</span></span></span><span class=\"slice-name\">Browser agents read threads as tools</span>"),
+        "{t}"
+    );
+    assert!(t.contains("<svg class=\"sticker st-open\""), "{t}");
+    assert!(!t.contains("1/2 Browser"), "the stack counter is not part of the title: {t}");
+    // review in Changeling, from the targets file's address
+    assert!(t.contains("<a class=\"review\" href=\"https://changeling.example/gh/o/r/pull/151\">Review in Changeling<span class=\"vh\"> PR 151</span></a>"), "{t}");
+    // the plan's order, bottom of the stack first
+    assert!(t.find("151").unwrap() < t.find("feat: two").unwrap());
+    // the slice's own page: title and number lead, then the stack, state, checks, who it waits on
+    let b = get(&s, "/t/0/s/one");
+    assert!(b.contains("<h1>Browser agents read threads as tools #151</h1>"), "{b}");
+    assert!(b.contains("Stack 1/2") && b.contains("Open") && b.contains("Checks not fetched") && b.contains("waiting on akesling"), "{b}");
+    let (stack, open, checks, waits) = (b.find("Stack 1/2"), b.find("Open"), b.find("Checks not fetched"), b.find("waiting on akesling"));
+    assert!(stack < open && open < checks && checks < waits, "{b}");
+    assert!(b.contains("<a class=\"review\" href=\"https://changeling.example/gh/o/r/pull/151\">"), "{b}");
+    assert!(b.contains("Commit subject: Adds A") || b.contains("Commit subject: feat: one"), "{b}");
+    // what the snapshot holds when it carries a checks verdict and mergeability
+    serve_one(&s, serde_json::json!({ "mergeable_state": "dirty", "draft": true }));
+    let t = get(&s, "/t/0");
+    assert!(t.contains("<span class=\"badge state\">draft<"), "{t}");
+    serve_one(&s, serde_json::json!({ "mergeable_state": "unstable" }));
+    assert!(get(&s, "/t/0").contains("<svg class=\"sticker st-failing\"") && get(&s, "/t/0").contains("checks failing"));
+    serve_one(&s, serde_json::json!({ "mergeable_state": "clean" }));
+    assert!(get(&s, "/t/0").contains("checks passing"));
+    serve_one(&s, serde_json::json!({ "mergeable_state": "dirty" }));
+    assert!(get(&s, "/t/0/s/one").contains("Merge conflicts"));
+}
+
+#[test]
+fn a_shop_told_where_no_changeling_is_has_cards_with_no_review_link() {
+    let s = start();
+    serve_one(&s, serde_json::json!({}));
+    let targets = s.dir.parent().unwrap().join("targets.toml");
+    let text = std::fs::read_to_string(&targets).unwrap().replace("changeling = 'https://changeling.example/'\n", "");
+    std::fs::write(&targets, text).unwrap();
+    // the server read its targets at start: a new one is the proof the link is the config's
+    let s2 = {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .args(["serve", "ui", "--targets"])
+            .arg(&targets)
+            .args(["--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let addr = line.trim().strip_prefix("listening on http://").unwrap().to_string();
+        Server { child, addr, _d: tempfile::tempdir().unwrap(), dir: s.dir.clone() }
+    };
+    let t = get(&s2, "/t/0");
+    assert!(t.contains("PR </span>151") && !t.contains("class=\"review\""), "{t}");
+}
+
+#[test]
+fn a_page_says_what_the_wip_holds_that_the_served_pr_does_not() {
+    let s = start();
+    // iced: the lock the verbs read, then the PR at the base commit, which holds none of slice one
+    let w = s.dir.parent().unwrap().join("work");
+    let rev = |r: &str| {
+        let o = Command::new("git").arg("-C").arg(&w).args(["rev-parse", r]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .args(["ice", "--repo"])
+        .arg(&w)
+        .args(["--wip", &rev("wip/x"), "--plan"])
+        .arg(s.dir.join("plan.toml"))
+        .arg("--lock")
+        .arg(s.dir.join("cake.lock"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    serve_one(&s, serde_json::json!({ "head": { "ref": "stack/1-one", "sha": rev("main") } }));
+    let b = get(&s, "/t/0/s/one");
+    assert!(b.contains("The wip has 1 hunk not yet in PR #151 (1 file). Re-serve to update it."), "{b}");
+    // the PR at the slice's own commit holds exactly the diff
+    let step = std::fs::read_to_string(s.dir.join("cake.lock")).unwrap();
+    assert!(step.contains("owner = \"one\""), "{step}");
+    serve_one(&s, serde_json::json!({ "head": { "ref": "stack/1-one", "sha": "0000000000000000000000000000000000000000" } }));
+    assert!(get(&s, "/t/0/s/one").contains("Not compared with PR #151"));
 }
 
 #[test]
@@ -993,10 +1144,10 @@ fn drift_is_read_from_the_snapshot_not_from_github() {
     assert!(b.contains("a stale title"), "the difference names GitHub's title: {b}");
     assert!(b.contains("pull request 7 on GitHub</a>"), "{b}");
     let t = get(&s, "/t/0");
-    assert!(t.contains("from the GitHub snapshot; ") && t.contains("own screen says what"), "{t}");
-    assert!(t.contains("<span class=\"slice-name\">Adds A</span><span class=\"vh\">: served as pull request 7, pinned</span>"), "{t}");
-    // one of two served: the cake is cut open (two cut faces of six layers, and the two drawn slices)
-    assert_eq!(t.matches("class=\"layer\"").count(), 4 * 6, "{t}");
+    assert!(t.contains("GitHub differs from cake on ") && t.contains("own screen says what"), "{t}");
+    assert!(t.contains("GitHub last read "), "the snapshot's age is said: {t}");
+    assert!(t.contains("<span class=\"vh\">PR </span>7<span class=\"vh\">,</span></span><span class=\"badges\"><span class=\"badge state\">open"), "{t}");
+    assert!(t.contains("a stale title</span>"), "the card carries the title GitHub holds: {t}");
     // the served slice shows on the first screen too
     assert!(get(&s, "/").contains("1 of 2 slices served."));
 }
@@ -1150,7 +1301,7 @@ fn a_page_is_cached_until_its_plan_changes() {
         PLAN.replace("outcome='Adds A'", "outcome='Adds Alpha'"),
     )
     .unwrap();
-    assert!(get(&s, "/t/0/s/one").contains("1/2 Adds Alpha"));
+    assert!(get(&s, "/t/0/s/one").contains("<h1>Adds Alpha</h1>"));
 }
 
 #[test]
@@ -1515,4 +1666,115 @@ fn mine_says_what_needs_him_and_lists_the_bakers() {
     assert!(b.contains("<h1>Not every baker has been read yet</h1>"), "{b}");
     assert!(b.contains("<p>Nothing is known to need you so far.</p>"), "{b}");
     assert!(b.contains("<a href=\"/?baker=o\">Cakes by o</a>: not read from GitHub yet.</li>"), "{b}");
+}
+
+/// What a page costs to read, the way a screen reader walks it: (words, nodes).
+///
+/// Words: the whitespace-separated pieces of the page body's text that hold a letter or a digit
+/// (a lone `·` or `,` is not a word). The text is everything a reader meets: the visible text, the
+/// screen-reader-only (`vh`) text, and the alt text of each image. Not counted: `<style>`,
+/// `<script>`, comments and drawings (`<svg>`, which are `aria-hidden`).
+///
+/// Nodes: the elements a screen reader announces: headings (`h1` to `h6`), links, list items,
+/// buttons, images with alt text, and the landmarks (`main`, `nav`, `header`).
+///
+/// design/README.md ("A page's reading budget") says the same; `design/page-budget.json` holds the
+/// ceilings.
+fn reading(html: &str) -> (usize, usize) {
+    let body = html.split_once("<body>").map_or(html, |(_, b)| b);
+    // drop what is not read
+    let mut text = String::new();
+    let mut rest = body;
+    while let Some(at) = rest.find('<') {
+        text.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let drop_to = ["style", "script", "svg"]
+            .iter()
+            .find(|t| rest.starts_with(&format!("<{t}")) && rest[t.len() + 1..].starts_with(['>', ' ']))
+            .map(|t| format!("</{t}>"));
+        let end = match drop_to {
+            Some(close) => rest.find(&close).map_or(rest.len(), |e| e + close.len()),
+            None if rest.starts_with("<!--") => rest.find("-->").map_or(rest.len(), |e| e + 3),
+            None => rest.find('>').map_or(rest.len(), |e| e + 1),
+        };
+        let tag = &rest[..end];
+        if tag.starts_with("<img ") {
+            if let Some(alt) = tag.split("alt=\"").nth(1).and_then(|a| a.split('"').next()) {
+                text.push(' ');
+                text.push_str(alt);
+                text.push(' ');
+            }
+        }
+        // a tag ends a word: `a</a><a>b` is two
+        text.push(' ');
+        rest = &rest[end..];
+    }
+    text.push_str(rest);
+    let words = text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
+    let mut nodes = 0;
+    for piece in body.split('<').skip(1) {
+        let name: String = piece.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        let tag = piece.split('>').next().unwrap_or("");
+        nodes += match name.as_str() {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "li" | "button" | "main" | "nav" | "header" => 1,
+            "img" if tag.split("alt=\"").nth(1).and_then(|a| a.split('"').next()).is_some_and(|a| !a.trim().is_empty()) => 1,
+            _ => 0,
+        };
+    }
+    (words, nodes)
+}
+
+#[test]
+fn reading_counts_words_and_announced_nodes() {
+    let page = "<html><head><title>no no</title><style>a b c</style></head><body><header><h1>Two words</h1></header><main><ul><li><a href=\"/x\">one<span class=\"vh\">,</span></a></li></ul><svg><title>skip me</title></svg><img src=\"/a\" alt=\"an image\"><img src=\"/b\" alt=\"\"><!-- gone --><p>a<b>b</b> · c</p></main></body></html>";
+    // Two words | one | an image | a b c: eight (the middle dot and the comma are not words)
+    assert_eq!(reading(page), (8, 6), "words, then header + h1 + main + li + a + the one image with alt");
+}
+
+/// The pages a reader meets, each from a fixture, in the order `design/page-budget.json` lists them.
+fn budgeted_pages() -> Vec<(&'static str, String)> {
+    let mut out = vec![];
+    // the shop window and a baker's cake that is not a target: the full fixture
+    let full = start_full();
+    out.push(("shop-window", get(&full, "/")));
+    out.push(("shop-cake", get(&full, "/c/o/alpha")));
+    out.push(("cake-nine-planned-slices", get(&full, "/t/0")));
+    // a small cake, planned, then served with pull request cards, then a slice with a claim
+    let s = start();
+    out.push(("cake-planned", get(&s, "/t/0")));
+    out.push(("slice-planned", get(&s, "/t/0/s/one")));
+    serve_one(&s, serde_json::json!({ "mergeable_state": "clean" }));
+    out.push(("cake-served-pr-card", get(&s, "/t/0")));
+    out.push(("slice-served", get(&s, "/t/0/s/one")));
+    let q = start_with_intent();
+    out.push(("slice-with-claim", get(&q, "/t/0/s/one")));
+    out
+}
+
+/// A page's reading budget, as web bundle budgets work: `design/page-budget.json` holds a ceiling
+/// of words and of nodes for each page, and a page rendered over its ceiling fails here. Raise a
+/// ceiling only in a commit that says why the page needs the words.
+#[test]
+fn no_page_is_over_its_reading_budget() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../design/page-budget.json");
+    let budget: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let mut over = vec![];
+    for (name, html) in budgeted_pages() {
+        let (words, nodes) = reading(&html);
+        if std::env::var_os("CAKE_PAGE_BUDGET_PRINT").is_some() {
+            eprintln!("budget {name}: {words} words, {nodes} nodes");
+        }
+        let cap = &budget["pages"][name];
+        let (Some(w), Some(n)) = (cap["words"].as_u64(), cap["nodes"].as_u64()) else {
+            over.push(format!("{name}: no ceiling in design/page-budget.json (measured {words} words, {nodes} nodes)"));
+            continue;
+        };
+        if words as u64 > w {
+            over.push(format!("{name}: {words} words, over its ceiling of {w}"));
+        }
+        if nodes as u64 > n {
+            over.push(format!("{name}: {nodes} nodes, over its ceiling of {n}"));
+        }
+    }
+    assert!(over.is_empty(), "{}", over.join("\n"));
 }

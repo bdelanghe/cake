@@ -16,9 +16,9 @@
 //! drawn (`ui/art.rs`: a cake is built from a hash of its name) and each one link to its own
 //! screen; `/attention` what needs him, one thing a screen, every word to see; `/how` how cake
 //! works; `/bakers` every baker; `/c/<owner>/<name>` a cake that is not a configured target,
-//! from the shop snapshot; `/t/N` a configured cake: iced or not, its slices (each drawn, each a
-//! link) and its drift from GitHub; `/t/N/s/ID` one slice (hunks, the pull request text as
-//! `serve pr` would send it, drift); `/t/N/fridge`; `/t/N/pins`.
+//! from the shop snapshot; `/t/N` a configured cake: iced or not, its slices (each a pull
+//! request card) and its drift from GitHub; `/t/N/s/ID` one slice, as a pull request (its title and
+//! number, state, qualifier, selector, the diff they derive, drift); `/t/N/fridge`; `/t/N/pins`.
 //! Every page follows the Clax page contract: a `<title>`, CSS tokens on `:root` with a dark mode,
 //! an explicit body background, phone width.
 //!
@@ -49,7 +49,7 @@ use crate::mascots;
 use crate::watch::{Targets, Wip};
 
 pub(crate) mod art;
-use art::{Look, SliceState};
+use art::{Look, PrState, SliceState};
 
 pub struct Ui {
     pub cake: String,
@@ -580,6 +580,127 @@ fn digest(parts: &[String]) -> String {
     cake_core::pins::sha256(&s)
 }
 
+/// What the GitHub snapshot (`GET .../pulls?state=open`, written by `cake fetch`) holds of one
+/// pull request. It holds the title, draft flag and requested reviewers of every one; a checks
+/// verdict and mergeability only when the snapshot's entry carries `mergeable_state` (the
+/// single-PR shape), which the list `cake fetch` writes does not. Anything not held is `None`, and
+/// the page says "not fetched" rather than guess.
+struct Pr {
+    number: u64,
+    url: String,
+    /// GitHub's title with the stack counter (`1/3 `) taken off
+    title: String,
+    /// the counter, `n` of `m`, when the title carries one
+    stack: Option<(usize, usize)>,
+    draft: bool,
+    merged: bool,
+    reviewers: Vec<String>,
+    merge_state: Option<String>,
+    /// the PR's head commit, as the snapshot recorded it
+    head_sha: String,
+}
+
+impl Pr {
+    fn of(p: &Value) -> Pr {
+        let full = p["title"].as_str().unwrap_or("");
+        let (stack, title) = match full.split_once(' ') {
+            Some((c, rest)) => match c.split_once('/') {
+                Some((n, m)) => match (n.parse::<usize>(), m.parse::<usize>()) {
+                    (Ok(n), Ok(m)) => (Some((n, m)), rest),
+                    _ => (None, full),
+                },
+                None => (None, full),
+            },
+            None => (None, full),
+        };
+        Pr {
+            number: p["number"].as_u64().unwrap_or(0),
+            url: p["html_url"].as_str().unwrap_or("").to_string(),
+            title: title.to_string(),
+            stack,
+            draft: p["draft"] == true,
+            merged: p["merged_at"].as_str().is_some(),
+            reviewers: p["requested_reviewers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|u| u["login"].as_str())
+                .map(String::from)
+                .collect(),
+            merge_state: p["mergeable_state"].as_str().map(String::from),
+            head_sha: p["head"]["sha"].as_str().unwrap_or("").to_string(),
+        }
+    }
+
+    fn state(&self) -> PrState {
+        if self.merged {
+            PrState::Merged
+        } else if self.merge_state.as_deref() == Some("unstable") {
+            PrState::Failing
+        } else if self.draft {
+            PrState::Draft
+        } else {
+            PrState::Open
+        }
+    }
+
+    /// The checks, in words; "checks not fetched" when the snapshot holds no verdict.
+    fn checks(&self) -> &'static str {
+        match self.merge_state.as_deref() {
+            Some("unstable") => "checks failing",
+            Some("clean" | "has_hooks") => "checks passing",
+            _ => "checks not fetched",
+        }
+    }
+
+    /// Whether it merges cleanly, when the snapshot says.
+    fn conflicts(&self) -> Option<&'static str> {
+        match self.merge_state.as_deref() {
+            Some("dirty") => Some("merge conflicts"),
+            Some("unknown") | None => None,
+            Some(_) => Some("no merge conflicts"),
+        }
+    }
+}
+
+/// `word` with its first letter capitalised.
+fn cap(word: &str) -> String {
+    let mut c = word.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+}
+
+/// Files with their added and removed lines, as a PR's files list: a total, then one row a file.
+/// The counts use the real minus sign, and each is read as a sign and a number.
+fn file_list<'a>(files: impl Iterator<Item = (&'a str, u64, u64)>) -> String {
+    let files: Vec<_> = files.collect();
+    if files.is_empty() {
+        return "<p class=\"muted\">No changed lines.</p>".to_string();
+    }
+    let (a, r) = files.iter().fold((0, 0), |(a, r), f| (a + f.1, r + f.2));
+    let mut b = format!(
+        "<div class=\"card\"><p>{}, <span class=\"plus\">+{a}</span> <span class=\"minus\">\u{2212}{r}</span></p><ul class=\"files\" role=\"list\">",
+        count(files.len() as u64, "file")
+    );
+    for (p, a, r) in files {
+        b += &format!(
+            "<li><code>{}</code><span><span class=\"plus\">+{a}</span> <span class=\"minus\">\u{2212}{r}</span></span></li>",
+            esc(p)
+        );
+    }
+    b + "</ul></div>"
+}
+
+/// A link to review pull request `n` of `repo` (`owner/name`) in Changeling, which serves GitHub's
+/// paths under `/gh`. `at` is where Changeling is (the targets file's `changeling`): unset, there
+/// is no link.
+pub(crate) fn changeling_pr(at: Option<&str>, repo: &str, n: u64) -> Option<String> {
+    Some(format!(
+        "<a class=\"review\" href=\"{}/gh/{}/pull/{n}\">Review in Changeling<span class=\"vh\"> PR {n}</span></a>",
+        esc(at?.trim_end_matches('/')),
+        ref_path(repo)
+    ))
+}
+
 impl Ui {
     fn wip(&self, i: usize) -> Result<&Wip> {
         self.targets
@@ -688,13 +809,25 @@ impl Ui {
     /// its number and `html_url`, matched by the slice's own branch name. `None` when there is no
     /// snapshot, or no open PR on that branch in it.
     fn open_pr(&self, w: &Wip, cut: &Cut, id: &str) -> Option<(u64, String)> {
+        self.pr(w, cut, id).map(|p| (p.number, p.url))
+    }
+
+    /// Everything the snapshot holds of the open PR for slice `id` (never a live call).
+    fn pr(&self, w: &Wip, cut: &Cut, id: &str) -> Option<Pr> {
         let (pulls, _) = self.snapshot(w)?;
         let v: Value = serde_json::from_str(&std::fs::read_to_string(pulls).ok()?).ok()?;
         let head = cake_gh::head_of(cut, id);
         v.as_array()?
             .iter()
             .find(|p| p["head"]["ref"].as_str() == Some(head.as_str()) && p["state"].as_str() == Some("open"))
-            .map(|p| (p["number"].as_u64().unwrap_or(0), p["html_url"].as_str().unwrap_or("").to_string()))
+            .map(Pr::of)
+    }
+
+    /// How long ago the GitHub snapshot was written, in words ("15 days"); `None` without one.
+    fn snapshot_age(&self, w: &Wip) -> Option<String> {
+        let (pulls, _) = self.snapshot(w)?;
+        let t = std::fs::metadata(pulls).ok()?.modified().ok()?;
+        Some(age(SystemTime::now().duration_since(t).ok()?.as_secs()))
     }
 
     /// A page built from the verbs (seconds): kept until something it is made from changes (the
@@ -1753,7 +1886,8 @@ impl Ui {
             Err(_) => return Ok(None),
         };
         let pins = self.pins(w)?;
-        let per = self.room(3);
+        // a card is two links: the slice and its review in Changeling
+        let per = (self.room(3) / 2).max(1);
         let start = (page_no - 1).saturating_mul(per);
         if page_no > 1 && start >= cut.slices.len() {
             return Ok(None);
@@ -1773,7 +1907,7 @@ impl Ui {
             ),
             Err(e) => (plain_error("The slices", &e), String::new()),
         };
-        let prs: Vec<Option<(u64, String)>> = cut.slices.iter().map(|s| self.open_pr(w, &cut, &s.id)).collect();
+        let prs: Vec<Option<Pr>> = cut.slices.iter().map(|s| self.pr(w, &cut, &s.id)).collect();
         let states: Vec<SliceState> = prs
             .iter()
             .map(|pr| if pr.is_some() { SliceState::Served } else { SliceState::Planned })
@@ -1786,31 +1920,10 @@ impl Ui {
         if cut.slices.is_empty() {
             b += "<p>No slices yet: the whole wip is in the fridge.</p>";
         } else {
+            // the stack's order, the bottom of the stack first: the plan's own, as Changeling shows it
             b += "<ul class=\"slices\" role=\"list\">";
-            // the first few served slices on this page are seen landing on their plates, in turn
-            let mut landing = 0;
             for (n, sl) in cut.slices.iter().enumerate().skip(start).take(per) {
-                let lands = if states[n] == SliceState::Served && landing < art::PIECES_MAX {
-                    landing += 1;
-                    format!(" class=\"served\" style=\"--i:{}\"", landing - 1)
-                } else {
-                    String::new()
-                };
-                let mut stands = match &prs[n] {
-                    Some((number, _)) => format!("served as pull request {number}"),
-                    None => "planned".to_string(),
-                };
-                if pins.get(&sl.id).is_some() {
-                    stands += ", pinned";
-                }
-                b += &format!(
-                    "<li{lands}><a class=\"slice\" href=\"/t/{i}/s/{}\">{}<span class=\"slice-name\">{}</span><span class=\"vh\">: {}</span><span class=\"vh\">. {}</span></a></li>",
-                    esc(&sl.id),
-                    art::slice_svg(states[n], &look),
-                    esc(sl.outcome.as_deref().unwrap_or(&sl.title)),
-                    esc(&stands),
-                    art::slice_told(states[n])
-                );
+                b += &self.card(i, w, sl, prs[n].as_ref(), pins.get(&sl.id).is_some());
             }
             b += "</ul>";
         }
@@ -1822,17 +1935,18 @@ impl Ui {
             &format!("slices of {name}"),
         );
         // drift in one sentence, never the raw JSON: each slice's own screen has its differences
+        let ago = self.snapshot_age(w).map_or_else(String::new, |a| format!(" (GitHub last read {a} ago)"));
         b += &match self.served(w) {
             Ok((v, true)) => match v["differences"].as_array().map_or(0, Vec::len) {
-                0 => "<p class=\"vh\">No drift from the GitHub snapshot.</p>".to_string(),
-                1 => "<p><strong>1 difference from the GitHub snapshot; the slice's own screen says what.</strong></p>".to_string(),
-                d => format!("<p><strong>{d} differences from the GitHub snapshot; each slice's own screen says what.</strong></p>"),
+                0 => format!("<p class=\"vh\">GitHub matches cake{ago}.</p>"),
+                1 => format!("<p><strong>GitHub differs from cake on 1 thing{ago}; the slice's own screen says what.</strong></p>"),
+                d => format!("<p><strong>GitHub differs from cake on {d} things{ago}; each slice's own screen says what.</strong></p>"),
             },
             Ok((_, false)) => "<p class=\"vh\">No GitHub snapshot, so drift is unknown.</p>".to_string(),
             Err(e) => plain_error("The differences from GitHub", &e),
         };
         b += &format!(
-            "<p class=\"acts\">{} <a href=\"/t/{i}/fridge\"><span class=\"vh\">The {} </span>fridge</a> <a href=\"/t/{i}/pins\">Pinned<span class=\"vh\"> on {}</span></a></p><p class=\"muted small facts\">{iced}{PROVENANCE}</p>",
+            "<p class=\"acts\">{} <a href=\"/t/{i}/fridge\">Held back (fridge)<span class=\"vh\"> on {}</span>: hunks in no PR</a> <a href=\"/t/{i}/pins\">Pinned PR bodies<span class=\"vh\"> on {}</span></a></p><p class=\"muted small facts\">{iced}{PROVENANCE}</p>",
             changeling_diff(self.targets.changeling.as_deref(), &w.repo, cut.meta.trunk.as_deref(), &w.branch).unwrap_or_default(),
             esc(name),
             esc(name)
@@ -1847,9 +1961,83 @@ impl Ui {
         )))
     }
 
-    /// `/t/N/s/ID`: one slice. Where it stands, its hunks, the pull request text as `serve pr`
-    /// would send it, and its differences from GitHub in full. This is the one page that is a
-    /// document, not a screen: a pull request's text is as long as it is, so the page scrolls.
+    /// One slice of a cake screen as a pull request card: a sticker whose icing is the state, the
+    /// number and the title, badges for state, checks and who it waits on, and a link to review it
+    /// in Changeling. A screen reader reads the link as "PR 151, open, checks passing, <title>":
+    /// the words are in the page in that order, and the picture is skipped.
+    fn card(&self, i: usize, w: &Wip, sl: &cake_core::cut::Slice, pr: Option<&Pr>, pinned: bool) -> String {
+        let state = pr.map_or(PrState::Planned, Pr::state);
+        let title = pr.map_or_else(|| sl.outcome.as_deref().unwrap_or(&sl.title), |p| p.title.as_str());
+        let mut words = vec![state.word()];
+        if let Some(p) = pr {
+            words.push(p.checks());
+        }
+        if pinned {
+            words.push("pinned");
+        }
+        let badges: String = words
+            .iter()
+            .enumerate()
+            .map(|(k, x)| {
+                format!(
+                    "<span class=\"badge{}\">{x}<span class=\"vh\">,</span></span>",
+                    if k == 0 { " state" } else { "" }
+                )
+            })
+            .collect();
+        let num = pr.map_or_else(String::new, |p| {
+            format!(
+                "<span class=\"pr-num\"><span aria-hidden=\"true\">#</span><span class=\"vh\">PR </span>{}<span class=\"vh\">,</span></span>",
+                p.number
+            )
+        });
+        let review = pr
+            .and_then(|p| changeling_pr(self.targets.changeling.as_deref(), &w.repo, p.number))
+            .unwrap_or_default();
+        format!(
+            "<li><a class=\"slice pr st-{}\" href=\"/t/{i}/s/{}\">{}{num}<span class=\"badges\">{badges}</span><span class=\"slice-name\">{}</span></a>{review}</li>",
+            state.word(),
+            esc(&sl.id),
+            art::pr_sticker(state),
+            esc(title)
+        )
+    }
+
+    /// The files of `git diff <from> <to>` in the wip's clone, with their added and removed lines
+    /// and hunks: `(path, added, removed, hunks)`. `None` when git cannot compare them (a commit
+    /// the clone does not hold).
+    fn diff_files(&self, w: &Wip, from: &str, to: &str) -> Option<Vec<(String, u64, u64, u64)>> {
+        let o = Command::new("git")
+            .current_dir(&w.clone)
+            .args(["diff", "--no-renames", "--no-color", "--no-ext-diff", from, to])
+            .output()
+            .ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        let mut files: Vec<(String, u64, u64, u64)> = vec![];
+        for l in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some(rest) = l.strip_prefix("diff --git a/") {
+                files.push((rest.split_once(" b/").map_or(rest, |(a, _)| a).to_string(), 0, 0, 0));
+            } else if let Some(f) = files.last_mut() {
+                if l.starts_with("@@") {
+                    f.3 += 1;
+                } else if l.starts_with('+') && !l.starts_with("+++") {
+                    f.1 += 1;
+                } else if l.starts_with('-') && !l.starts_with("---") {
+                    f.2 += 1;
+                }
+            }
+        }
+        Some(files)
+    }
+
+    /// `/t/N/s/ID`: one slice, as a pull request. The title, number and stack position lead, then
+    /// where it stands (state, checks, who it waits on). Then the chain a slice is: its qualifier
+    /// (the claim, from which the title and body are rendered), its selector (the rules that pick
+    /// its hunks from the wip), and the diff they derive, as files with `+`/`-` counts. Then its
+    /// differences from GitHub in full. This is the one page that is a document, not a screen: a
+    /// pull request's text is as long as it is, so the page scrolls.
     fn slice(&self, i: usize, id: &str) -> Result<Option<String>> {
         let w = self.wip(i)?;
         let cut = self.cut(w)?;
@@ -1858,63 +2046,138 @@ impl Ui {
         };
         let sl = &cut.slices[pos];
         let pins = self.pins(w)?;
+        let pinned = pins.get(id).is_some();
         let (owner, name) = w.repo.split_once('/').unwrap_or(("", w.repo.as_str()));
-        let mut stands = match self.open_pr(w, &cut, id) {
-            Some((number, url)) => format!(
-                "Served as <a href=\"{}\">pull request {number} on GitHub</a>",
-                esc(&url)
-            ),
-            None => "Planned, not served".to_string(),
+        let pr = self.pr(w, &cut, id);
+        let title = pr
+            .as_ref()
+            .map_or_else(|| sl.outcome.as_deref().unwrap_or(&sl.title), |p| p.title.as_str());
+        let h1 = match &pr {
+            Some(p) => format!("{title} #{}", p.number),
+            None => title.to_string(),
         };
-        if pins.get(id).is_some() {
-            stands += ", pinned";
-        }
-        let mut b = format!(
-            "<p>{stands}. <a href=\"/t/{i}\">Back to the {} cake</a></p><p class=\"muted small\">{PROVENANCE}</p>",
-            esc(name)
-        );
-        // hunks
-        b += "<h2>Hunks</h2>";
-        match self.verb(w, &["show"]) {
-            Ok(v) => {
-                let owner = v["owners"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|o| o["owner"] == id);
-                b += "<div class=\"card\">";
-                for h in owner
-                    .and_then(|o| o["hunks"].as_array())
-                    .into_iter()
-                    .flatten()
-                {
-                    b += &format!(
-                        "<div><code>{}#{}</code></div>",
-                        esc(h["path"].as_str().unwrap_or("")),
-                        esc(h["id"].as_str().unwrap_or(""))
-                    );
+        // where it stands, in this order: state, checks, mergeability, who it waits on
+        let (at, of) = pr.as_ref().and_then(|p| p.stack).unwrap_or((pos + 1, cut.slices.len()));
+        let mut stands = vec![format!("Stack {at}/{of}")];
+        match &pr {
+            Some(p) => {
+                let state = p.state().word();
+                stands.push(cap(state));
+                let checks = p.checks();
+                stands.push(cap(checks));
+                stands.extend(p.conflicts().map(cap));
+                if !p.reviewers.is_empty() {
+                    stands.push(format!("waiting on {}", p.reviewers.join(", ")));
                 }
-                b += "</div>";
             }
-            Err(e) => b += &plain_error("This slice's hunks", &e),
+            None => stands.push("Planned, not yet a pull request".to_string()),
         }
-        // derived body and drift
-        match self.served(w) {
-            Ok((v, snap)) => {
-                let want = v["bodies"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|x| x["slice"] == id);
-                b += "<h2>Pull request text</h2>";
-                if let Some(x) = want {
+        if pinned {
+            stands.push("Pinned".to_string());
+        }
+        let dot = "<span aria-hidden=\"true\"> · </span><span class=\"vh\">. </span>";
+        let mut b = format!(
+            "<p class=\"pr-state\">{}</p>",
+            stands.iter().map(|x| esc(x)).collect::<Vec<_>>().join(dot)
+        );
+        if title != sl.title {
+            b += &format!("<p class=\"muted small\">Commit subject: {}</p>", esc(&sl.title));
+        }
+        b += "<p class=\"acts\">";
+        if let Some(p) = &pr {
+            b += &changeling_pr(self.targets.changeling.as_deref(), &w.repo, p.number).unwrap_or_default();
+            b += &format!(" <a href=\"{}\">pull request {} on GitHub</a>", esc(&p.url), p.number);
+        }
+        b += &format!(" <a href=\"/t/{i}\">Back to the {} cake</a></p><p class=\"muted small\">{PROVENANCE}</p>", esc(name));
+        b += "<div class=\"chain\">";
+        // 1. the qualifier: the claim, and what is rendered from it
+        let served = self.served(w);
+        b += "<h2>Qualifier</h2><div class=\"card qualifier\">";
+        match &served {
+            Ok((v, _)) if v["held"].as_array().is_some_and(|h| h.iter().any(|x| x == id)) => {
+                b += "<p>No claim yet: no intent record on this slice's files, so no pull request is rendered or sent. Record one: <code>qualifier record intent &lt;file&gt; \"&lt;why&gt;\"</code></p>";
+            }
+            Ok((v, _)) => match v["bodies"].as_array().into_iter().flatten().find(|x| x["slice"] == id) {
+                Some(x) => {
                     b += &format!(
-                        "<p><b>{}</b></p><pre>{}</pre>",
+                        "<p><b>{}</b></p><pre>{}</pre><p class=\"small\">The title and body are rendered from this claim and the selector below.</p>",
                         esc(x["title"].as_str().unwrap_or("")),
                         esc(x["body"].as_str().unwrap_or(""))
                     );
                 }
-                b += "<h2>Differences from GitHub</h2>";
+                None => b += "<p>No pull request text for this slice.</p>",
+            },
+            Err(e) => b += &plain_error("This slice's pull request text", e),
+        }
+        b += "</div>";
+        // 2. the selector: the rules, not the hunks
+        b += "<h2>Selector</h2><div class=\"card\">";
+        let codes = |l: &[String]| l.iter().map(|x| format!("<code>{}</code>", esc(x))).collect::<Vec<_>>().join(", ");
+        if sl.take.is_empty() && sl.selects.is_empty() {
+            b += "<p>No rule: this slice takes nothing.</p>";
+        }
+        if !sl.take.is_empty() {
+            b += &format!("<p>Takes {}.</p>", codes(&sl.take));
+        }
+        if !sl.selects.is_empty() {
+            b += &format!("<p>Named selectors: {}.</p>", codes(&sl.selects));
+        }
+        if !cut.fridge.never.is_empty() {
+            b += &format!("<p class=\"muted\">No slice takes {}.</p>", codes(&cut.fridge.never));
+        }
+        b += "</div>";
+        // 3. the diff the selector derives: files with +/-, never hunk ids
+        b += "<h2>Diff</h2>";
+        match self.verb(w, &["show"]) {
+            Ok(v) => {
+                let mut files: Vec<(String, u64, u64)> = vec![];
+                for h in v["owners"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|o| o["owner"] == id)
+                    .flat_map(|o| o["hunks"].as_array().into_iter().flatten())
+                {
+                    let path = h["path"].as_str().unwrap_or("").to_string();
+                    let (a, r) = (h["added"].as_u64().unwrap_or(0), h["removed"].as_u64().unwrap_or(0));
+                    match files.iter_mut().find(|f| f.0 == path) {
+                        Some(f) => {
+                            f.1 += a;
+                            f.2 += r;
+                        }
+                        None => files.push((path, a, r)),
+                    }
+                }
+                b += &file_list(files.iter().map(|(p, a, r)| (p.as_str(), *a, *r)));
+            }
+            Err(e) => b += &plain_error("This slice's diff", &e),
+        }
+        // what the wip holds that the served PR does not (local git only, no GitHub call)
+        if let Some(p) = pr.as_ref().filter(|p| !p.head_sha.is_empty()) {
+            let head = p.head_sha.clone();
+            let step = std::fs::read_to_string(w.dir.join("cake.lock"))
+                .ok()
+                .and_then(|t| cake_core::lock::Lock::parse(&t).ok())
+                .and_then(|l| l.steps.into_iter().find(|s| s.owner == id));
+            match step.and_then(|s| self.diff_files(w, &head, &s.tree)) {
+                Some(f) if f.is_empty() => b += &format!("<p class=\"ok\">PR #{} holds exactly this diff.</p>", p.number),
+                Some(f) => {
+                    let hunks: u64 = f.iter().map(|x| x.3).sum();
+                    b += &format!(
+                        "<p><strong>The wip has {} not yet in PR #{} ({}). Re-serve to update it.</strong></p>",
+                        count(hunks, "hunk"),
+                        p.number,
+                        count(f.len() as u64, "file")
+                    );
+                    b += &file_list(f.iter().map(|x| (x.0.as_str(), x.1, x.2)));
+                }
+                None => b += &format!("<p class=\"muted\">Not compared with PR #{}: the slice is not iced, or the PR's commit is not in the clone.</p>", p.number),
+            }
+        }
+        // derived differences from GitHub
+        b += "<h2>Differences from GitHub</h2>";
+        match &served {
+            Ok((v, snap)) => {
                 if !snap {
                     b += "<p class=\"muted\">No GitHub snapshot, so drift is unknown.</p>";
                 } else {
@@ -1933,11 +2196,12 @@ impl Ui {
                     }
                 }
             }
-            Err(e) => b += &plain_error("This slice's pull request text", &e),
+            Err(e) => b += &plain_error("The differences from GitHub", e),
         }
+        b += "</div>";
         Ok(Some(self.page(
             &format!("cake shop: {id}: {}", sl.title),
-            &sl.title,
+            &h1,
             Door::Baker(owner),
             &b,
         )))

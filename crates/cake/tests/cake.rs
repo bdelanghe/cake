@@ -1457,6 +1457,8 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
     assert!(err.contains("held back") && err.contains("pr/1"), "{err}");
     assert!(!err.contains("refused when sent"), "{err}");
     let out: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    // the dry run names the slice with no intent record, so a page can say it would not be sent
+    assert_eq!(out["held"], serde_json::json!(["pr/1"]));
     let two = out["bodies"]
         .as_array()
         .unwrap()
