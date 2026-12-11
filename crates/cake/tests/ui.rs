@@ -1778,3 +1778,71 @@ fn no_page_is_over_its_reading_budget() {
     }
     assert!(over.is_empty(), "{}", over.join("\n"));
 }
+
+/// A slice on the counter needs him, and only him: a cake whose repository has pull requests that
+/// wait only on his key raises it, after what a wip itself needs and before the slices cut and
+/// never served. The cake's own screen names those pull requests first.
+#[test]
+fn a_slice_on_the_counter_needs_only_him() {
+    let s = start_with(|root| {
+        let pulls = serde_json::json!([{ "number": 1, "title": "A mark", "draft": false, "head_ref": "mark" }]);
+        let seven = serde_json::json!([
+            { "number": 8, "title": "A step", "draft": false, "head_ref": "step" },
+            { "number": 7, "title": "A door", "draft": false, "head_ref": "door" },
+        ]);
+        let no_wip = serde_json::json!([
+            { "repo": "loose", "default_branch": "main", "pulls": pulls, "private": false },
+            { "repo": "plated", "default_branch": "main", "pulls": pulls, "private": false },
+            { "repo": "one", "default_branch": "main", "pulls": seven, "private": false },
+        ]);
+        let loose = serde_json::json!([
+            { "repo": "loose", "branches": [{ "name": "idea", "ahead_by": 3, "last_commit": "2026-12-08" }], "older": 0, "more": false },
+        ]);
+        let counter = serde_json::json!([
+            // an entry that is not a number is not a slice: seven, not eight
+            { "repo": "plated", "numbers": [41, 40, 39, 38, 37, 36, 35, "x"], "more": false },
+            { "repo": "one", "numbers": [7], "more": true },
+            { "repo": "not-a-cake", "numbers": [1], "more": false },
+        ]);
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": [], "no_wip": no_wip, "loose": loose, "counter": counter });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    // on the counter comes before cut and never served, whatever the order of the shelf
+    let window = get(&s, "/?baker=o");
+    assert!(window.contains("<span class=\"day-loud\">7 slices on the counter!</span>"), "{window}");
+    let a = get(&s, "/attention");
+    assert!(a.contains("<p>7 slices of o/plated are on the counter: pull requests 41, 40, 39 and more, which are ready, with every check passed, and wait only for your key. Next: land them with your key.</p>"), "{a}");
+    let a = get(&s, "/attention?page=2");
+    assert!(a.contains("<p>1 slice of o/one is on the counter: pull request 7, which is ready, with every check passed, and waits only for your key. Next: land it with your key.</p>"), "{a}");
+    assert!(get(&s, "/attention?page=3").contains("1 slice of o/loose was cut and never served"));
+    assert_eq!(request(&s, "GET", "/attention?page=4").0, 404);
+    // /mine counts the kind
+    let mine = get(&s, "/mine");
+    assert!(mine.contains("<li><a href=\"/attention?page=1\">2 cakes with slices on the counter, waiting only for your key</a></li><li><a href=\"/attention?page=3\">1 cake with a slice cut and never served</a></li>"), "{mine}");
+    // a cake with no wip already lists his pull requests: the ones on the counter say so there
+    // and come first, and the counter is a sentence, not a second list
+    let b = get(&s, "/c/o/plated");
+    assert!(b.contains("<p>7 slices on the counter. Each is ready, with every check passed, and waits only for your key.</p>"), "{b}");
+    assert!(b.contains("<li>Pull request 1: A mark, ready for review.</li>"), "{b}");
+    let b = get(&s, "/c/o/one");
+    assert!(b.contains("<li>Pull request 7: A door, ready for review, on the counter.</li><li>Pull request 8: A step, ready for review.</li>"), "{b}");
+    assert!(b.contains("<p>1 slice on the counter. It is ready, with every check passed, and waits only for your key.</p><p>There may be more.</p>"), "{b}");
+    assert!(!get(&s, "/c/o/loose").contains("on the counter"), "the loose cake has nothing on the counter");
+
+    // a wip's screen does not list his pull requests, so there the counter names its own: each
+    // with its title from the wip's row, the first five, then that there are more
+    let s = start_with(|root| {
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": [{
+            "repo": "r", "default_branch": "main", "ahead_by": 1, "behind_by": 0,
+            "prs_ready": 2, "prs_draft": 0, "plan_slices": 2,
+            "other_wips": [], "other_wips_more": false,
+            "pulls": [
+                { "number": 9, "title": "A <lid>", "draft": false, "head_ref": "lid" },
+                { "number": 8, "title": "", "draft": false, "head_ref": "pan" },
+            ],
+        }], "counter": [{ "repo": "r", "numbers": [9, 8, 7, 6, 5, 4], "more": false }] });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let b = get(&s, "/c/o/r");
+    assert!(b.contains("<p>6 slices on the counter. Each is ready, with every check passed, and waits only for your key.</p><ul><li>Pull request 9: A &lt;lid&gt;.</li><li>Pull request 8.</li><li>Pull request 7.</li><li>Pull request 6.</li><li>Pull request 5.</li></ul><p>And more.</p>"), "{b}");
+}

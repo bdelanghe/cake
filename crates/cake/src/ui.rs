@@ -318,6 +318,8 @@ const FRIDGE: usize = 4;
 const WINDOW: usize = 3;
 /// The pull requests listed on the screen of a cake with no wip; past them, "And more."
 const OTHER_PULLS: usize = 5;
+/// How many pull requests on the counter a need names in its own sentence.
+const COUNTER_NAMED: usize = 3;
 
 /// Which door on the sign a page stands behind.
 #[derive(Clone, Copy, PartialEq)]
@@ -396,6 +398,7 @@ fn need_kind(rule: u8) -> &'static str {
         1 => "other wip branches to fold in",
         2 => "a wip behind its base",
         3 => "a plan to put right",
+        4 => "slices on the counter, waiting only for your key",
         5 => "a slice cut and never served",
         _ => "something that needs you",
     }
@@ -1168,16 +1171,50 @@ impl Ui {
     }
 
     /// What a baker's snapshot says of repository `name` beyond its open slices, in words: the
+    /// slices on the counter (its `counter`: pull requests that wait only on his key), the
     /// slices cut and never served (its `loose` branches: pushed, ahead, no pull request) and the
     /// slices eaten lately (its `eaten`: his merged pull requests). A few of each, then "And
     /// more."; where the snapshot itself could not read everything, that there may be more.
-    /// Empty when the snapshot has neither for this repository.
-    fn cut_and_eaten(&self, owner: &str, name: &str) -> String {
+    /// Empty when the snapshot has neither for this repository. `listed` says the screen has
+    /// already listed his open pull requests one by one (a repository with no wip, which marks
+    /// the ones on the counter there), so the counter is a sentence here and not a second list.
+    fn cut_and_eaten(&self, owner: &str, name: &str, listed: bool) -> String {
         let Some(snap) = self.shop_snapshot(owner) else {
             return String::new();
         };
         let here = |v: &&Value| v["repo"].as_str() == Some(name);
         let mut b = String::new();
+        // on the counter first: of everything here it is the one thing only he can move
+        if let Some(c) = snap["counter"].as_array().into_iter().flatten().find(here) {
+            let numbers: Vec<u64> = c["numbers"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+            if !numbers.is_empty() {
+                let each = if numbers.len() == 1 {
+                    "It is ready, with every check passed, and waits only for your key."
+                } else {
+                    "Each is ready, with every check passed, and waits only for your key."
+                };
+                b += &format!("<p>{} on the counter. {each}</p>", count(numbers.len() as u64, "slice"));
+                if !listed {
+                    // the wip's row holds his open pull requests: a number gets its title from there
+                    let row = snap["repos"].as_array().into_iter().flatten().find(here);
+                    let pulls: Vec<&Value> = row.and_then(|r| r["pulls"].as_array()).into_iter().flatten().collect();
+                    b += "<ul>";
+                    for n in numbers.iter().take(OTHER_PULLS) {
+                        let title = pulls.iter().find(|p| p["number"].as_u64() == Some(*n)).and_then(|p| p["title"].as_str());
+                        b += &match title.filter(|t| !t.is_empty()) {
+                            Some(t) => format!("<li>Pull request {n}: {}.</li>", esc(t)),
+                            None => format!("<li>Pull request {n}.</li>"),
+                        };
+                    }
+                    b += "</ul>";
+                }
+                if !listed && numbers.len() > OTHER_PULLS {
+                    b += "<p>And more.</p>";
+                } else if c["more"] == true {
+                    b += "<p>There may be more.</p>";
+                }
+            }
+        }
         if let Some(l) = snap["loose"].as_array().into_iter().flatten().find(here) {
             let named: Vec<&Value> = l["branches"].as_array().into_iter().flatten().collect();
             if !named.is_empty() {
@@ -1261,9 +1298,27 @@ impl Ui {
         }
         b += &format!("<p>{}</p>", esc(&c.line));
         b += "<p>Its slices are your open pull requests:</p><ul>";
-        let pulls: Vec<&Value> = r["pulls"].as_array().into_iter().flatten().collect();
+        let mut pulls: Vec<&Value> = r["pulls"].as_array().into_iter().flatten().collect();
+        // the ones that wait only on his key say so, where they are listed
+        let counter = self.shop_list(owner, "counter");
+        let plated: Vec<u64> = counter
+            .iter()
+            .find(|c| c["repo"].as_str() == Some(name))
+            .and_then(|c| c["numbers"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect();
+        // and come first, so the few that are listed are the ones only he can move
+        pulls.sort_by_key(|p| !p["number"].as_u64().is_some_and(|n| plated.contains(&n)));
         for p in pulls.iter().take(OTHER_PULLS) {
-            let state = if p["draft"] == true { "still in draft" } else { "ready for review" };
+            let state = if p["draft"] == true {
+                "still in draft"
+            } else if p["number"].as_u64().is_some_and(|n| plated.contains(&n)) {
+                "ready for review, on the counter"
+            } else {
+                "ready for review"
+            };
             b += &format!(
                 "<li>Pull request {}: {}, {state}.</li>",
                 p["number"].as_u64().unwrap_or(0),
@@ -1274,7 +1329,7 @@ impl Ui {
         if pulls.len() > OTHER_PULLS {
             b += "<p>And more.</p>";
         }
-        b += &self.cut_and_eaten(owner, name);
+        b += &self.cut_and_eaten(owner, name, true);
         b += "</div></div>";
         Some(self.page(
             &format!("cake shop: {}", c.repo),
@@ -1300,8 +1355,9 @@ impl Ui {
 
     /// What of one snapshot row needs him, each with its rule: (1) the repository has other wip
     /// branches where one belongs, (2) its wip is behind its default branch, so nothing can be
-    /// served, (3) pull requests are open but the plan is not committed on the wip. (Rule 5, a slice
-    /// cut and never served, is raised by `shelf`, from the snapshot's `loose`, not from a row.) Rules 1 and 3
+    /// served, (3) pull requests are open but the plan is not committed on the wip. (Rules 4 and 5, slices
+    /// on the counter and slices cut and never served, are raised by `shelf`, from the snapshot's
+    /// `counter` and `loose`, not from a row.) Rules 1 and 3
     /// read fields only a newer `cake shop` writes; an older snapshot simply raises neither.
     ///
     /// Rule 2 comes from the wip's last stand (`stood`) only when that record is newer than the
@@ -1450,6 +1506,45 @@ impl Ui {
             {
                 cakes.push(c);
             }
+        }
+        // rule 4, after everything a wip itself needs: slices on the counter (the snapshot's
+        // `counter`: his pull requests that are ready, with every check passed, and wait only on his
+        // key). Only numbers count: the screens name numbers, so the count must match them
+        let counter = self.shop_list(owner, "counter");
+        for c in &cakes {
+            let Some(row) = counter.iter().find(|r| r["repo"].as_str() == Some(c.name.as_str())) else {
+                continue;
+            };
+            let numbers: Vec<u64> = row["numbers"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+            let n = numbers.len() as u64;
+            if n == 0 {
+                continue;
+            }
+            // the need names the first few itself: a cake that is a configured target opens on its
+            // slices' screen, which does not list pull requests on the counter
+            let named = numbers.iter().take(COUNTER_NAMED).map(u64::to_string).collect::<Vec<_>>().join(", ");
+            let more = if numbers.len() > COUNTER_NAMED { " and more" } else { "" };
+            let (loud, what) = if n == 1 {
+                (
+                    "1 slice on the counter!".to_string(),
+                    format!("1 slice of {} is on the counter: pull request {named}, which is ready, with every check passed, and waits only for your key. Next: land it with your key.", c.repo),
+                )
+            } else {
+                (
+                    format!("{n} slices on the counter!"),
+                    format!("{n} slices of {} are on the counter: pull requests {named}{more}, which are ready, with every check passed, and wait only for your key. Next: land them with your key.", c.repo),
+                )
+            };
+            needs.push(Need {
+                rule: 4,
+                repo: c.repo.clone(),
+                name: c.name.clone(),
+                href: c.href.clone(),
+                slices: c.slices.clone(),
+                loud,
+                short: "waiting only for your key".to_string(),
+                what,
+            });
         }
         // rule 5, after everything a wip itself needs: a slice that was cut and never served (the
         // snapshot's `loose` branches of a cake on this shelf; only those it names, not the old ones)
@@ -1842,7 +1937,7 @@ impl Ui {
             let more = if r["other_wips_more"] == true { ", and more" } else { "" };
             b += &format!("<p>Other wip branches: {}{more}.</p>", esc(&wips.join(", ")));
         }
-        b += &self.cut_and_eaten(owner, name);
+        b += &self.cut_and_eaten(owner, name, false);
         b += "</div></div>";
         if let Some(branch) = branch.as_deref()
             && let Some(link) = changeling_diff(self.targets.changeling.as_deref(), &c.repo, base, branch)
