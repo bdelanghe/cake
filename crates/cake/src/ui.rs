@@ -1010,7 +1010,16 @@ impl Ui {
     /// it is a screen further in behind that door. The navigation is named for the shop, since
     /// it holds how cake works as well as the bakers.
     fn doors(&self, here: Door) -> String {
-        let bakers = self.shop_owners();
+        let mut bakers = self.shop_owners();
+        // behind one baker's door the sign shows that baker only, and a way back to all of them:
+        // another baker's cakes are one step back, never beside these
+        let inside = match here {
+            Door::Baker(b) | Door::Window(b) => Some(b),
+            _ => None,
+        };
+        if let Some(b) = inside {
+            bakers.retain(|x| x.as_str() == b);
+        }
         let mut s = String::from("<nav aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">");
         // first on the sign, so it is the first link a screen reader reaches on every screen
         let at = if here == Door::Mine { " aria-current=\"page\"" } else { "" };
@@ -1034,7 +1043,9 @@ impl Ui {
                 art::baker_svg(baker)
             );
         }
-        if bakers.len() > BAKER_DOORS {
+        if inside.is_some() {
+            s += "<li><a class=\"how back\" href=\"/bakers\"><span aria-hidden=\"true\">←</span><span class=\"vh\">Back to all bakers</span></a></li>";
+        } else if bakers.len() > BAKER_DOORS {
             let beyond = matches!(here, Door::Baker(b) | Door::Window(b) if !bakers.iter().take(BAKER_DOORS).any(|x| x.as_str() == b));
             let at = if here == Door::Bakers {
                 " aria-current=\"page\""
@@ -1635,9 +1646,9 @@ impl Ui {
             Some(v) => Some(bakers.iter().find(|b| b.as_str() == v || ref_path(b.as_str()) == v)?.clone()),
             None => bakers.first().cloned(),
         };
-        let needs = self.needs();
-        let day = day_html(needs.first());
+        let mut needs = self.needs();
         let Some(owner) = owner else {
+            let day = day_html(needs.first());
             if page_no > 1 {
                 return None;
             }
@@ -1649,6 +1660,9 @@ impl Ui {
                 Dress { quiet: true, party: false },
             ));
         };
+        // the cake of the day is this baker's own: another baker's cake never shows in this window
+        needs.retain(|n| n.repo.split('/').next().is_some_and(|o| o.eq_ignore_ascii_case(&owner)));
+        let day = day_html(needs.first());
         let shelf = self.shelf(&owner);
         // the cake of the day is not on the shelf too: each repository shows once
         let day_repo = needs.first().map(|n| n.repo.as_str());

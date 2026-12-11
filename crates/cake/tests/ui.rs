@@ -486,13 +486,16 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     // and a screen reader hears the drawing in words
     assert!(b.contains("<span class=\"day-loud\">Too many wips!</span>"), "{b}");
     assert!(b.contains("The cake of the day wears a crown, with sparkles all around."), "{b}");
-    // both bakers have a door on the sign, each a drawn baker and the name
+    // behind a baker's door the sign shows that baker only, a drawn baker and the name, and a
+    // way back to all the bakers: another baker is never beside these cakes
     // the window is the very page its baker's door leads to; a cake's screen is further in behind it
     assert!(b.contains("<nav aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">"), "{b}");
     assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"page\"><svg class=\"baker-art\""), "{b}");
-    assert!(b.contains("<a href=\"/?baker=p\"><svg class=\"baker-art\""), "{b}");
+    assert!(!b.contains("<a href=\"/?baker=p\">"), "{b}");
+    assert!(b.contains("<a class=\"how back\" href=\"/bakers\"><span aria-hidden=\"true\">←</span><span class=\"vh\">Back to all bakers</span></a>"), "{b}");
+    assert!(get(&s, "/bakers").contains("<a href=\"/?baker=p\">Cakes by p</a>"));
     // only the name to see; the link's whole name says where it leads, as the list of bakers does
-    assert_eq!(b.matches("<span class=\"vh\">Cakes by </span>").count(), 2, "{b}");
+    assert_eq!(b.matches("<span class=\"vh\">Cakes by </span>").count(), 1, "{b}");
     let inside = get(&s, "/t/0/pins");
     assert!(inside.contains("<a href=\"/?baker=o\" aria-current=\"true\"><svg class=\"baker-art\""), "{inside}");
     // the name is drawn as a sign, over its real text
@@ -1504,7 +1507,8 @@ fn an_owner_with_only_a_snapshot_is_a_baker_after_the_owners_of_targets() {
     });
     let home = get(&s, "/");
     assert!(home.contains("<a href=\"/?baker=o\" aria-current=\"page\">"), "the window still opens on o: {home}");
-    assert!(home.contains("<a href=\"/?baker=p\">"), "p has no door: {home}");
+    assert!(get(&s, "/bakers").contains("<a href=\"/?baker=p\">"), "p is not a baker: {home}");
+    assert!(!home.contains("<a href=\"/?baker=p\">"), "p is beside o's cakes: {home}");
     assert!(!home.contains("baker=q") && !home.contains("baker=a"), "{home}");
     let p = get(&s, "/?baker=p");
     assert!(p.contains("<a href=\"/?baker=p\" aria-current=\"page\">"), "{p}");
