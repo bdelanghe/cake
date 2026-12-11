@@ -55,10 +55,13 @@ async fn the_dry_run_plan_served_over_http_makes_stack_1_of_prs_1_2_3() {
                 *item = json!(numbers[&id]);
             }
         }
-        let (st, reply) = http(addr, &r.method, &r.path, Some(body)).await;
-        assert!(st < 300, "{} {} -> {st} {reply}", r.method, r.path);
-        if let Some(id) = r.slice {
-            numbers.insert(id, reply["number"].as_u64().unwrap());
+        // a request about a PR not made yet names it `{pr:<slice>}` in its path (the cake label)
+        let made: Vec<(String, u64)> = numbers.iter().map(|(k, v): (&String, &u64)| (k.clone(), *v)).collect();
+        let path = cake_gh::substitute_path(&r.path, &made).unwrap();
+        let (st, reply) = http(addr, &r.method, &path, Some(body)).await;
+        assert!(st < 300, "{} {path} -> {st} {reply}", r.method);
+        if let (Some(id), Some(n)) = (r.slice, reply["number"].as_u64()) {
+            numbers.insert(id, n);
         }
     }
     let f = fake.lock().unwrap();

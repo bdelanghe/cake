@@ -15,7 +15,13 @@ fn cut(extra: &str) -> Cut {
 
 #[test]
 fn a_chain_becomes_three_prs_then_one_stack_bottom_to_top() {
-    let reqs = plan_pr(&cut(""), "bdelanghe/cake-demo").unwrap();
+    let all = plan_pr(&cut(""), "bdelanghe/cake-demo").unwrap();
+    // every PR carries the cake label: one set-labels request after each create
+    let labels: Vec<_> = all.iter().filter(|r| r.path.ends_with("/labels")).collect();
+    assert_eq!(labels.len(), 3, "{all:#?}");
+    assert!(labels.iter().all(|r| r.method == "PUT" && r.body == json!({"labels": ["cake"]})));
+    assert_eq!(labels[0].path, "/repos/bdelanghe/cake-demo/issues/{pr:pr/1}/labels");
+    let reqs: Vec<_> = all.iter().filter(|r| !r.path.ends_with("/labels")).collect();
     assert_eq!(reqs.len(), 4, "3 PRs + 1 stack: {reqs:#?}");
     assert_eq!(reqs[0].method, "POST");
     assert_eq!(reqs[0].path, "/repos/bdelanghe/cake-demo/pulls");
@@ -175,7 +181,8 @@ fn branches_follow_the_plans_naming_rule_and_a_pinned_head_is_kept() {
     // no outcome: the slug is the id's
     assert_eq!(cake_gh::head_of(&c, "02-z"), "stack/3-02z");
     let reqs = plan_pr(&c, "o/r").unwrap();
-    assert_eq!(reqs[1].body["base"], "stack/1-agents-run-from");
+    let creates: Vec<_> = reqs.iter().filter(|r| r.path.ends_with("/pulls")).collect();
+    assert_eq!(creates[1].body["base"], "stack/1-agents-run-from");
     assert_eq!(
         cake_gh::reader_title(1, 15, " Agents run from pinned binaries "),
         "1/15 Agents run from pinned binaries"

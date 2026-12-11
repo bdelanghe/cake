@@ -12,6 +12,27 @@ use cake_core::tree::{tree_check, units};
 const NO_STATE: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state");
 
 /// The cake binary, with [`NO_STATE`] as its state folder.
+/// the requests serve pr makes, but for the `cake` label every PR it serves carries (each checked here)
+fn but_labels(v: &serde_json::Value) -> Vec<serde_json::Value> {
+    let (labels, rest): (Vec<_>, Vec<_>) = v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition(|r| r["path"].as_str().unwrap().ends_with("/labels"));
+    for l in &labels {
+        assert_eq!(l["method"], "PUT", "{l}");
+        assert!(
+            l["body"]["labels"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("cake")),
+            "{l}"
+        );
+    }
+    rest
+}
+
 fn cake_bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
     c.env("XDG_STATE_HOME", NO_STATE);
@@ -983,7 +1004,7 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
         "pinned = ready for review"
     );
     assert_eq!(
-        v["requests"][1]["body"]["draft"], true,
+        but_labels(&v)[1]["body"]["draft"], true,
         "pr/2 is still planning"
     );
     assert!(cake(&["ice", "--check"]).status.success());
@@ -1115,12 +1136,17 @@ fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
     };
     let all = run(&[]);
     assert_eq!(
-        all["requests"].as_array().unwrap().len(),
+        but_labels(&all).len(),
         4,
         "2 PRs, pr/1's reviewer, the stack"
     );
+    assert_eq!(
+        all["requests"].as_array().unwrap().len(),
+        6,
+        "and each PR's cake label"
+    );
     let one = run(&["--only", "pr/1"]);
-    let reqs = one["requests"].as_array().unwrap();
+    let reqs = &but_labels(&one);
     let paths: Vec<&str> = reqs.iter().map(|r| r["path"].as_str().unwrap()).collect();
     assert_eq!(
         paths,
@@ -1165,7 +1191,7 @@ fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_t
             .starts_with("> **1/2 · A5 is kept · ready**\n\n`fix(a): a5 survives`\n\n")
     );
     assert_eq!(
-        v["requests"][1]["body"]["title"], "two",
+        but_labels(&v)[1]["body"]["title"], "two",
         "no outcome: the subject stays the title"
     );
 }
@@ -1195,8 +1221,13 @@ fn serve_pr_dry_run_prints_the_requests_and_sends_nothing() {
     let o = run(&["--github-repo", "o/r", "--dry-run"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    let reqs = v["requests"].as_array().unwrap();
+    let reqs = but_labels(&v);
     assert_eq!(reqs.len(), 3, "2 PRs + 1 stack");
+    assert_eq!(
+        v["requests"].as_array().unwrap().len(),
+        5,
+        "and each PR's cake label"
+    );
     assert_eq!(reqs[2]["path"], "/repos/o/r/stacks");
     assert_eq!(v["iced"], true, "serve pr checks the cake is iced first");
     // without --dry-run the real path is not built: it must refuse, not guess
@@ -1280,12 +1311,8 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    let paths: Vec<&str> = v["requests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["path"].as_str().unwrap())
-        .collect();
+    let reqs = but_labels(&v);
+    let paths: Vec<&str> = reqs.iter().map(|r| r["path"].as_str().unwrap()).collect();
     // the open PR's body is not what the repo derives: patched; pr/2 is created; the stack made
     assert_eq!(
         paths,
@@ -1297,14 +1324,14 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         "{v}"
     );
     assert!(
-        v["requests"][0]["body"]["body"]
+        reqs[0]["body"]["body"]
             .as_str()
             .unwrap()
             .contains("1 of 2 · into `main` · under `cake/pr/2`")
     );
-    assert_eq!(v["requests"][1]["body"]["base"], "cake/pr/1");
+    assert_eq!(reqs[1]["body"]["base"], "cake/pr/1");
     assert_eq!(
-        v["requests"][2]["body"]["pull_requests"],
+        reqs[2]["body"]["pull_requests"],
         serde_json::json!([1, {"$pr": "pr/2"}]),
         "the open PR keeps its number"
     );
@@ -1314,7 +1341,8 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         .iter()
         .map(|d| d["field"].as_str().unwrap())
         .collect();
-    assert_eq!(fields, ["body", "pr", "stack"]);
+    // the open PR was cut before every PR carried the cake label: it gets it
+    assert_eq!(fields, ["body", "labels", "pr", "stack"]);
     let states: Vec<&str> = v["branches"]
         .as_array()
         .unwrap()
