@@ -3,6 +3,12 @@
 //! `cake` of this run gets that copy. A plan file on the host cannot change what an order says or sends.
 //! A target whose wip is on a box (`box = { url, branch }`) has it fetched from there first, when the
 //! serving clone lacks it, and held to the pinned commit (`from_box`).
+//!
+//! A target's `wip` may instead name a branch (`wip/*`). Then the commit is chosen when an order is
+//! made, never after it is signed: `signed-orders` reads origin's head of that branch (`Wip::Head`),
+//! bakes and hashes from that commit, and prints it in the order line (`... wip <commit> plan ...`),
+//! so the signature names exactly the commit that is baked. `signed-serve` reads no head
+//! (`Wip::Order`): each order is carried out from the commit it names (`at_order`).
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
@@ -26,10 +32,25 @@ impl Drop for Plans {
     }
 }
 
+/// Where the commit of a target whose `wip` is a branch comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wip {
+    /// origin's head of the branch, read now: what `signed-orders` lists an order for
+    Head,
+    /// the commit each order names (`at_order`): what `signed-serve` carries out
+    Order,
+}
+
+/// A full commit id: 40 hex digits.
+fn is_commit(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Replace each target's `plan` with a copy of the one committed in its wip. A target whose plan
 /// cannot be read that way keeps the reason in `unread`: it gets no order and nothing of it is sent,
-/// and the other targets are not affected.
-pub fn pin(targets: &mut Targets) -> Result<Plans> {
+/// and the other targets are not affected. A target whose `wip` is a branch keeps it in
+/// `wip_branch`; with `Wip::Head` its `wip` becomes origin's head of it, read now.
+pub fn pin(targets: &mut Targets, at: Wip) -> Result<Plans> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let name = format!("cake-plans-{}-{}", std::process::id(), now.as_nanos());
     let dir = std::env::temp_dir().join(name);
@@ -42,7 +63,26 @@ pub fn pin(targets: &mut Targets) -> Result<Plans> {
         t.source = t.plan.display().to_string();
         let copy = plans.0.join(format!("{i}.toml"));
         let pins = plans.0.join(format!("{i}.pins"));
-        match committed(t) {
+        let read = if is_commit(&t.wip) {
+            committed(t)
+        } else {
+            match wip_branch(t).map(str::to_string) {
+                Err(e) => Err(e),
+                Ok(b) => {
+                    t.wip_branch = Some(b.clone());
+                    match at {
+                        Wip::Head => head(t).and_then(|c| {
+                            t.wip = c;
+                            committed(t)
+                        }),
+                        Wip::Order => Err(anyhow::anyhow!(
+                            "the wip is the branch {b}: it is read at the commit each order names"
+                        )),
+                    }
+                }
+            }
+        };
+        match read {
             Ok(text) => {
                 std::fs::write(&copy, text)?;
                 // the pins beside the plan, from the same commit: absent there, the copy is never
@@ -59,6 +99,100 @@ pub fn pin(targets: &mut Targets) -> Result<Plans> {
     Ok(plans)
 }
 
+/// The target an order is carried out on. `named` is the wip commit the order names, if it names one.
+/// A pinned target is itself (`None`), and an order naming another commit is refused. A target whose
+/// wip is a branch needs the commit named: it is fetched from origin's branch when the clone lacks it,
+/// and the plan is read from it, as `pin` reads a pinned wip's. Nothing is pushed.
+pub fn at_order(t: &Target, named: Option<&str>, plans: &Plans) -> Result<Option<Target>> {
+    let Some(branch) = &t.wip_branch else {
+        return match named {
+            Some(w) if w != t.wip => bail!(
+                "the order names wip {w}, and {} is pinned to {}",
+                t.repo,
+                t.wip
+            ),
+            _ => Ok(None),
+        };
+    };
+    let Some(wip) = named else {
+        bail!(
+            "the wip of {} is the branch {branch}, so its order names the commit it was listed at (`cake serve {} ... wip <commit> plan <sha256>`; `cake signed-orders` prints it)",
+            t.repo,
+            t.repo
+        );
+    };
+    let mut at = t.clone();
+    at.wip = wip.to_string();
+    at.unread = None;
+    at.plan = PathBuf::from(&t.source);
+    if !has_commit(&at.clone, wip) {
+        fetch_origin(&at, branch)?;
+        if !has_commit(&at.clone, wip) {
+            bail!(
+                "the order's wip {wip} is neither in {} nor on origin's {branch}",
+                at.clone.display()
+            );
+        }
+    }
+    let text = committed(&at)?;
+    let stem = format!("{}.{wip}", t.repo.replace('/', "_"));
+    let copy = plans.0.join(format!("{stem}.toml"));
+    std::fs::write(&copy, text)?;
+    // the pins come from the commit the order names too, never from the commit it was listed at
+    let pins = plans.0.join(format!("{stem}.pins"));
+    if let Some(p) = committed_pins(&at)? {
+        std::fs::write(&pins, p)?;
+    }
+    at.plan = copy;
+    at.pins = pins;
+    Ok(Some(at))
+}
+
+/// The target's wip branch (`wip_branch`, else `wip`), when it may be one: `wip/*`, a valid branch
+/// name, and no box (a box is held to a pinned commit).
+fn wip_branch(t: &Target) -> Result<&str> {
+    let b = t.wip_branch.as_deref().unwrap_or(t.wip.as_str());
+    if !b.starts_with("wip/")
+        || git(&t.clone, &["check-ref-format", &format!("refs/heads/{b}")]).is_err()
+    {
+        bail!(
+            "the target's wip `{b}` is not a full commit id, nor a wip branch (wip/*), so it pins nothing"
+        );
+    }
+    if t.from_box.is_some() {
+        bail!(
+            "the target's wip is the branch {b} and it names a box; a box's wip is a pinned commit: name it"
+        );
+    }
+    Ok(b)
+}
+
+fn has_commit(clone: &Path, c: &str) -> bool {
+    git(clone, &["cat-file", "-e", &format!("{c}^{{commit}}")]).is_ok()
+}
+
+/// Where origin's head of a wip branch is kept in the serving clone: never a branch of its own.
+fn kept_head(branch: &str) -> String {
+    format!("refs/cake/wip/{branch}")
+}
+
+/// Fetch origin's `branch` into `kept_head` (its objects, that ref and `FETCH_HEAD`; nothing else).
+fn fetch_origin(t: &Target, branch: &str) -> Result<()> {
+    fetch(t, "origin", "origin", branch, &kept_head(branch))
+}
+
+/// Origin's head of the target's wip branch, read now: fetched into the serving clone, so the
+/// commit is there to bake.
+fn head(t: &Target) -> Result<String> {
+    let branch = wip_branch(t)?.to_string();
+    fetch_origin(t, &branch)?;
+    git(
+        &t.clone,
+        &["rev-parse", "-q", "--verify", &format!("{}^{{commit}}", kept_head(&branch))],
+    )
+    .with_context(|| format!("origin's head of the wip branch {branch}"))
+}
+
 /// The plan as the pinned wip holds it.
 fn committed(t: &Target) -> Result<Vec<u8>> {
     let inside = |p: &Path| p.components().all(|c| matches!(c, Component::Normal(_)));
@@ -69,7 +203,7 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
             live().display()
         );
     }
-    if t.wip.len() != 40 || !t.wip.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_commit(&t.wip) {
         bail!("the target's wip `{}` is not a full commit id, so it pins nothing", t.wip);
     }
     if let Some(b) = &t.from_box {
@@ -122,7 +256,7 @@ fn committed_pins(t: &Target) -> Result<Option<Vec<u8>>> {
 /// A wip on a box without push credentials, as the targets file declares it:
 /// `box = { url = "<git url or path>", branch = "wip/<name>" }`. The serving clone fetches the
 /// branch from there; nothing is ever pushed to it.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WipBox {
     pub url: String,
@@ -205,8 +339,7 @@ fn run_within(
 /// whatever it waits on. A URL that is the name of one of the clone's remotes is
 /// refused: git would fetch from that remote, not from the box the targets file meant.
 fn from_box(t: &Target, b: &WipBox) -> Result<()> {
-    let present = git(&t.clone, &["cat-file", "-e", &format!("{}^{{commit}}", t.wip)]).is_ok();
-    if present {
+    if has_commit(&t.clone, &t.wip) {
         return Ok(());
     }
     let url = b.url.trim();
@@ -226,6 +359,21 @@ fn from_box(t: &Target, b: &WipBox) -> Result<()> {
         bail!("the target's box branch {branch:?} is not a wip branch (wip/*); nothing was fetched");
     }
     let kept = format!("refs/cake/box/{branch}");
+    fetch(t, url, &format!("the box {url:?}"), branch, &kept)?;
+    let got = git(&t.clone, &["rev-parse", "-q", "--verify", &format!("{kept}^{{commit}}")])?;
+    if got != t.wip {
+        bail!(
+            "the box {url:?} holds {got} for {branch:?}, not the pinned wip {}: nothing is ordered or sent from it until the pin and the box agree",
+            t.wip
+        );
+    }
+    Ok(())
+}
+
+/// Fetch `branch` from `from` (a box's URL, or `origin`) into the serving clone's `kept` ref, with
+/// the limits `from_box` describes: file, ssh and https only, no prompt, no stall past
+/// `BOX_FETCH_DEADLINE`. `what` names `from` in an error.
+fn fetch(t: &Target, from: &str, what: &str, branch: &str, kept: &str) -> Result<()> {
     let mut fetch = Command::new("git");
     fetch
         .arg("-C")
@@ -233,7 +381,7 @@ fn from_box(t: &Target, b: &WipBox) -> Result<()> {
         .args(["-c", "protocol.ext.allow=never"])
         .args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20"])
         .args(["fetch", "-q", "--no-tags", "--"])
-        .arg(url)
+        .arg(from)
         .arg(format!("+refs/heads/{branch}:{kept}"))
         .env("GIT_ALLOW_PROTOCOL", "file:ssh:https")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -244,19 +392,12 @@ fn from_box(t: &Target, b: &WipBox) -> Result<()> {
         .stdin(std::process::Stdio::null());
     let Some((status, stderr)) = run_within(fetch, BOX_FETCH_DEADLINE)? else {
         bail!(
-            "fetch the wip {branch:?} from the box {url:?}: stopped after {} seconds, the most a box fetch may take",
+            "fetch the wip {branch:?} from {what}: stopped after {} seconds, the most a wip fetch may take",
             BOX_FETCH_DEADLINE.as_secs()
         );
     };
     if !status.success() {
-        bail!("fetch the wip {branch:?} from the box {url:?}: {stderr}");
-    }
-    let got = git(&t.clone, &["rev-parse", "-q", "--verify", &format!("{kept}^{{commit}}")])?;
-    if got != t.wip {
-        bail!(
-            "the box {url:?} holds {got} for {branch:?}, not the pinned wip {}: nothing is ordered or sent from it until the pin and the box agree",
-            t.wip
-        );
+        bail!("fetch the wip {branch:?} from {what}: {stderr}");
     }
     Ok(())
 }
