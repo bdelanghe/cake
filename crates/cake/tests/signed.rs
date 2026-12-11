@@ -536,6 +536,49 @@ fn an_order_shows_every_person_and_label_and_a_draft_asks_nobody() {
 }
 
 #[test]
+fn a_slice_plated_in_the_wip_is_ordered_ready_and_a_pins_file_in_the_clone_changes_nothing() {
+    let w = world();
+    pr_1_also(&w, "draft=true\n");
+    pin_the_plan(&w);
+    let draft = String::from_utf8(orders(&w, &["--slice", "pr/1"]).stdout).unwrap();
+    assert!(draft.contains("opens a new pull request as a draft"), "{draft}");
+    // a pins file in the serving clone's own folder is not the wip's: the order stays as it was
+    let draft_sha = plan_sha(&w);
+    std::fs::write(
+        w.work.join("cake.pins"),
+        "[[pin]]\nslice='pr/1'\ntree='0'\nbody_sha256='0'\n",
+    )
+    .unwrap();
+    assert_eq!(plan_sha(&w), draft_sha);
+    std::fs::remove_file(w.work.join("cake.pins")).unwrap();
+    // plated beside the plan and committed in the wip: the order makes it ready
+    let o = cake(
+        &w,
+        &["plate", "pr/1", "--plan", PLAN, "--wip", "wip", "--pins", "cake/live/cake.pins"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let old = git(&w.work, &["rev-parse", "wip"]);
+    git(&w.work, &["add", "cake/live/cake.pins"]);
+    git(&w.work, &["commit", "-q", "--amend", "--no-edit"]);
+    let new = git(&w.work, &["rev-parse", "wip"]);
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, t.replace(&old, &new)).unwrap();
+    let ready = String::from_utf8(orders(&w, &["--slice", "pr/1"]).stdout).unwrap();
+    assert!(ready.contains("opens a new pull request ready for review"), "{ready}");
+    assert_ne!(plan_sha(&w), draft_sha);
+    // and serve, re-deriving it with the same pins, sends it ready
+    let line = ready.lines().last().unwrap();
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("pr/1: served "), "{calls}");
+    assert!(!calls.contains("\"draft\":true"), "{calls}");
+}
+
+#[test]
 fn an_order_signed_before_a_person_was_added_or_the_code_changed_sends_nothing() {
     let w = world();
     let old = plan_sha(&w);
