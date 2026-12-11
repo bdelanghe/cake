@@ -141,7 +141,7 @@ States: steps, credits.
 
 ### generator
 
-States: plate, feet, tiers, sponge-1, sponge-2, sponge-3, pattern, filling, frosting, drip, piping, sprinkles, topper, accessory, gloves, prop, trim, hold, shoes, mood.
+States: plate, feet, shape, tiers, sponge-1, sponge-2, sponge-3, pattern, filling, frosting, drip, piping, sprinkles, topper, accessory, gloves, prop, trim, hold, shoes, mood.
 
 - When to use: To show the parts in the design system. In the shop, nobody picks.
 - Do: Add a part as a word in its list and a shape, or a colour rule, of the same name.
@@ -153,6 +153,7 @@ A hash of `cake-v1/layer/owner/name` picks each layer:
 
 - plate: plate, stand, doily.
 - feet: shoes, boots, paws.
+- shape: round, tall, wide, tower.
 - tiers: 2, 3.
 - sponge-1: lemon, honey, berry, grape, sky, mint.
 - sponge-2: lemon, honey, berry, grape, sky, mint. Clash: steps on past a flavour another sponge of the cake already has.

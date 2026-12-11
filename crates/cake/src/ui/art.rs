@@ -113,6 +113,8 @@ fn roll_but(name: &str, layer: &str, list: &'static [&'static str], bad: impl Fn
 /// shape (or, for a colour, a rule in `ui.css`) of the same name.
 const PLATES: [&str; 3] = ["plate", "stand", "doily"];
 const FEET: [&str; 3] = ["shoes", "boots", "paws"];
+/// The build of the tiers: what tells one cake from another across the room, before its colours.
+const SHAPES: [&str; 4] = ["round", "tall", "wide", "tower"];
 const FLAVOURS: [&str; 6] = ["lemon", "honey", "berry", "grape", "sky", "mint"];
 const PATTERNS: [&str; 4] = ["plain", "stripes", "dots", "checks"];
 const FILLINGS: [&str; 4] = ["berry", "cream", "cherry", "grape"];
@@ -147,10 +149,11 @@ const SPONGE_CLASH: &str = "steps on past a flavour another sponge of the cake a
 const NOT_A_SPONGE: &str = "steps on past the flavour of any of the cake's sponges";
 
 /// Every layer a cake rolls, bottom to top.
-pub const LAYERS: [Layer; 19] = [
+pub const LAYERS: [Layer; 20] = [
     Layer { name: "plate", parts: &PLATES, says: "what the cake stands on", clash: "" },
     Layer { name: "feet", parts: &FEET, says: "its two feet, over the edge of the plate", clash: "" },
-    Layer { name: "tiers", parts: &["2", "3"], says: "how many tiers are stacked; the bottom one is always the same", clash: "" },
+    Layer { name: "shape", parts: &SHAPES, says: "the build of its tiers: round, tall and narrow, wide and low, or a tower of steps; its slices are cut to the same build", clash: "" },
+    Layer { name: "tiers", parts: &["2", "3"], says: "how many tiers are stacked; the bottom one always has room for the face", clash: "" },
     Layer { name: "sponge-1", parts: &FLAVOURS, says: "the flavour of the bottom tier; its cheeks follow it", clash: "" },
     Layer { name: "sponge-2", parts: &FLAVOURS, says: "the flavour of the second tier", clash: SPONGE_CLASH },
     Layer { name: "sponge-3", parts: &FLAVOURS, says: "the flavour of the third tier, when there is one", clash: SPONGE_CLASH },
@@ -245,6 +248,7 @@ pub struct Look {
     name: String,
     plate: &'static str,
     feet: &'static str,
+    shape: &'static str,
     tiers: usize,
     sponge: [&'static str; 3],
     pattern: &'static str,
@@ -282,6 +286,7 @@ impl Look {
             name: name.to_string(),
             plate: of("plate", &PLATES),
             feet: of("feet", &FEET),
+            shape: of("shape", &SHAPES),
             tiers: 2 + roll(name, "tiers", 2),
             sponge,
             pattern: of("pattern", &PATTERNS),
@@ -322,6 +327,7 @@ impl Look {
         match layer {
             "plate" => self.plate = part,
             "feet" => self.feet = part,
+            "shape" => self.shape = part,
             "tiers" => self.tiers = part.parse().ok()?,
             "sponge-1" | "sponge-2" | "sponge-3" => {
                 let at = usize::from(layer.as_bytes()[7] - b'1');
@@ -381,6 +387,7 @@ impl Look {
         Some(match layer {
             "plate" => self.plate,
             "feet" => self.feet,
+            "shape" => self.shape,
             "tiers" => if self.tiers == 2 { "2" } else { "3" },
             "sponge-1" => self.sponge[0],
             "sponge-2" => self.sponge[1],
@@ -406,7 +413,8 @@ impl Look {
     /// the motion on these. Every value is one of the words above, never text from outside.
     fn data(&self) -> String {
         format!(
-            " data-recipe=\"{RECIPE}\" data-sponge=\"{}\" data-sponge-2=\"{}\" data-sponge-3=\"{}\" data-pattern=\"{}\" data-filling=\"{}\" data-frosting=\"{}\" data-gloves=\"{}\" data-topper=\"{}\" data-prop=\"{}\" data-trim=\"{}\" data-hold=\"{}\" data-shoes=\"{}\"",
+            " data-recipe=\"{RECIPE}\" data-shape=\"{}\" data-sponge=\"{}\" data-sponge-2=\"{}\" data-sponge-3=\"{}\" data-pattern=\"{}\" data-filling=\"{}\" data-frosting=\"{}\" data-gloves=\"{}\" data-topper=\"{}\" data-prop=\"{}\" data-trim=\"{}\" data-hold=\"{}\" data-shoes=\"{}\"",
+            self.shape,
             self.sponge[0],
             self.sponge[1],
             self.sponge[2],
@@ -440,15 +448,22 @@ struct Tier {
     bot: f64,
 }
 
-/// The tiers of a cake, bottom first. Every cake has the same bottom tier, tall enough for a whole
-/// face between its icing and its filling; what differs is what is stacked on it. The cut is always
-/// in the top tier, so a served slice never takes a piece of the face.
-fn tiers(n: usize) -> Vec<Tier> {
+/// The tiers of a cake of `shape`, `n` high, bottom first. Every bottom tier stands on the plate
+/// and is tall and wide enough for a whole face between its icing and its filling; the shape sets
+/// how wide and tall each tier is, so a round cake, a tall one, a wide one and a tower are told apart
+/// by their outline alone. The cut is always in the top tier, so a served slice never takes a piece
+/// of the face.
+fn tiers(shape: &str, n: usize) -> Vec<Tier> {
     let t = |rx: f64, ry: f64, top: f64, bot: f64| Tier { rx, ry, top, bot };
-    let base = t(50.0, 13.0, 55.0, 92.0);
-    match n {
-        2 => vec![base, t(34.0, 10.0, 29.0, 54.0)],
-        _ => vec![base, t(37.0, 10.0, 41.0, 54.0), t(25.0, 8.0, 24.0, 39.0)],
+    match (shape, n) {
+        ("tall", 2) => vec![t(41.0, 12.0, 49.0, 92.0), t(29.0, 9.0, 23.0, 48.0)],
+        ("tall", _) => vec![t(41.0, 12.0, 49.0, 92.0), t(31.0, 9.0, 36.0, 48.0), t(21.0, 7.0, 22.0, 35.0)],
+        ("wide", 2) => vec![t(52.0, 14.0, 63.0, 92.0), t(38.0, 11.0, 41.0, 62.0)],
+        ("wide", _) => vec![t(52.0, 14.0, 63.0, 92.0), t(41.0, 11.0, 50.0, 62.0), t(28.0, 9.0, 36.0, 49.0)],
+        ("tower", 2) => vec![t(46.0, 12.0, 60.0, 92.0), t(27.0, 8.0, 28.0, 59.0)],
+        ("tower", _) => vec![t(46.0, 12.0, 60.0, 92.0), t(32.0, 9.0, 45.0, 59.0), t(19.0, 6.0, 28.0, 44.0)],
+        (_, 2) => vec![t(48.0, 13.0, 55.0, 92.0), t(33.0, 10.0, 29.0, 54.0)],
+        _ => vec![t(48.0, 13.0, 55.0, 92.0), t(36.0, 10.0, 41.0, 54.0), t(24.0, 8.0, 24.0, 40.0)],
     }
 }
 
@@ -472,7 +487,7 @@ fn rim(t: &Tier, a: f64, down: f64) -> (f64, f64) {
 fn sparkle(x: f64, y: f64, r: f64) -> String {
     let k = r * 0.3;
     format!(
-        "<path class=\"sparkle\" d=\"M{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} Z\" fill=\"var(--accent-golden)\" stroke=\"{INK}\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/>",
+        "<path class=\"sparkle\" d=\"M{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} Z\" fill=\"var(--accent-golden)\" stroke=\"{INK}\" stroke-width=\"1.1\" stroke-linejoin=\"round\"/>",
         n(x),
         n(y - r),
         n(x + k),
@@ -495,7 +510,7 @@ fn sparkle(x: f64, y: f64, r: f64) -> String {
 /// A heart, its top dip at (`x`, `y`), `r` its half-width.
 fn heart(x: f64, y: f64, r: f64, fill: &str) -> String {
     format!(
-        "<path d=\"M{} {} C{} {} {} {} {} {} C{} {} {} {} {} {} Z\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>",
+        "<path d=\"M{} {} C{} {} {} {} {} {} C{} {} {} {} {} {} Z\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"1.4\" stroke-linejoin=\"round\"/>",
         n(x),
         n(y),
         n(x - r * 0.9),
@@ -523,7 +538,7 @@ fn cream_rim(shape: &str, width: f64) -> String {
 fn topping(kind: &str, y: f64) -> String {
     match kind {
         "cherry" => format!(
-            "<path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"4.5\" stroke-linecap=\"round\"/><path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linecap=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"5.5\" fill=\"var(--accent-cherry)\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
+            "<path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"3.8\" stroke-linecap=\"round\"/><path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.4\" stroke-linecap=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"5.5\" fill=\"var(--accent-cherry)\" stroke=\"{INK}\" stroke-width=\"1.7\"/>",
             n(y - 4.0),
             y0 = n(y - 9.0)
         ),
@@ -532,16 +547,16 @@ fn topping(kind: &str, y: f64) -> String {
             for dx in [-9.0, 0.0, 9.0] {
                 let stick = format!("rect x=\"{}\" y=\"{}\" width=\"3\" height=\"10\"", n(CX + dx - 1.5), n(y - 11.0));
                 let flame = format!("circle cx=\"{}\" cy=\"{}\" r=\"2.5\"", n(CX + dx), n(y - 14.0));
-                s += &cream_rim(&stick, 4.0);
-                s += &cream_rim(&flame, 4.0);
+                s += &cream_rim(&stick, 3.2);
+                s += &cream_rim(&flame, 3.2);
                 s += &format!(
-                    "<{stick} fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.5\"/><{flame} fill=\"var(--accent-honey)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>"
+                    "<{stick} fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.1\"/><{flame} fill=\"var(--accent-honey)\" stroke=\"{INK}\" stroke-width=\"1.1\"/>"
                 );
             }
             s
         }
         "strawberry" => format!(
-            "<path d=\"M54 {} Q60 {} 66 {} Q64 {} 60 {} Q56 {} 54 {} Z\" fill=\"var(--accent-cherry)\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"2.5\" fill=\"var(--accent-leaf)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
+            "<path d=\"M54 {} Q60 {} 66 {} Q64 {} 60 {} Q56 {} 54 {} Z\" fill=\"var(--accent-cherry)\" stroke=\"{INK}\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"2.5\" fill=\"var(--accent-leaf)\" stroke=\"{INK}\" stroke-width=\"1.1\"/>",
             n(y - 8.0),
             n(y - 14.0),
             n(y - 8.0),
@@ -551,22 +566,22 @@ fn topping(kind: &str, y: f64) -> String {
             n(y - 8.0),
             n(y - 11.0)
         ),
-        "star" => star(CX, y - 6.0, 7.5, TRIM, 2.0),
+        "star" => star(CX, y - 6.0, 7.5, TRIM, 1.4),
         "flower" => {
             let mut s = String::new();
             for i in 0..5 {
                 let a = PI * (f64::from(i) / 2.5) - PI / 2.0;
                 s += &format!(
-                    "<circle cx=\"{}\" cy=\"{}\" r=\"4\" fill=\"{TRIM}\" stroke=\"{INK}\" stroke-width=\"2\"/>",
+                    "<circle cx=\"{}\" cy=\"{}\" r=\"4\" fill=\"{TRIM}\" stroke=\"{INK}\" stroke-width=\"1.4\"/>",
                     n(CX + 4.6 * a.cos()),
                     n(y - 7.0 + 4.6 * a.sin())
                 );
             }
-            s + &format!("<circle cx=\"{CX}\" cy=\"{}\" r=\"3\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.5\"/>", n(y - 7.0))
+            s + &format!("<circle cx=\"{CX}\" cy=\"{}\" r=\"3\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.1\"/>", n(y - 7.0))
         }
         "rainbow" => {
             let mut s = format!(
-                "<path d=\"M{} {y0} A10.5 10.5 0 0 1 {} {y0}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"12.5\" stroke-linecap=\"butt\"/>",
+                "<path d=\"M{} {y0} A10.5 10.5 0 0 1 {} {y0}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"11.2\" stroke-linecap=\"butt\"/>",
                 n(CX - 10.5),
                 n(CX + 10.5),
                 y0 = n(y)
@@ -583,7 +598,7 @@ fn topping(kind: &str, y: f64) -> String {
             s
         }
         "flag" => format!(
-            "<path d=\"M{CX} {} V{}\" stroke=\"var(--page-line)\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><path d=\"M{CX} {} l13 4.5 l-13 4.5 Z\" fill=\"{TRIM}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>",
+            "<path d=\"M{CX} {} V{}\" stroke=\"var(--page-line)\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><path d=\"M{CX} {} l13 4.5 l-13 4.5 Z\" fill=\"{TRIM}\" stroke=\"{INK}\" stroke-width=\"1.4\" stroke-linejoin=\"round\"/>",
             n(y + 1.0),
             n(y - 17.0),
             n(y - 17.0)
@@ -596,7 +611,7 @@ fn topping(kind: &str, y: f64) -> String {
 /// The crown of the cake of the day, standing on (`CX`, `y`).
 fn crown(y: f64) -> String {
     let mut s = format!(
-        "<path d=\"M49 {} L47 {} L53.5 {} L60 {} L66.5 {} L73 {} L71 {} Z\" fill=\"var(--crown)\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
+        "<path d=\"M49 {} L47 {} L53.5 {} L60 {} L66.5 {} L73 {} L71 {} Z\" fill=\"var(--crown)\" stroke=\"{INK}\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/>",
         n(y),
         n(y - 12.0),
         n(y - 6.0),
@@ -607,7 +622,7 @@ fn crown(y: f64) -> String {
     );
     for (x, dy, fill) in [(47.0, 12.0, "var(--accent-berry)"), (60.0, 15.0, "var(--accent-sky)"), (73.0, 12.0, "var(--accent-berry)")] {
         s += &format!(
-            "<circle cx=\"{}\" cy=\"{}\" r=\"2.6\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
+            "<circle cx=\"{}\" cy=\"{}\" r=\"2.6\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"1.1\"/>",
             n(x),
             n(y - dy)
         );
@@ -642,7 +657,7 @@ fn drips(t: &Tier, from: f64, to: f64, kind: &str) -> String {
         d += &format!(" Q{} {} {} {}", n(mid.0), n(mid.1 + hang * 2.0), n(x), n(y));
     }
     d += &format!(" A{} {} 0 0 1 {} {} Z", n(t.rx), n(t.ry), n(x0), n(y0));
-    format!("<path d=\"{d}\" fill=\"{DRIP}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>")
+    format!("<path d=\"{d}\" fill=\"{DRIP}\" stroke=\"{INK}\" stroke-width=\"1.4\" stroke-linejoin=\"round\"/>")
 }
 
 /// A spot on the front of a tier at angle `a`, `down` below its top, if the tier is whole there
@@ -705,7 +720,7 @@ fn sprinkling(t: &Tier, from: f64, to: f64, look: &Look, tier: usize) -> String 
             "capsules" => {
                 let tilt = if bits >> 16 & 1 == 0 { 1.6 } else { -1.6 };
                 format!(
-                    "<path d=\"M{} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"4\" stroke-linecap=\"round\"/><path d=\"M{} {} L{} {}\" stroke=\"{fill}\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>",
+                    "<path d=\"M{} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"3.4\" stroke-linecap=\"round\"/><path d=\"M{} {} L{} {}\" stroke=\"{fill}\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>",
                     n(x - 1.8),
                     n(y - tilt),
                     n(x + 1.8),
@@ -716,8 +731,8 @@ fn sprinkling(t: &Tier, from: f64, to: f64, look: &Look, tier: usize) -> String 
                     n(y + tilt)
                 )
             }
-            "pearls" => format!("<circle cx=\"{}\" cy=\"{}\" r=\"2\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"1\"/>", n(x), n(y)),
-            _ => star(x, y, 3.4, fill, 1.0),
+            "pearls" => format!("<circle cx=\"{}\" cy=\"{}\" r=\"2\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"0.8\"/>", n(x), n(y)),
+            _ => star(x, y, 3.4, fill, 0.8),
         };
     }
     s
@@ -735,14 +750,14 @@ fn piping(t: &Tier, from: f64, to: f64, kind: &str) -> String {
         let a = from + (to - from) * (k as f64) / (steps as f64);
         let (x, y) = rim(t, a, h);
         s += &match kind {
-            "beads" => format!("<circle cx=\"{}\" cy=\"{}\" r=\"2.6\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.3\"/>", n(x), n(y)),
+            "beads" => format!("<circle cx=\"{}\" cy=\"{}\" r=\"2.6\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.0\"/>", n(x), n(y)),
             "shells" => format!(
-                "<path d=\"M{} {} q3.2 -6.4 6.4 0 q-3.2 3 -6.4 0 Z\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.3\" stroke-linejoin=\"round\"/>",
+                "<path d=\"M{} {} q3.2 -6.4 6.4 0 q-3.2 3 -6.4 0 Z\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.0\" stroke-linejoin=\"round\"/>",
                 n(x - 3.2),
                 n(y + 1.0)
             ),
             _ => format!(
-                "<ellipse cx=\"{x}\" cy=\"{y}\" rx=\"3.6\" ry=\"2.1\" transform=\"rotate(-30 {x} {y})\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.3\"/>",
+                "<ellipse cx=\"{x}\" cy=\"{y}\" rx=\"3.6\" ry=\"2.1\" transform=\"rotate(-30 {x} {y})\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.0\"/>",
                 x = n(x),
                 y = n(y)
             ),
@@ -762,7 +777,7 @@ fn side(t: &Tier, from: f64, to: f64, look: &Look, tier: usize) -> String {
     let (bx, by) = rim(t, to, 0.0);
     let sponge = SPONGE[tier];
     let body = format!(
-        "<path d=\"M{} {} A{} {} 0 0 1 {} {} V{} A{} {} 0 0 0 {} {} Z\" fill=\"{sponge}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
+        "<path d=\"M{} {} A{} {} 0 0 1 {} {} V{} A{} {} 0 0 0 {} {} Z\" fill=\"{sponge}\" stroke=\"{INK}\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/>",
         n(ax),
         n(ay),
         n(t.rx),
@@ -775,6 +790,38 @@ fn side(t: &Tier, from: f64, to: f64, look: &Look, tier: usize) -> String {
         n(ax),
         n(ay + h)
     );
+    // flat shading, as the old films painted it: one even shade down the right of the tier, and
+    // one cream stroke of light down the left; no gradients
+    let mut body = body;
+    let (s0, s1) = (from.max(0.0), to.min(PI * 0.24));
+    if s1 - s0 > 0.02 {
+        let (ax, ay) = rim(t, s0, 0.0);
+        let (bx, by) = rim(t, s1, 0.0);
+        body += &format!(
+            "<path class=\"shade\" d=\"M{} {} A{} {} 0 0 1 {} {} V{} A{} {} 0 0 0 {} {} Z\" fill=\"{INK}\" fill-opacity=\"0.13\"/>",
+            n(ax),
+            n(ay),
+            n(t.rx),
+            n(t.ry),
+            n(bx),
+            n(by),
+            n(by + h - 1.0),
+            n(t.rx),
+            n(t.ry),
+            n(ax),
+            n(ay + h - 1.0)
+        );
+    }
+    let gleam = PI * 0.86;
+    if gleam > from + 0.03 && gleam < to - 0.03 {
+        let (x, y) = rim(t, gleam, 4.0);
+        body += &format!(
+            "<path class=\"gleam\" d=\"M{} {} V{}\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-opacity=\"0.8\"/>",
+            n(x),
+            n(y),
+            n(y + (h - 12.0).max(3.0))
+        );
+    }
     let inset = 0.04_f64.min((to - from) / 4.0);
     // on the bottom tier the filling runs under the face, near the foot
     let low = if tier == 0 { h - 3.6 } else { h * 0.72 };
@@ -831,7 +878,7 @@ fn cut_face(t: &Tier, a: f64) -> String {
     }
     let (x, y) = rim(t, a, 0.0);
     s + &format!(
-        "<path d=\"M{CX} {} L{} {} L{} {} L{CX} {} Z\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
+        "<path d=\"M{CX} {} L{} {} L{} {} L{CX} {} Z\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/>",
         n(t.top),
         n(x),
         n(y),
@@ -896,11 +943,15 @@ fn part_told(part: &str) -> Option<&'static str> {
 
 /// The mascot in words, for a screen reader: it matches the drawing.
 pub fn cake_told(slices: &[SliceState], look: &Look) -> String {
-    let who = if look.epic {
-        "a cake with a face, a crown"
-    } else {
-        "a cake with a face"
+    let build = match look.shape {
+        "tall" => "tall",
+        "wide" => "wide",
+        "tower" => "stepped",
+        _ => "round",
     };
+    let high = if look.tiers == 2 { "two" } else { "three" };
+    let crown = if look.epic { ", a crown" } else { "" };
+    let who = format!("a {build} {high}-tier cake with a face{crown}");
     let mut with = String::new();
     if let Some(wears) = part_told(look.accessory) {
         with += &format!(" and {wears}");
@@ -954,19 +1005,24 @@ pub fn pr_sticker(state: PrState) -> String {
     )
 }
 
-/// One open eye: cream with an ink edge, a pupil and a shine. Circles only.
+/// One open eye: cream with an ink edge, and a pie-cut pupil, a round pupil with a wedge taken out
+/// at the top left for its shine, as the cartoons of the old educational films drew them.
 fn eye(x: f64, y: f64, r: f64) -> String {
+    let (px, py, pr) = (x + r * 0.1, y + r * 0.1, r * 0.64);
+    // the wedge, from the middle of the pupil out between these two angles (up and to the left)
+    let (a0, a1) = (PI * 1.08, PI * 1.38);
     format!(
-        "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.8\"/><circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{INK}\"/><circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{CREAM}\"/>",
+        "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.3\"/><path d=\"M{} {} L{} {} A{r1} {r1} 0 1 1 {} {} Z\" fill=\"{INK}\"/>",
         n(x),
         n(y),
         n(r),
-        n(x + r * 0.1),
-        n(y + r * 0.1),
-        n(r * 0.64),
-        n(x - r * 0.15),
-        n(y - r * 0.2),
-        n(r * 0.25)
+        n(px),
+        n(py),
+        n(px + pr * a1.cos()),
+        n(py + pr * a1.sin()),
+        n(px + pr * a0.cos()),
+        n(py + pr * a0.sin()),
+        r1 = n(pr)
     )
 }
 
@@ -974,7 +1030,7 @@ fn eye(x: f64, y: f64, r: f64) -> String {
 fn edged(d: &str, width: f64) -> String {
     format!(
         "<path d=\"{d}\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"{d}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>",
-        n(width + 2.6),
+        n(width + 2.2),
         n(width)
     )
 }
@@ -984,14 +1040,14 @@ fn lid(x: f64, y: f64, r: f64, up: bool) -> String {
     let dip = if up { -r * 1.5 } else { r * 1.2 };
     edged(
         &format!("M{} {} q{} {} {} 0", n(x - r), n(y - dip * 0.25), n(r), n(dip), n(r * 2.0)),
-        2.2,
+        1.8,
     )
 }
 
 /// A grinning mouth with a tongue, its top lip centred on (`x`, `y`), `w` its half-width.
 fn grin(x: f64, y: f64, w: f64) -> String {
     format!(
-        "<path d=\"M{} {} Q{} {} {} {} Q{} {} {} {} Z\" fill=\"{INK}\" stroke=\"{CREAM}\" stroke-width=\"3\" paint-order=\"stroke\" stroke-linejoin=\"round\"/><path d=\"M{} {} q{} {} {} 0 q{} {} {} 0 Z\" fill=\"var(--tongue)\"/>",
+        "<path d=\"M{} {} Q{} {} {} {} Q{} {} {} {} Z\" fill=\"{INK}\" stroke=\"{CREAM}\" stroke-width=\"2.4\" paint-order=\"stroke\" stroke-linejoin=\"round\"/><path d=\"M{} {} q{} {} {} 0 q{} {} {} 0 Z\" fill=\"var(--tongue)\"/>",
         n(x - w),
         n(y),
         n(x),
@@ -1040,7 +1096,7 @@ fn face(f: &Face, mood: Mood, wears: &str) -> String {
     if wears == "glasses" {
         for x in [l, r] {
             s += &format!(
-                "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.8\"/>",
+                "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.3\"/>",
                 n(x),
                 n(f.y),
                 n(f.r * 1.55)
@@ -1060,7 +1116,7 @@ fn face(f: &Face, mood: Mood, wears: &str) -> String {
         "bow" => {
             let (x, y) = (l - f.r * 2.0, f.y - f.r * 1.6);
             s += &format!(
-                "<path d=\"M{x0} {y0} l-7 -4.6 v9.2 Z M{x0} {y0} l7 -4.6 v9.2 Z\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"4.2\" stroke-linejoin=\"round\"/><path d=\"M{x0} {y0} l-7 -4.6 v9.2 Z M{x0} {y0} l7 -4.6 v9.2 Z\" fill=\"{TRIM}\" stroke=\"{INK}\" stroke-width=\"1.8\" stroke-linejoin=\"round\"/><circle cx=\"{x0}\" cy=\"{y0}\" r=\"2.3\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.4\"/>",
+                "<path d=\"M{x0} {y0} l-7 -4.6 v9.2 Z M{x0} {y0} l7 -4.6 v9.2 Z\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"3.6\" stroke-linejoin=\"round\"/><path d=\"M{x0} {y0} l-7 -4.6 v9.2 Z M{x0} {y0} l7 -4.6 v9.2 Z\" fill=\"{TRIM}\" stroke=\"{INK}\" stroke-width=\"1.3\" stroke-linejoin=\"round\"/><circle cx=\"{x0}\" cy=\"{y0}\" r=\"2.3\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.0\"/>",
                 x0 = n(x),
                 y0 = n(y)
             );
@@ -1068,7 +1124,7 @@ fn face(f: &Face, mood: Mood, wears: &str) -> String {
         // the bridge of the glasses
         "glasses" => {
             s += &format!(
-                "<path d=\"M{} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"1.6\"/>",
+                "<path d=\"M{} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"1.2\"/>",
                 n(l + f.r * 1.55),
                 n(f.y),
                 n(r - f.r * 1.55),
@@ -1092,7 +1148,7 @@ fn face(f: &Face, mood: Mood, wears: &str) -> String {
             for (x, side) in [(l, -1.0), (r, 1.0)] {
                 for (dx, dy) in [(0.45, -1.0), (0.85, -0.7), (1.05, -0.25)] {
                     s += &format!(
-                        "<path d=\"M{} {} l{} {}\" stroke=\"{INK}\" stroke-width=\"1.5\" stroke-linecap=\"round\"/>",
+                        "<path d=\"M{} {} l{} {}\" stroke=\"{INK}\" stroke-width=\"1.1\" stroke-linecap=\"round\"/>",
                         n(x + side * dx * f.r),
                         n(f.y + dy * f.r),
                         n(side * dx * 2.6),
@@ -1110,7 +1166,7 @@ fn face(f: &Face, mood: Mood, wears: &str) -> String {
             n(m + 1.5)
         ),
         Mood::Eager => grin(f.x, m - 1.5, 5.0),
-        Mood::Cheeky => edged(&format!("M{} {} q7 7.5 13 -2", n(f.x - 6.5), n(m - 1.0)), 2.6),
+        Mood::Cheeky => edged(&format!("M{} {} q7 7.5 13 -2", n(f.x - 6.5), n(m - 1.0)), 2.1),
         Mood::Proud => grin(f.x, m - 2.5, 7.0),
     };
     if wears == "moustache" {
@@ -1123,13 +1179,55 @@ fn face(f: &Face, mood: Mood, wears: &str) -> String {
     s
 }
 
-/// One arm, from the cake's side out to a mitten.
+/// The way an arm from (`x`, `y`) to `dx`, `dy` away leaves its end, one long: the hand goes on
+/// along it.
+fn wrist(dx: f64, dy: f64) -> (f64, f64) {
+    // the end less the curve's second control point, (-0.4 dx, 0.75 dy)
+    let (ux, uy) = (dx * 1.4, dy * 0.25);
+    let len = ux.hypot(uy).max(0.001);
+    (ux / len, uy / len)
+}
+
+/// How far the middle of a mitten is past the end of its arm.
+const MITTEN_OUT: f64 = 3.4;
+/// A mitten's radius.
+const MITTEN_R: f64 = 4.3;
+
+/// Where the mitten of an arm from (`x`, `y`) to `dx`, `dy` away is: what the hand holds is here.
+fn hand(x: f64, y: f64, dx: f64, dy: f64) -> (f64, f64) {
+    let (ux, uy) = wrist(dx, dy);
+    (x + dx + ux * MITTEN_OUT, y + dy + uy * MITTEN_OUT)
+}
+
+/// One arm in the rubber-hose way of old cartoons: an even tube in a lazy S with no elbow, from the
+/// cake's side out to a big round mitten with a thumb and a cuff.
 fn arm(x: f64, y: f64, dx: f64, dy: f64, class: &str) -> String {
-    let d = format!("M{} {} q{} {} {} {}", n(x), n(y), n(dx), n(dy * 0.2), n(dx), n(dy));
+    let d = format!(
+        "M{} {} c{} {} {} {} {} {}",
+        n(x),
+        n(y),
+        n(dx * 1.6),
+        n(dy * 0.05),
+        n(-dx * 0.4),
+        n(dy * 0.75),
+        n(dx),
+        n(dy)
+    );
+    let (ux, uy) = wrist(dx, dy);
+    let (mx, my) = hand(x, y, dx, dy);
+    // the thumb, on the upper side of the mitten
+    let side = if dx < 0.0 { 1.0 } else { -1.0 };
+    let (px, py) = (-uy * side, ux * side);
+    let (tx, ty) = (mx + px * 3.6 - ux * 0.8, my + py * 3.6 - uy * 0.8);
+    // the cuff, across the wrist
+    let (cx, cy) = (x + dx + ux * 0.6, y + dy + uy * 0.6);
+    let cuff = format!("M{} {} L{} {}", n(cx - px * 3.2), n(cy - py * 3.2), n(cx + px * 3.2), n(cy + py * 3.2));
     format!(
-        "<g{class}><path d=\"{d}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"6\" stroke-linecap=\"round\"/><path d=\"{d}\" fill=\"none\" stroke=\"{GLOVE}\" stroke-width=\"2.8\" stroke-linecap=\"round\"/><circle cx=\"{}\" cy=\"{}\" r=\"3.6\" fill=\"{GLOVE}\" stroke=\"{INK}\" stroke-width=\"1.8\"/></g>",
-        n(x + dx),
-        n(y + dy)
+        "<g{class}><path d=\"{d}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"4.2\" stroke-linecap=\"round\"/><path d=\"{d}\" fill=\"none\" stroke=\"{GLOVE}\" stroke-width=\"2.4\" stroke-linecap=\"round\"/><circle cx=\"{}\" cy=\"{}\" r=\"1.9\" fill=\"{GLOVE}\" stroke=\"{INK}\" stroke-width=\"1.1\"/><circle cx=\"{}\" cy=\"{}\" r=\"{MITTEN_R}\" fill=\"{GLOVE}\" stroke=\"{INK}\" stroke-width=\"1.2\"/><path d=\"{cuff}\" stroke=\"{INK}\" stroke-width=\"3.8\" stroke-linecap=\"round\"/><path d=\"{cuff}\" stroke=\"{CREAM}\" stroke-width=\"2\" stroke-linecap=\"round\"/></g>",
+        n(tx),
+        n(ty),
+        n(mx),
+        n(my)
     )
 }
 
@@ -1142,17 +1240,17 @@ fn feet(kind: &str) -> String {
     for x in [38.0, 82.0] {
         s += &match kind {
             "boots" => format!(
-                "<path d=\"M{} 102 h9 v7 q4 .5 4 6.5 h-13 Z\" fill=\"{SHOES}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>",
+                "<path d=\"M{} 102 h9 v7 q4 .5 4 6.5 h-13 Z\" fill=\"{SHOES}\" stroke=\"{INK}\" stroke-width=\"1.4\" stroke-linejoin=\"round\"/>",
                 n(x - 6.5)
             ),
             "paws" => format!(
-                "<ellipse cx=\"{}\" cy=\"111\" rx=\"7\" ry=\"4.8\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M{} 112 v3 M{} 112 v3\" stroke=\"{INK}\" stroke-width=\"1.4\" stroke-linecap=\"round\"/>",
+                "<ellipse cx=\"{}\" cy=\"111\" rx=\"7\" ry=\"4.8\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.4\"/><path d=\"M{} 112 v3 M{} 112 v3\" stroke=\"{INK}\" stroke-width=\"1.0\" stroke-linecap=\"round\"/>",
                 n(x),
                 n(x - 2.2),
                 n(x + 2.2)
             ),
             _ => format!(
-                "<rect x=\"{}\" y=\"107\" width=\"13\" height=\"8.5\" rx=\"4.2\" fill=\"{SHOES}\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M{} 110 h4\" stroke=\"{CREAM}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/>",
+                "<rect x=\"{}\" y=\"107\" width=\"13\" height=\"8.5\" rx=\"4.2\" fill=\"{SHOES}\" stroke=\"{INK}\" stroke-width=\"1.4\"/><path d=\"M{} 110 h4\" stroke=\"{CREAM}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/>",
                 n(x - 6.5),
                 n(x - 2.0)
             ),
@@ -1172,31 +1270,31 @@ fn prop(kind: &str, x: f64, y: f64) -> String {
         let string = format!("M{} {} Q{} {} 9.5 {}", n(x), n(y), n(x - 3.0), n((y + top) / 2.0), n(top));
         // the string is cream edged with ink, as a stick is, so it shows on a light and a dark page
         return format!(
-            "<path d=\"{string}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"3\" stroke-linecap=\"round\"/><path d=\"{string}\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"1.2\" stroke-linecap=\"round\"/><ellipse cx=\"9.5\" cy=\"{}\" rx=\"7\" ry=\"8.5\" fill=\"{HOLD}\" stroke=\"{INK}\" stroke-width=\"1.8\"/>",
+            "<path d=\"{string}\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><path d=\"{string}\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"1.2\" stroke-linecap=\"round\"/><ellipse cx=\"9.5\" cy=\"{}\" rx=\"7\" ry=\"8.5\" fill=\"{HOLD}\" stroke=\"{INK}\" stroke-width=\"1.3\"/>",
             n(top - 8.5)
         );
     }
     let stick = format!("M{} {} L{} {}", n(x - 1.0), n(y + 5.0), n(tx), n(ty));
     let head = match kind {
         "spoon" => format!(
-            "<ellipse cx=\"{}\" cy=\"{}\" rx=\"4\" ry=\"5.5\" fill=\"var(--accent-honey)\" stroke=\"{INK}\" stroke-width=\"1.8\"/>",
+            "<ellipse cx=\"{}\" cy=\"{}\" rx=\"4\" ry=\"5.5\" fill=\"var(--accent-honey)\" stroke=\"{INK}\" stroke-width=\"1.3\"/>",
             n(tx),
             n(ty - 3.0)
         ),
         "lollipop" => format!(
-            "<circle cx=\"{x}\" cy=\"{y}\" r=\"6\" fill=\"{HOLD}\" stroke=\"{INK}\" stroke-width=\"1.8\"/><path d=\"M{x} {y} q3 -3 0 -4.4 q-4.6 0 -4 5\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/>",
+            "<circle cx=\"{x}\" cy=\"{y}\" r=\"6\" fill=\"{HOLD}\" stroke=\"{INK}\" stroke-width=\"1.3\"/><path d=\"M{x} {y} q3 -3 0 -4.4 q-4.6 0 -4 5\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/>",
             x = n(tx),
             y = n(ty - 4.0)
         ),
-        "wand" => star(tx, ty - 3.0, 6.0, HOLD, 1.6),
+        "wand" => star(tx, ty - 3.0, 6.0, HOLD, 1.2),
         _ => format!(
-            "<path d=\"M{} {} l11 4.5 l-9.5 5 Z\" fill=\"{HOLD}\" stroke=\"{INK}\" stroke-width=\"1.8\" stroke-linejoin=\"round\"/>",
+            "<path d=\"M{} {} l11 4.5 l-9.5 5 Z\" fill=\"{HOLD}\" stroke=\"{INK}\" stroke-width=\"1.3\" stroke-linejoin=\"round\"/>",
             n(tx),
             n(ty)
         ),
     };
     format!(
-        "<path d=\"{stick}\" stroke=\"{INK}\" stroke-width=\"3.4\" stroke-linecap=\"round\"/><path d=\"{stick}\" stroke=\"{CREAM}\" stroke-width=\"1.2\" stroke-linecap=\"round\"/>{head}"
+        "<path d=\"{stick}\" stroke=\"{INK}\" stroke-width=\"2.8\" stroke-linecap=\"round\"/><path d=\"{stick}\" stroke=\"{CREAM}\" stroke-width=\"1.2\" stroke-linecap=\"round\"/>{head}"
     )
 }
 
@@ -1211,15 +1309,18 @@ fn mascot(look: &Look, base: &Tier, mood: Mood) -> String {
     };
     let y = base.top + (base.bot - base.top) * 0.6;
     let (left, right) = (CX - base.rx, CX + base.rx);
+    // a wide cake reaches out less, so its mittens stay inside the picture
+    let reach = (left - MITTEN_R - MITTEN_OUT - 1.0).clamp(1.0, 5.5);
     let wave = if mood == Mood::Asleep { "" } else { " class=\"wave\"" };
     let mut s = layer("feet", look.feet, &feet(look.feet));
-    s += &layer("props", look.prop, &prop(look.prop, left - 5.5, y + dl));
-    s += &layer("arms", look.gloves, &(arm(left, y, -5.5, dl, "") + &arm(right, y, 5.5, dr, wave)));
+    let (hx, hy) = hand(left, y, -reach, dl);
+    s += &layer("props", look.prop, &prop(look.prop, hx, hy));
+    s += &layer("arms", look.gloves, &(arm(left, y, -reach, dl, "") + &arm(right, y, reach, dr, wave)));
     s += &layer("face", mood.name(), &face(&FACE, mood, look.accessory));
     let floats: String = match mood {
         Mood::Asleep => [(88.0, 34.0, 5.0), (97.0, 23.0, 6.5), (108.0, 9.0, 8.0)]
             .iter()
-            .map(|(x, y, k)| edged(&format!("M{} {} h{k} l-{k} {k} h{k}", n(*x), n(*y)), 2.0))
+            .map(|(x, y, k)| edged(&format!("M{} {} h{k} l-{k} {k} h{k}", n(*x), n(*y)), 1.6))
             .collect(),
         Mood::Proud if !look.epic => [(106.0, 26.0, 4.6), (24.0, 16.0, 2.8), (14.0, 30.0, 4.0)]
             .iter()
@@ -1251,11 +1352,11 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
         s += &layer("sparkles", "day", &sparkles);
     }
     s += &layer("plate", look.plate, &plate(look.plate));
-    let all = tiers(look.tiers);
+    let all = tiers(look.shape, look.tiers);
     let last = all.len() - 1;
     let icing = |t: &Tier| {
         format!(
-            "<ellipse cx=\"{CX}\" cy=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
+            "<ellipse cx=\"{CX}\" cy=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.7\"/>",
             n(t.top),
             n(t.rx),
             n(t.ry)
@@ -1303,7 +1404,7 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
         let (x1, y1) = rim(t, a1, 0.0);
         let large = if 2.0 * PI - 2.0 * half > PI { 1 } else { 0 };
         let top = format!(
-            "<path d=\"M{CX} {} L{} {} A{} {} 0 {large} 1 {} {} Z\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
+            "<path d=\"M{CX} {} L{} {} A{} {} 0 {large} 1 {} {} Z\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/>",
             n(t.top),
             n(x1),
             n(y1),
@@ -1332,7 +1433,7 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
             };
             let (x, y) = rim(t, a, 0.0);
             lines += &format!(
-                "<path class=\"score\" d=\"M{CX} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"1.5\" stroke-dasharray=\"3 2.5\" stroke-linecap=\"round\"/>",
+                "<path class=\"score\" d=\"M{CX} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"1.1\" stroke-dasharray=\"3 2.5\" stroke-linecap=\"round\"/>",
                 n(t.top),
                 n(x),
                 n(y)
@@ -1360,7 +1461,7 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
             );
             p += &side(t, f0, f1, look, last);
             p += &format!(
-                "<path d=\"M{CX} {} L{} {} A{} {} 0 0 1 {} {} Z\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
+                "<path d=\"M{CX} {} L{} {} A{} {} 0 0 1 {} {} Z\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/>",
                 n(t.top),
                 n(x0),
                 n(y0),
@@ -1389,13 +1490,13 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
 fn plate(kind: &str) -> String {
     const DISH: &str = "ellipse cx=\"60\" cy=\"96\" rx=\"57\" ry=\"15\"";
     const LEG: &str = "path d=\"M50 100 L43 117 H77 L70 100 Z\"";
-    let dish = format!("<{DISH} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>");
+    let dish = format!("<{DISH} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"1.7\"/>");
     // every rim is under every shape, so none cuts into a neighbour
-    let under = cream_rim(DISH, 5.5);
+    let under = cream_rim(DISH, 4.5);
     match kind {
         "stand" => format!(
-            "{under}{}<{LEG} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>{dish}",
-            cream_rim(LEG, 5.5)
+            "{under}{}<{LEG} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/>{dish}",
+            cream_rim(LEG, 4.5)
         ),
         "doily" => {
             let lace: Vec<String> = (0..=12)
@@ -1408,10 +1509,10 @@ fn plate(kind: &str) -> String {
                     )
                 })
                 .collect();
-            let rims: String = lace.iter().map(|c| cream_rim(c, 4.0)).collect();
+            let rims: String = lace.iter().map(|c| cream_rim(c, 3.2)).collect();
             let holes: String = lace
                 .iter()
-                .map(|c| format!("<{c} fill=\"var(--doily)\" stroke=\"{INK}\" stroke-width=\"1.6\"/>"))
+                .map(|c| format!("<{c} fill=\"var(--doily)\" stroke=\"{INK}\" stroke-width=\"1.2\"/>"))
                 .collect();
             under + &rims + &holes + &dish
         }
@@ -1419,26 +1520,42 @@ fn plate(kind: &str) -> String {
     }
 }
 
-/// One slice of the cake with `look`, cut and seen from the side with its rainbow inside. A
-/// served slice is on a plate with a fork beside it; a planned one has a dashed outline and no
-/// plate, because it has not left the cake.
+/// One slice of the cake with `look`, cut and seen from the side with its rainbow inside. It is a
+/// piece of that cake's own top tier: as long as the tier is wide and as tall as its side, in the
+/// tier's sponge at the rim with the cake's drip, sprinkles and a token of its topper on the icing,
+/// so a slice is known for its cake's. A served slice is on a plate with a fork beside it; a
+/// planned one has a dashed outline and no plate, because it has not left the cake.
 pub fn slice_svg(state: SliceState, look: &Look) -> String {
+    let all = tiers(look.shape, look.tiers);
+    let last = all.len() - 1;
+    let t = &all[last];
+    // the wedge, in the slice's own frame: from the middle of the cake at the left (x 6) out to the
+    // rim, standing on its foot (45 at the middle, 41 at the rim)
+    let len = (30.0 + t.rx * 0.5).clamp(38.0, 50.0);
+    let tall = (12.0 + (t.bot - t.top) * 0.45).clamp(18.0, 26.0);
+    let rim_x = 6.0 + len;
+    let (back, front) = (41.0 - tall, 48.0 - tall);
+    let apex = (6.0 + len * 0.625, back - 9.0);
+    // the face and its parts move with the middle of the cut face, and shrink with a short one
+    let fx = |x: f64| 6.0 + (x - 6.0) * len / 48.0;
+    let dy = 12.0 - tall / 2.0;
+    let k = (tall / 24.0).clamp(0.85, 1.0);
     let mut s = format!(
         "<svg class=\"slice-art\" viewBox=\"0 0 72 56\"{} aria-hidden=\"true\" focusable=\"false\">",
         look.data()
     );
-    let dash = if state == SliceState::Served { "" } else { " stroke-dasharray=\"4 3\"" };
+    let dash = if state == SliceState::Served { "" } else { " stroke-dasharray=\"3.5 2.5\"" };
     if state == SliceState::Served {
         // a little inside the picture's edge, so the rim is whole; rim and dish are one group,
         // which the page squashes as the slice lands
         const DISH: &str = "ellipse cx=\"31\" cy=\"47\" rx=\"28.5\" ry=\"6.5\"";
         s += "<g class=\"plate\">";
-        s += &cream_rim(DISH, 5.0);
-        s += &format!("<{DISH} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"2.5\"/>");
+        s += &cream_rim(DISH, 4.2);
+        s += &format!("<{DISH} fill=\"{PLATE}\" stroke=\"{INK}\" stroke-width=\"1.7\"/>");
         s += "</g>";
         // the fork: drawn twice, a cream edge under the ink, so it shows on the dark page too
         s += "<g class=\"fork\">";
-        for (colour, width) in [(CREAM, "5"), (INK, "2.2")] {
+        for (colour, width) in [(CREAM, "4"), (INK, "1.6")] {
             s += &format!(
                 "<path d=\"M66 22 V50 M62.5 10 V19 Q62.5 22 66 22 Q69.5 22 69.5 19 V10 M66 10 V19\" fill=\"none\" stroke=\"{colour}\" stroke-width=\"{width}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
             );
@@ -1447,42 +1564,124 @@ pub fn slice_svg(state: SliceState, look: &Look) -> String {
     }
     // the slice itself, as one group: the page drops a served one onto its plate
     s += "<g class=\"wedge\">";
-    // the cut face: six layers between the top edge (6,24)-(54,17) and the foot (6,45)-(54,41)
+    // the rim: a sliver of the top tier's own sponge, with its drip over the top
+    s += &format!(
+        "<path d=\"M{rx} {} L{} {} V{} L{rx} 41 Z\" fill=\"{}\" stroke=\"{INK}\" stroke-width=\"1.2\" stroke-linejoin=\"round\"{dash}/>",
+        n(back),
+        n(rim_x + 4.0),
+        n(back + 2.0),
+        n(42.5),
+        SPONGE[last],
+        rx = n(rim_x)
+    );
+    let hang = match look.drip {
+        "drops" => [5.5, 2.5, 5.5],
+        "ruffle" => [3.5, 3.5, 3.5],
+        _ => [4.5, 4.5, 4.5],
+    };
+    s += &format!(
+        "<path d=\"M{} {} L{} {} Q{} {} {} {} Q{} {} {} {} Q{} {} {} {} Z\" fill=\"{DRIP}\" stroke=\"{INK}\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/>",
+        n(rim_x - 1.0),
+        n(back),
+        n(rim_x + 4.0),
+        n(back + 2.0),
+        n(rim_x + 3.6),
+        n(back + 2.0 + hang[0] * 2.0),
+        n(rim_x + 2.6),
+        n(back + 1.6),
+        n(rim_x + 1.8),
+        n(back + 1.2 + hang[1] * 2.0),
+        n(rim_x + 1.0),
+        n(back + 0.8),
+        n(rim_x),
+        n(back + 0.8 + hang[2] * 2.0),
+        n(rim_x - 1.0),
+        n(back)
+    );
+    // the cut face: six layers between the top edge and the foot
     let bands = RAINBOW.len() as f64;
-    for (k, colour) in RAINBOW.iter().enumerate() {
-        let (f0, f1) = ((k as f64) / bands, ((k + 1) as f64) / bands);
+    for (j, colour) in RAINBOW.iter().enumerate() {
+        let (f0, f1) = ((j as f64) / bands, ((j + 1) as f64) / bands);
         s += &format!(
-            "<path class=\"layer\" d=\"M6 {} L54 {} L54 {} L6 {} Z\" fill=\"{colour}\"/>",
-            n(24.0 + 21.0 * f0),
-            n(17.0 + 24.0 * f0),
-            n(17.0 + 24.0 * f1),
-            n(24.0 + 21.0 * f1)
+            "<path class=\"layer\" d=\"M6 {} L{rx} {} L{rx} {} L6 {} Z\" fill=\"{colour}\"/>",
+            n(front + (45.0 - front) * f0),
+            n(back + (41.0 - back) * f0),
+            n(back + (41.0 - back) * f1),
+            n(front + (45.0 - front) * f1),
+            rx = n(rim_x)
         );
     }
     s += &format!(
-        "<path d=\"M6 24 L54 17 V41 L6 45 Z\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"{dash}/>"
+        "<path d=\"M6 {} L{rx} {} V41 L6 45 Z\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.7\" stroke-linejoin=\"round\"{dash}/>",
+        n(front),
+        n(back),
+        rx = n(rim_x)
     );
-    // the icing on top, in the cake's own sponge colour at its edge
+    // the icing on top, the cake's own frosting, with its sprinkles and a token of its topper
     s += &format!(
-        "<path d=\"M6 24 L36 8 L54 17 Z\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"{dash}/><circle cx=\"34\" cy=\"15\" r=\"3.2\" fill=\"{}\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
-        SPONGE[0]
+        "<path d=\"M6 {} L{} {} L{} {} Z\" fill=\"{ICING}\" stroke=\"{INK}\" stroke-width=\"1.7\" stroke-linejoin=\"round\"{dash}/>",
+        n(front),
+        n(apex.0),
+        n(apex.1),
+        n(rim_x),
+        n(back)
     );
+    if look.sprinkles != "none" {
+        for (j, (fa, fb)) in [(0.3, 0.5), (0.55, 0.3), (0.7, 0.62)].iter().enumerate() {
+            // a point on the icing: part way from the tip towards the apex, then towards the rim
+            let (ax, ay) = (6.0 + (apex.0 - 6.0) * fa, front + (apex.1 - front) * fa);
+            let (x, y) = (ax + (rim_x - ax) * fb * 0.5, ay + (back - ay) * fb * 0.5);
+            let fill = SPRINKLE[(j * 2) % 5];
+            s += &match look.sprinkles {
+                "capsules" => format!(
+                    "<path d=\"M{} {} L{} {}\" stroke=\"{fill}\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>",
+                    n(x - 1.4),
+                    n(y - 0.6),
+                    n(x + 1.4),
+                    n(y + 0.6)
+                ),
+                "pearls" => format!("<circle cx=\"{}\" cy=\"{}\" r=\"1.3\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"0.7\"/>", n(x), n(y)),
+                _ => star(x, y, 2.4, fill, 0.7),
+            };
+        }
+    }
+    let (tx, ty) = (6.0 + (apex.0 - 6.0) * 0.95 + (rim_x - apex.0) * 0.1, apex.1 + 5.5);
+    s += &match look.topper {
+        "star" => star(tx, ty - 1.0, 3.8, TRIM, 1.1),
+        "heart" => heart(tx, ty - 2.0, 2.2, TRIM),
+        _ => {
+            let fill = match look.topper {
+                "cherry" | "strawberry" => "var(--accent-cherry)",
+                "candles" => "var(--accent-honey)",
+                "rainbow" => "var(--accent-sky)",
+                "crown" => "var(--crown)",
+                _ => TRIM,
+            };
+            format!("<circle cx=\"{}\" cy=\"{}\" r=\"2.8\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"1.1\"/>", n(tx), n(ty))
+        }
+    };
     // the face, in the slice's own group so it lands with it: a served slice beams and holds its
     // fork; a planned one peeks out and waits
-    let cheeks = format!(
-        "<circle cx=\"18.5\" cy=\"34.5\" r=\"2\" fill=\"var(--cheek)\" stroke=\"{CREAM}\" stroke-width=\"0.8\"/><circle cx=\"43\" cy=\"31.5\" r=\"2\" fill=\"var(--cheek)\" stroke=\"{CREAM}\" stroke-width=\"0.8\"/>"
+    s += &format!(
+        "<circle cx=\"{}\" cy=\"{}\" r=\"2\" fill=\"var(--cheek)\" stroke=\"{CREAM}\" stroke-width=\"0.8\"/><circle cx=\"{}\" cy=\"{}\" r=\"2\" fill=\"var(--cheek)\" stroke=\"{CREAM}\" stroke-width=\"0.8\"/>",
+        n(fx(18.5)),
+        n(34.5 + dy),
+        n(fx(43.0)),
+        n(31.5 + dy)
     );
-    s += &cheeks;
     match state {
         SliceState::Served => {
-            s += &format!("<g class=\"eyes\">{}{}</g>", eye(23.0, 29.0, 4.2), eye(38.0, 27.0, 4.2));
-            s += &grin(31.0, 33.5, 3.8);
-            s += &arm(54.0, 33.0, 11.5, 2.5, "");
+            s += &format!("<g class=\"eyes\">{}{}</g>", eye(fx(23.0), 29.0 + dy, 4.2 * k), eye(fx(38.0), 27.0 + dy, 4.2 * k));
+            s += &grin(fx(31.0), 33.5 + dy, 3.8 * k);
+            let (y, reach) = (33.0 + dy, 66.0 - MITTEN_OUT - rim_x - 4.0);
+            s += &arm(rim_x + 4.0, y, reach, 2.5, "");
         }
         SliceState::Planned => {
-            s += &format!("<g class=\"eyes\">{}{}</g>", eye(23.0, 28.0, 4.0), eye(38.0, 26.0, 4.0));
+            s += &format!("<g class=\"eyes\">{}{}</g>", eye(fx(23.0), 28.0 + dy, 4.0 * k), eye(fx(38.0), 26.0 + dy, 4.0 * k));
             s += &format!(
-                "<circle cx=\"31\" cy=\"36\" r=\"1.9\" fill=\"{INK}\" stroke=\"{CREAM}\" stroke-width=\"1\"/>"
+                "<circle cx=\"{}\" cy=\"{}\" r=\"1.9\" fill=\"{INK}\" stroke=\"{CREAM}\" stroke-width=\"1\"/>",
+                n(fx(31.0)),
+                n(36.0 + dy)
             );
         }
     }
@@ -1503,7 +1702,7 @@ pub fn baker_svg(name: &str) -> String {
     let face = FACES[(h % 6) as usize];
     let cheeks = if (h >> 8) % 2 == 0 { "var(--cheek)" } else { "var(--cheek-red)" };
     format!(
-        "<svg class=\"baker-art\" viewBox=\"0 0 32 32\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"16\" cy=\"21\" r=\"9\" fill=\"{face}\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M9 13 Q5 12 6 8 Q7 4 11 5 Q13 1 17 2.5 Q21 1 22.5 5 Q27 4.5 26.5 9 Q26.5 12.5 23 13 Z\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/><g class=\"eyes\"><circle cx=\"12.6\" cy=\"20\" r=\"1.9\" fill=\"{INK}\"/><circle cx=\"19.4\" cy=\"20\" r=\"1.9\" fill=\"{INK}\"/><circle cx=\"12.2\" cy=\"19.4\" r=\"0.7\" fill=\"{CREAM}\"/><circle cx=\"19\" cy=\"19.4\" r=\"0.7\" fill=\"{CREAM}\"/></g><circle cx=\"10.5\" cy=\"23.5\" r=\"1.6\" fill=\"{cheeks}\"/><circle cx=\"21.5\" cy=\"23.5\" r=\"1.6\" fill=\"{cheeks}\"/><path d=\"M13 24.5 Q16 27.5 19 24.5\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></svg>"
+        "<svg class=\"baker-art\" viewBox=\"0 0 32 32\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"16\" cy=\"21\" r=\"9\" fill=\"{face}\" stroke=\"{INK}\" stroke-width=\"1.4\"/><path d=\"M9 13 Q5 12 6 8 Q7 4 11 5 Q13 1 17 2.5 Q21 1 22.5 5 Q27 4.5 26.5 9 Q26.5 12.5 23 13 Z\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.4\" stroke-linejoin=\"round\"/><g class=\"eyes\"><circle cx=\"12.6\" cy=\"20\" r=\"1.9\" fill=\"{INK}\"/><circle cx=\"19.4\" cy=\"20\" r=\"1.9\" fill=\"{INK}\"/><circle cx=\"12.2\" cy=\"19.4\" r=\"0.7\" fill=\"{CREAM}\"/><circle cx=\"19\" cy=\"19.4\" r=\"0.7\" fill=\"{CREAM}\"/></g><circle cx=\"10.5\" cy=\"23.5\" r=\"1.6\" fill=\"{cheeks}\"/><circle cx=\"21.5\" cy=\"23.5\" r=\"1.6\" fill=\"{cheeks}\"/><path d=\"M13 24.5 Q16 27.5 19 24.5\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.2\" stroke-linecap=\"round\"/></svg>"
     )
 }
 
@@ -1837,7 +2036,7 @@ mod tests {
     #[test]
     fn every_generated_cake_keeps_the_rules() {
         use std::collections::HashSet;
-        let mut met: [HashSet<&str>; 15] = Default::default();
+        let mut met: [HashSet<&str>; 16] = Default::default();
         for name in many() {
             let look = Look::of(&name);
             assert!((2..=3).contains(&look.tiers), "{name}: {} tiers", look.tiers);
@@ -1851,15 +2050,15 @@ mod tests {
             let parts = [
                 look.plate, look.feet, look.pattern, look.filling, look.frosting, look.drip,
                 look.piping, look.sprinkles, look.topper, look.accessory, look.gloves, look.prop,
-                look.trim, look.hold, look.shoes,
+                look.trim, look.hold, look.shoes, look.shape,
             ];
             for (seen, part) in met.iter_mut().zip(parts) {
                 seen.insert(part);
             }
         }
-        let lists: [&[&str]; 15] = [
+        let lists: [&[&str]; 16] = [
             &PLATES, &FEET, &PATTERNS, &FILLINGS, &FROSTINGS, &DRIPS, &PIPINGS, &SPRINKLINGS,
-            &TOPPERS, &ACCESSORIES, &GLOVES, &PROPS, &ACCENTS, &ACCENTS, &ACCENTS,
+            &TOPPERS, &ACCESSORIES, &GLOVES, &PROPS, &ACCENTS, &ACCENTS, &ACCENTS, &SHAPES,
         ];
         for (seen, list) in met.iter().zip(lists) {
             assert_eq!(seen.len(), list.len(), "parts never drawn: {list:?} met {seen:?}");
@@ -1889,7 +2088,7 @@ mod tests {
                 }
             }
             // every part the svg says is one of the listed ones, and nothing is left off the list
-            assert_eq!(look.data().matches("data-").count(), 13, "{name}");
+            assert_eq!(look.data().matches("data-").count(), 14, "{name}");
         }
         let said = LAYERS.iter().find(|l| l.name == "prop").map(|l| l.clash).unwrap_or_default();
         for big in BIG_TOPPERS {
@@ -2035,10 +2234,20 @@ mod tests {
     #[test]
     fn the_face_is_whole_on_the_bottom_tier_and_nothing_is_strewn_on_it() {
         let (x0, y0, x1, y1) = FACE_ZONE;
-        for count in [2, 3] {
-            let base = &tiers(count)[0];
-            assert!(y0 > base.top + 4.0 && y1 < base.bot + base.ry, "{count} tiers");
-            assert!(x0 > CX - base.rx && x1 < CX + base.rx, "{count} tiers");
+        for shape in SHAPES {
+            for count in [2, 3] {
+                let all = tiers(shape, count);
+                let base = &all[0];
+                assert!(y0 > base.top + 4.0 && y1 < base.bot + base.ry, "{shape} {count} tiers");
+                assert!(x0 > CX - base.rx && x1 < CX + base.rx, "{shape} {count} tiers");
+                // the bottom tier stands on the plate, each tier on the one under it, all inside the picture
+                assert_eq!(base.bot, 92.0, "{shape} {count} tiers");
+                for w in all.windows(2) {
+                    assert!(w[1].rx < w[0].rx && (w[1].bot - w[0].top).abs() <= 1.0, "{shape} {count} tiers");
+                }
+                let top = &all[all.len() - 1];
+                assert!(top.top - top.ry > 10.0 && CX + base.rx < 114.0, "{shape} {count} tiers");
+            }
         }
         assert!(FACE.x - FACE.gap - FACE.r > x0 && FACE.x + FACE.gap + FACE.r < x1);
         assert!(FACE.r >= 6.0, "the face has a least size");

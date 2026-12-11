@@ -103,7 +103,7 @@ fn generator_json_lists_every_layer_and_each_part_of_it_is_drawn() {
     let recipe: Value = serde_json::from_str(&std::fs::read_to_string(out.join("generator.json")).unwrap()).unwrap();
     assert_eq!(recipe["recipe"], "cake-v1");
     let layers = recipe["layers"].as_array().unwrap();
-    assert_eq!(layers.len(), 19);
+    assert_eq!(layers.len(), 20);
     for l in layers {
         let (name, parts) = (l["name"].as_str().unwrap(), l["parts"].as_array().unwrap());
         let html = std::fs::read_to_string(out.join(format!("generator.{name}.html"))).unwrap();
