@@ -1399,6 +1399,27 @@ fn the_mark_is_served_as_svg_with_the_right_content_type() {
     }
 }
 
+/// The --round face is Nunito, served by the shop itself (no font CDN), so every browser draws the
+/// headings, chips and doors in the same rounded letters at real weights: the stylesheet's
+/// @font-face names a file the shop serves as woff2, and the token puts Nunito first.
+#[test]
+fn the_round_face_is_nunito_served_by_the_shop() {
+    let s = start();
+    let page = get(&s, "/");
+    let src = "url(/assets/fonts/nunito-latin-wght.woff2)";
+    assert!(page.contains("@font-face{font-family:\"Nunito\"") && page.contains(src), "no Nunito @font-face");
+    assert!(page.contains("--round:\"Nunito\","), "the --round token does not start with Nunito");
+    let path = "/assets/fonts/nunito-latin-wght.woff2";
+    let r = bytes(&s, "GET", path);
+    let at = r.windows(4).position(|w| w == b"\r\n\r\n").expect("a header") + 4;
+    let head = String::from_utf8_lossy(&r[..at]).to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 200") && head.contains("content-type: font/woff2"), "{path}: {head}");
+    assert_eq!(&r[at..at + 4], b"wOF2", "{path}: not a woff2 font");
+    assert!(head.contains(&format!("content-length: {}", r.len() - at)), "{path}: {head}");
+    // its licence travels with it
+    assert!(include_str!("../../../assets/fonts/OFL.txt").contains("SIL Open Font License, Version 1.1"));
+}
+
 /// The sign's wordmark is the README's, not a redrawing: every element of assets/wordmark.svg
 /// (its slice, rays, "cake" and underline) is in assets/wordmark-shop.svg as it is, and the same
 /// for the dark ink (assets/make-wordmark-shop.ts makes them).

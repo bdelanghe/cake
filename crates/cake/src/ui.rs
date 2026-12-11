@@ -195,7 +195,8 @@ pub(crate) fn diff_detail(d: &Value) -> String {
 /// The stylesheet every page serves: the design tokens, then the shop's own rules. The tokens live
 /// in `design/tokens.json` (the single source of truth) and are generated to `design/tokens.css`;
 /// `ui.css` beside this file holds the layout and the component rules and types in no colour,
-/// radius, border, tap size, text size or font of its own: every one is a token. Dark mode swaps
+/// radius, border, tap size, text size or font of its own: every one is a token (its one
+/// `@font-face` only loads the face the `--round` token names, Nunito). Dark mode swaps
 /// only ink, icing, page, muted, bad and ok; a layer colour's own fill, and the dark-ink text and
 /// outlines on it (`--on-layer`), stay the same in both themes, which keeps them at or above WCAG
 /// AA, so text is never white on a layer colour. Sizes are in rem, so the pages follow the
@@ -203,7 +204,8 @@ pub(crate) fn diff_detail(d: &Value) -> String {
 pub(crate) const CSS: &str = concat!(include_str!("../../../design/tokens.css"), include_str!("ui.css"));
 
 /// The brand images the pages use (assets/, cut from the sticker sheet), served from the binary:
-/// the favicon, the mark, and the status marks (lock = pinned, check = iced, snowflake = fridge).
+/// the favicon, the mark, and the status marks (lock = pinned, check = iced, snowflake = fridge);
+/// and the one font, Nunito (assets/fonts, SIL OFL), for the `--round` token.
 const ASSETS: &[(&str, &str, &[u8])] = &[
     ("favicon-32.png", "image/png", include_bytes!("../../../assets/favicon-32.png")),
     ("apple-touch-icon.png", "image/png", include_bytes!("../../../assets/apple-touch-icon.png")),
@@ -213,6 +215,8 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ("mark-pinned.png", "image/png", include_bytes!("../../../assets/mark-pinned.png")),
     ("mark-iced.png", "image/png", include_bytes!("../../../assets/mark-iced.png")),
     ("mark-fridge.png", "image/png", include_bytes!("../../../assets/mark-fridge.png")),
+    // the --round face (ui.css's @font-face): Nunito's Latin subset, every weight in one variable file
+    ("fonts/nunito-latin-wght.woff2", "font/woff2", include_bytes!("../../../assets/fonts/nunito-latin-wght.woff2")),
 ];
 
 /// The bytes and content type at `path` (`/assets/<name>`, or the `/favicon.ico` browsers ask for
