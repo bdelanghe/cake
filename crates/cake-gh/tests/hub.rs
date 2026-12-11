@@ -1,0 +1,794 @@
+//! `cake hub proxy` end to end: the hub on a temp unix socket and a loopback port, in front of a
+//! fake plain-http GitHub, driven with raw HTTP/1.1 the way gh sends it over `http_unix_socket`.
+#![cfg(feature = "hub")]
+
+use std::net::SocketAddr;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cake_gh::hub::{Hub, Options, UPSTREAM_TIMEOUT};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
+
+const HUB_TOKEN: &str = "hub-token-1234";
+const CALLER_TOKEN: &str = "caller-token-5678";
+const AGENT: &str = "GitHub CLI 2.98.0 Agent/claude-code_test_agent";
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// One whole HTTP/1.1 request off `s`: the head, and a body by Content-Length or chunked.
+async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(end) = find(&buf, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let start = end + 4;
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            let done = match len {
+                Some(n) => buf.len() >= start + n,
+                None if head.contains("transfer-encoding: chunked") => find(&buf[start..], b"0\r\n\r\n").is_some(),
+                None => true,
+            };
+            if done {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+        }
+        let n = s.read(&mut chunk).await.unwrap();
+        if n == 0 {
+            return String::from_utf8_lossy(&buf).into_owned();
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// A fake GitHub on loopback, plain http: answers every request with GitHub's rate-limit
+/// headers (`graphql` for `POST /graphql`, `core` otherwise), 404 under `/missing`, and keeps
+/// each request it saw, whole.
+async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let req = read_request(&mut s).await;
+                let (status, resource, body) = if req.starts_with("POST /graphql ") {
+                    ("200 OK", "graphql", r#"{"data":{"viewer":{"login":"octocat"}}}"#)
+                } else if req.starts_with("GET /missing") {
+                    ("404 Not Found", "core", r#"{"message":"Not Found"}"#)
+                } else {
+                    ("200 OK", "core", r#"{"login":"octocat"}"#)
+                };
+                kept.lock().unwrap().push(req);
+                let res = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4321\r\nX-RateLimit-Used: 679\r\nX-RateLimit-Reset: 1797002411\r\nX-RateLimit-Resource: {resource}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(res.as_bytes()).await.unwrap();
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// A hub's TCP listener and the key it wants (leaked, so the pair is `Copy`: tests only).
+#[derive(Clone, Copy)]
+struct Tcp {
+    addr: SocketAddr,
+    key: &'static str,
+}
+
+/// The TCP listener of `hub`, with the key read from its key file.
+fn tcp_of(hub: &Hub) -> Tcp {
+    let key = std::fs::read_to_string(hub.key_file().unwrap()).unwrap();
+    Tcp {
+        addr: hub.tcp_addr().unwrap(),
+        key: Box::leak(key.into_boxed_str()),
+    }
+}
+
+struct Running {
+    /// the hub's own directory, made by the hub
+    dir: PathBuf,
+    socket: PathBuf,
+    tcp: Tcp,
+    log: PathBuf,
+    key: PathBuf,
+    seen: Arc<Mutex<Vec<String>>>,
+    _dir: tempfile::TempDir,
+}
+
+/// What a test hub is bound with: a socket, a free loopback port, a log and a key file, all in
+/// `dir`, in front of `upstream`.
+fn options(dir: &Path, upstream: String) -> Options {
+    Options {
+        socket: Some(dir.join("github.sock")),
+        listen: Some("127.0.0.1:0".parse().unwrap()),
+        upstream,
+        token: Some(HUB_TOKEN.into()),
+        log: Some(dir.join("spend.jsonl")),
+        key: Some(dir.join("hub.key")),
+        upstream_timeout: UPSTREAM_TIMEOUT,
+    }
+}
+
+/// A hub on a temp socket and a free loopback port, in front of a fresh fake GitHub.
+async fn start() -> Running {
+    let (upstream, seen) = fake_github().await;
+    start_on(format!("http://{upstream}"), seen, UPSTREAM_TIMEOUT).await
+}
+
+/// A hub in front of `upstream`, waiting `timeout` for its answers.
+async fn start_on(upstream: String, seen: Arc<Mutex<Vec<String>>>, timeout: Duration) -> Running {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("hub");
+    let mut o = options(&dir, upstream);
+    o.upstream_timeout = timeout;
+    let hub = Hub::bind(o).await.unwrap();
+    let tcp = tcp_of(&hub);
+    tokio::spawn(hub.run());
+    Running {
+        socket: dir.join("github.sock"),
+        tcp,
+        log: dir.join("spend.jsonl"),
+        key: dir.join("hub.key"),
+        dir,
+        seen,
+        _dir: tmp,
+    }
+}
+
+/// Write `req` whole, read the answer to the end (the hub closes after a `Connection: close`
+/// request); the status, the head (lowercased) and the body.
+async fn raw<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, req: &[u8]) -> (u16, String, String) {
+    s.write_all(req).await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), s.read_to_end(&mut raw))
+        .await
+        .expect("the hub answers and hangs up")
+        .unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, head.to_ascii_lowercase(), body.to_string())
+}
+
+/// One request the way gh sends it (`Connection: close`, its own token), to `host`, plus `extra`
+/// headers; returns the status, the head (lowercased) and the body.
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    s: S,
+    host: &str,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, String) {
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: token {CALLER_TOKEN}\r\nUser-Agent: {AGENT}\r\nX-Github-Api-Version: 2022-11-28\r\nAccept: application/vnd.github+json\r\nConnection: close\r\n"
+    );
+    for (k, v) in extra {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() {
+        req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    raw(s, req.as_bytes()).await
+}
+
+/// On the socket, as gh sends it: `Host: api.github.com`.
+async fn on_socket(p: &Path, method: &str, path: &str, extra: &[(&str, &str)], body: &str) -> (u16, String, String) {
+    send(UnixStream::connect(p).await.unwrap(), "api.github.com", method, path, extra, body).await
+}
+
+/// On TCP with the hub's key, to `Host: 127.0.0.1:PORT`.
+async fn on_tcp(t: Tcp, method: &str, path: &str, extra: &[(&str, &str)], body: &str) -> (u16, String, String) {
+    let mut with_key = vec![("X-Cake-Hub-Key", t.key)];
+    with_key.extend_from_slice(extra);
+    let s = TcpStream::connect(t.addr).await.unwrap();
+    send(s, &t.addr.to_string(), method, path, &with_key, body).await
+}
+
+/// On TCP to `host`, with exactly the `extra` headers (no key unless one is among them).
+async fn on_tcp_as(t: Tcp, host: &str, method: &str, path: &str, extra: &[(&str, &str)]) -> (u16, String, String) {
+    send(TcpStream::connect(t.addr).await.unwrap(), host, method, path, extra, "").await
+}
+
+fn lines(log: &Path) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_socket_call_reaches_github_under_the_hubs_token_and_is_logged() {
+    let hub = start().await;
+    let (status, head, body) = on_socket(
+        &hub.socket,
+        "GET",
+        "/repos/o/r/pulls/7?state=open&per_page=100",
+        &[("X-Cake-Caller", "not-on-the-socket")],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, r#"{"login":"octocat"}"#);
+    assert!(head.contains("x-ratelimit-remaining: 4321"), "{head}");
+
+    // what GitHub saw: the hub's token and not the caller's, the caller's own headers kept,
+    // the caller header gone, the query string passed on
+    let seen = hub.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let up = seen[0].to_ascii_lowercase();
+    assert!(up.starts_with("get /repos/o/r/pulls/7?state=open&per_page=100 http/1.1\r\n"), "{up}");
+    assert!(up.contains(&format!("\r\nauthorization: token {HUB_TOKEN}\r\n")), "{up}");
+    assert!(!up.contains(CALLER_TOKEN), "{up}");
+    assert!(!up.contains("x-cake-caller"), "{up}");
+    assert!(up.contains(&format!("\r\nuser-agent: {}\r\n", AGENT.to_ascii_lowercase())), "{up}");
+    assert!(up.contains("\r\nx-github-api-version: 2022-11-28\r\n"), "{up}");
+    assert!(!up.contains("api.github.com"), "the Host is the upstream's: {up}");
+
+    // one line, naming this test's own process (the socket's peer) and what was spent
+    let logged = lines(&hub.log);
+    assert_eq!(logged.len(), 1);
+    let l = &logged[0];
+    assert_eq!(l["pid"], std::process::id());
+    let expect = l["process"]
+        .as_str()
+        .map_or(format!("pid {}", std::process::id()), str::to_string);
+    assert_eq!(l["caller"], expect.as_str());
+    assert_eq!(l["agent"], AGENT);
+    assert_eq!(l["method"], "GET");
+    assert_eq!(l["path"], "/repos/o/r/pulls/7", "no query in the log");
+    assert_eq!(l["status"], 200);
+    assert_eq!(l["resource"], "core");
+    assert_eq!(l["limit"], 5000);
+    assert_eq!(l["remaining"], 4321);
+    assert_eq!(l["used"], 679);
+    assert_eq!(l["reset"], 1_797_002_411u64);
+    let text = std::fs::read_to_string(&hub.log).unwrap();
+    assert!(!text.contains(HUB_TOKEN) && !text.contains(CALLER_TOKEN), "{text}");
+}
+
+#[tokio::test]
+async fn a_tcp_caller_is_named_by_its_header_which_github_never_sees() {
+    let hub = start().await;
+    let query = r#"{"query":"query PullsAndChecks { viewer { login } }","variables":{}}"#;
+    let (status, _, body) = on_tcp(hub.tcp, "POST", "/graphql", &[("X-Cake-Caller", "fleet-watch")], query).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, r#"{"data":{"viewer":{"login":"octocat"}}}"#);
+
+    let seen = hub.seen.lock().unwrap().clone();
+    let up = seen[0].to_ascii_lowercase();
+    assert!(!up.contains("x-cake-caller") && !up.contains("fleet-watch"), "{up}");
+    assert!(!up.contains("x-cake-hub-key") && !up.contains(hub.tcp.key), "the key stays with the hub: {up}");
+    assert!(up.contains(&format!("\r\nauthorization: token {HUB_TOKEN}\r\n")), "{up}");
+    assert!(seen[0].ends_with(query), "the body went on as it came: {}", seen[0]);
+
+    let logged = lines(&hub.log);
+    let l = &logged[0];
+    assert_eq!(l["caller"], "fleet-watch");
+    assert_eq!(l["pid"], Value::Null);
+    assert!(l["peer"].as_str().unwrap().starts_with("127.0.0.1:"), "{l}");
+    assert_eq!(l["op"], "PullsAndChecks");
+    assert_eq!(l["resource"], "graphql");
+
+    // without the header, the caller is its address
+    let (status, _, body) = on_tcp(hub.tcp, "GET", "/missing/thing", &[], "").await;
+    assert_eq!(status, 404, "GitHub's status comes back as it was");
+    assert_eq!(body, r#"{"message":"Not Found"}"#);
+    let logged = lines(&hub.log);
+    let l = &logged[1];
+    assert_eq!(l["caller"], "127.0.0.1");
+    assert_eq!(l["status"], 404);
+}
+
+#[tokio::test]
+async fn spend_totals_the_last_hour_and_is_never_forwarded() {
+    let hub = start().await;
+    on_tcp(hub.tcp, "GET", "/user", &[("X-Cake-Caller", "fleet-watch")], "").await;
+    on_tcp(hub.tcp, "GET", "/user", &[("X-Cake-Caller", "fleet-watch")], "").await;
+    let q = r#"{"query":"{ viewer { login } }"}"#;
+    on_tcp(hub.tcp, "POST", "/graphql", &[("X-Cake-Caller", "chitin-changelist")], q).await;
+    on_socket(&hub.socket, "GET", "/user", &[], "").await;
+    assert_eq!(hub.seen.lock().unwrap().len(), 4);
+
+    for (status, head, body) in [
+        on_tcp(hub.tcp, "GET", "/_cake/spend", &[], "").await,
+        on_socket(&hub.socket, "GET", "/_cake/spend", &[], "").await,
+    ] {
+        assert_eq!(status, 200);
+        assert!(head.contains("content-type: application/json"), "{head}");
+        let t: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(t["calls"], 4, "{t}");
+        assert_eq!(t["callers"]["fleet-watch"]["calls"], 2, "{t}");
+        assert_eq!(t["callers"]["fleet-watch"]["resources"]["core"], 2, "{t}");
+        assert_eq!(t["callers"]["chitin-changelist"]["resources"]["graphql"], 1, "{t}");
+        assert_eq!(t["resources"]["core"]["calls"], 3, "{t}");
+        assert_eq!(t["resources"]["core"]["remaining"], 4321, "{t}");
+        assert_eq!(t["resources"]["graphql"]["calls"], 1, "{t}");
+    }
+    assert_eq!(hub.seen.lock().unwrap().len(), 4, "/_cake/spend never reached GitHub");
+    assert_eq!(lines(&hub.log).len(), 4, "/_cake/spend is not a call");
+}
+
+#[tokio::test]
+async fn an_upstream_that_cannot_be_reached_is_a_502_and_still_logged() {
+    // a port that was just free: nothing listens there
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("hub");
+    let o = Options {
+        socket: None,
+        ..options(&dir, format!("http://{free}"))
+    };
+    let hub = Hub::bind(o).await.unwrap();
+    let tcp = tcp_of(&hub);
+    tokio::spawn(hub.run());
+    let (status, _, body) = on_tcp(tcp, "GET", "/user", &[], "").await;
+    assert_eq!(status, 502);
+    assert!(body.starts_with("cake hub: the upstream could not be reached"), "{body}");
+    assert!(!body.contains(HUB_TOKEN), "{body}");
+    let l = &lines(&dir.join("spend.jsonl"))[0];
+    assert_eq!(l["status"], 502);
+    assert_eq!(l["from"], "hub", "the hub's own answer, not GitHub's");
+}
+
+/// A fake GitHub that takes each connection and never answers.
+async fn silent_github() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            held.push(s);
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn an_upstream_that_never_answers_is_a_504_and_logged_as_the_hubs() {
+    let upstream = silent_github().await;
+    let hub = start_on(format!("http://{upstream}"), Arc::default(), Duration::from_secs(1)).await;
+    let asked = std::time::Instant::now();
+    let (status, _, body) = on_socket(&hub.socket, "GET", "/user", &[], "").await;
+    assert_eq!(status, 504, "{body}");
+    assert!(body.starts_with("cake hub: the upstream sent no answer within"), "{body}");
+    assert!(asked.elapsed() < Duration::from_secs(20), "the timeout, not the test's, ended it");
+    let l = &lines(&hub.log)[0];
+    assert_eq!(l["status"], 504);
+    assert_eq!(l["from"], "hub");
+}
+
+#[tokio::test]
+async fn a_slow_steady_upload_is_not_cut_off_by_the_upstream_timeout() {
+    let (upstream, seen) = fake_github().await;
+    let hub = start_on(format!("http://{upstream}"), seen, Duration::from_secs(1)).await;
+    // ten pieces 300 ms apart: about three seconds in all, well past the one second the
+    // exchange may stay quiet, but never quiet for that long
+    let piece = "y".repeat(64 * 1024);
+    let pieces = 10;
+    let mut s = UnixStream::connect(&hub.socket).await.unwrap();
+    let head = format!(
+        "POST /repos/o/r/releases/1/assets?name=big.bin HTTP/1.1\r\nHost: uploads.github.com\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        piece.len() * pieces
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    for _ in 0..pieces {
+        s.write_all(piece.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let (status, _, body) = raw(s, b"").await;
+    assert_eq!(status, 200, "{body}");
+    let seen = hub.seen.lock().unwrap().clone();
+    let (_, sent) = seen[0].split_once("\r\n\r\n").unwrap();
+    assert_eq!(sent.len(), piece.len() * pieces, "the whole upload reached the upstream");
+}
+
+#[tokio::test]
+async fn an_answer_that_stalls_midway_is_ended() {
+    // a fake GitHub that sends a head and the first bytes of a longer body, then nothing more,
+    // holding the connection open
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        read_request(&mut s).await;
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\nfirst")
+            .await
+            .unwrap();
+        s.flush().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let hub = start_on(format!("http://{upstream}"), Arc::default(), Duration::from_secs(1)).await;
+
+    let mut s = UnixStream::connect(&hub.socket).await.unwrap();
+    s.write_all(b"GET /user HTTP/1.1\r\nHost: api.github.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    let asked = std::time::Instant::now();
+    // the hub hangs up: an end, or a reset, either way the read is over
+    let _ = tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut got))
+        .await
+        .expect("the hub ended the stalled answer");
+    assert!(asked.elapsed() < Duration::from_secs(20), "the quiet time, not the test's, ended it");
+    let start = find(&got, b"\r\n\r\n").expect("the head came") + 4;
+    assert_eq!(&got[start..], b"first", "{}", String::from_utf8_lossy(&got));
+}
+
+#[tokio::test]
+async fn the_dir_the_socket_the_log_and_the_key_are_this_users_alone() {
+    let hub = start().await;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&hub.dir), 0o700);
+    assert_eq!(mode(&hub.socket), 0o600);
+    assert_eq!(mode(&hub.key), 0o600);
+    assert_eq!(mode(&hub.dir.join("hub.key.lock")), 0o600);
+    assert!(!hub.dir.join("hub.key.new").exists(), "renamed into place");
+    // the log is opened at bind, before any call
+    assert_eq!(mode(&hub.log), 0o600);
+    // SAFETY: getuid takes no arguments, cannot fail, and touches no memory of ours.
+    let me = unsafe { libc::getuid() };
+    for p in [&hub.dir, &hub.socket, &hub.key, &hub.log] {
+        assert_eq!(std::fs::metadata(p).unwrap().uid(), me, "{} is this user's", p.display());
+    }
+    let key = std::fs::read_to_string(&hub.key).unwrap();
+    assert_eq!(key.len(), 64, "{key:?}");
+    assert!(key.bytes().all(|b| b.is_ascii_hexdigit()), "{key:?}");
+    assert_eq!(key, hub.tcp.key);
+}
+
+#[tokio::test]
+async fn an_open_log_is_tightened_and_an_open_dir_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("hub");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let log = dir.join("spend.jsonl");
+    std::fs::write(&log, "").unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let hub = Hub::bind(options(&dir, "http://127.0.0.1:9".into())).await.unwrap();
+    assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+    drop(hub);
+
+    let open = tmp.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = Hub::bind(options(&open, "http://127.0.0.1:9".into())).await.err().unwrap();
+    assert!(format!("{e:#}").contains("is open to group or others"), "{e:#}");
+    assert!(!open.join("github.sock").exists() && !open.join("hub.key").exists(), "nothing made in it");
+    assert_eq!(
+        std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "never loosened or tightened behind the user's back"
+    );
+}
+
+#[tokio::test]
+async fn bare_file_names_are_checked_in_the_current_directory() {
+    // the one test that moves the process's current directory; every other test here names
+    // absolute paths, so none of them reads it
+    let tmp = tempfile::tempdir().unwrap();
+    let open = tmp.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let back = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&open).unwrap();
+    let o = Options {
+        socket: Some("github.sock".into()),
+        log: Some("spend.jsonl".into()),
+        key: Some("hub.key".into()),
+        ..options(&open, "http://127.0.0.1:9".into())
+    };
+    let bound = Hub::bind(o).await;
+    std::env::set_current_dir(back).unwrap();
+    let e = bound.err().expect("a bare file name in an open directory is refused");
+    assert!(format!("{e:#}").contains("is open to group or others"), "{e:#}");
+    for f in ["github.sock", "spend.jsonl", "hub.key"] {
+        assert!(!open.join(f).exists(), "{f} was made");
+    }
+}
+
+#[tokio::test]
+async fn tcp_without_the_key_is_refused_and_nothing_is_sent() {
+    let hub = start().await;
+    let host = hub.tcp.addr.to_string();
+    // each names itself as gh would: a caller without the key is never named by its header
+    let gh = ("X-Cake-Caller", "gh");
+    let (status, _, body) = on_tcp_as(hub.tcp, &host, "GET", "/user", &[gh]).await;
+    assert_eq!(status, 403);
+    assert!(body.contains("no X-Cake-Hub-Key"), "{body}");
+    let wrong = "0".repeat(64);
+    let (status, _, body) = on_tcp_as(hub.tcp, &host, "GET", "/user", &[gh, ("X-Cake-Hub-Key", wrong.as_str())]).await;
+    assert_eq!(status, 403);
+    assert!(body.contains("not this hub's"), "{body}");
+    // the totals are behind the key too
+    let (status, _, _) = on_tcp_as(hub.tcp, &host, "GET", "/_cake/spend", &[gh]).await;
+    assert_eq!(status, 403);
+    assert!(hub.seen.lock().unwrap().is_empty(), "nothing reached GitHub");
+
+    // one line for the three (the rest are counted on the next line, a minute on at the
+    // soonest), named by the address alone
+    let logged = lines(&hub.log);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let l = &logged[0];
+    assert_eq!(l["status"], 403, "{l}");
+    assert_eq!(l["from"], "hub", "{l}");
+    assert_eq!(l["refused"], 1, "{l}");
+    assert_eq!(l["caller"], "127.0.0.1", "{l}");
+    assert_eq!(l["agent"], Value::Null, "{l}");
+    let (_, _, body) = on_tcp(hub.tcp, "GET", "/_cake/spend", &[], "").await;
+    let t: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(t["calls"], 0, "no refusal is in the totals: {t}");
+
+    // with the key, the same call goes through
+    let (status, _, _) = on_tcp(hub.tcp, "GET", "/user", &[gh], "").await;
+    assert_eq!(status, 200);
+    assert_eq!(hub.seen.lock().unwrap().len(), 1);
+    let l = &lines(&hub.log)[1];
+    assert_eq!((l["from"].as_str(), l["caller"].as_str()), (Some("upstream"), Some("gh")), "{l}");
+}
+
+#[tokio::test]
+async fn a_browser_is_refused_on_either_listener() {
+    let hub = start().await;
+    for header in [("Origin", "https://evil.example"), ("Sec-Fetch-Site", "cross-site")] {
+        let (status, _, body) = on_tcp(hub.tcp, "GET", "/user", &[header], "").await;
+        assert_eq!(status, 403, "{header:?}");
+        assert!(body.contains("from a browser"), "{body}");
+        let (status, _, _) = on_socket(&hub.socket, "GET", "/user", &[header], "").await;
+        assert_eq!(status, 403, "{header:?}");
+    }
+    assert!(hub.seen.lock().unwrap().is_empty(), "nothing reached GitHub");
+}
+
+#[tokio::test]
+async fn a_host_off_the_list_is_refused_and_never_sent() {
+    let hub = start().await;
+    // on TCP only this machine's names, the key notwithstanding
+    for host in ["evil.example", "api.github.com"] {
+        let (status, _, body) = on_tcp_as(hub.tcp, host, "GET", "/user", &[("X-Cake-Hub-Key", hub.tcp.key)]).await;
+        assert_eq!(status, 421, "{host}");
+        assert!(body.contains(host), "the refusal names the Host: {body}");
+    }
+    let (status, _, _) =
+        on_tcp_as(hub.tcp, "github.localhost:8443", "GET", "/user", &[("X-Cake-Hub-Key", hub.tcp.key)]).await;
+    assert_eq!(status, 200, "github.localhost is this machine");
+
+    // on the socket, the Host picks the upstream: github.com is not the API
+    for host in ["github.com", "evil.example"] {
+        let s = UnixStream::connect(&hub.socket).await.unwrap();
+        let (status, _, body) = send(s, host, "GET", "/user", &[], "").await;
+        assert_eq!(status, 421, "{host}");
+        assert!(body.contains(host), "{body}");
+    }
+    assert_eq!(hub.seen.lock().unwrap().len(), 1, "only the github.localhost call was sent");
+    // the two on the socket each a line; the two on TCP were not let in, so one line for both
+    // (the second is counted on the next such line)
+    let logged = lines(&hub.log);
+    assert_eq!(logged.iter().filter(|l| l["status"] == 421 && l["from"] == "hub").count(), 3, "{logged:?}");
+    assert_eq!(logged.iter().filter(|l| l["refused"] == 1).count(), 1, "{logged:?}");
+}
+
+#[tokio::test]
+async fn uploads_github_com_goes_to_the_uploads_host() {
+    let hub = start().await;
+    let s = UnixStream::connect(&hub.socket).await.unwrap();
+    let (status, _, _) = send(s, "uploads.github.com", "POST", "/repos/o/r/releases/1/assets?name=a.txt", &[], "{}").await;
+    assert_eq!(status, 200);
+    // with a fake upstream, uploads go to the fake too: that it was sent at all is the routing
+    let seen = hub.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].starts_with("POST /repos/o/r/releases/1/assets?name=a.txt HTTP/1.1\r\n"), "{}", seen[0]);
+}
+
+#[tokio::test]
+async fn a_second_authorization_and_a_proxy_authorization_never_reach_github() {
+    let hub = start().await;
+    let (status, _, _) = on_socket(
+        &hub.socket,
+        "GET",
+        "/user",
+        &[("Authorization", "token second-caller-token"), ("Proxy-Authorization", "Basic cHJveHk6cHc=")],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let up = hub.seen.lock().unwrap()[0].to_ascii_lowercase();
+    let auth: Vec<&str> = up.split("\r\n").filter(|l| l.starts_with("authorization:")).collect();
+    assert_eq!(auth, [format!("authorization: token {HUB_TOKEN}")], "{up}");
+    assert!(!up.contains("proxy-authorization") && !up.contains("cHJveHk6cHc=".to_ascii_lowercase().as_str()), "{up}");
+    assert!(!up.contains("second-caller-token") && !up.contains(CALLER_TOKEN), "{up}");
+}
+
+#[tokio::test]
+async fn connect_an_asterisk_and_an_absolute_target_are_refused() {
+    let hub = start().await;
+    let cases: [(&[u8], u16); 3] = [
+        (b"CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\nConnection: close\r\n\r\n", 405),
+        (b"OPTIONS * HTTP/1.1\r\nHost: api.github.com\r\nConnection: close\r\n\r\n", 400),
+        (b"GET https://api.github.com/user HTTP/1.1\r\nHost: api.github.com\r\nConnection: close\r\n\r\n", 400),
+    ];
+    for (req, want) in cases {
+        let (status, _, body) = raw(UnixStream::connect(&hub.socket).await.unwrap(), req).await;
+        assert_eq!(status, want, "{}: {body}", String::from_utf8_lossy(req));
+    }
+    assert!(hub.seen.lock().unwrap().is_empty(), "nothing reached GitHub");
+    let logged = lines(&hub.log);
+    assert_eq!(logged.len(), 3);
+    assert!(logged.iter().all(|l| l["from"] == "hub"), "{logged:?}");
+}
+
+#[tokio::test]
+async fn a_large_body_goes_on_whole() {
+    let hub = start().await;
+    // past what Spend peeks at, so it streams through untouched
+    let query = format!(r#"{{"query":"query Big {{ viewer {{ login }} }}","variables":{{"pad":"{}"}}}}"#, "x".repeat(3 << 20));
+    let (status, _, _) = on_socket(&hub.socket, "POST", "/graphql", &[], &query).await;
+    assert_eq!(status, 200);
+    let seen = hub.seen.lock().unwrap().clone();
+    assert!(seen[0].ends_with(&query), "{} bytes came, {} sent", seen[0].len(), query.len());
+    let l = &lines(&hub.log)[0];
+    assert_eq!(l["op"], Value::Null, "too big to peek at");
+    assert_eq!(l["status"], 200);
+}
+
+/// A chunked body as it came: its chunks' data, in order.
+fn dechunk(mut s: &str) -> String {
+    let mut out = String::new();
+    loop {
+        let (size, rest) = s.split_once("\r\n").expect("a chunk size line");
+        let n = usize::from_str_radix(size.split(';').next().unwrap().trim(), 16).unwrap();
+        if n == 0 {
+            return out;
+        }
+        out.push_str(&rest[..n]);
+        s = &rest[n + 2..];
+    }
+}
+
+#[tokio::test]
+async fn a_chunked_body_goes_on_whole() {
+    let hub = start().await;
+    let parts = [r#"{"title":"#, r#""chunked","#, r#""body":"in three"}"#];
+    let mut req = String::from(
+        "POST /repos/o/r/issues HTTP/1.1\r\nHost: api.github.com\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    );
+    for p in parts {
+        req.push_str(&format!("{:x}\r\n{p}\r\n", p.len()));
+    }
+    req.push_str("0\r\n\r\n");
+    let (status, _, _) = raw(UnixStream::connect(&hub.socket).await.unwrap(), req.as_bytes()).await;
+    assert_eq!(status, 200);
+    let seen = hub.seen.lock().unwrap().clone();
+    let (head, body) = seen[0].split_once("\r\n\r\n").unwrap();
+    // the hub frames the body afresh: chunked again, or with a length if it ever knows one
+    let got = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        dechunk(body)
+    } else {
+        body.to_string()
+    };
+    assert_eq!(got, parts.concat(), "{}", seen[0]);
+}
+
+#[tokio::test]
+async fn a_caller_that_stops_halfway_through_a_head_is_hung_up_on() {
+    let hub = start().await;
+    let mut s = UnixStream::connect(&hub.socket).await.unwrap();
+    s.write_all(b"GET /user HTTP/1.1\r\nHost: api.git").await.unwrap();
+    let asked = std::time::Instant::now();
+    let mut got = Vec::new();
+    // the hub's header read timeout is 30 s: this test waits that long
+    let _ = tokio::time::timeout(Duration::from_secs(60), s.read_to_end(&mut got))
+        .await
+        .expect("the hub hung up");
+    assert!(asked.elapsed() >= Duration::from_secs(25), "hung up by the timeout, not at once: {got:?}");
+    assert!(hub.seen.lock().unwrap().is_empty(), "nothing reached GitHub");
+}
+
+#[tokio::test]
+async fn an_answer_streams_back_as_it_comes() {
+    // a fake GitHub that sends the first chunk, then waits to be told before the second
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = l.local_addr().unwrap();
+    let go = Arc::new(tokio::sync::Notify::new());
+    let told = go.clone();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        read_request(&mut s).await;
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n")
+            .await
+            .unwrap();
+        s.flush().await.unwrap();
+        told.notified().await;
+        s.write_all(b"6\r\nsecond\r\n0\r\n\r\n").await.unwrap();
+        let _ = s.shutdown().await;
+    });
+    let hub = start_on(format!("http://{upstream}"), Arc::default(), UPSTREAM_TIMEOUT).await;
+
+    let mut s = UnixStream::connect(&hub.socket).await.unwrap();
+    s.write_all(b"GET /user HTTP/1.1\r\nHost: api.github.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 4096];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while find(&got, b"first").is_none() {
+            let n = s.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "the hub hung up before the first chunk");
+            got.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .expect("the first chunk came before the upstream sent the rest");
+    assert!(find(&got, b"second").is_none());
+    go.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got))
+        .await
+        .expect("the rest came once sent")
+        .unwrap();
+    assert!(find(&got, b"second").is_some(), "{}", String::from_utf8_lossy(&got));
+}
+
+#[tokio::test]
+async fn the_hub_refuses_a_listener_off_this_machine_and_a_live_socket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("hub");
+    let opts = |socket: Option<PathBuf>, listen: &str| Options {
+        socket,
+        listen: Some(listen.parse().unwrap()),
+        upstream: "http://127.0.0.1:9".into(),
+        token: None,
+        log: None,
+        key: Some(dir.join("hub.key")),
+        upstream_timeout: UPSTREAM_TIMEOUT,
+    };
+    let e = Hub::bind(opts(None, "0.0.0.0:0")).await.err().unwrap();
+    assert!(format!("{e}").contains("not a loopback address"), "{e}");
+    let e = Hub::bind(Options { key: None, ..opts(None, "127.0.0.1:0") }).await.err().unwrap();
+    assert!(format!("{e}").contains("needs a key file"), "{e}");
+
+    let socket = dir.join("github.sock");
+    let first = Hub::bind(opts(Some(socket.clone()), "127.0.0.1:0")).await.unwrap();
+    let key = std::fs::read_to_string(dir.join("hub.key")).unwrap();
+    // the same socket, without a TCP listener (so no key file): the socket is live
+    let e = Hub::bind(Options { listen: None, ..opts(Some(socket.clone()), "127.0.0.1:0") })
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{e}").contains("already served"), "{e}");
+    // another socket in the same directory would write the same key file: refused while the
+    // first runs, before it binds anything
+    let other = dir.join("other.sock");
+    let e = Hub::bind(opts(Some(other.clone()), "127.0.0.1:0")).await.err().unwrap();
+    assert!(format!("{e}").contains("key file of another hub"), "{e}");
+    assert!(!other.exists(), "nothing bound");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("hub.key")).unwrap(),
+        key,
+        "a hub that failed to start leaves the running one's key"
+    );
+    drop(first);
+    // the hub that bound it is gone: its socket file is replaced, and the key is new
+    Hub::bind(opts(Some(socket), "127.0.0.1:0")).await.unwrap();
+    assert_ne!(std::fs::read_to_string(dir.join("hub.key")).unwrap(), key);
+}
