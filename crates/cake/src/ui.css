@@ -129,10 +129,38 @@ div.feature .day-short{text-decoration:none}
 /* a cake's own screen: the cake, then its slices, each a drawn slice and a link */
 .stand{flex:1;min-height:0;display:grid;gap:calc(var(--gap)/2) var(--gap);grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);align-items:center;justify-items:center}
 .cake-art.big{width:auto;height:min(21svh,70vw);max-width:100%}
-.slices{list-style:none;margin:0;padding:0;width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--gap)}
+.slices{list-style:none;margin:0;padding:0;width:100%;display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gap)}
 .slice{display:flex;flex-direction:column;align-items:center;text-align:center;min-height:var(--tap);text-decoration:none}
 .slice-art{flex:none;display:block;width:min(var(--cake),60%,15svh);height:auto}
 .slice-name{font-weight:700;line-height:1.2;text-decoration:underline;text-underline-offset:var(--line)}
+/* a slice as a pull request card: sticker, #number, title, then badges; the state is the sticker's
+   icing and a badge in words. The words come state and checks first for a screen reader (the
+   order in the page), the title and number first for the eye (order) */
+.slices>li{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(--r);box-shadow:var(--drop);padding:calc(var(--gap)/2) var(--gap);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0 var(--gap)}
+.slice.pr{flex:1 1 0;min-width:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;text-align:left;gap:calc(var(--gap)/4) calc(var(--gap)/2)}
+.sticker{order:0;flex:none;width:var(--tap);height:auto}
+.sticker .cut{fill:var(--cream);stroke:var(--ink);stroke-width:2;stroke-linejoin:round}
+.sticker .ice{fill:var(--cream);stroke:var(--ink);stroke-width:1.5;stroke-linejoin:round}
+.sticker .spr{fill:var(--ink)}
+.sticker.st-planned .cut{stroke-dasharray:3 2}
+.sticker.st-draft .ice{fill:var(--bake)}.sticker.st-open .ice{fill:var(--serve)}
+.sticker.st-merged .ice{fill:var(--iced)}.sticker.st-failing .ice{fill:var(--bad-chip)}
+.pr-num{order:1;font-weight:700;font-family:var(--mono)}
+.slice.pr .slice-name{order:2;flex:1 1 0;min-width:0}
+.badges{order:3;flex:1 0 100%;display:flex;flex-wrap:wrap;gap:calc(var(--gap)/4) calc(var(--gap)/3);margin:0}
+.badge{display:inline-block;border:var(--line) solid var(--ink);border-radius:var(--pill);padding:0 calc(var(--gap)/2);font-size:var(--text-s);line-height:1.4;background:var(--icing)}
+.badge.state{color:var(--on-layer)}
+.pr.st-draft .state{background:var(--bake)}.pr.st-open .state{background:var(--serve)}
+.pr.st-merged .state{background:var(--iced)}.pr.st-failing .state{background:var(--bad-chip)}
+.review{display:inline-flex;align-items:center;min-height:var(--tap);font-weight:700;font-size:var(--text-s)}
+/* a slice's own page, as a chain: qualifier, selector, diff */
+.pr-state{margin:0 0 calc(var(--gap)/2);font-weight:700}
+.card.qualifier{background:var(--sponge);color:var(--on-layer);rotate:calc(var(--tilt-xs)*-1)}
+.card.qualifier pre{color:var(--ink)}
+.chain h2{margin:calc(var(--gap)/2) 0 0}
+.files{list-style:none;margin:0;padding:0}
+.files li{display:flex;gap:var(--gap);justify-content:space-between}
+.plus{color:var(--ok)}.minus{color:var(--bad)}
 .acts{display:flex;flex-wrap:wrap;justify-content:center;gap:0 calc(var(--gap)*2);margin:0}
 .acts a{display:inline-flex;align-items:center;min-height:var(--tap);font-weight:700}
 .facts{margin:0;text-align:center}

@@ -1,0 +1,37 @@
+{
+  "rule": "words: whitespace-separated pieces of a page body's text holding a letter or digit, visible text plus screen-reader-only (vh) text plus image alt text; not style, script, comments or svg drawings. nodes: headings, links, list items, buttons, images with alt, and the main, nav and header landmarks. See design/README.md, A page's reading budget.",
+  "pages": {
+    "shop-window": {
+      "words": 179,
+      "nodes": 26
+    },
+    "shop-cake": {
+      "words": 111,
+      "nodes": 15
+    },
+    "cake-nine-planned-slices": {
+      "words": 108,
+      "nodes": 25
+    },
+    "cake-planned": {
+      "words": 93,
+      "nodes": 20
+    },
+    "slice-planned": {
+      "words": 94,
+      "nodes": 18
+    },
+    "cake-served-pr-card": {
+      "words": 114,
+      "nodes": 21
+    },
+    "slice-served": {
+      "words": 131,
+      "nodes": 20
+    },
+    "slice-with-claim": {
+      "words": 94,
+      "nodes": 18
+    }
+  }
+}

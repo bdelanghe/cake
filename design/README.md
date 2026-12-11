@@ -39,6 +39,58 @@ separately; this directory only produces the static build it serves).
   build). The transcription is the source now: `storybook/stories/docs/voice.stories.js` and
   `rules.stories.js` hold the words directly; nothing here reads `gen-ds.ts` at build time.
 
+## What a slice is
+
+A slice is not a diff. It is a chain of three things, and a page shows them in this order:
+
+1. **The qualifier**: the claim the slice makes, its why. In the plan it is the slice's `intent`
+   record (`qualifier record intent <file> "<why>"`) and the claims beside it; its summary is the
+   pull request's title.
+2. **The selector**: which hunks of the wip belong to the slice. In `plan.toml` these are its `take`
+   rules and any named selectors it `selects`; the fridge's `never` rules say what no slice may
+   take. The selector is a rule, not a list of hunks.
+3. **The diff**: what the selector derives from the wip, the files and their `+`/`−` counts. It is
+   the result. Change the qualifier or the selector and the diff follows; nothing edits the diff.
+
+The pull request's title and body are rendered from the qualifier and the selector
+(`cake_core::qual::render`), never typed and never stored as text: a slice with no intent record has
+nothing to render from, and `cake serve pr` does not send it. A pin stores only the sha256 of the
+rendered body, so a later change to the qualifier or the selector shows as drift.
+
+On the slice's own screen the pull request's number, title, stack position and state lead, then the
+qualifier set apart as the first object, then the selector in plain words, then the derived diff.
+A cake screen lists each slice as a pull request card: `#number`, title, a small slice sticker
+whose icing colour is the state, and badges for checks and review.
+
+## A page's reading budget
+
+A cake page has a ceiling on what it costs to read, set the way a web bundle budget is. The cost is
+two numbers, the way a screen reader walks the page:
+
+- **Words**: the whitespace-separated pieces of the page body's text that hold a letter or a digit
+  (a lone `·` or `,` is not a word). The text is the visible text, the screen-reader-only (`vh`)
+  text and the alt text of each image. Not counted: `<style>`, `<script>`, comments and drawings
+  (`<svg>`, which are `aria-hidden`).
+- **Nodes**: the elements a screen reader announces: headings (`h1` to `h6`), links, list items,
+  buttons, images with alt text, and the landmarks (`main`, `nav`, `header`).
+
+`design/page-budget.json` holds a ceiling of each for each page, and `no_page_is_over_its_reading_budget`
+(`crates/cake/tests/ui.rs`, its counter is `reading`) renders each page from the test fixtures and
+fails when one is over, or has no ceiling. `CAKE_PAGE_BUDGET_PRINT=1` prints what each page measures.
+The ceilings started at the measured cost plus about 10%, and rise only in a commit that says why the
+page needs the words. When a page grows, trim words first: no repeated labels, each thing said once.
+
+| Page (fixture) | Measured words, nodes | Ceiling words, nodes |
+|---|---|---|
+| shop-window | 162, 23 | 179, 26 |
+| shop-cake | 100, 13 | 111, 15 |
+| cake-nine-planned-slices | 98, 22 | 108, 25 |
+| cake-planned | 84, 18 | 93, 20 |
+| cake-served-pr-card | 103, 19 | 114, 21 |
+| slice-planned | 85, 16 | 94, 18 |
+| slice-served | 119, 18 | 131, 20 |
+| slice-with-claim | 85, 16 | 94, 18 |
+
 ## Layout
 
 ```
