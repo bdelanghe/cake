@@ -2209,7 +2209,8 @@ impl Ui {
                     b += &format!(
                         "<p><b>{}</b></p><pre>{}</pre><p class=\"small\">The title and body are rendered from this claim and the selector below.</p>",
                         esc(x["title"].as_str().unwrap_or("")),
-                        esc(x["body"].as_str().unwrap_or(""))
+                        // the page shows the body as text, so the marker GitHub hides comes off here
+                        esc(cake_core::derive::unsign(x["body"].as_str().unwrap_or("")))
                     );
                 }
                 None => b += "<p>No pull request text for this slice.</p>",

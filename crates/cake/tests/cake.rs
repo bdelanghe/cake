@@ -1597,7 +1597,12 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
     // record id, ref, hash or stack counter
     assert_eq!(two["title"], "Add the new file");
     let body = two["body"].as_str().unwrap();
-    assert_eq!(body, "- Pass: S2 checked\n");
+    // then, last, the line every body cake serves ends with, a comment the page never shows: with
+    // the `cake` label and the `pr/*` branch, it is how a reader tells cake's pull requests apart
+    assert_eq!(
+        body,
+        format!("- Pass: S2 checked\n\n{}\n", cake_core::derive::MARKER)
+    );
     assert!(!body.contains("First thing") && !body.contains("Because."), "{body}");
 }
 
@@ -2748,6 +2753,10 @@ fn cake_ice_and_show_print_the_pressure() {
         .collect();
     assert!(!bodies.is_empty(), "{v}");
     for b in &bodies {
+        // the one comment is cake's marker, last; GitHub hides it, and the rest is for people
+        let b = b
+            .strip_suffix(&format!("\n{}\n", cake_core::derive::MARKER))
+            .unwrap_or_else(|| panic!("no marker last in:\n{b}"));
         for no in ["##", "Record `", "abababababab", "sha256", "<!--"] {
             assert!(!b.contains(no), "{no:?} in:\n{b}");
         }

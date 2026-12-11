@@ -331,7 +331,9 @@ fn derived_wants(
         }
         if let Some(r) = cake_core::qual::render(&w.slice, &s.take, &sel, f, &place, &records) {
             w.title = r.title;
-            w.body = r.body;
+            // the records' body is for people; the marker that says cake served it goes on last,
+            // as on a body derived from the commits
+            w.body = derive::sign(r.body);
             w.labels = Some(r.labels);
             if pins.get(&w.slice).is_some() {
                 w.draft = false;
