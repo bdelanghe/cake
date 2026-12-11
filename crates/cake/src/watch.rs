@@ -430,8 +430,12 @@ fn serve_pass(
         (head.to_string(), state.to_string(), detail)
     };
     let c = &w.clone;
-    run(c, "git", &["fetch", "-q", "origin", &w.branch])?;
-    let head = run(c, "git", &["rev-parse", "FETCH_HEAD"])?
+    // The wip's head is read from a ref only this fetch writes, never from FETCH_HEAD: the clone
+    // is shared with the standing fetch, the box fetch and anyone's own `git fetch`, and whichever
+    // ran last owns FETCH_HEAD, so a fetch beside this pass could hand it another branch's commit.
+    let seen = format!("refs/cake/watch/{}", w.branch);
+    run(c, "git", &["fetch", "-q", "origin", &format!("+refs/heads/{}:{seen}", w.branch)])?;
+    let head = run(c, "git", &["rev-parse", "--verify", "-q", &format!("{seen}^{{commit}}")])?
         .trim()
         .to_string();
     let served = served_file(state, w);
