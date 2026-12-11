@@ -20,18 +20,25 @@ struct Queued {
     effect: String,
 }
 
-/// A line that is neither a `# ` line nor an order signed-serve would act on is refused: nothing
-/// but an order is ever queued for a signature.
+/// A line that is neither a `# ` line nor a slice or plan order is refused: nothing but those
+/// orders is ever queued for a signature. A stand order (`cake stand ...`) is not queued here: its
+/// `#` lines would describe a plan, not the push it orders.
 fn queued(lines: &[String]) -> Result<Vec<Queued>> {
     let (mut out, mut does): (Vec<Queued>, Vec<&str>) = (vec![], vec![]);
     for l in lines {
         match l.strip_prefix("# ") {
             Some(does_this) => does.push(does_this),
-            None if super::parse(l).is_some() => out.push(Queued {
-                order: l.clone(),
-                effect: std::mem::take(&mut does).join("; "),
-            }),
-            None => bail!("{l}: neither a `# ` line nor an order: nothing was queued"),
+            None if matches!(
+                super::parse(l),
+                Some(super::Order::Slice { .. } | super::Order::Plan { .. })
+            ) =>
+            {
+                out.push(Queued {
+                    order: l.clone(),
+                    effect: std::mem::take(&mut does).join("; "),
+                })
+            }
+            None => bail!("{l}: neither a `# ` line nor a slice or plan order: nothing was queued"),
         }
     }
     Ok(out)
@@ -101,6 +108,16 @@ mod tests {
             let e = queued(&l).err().map(|e| e.to_string()).unwrap_or_default();
             assert!(e.contains("nothing was queued"), "{stray}: {e}");
         }
+    }
+
+    #[test]
+    fn a_stand_order_is_never_queued_here() {
+        let order = format!("cake serve o/r a plan {}", "a".repeat(64));
+        let stand = format!("cake stand o/r pr/x {} {}", "1".repeat(40), "2".repeat(40));
+        assert!(super::super::parse(&stand).is_some(), "a stand order signed-serve acts on");
+        let l = ["# o/r a: one", order.as_str(), stand.as_str()].map(String::from);
+        let e = queued(&l).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("nothing was queued"), "{e}");
     }
 
     #[test]

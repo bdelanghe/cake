@@ -2,7 +2,8 @@
 //!
 //! `cake stand --apply` moves the local wip and keeps origin's old commit on a `backup/wip-*`
 //! branch. This pushes that local wip to the remote, and does nothing else. Its rules:
-//! - Only a `wip/*` branch, never a trunk: the arguments come from
+//! - A `wip/*` branch (a pull request's branch that `cake stand --merge` stood has its own rules,
+//!   in the paragraph after this list), never a trunk: the arguments come from
 //!   [`cake_core::trunk::wip_push_args`], which refuses GitHub's default branch (read now, for
 //!   `--github-repo`), the remote's recorded default and main, master and trunk.
 //! - Always with a lease: on the full commit id the clone last fetched for the wip
@@ -12,14 +13,16 @@
 //! - Only over a commit that is kept: some `backup/wip-*` branch must point at origin's commit
 //!   (`cake stand --apply` makes it). Nothing is deleted, here or anywhere in cake stand.
 //! - A wip origin does not have yet is refused: the first push of a wip is its owner's own.
-//! - Never for an Empathic repository (`--github-repo empathic/...`, a remote URL that names an
-//!   `empathic` owner, or a repository GitHub answers under an `empathic` name after a rename or
-//!   transfer): nothing there is pushed without Bobby's signature, and this step has none. A URL
+//! - Never for a repository whose push policy rule requires a signature (policy/push.toml, read by
+//!   [`crate::push_policy`]; the rule for owner/repo wins over the owner's). The rule is looked up
+//!   for `--github-repo`, for the repository the remote URL names, and for the name GitHub answers
+//!   after a rename or transfer: nothing there is pushed without a signature from the rule's
+//!   signers, and this step has none. A missing or unreadable policy refuses every push. A URL
 //!   on GitHub must name the `--github-repo` repository, and GitHub's `full_name` for it must be
 //!   that same name, so the default branch read is the pushed repository's.
 //!   The one exception is [`Opts::unattended_wip_push`], which only `cake watch` passes, from an
 //!   entry's `unattended_wip_push` declaration, for the push after a stand and re-ice: then the
-//!   Empathic wip is pushed only when the wip is literally the declared branch, the declared
+//!   wip is pushed without a signature only when the wip is literally the declared branch, the declared
 //!   branch is a `wip/*` branch and no trunk, GitHub's `full_name` is the declared repository, the
 //!   remote's push URL is exactly that repository on github.com ([`is_github_repo`]), and a line
 //!   saying so is on disk in the audit file ([`Opts::audit`]) before git sends (docs/signing.md,
@@ -29,12 +32,34 @@
 //! - One branch and nothing with it: every push carries `--no-recurse-submodules` and
 //!   `--no-follow-tags` (from `push_args`), whatever the clone's config says.
 //! - A dry run unless `--apply`: it reads, checks everything above, and prints the command.
+//!
+//! A pull request's branch that `cake stand --merge` stood (any branch that is not `wip/*`) is
+//! pushed by the same steps, with one difference: it is pushed only as a fast-forward. Origin's
+//! commit (the lease, read as above) must be an ancestor of the local tip, so nothing origin holds
+//! is overwritten, and no backup branch is needed or asked for; the output says so. A branch that
+//! is not a fast-forward of origin's is refused, nothing sent, and so is one that is not the merge
+//! stand cake made of it on the trunk ([`crate::stood::check_merge_stand`], the check signed-serve
+//! makes of a stand order: two parents, the first origin's commit, the second in origin's default
+//! branch as `git ls-remote` reads it now, and exactly the tree `cake stand --merge` plans). Where
+//! the push policy requires a signature, the line to sign is printed only after origin is read now
+//! and the push is found to be a fast-forward and that merge stand, on the default branch this
+//! clone records for the remote (`refs/remotes/<remote>/HEAD`, so GitHub is asked nothing; a clone
+//! with no record gets no line); signed-serve checks it again on GitHub's default branch. With
+//! nothing to push, such a branch is "nothing to push" as anywhere else, with nothing to sign. The arguments come from
+//! [`cake_core::trunk::stood_push_args`]; the lease, origin read again, the trunk refusal, the one
+//! URL, no tags or submodules and the dry run are the wip's rules unchanged. Such a branch is never
+//! pushed under `unattended_wip_push`. Where the push policy requires a signature it is refused
+//! like a wip, and the refusal prints the line the rule's signer signs for it instead
+//! (`cake stand <owner/repo> <branch> <old> <new>`, carried out by `cake signed-serve`,
+//! docs/signing.md "Pushing a stood pull request branch in Empathic").
 
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
+
+use crate::push_policy::{Policy, Rule};
 
 pub struct Opts<'a> {
     pub repo: &'a Path,
@@ -47,10 +72,12 @@ pub struct Opts<'a> {
     /// the plan's trunk, when the caller has a plan: never pushed to either
     pub plan_trunk: Option<&'a str>,
     pub apply: bool,
-    /// the branch a `cake watch` entry declares may be pushed in its Empathic repository without
-    /// a signature (`unattended_wip_push`). `None` from `cake stand --push` and `cake stand
-    /// --all`, which refuse every Empathic push.
+    /// the branch a `cake watch` entry declares may be pushed without a signature in a repository
+    /// whose push policy requires one (`unattended_wip_push`). `None` from `cake stand --push` and
+    /// `cake stand --all`, which refuse every such push.
     pub unattended_wip_push: Option<&'a str>,
+    /// the push policy's text; `None` is the compiled policy/push.toml (tests pass their own)
+    pub push_policy: Option<&'a str>,
     /// the commit the caller checked and means to send (`cake stand --all`: the commit it stood):
     /// refused, nothing sent, when the local wip is anything else
     pub expect_source: Option<&'a str>,
@@ -72,8 +99,11 @@ pub struct Outcome {
     pub origin: String,
     /// the local wip: what is sent
     pub local: String,
-    /// the backup branches that keep origin's commit
+    /// the backup branches that keep origin's commit (a wip; empty for a fast-forward)
     pub backups: Vec<String>,
+    /// a stood pull request's branch, pushed as a fast-forward: origin's commit stays in its
+    /// history, so nothing is overwritten and no backup branch is needed
+    pub fast_forward: bool,
     /// `nothing to push`, `would push` (a dry run) or `pushed`
     pub state: String,
     /// the git command, as run or as it would run (empty when nothing is to be sent)
@@ -90,6 +120,15 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// Where origin's old commit is kept after the push.
+    fn kept(&self) -> String {
+        if self.fast_forward {
+            "a fast-forward: origin's commit stays in the branch's history, nothing is overwritten, so no backup branch is needed".to_string()
+        } else {
+            format!("kept on {}", self.backups.join(", "))
+        }
+    }
+
     pub fn text(&self) -> String {
         let short = |s: &str| s.chars().take(12).collect::<String>();
         match self.state.as_str() {
@@ -100,13 +139,13 @@ impl Outcome {
                 short(&self.local)
             ),
             state => format!(
-                "{state}: {} on {} {} -> {} (lease on {}; kept on {})\n  {}\n{}{}",
+                "{state}: {} on {} {} -> {} (lease on {}; {})\n  {}\n{}{}",
                 self.wip,
                 self.remote,
                 short(&self.origin),
                 short(&self.local),
                 short(&self.origin),
-                self.backups.join(", "),
+                self.kept(),
                 self.command,
                 if state == "pushed" {
                     ""
@@ -140,6 +179,17 @@ fn commit_of(repo: &Path, r: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// A stood pull request's branch moves only forward: `lease` (origin's commit) must be in the
+/// history of `local`, so nothing origin holds is overwritten and no backup is needed.
+fn forward_only(repo: &Path, remote: &str, wip: &str, lease: &str, local: &str) -> Result<()> {
+    if !cake_core::tree::is_ancestor(repo, lease, local) {
+        bail!(
+            "{wip} is not a wip, and the local {wip} ({local}) is not a fast-forward of {remote}'s ({lease}): a pull request's branch is pushed only forward, and only as cake's merge stand of exactly {remote}'s commit, so nothing origin holds is overwritten. Put the local {wip} back on {remote}'s (on {wip}: git reset --keep {remote}/{wip}; first keep any commit of your own on another branch) and stand it again; nothing was sent"
+        );
+    }
+    Ok(())
+}
+
 /// What the remote holds for `refs/heads/<wip>` right now, read from the remote itself.
 fn on_remote(repo: &Path, remote: &str, wip: &str) -> Result<Option<String>> {
     let full = format!("refs/heads/{wip}");
@@ -148,6 +198,15 @@ fn on_remote(repo: &Path, remote: &str, wip: &str) -> Result<Option<String>> {
         let (sha, r) = l.split_once('\t')?;
         (r == full).then(|| sha.to_string())
     }))
+}
+
+/// The remote's default branch as this clone records it (`refs/remotes/<remote>/HEAD`, set by a
+/// clone or `git remote set-head`), read without asking the remote or GitHub; `None` when the
+/// clone has no such record.
+fn recorded_default(repo: &Path, remote: &str) -> Option<String> {
+    let head = git(repo, &["symbolic-ref", "-q", &format!("refs/remotes/{remote}/HEAD")]).ok()?;
+    let branch = head.strip_prefix(&format!("refs/remotes/{remote}/"))?;
+    (!branch.is_empty()).then(|| branch.to_string())
 }
 
 /// `owner/name` (lowercase) of a GitHub URL (https, ssh, git, or scp-like `git@github.com:o/r`);
@@ -185,7 +244,8 @@ pub fn one_url(repo: &Path, remote: &str) -> Result<String> {
     Ok(p[0].to_string())
 }
 
-/// Whether `declared` lets `wip` of the Empathic `gr` be pushed without a signature: it must be a
+/// Whether `declared` lets `wip` of `gr`, whose push policy requires a signature, be pushed
+/// without one: it must be a
 /// `wip/*` branch, and literally the wip. (That it is no trunk is checked where every push is, in
 /// `wip_push_args`, before anything is sent.)
 fn declared_allows(declared: &str, wip: &str, gr: &str) -> Result<()> {
@@ -277,31 +337,56 @@ pub fn append_line(file: &Path, line: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-/// Refuses an Empathic target: `github_repo` itself, or the remote's URL when it names an
-/// `empathic` owner (on GitHub or anywhere else), unless `declared` allows this wip
+/// Refuses a target whose push policy rule requires a signature: the rule for `github_repo`
+/// itself, for the repository the remote's URL names on GitHub, or a required rule the URL names
+/// anywhere else ([`Policy::required_in_url`]), unless `declared` allows this wip
 /// ([`declared_allows`]). A URL that mentions GitHub must name `github_repo`, and one that
 /// mentions GitHub but cannot be read as a GitHub repository is refused rather than skipped.
-/// Returns the repository's name, and whether it is Empathic (pushed under the declaration).
-fn not_empathic(
+/// For a stood pull request's branch, `signed_order` makes the line the rule's signer signs for
+/// exactly this push, after its own checks (an `Err` from it is the refusal instead); when it
+/// finds nothing to push (`None`), there is nothing to sign either, and the branch is let through
+/// for `run` to say "nothing to push", as it does anywhere else. Returns the repository's name,
+/// and the rule that requires a signature, if any (the push is then under the declaration, or has
+/// nothing to push).
+fn signature_needed(
+    policy: &Policy,
     repo: &Path,
     remote: &str,
     github_repo: &str,
     wip: &str,
     declared: Option<&str>,
-) -> Result<(String, bool)> {
+    signed_order: Option<&dyn Fn() -> Result<Option<String>>>,
+) -> Result<(String, Option<Rule>)> {
     let gr = cake_sign::repo_name(github_repo)?;
     let url = one_url(repo, remote)?;
     let named = github_name(&url);
-    let empathic = gr.starts_with("empathic/")
-        || url.to_ascii_lowercase().contains("empathic/")
-        || named.as_deref().is_some_and(|n| n.starts_with("empathic/"));
-    if empathic && let Some(d) = declared {
-        declared_allows(d, wip, &gr)?;
-    } else if empathic {
-        bail!(
-            "{} is an Empathic repository: nothing there is pushed without Bobby's signature, and cake stand --push has none. Queue the signed order instead (cake signed-orders --plan-order); nothing was sent",
-            if gr.starts_with("empathic/") { &gr } else { &url }
-        );
+    let rule = policy
+        .required_for(&gr)
+        .or_else(|| named.as_deref().and_then(|n| policy.required_for(n)))
+        .or_else(|| policy.required_in_url(&url))
+        .cloned();
+    if let Some(r) = &rule {
+        if let Some(d) = declared {
+            declared_allows(d, wip, &gr)?;
+        } else {
+            let at = if policy.required_for(&gr).is_some() { &gr } else { &url };
+            let (rule, who) = (r.describe(), r.who());
+            match signed_order {
+                // a stood pull request's branch: the one line the signer signs for exactly this
+                // push (`None` from it: nothing to push, so nothing to sign; `run` says so and
+                // sends nothing)
+                Some(line) => {
+                    if let Some(line) = line()? {
+                        bail!(
+                            "{at} matches {rule}: nothing there is pushed without a signature from {who}, and cake stand --push has none. {who} signs this line (cake signed-serve checks it again and acts on only it, in its own clone of the repository: that clone must hold the new commit, so make the stand there, or bring the commit into it, before it is signed):\n  {line}\nnothing was sent"
+                        );
+                    }
+                }
+                None => bail!(
+                    "{at} matches {rule}: nothing there is pushed without a signature from {who}, and cake stand --push has none. Queue the signed order instead (cake signed-orders --plan-order); nothing was sent"
+                ),
+            }
+        }
     }
     match named {
         Some(n) if n != gr => bail!(
@@ -312,25 +397,29 @@ fn not_empathic(
         ),
         _ => {}
     }
-    Ok((gr, empathic))
+    Ok((gr, rule))
 }
 
 /// Refuses unless GitHub, asked for `gr` now, answers with that same repository: GitHub follows a
 /// renamed or transferred repository's old name, so a name that passed every check above could
-/// still land in an Empathic repository, or another one. The answer's `full_name` must be `gr`
-/// (case aside) and must not be an Empathic one, unless `declared` (the push is under an Empathic
-/// entry's `unattended_wip_push`), when it must be exactly the declared repository `gr`. Returns
-/// the default branch GitHub gave.
-fn github_says(github: &str, gr: &str, declared: bool) -> Result<String> {
+/// still land in a repository whose push policy requires a signature, or another one. The
+/// answer's `full_name` must be `gr` (case aside) and its rule must not require a signature,
+/// unless `declared` (the push is under an entry's `unattended_wip_push`), when it must be exactly
+/// the declared repository `gr`. Returns the default branch GitHub gave.
+fn github_says(policy: &Policy, github: &str, gr: &str, declared: bool) -> Result<String> {
     let r = cake_gh::client::repository(github, gr)?;
     let Some(full) = r.full_name.map(|n| n.to_ascii_lowercase()) else {
         bail!(
             "GitHub did not say which repository {gr} is (no full_name), so a rename or transfer cannot be ruled out; nothing was sent"
         );
     };
-    if full.starts_with("empathic/") && !declared {
+    if let Some(rule) = policy.required_for(&full)
+        && !declared
+    {
         bail!(
-            "GitHub answers {gr} with {full}, an Empathic repository (renamed or transferred): nothing there is pushed without Bobby's signature, and cake stand --push has none; nothing was sent"
+            "GitHub answers {gr} with {full}, which matches {} (renamed or transferred): nothing there is pushed without a signature from {}, and cake stand --push has none; nothing was sent",
+            rule.describe(),
+            rule.who()
         );
     }
     if full != gr.to_ascii_lowercase() {
@@ -348,20 +437,86 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     if remote.is_empty() || remote.starts_with('-') || remote.contains(char::is_whitespace) {
         bail!("`{remote}` is not a remote's name; nothing was sent");
     }
-    if !wip.starts_with("wip/")
-        || git(repo, &["check-ref-format", &format!("refs/heads/{wip}")]).is_err()
+    if git(repo, &["check-ref-format", &format!("refs/heads/{wip}")]).is_err()
+        || wip.starts_with('-')
     {
-        bail!("`{wip}` is not a wip branch (wip/*): cake stand --push pushes only a wip; nothing was sent");
+        bail!("`{wip}` is not a branch name; nothing was sent");
     }
-    let (gr, empathic) = not_empathic(repo, remote, o.github_repo, wip, o.unattended_wip_push)?;
-    // past `not_empathic`, an Empathic push is one under the declaration
-    let declared = empathic && o.unattended_wip_push.is_some();
+    // a wip keeps its own rules; any other branch is a pull request's that `cake stand --merge`
+    // stood, pushed only as a fast-forward
+    // which repositories need a signature: unreadable, nothing is pushed anywhere
+    let policy = Policy::load(o.push_policy)?;
+    let is_wip = wip.starts_with("wip/");
+    if !is_wip && o.unattended_wip_push.is_some() {
+        bail!(
+            "`{wip}` is not a wip branch (wip/*), and only a wip is ever pushed without a signature; nothing was sent"
+        );
+    }
+    if !is_wip {
+        // main, master, trunk and the plan's trunk, said before anything is read; GitHub's
+        // default branch is refused below, where every push is
+        let plan: Vec<&str> = o.plan_trunk.into_iter().collect();
+        cake_core::trunk::refuse("stand --push", wip, &plan)?;
+    }
+    // for a stood pull request's branch where the push policy requires a signature: the line the
+    // rule's signer signs for this exact push,
+    // printed only after origin is read now and the push is found to be a real fast-forward and
+    // the merge stand signed-serve checks for (`None`: nothing to push, so nothing to sign)
+    let signed_order: &dyn Fn() -> Result<Option<String>> = &|| {
+        let Some(new) = commit_of(repo, &format!("refs/heads/{wip}")) else {
+            bail!("there is no local branch {wip}; nothing was sent");
+        };
+        let Some(old) = commit_of(repo, &format!("refs/remotes/{remote}/{wip}")) else {
+            bail!(
+                "{remote} has no {wip} as this clone last fetched it: the first push of a branch is its owner's own; nothing was sent"
+            );
+        };
+        let now = on_remote(repo, remote, wip)?;
+        if now.as_deref() != Some(old.as_str()) {
+            bail!(
+                "{remote} moved: it holds {} for {wip}, and this clone last saw {old}. Fetch, run cake stand again, then push; nothing was sent",
+                now.as_deref().unwrap_or("no branch")
+            );
+        }
+        if new == old {
+            return Ok(None);
+        }
+        forward_only(repo, remote, wip, &old, &new)?;
+        // the merge-stand check signed-serve makes, on the trunk this clone records for the
+        // remote (no GitHub call: nothing is asked of GitHub before a signature refusal), so a
+        // line signed-serve would refuse is never printed to be signed
+        let Some(default) = recorded_default(repo, remote) else {
+            bail!(
+                "this clone does not record {remote}'s default branch (refs/remotes/{remote}/HEAD), so {wip} cannot be checked as the merge stand signed-serve requires, and no line is printed for Bobby to sign. Record it (git remote set-head {remote} --auto) and run this again; nothing was sent"
+            );
+        };
+        crate::stood::check_merge_stand(repo, remote, &default, wip, &old, &new)?;
+        // the repository named only when --github-repo itself is the one whose rule the line is for
+        Ok(Some(match cake_sign::repo_name(o.github_repo) {
+            Ok(gr) if policy.required_for(&gr).is_some() => {
+                format!("cake stand {gr} {wip} {old} {new}")
+            }
+            _ => format!("cake stand <owner/repo> {wip} {old} {new}"),
+        }))
+    };
+    let (gr, signed) = signature_needed(
+        &policy,
+        repo,
+        remote,
+        o.github_repo,
+        wip,
+        o.unattended_wip_push.filter(|_| is_wip),
+        (!is_wip).then_some(signed_order),
+    )?;
+    // past `signature_needed`, a push that needs a signature is one under the declaration
+    let declared = signed.is_some() && is_wip && o.unattended_wip_push.is_some();
     let Some(local) = commit_of(repo, &format!("refs/heads/{wip}")) else {
         bail!("there is no local branch {wip}; nothing was sent");
     };
     let Some(lease) = commit_of(repo, &format!("refs/remotes/{remote}/{wip}")) else {
         bail!(
-            "{remote} has no {wip} as this clone last fetched it: the first push of a wip is its owner's own (git push -u {remote} {wip}); nothing was sent"
+            "{remote} has no {wip} as this clone last fetched it: the first push of a {} is its owner's own (git push -u {remote} {wip}); nothing was sent",
+            if is_wip { "wip" } else { "branch" }
         );
     };
     if let Some(s) = o.expect_source
@@ -392,6 +547,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         origin: lease.clone(),
         local: local.clone(),
         backups: vec![],
+        fast_forward: !is_wip,
         state: "nothing to push".into(),
         command: String::new(),
         unsigned: false,
@@ -401,40 +557,62 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     if local == lease {
         return Ok(out);
     }
-    out.backups = git(
-        repo,
-        &[
-            "for-each-ref",
-            "--points-at",
-            &lease,
-            "--format=%(refname:short)",
-            "refs/heads/backup/",
-        ],
-    )?
-    .lines()
-    .filter(|l| l.starts_with("backup/wip-"))
-    .map(String::from)
-    .collect();
-    if out.backups.is_empty() {
+    // past here a push that needs a signature is only one under the declaration:
+    // `signature_needed` lets any other such branch through only when there was nothing to push,
+    // returned just above
+    if let Some(r) = &signed
+        && !declared
+    {
         bail!(
-            "{remote}'s {wip} ({lease}) is kept on no backup/wip-* branch, so the push would leave it nowhere: run cake stand --apply first, which keeps it; nothing was sent"
+            "the repository matches {}: nothing there is pushed without a signature from {}, and the local {wip} moved since it was found to have nothing to push; nothing was sent",
+            r.describe(),
+            r.who()
         );
+    }
+    if !is_wip {
+        forward_only(repo, remote, wip, &lease, &local)?;
+    } else {
+        out.backups = git(
+            repo,
+            &[
+                "for-each-ref",
+                "--points-at",
+                &lease,
+                "--format=%(refname:short)",
+                "refs/heads/backup/",
+            ],
+        )?
+        .lines()
+        .filter(|l| l.starts_with("backup/wip-"))
+        .map(String::from)
+        .collect();
+        if out.backups.is_empty() {
+            bail!(
+                "{remote}'s {wip} ({lease}) is kept on no backup/wip-* branch, so the push would leave it nowhere: run cake stand --apply first, which keeps it; nothing was sent"
+            );
+        }
     }
     // the trunk as GitHub names it now, for the repository GitHub says it is: unread, nothing is
     // sent; a plan's own trunk, when the caller knows one, is a trunk too
-    let default = github_says(o.github, &gr, declared)?;
+    let default = github_says(&policy, o.github, &gr, declared)?;
     let plan_trunk = o.plan_trunk.filter(|t| !t.is_empty()).unwrap_or(default.as_str());
     let trunks = cake_core::trunk::trunks(repo, remote, plan_trunk, &default)?;
-    let args = cake_core::trunk::wip_push_args(
-        "stand --push",
-        &cake_core::trunk::Push {
-            remote,
-            branch: wip,
-            lease: &lease,
-            source: &local,
-        },
-        &trunks,
-    )?;
+    if !is_wip {
+        // a branch that is not a wip is pushed only as the merge stand cake made of it on the
+        // trunk, the same check signed-serve makes of a stand order
+        crate::stood::check_merge_stand(repo, remote, &default, wip, &lease, &local)?;
+    }
+    let push = cake_core::trunk::Push {
+        remote,
+        branch: wip,
+        lease: &lease,
+        source: &local,
+    };
+    let args = if is_wip {
+        cake_core::trunk::wip_push_args("stand --push", &push, &trunks)?
+    } else {
+        cake_core::trunk::stood_push_args("stand --push", &push, &trunks)?
+    };
     out.command = format!("git {}", args.join(" "));
     // under the declaration, the push goes to exactly the declared repository on GitHub, and is
     // written down before it is made
@@ -472,6 +650,12 @@ pub fn run(o: &Opts) -> Result<Outcome> {
             file.display()
         );
     }
+    // where origin's old commit stays, whatever happens next
+    let kept_old = if is_wip {
+        format!("{lease} is kept on {}", out.backups.join(", "))
+    } else {
+        format!("{lease} is in the history of {local} (a fast-forward)")
+    };
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     // set when git reported an error and the remote holds the pushed commit all the same
     let mut made_despite: Option<String> = None;
@@ -488,10 +672,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
                 }
                 // git's own words; why it refused (a lease, a hook, a protected branch, the
                 // network) is for them to say, not for cake to guess
-                bail!(
-                    "{remote} did not accept the push of {wip}. git said: {e}\n{lease} is kept on {}",
-                    out.backups.join(", ")
-                );
+                bail!("{remote} did not accept the push of {wip}. git said: {e}\n{kept_old}");
             }
             Err(r) => {
                 // no answer from the remote: not known, and said so
@@ -500,8 +681,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
                     let _ = append_line(file, &line("result", Some(&format!("unconfirmed: {e}; {holds}"))));
                 }
                 bail!(
-                    "git reported an error pushing {wip}, and {holds}: whether the push was made is not known. git said: {e}\n{lease} is kept on {}",
-                    out.backups.join(", ")
+                    "git reported an error pushing {wip}, and {holds}: whether the push was made is not known. git said: {e}\n{kept_old}"
                 );
             }
         }
@@ -519,8 +699,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     if let Some(e) = made_despite {
         // the remote was just read and holds the pushed commit: no second read-back
         out.readback_warning = Some(format!(
-            "git reported an error, and {remote} holds the pushed {local} for {wip}, so the push was made. git said: {e}; {lease} is kept on {}",
-            out.backups.join(", ")
+            "git reported an error, and {remote} holds the pushed {local} for {wip}, so the push was made. git said: {e}; {kept_old}"
         ));
         return Ok(out);
     }
@@ -528,15 +707,13 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         Ok(after) if after.as_deref() == Some(local.as_str()) => {}
         Ok(after) => {
             out.readback_warning = Some(format!(
-                "git accepted the push, and {remote} now holds {} for {wip}, not the pushed {local}: something moved it since; {lease} is kept on {}",
+                "git accepted the push, and {remote} now holds {} for {wip}, not the pushed {local}: something moved it since; {kept_old}",
                 after.as_deref().unwrap_or("no branch"),
-                out.backups.join(", ")
             ))
         }
         Err(e) => {
             out.readback_warning = Some(format!(
-                "git accepted the push, and {remote}'s {wip} could not be read back to confirm it ({e:#}); {lease} is kept on {}",
-                out.backups.join(", ")
+                "git accepted the push, and {remote}'s {wip} could not be read back to confirm it ({e:#}); {kept_old}"
             ))
         }
     }
@@ -689,6 +866,7 @@ mod tests {
             expect_source: Some(&local),
             expect_lease: Some(&lease),
             audit: Some(&audit),
+            push_policy: None,
         })
         .unwrap();
         assert_eq!(out.state, "pushed");
@@ -766,6 +944,7 @@ mod tests {
             expect_source: Some(&local),
             expect_lease: Some(&lease),
             audit: Some(&audit),
+            push_policy: None,
         })
         .expect("a push git accepted is never an error");
         let now = g(&origin, &["rev-parse", "refs/heads/wip/x"]);
@@ -845,6 +1024,7 @@ mod tests {
             expect_source: Some(&local),
             expect_lease: Some(&lease),
             audit: Some(&audit),
+            push_policy: None,
         });
         let last: serde_json::Value =
             serde_json::from_str(std::fs::read_to_string(&audit).unwrap().lines().last().unwrap()).unwrap();
@@ -908,12 +1088,103 @@ mod tests {
             expect_source: None,
             expect_lease: None,
             audit: Some(&audit),
+            push_policy: None,
         })
         .unwrap_err()
         .to_string();
         assert!(e.contains("not github.com/empathic/r"), "{e}");
         assert!(!audit.exists(), "nothing written");
         assert_eq!(g(&origin, &["rev-parse", "refs/heads/wip/x"]), lease, "nothing sent");
+    }
+
+    /// A branch that is not a wip is never pushed under `unattended_wip_push`, even when the
+    /// declaration names it: refused before anything is read or sent.
+    #[test]
+    fn a_branch_that_is_not_a_wip_is_never_pushed_unattended() {
+        let (t, origin, work, lease, _) = stood_wip();
+        g(&work, &["branch", "pr/x", "wip/x"]);
+        let audit = t.path().join("audit.jsonl");
+        let e = run(&Opts {
+            repo: &work,
+            remote: "origin",
+            wip: "pr/x",
+            github_repo: "empathic/r",
+            // never asked: the refusal comes first
+            github: "http://127.0.0.1:9",
+            plan_trunk: Some("main"),
+            apply: true,
+            unattended_wip_push: Some("pr/x"),
+            expect_source: None,
+            expect_lease: None,
+            audit: Some(&audit),
+            push_policy: None,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("not a wip branch"), "{e}");
+        assert!(e.contains("nothing was sent"), "{e}");
+        assert!(!audit.exists(), "nothing written");
+        assert_eq!(g(&origin, &["rev-parse", "refs/heads/wip/x"]), lease, "nothing sent");
+        assert!(g(&origin, &["for-each-ref", "refs/heads/pr/"]).is_empty(), "nothing sent");
+    }
+
+    /// A stand --push by hand (no declaration) of the stood wip to `github_repo` under `policy`:
+    /// a dry run unless `apply`. GitHub, if asked, answers `full_name`.
+    fn push_under(policy: &str, github_repo: &str, full_name: &'static str, apply: bool) -> (anyhow::Result<Outcome>, std::path::PathBuf, String) {
+        let (t, origin, work, lease, _) = stood_wip();
+        let github = fakehub(full_name);
+        let r = run(&Opts {
+            repo: &work,
+            remote: "origin",
+            wip: "wip/x",
+            github_repo,
+            github: &github,
+            plan_trunk: Some("main"),
+            apply,
+            unattended_wip_push: None,
+            expect_source: None,
+            expect_lease: None,
+            audit: None,
+            push_policy: Some(policy),
+        });
+        // keep the temp root alive until origin is read
+        let now = g(&origin, &["rev-parse", "refs/heads/wip/x"]);
+        assert_eq!(now, lease, "nothing sent");
+        drop(t);
+        (r, origin, now)
+    }
+
+    /// The policy is not about Empathic: any owner it names requires the signature, and the
+    /// refusal names the rule.
+    #[test]
+    fn an_owner_the_policy_names_requires_a_signature_whoever_it_is() {
+        let policy = "[[rule]]\nmatch = \"acme\"\nsignature = \"required\"\nsigners = [\"bobby\"]\n";
+        let (r, _, _) = push_under(policy, "acme/r", "acme/r", true);
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("push policy rule \"acme\""), "{e}");
+        assert!(e.contains("signature from bobby"), "{e}");
+        assert!(e.contains("nothing was sent"), "{e}");
+    }
+
+    /// A repository rule overrides its owner's: `empathic/r` set to none is pushed without a
+    /// signature while the rest of `empathic` still requires one.
+    #[test]
+    fn a_repository_set_to_none_overrides_its_owners_rule() {
+        let policy = "[[rule]]\nmatch = \"empathic\"\nsignature = \"required\"\nsigners = [\"bobby\"]\n\n\
+                      [[rule]]\nmatch = \"empathic/r\"\nsignature = \"none\"\n";
+        let (r, _, _) = push_under(policy, "empathic/r", "empathic/r", false);
+        assert_eq!(r.unwrap().state, "would push");
+        let (r, _, _) = push_under(policy, "empathic/other", "empathic/other", false);
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("push policy rule \"empathic\""), "{e}");
+    }
+
+    /// A policy cake cannot read refuses every push: fail closed, nothing sent.
+    #[test]
+    fn an_unreadable_policy_refuses_the_push() {
+        let (r, _, _) = push_under("not toml [[", "someone/r", "someone/r", true);
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("policy/push.toml"), "{e}");
     }
 
     /// Under `unattended_wip_push` the push URL must be the declared repository on github.com:

@@ -108,6 +108,126 @@ fn blob_at(repo: &Path, tree_ish: &str, path: &str) -> Option<(String, Vec<u8>)>
     o.ok.then(|| (mode, o.raw))
 }
 
+/// What [`plan`] makes of a merge stand.
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    /// the stand is already in `tip`: there is nothing to merge, and no tree
+    pub already: bool,
+    pub github_conflicts: Vec<String>,
+    pub resolved: Vec<String>,
+    /// the merge's tree, when there are no refusals and something to merge
+    pub tree: Option<String>,
+    pub refusals: Vec<String>,
+}
+
+/// What a merge stand of the commit `tip` on the commit `stand_tip` makes: the tree, or why there
+/// is none. Pure in the commits: it reads no ref and no remote, only the object store, so the same
+/// two commits plan the same tree wherever and whenever it runs (`cake signed-serve` recomputes a
+/// stood branch's tree with it from the merge commit's two parents). `branch` and `stand` only
+/// name the sides in a refusal; `now` only names a temporary index file.
+pub fn plan(
+    repo: &Path,
+    tip: &str,
+    stand_tip: &str,
+    branch: &str,
+    stand: &str,
+    now: u64,
+) -> Result<Plan> {
+    let mut p = Plan::default();
+    if is_ancestor(repo, stand_tip, tip) {
+        p.already = true;
+        return Ok(p);
+    }
+    // no common history: merge-base exits 1 and prints nothing
+    let mb = run(repo, &["merge-base", "--all", tip, stand_tip])?;
+    let bases: Vec<&str> = if mb.ok { mb.out.lines().collect() } else { vec![] };
+    if bases.len() != 1 {
+        p.refusals.push(format!(
+            "{branch} and {stand} have {} merge bases, not one: a person merges this one",
+            bases.len()
+        ));
+        return Ok(p);
+    }
+    let base = bases[0].to_string();
+    let (gh_tree, conflicts) = github_merge(repo, tip, stand_tip)?;
+    p.github_conflicts = conflicts.clone();
+    let mut fixes: Vec<(String, String, String)> = vec![]; // path, mode, blob
+    for f in &conflicts {
+        if !(union_at(repo, tip, f) && union_at(repo, stand_tip, f)) {
+            p.refusals.push(format!(
+                "GitHub will call {f} conflicting, and it is not declared merge=union on both sides: a person resolves it"
+            ));
+            continue;
+        }
+        let (Some((_, b)), Some((mode, ours)), Some((_, theirs))) = (
+            blob_at(repo, &base, f),
+            blob_at(repo, tip, f),
+            blob_at(repo, stand_tip, f),
+        ) else {
+            p.refusals.push(format!(
+                "{f} is declared merge=union but is not a file on all three sides (base, {branch}, {stand}): a person resolves it"
+            ));
+            continue;
+        };
+        let text = keep_both(&b, &ours, &theirs);
+        if has_marker_line(&text) {
+            p.refusals.push(format!(
+                "{f} would keep a conflict marker line (<<<<<<< or >>>>>>>) from one side: a person resolves it"
+            ));
+            continue;
+        }
+        let o = run_env(repo, &["hash-object", "-w", "--stdin"], &[], Some(&text))?;
+        if !o.ok {
+            bail!("git hash-object: {}", o.err.trim());
+        }
+        fixes.push((f.clone(), mode, o.out.trim().to_string()));
+    }
+    if !p.refusals.is_empty() {
+        return Ok(p);
+    }
+    let tree = if fixes.is_empty() {
+        gh_tree.clone()
+    } else {
+        let index = std::env::temp_dir().join(format!(
+            "cake-stand-merge-{}-{}.index",
+            std::process::id(),
+            now
+        ));
+        let ix = index.to_string_lossy().to_string();
+        let env = [("GIT_INDEX_FILE", ix.as_str())];
+        let step = |args: &[&str]| -> Result<String> {
+            let r = run_env(repo, args, &env, None)?;
+            if !r.ok {
+                bail!("git {}: {}", args.join(" "), r.err.trim());
+            }
+            Ok(r.out.trim().to_string())
+        };
+        let made = (|| {
+            step(&["read-tree", &gh_tree])?;
+            for (path, mode, blob) in &fixes {
+                step(&["update-index", "--cacheinfo", &format!("{mode},{blob},{path}")])?;
+            }
+            step(&["write-tree"])
+        })();
+        let _ = std::fs::remove_file(&index);
+        made?
+    };
+    // only the resolved files differ from GitHub's merge
+    let differ = super::nul(&git(repo, &["diff", "--name-only", "-z", &gh_tree, &tree])?);
+    let mut want: Vec<String> = fixes.iter().map(|f| f.0.clone()).collect();
+    want.sort();
+    let mut got = differ.clone();
+    got.sort();
+    if got != want {
+        bail!(
+            "the resolved tree differs from GitHub's merge in {got:?}, not only in the resolved {want:?}: nothing was written to a branch"
+        );
+    }
+    p.resolved = want;
+    p.tree = Some(tree);
+    Ok(p)
+}
+
 /// The branch and the plan, read; nothing moves.
 pub fn report(o: &Opts) -> Result<Merged> {
     let repo = o.repo.as_path();
@@ -155,98 +275,21 @@ pub fn report(o: &Opts) -> Result<Merged> {
         m.state = "refused".into();
         return Ok(m);
     }
-    if is_ancestor(repo, &stand_tip, &tip) {
+    let p = plan(repo, &tip, &stand_tip, &branch, &stand, o.now)?;
+    m.github_conflicts = p.github_conflicts;
+    m.resolved = p.resolved;
+    if p.already {
         m.state = "already on the stand".into();
         return Ok(m);
     }
-    // no common history: merge-base exits 1 and prints nothing
-    let mb = run(repo, &["merge-base", "--all", &tip, &stand_tip])?;
-    let bases: Vec<&str> = if mb.ok { mb.out.lines().collect() } else { vec![] };
-    if bases.len() != 1 {
-        m.refusals.push(format!(
-            "{branch} and {stand} have {} merge bases, not one: a person merges this one",
-            bases.len()
-        ));
+    if !p.refusals.is_empty() {
+        m.refusals = p.refusals;
         m.state = "refused".into();
         return Ok(m);
     }
-    let base = bases[0].to_string();
-    let (gh_tree, conflicts) = github_merge(repo, &tip, &stand_tip)?;
-    m.github_conflicts = conflicts.clone();
-    let mut fixes: Vec<(String, String, String)> = vec![]; // path, mode, blob
-    for f in &conflicts {
-        if !(union_at(repo, &tip, f) && union_at(repo, &stand_tip, f)) {
-            m.refusals.push(format!(
-                "GitHub will call {f} conflicting, and it is not declared merge=union on both sides: a person resolves it"
-            ));
-            continue;
-        }
-        let (Some((_, b)), Some((mode, ours)), Some((_, theirs))) = (
-            blob_at(repo, &base, f),
-            blob_at(repo, &tip, f),
-            blob_at(repo, &stand_tip, f),
-        ) else {
-            m.refusals.push(format!(
-                "{f} is declared merge=union but is not a file on all three sides (base, {branch}, {stand}): a person resolves it"
-            ));
-            continue;
-        };
-        let text = keep_both(&b, &ours, &theirs);
-        if has_marker_line(&text) {
-            m.refusals.push(format!(
-                "{f} would keep a conflict marker line (<<<<<<< or >>>>>>>) from one side: a person resolves it"
-            ));
-            continue;
-        }
-        let o = run_env(repo, &["hash-object", "-w", "--stdin"], &[], Some(&text))?;
-        if !o.ok {
-            bail!("git hash-object: {}", o.err.trim());
-        }
-        fixes.push((f.clone(), mode, o.out.trim().to_string()));
-    }
-    if !m.refusals.is_empty() {
-        m.state = "refused".into();
-        return Ok(m);
-    }
-    let tree = if fixes.is_empty() {
-        gh_tree.clone()
-    } else {
-        let index = std::env::temp_dir().join(format!(
-            "cake-stand-merge-{}-{}.index",
-            std::process::id(),
-            o.now
-        ));
-        let ix = index.to_string_lossy().to_string();
-        let env = [("GIT_INDEX_FILE", ix.as_str())];
-        let step = |args: &[&str]| -> Result<String> {
-            let r = run_env(repo, args, &env, None)?;
-            if !r.ok {
-                bail!("git {}: {}", args.join(" "), r.err.trim());
-            }
-            Ok(r.out.trim().to_string())
-        };
-        let made = (|| {
-            step(&["read-tree", &gh_tree])?;
-            for (p, mode, blob) in &fixes {
-                step(&["update-index", "--cacheinfo", &format!("{mode},{blob},{p}")])?;
-            }
-            step(&["write-tree"])
-        })();
-        let _ = std::fs::remove_file(&index);
-        made?
+    let Some(tree) = p.tree else {
+        bail!("the merge of {branch} and {stand} made no tree: nothing was written to a branch");
     };
-    // only the resolved files differ from GitHub's merge
-    let differ = super::nul(&git(repo, &["diff", "--name-only", "-z", &gh_tree, &tree])?);
-    let mut want: Vec<String> = fixes.iter().map(|f| f.0.clone()).collect();
-    want.sort();
-    let mut got = differ.clone();
-    got.sort();
-    if got != want {
-        bail!(
-            "the resolved tree differs from GitHub's merge in {got:?}, not only in the resolved {want:?}: nothing was written to a branch"
-        );
-    }
-    m.resolved = want;
     let mut msg = format!("Merge {stand} into {branch}\n");
     if !m.resolved.is_empty() {
         msg.push_str(&format!(

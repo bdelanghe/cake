@@ -98,7 +98,7 @@ fn world() -> World {
              *rules/branches/*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *repos/o/r/branches/*) b=${{4#repos/o/r/branches/}}; b=${{b%% *}}\n\
                if c=$(git --git-dir='{origin}' rev-parse -q --verify \"refs/heads/$b\"); then t=$(git --git-dir='{origin}' rev-parse \"$c^{{tree}}\"); printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"%s\",\"commit\":{{\"tree\":{{\"sha\":\"%s\"}}}}}}}}' \"$c\" \"$t\"; else printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; fi ;;\n\
-             *\\ repos/o/r\\ -i) printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"main\"}}' ;;\n\
+             *\\ repos/o/r\\ -i) printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"main\",\"full_name\":\"o/r\"}}' ;;\n\
              *-X\\ GET*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n\
              esac\n",
@@ -1811,9 +1811,9 @@ fn a_wip_branch_that_is_a_trunk_gets_no_order() {
     git(&w.work, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
     // GitHub names the wip its default branch: a trunk too
     let body = std::fs::read_to_string(&w.gh).unwrap();
-    let main = "{\"default_branch\":\"main\"}";
+    let main = "\"default_branch\":\"main\"";
     assert!(body.contains(main), "{body}");
-    script(&w.gh, &body.replace(main, "{\"default_branch\":\"wip/x\"}"));
+    script(&w.gh, &body.replace(main, "\"default_branch\":\"wip/x\""));
     let out = no_plan_order(&w);
     assert!(out.contains("is a trunk"), "{out}");
     assert_eq!(origin_wip(&w), was);
@@ -1917,4 +1917,237 @@ fn a_push_the_lease_refuses_at_carry_out_sends_nothing_and_origin_keeps_theirs()
     assert!(!calls.contains("-X POST"), "{calls}");
     assert_eq!(origin_wip(&w), theirs, "origin keeps the commit pushed in the race: {calls}");
     assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+}
+
+/// In `w`'s clone: a pull request's branch `pr/x` (one commit on main) on origin, then main moves
+/// (on origin too) and `cake stand --merge` stands pr/x on it locally. Returns (origin's pr/x, the
+/// stood pr/x).
+fn stood_pr_branch(w: &World) -> (String, String) {
+    git(&w.work, &["checkout", "-qb", "pr/x", "main"]);
+    std::fs::write(w.work.join("f.txt"), "f\n").unwrap();
+    git(&w.work, &["add", "f.txt"]);
+    git(&w.work, &["commit", "-qm", "pr: f"]);
+    git(&w.work, &["push", "-q", "origin", "pr/x"]);
+    let old = git(&w.work, &["rev-parse", "pr/x"]);
+    git(&w.work, &["checkout", "-q", "main"]);
+    std::fs::write(w.work.join("d.txt"), "d\n").unwrap();
+    git(&w.work, &["add", "d.txt"]);
+    git(&w.work, &["commit", "-qm", "main: d"]);
+    git(&w.work, &["push", "-q", "origin", "main"]);
+    git(&w.work, &["checkout", "-q", "wip"]);
+    let o = cake(
+        w,
+        &[
+            "stand", "--merge", "--repo", ".", "--wip", "pr/x", "--onto", "main", "--apply",
+            "--now", "1795953600",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let new = git(&w.work, &["rev-parse", "pr/x"]);
+    assert_eq!(git(&w.work, &["rev-parse", "pr/x^1"]), old);
+    (old, new)
+}
+
+/// Serve once, and return only what that pass added to the log (its calls and its replies).
+fn served_lines(w: &World) -> String {
+    let seen = std::fs::read_to_string(&w.log).map(|s| s.len()).unwrap_or(0);
+    serve(w);
+    std::fs::read_to_string(&w.log).unwrap()[seen..].to_string()
+}
+
+/// `cake stand <repo> <branch> <old> <new>` from bobby: every check passes, so origin's pr/x
+/// moves from old to new by one leased push, and he gets the reply. The same order from a sender
+/// `senders` lists, who is not bobby, sends nothing: only his signature pushes a stood branch.
+#[test]
+fn bobbys_stand_order_pushes_the_stood_branch_and_no_other_sender_can() {
+    let w = world();
+    let (old, new) = stood_pr_branch(&w);
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, format!("senders = ['bobby', 'claude-break-glass']\n{t}")).unwrap();
+    let order = format!("cake stand o/r pr/x {old} {new}");
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "claude-break-glass", "text": order})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("only bobby's own signature"), "{calls}");
+    assert!(calls.contains("chitin ack m1 done"), "{calls}");
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/pr/x"]), old, "nothing was sent");
+
+    // a sender `senders` does not list is answered too, before the senders gate: nothing was sent
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1b", "from": "mallory", "text": order})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(
+        calls.contains("chitin say --as cake-serve mallory o/r pr/x: nothing was sent"),
+        "{calls}"
+    );
+    assert!(calls.contains("chitin ack m1b done"), "{calls}");
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/pr/x"]), old, "nothing was sent");
+
+    // bobby's, naming the repository in another case (GitHub's names are case-insensitive)
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m2", "from": "bobby", "text": format!("cake stand O/R pr/x {old} {new}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/pr/x"]), new, "{calls}");
+    assert!(
+        calls.contains(&format!(
+            "chitin say --as cake-serve bobby O/R pr/x: pushed {old} -> {new} (a fast-forward)"
+        )),
+        "{calls}"
+    );
+    assert!(calls.contains("chitin ack m2 done"), "{calls}");
+    // nothing else on origin moved
+    assert_eq!(
+        git(&w.origin, &["for-each-ref", "--format=%(refname)"]),
+        "refs/heads/main\nrefs/heads/pr/x"
+    );
+}
+
+/// Each check refuses with nothing sent: origin no longer at old, a new that is not a merge of
+/// old, and a merge of old whose tree is not the one `cake stand --merge` makes.
+#[test]
+fn a_stand_order_that_fails_a_check_sends_nothing() {
+    let w = world();
+    let (old, new) = stood_pr_branch(&w);
+    // a merge of old and main with one more file in it: the right parents, the wrong tree
+    git(&w.work, &["checkout", "-q", "--detach", &old]);
+    git(&w.work, &["merge", "-q", "--no-ff", "--no-commit", "main"]);
+    std::fs::write(w.work.join("extra.txt"), "x\n").unwrap();
+    git(&w.work, &["add", "extra.txt"]);
+    git(&w.work, &["commit", "-qm", "not the stand"]);
+    let forged = git(&w.work, &["rev-parse", "HEAD"]);
+    git(&w.work, &["checkout", "-q", "wip"]);
+    // a commit on old that is no merge
+    let plain = git(&w.work, &["commit-tree", &format!("{old}^{{tree}}"), "-p", &old, "-m", "plain"]);
+    // a merge of old and a commit that is not on origin's main: what it brings in is no trunk's
+    git(&w.work, &["checkout", "-q", "-b", "side", "main"]);
+    std::fs::write(w.work.join("s.txt"), "s\n").unwrap();
+    git(&w.work, &["add", "s.txt"]);
+    git(&w.work, &["commit", "-qm", "not on the trunk"]);
+    git(&w.work, &["checkout", "-q", "--detach", &old]);
+    git(&w.work, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+    let off_trunk = git(&w.work, &["rev-parse", "HEAD"]);
+    git(&w.work, &["checkout", "-q", "wip"]);
+    let cases = [
+        (forged.as_str(), "is not that stand"),
+        (plain.as_str(), "1 parent(s)"),
+        (off_trunk.as_str(), "is not in origin's main"),
+    ];
+    for (i, (to, says)) in cases.iter().enumerate() {
+        let id = format!("m{i}");
+        inbox(
+            &w,
+            &[serde_json::json!({"msg_id": id, "from": "bobby", "text": format!("cake stand o/r pr/x {old} {to}")})],
+        );
+        // this case's own reply, not one an earlier case left in the log
+        let said = served_lines(&w);
+        assert!(said.contains(says), "{says}: {said}");
+        assert!(
+            said.contains("chitin say --as cake-serve bobby o/r pr/x: nothing was sent:"),
+            "{said}"
+        );
+        assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/pr/x"]), old);
+    }
+    // origin moved past old: the order names an old origin no longer holds
+    let theirs = git(&w.work, &["commit-tree", &format!("{old}^{{tree}}"), "-p", &old, "-m", "theirs"]);
+    git(&w.work, &["push", "-q", "origin", &format!("{theirs}:refs/heads/pr/x")]);
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m9", "from": "bobby", "text": format!("cake stand o/r pr/x {old} {new}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("not the signed old commit"), "{calls}");
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/pr/x"]), theirs);
+}
+
+/// A stand order is refused, nothing sent, for a trunk however it is one: by name, as the target
+/// plan's own trunk (here `next`, which is neither GitHub's default branch nor recorded by the
+/// clone), and as GitHub's default branch; for a wip (not an order at all); when GitHub answers
+/// the repository under another name; and for an origin whose URL names another repository.
+#[test]
+fn a_stand_order_for_a_trunk_a_wip_or_another_repository_sends_nothing() {
+    let w = world();
+    let plan = std::fs::read_to_string(w.work.join(PLAN)).unwrap();
+    assert!(plan.starts_with("[meta]\nbase='main'\n"), "{plan}");
+    std::fs::write(
+        w.work.join(PLAN),
+        plan.replacen("[meta]\nbase='main'\n", "[meta]\nbase='main'\ntrunk='next'\n", 1),
+    )
+    .unwrap();
+    let (old, new) = ("1".repeat(40), "2".repeat(40));
+    let gh = std::fs::read_to_string(&w.gh).unwrap();
+    let answer = "\"default_branch\":\"main\",\"full_name\":\"o/r\"";
+    assert!(gh.contains(answer), "{gh}");
+    let github_answers = |default: &str, full: &str| {
+        script(
+            &w.gh,
+            &gh.replace(
+                answer,
+                &format!("\"default_branch\":\"{default}\",\"full_name\":\"{full}\""),
+            ),
+        );
+    };
+    let origin_before = git(&w.origin, &["for-each-ref"]);
+    let refused = |id: &str, branch: &str, says: &str| {
+        inbox(
+            &w,
+            &[serde_json::json!({"msg_id": id, "from": "bobby", "text": format!("cake stand o/r {branch} {old} {new}")})],
+        );
+        let said = served_lines(&w);
+        assert!(said.contains(says), "{branch}: {says}: {said}");
+        assert!(said.contains("nothing was sent"), "{branch}: {said}");
+        assert!(said.contains(&format!("chitin ack {id} done")), "{branch}: {said}");
+        assert_eq!(
+            git(&w.origin, &["for-each-ref"]),
+            origin_before,
+            "{branch}: nothing was sent"
+        );
+    };
+    refused("t1", "main", "`main` is a trunk");
+    // the plan's trunk: neither main, master, trunk, GitHub's default nor the clone's record
+    refused("t2", "next", "`next` is a trunk");
+    github_answers("dev", "o/r");
+    refused("t3", "dev", "`dev` is a trunk");
+    github_answers("main", "o/r");
+    refused("t4", "wip/x", "not an order");
+    github_answers("main", "o/renamed");
+    refused("t5", "pr/x", "GitHub answers o/r with o/renamed");
+    github_answers("main", "o/r");
+    git(
+        &w.work,
+        &["remote", "set-url", "origin", "https://github.com/someone/else.git"],
+    );
+    refused("t6", "pr/x", "pushes to someone/else on GitHub, not to o/r");
+}
+
+/// `senders` does not apply to a stand order either way: a list that does not name bobby
+/// neither drops his signed stand order nor stops it, and he gets the reply.
+#[test]
+fn bobbys_stand_order_is_carried_out_when_senders_does_not_list_him() {
+    let w = world();
+    let (old, new) = stood_pr_branch(&w);
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, format!("senders = ['claude-break-glass']\n{t}")).unwrap();
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "s1", "from": "bobby", "text": format!("cake stand o/r pr/x {old} {new}")})],
+    );
+    let said = served_lines(&w);
+    assert!(
+        said.contains(&format!(
+            "chitin say --as cake-serve bobby o/r pr/x: pushed {old} -> {new} (a fast-forward)"
+        )),
+        "{said}"
+    );
+    assert!(said.contains("chitin ack s1 done"), "{said}");
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/pr/x"]), new);
 }

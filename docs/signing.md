@@ -48,7 +48,8 @@ For that one slice it:
 2. bakes the slice's branch from the target's pinned wip and pushes it (`pr/*`, `stack/*` or `cake/*` only; the repo's pre-push hook still applies);
 3. serves it with `--expect-plan`;
 4. replies to the sender with the PR link, acks the message, and records its id, so a message is never acted on twice.
-Any other text or repo is answered, a sender not in `senders` is only acked, and nothing is sent.
+Any other text or repo is answered, a sender not in `senders` is only acked, and nothing is sent. A stand order (below) is
+the exception both ways: it is Bobby's alone, whatever `senders` lists.
 The fleet only queues the request (`chitin say --as bobby --queue cake-serve "cake serve …"`). His approval on /approve is the "y".
 
 The hash is the sha256 of two lines, each ending in one newline: `cake slice order v1`, then the slice's line as in a plan order's text
@@ -155,7 +156,9 @@ its order's hash is still its own, through the commit lines.
   name git takes; and when `origin` has a push URL other than its fetch URL, or more than one. The same checks run again when
   the order is carried out, before anything is sent. To count the commits, listing fetches origin's wip commit into the serving
   clone when it lacks it (objects and `FETCH_HEAD`; no branch is written). With no `branch` in the targets file no order pushes the wip;
-  `cake stand --push` pushes a stood wip by hand (reference.md), leased, never to a trunk, and refuses an Empathic repository.
+  `cake stand --push` pushes a stood wip by hand (reference.md), leased, never to a trunk, and never where the push policy
+  (below) requires a signature. A pull request's branch that `cake stand --merge` stood is pushed there by its own order,
+  below, never by a plan order.
 - **Stacks.** The plan's stack requests, exactly as the whole-plan request hash covers them, and named in the `#` line: a stack
   is taken apart before the first slice, and made or added to after the last. If a slice fails, a stack taken apart stays apart
   and the reply says so. The `#` line lists every pull request in a stack taken apart by number, and an order whose stack holds a
@@ -202,7 +205,94 @@ After a plan order stops part way, the same message is not acted on again (its i
 joined, are the effect Bobby reads on /approve: nobody types it. The effect is not signed. He signs the order line, and its hash
 covers the commits and requests the `#` lines are rendered from, not the lines themselves. chitin cuts an effect over 300 characters,
 so an order whose lines do not fit is refused and no order of that run is queued. Nor is any when a slice cannot be served,
-or when a printed line is neither a `# ` line nor an order signed-serve would act on.
+or when a printed line is neither a `# ` line nor a slice or plan order (a stand order, below, is never queued this way).
+
+## Pushing a stood pull request branch in Empathic (`cake stand <owner/repo> <branch> <old> <new>`)
+
+`cake stand --merge` stands a pull request's branch by one merge commit of the stand into it, so the branch's own (signed)
+commits stay as they are and the new tip is a fast-forward of the old one. In a repository whose push policy (below)
+needs no signature, `cake stand --push --wip <branch>` pushes it as that fast-forward (reference.md). In a repository whose
+push policy requires a signature (in the compiled default, every Empathic one) it refuses, names the rule, and prints the one
+line Bobby signs for exactly that push:
+
+    cake stand <owner/repo> <branch> <old> <new>
+
+### Which repositories need a signature: the push policy
+
+`crates/cake/policy/push.toml` says whose signature a push by `cake stand --push` needs (`crates/cake/src/push_policy.rs`).
+It is compiled into cake, so it changes only by a cake pull request. Each `[[rule]]` has:
+- `match`: an owner (`"empathic"`) or one repository (`"empathic/some-repo"`), case ignored;
+- `signature`: `"required"` or `"none"`;
+- `signers`: who signs, for example `["bobby"]`. A required rule must name at least one.
+
+The most specific rule wins: a repository's own rule over its owner's, so one repository can be set to `"none"` under an
+owner that requires a signature, or the other way round. A repository no rule matches needs no signature. The rule is
+looked up for `--github-repo`, for the owner and repository the remote's URL names, and for the `full_name` GitHub answers
+with (which catches a renamed or transferred repository). A refusal names the rule it matched, for example
+`push policy rule "empathic" (signature required from bobby)`. A policy cake cannot read or parse refuses every push: it
+fails closed. The compiled default has one rule: `empathic` requires Bobby's signature.
+
+The file is an authority boundary. Adding a required rule narrows what cake pushes on its own. Removing a rule, or setting
+one to `"none"`, widens it, and that change is Bobby's to sign. (Tests: `push_policy.rs`, and in `wip_push.rs`
+`an_owner_the_policy_names_requires_a_signature_whoever_it_is`, `a_repository_set_to_none_overrides_its_owners_rule` and
+`an_unreadable_policy_refuses_the_push`.)
+
+### The stand order
+
+`<old>` is the full commit id origin holds for the branch (40 hex digits, lowercase), `<new>` the full commit id of the stood
+tip. The text is exactly those six words; anything else is not an order. The branch must be a plain branch name: no refspec,
+option, `refs/` path, `HEAD`, `..`, `~`, `^`, `:` or wildcard, and not `wip/*` (a wip has its own push). `<old>` and `<new>`
+differ. (Parse tests: `a_stand_order_parses`, `a_malformed_stand_order_is_not_an_order` in `crates/cake/src/signed.rs`.)
+
+**Whose authority it runs under: Bobby's signature on that one exact line, and nothing else.** signed-serve acts on a stand
+order only when chitin delivers it from `bobby` (chitin admits that sender only with his Secure Enclave or passkey
+signature). The targets file's `senders` list does **not** apply, either way: it widens who may serve, because a served
+pull request is only opened, and a stand order moves a branch. A stand order from any other sender, listed or not, is
+answered "nothing was sent" and acked; that is checked before the `senders` gate, so a sender the list does not name gets
+the same answer. Bobby's own stand order passes the `senders` gate whether or not the list names him. The
+repository must be a target in the targets file (its name matched case aside, as GitHub matches it); the push goes to `origin`
+of that target's clone. No
+other path in cake pushes a stood pull request branch in Empathic: `cake stand --push`, `cake stand --all` and
+`unattended_wip_push` do not, and a plan or slice order does not.
+
+Before anything is sent, signed-serve checks, in the target's clone, and refuses on the first that fails, replying why and
+"nothing was sent":
+1. the branch is no trunk: main, master, trunk, the target plan's trunk (as a slice order's push has it; a plan that
+   cannot be read from the pinned wip is a refusal), GitHub's default branch for the repository (read now through gh;
+   unread, nothing is sent) and the clone's record of origin's default; `origin` has exactly one URL, the one it is read from; a URL
+   that mentions GitHub names the order's repository (case aside), and one that mentions GitHub but cannot be read as a
+   repository is refused; and GitHub, asked for the repository now, answers with that same repository (`full_name`, case
+   aside), not a renamed or transferred one;
+2. origin holds exactly `<old>` for the branch, asked of origin itself (`git ls-remote origin`), not the clone's last fetch;
+3. `<new>` and `<old>` are commits in the clone, and `<old>` is an ancestor of `<new>`. A commit the clone lacks is fetched
+   from origin by its id (`git fetch origin <id>`) and must then resolve to exactly that id; when origin does not give it
+   (the stood commit is usually nowhere on origin yet), the order is refused: make the stand in the target's clone;
+4. `<new>` is a merge commit of exactly two parents whose first parent is `<old>`, and whose second parent is an ancestor of
+   the tip of origin's default branch (GitHub's name for it, from 1; its tip read now with
+   `git ls-remote origin refs/heads/<default>`, and present in the clone);
+5. `cake stand --merge`'s own plan of `<old>` on `<new>`'s second parent (`cake_core::stand::merge::plan`, which reads only
+   the two commits, no ref) makes a tree, with no refusal, and that tree is exactly `<new>`'s tree. So `<new>` brings in
+   nothing but the trunk, merged as GitHub merges it (with the `merge=union` files resolved as `cake stand --merge` resolves
+   them).
+
+Checks 4 and 5 are one function, `crate::stood::check_merge_stand` (`crates/cake/src/stood.rs`), and `cake stand --push`
+makes the same check of any branch that is not a wip before it pushes it where the push policy needs no signature.
+
+Then one push, built by `cake_core::trunk::stood_push_args` (the trunk guard; full commit ids on both sides):
+`git -c core.fsmonitor=false push -q --force-with-lease=refs/heads/<branch>:<old> --no-recurse-submodules --no-follow-tags -- origin <new>:refs/heads/<branch>`,
+through the clone's pre-push hook. The lease is `<old>`, so a push made after the checks is refused by git, not overwritten.
+Origin is read back; the reply is `<owner/repo> <branch>: pushed <old> -> <new> (a fast-forward)`, with a warning when the
+read-back fails or finds another commit (git accepted the push, so it was made). The message is acked and its id recorded,
+so it is never carried out twice; a second order for the same push finds origin at `<new>`, not `<old>`, and is refused.
+
+What it cannot do: push any other branch or commit, push a branch backwards or sideways (it is a fast-forward over exactly
+`<old>`), push a commit with anything in it beyond the merge of the trunk, create or delete a branch, or touch a pull request.
+`<new>`'s second parent is tied to the trunk: it must already be in origin's default branch as origin holds it when the order
+is carried out, so the merge brings in only commits the trunk has; the signature covers which of them through `<new>`'s id.
+Tests: `bobbys_stand_order_pushes_the_stood_branch_and_no_other_sender_can`,
+`a_stand_order_that_fails_a_check_sends_nothing` (a merge of a commit that is not on origin's main among its cases),
+`a_stand_order_for_a_trunk_a_wip_or_another_repository_sends_nothing` (the plan's own trunk among its cases) and
+`bobbys_stand_order_is_carried_out_when_senders_does_not_list_him` in `crates/cake/tests/signed.rs`.
 
 ## Unattended wip push: the one thing in Empathic cake pushes without a signature
 

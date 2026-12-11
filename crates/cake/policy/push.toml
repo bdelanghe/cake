@@ -1,0 +1,15 @@
+# Whose signature a push by `cake stand --push` needs, by owner or owner/repo (push_policy.rs).
+# Compiled into cake (include_str!), so it changes only by a cake PR. This file is an authority
+# boundary: removing a rule, or setting a rule's signature to "none", widens it and is Bobby's to
+# sign; adding a required rule narrows it.
+#
+# `match` is an owner ("empathic") or one repository ("empathic/some-repo"), case ignored. The
+# most specific rule wins: a repository's own rule over its owner's. A repository no rule matches
+# needs no signature. `signature = "required"` refuses the unsigned push and names the rule; the
+# push is then Bobby's signed order (docs/signing.md). A required rule must name its `signers`.
+# A policy that cannot be read refuses every push (fail closed).
+
+[[rule]]
+match = "empathic"
+signature = "required"
+signers = ["bobby"]

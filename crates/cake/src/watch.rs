@@ -309,6 +309,7 @@ fn one(cake: &str, w: &Wip, targets: &Path, state: &Path, land: bool) -> Result<
                 expect_source: None,
                 expect_lease: None,
                 audit: None,
+                push_policy: None,
             })
             .with_context(|| {
                 format!(
