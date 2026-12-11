@@ -1,0 +1,801 @@
+//! Budget: keeps the last of each of GitHub's hourly pools for key runs, and stops a caller that
+//! is looping.
+//!
+//! - **What is left.** The last reading of each pool (`core`, `graphql`, `search`, …), from the
+//!   `x-ratelimit-resource`, `-limit`, `-remaining` and `-reset` headers of every answer that
+//!   passes. The hub reads nothing of its own; a `GET /rate_limit` that passes (it costs nothing)
+//!   updates every pool its body names. That request goes on without the caller's
+//!   `Accept-Encoding`, so its answer comes back uncompressed and readable (gh asks for gzip).
+//!   A reading from a window already over is dropped, and in one window the lowest `remaining`
+//!   stands, so a slow answer cannot raise it.
+//! - **The reserve.** The rule is [`crate::reserve`]'s, the same one `cake budget` applies. A
+//!   background request whose pool has been seen, whose window is not over and which has the
+//!   reserve or less left gets a 429 and is never sent. A pool not yet seen (or whose window is
+//!   over) is no reason to refuse: the request goes, and its answer says. A key run (Who's
+//!   [`Caller::kind`]) is never refused here; GitHub refuses it when the pool is empty.
+//! - **Loops.** A background caller (its name, user agent and, on the socket, its process's
+//!   session) sending the same method, path with its query, and body more than `loop_limit`
+//!   times in [`LOOP_WINDOW`] gets a 429 that says it is looping and names the request. A body is
+//!   read when it has a Content-Length of at most 64 KiB; a request whose body is not read
+//!   (chunked, or larger) cannot be told from another to the same path, so it is never counted.
+//!   Refusals do not count, so a looping caller gets `loop_limit` sends a minute through. Key
+//!   runs are exempt.
+//! - **The event.** The first reading in a reset window that puts a pool at or under its reserve
+//!   is said once on stderr and, with `--on-reserve`, runs that command with `--` and then the
+//!   pool's name, remaining and reset (Unix seconds) as its last arguments, on a thread of its
+//!   own: no request waits for it, and it is stopped after [`HOOK_TIMEOUT`]. It runs without any
+//!   environment variable whose name holds `TOKEN` (`GH_TOKEN`, `GITHUB_TOKEN`, …), so the hub's
+//!   token stays in the hub. A pool whose windows are shorter than an hour (`search`,
+//!   `code_search`: a minute) is said at most once per [`ANNOUNCE_GAP`].
+//!
+//! Each refusal is written into the spend [`Book`] with `refused: "reserve"` or `"loop"`.
+
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::ffi::OsStr;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderValue, RETRY_AFTER, TRANSFER_ENCODING};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::Body as _;
+use serde_json::{Value, json};
+use tower_layer::Layer;
+use tower_service::Service;
+
+use super::spend::{BY_HUB, Book, Entry, Rate, SPEND_PATH, graphql_operation, rate};
+use super::who::Caller;
+use super::{Body, BoxFuture, ByHub, full, now, plain, refuse};
+use crate::reserve::{Caller as Kind, Pool, Verdict, reserve_of, verdict};
+
+/// GitHub's own reading of every pool; free, and read only when a caller asks.
+pub const RATE_LIMIT_PATH: &str = "/rate_limit";
+
+/// How many times a minute a background caller may send one request, unless told otherwise.
+pub const LOOP_LIMIT: usize = 20;
+
+/// The window the loop limit counts over.
+pub const LOOP_WINDOW: Duration = Duration::from_secs(60);
+
+/// Two resets closer than this, in seconds, are the same window (windows are an hour apart).
+const SAME_WINDOW: u64 = 60;
+
+/// Past this many requests being counted for loops, the ones idle for a window are forgotten.
+const LOOP_KEYS: usize = 10_000;
+
+/// The loop counts are swept at most this often, so a busy minute does not scan them all on
+/// every request.
+const PRUNE_EVERY: Duration = Duration::from_secs(1);
+
+/// The largest request body read to tell one request from another.
+const BODY_MAX: u64 = 64 * 1024;
+
+/// A pool whose windows are shorter than this, in seconds, is a per-minute pool.
+const HOUR: u64 = 3600;
+
+/// The least time, in seconds, between two announcements of one per-minute pool's reserve.
+pub const ANNOUNCE_GAP: u64 = 15 * 60;
+
+/// How long the `--on-reserve` command may run before it is stopped.
+pub const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The pool a request spends from, as GitHub names it in `x-ratelimit-resource`: `graphql` for
+/// `POST …/graphql`, `code_search` and `search` under `/search/`, `core` for the rest. None for a
+/// request that spends nothing (`GET /rate_limit`, the hub's own `/_cake/spend`).
+pub fn resource_of(method: &Method, path: &str) -> Option<&'static str> {
+    if path == RATE_LIMIT_PATH || path == SPEND_PATH {
+        None
+    } else if *method == Method::POST && path.ends_with("/graphql") {
+        Some("graphql")
+    } else if path.starts_with("/search/code") {
+        Some("code_search")
+    } else if path.starts_with("/search/") {
+        Some("search")
+    } else {
+        Some("core")
+    }
+}
+
+/// The pool an answer's rate-limit headers describe, when they name all four of resource,
+/// limit, remaining and reset.
+pub fn pool_of(r: &Rate) -> Option<Pool> {
+    Some(Pool {
+        name: r.resource.clone()?,
+        limit: r.limit?,
+        remaining: r.remaining?,
+        reset: r.reset?,
+    })
+}
+
+/// Every pool a `GET /rate_limit` answer names under `resources`, by GitHub's names (`core`,
+/// `graphql`, `search`, …); one without limit, remaining and reset is left out.
+pub fn rate_limit_pools(v: &Value) -> Vec<Pool> {
+    let Some(resources) = v["resources"].as_object() else {
+        return vec![];
+    };
+    resources
+        .iter()
+        .filter_map(|(name, p)| {
+            Some(Pool {
+                name: name.clone(),
+                limit: p["limit"].as_u64()?,
+                remaining: p["remaining"].as_u64()?,
+                reset: p["reset"].as_u64()?,
+            })
+        })
+        .collect()
+}
+
+/// `HH:MMZ` of a Unix time.
+fn clock(unix: u64) -> String {
+    format!("{:02}:{:02}Z", unix % 86_400 / 3600, unix % 3600 / 60)
+}
+
+/// What a background caller is told at the reserve.
+pub fn reserve_message(p: &Pool) -> String {
+    format!(
+        "GitHub budget reserve reached: {} of {} {} left until {}; key runs only.",
+        p.remaining,
+        p.limit,
+        p.name,
+        clock(p.reset)
+    )
+}
+
+/// The request a loop is counted by: who (name, user agent, and the session it runs in when the
+/// socket names its process), the method, the path with its query, and the body. Only a request
+/// whose body was read (or that has none) is counted at all.
+pub fn loop_key(caller: &Caller, session: Option<i32>, method: &Method, target: &str, body: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    (&caller.label, &caller.agent, session, method.as_str(), target, body).hash(&mut h);
+    h.finish()
+}
+
+/// The session of socket caller `pid`, so one session's loop is not another's: its session id
+/// (`getsid`), else its own pid. A shell loop that starts a new gh each time stays in one session.
+pub fn session_of(pid: i32) -> i32 {
+    // SAFETY: getsid reads one process's session id; it takes no pointers
+    let sid = unsafe { libc::getsid(pid) };
+    if sid > 0 { sid } else { pid }
+}
+
+/// A request with what tells its body apart: a body of known length (its Content-Length, or none
+/// at all) of at most [`BODY_MAX`] is read whole and handed on as the same bytes; any other
+/// (chunked, or larger) streams through unread, with none.
+async fn peek_body(req: Request<Body>) -> Result<(Request<Body>, Option<Bytes>), Response<Body>> {
+    let chunked = req.headers().contains_key(TRANSFER_ENCODING);
+    let size = req.body().size_hint().exact();
+    match size {
+        _ if chunked => return Ok((req, None)),
+        Some(0) => return Ok((req, Some(Bytes::new()))),
+        Some(n) if n <= BODY_MAX => {}
+        _ => return Ok((req, None)),
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = match body.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            let why = format!("cake hub: the request body could not be read: {e}\n");
+            return Err(refuse(StatusCode::BAD_REQUEST, why));
+        }
+    };
+    Ok((Request::from_parts(parts, full(bytes.clone())), Some(bytes)))
+}
+
+/// Is `name` an environment variable that may hold a token (its name holds `TOKEN`, in any
+/// case)? None of them reach the `--on-reserve` command.
+pub fn is_token_var(name: &OsStr) -> bool {
+    name.to_string_lossy().to_ascii_uppercase().contains("TOKEN")
+}
+
+fn same_window(a: u64, b: u64) -> bool {
+    a.abs_diff(b) < SAME_WINDOW
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// the last reading of each pool, by GitHub's name
+    pools: HashMap<String, Pool>,
+    /// the reset of the window each pool's reserve was last announced in, and when (Unix seconds)
+    announced: HashMap<String, (u64, u64)>,
+    /// when each request (by [`loop_key`]) was sent, within the last window
+    recent: HashMap<u64, VecDeque<Instant>>,
+    /// when `recent` was last swept
+    pruned: Option<Instant>,
+}
+
+/// What the Budget layer knows, shared by every connection: the pools as last seen, and the
+/// requests sent in the last minute.
+#[derive(Debug)]
+pub struct Limits {
+    state: Mutex<State>,
+    loop_limit: usize,
+    on_reserve: Option<Vec<String>>,
+}
+
+impl Limits {
+    /// Refuse a background caller's request past `loop_limit` sends a minute (0: never), and run
+    /// `on_reserve` (a program and its first arguments) when a pool first reaches its reserve in
+    /// a window.
+    pub fn new(loop_limit: usize, on_reserve: Option<Vec<String>>) -> Self {
+        Limits {
+            state: Mutex::default(),
+            loop_limit,
+            on_reserve: on_reserve.filter(|c| !c.is_empty()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take in one reading of a pool at `now` (Unix seconds). Returns the pool when this is the
+    /// first reading in its window that puts it at or under the reserve (the one to announce),
+    /// unless it is a per-minute pool that was announced less than [`ANNOUNCE_GAP`] ago.
+    pub fn see(&self, p: Pool, now: u64) -> Option<Pool> {
+        if p.limit == 0 {
+            return None;
+        }
+        let mut st = self.lock();
+        let kept = match st.pools.get(&p.name) {
+            Some(old) if same_window(old.reset, p.reset) => {
+                if p.remaining >= old.remaining {
+                    return None;
+                }
+                Pool {
+                    reset: old.reset.max(p.reset),
+                    ..p
+                }
+            }
+            Some(old) if p.reset < old.reset => return None,
+            _ => p,
+        };
+        st.pools.insert(kept.name.clone(), kept.clone());
+        if verdict(&kept, Kind::Background) == Verdict::Go {
+            return None;
+        }
+        if let Some(&(reset, at)) = st.announced.get(&kept.name) {
+            if same_window(reset, kept.reset) {
+                return None;
+            }
+            // windows less than an hour apart: a per-minute pool, said at most once per gap
+            if kept.reset.abs_diff(reset) < HOUR && now.saturating_sub(at) < ANNOUNCE_GAP {
+                return None;
+            }
+        }
+        st.announced.insert(kept.name.clone(), (kept.reset, now));
+        Some(kept)
+    }
+
+    /// The pool `resource` as last seen, when it is kept for key runs at `now`: seen, its window
+    /// not over, and the reserve or less left.
+    pub fn held(&self, resource: &str, now: u64) -> Option<Pool> {
+        let st = self.lock();
+        let p = st.pools.get(resource)?;
+        (p.reset > now && verdict(p, Kind::Background) != Verdict::Go).then(|| p.clone())
+    }
+
+    /// Count one send of request `key` at `at`. None while it was sent fewer than `loop_limit`
+    /// times in the last [`LOOP_WINDOW`] (and this send is counted); else how long until the
+    /// oldest of those leaves the window (and this send is not counted).
+    pub fn looping(&self, key: u64, at: Instant) -> Option<Duration> {
+        if self.loop_limit == 0 {
+            return None;
+        }
+        let mut st = self.lock();
+        if st.recent.len() > LOOP_KEYS && st.pruned.is_none_or(|t| at.duration_since(t) >= PRUNE_EVERY) {
+            st.pruned = Some(at);
+            st.recent
+                .retain(|_, q| q.back().is_some_and(|t| at.duration_since(*t) < LOOP_WINDOW));
+        }
+        let q = st.recent.entry(key).or_default();
+        while q.front().is_some_and(|t| at.duration_since(*t) >= LOOP_WINDOW) {
+            q.pop_front();
+        }
+        if q.len() >= self.loop_limit {
+            let oldest = *q.front()?;
+            return Some(LOOP_WINDOW.saturating_sub(at.duration_since(oldest)));
+        }
+        q.push_back(at);
+        None
+    }
+
+    /// Say that `p` reached its reserve: one line on stderr, and the `--on-reserve` command on a
+    /// thread of its own, never waited for by a request: `--`, then the pool's name, remaining
+    /// and reset, with no token variable in its environment, stopped after [`HOOK_TIMEOUT`].
+    pub fn announce(&self, p: &Pool) {
+        eprintln!("cake hub: {}", reserve_message(p));
+        let Some(cmd) = self.on_reserve.clone() else {
+            return;
+        };
+        let args = [p.name.clone(), p.remaining.to_string(), p.reset.to_string()];
+        std::thread::spawn(move || {
+            let Some((program, lead)) = cmd.split_first() else {
+                return;
+            };
+            let mut c = std::process::Command::new(program);
+            // `--` first: a pool name can never be read as an option
+            c.args(lead).arg("--").args(&args).stdin(Stdio::null()).stdout(Stdio::null());
+            for (name, _) in std::env::vars_os() {
+                if is_token_var(&name) {
+                    c.env_remove(name);
+                }
+            }
+            let mut child = match c.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    eprintln!("cake hub: --on-reserve {program} could not run: {e}");
+                    return;
+                }
+            };
+            let deadline = Instant::now() + HOOK_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(s)) if s.success() => return,
+                    Ok(Some(s)) => {
+                        eprintln!("cake hub: --on-reserve {program}: {s}");
+                        return;
+                    }
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                    Ok(None) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        eprintln!(
+                            "cake hub: --on-reserve {program} ran longer than {} seconds and was stopped",
+                            HOOK_TIMEOUT.as_secs()
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("cake hub: --on-reserve {program} could not be waited for: {e}");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// JSON, unless the caller asked for plain text and not JSON.
+fn wants_json(h: &HeaderMap) -> bool {
+    let accept = h.get(ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    accept.contains("json") || !accept.contains("text/plain")
+}
+
+/// A 429 the hub writes itself: `message` as GitHub's error shape (`message`, beside `details`)
+/// or as plain text, and `Retry-After` in seconds (at least 1).
+fn refusal(as_json: bool, message: &str, mut details: Value, retry_after: u64) -> Response<Body> {
+    let mut r = if as_json {
+        details["message"] = Value::String(message.to_string());
+        let mut r = Response::new(full(format!("{details}\n")));
+        r.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        r
+    } else {
+        plain(StatusCode::TOO_MANY_REQUESTS, format!("{message}\n"))
+    };
+    *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    r.headers_mut().insert(RETRY_AFTER, HeaderValue::from(retry_after.max(1)));
+    r.extensions_mut().insert(ByHub);
+    r
+}
+
+/// The spend line of an answer the Budget made itself and Spend never saw: `status`, from the
+/// hub, and `refused` when it is a refusal of the Budget's.
+fn hub_line(
+    caller: Caller,
+    method: &Method,
+    path: String,
+    op: Option<String>,
+    rate: Rate,
+    status: StatusCode,
+    refused: Option<&str>,
+) -> Entry {
+    Entry {
+        ts: now(),
+        caller,
+        method: method.to_string(),
+        path,
+        op,
+        status: status.as_u16(),
+        from: BY_HUB,
+        rate,
+        ms: 0,
+        refused: refused.map(str::to_string),
+    }
+}
+
+/// The spend line of a refused request.
+fn refused(caller: Caller, method: &Method, path: String, op: Option<String>, rate: Rate, why: &str) -> Entry {
+    hub_line(caller, method, path, op, rate, StatusCode::TOO_MANY_REQUESTS, Some(why))
+}
+
+/// The Budget layer: see the module. Sits between Who (it reads Who's [`Caller`]) and Spend.
+#[derive(Debug, Clone)]
+pub struct BudgetLayer {
+    limits: Arc<Limits>,
+    book: Arc<Book>,
+}
+
+impl BudgetLayer {
+    pub fn new(limits: Arc<Limits>, book: Arc<Book>) -> Self {
+        BudgetLayer { limits, book }
+    }
+}
+
+impl<S> Layer<S> for BudgetLayer {
+    type Service = Budget<S>;
+
+    fn layer(&self, inner: S) -> Budget<S> {
+        Budget {
+            inner,
+            limits: self.limits.clone(),
+            book: self.book.clone(),
+        }
+    }
+}
+
+/// See [`BudgetLayer`].
+#[derive(Debug, Clone)]
+pub struct Budget<S> {
+    inner: S,
+    limits: Arc<Limits>,
+    book: Arc<Book>,
+}
+
+/// The inner service's call, boxed: what the Budget's future holds in place of `S::Future`.
+type Sender = Box<dyn FnOnce(Request<Body>) -> BoxFuture<Result<Response<Body>, Infallible>> + Send>;
+
+impl<S> Service<Request<Body>> for Budget<S>
+where
+    S: Service<Request<Body>, Response = Response<Body>, Error = Infallible> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Result<Response<Body>, Infallible>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<Body>) -> Self::Future {
+        // the service polled ready is the one that is called; a clone stays for the next call
+        let ready = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, ready);
+        if req.uri().path() == SPEND_PATH {
+            return Box::pin(inner.call(req));
+        }
+        // the inner call is boxed out here, so the async block below holds neither `S` nor
+        // `S::Future` (a generic future awaited in a boxed `async move` trips rustc's "`Send` is
+        // not general enough", rust-lang/rust#102211)
+        let send: Sender = Box::new(move |req: Request<Body>| -> BoxFuture<Result<Response<Body>, Infallible>> {
+            Box::pin(inner.call(req))
+        });
+        let limits = self.limits.clone();
+        let book = self.book.clone();
+        Box::pin(async move {
+            let caller = req.extensions().get::<Caller>().cloned().unwrap_or_else(|| Caller {
+                label: "unknown".into(),
+                ..Caller::default()
+            });
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            let target = req
+                .uri()
+                .path_and_query()
+                .map_or_else(|| path.clone(), |p| p.as_str().to_string());
+            let as_json = wants_json(req.headers());
+            let mut req = req;
+            if method == Method::GET && path == RATE_LIMIT_PATH {
+                // gh asks for gzip, and the hub decodes nothing: without this the body below
+                // could not be read, and only the headers' one pool would be learned
+                req.headers_mut().remove(ACCEPT_ENCODING);
+            }
+            let (req, body): (Request<Body>, Option<Bytes>) = match peek_body(req).await {
+                Ok(peeked) => peeked,
+                Err(bad) => {
+                    // the hub's 400, logged like any other answer: Spend never sees this request
+                    book.record(hub_line(caller, &method, path, None, Rate::default(), bad.status(), None));
+                    return Ok(bad);
+                }
+            };
+            let op = match resource_of(&method, &path) {
+                Some("graphql") => body.as_deref().and_then(graphql_operation),
+                _ => None,
+            };
+            // TRUST POINT: `caller.kind` is believed here. On the socket it comes from a lease;
+            // on TCP from `X-Cake-Caller-Kind: key-run` (who.rs, `kind`). That header is covered
+            // by the hub's TCP key: `admit` runs in `Conn` (mod.rs) before the stack, and a TCP
+            // request without the key from the 0600 key file never reaches Who or this layer. So
+            // a TCP key run is a caller that could read this user's key file, not any client
+            // that reaches the loopback port; it is still not a lock against this user's own
+            // processes.
+            if caller.kind == Kind::Background {
+                if let Some(p) = resource_of(&method, &path).and_then(|r| limits.held(r, now())) {
+                    let message = reserve_message(&p);
+                    let details = json!({
+                        "refused": "reserve",
+                        "resource": p.name,
+                        "limit": p.limit,
+                        "remaining": p.remaining,
+                        "reserve": reserve_of(&p),
+                        "reset": p.reset,
+                    });
+                    let seen = Rate {
+                        resource: Some(p.name.clone()),
+                        limit: Some(p.limit),
+                        remaining: Some(p.remaining),
+                        used: None,
+                        reset: Some(p.reset),
+                    };
+                    book.record(refused(caller, &method, path, op, seen, "reserve"));
+                    return Ok(refusal(as_json, &message, details, p.reset.saturating_sub(now())));
+                }
+                // a body not read cannot be told from another to the same path: never refuse
+                // what could not be told apart, so such a request is not counted at all
+                let looping = body.as_deref().and_then(|bytes| {
+                    let session = caller.pid.map(session_of);
+                    limits.looping(loop_key(&caller, session, &method, &target, bytes), Instant::now())
+                });
+                if let Some(wait) = looping {
+                    let named = match &op {
+                        Some(op) => format!("{method} {path} ({op})"),
+                        None => format!("{method} {path}"),
+                    };
+                    let message = format!(
+                        "Looping: {named} was sent more than {} times in {} seconds by {}; refused until it slows down.",
+                        limits.loop_limit,
+                        LOOP_WINDOW.as_secs(),
+                        caller.label
+                    );
+                    let details = json!({
+                        "refused": "loop",
+                        "request": named,
+                        "limit": limits.loop_limit,
+                        "window": LOOP_WINDOW.as_secs(),
+                    });
+                    book.record(refused(caller, &method, path, op, Rate::default(), "loop"));
+                    return Ok(refusal(as_json, &message, details, wait.as_secs_f64().ceil() as u64));
+                }
+            }
+            let res: Response<Body> = match send(req).await {
+                Ok(r) => r,
+                Err(never) => match never {},
+            };
+            let mut crossed: Vec<Pool> = pool_of(&rate(res.headers()))
+                .and_then(|p| limits.see(p, now()))
+                .into_iter()
+                .collect();
+            let res = if method == Method::GET && path == RATE_LIMIT_PATH && res.status().is_success() {
+                let (parts, body) = res.into_parts();
+                let bytes = match body.collect().await {
+                    Ok(c) => c.to_bytes(),
+                    Err(e) => {
+                        let why = format!("cake hub: GitHub's rate limit answer could not be read: {e}\n");
+                        return Ok(refuse(StatusCode::BAD_GATEWAY, why));
+                    }
+                };
+                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                    crossed.extend(rate_limit_pools(&v).into_iter().filter_map(|p| limits.see(p, now())));
+                }
+                Response::from_parts(parts, full(bytes))
+            } else {
+                res
+            };
+            for p in &crossed {
+                limits.announce(p);
+            }
+            Ok::<Response<Body>, Infallible>(res)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(name: &str, remaining: u64, reset: u64) -> Pool {
+        Pool {
+            name: name.into(),
+            limit: 5000,
+            remaining,
+            reset,
+        }
+    }
+
+    #[test]
+    fn a_request_spends_from_the_pool_github_names_for_it() {
+        assert_eq!(resource_of(&Method::GET, "/repos/o/r/pulls/7"), Some("core"));
+        assert_eq!(resource_of(&Method::POST, "/repos/o/r/issues/7/comments"), Some("core"));
+        assert_eq!(resource_of(&Method::POST, "/graphql"), Some("graphql"));
+        assert_eq!(resource_of(&Method::GET, "/search/issues"), Some("search"));
+        assert_eq!(resource_of(&Method::GET, "/search/code"), Some("code_search"));
+        assert_eq!(resource_of(&Method::GET, "/rate_limit"), None);
+        assert_eq!(resource_of(&Method::GET, SPEND_PATH), None);
+    }
+
+    #[test]
+    fn the_rate_limit_headers_make_a_pool_only_when_all_four_are_there() {
+        let mut h = HeaderMap::new();
+        h.insert("x-ratelimit-resource", "core".parse().unwrap());
+        h.insert("x-ratelimit-limit", "5000".parse().unwrap());
+        h.insert("x-ratelimit-remaining", "1499".parse().unwrap());
+        h.insert("x-ratelimit-used", "3501".parse().unwrap());
+        h.insert("x-ratelimit-reset", "1797002411".parse().unwrap());
+        assert_eq!(pool_of(&rate(&h)), Some(pool("core", 1499, 1_797_002_411)));
+        for gone in ["x-ratelimit-resource", "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset"] {
+            let mut h = h.clone();
+            h.remove(gone);
+            assert_eq!(pool_of(&rate(&h)), None, "without {gone}");
+        }
+    }
+
+    #[test]
+    fn the_rate_limit_answer_gives_every_pool_it_names() {
+        let v = json!({
+            "resources": {
+                "core": {"limit": 5000, "used": 1481, "remaining": 3519, "reset": 1797002411u64},
+                "graphql": {"limit": 5000, "used": 232, "remaining": 4768, "reset": 1797002448u64},
+                "search": {"limit": 30, "used": 0, "remaining": 30, "reset": 1796998871u64},
+                "odd": {"limit": 5000}
+            },
+            "rate": {"limit": 5000, "used": 1481, "remaining": 3519, "reset": 1797002411u64}
+        });
+        let mut ps = rate_limit_pools(&v);
+        ps.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<&str> = ps.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["core", "graphql", "search"]);
+        assert_eq!((ps[2].limit, ps[2].remaining), (30, 30));
+        assert!(rate_limit_pools(&json!({"message": "Bad credentials"})).is_empty());
+    }
+
+    #[test]
+    fn the_message_says_what_is_left_and_until_when() {
+        // 1_797_002_411 is 15:20:11 UTC
+        assert_eq!(
+            reserve_message(&pool("core", 1500, 1_797_002_411)),
+            "GitHub budget reserve reached: 1500 of 5000 core left until 15:20Z; key runs only."
+        );
+    }
+
+    #[test]
+    fn a_pool_is_held_at_the_reserve_until_its_window_ends() {
+        let l = Limits::new(LOOP_LIMIT, None);
+        let reset = 1_797_002_411;
+        let now = reset - 1000;
+        assert_eq!(l.held("core", reset - 100), None, "not seen");
+        assert_eq!(l.see(pool("core", 1501, reset), now), None);
+        assert_eq!(l.held("core", reset - 100), None, "over the reserve");
+        assert_eq!(l.see(pool("core", 1500, reset), now), Some(pool("core", 1500, reset)), "announced");
+        assert_eq!(l.held("core", reset - 100), Some(pool("core", 1500, reset)));
+        assert_eq!(l.held("core", reset), None, "the window is over");
+        assert_eq!(l.held("graphql", reset - 100), None);
+    }
+
+    #[test]
+    fn a_late_answer_does_not_raise_what_is_left_and_a_new_window_does() {
+        let l = Limits::new(LOOP_LIMIT, None);
+        let reset = 1_797_002_411;
+        let now = reset - 1000;
+        l.see(pool("core", 1400, reset), now);
+        assert_eq!(l.see(pool("core", 1450, reset + 1), now), None, "same window, a slower answer");
+        assert_eq!(l.held("core", reset - 100).unwrap().remaining, 1400);
+        assert_eq!(l.see(pool("core", 4999, reset - 3600), now), None, "a window already over");
+        assert_eq!(l.held("core", reset - 100).unwrap().remaining, 1400);
+        assert_eq!(l.see(pool("core", 4999, reset + 3600), now), None, "a new window, well over the reserve");
+        assert_eq!(l.held("core", reset + 100), None);
+    }
+
+    #[test]
+    fn the_reserve_is_announced_once_per_window() {
+        let l = Limits::new(LOOP_LIMIT, None);
+        let reset = 1_797_002_411;
+        let now = reset - 1000;
+        assert!(l.see(pool("core", 1500, reset), now).is_some());
+        assert!(l.see(pool("core", 1499, reset), now).is_none());
+        assert!(l.see(pool("core", 10, reset), now).is_none());
+        assert!(l.see(pool("graphql", 3, reset), now).is_some(), "each pool its own");
+        assert!(l.see(pool("core", 1200, reset + 3600), now + 1200).is_some(), "the next window");
+        assert!(l.see(pool("core", 0, 0), now).is_none(), "an old window");
+        let empty = Pool {
+            limit: 0,
+            ..pool("odd", 0, reset)
+        };
+        assert!(l.see(empty, now).is_none(), "a pool with no limit is no reading");
+    }
+
+    #[test]
+    fn a_per_minute_pool_is_announced_at_most_once_a_quarter_hour() {
+        let l = Limits::new(LOOP_LIMIT, None);
+        // search: 30 a minute, so its reserve is 15
+        let search = |remaining, reset| Pool {
+            name: "search".into(),
+            limit: 30,
+            remaining,
+            reset,
+        };
+        let t = 1_797_000_000;
+        assert!(l.see(search(15, t + 60), t).is_some());
+        assert!(l.see(search(14, t + 60), t + 10).is_none(), "the same window");
+        assert!(l.see(search(15, t + 120), t + 61).is_none(), "the next minute's window");
+        assert!(l.see(search(15, t + 180), t + 121).is_none(), "and the one after");
+        assert!(l.see(search(15, t + 60 + ANNOUNCE_GAP), t + ANNOUNCE_GAP).is_some(), "a quarter hour on");
+    }
+
+    #[test]
+    fn a_request_sent_more_than_the_limit_in_a_minute_is_looping() {
+        let l = Limits::new(3, None);
+        let t = Instant::now();
+        for i in 0..3 {
+            assert_eq!(l.looping(1, t + Duration::from_secs(i)), None);
+        }
+        let wait = l.looping(1, t + Duration::from_secs(10)).unwrap();
+        assert_eq!(wait, Duration::from_secs(50));
+        assert_eq!(l.looping(2, t + Duration::from_secs(10)), None, "another request");
+        assert_eq!(l.looping(1, t + Duration::from_secs(60)), None, "the first send left the window");
+        assert!(Limits::new(0, None).looping(1, t).is_none(), "0 turns it off");
+    }
+
+    #[test]
+    fn a_loop_is_one_caller_one_request() {
+        let gh = Caller {
+            label: "gh".into(),
+            agent: Some("GitHub CLI 2.98.0 Agent/claude-code_a_agent".into()),
+            ..Caller::default()
+        };
+        let other = Caller {
+            agent: Some("GitHub CLI 2.98.0 Agent/claude-code_b_agent".into()),
+            ..gh.clone()
+        };
+        let none: &[u8] = &[];
+        let get = Method::GET;
+        let base = loop_key(&gh, Some(100), &get, "/repos/o/r/pulls/7", none);
+        assert_eq!(base, loop_key(&gh, Some(100), &get, "/repos/o/r/pulls/7", none));
+        assert_ne!(base, loop_key(&other, Some(100), &get, "/repos/o/r/pulls/7", none));
+        assert_ne!(base, loop_key(&gh, Some(200), &get, "/repos/o/r/pulls/7", none), "another session");
+        assert_ne!(base, loop_key(&gh, Some(100), &get, "/repos/o/r/pulls/7?page=2", none));
+        assert_ne!(base, loop_key(&gh, Some(100), &Method::PATCH, "/repos/o/r/pulls/7", none));
+        let q1 = loop_key(&gh, None, &Method::POST, "/graphql", br#"{"query":"{ a }"}"#.as_slice());
+        let q2 = loop_key(&gh, None, &Method::POST, "/graphql", br#"{"query":"{ b }"}"#.as_slice());
+        assert_ne!(q1, q2);
+        let c1 = loop_key(&gh, None, &Method::POST, "/repos/o/r/issues/7/comments", br#"{"body":"one"}"#.as_slice());
+        let c2 = loop_key(&gh, None, &Method::POST, "/repos/o/r/issues/7/comments", br#"{"body":"two"}"#.as_slice());
+        assert_ne!(c1, c2, "a REST write's body counts too");
+    }
+
+    #[test]
+    fn this_process_is_in_a_session() {
+        let me = std::process::id() as i32;
+        assert!(session_of(me) > 0);
+    }
+
+    #[test]
+    fn no_token_variable_reaches_the_reserve_command() {
+        for name in ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "npm_token"] {
+            assert!(is_token_var(OsStr::new(name)), "{name}");
+        }
+        for name in ["PATH", "HOME", "XDG_STATE_HOME", "GH_HOST"] {
+            assert!(!is_token_var(OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_json_unless_plain_text_was_asked_for() {
+        let mut h = HeaderMap::new();
+        assert!(wants_json(&h));
+        h.insert(ACCEPT, "application/vnd.github+json".parse().unwrap());
+        assert!(wants_json(&h));
+        h.insert(ACCEPT, "text/plain".parse().unwrap());
+        assert!(!wants_json(&h));
+        let r = refusal(true, "m", json!({"refused": "loop"}), 0);
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r.headers()[RETRY_AFTER], "1");
+        assert_eq!(r.headers()[CONTENT_TYPE], "application/json; charset=utf-8");
+    }
+}

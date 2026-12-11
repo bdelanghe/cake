@@ -1,7 +1,8 @@
 //! `cake hub proxy`: one network proxy between every GitHub caller and api.github.com.
 //!
-//! This is slice 1: it names the caller, logs what each call spent, and passes the call on. It
-//! refuses nothing and caches nothing; the budget and the cache are later layers.
+//! It names the caller, keeps the last of each of GitHub's hourly pools for key runs, refuses a
+//! caller that is looping, logs what each call spent, and passes the call on. It caches nothing
+//! yet; the cache is a later layer.
 //!
 //! gh reaches it through its `http_unix_socket` setting: over the socket gh speaks plain
 //! HTTP/1.1 (no TLS) with `Host: api.github.com`, its own `Authorization`, and
@@ -12,15 +13,18 @@
 //! kernel's peer uid must be this user's). A TCP caller must send the hub's key, a random value
 //! written 0600 beside the socket at each start, in `X-Cake-Hub-Key`, with a Host that names this
 //! machine; a request a browser sent (`Origin`, `Sec-Fetch-Site`) is refused on either listener.
-//! The key is never forwarded. This keeps out other users only: any process of this user's uid,
-//! sandboxed or not, can read the key file and open the socket, and so acts on GitHub as the
-//! owner.
+//! The key is never forwarded. That check runs on each connection before the stack, so every
+//! layer (Who reading `X-Cake-Caller-Kind` among them) sees only requests it let in. This keeps
+//! out other users only: any process of this user's uid, sandboxed or not, can read the key file
+//! and open the socket, and so acts on GitHub as the owner.
 //!
-//! The handling is a Tower stack, `caller → Who → Spend → Forward → upstream`, over
+//! The handling is a Tower stack, `caller → Who → Budget → Spend → Forward → upstream`, over
 //! `http::Request` and `http::Response` with an [`http_body_util`] boxed body, and no cake type
 //! in the layer signatures, so the same layers can mount in another Tower proxy.
 
+mod budget;
 mod forward;
+pub mod lease;
 mod spend;
 mod who;
 
@@ -50,9 +54,14 @@ use tokio::net::{TcpListener, UnixListener};
 use tower_layer::Layer;
 use tower_service::Service;
 
+pub use budget::{
+    Budget, BudgetLayer, LOOP_LIMIT, LOOP_WINDOW, Limits, RATE_LIMIT_PATH, loop_key, pool_of, rate_limit_pools,
+    reserve_message, resource_of,
+};
 pub use forward::{Forward, UPLOADS, is_local, strip_hop_by_hop};
+pub use lease::default_leases;
 pub use spend::{Book, Entry, Rate, SPEND_PATH, Spend, SpendLayer, graphql_operation, named_operation, rate, totals};
-pub use who::{CALLER_HEADER, Caller, KEY_HEADER, Peer, Who, WhoLayer, admit, process_name};
+pub use who::{CALLER_HEADER, Caller, KEY_HEADER, KIND_HEADER, Peer, Who, WhoLayer, admit, kind, process_name};
 
 /// Where the hub forwards to unless told otherwise.
 pub const GITHUB: &str = "https://api.github.com";
@@ -116,12 +125,13 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The hub's stack: Who, then Spend, then Forward.
-pub type Stack = Who<Spend<Forward>>;
+/// The hub's stack: Who, then Budget, then Spend, then Forward.
+pub type Stack = Who<Budget<Spend<Forward>>>;
 
-/// Build the stack over `forward`, logging into `book`.
-pub fn stack(forward: Forward, book: Arc<Book>) -> Stack {
-    WhoLayer.layer(SpendLayer::new(book).layer(forward))
+/// Build the stack over `forward`, logging calls and refusals into `book`, keeping the reserve
+/// with `limits`, and finding key-run leases in `leases`.
+pub fn stack(forward: Forward, book: Arc<Book>, limits: Arc<Limits>, leases: Option<PathBuf>) -> Stack {
+    WhoLayer::new(leases).layer(BudgetLayer::new(limits, book.clone()).layer(SpendLayer::new(book).layer(forward)))
 }
 
 /// The default socket: `$XDG_STATE_HOME/cake-hub/github.sock`, else
@@ -310,6 +320,14 @@ pub struct Options {
     pub key: Option<PathBuf>,
     /// how long an exchange with the upstream may stay quiet ([`UPSTREAM_TIMEOUT`])
     pub upstream_timeout: Duration,
+    /// the key-run lease directory ([`lease`]); none makes every socket caller background
+    pub leases: Option<PathBuf>,
+    /// how many times a minute a background caller may send one request ([`LOOP_LIMIT`]); 0
+    /// never refuses a loop
+    pub loop_limit: usize,
+    /// a program and its first arguments, run with a pool's name, remaining and reset when the
+    /// pool first reaches its reserve in a window
+    pub on_reserve: Option<Vec<String>>,
 }
 
 /// A hub with its listeners bound, not yet serving.
@@ -322,6 +340,9 @@ pub struct Hub {
     /// the lock on the key file ([`claim_key`]), held until the hub is dropped
     _claim: Option<std::fs::File>,
     book: Arc<Book>,
+    leases: Option<PathBuf>,
+    loop_limit: usize,
+    on_reserve: Option<Vec<String>>,
     stack: Stack,
 }
 
@@ -387,6 +408,7 @@ impl Hub {
         if unix.is_none() && tcp.is_none() {
             bail!("the hub has nothing to listen on: give it a socket or a loopback address");
         }
+        let limits = Arc::new(Limits::new(o.loop_limit, o.on_reserve.clone()));
         // last, once both listeners are bound: a hub that failed to start never replaces the key
         // a running one gave out
         let key = match key_file {
@@ -405,7 +427,10 @@ impl Hub {
             key,
             _claim: claim,
             book: book.clone(),
-            stack: stack(forward, book),
+            leases: o.leases.clone(),
+            loop_limit: o.loop_limit,
+            on_reserve: o.on_reserve,
+            stack: stack(forward, book, limits, o.leases),
         })
     }
 
@@ -440,8 +465,20 @@ impl Hub {
             .log
             .as_ref()
             .map_or("nowhere (memory only)".to_string(), |p| p.display().to_string());
+        let key_runs = match &self.leases {
+            Some(d) => format!("a lease in {} or, on TCP, {KIND_HEADER}: key-run", d.display()),
+            None => format!("on TCP, {KIND_HEADER}: key-run"),
+        };
+        let loops = match self.loop_limit {
+            0 => "loops are not refused".to_string(),
+            n => format!("one request sent more than {n} times a minute is refused as a loop"),
+        };
+        let event = match &self.on_reserve {
+            Some(c) => format!("; at a reserve it runs {}", c.join(" ")),
+            None => String::new(),
+        };
         format!(
-            "cake hub proxy: serving {}; forwarding to {upstream}; logging to {log}; {SPEND_PATH} has the last hour's totals. Beyond its guards (the key, the Host, no browsers) it logs and passes through: nothing is held back or cached.",
+            "cake hub proxy: serving {}; forwarding to {upstream}; logging to {log}; {SPEND_PATH} has the last hour's totals. Beyond its guards (the key, the Host, no browsers), background callers are refused at each pool's reserve (key runs: {key_runs}), and {loops}{event}. Nothing is cached.",
             on.join(" and ")
         )
     }
@@ -529,6 +566,7 @@ impl Service<Request<Incoming>> for Conn {
                 from: spend::BY_HUB,
                 rate: Rate::default(),
                 ms: 0,
+                refused: None,
             };
             if tcp {
                 self.book.refused(entry);

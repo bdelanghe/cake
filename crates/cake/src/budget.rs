@@ -12,62 +12,14 @@
 //! may still count it toward its secondary limits, so it is read once per pass, never in a tight
 //! loop.
 //!
-//! This is the rule and the command only. Nothing here makes another cake verb wait yet; the
-//! verbs that read GitHub take it up one by one.
+//! This is the command. The rule itself (`Pool`, `Caller`, `reserve_of`, `verdict`) lives in
+//! `cake_gh::reserve`, so the hub proxy's Budget layer keeps the same reserve. Nothing here makes
+//! another cake verb wait yet; the verbs that read GitHub take it up one by one.
 
 use anyhow::{Result, bail};
-use serde::Serialize;
 use serde_json::Value;
 
-/// What is kept of each pool, each hour, for runs under the owner's key.
-pub const RESERVE: u64 = 1500;
-
-/// One of GitHub's hourly pools, as `GET /rate_limit` gives it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Pool {
-    /// `rest` (GitHub's `core`) or `graphql`
-    pub name: String,
-    pub limit: u64,
-    pub remaining: u64,
-    /// when the pool is full again, Unix seconds
-    pub reset: u64,
-}
-
-/// Who is asking to spend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Caller {
-    /// a run under the owner's key: `cake land`, a signed serve
-    KeyRun,
-    /// anything else: a session reading a pull request, the shop snapshot
-    Background,
-}
-
-/// Whether a caller may spend from a pool now.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Verdict {
-    Go,
-    /// not before `until` (Unix seconds), when the pool resets
-    Wait { until: u64 },
-}
-
-/// What is kept of `pool` for key runs: [`RESERVE`], or half of a pool too small to hold it.
-pub fn reserve_of(pool: &Pool) -> u64 {
-    RESERVE.min(pool.limit / 2)
-}
-
-/// May `who` spend from `pool`? A key run may while anything is left; a background caller may
-/// while more than the reserve is left.
-pub fn verdict(pool: &Pool, who: Caller) -> Verdict {
-    let floor = match who {
-        Caller::KeyRun => 0,
-        Caller::Background => reserve_of(pool),
-    };
-    if pool.remaining > floor {
-        Verdict::Go
-    } else {
-        Verdict::Wait { until: pool.reset }
-    }
-}
+pub use cake_gh::reserve::{Caller, Pool, RESERVE, Verdict, reserve_of, verdict};
 
 /// The two pools of a `GET /rate_limit` answer: `resources.core` as `rest`, and
 /// `resources.graphql`. An answer without them is an error, never a pool assumed full.
