@@ -10,7 +10,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { TOKENS_CSS, flatten, loadTokens, render } from "./gen-tokens.ts";
 import { ASSETS_OUT, ASSETS_SRC, renderAll } from "./gen-assets.ts";
-import { ASSETS, ASSETS_NOT_RENDERED, TEXT_PAIRS, renderAsset, chipBackgrounds, colorIn, contrastRatio, tokenControls, tokenEntries } from "./tokens-lib.ts";
+import { ASSETS, ASSETS_NOT_RENDERED, TEXT_PAIRS, renderAsset, chipBackgrounds, colorIn, contrastPairs, contrastRatio, tokenControls, tokenEntries } from "./tokens-lib.ts";
 
 test("tokens.css on disk is exactly what tokens.json renders", () => {
   const disk = readFileSync(TOKENS_CSS, "utf8");
@@ -125,6 +125,19 @@ test("every token ui.css sets text colour from is in the checked pairs", () => {
   const used = new Set([...css.matchAll(/(?<![-\w])color:var\(--([\w-]+)\)/g)].map((m) => m[1]));
   const checked = new Set([...TEXT_PAIRS.map(([fg]) => fg), "on-layer"]);
   expect([...used].filter((name) => !checked.has(name))).toEqual([]);
+});
+
+// Storybook's Tokens page shows contrastPairs: exactly the pairs the AA tests here hold, no more
+// and no fewer, so the page never shows a ratio nothing checks or leaves out one that is checked.
+test("the pairs Storybook's Tokens page shows are the pairs held to AA here", () => {
+  const t = loadTokens();
+  const shown = contrastPairs(t).map(([fg, bg]) => `${fg} on ${bg}`);
+  const held = [
+    ...TEXT_PAIRS.map(([fg, bg]) => `${fg} on ${bg}`),
+    ...[...chipBackgrounds(t), ...tokenEntries(t.color.cake).map(([n]) => n), ...tokenEntries(t.color.shop).map(([n]) => n)].map((bg) => `on-layer on ${bg}`),
+    "page-line on page",
+  ];
+  expect([...shown].sort()).toEqual([...held].sort());
 });
 
 test("the contrast function agrees with WCAG's own end points", () => {

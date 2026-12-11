@@ -4,7 +4,7 @@
 // tokens.css does not also carry. tokens-lib.ts (unlike gen-tokens.ts) touches no `node:fs`, so
 // it bundles for the browser; tokens.json is imported directly (Vite's built-in JSON loader).
 import tokensJson from "../../../tokens.json";
-import { flatten } from "../../../tokens-lib.ts";
+import { colorIn, contrastPairs, contrastRatio, flatten } from "../../../tokens-lib.ts";
 
 function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -33,6 +33,28 @@ function table(caption, tokens) {
   );
 }
 
+/** One pair: what is drawn, on what, where, and its contrast in each theme, worked out here from
+ * the values in tokens.json (the swatches are decorative; the ratio is the text). */
+function contrastRow([fg, bg, where]) {
+  const cell = (theme) => {
+    const [f, b] = [colorIn(tokensJson, theme, fg), colorIn(tokensJson, theme, bg)];
+    return `<td>${swatch(b)}<code>${contrastRatio(f, b).toFixed(2)}</code></td>`;
+  };
+  return (
+    `<tr><td><code>--${esc(fg)}</code></td><td><code>--${esc(bg)}</code></td><td>${esc(where)}</td>` +
+    `${cell("light")}${cell("dark")}</tr>`
+  );
+}
+
+function contrastTable() {
+  return (
+    "<table><caption>Contrast: every pair cake draws one colour on another, as a ratio from 1 to 21." +
+    " WCAG AA asks 4.5 for text; design/gen-tokens.test.ts fails below it.</caption>" +
+    "<thead><tr><th>drawn</th><th>on</th><th>where</th><th>light</th><th>dark</th></tr></thead>" +
+    `<tbody>${contrastPairs(tokensJson).map(contrastRow).join("")}</tbody></table>`
+  );
+}
+
 export default { title: "Docs/Tokens" };
 
 export const All = {
@@ -47,7 +69,11 @@ export const All = {
       " radius, border width, shadow and font family. <code>design/gen-tokens.ts</code> renders it to" +
       " <code>design/tokens.css</code>, which <code>crates/cake/src/ui.rs</code> includes verbatim —" +
       " this table and the running UI read the same file.</p>" +
-      table("Colour tokens: dark value differs from light only for ink, icing, page, muted, bad and ok.", colors) +
+      table(
+        `Colour tokens: dark value differs from light only for ${colors.filter((c) => c.dark !== c.light).map((c) => c.name).join(", ")}.`,
+        colors,
+      ) +
+      contrastTable() +
       table("Dimension, shadow and font-family tokens (the same in both themes).", other) +
       "</div>"
     );

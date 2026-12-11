@@ -204,6 +204,22 @@ export function colorIn(t: Tokens, theme: "light" | "dark", name: string): strin
   return pick.$value;
 }
 
+/** Every pair whose contrast cake depends on, as [foreground token, background token, where]: the
+ * text pairs, on-layer on every chip, on-layer (the outline and face) on every cake part and shop
+ * colour, and a page line on the page. Storybook's Tokens page shows each one's ratio, worked out
+ * from the values, in both themes; gen-tokens.test.ts holds every one to WCAG AA. */
+export function contrastPairs(t: Tokens): [string, string, string][] {
+  const on = (group: Record<string, unknown>, where: string): [string, string, string][] =>
+    tokenEntries(group).map(([name]) => ["on-layer", name, where]);
+  return [
+    ...TEXT_PAIRS,
+    ...chipBackgrounds(t).map((bg): [string, string, string] => ["on-layer", bg, "a chip"]),
+    ...on(t.color.cake, "a cake part"),
+    ...on(t.color.shop, "the shop front"),
+    ["page-line", "page", "a line on the page"],
+  ];
+}
+
 /** One Storybook control: which token it sets, how, and over what range. */
 export interface TokenControl {
   name: string;
