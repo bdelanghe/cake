@@ -232,7 +232,7 @@ function onSteps(lo: number, v: number, hi: number, step: number): { min: number
 
 /** The knobs a story offers, all from tokens.json: the live numbers that declare a range (tempo,
  * sprinkle opacity), every tilt and turn from none to twice its value, every size from half to
- * twice (tap targets and text floored, see sizeFloor; the breakpoint excepted: @media cannot read a custom property), and every chip colour as
+ * twice (tap targets and text floored, see sizeFloor; a share of the screen never past the whole of it; the breakpoint excepted: @media cannot read a custom property), and every chip colour as
  * a choice among the chip colours, so no choice can break on-layer text contrast. */
 export function tokenControls(t: Tokens): TokenControl[] {
   const out: TokenControl[] = [];
@@ -249,7 +249,11 @@ export function tokenControls(t: Tokens): TokenControl[] {
     const m = tok.$value.match(/^(-?[\d.]+)([a-z%]*)$/);
     if (!m) continue;
     const v = parseFloat(m[1]);
-    out.push({ name, category: "size", description: tok.$description ?? "", value: v, unit: m[2], range: onSteps(sizeFloor(name, v), v, v * 2, m[2] === "px" ? 0.5 : 0.05) });
+    // A share of the screen (svh, vw) moves a whole point at a time and never past the screen itself: above 100 a
+    // height would make the page scroll. A size in the tens of rem moves a whole unit too; small ones keep the fine step.
+    const screen = m[2] === "svh" || m[2] === "vw";
+    const step = m[2] === "px" ? 0.5 : screen || v >= 20 ? 1 : 0.05;
+    out.push({ name, category: "size", description: tok.$description ?? "", value: v, unit: m[2], range: onSteps(sizeFloor(name, v), v, screen ? Math.min(v * 2, 100) : v * 2, step) });
   }
   const chips = chipBackgrounds(t);
   const palette = [...new Set(chips.map((n) => t.color.layer[n].$value))];

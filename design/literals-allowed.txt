@@ -18,26 +18,7 @@
 1.7em 2 a how-it-works step number's round badge, as wide and tall as its line
 .1em 1 the step number badge sits a hair above the baseline
 
-# page proportions: shares of the screen, not sizes (still fixed, candidates for layout tokens)
-84rem 1 the widest the shop gets on a big screen
+# page proportions that stay fixed: the edges of the screen itself
 100svh 1 the shop fills at least the whole screen
-24svh 1 a cake card's drawing is never wider than a quarter of the screen's height
-15svh 1 a slice drawing's width, capped by the screen's height on a phone
-20svh 1 a slice drawing's width, capped by the screen's height on a wide screen
-37svh 1 the cake of the day's height on a phone
-84vw 1 the cake of the day's width cap on a phone
-21svh 1 a big cake's height on a phone
-70vw 1 a big cake's width cap on a phone
-62svh 1 the cake of the day's height on a wide screen
-42vw 1 the cake of the day's width cap on a wide screen
-50svh 1 the cake of the day's height beside a told line
-34vw 1 the cake of the day's width cap beside a told line
-56svh 1 a big cake's height on a wide screen
-40vw 1 a big cake's width cap on a wide screen
 -10svh 1 confetti starts just above the screen
 105svh 1 confetti ends just below the screen
-
-# animation start offsets (still fixed, candidates for motion tokens)
--26px 1 a landing slice starts up and to the left, across
--30px 1 a landing slice starts up and to the left, down
-8px 1 a fork starts just to the right of its slice

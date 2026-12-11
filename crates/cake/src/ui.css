@@ -24,7 +24,7 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
    One screen by budget, not by clipping: each screen renders a fixed few things and a rotary to
    the rest; when the text is enlarged past the budget the page scrolls, it never hides anything */
 .sprinkles{position:fixed;inset:0;width:100%;height:100%;z-index:0;opacity:var(--sprinkle-opacity);pointer-events:none}
-.shop{position:relative;z-index:1;min-height:100svh;display:flex;flex-direction:column;max-width:84rem;margin:0 auto}
+.shop{position:relative;z-index:1;min-height:100svh;display:flex;flex-direction:column;max-width:var(--shop-max);margin:0 auto}
 .awning{flex:none;height:var(--gap);background:repeating-linear-gradient(90deg,var(--awning) 0 var(--stripe),var(--cream) var(--stripe) calc(var(--stripe)*2));border-bottom:var(--b) solid var(--ink)}
 .sign{flex:none;display:flex;align-items:center;gap:calc(var(--gap)/2) var(--gap);flex-wrap:wrap;padding:calc(var(--gap)/2) var(--gap)}
 .sign img{height:var(--face);width:auto}
@@ -104,7 +104,7 @@ svg[data-shoes="grape"]{--c-shoes:var(--accent-grape)}
 .window{flex:1;min-height:0;display:grid;gap:var(--gap);grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto auto}
 .day{min-height:0;display:flex;flex-direction:column}
 .feature{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;text-decoration:none}
-.cake-art.epic{width:auto;height:min(37svh,84vw);max-width:100%}
+.cake-art.epic{width:auto;height:min(var(--day-h),var(--day-w));max-width:100%}
 .words{display:block}
 .day-loud{display:block;font:900 var(--text-xl)/1.05 var(--round);text-transform:uppercase;letter-spacing:.02em;color:var(--loud);text-shadow:var(--line) var(--line) 0 var(--ink);transform:rotate(calc(var(--tilt-m)*-1));margin-bottom:var(--gap)}
 .day-name{display:block;font:800 var(--text-xl)/1.1 var(--round)}
@@ -117,7 +117,7 @@ div.feature .day-short{text-decoration:none}
 .told .acts{justify-content:flex-start}
 .shelf{list-style:none;margin:0;padding:0 0 calc(var(--gap)/2);display:grid;gap:var(--gap);grid-template-columns:repeat(3,minmax(0,1fr));align-items:end;border-bottom:var(--plank) solid var(--ink);border-radius:0 0 var(--r) var(--r)}
 .cake{display:flex;flex-direction:column;align-items:center;text-align:center;min-height:var(--tap);text-decoration:none}
-.cake .cake-art{width:min(100%,24svh)}
+.cake .cake-art{width:min(100%,var(--card-art))}
 .cake-name{display:block;font:800 var(--text-m)/1.2 var(--round);text-decoration:underline;text-underline-offset:var(--line);overflow-wrap:anywhere}
 /* the foot: the rotary's arrows at the two ends, the day the shelf was read between them */
 .foot{position:relative;min-height:var(--arrow)}
@@ -128,10 +128,10 @@ div.feature .day-short{text-decoration:none}
 .arrow svg{width:calc(var(--arrow)*.55);height:calc(var(--arrow)*.55)}
 /* a cake's own screen: the cake, then its slices, each a drawn slice and a link */
 .stand{flex:1;min-height:0;display:grid;gap:calc(var(--gap)/2) var(--gap);grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);align-items:center;justify-items:center}
-.cake-art.big{width:auto;height:min(21svh,70vw);max-width:100%}
+.cake-art.big{width:auto;height:min(var(--big-h),var(--big-w));max-width:100%}
 .slices{list-style:none;margin:0;padding:0;width:100%;display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gap)}
 .slice{display:flex;flex-direction:column;align-items:center;text-align:center;min-height:var(--tap);text-decoration:none}
-.slice-art{flex:none;display:block;width:min(var(--cake),60%,15svh);height:auto}
+.slice-art{flex:none;display:block;width:min(var(--cake),60%,var(--slice-art));height:auto}
 .slice-name{font-weight:700;line-height:1.2;text-decoration:underline;text-underline-offset:var(--line)}
 /* a slice as a pull request card: sticker, #number, title, then badges; the state is the sticker's
    icing and a badge in words. The words come state and checks first for a screen reader (the
@@ -200,13 +200,13 @@ div.feature .day-short{text-decoration:none}
 @media (min-width:900px){
  .window{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}
  .day{grid-row:1 / span 2}
- .cake-art.epic{height:min(62svh,42vw)}
+ .cake-art.epic{height:min(var(--day-h-wide),var(--day-w-wide))}
  .shelf{align-self:end}
- .told .cake-art.epic{height:min(50svh,34vw)}
+ .told .cake-art.epic{height:min(var(--day-h-told),var(--day-w-told))}
  .quiet .sign .name{margin-bottom:calc(var(--face)*-1.6)}
  .stand{grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
- .cake-art.big{height:min(56svh,40vw)}
- .slice-art{width:min(calc(var(--cake)*1.5),70%,20svh)}
+ .cake-art.big{height:min(var(--big-h-wide),var(--big-w-wide))}
+ .slice-art{width:min(calc(var(--cake)*1.5),70%,var(--slice-art-wide))}
 }
 @media (max-width:899px){
  /* a narrow screen is one column down the middle: the sign and its doors are centred, and on a
@@ -254,6 +254,6 @@ div.feature .day-short{text-decoration:none}
 @keyframes twinkle{50%{scale:.55;opacity:.6}}
 @keyframes fall{0%{translate:0 -10svh;rotate:0deg;opacity:1}85%{opacity:1}100%{translate:0 105svh;rotate:var(--confetti-spin);opacity:0}}
 @keyframes pull{0%{opacity:1;translate:0 0}50%{opacity:1;translate:var(--dx) var(--dy)}100%{opacity:0;translate:calc(var(--dx)*1.7) calc(var(--dy)*1.7)}}
-@keyframes land{0%{opacity:0;translate:-26px -30px;rotate:calc(var(--tilt-xxl)*-1)}100%{opacity:1;translate:0 0;rotate:0deg}}
+@keyframes land{0%{opacity:0;translate:calc(var(--land-x)*-1) calc(var(--land-y)*-1);rotate:calc(var(--tilt-xxl)*-1)}100%{opacity:1;translate:0 0;rotate:0deg}}
 @keyframes squash{40%{scale:1.12 .75}}
-@keyframes fork{0%{opacity:0;translate:8px 0;rotate:var(--tilt-fork)}100%{opacity:1;translate:0 0;rotate:0deg}}
+@keyframes fork{0%{opacity:0;translate:var(--fork-x) 0;rotate:var(--tilt-fork)}100%{opacity:1;translate:0 0;rotate:0deg}}
