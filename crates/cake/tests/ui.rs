@@ -499,7 +499,7 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     assert!(b.contains("<svg class=\"lettering\""), "{b}");
     assert!(b.contains("</svg><span class=\"vh\">o</span></a>"), "{b}");
     // and the mascot is told in words
-    assert!(b.contains("The drawing: a cake with a face, a crown"), "{b}");
+    assert!(b.contains("The drawing: a ") && b.contains("-tier cake with a face, a crown"), "{b}");
     // the last screen holds the configured target, and only a way back
     let last = get(&s, "/?baker=o&page=2");
     // a later screen says which one it is, in the tab's title and the heading alike

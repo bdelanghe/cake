@@ -64,7 +64,7 @@ main :is(.card,pre,.doors){text-shadow:none}
    screen sits at the foot of the window as on the shop's own, so no empty band hangs below */
 main>.day{flex:1}
 main>.rotary:last-child{margin-top:auto}
-.cake-art{flex:none;display:block;width:var(--cake);height:auto}
+.cake-art{flex:none;display:block;width:var(--cake);height:auto;overflow:visible}
 /* a cake's colours: the drawing says which part each layer got (data-…), these say what it looks like */
 svg[data-recipe]{--c-cheeks:var(--cheek)}
 svg[data-sponge="berry"]{--c-cheeks:var(--cheek-red)}
@@ -134,7 +134,7 @@ div.feature .day-short{text-decoration:none}
 .cake-art.big{width:auto;height:min(var(--big-h),var(--big-w));max-width:100%}
 .slices{list-style:none;margin:0;padding:0;width:100%;display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gap)}
 .slice{display:flex;flex-direction:column;align-items:center;text-align:center;min-height:var(--tap);text-decoration:none}
-.slice-art{flex:none;display:block;width:min(var(--cake),60%,var(--slice-art));height:auto}
+.slice-art{flex:none;display:block;width:min(var(--cake),60%,var(--slice-art));height:auto;overflow:visible}
 .slice-name{font-weight:700;line-height:1.2;text-decoration:underline;text-underline-offset:var(--line)}
 /* a slice as a pull request card: sticker, #number, title, then badges; the state is the sticker's
    icing and a badge in words. The words come state and checks first for a screen reader (the
