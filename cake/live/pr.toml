@@ -1,0 +1,29 @@
+# cake's own live plan: what is on wip/bdelanghe and not yet on main, cut into slices that cake
+# bakes, serves and lands. Lives on the wip only (cake/live/** is in the fridge's `never`).
+# Edit it with each change: one slice per PR, `outcome` the PR title. CI ices it on every wip push.
+# Landings: contract paths (.github, crates/cake/src/accept.rs, crates/cake-gh/src/land.rs) on
+# Bobby's per-plan signature; everything else under his bdelanghe/cake ruling (chitin 774b3a0e).
+#
+# Re-stood on main 34c141f on 2026-12-11. The plan before it (12-02) is on
+# backup/wip-bdelanghe-23df88e: its slices had landed, and its [meta.site] (the cake.place
+# guard) is not on main.
+[meta]
+base = "origin/main"
+trunk = "main"
+branch = "stack/{n}-{slug}"
+
+# The day kind: a wip that is behind, or whose plan is not right, is about the wip of that
+# repository, and the cake of the day and the attention page say "the wip of" before its name.
+[[slice]]
+id = "day-kind"
+title = "cake shop: what is shouted about is the wip, not the repository"
+take = [
+  "crates/cake/src/ui.css",
+  "crates/cake/src/ui.rs",
+  "crates/cake/tests/ui.rs",
+]
+
+[fridge]
+take = []
+why = "the live plan itself: never served"
+never = ["cake/live/**", ".qual", "**/.qual"]
