@@ -64,7 +64,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   gh read --github-repo o/r [--pr N]... [--head BRANCH]... [--for background|key-run] [--github gh] [--json]   read-only, for jobs (Praxis): many pull requests in ONE GraphQL query (state, merged, draft, review decision, reviews, the head's check rollup) and each branch's open pull requests; spends only under budget's rule on the GraphQL pool (read first from GET /rate_limit): a read that would cut into the reserve is refused with exit 75, the shared GitHub budget is spent, saying what is left and when it resets, and nothing is sent
   prove --github-repo o/r --pr N [--pr N]... [--github gh] [--dry-run]   cake/slice: each pull request passes only when every commit names exactly one slice in a Cake-Slice trailer and carries a signature GitHub verified; the verdict goes on its head commit as the commit status `cake/slice` (a status, since only a GitHub App may write check runs), one line per pull request; serve pr --github gh posts it on every PR it makes or changes; --dry-run reads and prints, posts nothing; exit 1 when one fails
   hub proxy [--socket PATH] [--listen 127.0.0.1:PORT] [--upstream URL] [--upstream-timeout SECS] [--log FILE] [--loop-limit N] [--on-reserve CMD] [--no-cache] [--graphql-ttl TTL]   a logging proxy to GitHub that keeps the reserve for key runs, serving until stopped: gh reaches it by its http_unix_socket setting (PATH, default $XDG_STATE_HOME/cake-hub/github.sock, this user only: the socket 0600 in a 0700 directory, which must be this user's and closed to others, and a peer of another uid is refused), anything else by the loopback address, naming itself with an X-Cake-Caller header and sending the key from hub.key beside the socket (new at each start, 0600) in X-Cake-Hub-Key, with a Host of localhost, 127.0.0.1, [::1] or github.localhost. A request from a browser (Origin or Sec-Fetch-Site) is refused on either listener. Each call goes by its Host (api.github.com to URL, default https://api.github.com; uploads.github.com to https://uploads.github.com; any other Host is refused with 421, as are CONNECT with 405 and a target that is not a path with 400) under the hub's own token (GH_TOKEN, else `gh auth token`, read once; the caller's token is dropped, and the hub's is never printed) and its answer streams back; SECS (default 120) is how long the exchange may stay quiet: no answer head SECS after the request's last byte is a 504, and an answer body that sends nothing for SECS is cut off. One JSON line per call to FILE (default spend.jsonl beside the socket): time, caller (on the socket the process name and pid, on TCP the header or the address), user agent, method, path (never the query), GraphQL operation, status, from (upstream, or hub for the hub's own refusals, 502s and 504s) and GitHub's x-ratelimit-* headers; the file is 0600. GET /_cake/spend answers the last hour's totals per caller and per resource, refusals per caller, and is never forwarded. Each caller is a key run or background: on the socket a key run is a process that holds, or descends from one that holds, a lease (a file named by its pid in key-runs beside the socket, under 12 hours old, not dated ahead of the clock, written after its holder started, in a directory of this user's that no one else can write; cake land and signed-serve take no lease yet); on TCP one that sends X-Cake-Caller-Kind: key-run, believed only with the hub's key. A background call to a pool (core, graphql, search, ...) whose last x-ratelimit-* answer left `cake budget`'s reserve or less, in a window not yet over, gets a 429 (GitHub budget reserve reached: N of M <pool> left until HH:MMZ; key runs only.) with Retry-After and is never sent; a pool not yet seen is no reason to refuse. A background caller (on the socket, per session) sending one request (method, path and query, body) more than N times a minute (default 20, 0 never) gets a 429 that says it is looping; a body not read (chunked, or over 64 KiB) is never counted. Each refusal is logged with refused: reserve or loop. The first answer in a window that puts a pool at its reserve (a per-minute pool: at most once in 15 minutes) runs CMD (split on spaces, no shell) with -- and the pool, remaining and reset appended, with no *TOKEN* variable in its environment, never waited for and stopped after 30 seconds; the fleet points it at chitin say. A repeat GET whose 200 had an ETag (or Last-Modified) goes on with If-None-Match (or If-Modified-Since), and GitHub's 304, which costs no rate limit, is answered with the kept 200 and the 304's fresh x-ratelimit-* headers (logged with cache: revalidated); kept per hub token, URL and Accept, in memory, at most 200 answers of at most 1 MiB; never a non-GET, a caller's own conditional request, no-store, Set-Cookie or a non-200. A background caller's GraphQL query (not one that says mutation) is answered from what the same query and variables got less than TTL seconds ago (default 30, 0 off; logged with cache: ttl, never sent), and any write clears what is kept; key runs always go. --no-cache turns both off
-  where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]]; declared only, not yet used to act; a [[bakehouse]] gh_user is the shop's reading token and declares nothing; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
+  where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]]; cake's GitHub calls with --github gh act as it, pushes do not; a [[bakehouse]] gh_user is the shop's reading token and declares nothing; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   hub gh-config --dir D [--socket PATH] [--apply] | --dir D --check   a gh config directory that sends gh's calls to the hub: D/config.yml (0600, D 0700, by temp file and rename) holding http_unix_socket: PATH (default the socket `hub proxy` binds), with any other keys of an existing config.yml kept (one that is not YAML settings or holds a token, and a D with hosts.yml, are refused); no token and nothing of your own gh config; prints the GH_CONFIG_DIR=D line. A dry run unless --apply, ending with the apply line. --check: exit 0 when D's config names a socket where something answers GET /_cake/spend like a hub (200, JSON; it checks no more than that), within 5 seconds in all, else 1 with why. It changes no caller: a caller uses D once its own environment sets GH_CONFIG_DIR
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
@@ -107,7 +107,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
   plan [--github-repo o/r]   draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written. [meta] repo is --github-repo, else origin's on github.com; on an Empathic one Nix stays in the fridge
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
-  serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
+  serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (gh's own login, or the account a targets file declares for o/r: see where); push the slice branches first
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
   serve pr ... --only SLICE   serve just that slice of the whole plan (repeatable); it keeps its n/m place
   serve pr ... --derived-only   serve only the slices whose title and body are derived (no outcome, prose or body in the cut) and name the ones held back, instead of refusing the whole plan; `cake watch` passes it
@@ -494,10 +494,12 @@ fn approval(
 /// `--remote` (default origin). GitHub merges a retargeted PR against the pre-squash base, so a
 /// slice editing the lines the landed one edited conflicts though nothing differs (home #895,
 /// 2026-10-29). Stops at the first PR whose parent's tree is not the one below's: that is the
-/// author's rebase. Plan shas and approvals do not move: they never name commit ids.
+/// author's rebase. Plan shas and approvals do not move: they never name commit ids. GitHub is
+/// asked through `client` (the landing's).
 fn restack_after(
     repo: &std::path::Path,
     args: &[String],
+    client: &cake_gh::client::Client,
     trunk: &str,
     open: &[cake_gh::Pr],
     steps: &[cake_gh::land::Step],
@@ -536,10 +538,7 @@ fn restack_after(
     git(&fetch)?;
     let mut onto = rev(repo, &format!("{remote}/{trunk}"))?;
     // the trunk as GitHub names it now, read before anything is pushed: unread, nothing is
-    let default = cake_gh::client::default_branch(
-        &arg(args, "--github", ""),
-        &arg(args, "--github-repo", ""),
-    )?;
+    let default = client.default_branch(&arg(args, "--github-repo", ""))?;
     let trunks = cake_core::trunk::trunks(repo, &remote, trunk, &default)?;
     let mut moved = 0;
     for p in above {
@@ -591,10 +590,39 @@ fn heads_of(cut: &Cut) -> Vec<String> {
         .collect()
 }
 
-/// One GET through `--github` (gh, or a fakehub): the JSON body of a 2xx.
-fn gh_get(url: &str, path: &str) -> Result<serde_json::Value> {
-    let (st, v) = cake_gh::client::send(
-        url,
+/// The targets files: every `--targets FILE`, else `$CAKE_TARGETS`, else the serving job's own.
+fn targets_of(args: &[String]) -> Vec<PathBuf> {
+    let targets: Vec<PathBuf> = args
+        .windows(2)
+        .filter(|w| w[0] == "--targets")
+        .map(|w| PathBuf::from(&w[1]))
+        .collect();
+    if targets.is_empty() {
+        locate::default_targets()
+    } else {
+        targets
+    }
+}
+
+/// The client a verb sends with for `gh_repo` through `url` (`--github`): with `gh` and an account
+/// declared for the repository in a targets file (account.rs), one that acts as that account, its
+/// line on stderr; else gh's own login, or the fakehub. A declared account cake has no token for
+/// is an error, never gh's own login.
+fn github_client(args: &[String], url: &str, gh_repo: &str) -> Result<cake_gh::client::Client> {
+    if url != "gh" || gh_repo.is_empty() {
+        return Ok(cake_gh::client::Client::ambient(url));
+    }
+    let Some(d) = account::declared(gh_repo, &targets_of(args))? else {
+        return Ok(cake_gh::client::Client::ambient(url));
+    };
+    let acting = account::resolve(gh_repo, &d, &account::Stores)?;
+    eprintln!("{}", acting.line());
+    acting.client()
+}
+
+/// One GET through `client` (gh, or a fakehub): the JSON body of a 2xx.
+fn gh_get(client: &cake_gh::client::Client, path: &str) -> Result<serde_json::Value> {
+    let (st, v) = client.send(
         &cake_gh::Request {
             method: "GET".into(),
             path: path.into(),
@@ -608,11 +636,13 @@ fn gh_get(url: &str, path: &str) -> Result<serde_json::Value> {
     Ok(v)
 }
 
-/// One GraphQL read through `url` (as [`gh_get`]): the reply's `data`; a reply with `errors`
+/// One GraphQL read through `client` (as [`gh_get`]): the reply's `data`; a reply with `errors`
 /// (GitHub answers those with a 200) is an error.
-fn gh_graphql(url: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
-    let (st, v) = cake_gh::client::send(
-        url,
+fn gh_graphql(
+    client: &cake_gh::client::Client,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let (st, v) = client.send(
         &cake_gh::Request {
             method: "POST".into(),
             path: "/graphql".into(),
@@ -626,18 +656,18 @@ fn gh_graphql(url: &str, body: &serde_json::Value) -> Result<serde_json::Value> 
     Ok(v["data"].clone())
 }
 
-/// One GraphQL read of `cake shop`'s repos through `url` (as [`gh_graphql`]): a reply whose only
+/// One GraphQL read of `cake shop`'s repos through `client` (as [`gh_graphql`]): a reply whose only
 /// errors are repos not found still gives its `data` ([`cake_gh::shop::heads_data`]).
-fn gh_graphql_heads(url: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
-    let (st, v) = cake_gh::client::send(
-        url,
-        &cake_gh::Request {
-            method: "POST".into(),
-            path: "/graphql".into(),
-            body: body.clone(),
-            slice: None,
-        },
-    )?;
+fn gh_graphql_heads(
+    client: &cake_gh::client::Client,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let (st, v) = client.send(&cake_gh::Request {
+        method: "POST".into(),
+        path: "/graphql".into(),
+        body: body.clone(),
+        slice: None,
+    })?;
     if st >= 300 {
         bail!("POST /graphql -> {st}: {v}");
     }
@@ -645,11 +675,11 @@ fn gh_graphql_heads(url: &str, body: &serde_json::Value) -> Result<serde_json::V
 }
 
 /// What is open on GitHub: recorded replies (`--open`: GET .../pulls?state=open, `--stacks`: GET
-/// .../stacks) or, without them, read through `--github` (gh, or a fakehub) for the branches
-/// `heads`. `None` when neither is given.
+/// .../stacks) or, without them, read through `client` (`--github`: gh, or a fakehub) for the
+/// branches `heads`. `None` when neither is given.
 fn github_state(
     args: &[String],
-    url: &str,
+    client: Option<&cake_gh::client::Client>,
     gh_repo: &str,
     heads: &[String],
 ) -> Result<Option<(Vec<cake_gh::Pr>, Vec<cake_gh::Stack>)>> {
@@ -660,16 +690,16 @@ fn github_state(
         }
     };
     // read from GitHub (gh) or a fakehub (cake_gh::read::fetch)
-    let (open, stacks) = match read_json("--open")? {
-        Some(v) => (
+    let (open, stacks) = match (read_json("--open")?, client) {
+        (Some(v), _) => (
             v,
             read_json("--stacks")?.unwrap_or_else(|| serde_json::json!([])),
         ),
-        None if !url.is_empty() => {
-            let (o, s) = cake_gh::read::fetch(&mut |p| gh_get(url, p), gh_repo, heads)?;
+        (None, Some(c)) => {
+            let (o, s) = cake_gh::read::fetch(&mut |p| gh_get(c, p), gh_repo, heads)?;
             (serde_json::Value::Array(o), serde_json::Value::Array(s))
         }
-        None => return Ok(None),
+        (None, None) => return Ok(None),
     };
     let open = cake_gh::flatten(&open)
         .into_iter()
@@ -817,9 +847,14 @@ fn main() -> Result<()> {
                 // the repo derive (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
                 let gh_repo = arg(&args, "--github-repo", "");
                 let url = arg(&args, "--github", "");
+                let client = if url.is_empty() || gh_repo.is_empty() {
+                    None
+                } else {
+                    Some(github_client(&args, &url, &gh_repo)?)
+                };
                 if !gh_repo.is_empty()
                     && let Some((open, stacks)) =
-                        github_state(&args, &url, &gh_repo, &heads_of(&cut))?
+                        github_state(&args, client.as_ref(), &gh_repo, &heads_of(&cut))?
                 {
                     let (ws, _) =
                         derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?, &args)?;
@@ -1410,15 +1445,7 @@ fn main() -> Result<()> {
         }
         Some("where") => {
             // read-only (locate.rs): is this directory served, where is the plan, what is the wip, the next command
-            let mut targets: Vec<PathBuf> = args
-                .windows(2)
-                .filter(|w| w[0] == "--targets")
-                .map(|w| PathBuf::from(&w[1]))
-                .collect();
-            if targets.is_empty() {
-                targets = locate::default_targets();
-            }
-            let rep = locate::report(&repo, &targets)?;
+            let rep = locate::report(&repo, &targets_of(&args))?;
             if as_json {
                 show(serde_json::to_value(&rep)?);
             } else {
@@ -1463,9 +1490,9 @@ fn main() -> Result<()> {
                     "usage: cake fetch --github-repo owner/name [--github gh|http://127.0.0.1:PORT] [--out pulls.json] [--stacks stacks.json]"
                 );
             }
-            let url = arg(&args, "--github", "gh");
+            let client = github_client(&args, &arg(&args, "--github", "gh"), &gh_repo)?;
             let (open, stacks) = cake_gh::read::fetch(
-                &mut |p| gh_get(&url, p),
+                &mut |p| gh_get(&client, p),
                 &gh_repo,
                 &heads_of(&cut),
             )?;
@@ -1504,14 +1531,14 @@ fn main() -> Result<()> {
                     "usage: cake status --github-repo owner/name [--github gh|http://127.0.0.1:PORT] [--json]"
                 );
             }
-            let url = arg(&args, "--github", "gh");
+            let client = github_client(&args, &arg(&args, "--github", "gh"), &gh_repo)?;
             let slices: Vec<(String, String)> = cut
                 .slices
                 .iter()
                 .map(|s| (s.id.clone(), cake_gh::head_of(&cut, &s.id)))
                 .collect();
             let heads: Vec<String> = slices.iter().map(|(_, h)| h.clone()).collect();
-            let get = &mut |p: &str| gh_get(&url, p);
+            let get = &mut |p: &str| gh_get(&client, p);
             let (open, _) = cake_gh::read::fetch(get, &gh_repo, &heads)?;
             let rows = cake_gh::read::status(get, &gh_repo, &slices, &open)?;
             // each slice's derived state; without the wip's records no failure counts as expected
@@ -1539,7 +1566,8 @@ fn main() -> Result<()> {
         Some("shop") if args.iter().any(|a| a == "--targets") => {
             // one `cake shop` run per bakehouse of the targets file (bakehouses.rs)
             let url = arg(&args, "--github", "gh");
-            let login = cake_gh::shop::login(&mut |p: &str| gh_get(&url, p))?;
+            let client = cake_gh::client::Client::ambient(&url);
+            let login = cake_gh::shop::login(&mut |p: &str| gh_get(&client, p))?;
             let out_dir = Some(arg(&args, "--out-dir", "")).filter(|d| !d.is_empty()).map(PathBuf::from);
             let done = bakehouses::run(
                 &std::env::current_exe()?,
@@ -1556,8 +1584,8 @@ fn main() -> Result<()> {
         }
         Some("shop") => {
             // every repo of --owner that has --branch, against its default branch: read-only
-            let url = arg(&args, "--github", "gh");
-            let get = &mut |p: &str| gh_get(&url, p);
+            let client = cake_gh::client::Client::ambient(&arg(&args, "--github", "gh"));
+            let get = &mut |p: &str| gh_get(&client, p);
             // whose wip and PRs: --as, else the token's own login
             let user = match arg(&args, "--as", "").as_str() {
                 "" => cake_gh::shop::login(get)?,
@@ -1570,7 +1598,7 @@ fn main() -> Result<()> {
             let listed = cake_gh::shop::repos(get, &owner, &user)?;
             // one GraphQL read per 50 repos for the rest, never one REST call per repo
             let (rows, no_wip) = cake_gh::shop::shop_of(
-                &mut |q: &serde_json::Value| gh_graphql_heads(&url, q),
+                &mut |q: &serde_json::Value| gh_graphql_heads(&client, q),
                 &owner,
                 &branch,
                 &user,
@@ -1585,7 +1613,7 @@ fn main() -> Result<()> {
                 },
             };
             let mut bakehouse =
-                cake_gh::bakehouse::bakehouse(&mut |q: &serde_json::Value| gh_graphql(&url, q), &owner, policy, ts)?;
+                cake_gh::bakehouse::bakehouse(&mut |q: &serde_json::Value| gh_graphql(&client, q), &owner, policy, ts)?;
             cake_gh::bakehouse::join(&mut bakehouse, &rows);
             // `observed`: the day this was read from GitHub, so the shop window can say how old it is
             // `observed_at`: the same moment to the second (UTC), so a page can show it in the viewer's zone
@@ -1607,7 +1635,7 @@ fn main() -> Result<()> {
             // each repo pushed to lately. When that fails the rest of the snapshot is still written,
             // with why in `loose_error` and no `loose`.
             match cake_gh::shop::loose(
-                &mut |q: &serde_json::Value| gh_graphql(&url, q),
+                &mut |q: &serde_json::Value| gh_graphql(&client, q),
                 &owner,
                 &listed,
                 &branch,
@@ -1621,7 +1649,7 @@ fn main() -> Result<()> {
             // where a pull request of his is ready. It fails soft, like the two above.
             let mut plated: Vec<String> = rows.iter().filter(|r| r.prs_ready > 0).map(|r| r.repo.clone()).collect();
             plated.extend(no_wip.iter().filter(|r| r.pulls.iter().any(|p| !p.draft)).map(|r| r.repo.clone()));
-            match cake_gh::shop::counter(&mut |q: &serde_json::Value| gh_graphql(&url, q), &owner, &plated, &user) {
+            match cake_gh::shop::counter(&mut |q: &serde_json::Value| gh_graphql(&client, q), &owner, &plated, &user) {
                 Ok(counter) => snapshot["counter"] = json!(counter),
                 Err(e) => snapshot["counter_error"] = json!(e.to_string()),
             }
@@ -1818,7 +1846,7 @@ fn main() -> Result<()> {
         }
         Some("release-gate") => {
             // is one exact commit proven for a release (release.rs)? reads only
-            let url = arg(&args, "--github", "gh");
+            let client = cake_gh::client::Client::ambient(&arg(&args, "--github", "gh"));
             let sha = arg(&args, "--sha", "");
             let need: Vec<String> = args
                 .windows(2)
@@ -1826,7 +1854,7 @@ fn main() -> Result<()> {
                 .map(|w| w[1].clone())
                 .collect();
             let why = release::unproven(
-                &mut |p: &str| gh_get(&url, p),
+                &mut |p: &str| gh_get(&client, p),
                 &arg(&args, "--github-repo", ""),
                 &sha,
                 &arg(&args, "--on", "main"),
@@ -1914,14 +1942,16 @@ fn main() -> Result<()> {
                 );
             }
             let ws = cake_gh::wants(&cut)?;
-            let Some((open, _)) = github_state(&args, &url, &gh_repo, &heads_of(&cut))? else {
+            // every GitHub request of this landing, as the declared account when there is one
+            let client = github_client(&args, &url, &gh_repo)?;
+            let Some((open, _)) = github_state(&args, Some(&client), &gh_repo, &heads_of(&cut))?
+            else {
                 bail!("cake land reads GitHub through --github");
             };
             let pins = pins_now(&args)?;
             let trunk = cut.trunk().to_string();
             let get = |path: String| -> Result<serde_json::Value> {
-                let (st, v) = cake_gh::client::send(
-                    &url,
+                let (st, v) = client.send(
                     &cake_gh::Request {
                         method: "GET".into(),
                         path: path.clone(),
@@ -2352,7 +2382,7 @@ fn main() -> Result<()> {
                 }
             }
             if let (true, Some(req)) = (apply, &landing.request) {
-                let (st, v) = cake_gh::client::send(&url, req)?;
+                let (st, v) = client.send(req)?;
                 if st >= 300 {
                     result = json!({ "status": "refused", "reason": v, "http": st });
                 } else {
@@ -2439,8 +2469,7 @@ fn main() -> Result<()> {
                     accept::append_audit(&state_dir, r)?;
                     if result["status"] == "merged" && accepting.is_some() {
                         let n = r.landing_pr.unwrap_or(0);
-                        let (st, v) = cake_gh::client::send(
-                            &url,
+                        let (st, v) = client.send(
                             &cake_gh::Request {
                                 method: "POST".into(),
                                 path: format!("/repos/{gh_repo}/issues/{n}/comments"),
@@ -2504,7 +2533,8 @@ fn main() -> Result<()> {
             // for them (a later `cake land`), never the old head's green
             let mut restacked = 0;
             if apply && result["status"] == "merged" {
-                restacked = restack_after(&repo, &args, &trunk, &open, &landing.steps, landed_to)?;
+                restacked =
+                    restack_after(&repo, &args, &client, &trunk, &open, &landing.steps, landed_to)?;
             }
             let more = landing
                 .steps
@@ -3170,12 +3200,19 @@ fn main() -> Result<()> {
                     );
                 }
             }
+            // every GitHub request of this run, as the declared account when there is one
+            let client = if url.is_empty() {
+                None
+            } else {
+                Some(github_client(&args, &url, &gh_repo)?)
+            };
             // --update: serve onto what is open (recorded replies, or the fakehub)
             let update = args.iter().any(|a| a == "--update");
             // the slices whose pull request is open and ready for review now, for the dry run's reader
             let mut ready: Vec<serde_json::Value> = vec![];
             let (requests, differences, stacks_apart) = if update {
-                let Some((open, stacks)) = github_state(&args, &url, &gh_repo, &heads_of(&cut))?
+                let Some((open, stacks)) =
+                    github_state(&args, client.as_ref(), &gh_repo, &heads_of(&cut))?
                 else {
                     bail!(
                         "serve pr --update --dry-run needs --open <file> (a recorded GET .../pulls?state=open)"
@@ -3290,14 +3327,14 @@ fn main() -> Result<()> {
             };
             // cake's slice commits are unsigned (docs/signing.md): a branch whose rules require
             // signatures cannot take them. Checked on every gh run; a dry run warns, a send stops.
-            if url == "gh" {
+            let gh = client.as_ref().filter(|_| url == "gh");
+            if let Some(client) = gh {
                 let mut signed = vec![];
                 for h in served_heads.clone() {
                     // every page: a required_signatures rule past the first 30 still counts
                     let rules = cake_gh::read::get_all(
                         &mut |p: &str| {
-                            let (st, v) = cake_gh::client::send(
-                                &url,
+                            let (st, v) = client.send(
                                 &cake_gh::Request {
                                     method: "GET".into(),
                                     path: p.to_string(),
@@ -3326,13 +3363,12 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            if !dry && url == "gh" {
+            if !dry && let Some(client) = gh {
                 // before anything is sent: every slice's branch is on GitHub, and where a local
                 // branch of that name exists (`cake bake --apply`), GitHub has that same commit
                 let mut wrong = vec![];
                 for h in served_heads.clone() {
-                    let (st, v) = cake_gh::client::send(
-                        &url,
+                    let (st, v) = client.send(
                         &cake_gh::Request {
                             method: "GET".into(),
                             path: format!("/repos/{gh_repo}/branches/{h}"),
@@ -3360,8 +3396,8 @@ fn main() -> Result<()> {
                     bail!("push the slice branches first: nothing was sent");
                 }
             }
-            if !dry {
-                let made = cake_gh::client::run_plan(&url, &requests)?;
+            if !dry && let Some(client) = client.as_ref() {
+                let made = client.run_plan(&requests)?;
                 // every PR this serve made or changed gets its cake/slice proof on its head (a fakehub
                 // has no statuses); a proof that cannot be posted is said, and the serve stands
                 if url == "gh" {

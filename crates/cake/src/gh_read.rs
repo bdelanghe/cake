@@ -140,7 +140,7 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
         eprintln!("cake gh read: {why}");
         return Ok(REFUSED);
     }
-    let data = crate::gh_graphql(&url, &body)?;
+    let data = crate::gh_graphql(&cake_gh::client::Client::ambient(&url), &body)?;
     let a = answer(&repo, &data, &prs, &heads);
     if as_json {
         println!("{a}");
