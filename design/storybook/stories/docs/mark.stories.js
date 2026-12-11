@@ -8,6 +8,7 @@
 // tokens.json imported directly (browser-safe JSON load); see tokens.stories.js's own note on
 // why this reads tokens-lib.ts rather than gen-tokens.ts (which touches node:fs).
 import tokensJson from "../../../tokens.json";
+import { flatten } from "../../../tokens-lib.ts";
 
 function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -34,8 +35,7 @@ export default { title: "Docs/Mark" };
 
 export const All = {
   render: () => {
-    const light = tokensJson.color.light;
-    const dark = tokensJson.color.dark;
+    const token = Object.fromEntries(flatten(tokensJson).map((t) => [t.name, t]));
     return (
       '<div class="cake-story cake-doc">' +
       "<h1>Mark</h1>" +
@@ -44,11 +44,11 @@ export const All = {
       " The alt text below each image is what a screen reader hears; it is also shown as text" +
       " here, not only in the attribute.</p>" +
       "<h2>On the light page</h2>" +
-      figure(light.page.$value, light.ink.$value, "mark.svg", RAINBOW_ALT) +
+      figure(token.page.light, token.ink.light, "mark.svg", RAINBOW_ALT) +
       "<h2>On the dark page</h2>" +
-      figure(dark.page.$value, dark.ink.$value, "mark.svg", RAINBOW_ALT) +
+      figure(token.page.dark, token.ink.dark, "mark.svg", RAINBOW_ALT) +
       "<h2>Chocolate (alternate palette)</h2>" +
-      figure(light.page.$value, light.ink.$value, "mark-chocolate.svg", CHOCOLATE_ALT) +
+      figure(token.page.light, token.ink.light, "mark-chocolate.svg", CHOCOLATE_ALT) +
       "</div>"
     );
   },

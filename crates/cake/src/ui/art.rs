@@ -28,7 +28,7 @@ pub enum SliceState {
 const INK: &str = "var(--on-layer)";
 const CREAM: &str = "var(--cream)";
 const SPONGE: [&str; 6] = [
-    "var(--sponge)",
+    "var(--sponge-lemon)",
     "var(--bake)",
     "var(--wip)",
     "var(--serve)",
