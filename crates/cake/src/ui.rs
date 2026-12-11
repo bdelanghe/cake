@@ -482,6 +482,14 @@ fn day_look() -> String {
     )
 }
 
+/// What the name under the shout is the name of. A wip that is behind (rule 2) or whose plan is
+/// not right (rule 3) is about the wip of that repository, not about the repository, and the page
+/// says so before the name. Other wip branches beside it (rule 1) are about the repository's
+/// branches, so there the name stands alone.
+fn day_kind(n: &Need) -> &'static str {
+    if n.rule == 2 || n.rule == 3 { "<span class=\"day-kind\">the wip of </span>" } else { "" }
+}
+
 /// The cake of the day: the first thing that needs him, drawn at its grandest (five tiers, a
 /// crown, odd toppings, sparkles) under a loud name, as big as the screen allows, with almost no
 /// other words to see: the cake's name and a few words. The whole of it is one link to the screen
@@ -493,13 +501,14 @@ fn day_html(need: Option<&Need>) -> String {
     );
     s += &match need {
         Some(n) => format!(
-            "<a class=\"feature\" href=\"/attention\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. {} {} Open what needs you.</span></span></a>",
+            "<a class=\"feature\" href=\"/attention\">{}<span class=\"words\"><span class=\"day-loud\">{}</span>{kind}<span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. {} {} Open what needs you.</span></span></a>",
             art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
             esc(&art::loud_name(&n.repo)),
             esc(&n.name),
             esc(&n.short),
             esc(&n.what),
-            esc(&day_look())
+            esc(&day_look()),
+            kind = day_kind(n)
         ),
         None => format!(
             "<div class=\"feature\">{}<span class=\"words\"><span class=\"day-loud\">{}</span><span class=\"day-short\">Nothing needs you.</span><span class=\"vh\"> {}</span></span></div>",
@@ -1092,13 +1101,14 @@ impl Ui {
         let b = match needs.get(page_no - 1) {
             None => day_html(None),
             Some(n) => format!(
-                "<section class=\"day\"><div class=\"feature told\">{}<div><p class=\"day-name\">{}</p><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
+                "<section class=\"day\"><div class=\"feature told\">{}<div><p class=\"day-name\">{kind}{}</p><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
                 art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
                 esc(&n.name),
                 esc(&n.what),
                 n.href,
                 esc(&n.name),
-                rotary("/attention", page_no, page_no < needs.len(), "that needs you")
+                rotary("/attention", page_no, page_no < needs.len(), "that needs you"),
+                kind = day_kind(n)
             ),
         };
         let dress = Dress { quiet: false, party: !needs.is_empty() };
