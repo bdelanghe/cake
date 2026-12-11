@@ -68,6 +68,7 @@ Every key:
 | | `head_prefix` | branch name prefix (default `cake/`) |
 | | `branch` | branch name template: `{n}` place, `{id}`, `{slug}` (first three words of `outcome`) |
 | | `title_words` | most words in an `outcome` (default 6; `ice` fails a longer one) |
+| | `repo` | the GitHub repository the slices are cut for (`owner/name`); `cake plan` writes it from `--github-repo`, else from origin's URL on github.com. Absent = unknown |
 | `[[slice]]` | `id`, `title` | required |
 | | `take` | what it owns: path globs, `path#id` for one hunk |
 | | `selects` | named selectors (`cake/selectors/<name>.toml`): it owns the changed lines inside what they find; beside `take` or instead of it (see "Named selectors") |
@@ -83,6 +84,8 @@ Every key:
 | | `never` | selectors no slice may serve (`path~text` matches hunks of `path` whose changed lines contain `text`) |
 
 (`[box]` and `[hold]` still parse as `[fridge]`.) The **owner** of a changed line is the slice, or the fridge, whose `take` (or a slice's `selects`) claims it (below).
+
+**Nix stays in the fridge on Empathic repositories.** When `[meta] repo` names an `empathic` owner (any case), what no slice may serve is the plan's own `never` plus the Nix class: any `*.nix` file, any `flake.lock`, and everything under a top-level `nix/` (`cake_core::cut::EMPATHIC_NIX`). The plan does not list them; `Cut::never` adds them, and it is the one list resolving a plan reads (`ice`, `ice --check`, `show`, `bake`, `serve`, `fix`'s re-ice) and so does icing a plan of commits. A rename out of the class (`nix/x.toml` to `tools/x.toml`) is the class's too, since serving it deletes the Nix file upstream. Those hunks are the fridge's. A slice that names one (an exact path, a hunk, a line or `selects`) fails `ice` with "Nix stays in the fridge on Empathic repositories"; a slice whose glob (`crates/**`, `**`) reaches one only as a glob leaves it to the fridge quietly. The drafters have no plan to ask yet, so they leave the same class (`EMPATHIC_NIX`) out themselves: `cake plan` and `cake new --from-pop` name no Nix root file and give a directory of nothing but Nix no slice, keeping `dir/**` for the rest; `plan --from-pr-records` drops a record's exact Nix paths and keeps its globs. A plan with another repository, or none, is unchanged: a plan without `[meta] repo` is treated as unknown, so an older plan for an Empathic wip gets the rule once `repo` is added (or the plan is drafted again). `serve pr` to an Empathic `--github-repo` (so `cake signed-serve` too) refuses a plan that is not Empathic, with no `[meta] repo` or another one, before anything is read from GitHub or sent: add `[meta] repo = "<owner/name>"` and ice it again. It refuses rather than filling `repo` in from the target, so what is served is always the plan on disk. `cake watch` never serves an Empathic entry at all.
 
 ### What a plan owns: changed lines
 
@@ -173,7 +176,7 @@ Every verb but `unpin`, `signed-serve`, `passkeys` and `serve ui` takes `--json`
 
 | verb | what it does | status |
 |---|---|---|
-| `plan` | draft a plan from the wip (see "Chains") | built |
+| `plan [--github-repo o/r]` | draft a plan from the wip (see "Chains"); `[meta] repo` is `--github-repo`, else origin's on github.com | built |
 | `plan --from-pr-records <dir> [--linear] [--never SEL]` | draft it from PR records: per-PR notes `NN-<slug>.md`: a line starting `Paths (` followed by a fenced block of jj fileset patterns, and optional `## Proves`, `## Why`, `## What changes` (HOLD.md's Paths block = the fridge); `--linear` stacks each on the one before | built |
 | `slice` | each slice's patch and tree into `--out` | built |
 | <img src="../assets/verb-ice.png" alt="cake ice: the cake mascot in sunglasses among ice crystals, with a green check mark" width="110"><br>`ice`, `ice --check` | prove the cut lossless, write `cake.lock`; `--check` is read-only and fails unless iced and `cake.lock` matches (with `--github-repo o/r --open pulls.json [--stacks stacks.json]` also if GitHub drifted from what cake derives) | built |

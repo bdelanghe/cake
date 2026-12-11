@@ -99,7 +99,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   release-gate --github-repo o/r --sha COMMIT --check NAME... [--on main] [--github gh]   is this exact commit proven for a release? it is on the branch, and the latest GitHub Actions run of every named check on it succeeded: pending, skipped, cancelled or absent is refused; reads only
   list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
-  plan    draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written
+  plan [--github-repo o/r]   draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written. [meta] repo is --github-repo, else origin's on github.com; on an Empathic one Nix stays in the fridge
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
@@ -111,7 +111,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   show --foryou | --fridge   the stale slices (oldest first, with land / fridge / toss), or the fridge and how long it has been there
   toss <slice|fridge> [--apply]   throw a slice away on purpose: a dry run says what goes; --apply takes it out of the plan and logs it (cake.oplog)
   undo    put back the last toss
-  new --from-pop <dir> [--wip REV] [--out plan.toml]   a pop's work becomes its own cake: a plan drafted on the pop's stand; refused if it edited a stick file
+  new --from-pop <dir> [--wip REV] [--out plan.toml] [--github-repo o/r]   a pop's work becomes its own cake: a plan drafted on the pop's stand; refused if it edited a stick file. [meta] repo as `plan` writes it; on an Empathic one Nix stays in the fridge
   (clock: --now <unix seconds> for reproducible output)
 every verb but unpin, signed-serve and serve ui takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
 
@@ -169,6 +169,26 @@ fn append_line(path: &str, line: &str) -> Result<()> {
 fn remote_branch(repo: &std::path::Path, r: &str) -> Option<String> {
     tree::tree_of(repo, &format!("refs/remotes/{r}"))?;
     r.split_once('/').map(|(_, b)| b.to_string())
+}
+
+/// The repository `cake plan` drafts for, written as `[meta] repo`: `--github-repo` when given,
+/// else the repository origin's URL names on github.com. `None` when neither names one: the plan
+/// then has no repository, and no repository's rule (Empathic's Nix in the fridge) applies.
+fn plan_repo(args: &[String], repo: &std::path::Path) -> Option<String> {
+    let given = arg(args, "--github-repo", "");
+    if !given.is_empty() {
+        return Some(given);
+    }
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    wip_push::github_name(String::from_utf8_lossy(&o.stdout).trim())
 }
 
 /// The slices whose step tree in the lock is the one before it (the base's, for the first): they
@@ -2894,6 +2914,11 @@ fn main() -> Result<()> {
             if gh_repo.is_empty() {
                 bail!("usage: cake serve pr --github-repo owner/name --dry-run");
             }
+            // an Empathic target is served only a plan that says it is Empathic, so its Nix stays in
+            // the fridge; refused before anything is read from GitHub, printed or sent
+            if let Some(why) = cut.refuses_target(&gh_repo) {
+                bail!("{why}");
+            }
             // only an iced cake is served
             let iced = match lock::ice(&repo, &base_of(&cut), &wip, &text, &cut) {
                 Ok(l) => l,
@@ -3178,6 +3203,7 @@ fn main() -> Result<()> {
         Some("plan") => {
             let base = arg(&args, "--base", "main");
             let us = tree::units(&repo, &base, &wip)?;
+            let gh_repo = plan_repo(&args, &repo);
             if let Some(i) = args.iter().position(|a| a == "--from-pr-records") {
                 let dir = args
                     .get(i + 1)
@@ -3197,8 +3223,15 @@ fn main() -> Result<()> {
                         .map(|s| s.to_string())
                         .collect();
                 }
-                let (text, rep) =
-                    cake_core::records::plan(&recs, &hold, &us, &base, linear, &never);
+                let (text, rep) = cake_core::records::plan(
+                    &recs,
+                    &hold,
+                    &us,
+                    &base,
+                    linear,
+                    &never,
+                    gh_repo.as_deref(),
+                );
                 if as_json {
                     show(json!({ "plan": text, "report": rep }));
                 } else {
@@ -3232,10 +3265,10 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             // every slice on the base, then chained where `cake deps` finds one needs another
+            let t = cake_core::plan::draft_in(&us, &base, gh_repo.as_deref());
             let mut text = if base == "main" {
-                cake_core::plan::draft(&us)
+                t
             } else {
-                let t = cake_core::plan::draft_with_base(&us, &base);
                 // a remote-tracking base (`origin/main`) is a ref git has, not a branch GitHub
                 // has: PRs on the base go into the branch, so say which
                 match remote_branch(&repo, &base) {
@@ -3529,7 +3562,9 @@ fn main() -> Result<()> {
                     touched.join(", ")
                 );
             }
-            let text = cake_core::plan::draft_with_base(&us, &stand);
+            // the pop's repository, as `cake plan` names it: on an Empathic one Nix stays in the fridge
+            let text =
+                cake_core::plan::draft_with_base(&us, &stand, plan_repo(&args, &pop).as_deref());
             let slices = text.matches("[[slice]]").count();
             let out = arg(&args, "--out", "");
             if !out.is_empty() {

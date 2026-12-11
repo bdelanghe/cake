@@ -71,6 +71,7 @@ fn a_shared_file_stays_with_the_earliest_record_and_leftovers_go_to_the_fridge()
         "origin/main",
         false,
         &[],
+        None,
     );
     assert_eq!(rep.slices, ["pr/01-a", "pr/02-b"]);
     assert_eq!(rep.not_cut, ["pr/03-c"]);
@@ -99,7 +100,7 @@ fn linear_stacks_every_record_on_the_one_before_as_cut_sh_does() {
         rec("02-b", "main", "b.rs"),
         rec("03-c", "pr/01-a", "c.rs"),
     ];
-    let (text, rep) = plan(&recs, &[], &units, "77dc16a", true, &[]);
+    let (text, rep) = plan(&recs, &[], &units, "77dc16a", true, &[], None);
     let cut = Cut::parse(&text).unwrap();
     assert!(cut.slices.iter().all(|s| s.base.is_none()), "{text}");
     assert!(rep.base_unresolved.is_empty());
@@ -110,7 +111,7 @@ fn linear_stacks_every_record_on_the_one_before_as_cut_sh_does() {
     assert_eq!(cut.meta.head_prefix.as_deref(), Some(""));
     assert_eq!(cut.meta.trunk.as_deref(), Some("main"));
     // without linear the Base: lines decide
-    let (text, _) = plan(&recs, &[], &units, "77dc16a", false, &[]);
+    let (text, _) = plan(&recs, &[], &units, "77dc16a", false, &[], None);
     let cut = Cut::parse(&text).unwrap();
     assert_eq!(cut.slices[1].base.as_deref(), Some("main"));
     assert_eq!(cut.slices[2].base.as_deref(), Some("pr/01-a"));
@@ -130,7 +131,7 @@ fn a_records_proves_list_moves_into_the_plan() {
             "a second claim"
         ]
     );
-    let (text, _) = plan(&[r], &[], &units, "main", true, &[]);
+    let (text, _) = plan(&[r], &[], &units, "main", true, &[], None);
     assert_eq!(
         Cut::parse(&text).unwrap().slices[0].proves.len(),
         2,
@@ -175,7 +176,7 @@ fn what_is_never_served_stays_in_the_fridge_even_when_a_record_names_it() {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let (text, _) = plan(&[r], &[], &units, "main", true, &never);
+    let (text, _) = plan(&[r], &[], &units, "main", true, &never, None);
     let cut = Cut::parse(&text).unwrap();
     assert_eq!(cut.fridge.never, never);
     assert_eq!(
@@ -216,7 +217,7 @@ fn a_records_why_and_what_seed_the_plans_prose_once() {
         "# a\n\nStatus: draft · Base: main\n\n## Why\nbecause.\n\n## What changes\n- a.rs\n\n## Verification\nran it\n\nPaths (x):\n```\na.rs\n```\n",
     );
     assert_eq!(r.prose, "## Why\nbecause.\n\n## What changes\n- a.rs");
-    let (text, _) = plan(&[r], &[], &units, "main", true, &[]);
+    let (text, _) = plan(&[r], &[], &units, "main", true, &[], None);
     assert_eq!(
         Cut::parse(&text).unwrap().slices[0].prose.as_deref(),
         Some("## Why\nbecause.\n\n## What changes\n- a.rs")

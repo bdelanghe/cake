@@ -19,13 +19,43 @@ fn q(s: &str) -> String {
 /// base (`base = "main"`): its own PR on the trunk. `cake plan` then chains a slice onto another
 /// only where `cake deps` finds that it needs it ([`chain_by_deps`]).
 pub fn draft(units: &[Unit]) -> String {
-    draft_on(units, "main")
+    drafted(units, "main", None, false)
 }
 
-fn draft_on(units: &[Unit], trunk: &str) -> String {
+/// [`draft`] (with `[meta] base` when `base` is not `main`) for the repository `repo`
+/// (`owner/name`), written as `[meta] repo`. On an Empathic one no slice names a path of the Nix
+/// class ([`crate::cut::EMPATHIC_NIX`]), so the fridge holds it ([`Cut::never`]): a root file of
+/// it is left out of `pr/root`, a directory of nothing else gets no slice, and a directory that
+/// has some of it keeps its `dir/**`, whose glob reaches the Nix only as a glob does, which leaves
+/// it to the fridge.
+pub fn draft_in(units: &[Unit], base: &str, repo: Option<&str>) -> String {
+    drafted(units, base, repo, base != "main")
+}
+
+/// Every drafter's one path: `[meta]` (`base` when `name_base`, `repo` when known), then the
+/// slices, the Nix class left out on an Empathic `repo`.
+fn drafted(units: &[Unit], base: &str, repo: Option<&str>, name_base: bool) -> String {
+    let nix_out = repo.is_some_and(crate::cut::is_empathic);
+    let mut meta = String::new();
+    if name_base {
+        meta += &format!("base = {}\n", q(base));
+    }
+    if let Some(r) = repo {
+        meta += &format!("repo = {}\n", q(r));
+    }
+    let body = draft_on(units, base, nix_out);
+    if meta.is_empty() {
+        body
+    } else {
+        format!("[meta]\n{meta}\n{body}")
+    }
+}
+
+fn draft_on(units: &[Unit], trunk: &str, nix_out: bool) -> String {
+    let nix = |p: &str| nix_out && crate::cut::is_empathic_nix(p);
     let mut dirs: Vec<String> = Vec::new();
     let mut root: Vec<String> = Vec::new();
-    for u in units {
+    for u in units.iter().filter(|u| !nix(&u.path)) {
         match u.path.split_once('/') {
             Some((d, _)) => {
                 if !dirs.iter().any(|x| x == d) {
@@ -169,9 +199,11 @@ fn edit_take(tbl: &mut toml::Table, selector: &str, add: bool) {
     }
 }
 
-/// [`draft`] with `[meta] base = "<stand>"` on top: a cake whose stand is not `main`.
-pub fn draft_with_base(units: &[Unit], base: &str) -> String {
-    format!("[meta]\nbase = {}\n\n{}", q(base), draft_on(units, base))
+/// [`draft_in`] with `[meta] base = "<stand>"` on top even when it is `main`: a cake drafted on a
+/// pop's stand (`cake new --from-pop`). On an Empathic `repo` the Nix stays in the fridge, as
+/// [`draft_in`] leaves it.
+pub fn draft_with_base(units: &[Unit], base: &str, repo: Option<&str>) -> String {
+    drafted(units, base, repo, true)
 }
 
 /// `plan` (as drafted by [`draft_with_base`]) with `[meta] trunk = "<trunk>"` under its base: the
