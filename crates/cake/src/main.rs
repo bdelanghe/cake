@@ -58,7 +58,7 @@ macro_rules! print {
     ($($a:tt)*) => { out(&format!($($a)*)) };
 }
 
-const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/slice/cut.toml (or pr.toml, its first name)] [--out DIR] [--json]
+const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan cake/live/pr.toml, else cake/slice/cut.toml (or pr.toml, its first name)] [--lock cake.lock, beside a defaulted cake/live plan] [--out DIR] [--json]
   hook pre-tool-use [--log FILE] [--reads-log FILE]     log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input. A gh call that reads GitHub (a fixed list of read verbs, and gh api GET) goes the same way to --reads-log FILE (default gh-reads.jsonl beside the write log); gh api graphql is a POST and stays in the write log
   budget [--for background|key-run] [--pool rest|graphql] [--github gh] [--json]   read-only (GET /rate_limit is outside the hourly limits; do not poll it in a tight loop): what is left of GitHub's hourly REST and GraphQL limits and when each resets, one line per pool, result first. The last 1500 of each pool (or half its limit, if less) are kept for runs under the owner's key (a landing, a signed serve): for a background caller (the default) a pool at or under that says `wait:`; for key-run a pool says `wait:` only when it is empty. --pool asks about the one pool a caller uses. Exit 0 go, 1 wait, 2 could not read. Before reading GitHub in a script: cake budget --pool rest || stop
   gh read --github-repo o/r [--pr N]... [--head BRANCH]... [--for background|key-run] [--github gh] [--json]   read-only, for jobs (Praxis): many pull requests in ONE GraphQL query (state, merged, draft, review decision, reviews, the head's check rollup) and each branch's open pull requests; spends only under budget's rule on the GraphQL pool (read first from GET /rate_limit): a read that would cut into the reserve is refused with exit 75, the shared GitHub budget is spent, saying what is left and when it resets, and nothing is sent
@@ -126,16 +126,42 @@ every verb but unpin, signed-serve and serve ui takes --json: one JSON value on 
 /// `bake --apply`, per the design note.)
 pub(crate) const VERB_ALIASES: &[(&str, &str)] = &[("pin", "plate"), ("unpin", "unplate")];
 
-/// The cut file `--plan` defaults to: `cake/slice/cut.toml`, unless only the file's first name,
-/// `cake/slice/pr.toml`, is there. Relative, like every default path, to where cake runs.
+/// A wip's live cut file, where `cake where` looks first in the tree: its lock is beside it.
+const LIVE_CUT: &str = "cake/live/pr.toml";
+
+/// The cut file `--plan` defaults to, the first that is there of `cake/live/pr.toml` (a wip's
+/// live plan), `cake/slice/cut.toml` and its first name `cake/slice/pr.toml`, in the order
+/// `cake where` finds them; none there names `cake/slice/cut.toml`. Relative, like every
+/// default path, to where cake runs.
 fn default_cut() -> &'static str {
     const CUT: &str = "cake/slice/cut.toml";
     const FIRST: &str = "cake/slice/pr.toml";
-    if !std::path::Path::new(CUT).exists() && std::path::Path::new(FIRST).exists() {
-        FIRST
+    [LIVE_CUT, CUT, FIRST]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .unwrap_or(CUT)
+}
+
+/// The lock `--lock` defaults to: `cake.lock`, or `cake/live/cake.lock` beside the live plan when
+/// that plan is the one `--plan` defaulted to.
+fn default_lock(args: &[String]) -> &'static str {
+    if !args.iter().any(|a| a == "--plan") && default_cut() == LIVE_CUT {
+        "cake/live/cake.lock"
     } else {
-        CUT
+        "cake.lock"
     }
+}
+
+/// The cut file's text; one that cannot be read is named, with how to name another.
+fn read_plan(plan: impl AsRef<std::path::Path>) -> Result<String> {
+    use anyhow::Context;
+    let plan = plan.as_ref();
+    std::fs::read_to_string(plan).with_context(|| {
+        format!(
+            "reading the cut file {} (give another with --plan, or run cake where from the wip's checkout)",
+            plan.display()
+        )
+    })
 }
 
 fn arg(args: &[String], flag: &str, default: &str) -> String {
@@ -274,7 +300,7 @@ fn derived_wants(
     // a slice that selects shows its selectors and what changed since the last serve: the
     // pressure against the lock on disk (`--lock`), the last iced state
     let (cut, pressure) = if cut.slices.iter().any(|s| !s.selects.is_empty()) {
-        let last = std::fs::read_to_string(arg(args, "--lock", "cake.lock"))
+        let last = std::fs::read_to_string(arg(args, "--lock", default_lock(args)))
             .ok()
             .and_then(|t| lock::Lock::parse(&t).ok());
         let us = tree::units(repo, base, wip)?;
@@ -661,9 +687,9 @@ fn main() -> Result<()> {
     let as_json = args.iter().any(|a| a == "--json");
     let repo = PathBuf::from(arg(&args, "--repo", "."));
     let wip = arg(&args, "--wip", "HEAD");
-    // the cut file: cake/slice/cut.toml, or its first name cake/slice/pr.toml when only that exists
+    // the cut file: cake/live/pr.toml, cake/slice/cut.toml or its first name cake/slice/pr.toml, the first there
     let plan = arg(&args, "--plan", default_cut());
-    let load = || -> Result<Cut> { Cut::parse(&std::fs::read_to_string(&plan)?) };
+    let load = || -> Result<Cut> { Cut::parse(&read_plan(&plan)?) };
     let base_of = |c: &Cut| arg(&args, "--base", c.meta.base.as_deref().unwrap_or("main"));
     let show = |v: serde_json::Value| println!("{v}");
     // the clock: --now <unix seconds> (tests, reproducible output) or the system time
@@ -676,7 +702,7 @@ fn main() -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs(),
     };
-    let lock_file = arg(&args, "--lock", "cake.lock");
+    let lock_file = arg(&args, "--lock", default_lock(&args));
     let prev_lock = || -> Option<lock::Lock> {
         std::fs::read_to_string(&lock_file)
             .ok()
@@ -689,11 +715,11 @@ fn main() -> Result<()> {
     let _ask_shop = shop_refresh::AskOnExit::for_verb(verb, &args);
     match verb {
         Some("ice") => {
-            let text = std::fs::read_to_string(&plan)?;
+            let text = read_plan(&plan)?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
             let check = args.iter().any(|a| a == "--check");
-            let lock_path = arg(&args, "--lock", "cake.lock");
+            let lock_path = arg(&args, "--lock", default_lock(&args));
             // --check on a wip that only adds commits touching `[fridge] never` paths (the lock
             // committed on top of the wip it names) checks the wip the lock recorded: a lock
             // cannot name the commit that holds it
@@ -1064,7 +1090,7 @@ fn main() -> Result<()> {
             let Some(slice) = args.get(1).filter(|s| !s.starts_with("--")).cloned() else {
                 bail!("usage: cake {verb} <slice>");
             };
-            let text = std::fs::read_to_string(&plan)?;
+            let text = read_plan(&plan)?;
             let cut = Cut::parse(&text)?;
             if !cut.slices.iter().any(|s| s.id == slice) {
                 bail!("{slice} is not a slice of {plan}");
@@ -2735,7 +2761,7 @@ fn main() -> Result<()> {
         Some("sync") => {
             // after a landing (cake-core sync.rs): which slices the trunk has, by content; the plan
             // shrinks only once the author has rebased the wip onto it. Dry run unless --apply.
-            let text = std::fs::read_to_string(&plan)?;
+            let text = read_plan(&plan)?;
             let cut = Cut::parse(&text)?;
             let onto = arg(&args, "--onto", &base_of(&cut));
             let Some(was) = prev_lock() else {
@@ -2856,7 +2882,7 @@ fn main() -> Result<()> {
         }
         Some("bake") => {
             valued(&args, "--only")?;
-            let text = std::fs::read_to_string(&plan)?;
+            let text = read_plan(&plan)?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
             let iced = match lock::ice(&repo, &base, &wip, &text, &cut) {
@@ -2935,7 +2961,7 @@ fn main() -> Result<()> {
             }
         }
         Some("fix") => {
-            let text = std::fs::read_to_string(&plan)?;
+            let text = read_plan(&plan)?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
             valued(&args, "--gate-cmd")?;
@@ -3096,7 +3122,7 @@ fn main() -> Result<()> {
             }
         }
         Some("serve") if args.get(1).map(String::as_str) == Some("pr") => {
-            let text = std::fs::read_to_string(&plan)?;
+            let text = read_plan(&plan)?;
             let cut = Cut::parse(&text)?;
             let gh_repo = arg(&args, "--github-repo", "");
             if gh_repo.is_empty() {
@@ -3499,7 +3525,7 @@ fn main() -> Result<()> {
             }
         }
         Some("show") => {
-            let text = std::fs::read_to_string(&plan)?;
+            let text = read_plan(&plan)?;
             let cut = Cut::parse(&text)?;
             let shelf = cake_core::shelf::report(&cut, prev_lock().as_ref(), ts)?;
             // --foryou / --fridge need only the plan and the lock: no diff
@@ -3618,7 +3644,7 @@ fn main() -> Result<()> {
                 (Some(s), Some(o)) if !s.starts_with("--") && !o.starts_with("--") => (s, o),
                 _ => bail!("usage: cake move <path#id> <owner|fridge>"),
             };
-            let text = std::fs::read_to_string(&plan)?;
+            let text = read_plan(&plan)?;
             let moved = cake_core::plan::move_hunk(&text, sel, owner)?;
             let cut = Cut::parse(&moved)?;
             let now = lock::ice(&repo, &base_of(&cut), &wip, &moved, &cut).map_err(|why| {
@@ -3643,7 +3669,7 @@ fn main() -> Result<()> {
                 _ => bail!("usage: cake toss <slice|fridge> [--apply]"),
             };
             let apply = args.iter().any(|a| a == "--apply");
-            let text = std::fs::read_to_string(&plan)?;
+            let text = read_plan(&plan)?;
             let cut = Cut::parse(&text)?;
             // refuses an unknown slice and one another slice is based on, before any work
             let (new_plan, taken) = cake_core::plan::toss_slice(&text, &id)?;
@@ -3704,7 +3730,7 @@ fn main() -> Result<()> {
                 bail!("nothing to undo in {path}");
             };
             let taken: cake_core::plan::Tossed = serde_json::from_value(top.clone())?;
-            let text = std::fs::read_to_string(&plan)?;
+            let text = read_plan(&plan)?;
             std::fs::write(&plan, cake_core::plan::untoss(&text, &taken)?)?;
             append_line(
                 &path,

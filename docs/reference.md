@@ -18,7 +18,7 @@ The README has the idea and a dry-run quick start. This is the rest. Merging, ap
 
 ## The plan file
 
-One file holds the cut. Its default path is `cake/slice/cut.toml` (`--plan`; `cake/slice/pr.toml` when only that exists); `cake watch` reads `<dir>/plan.toml`. (An older name for it was "cut file"; the code type is `Cut`.) A small one:
+One file holds the cut. Its default path (`--plan`) is the first that is there of `cake/live/pr.toml` (a wip's live plan, whose lock `--lock` then defaults to `cake/live/cake.lock` beside it), `cake/slice/cut.toml` and `cake/slice/pr.toml`, in the order `cake where` looks, else `cake/slice/cut.toml`; a cut file that cannot be read is named in the error; `cake watch` reads `<dir>/plan.toml`. (An older name for it was "cut file"; the code type is `Cut`.) A small one:
 
 ```toml
 [meta]
