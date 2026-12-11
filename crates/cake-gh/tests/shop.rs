@@ -1,54 +1,77 @@
 //! `cake shop`: the reads, against recorded replies (`tests/golden/github/shop`, and the toolpath
-//! PR list the other goldens already hold). The plan file and the branch list are not recorded
-//! goldens: `getter` answers them inline, in the shape GitHub documents for the contents and
-//! branches endpoints (recording them takes a run of `RECORD.sh` against GitHub).
+//! PR list the other goldens already hold). The repo listing is REST (`getter`); everything read
+//! per repo is one GraphQL read per batch of repos (`poster`), answered here in the shape of the
+//! query `heads_query` sends, with cake's values taken from its recorded branch and compare.
 
 mod common;
 
-use cake_gh::shop::{count_slices, counter, html, iso_day, loose, open_prs, open_pulls, other_wips, plan_slices, render, repos, shop, shop_all};
+use cake_gh::shop::{
+    BATCH, count_pulls, count_slices, counter, heads, heads_data, html, iso_day, loose, render, repos, shop, shop_all,
+    shop_of,
+};
 use common::golden;
 use serde_json::{Value, json};
 
-/// base64, in lines as GitHub sends it, of a plan with a `[meta]` table and two `[[slice]]` tables
-/// (the second header carries spaces and a comment).
-const PLAN_BASE64: &str = "W21ldGFdCmJhc2UgPSAnbWFpbicKCltbc2xpY2VdXQppZCA9ICdvbmUnCnRp\ndGxlID0gJ2ZlYXQ6IG9uZScKCltbc2xpY2VdXSAgIyB0aGUgc2Vjb25kCmlk\nID0gJ3R3bycKdGl0bGUgPSAnZmVhdDogdHdvJwo=\n";
+/// A plan with a `[meta]` table and two `[[slice]]` tables (the second header carries spaces and a
+/// comment).
+const PLAN: &str = "[meta]\nbase = 'main'\n\n[[slice]]\nid = 'one'\ntitle = 'feat: one'\n\n[[slice]]  # the second\nid = 'two'\ntitle = 'feat: two'\n";
 
-/// A GitHub that answers from the goldens: bdelanghe's repos (cake has the branch, brand does not,
-/// one is archived) and cake's compare, tip and open PRs; and, inline, cake's branch list (one
-/// other wip branch) and a two-slice plan at `cake/live/pr.toml` as the contents API sends a file.
-/// Anything else is a 404, as on GitHub.
+/// A GitHub that answers the REST reads from the goldens: bdelanghe's login and repos (cake has the
+/// branch, brand does not, one is archived). Anything else is a 404, as on GitHub.
 fn getter(p: &str) -> anyhow::Result<Value> {
     let path = p.split('?').next().unwrap();
     Ok(match path {
         "/user" => json!({ "login": "bdelanghe" }),
         "/user/repos" => golden("github/shop/repos-bdelanghe.json"),
-        "/repos/bdelanghe/cake/branches/wip/bdelanghe" => {
-            golden("github/shop/branch-cake-wip-bdelanghe.json")
-        }
-        "/repos/bdelanghe/cake/compare/main...wip/bdelanghe" => {
-            golden("github/shop/compare-cake-main-wip-bdelanghe.json")
-        }
-        "/repos/bdelanghe/cake/pulls" => golden("github/shop/pulls-cake-open.json"),
-        // brand has no wip/bdelanghe: its open PRs are read too, and it has none
-        "/repos/bdelanghe/brand/pulls" => json!([]),
-        "/repos/bdelanghe/cake/branches" => json!([
-            { "name": "main" },
-            { "name": "wip/bdelanghe" },
-            { "name": "wip/old" },
-            { "name": "wipe" },
-        ]),
-        "/repos/bdelanghe/cake/contents/cake/live/pr.toml" => json!({
-            "type": "file",
-            "encoding": "base64",
-            "content": PLAN_BASE64,
-        }),
         _ => anyhow::bail!("GET {p} -> 404: not found"),
     })
 }
 
+/// One repo's part of the GraphQL reply: cake has wip/bdelanghe (its recorded tip and compare, run
+/// from the branch to main, so GitHub's 3 ahead and 16 behind come back the other way round), the
+/// two-slice plan and one other wip branch; any other repo has no branch, no plan and no PRs.
+fn repo_reply(name: &str) -> Value {
+    let tip = golden("github/shop/branch-cake-wip-bdelanghe.json");
+    let cmp = golden("github/shop/compare-cake-main-wip-bdelanghe.json");
+    match name {
+        "cake" => json!({
+            "wip": {
+                "target": { "committedDate": tip["commit"]["commit"]["committer"]["date"] },
+                "compare": { "aheadBy": cmp["behind_by"], "behindBy": cmp["ahead_by"], "status": "DIVERGED" },
+            },
+            "plan": { "text": PLAN },
+            "wips": { "totalCount": 2, "nodes": [{ "name": "bdelanghe" }, { "name": "old" }] },
+            "pullRequests": { "nodes": [] },
+        }),
+        _ => json!({
+            "wip": null,
+            "plan": null,
+            "wips": { "totalCount": 0, "nodes": [] },
+            "pullRequests": { "nodes": [] },
+        }),
+    }
+}
+
+/// The reply to one `heads_query`: `r<i>` for each `n<i>` it names, `edit` given each repo's name
+/// and reply to change.
+fn answer(q: &Value, edit: &dyn Fn(&str, Value) -> Value) -> Value {
+    let mut data = serde_json::Map::new();
+    for (k, v) in q["variables"].as_object().unwrap() {
+        if let Some(i) = k.strip_prefix('n') {
+            let name = v.as_str().unwrap();
+            data.insert(format!("r{i}"), edit(name, repo_reply(name)));
+        }
+    }
+    Value::Object(data)
+}
+
+fn poster(q: &Value) -> anyhow::Result<Value> {
+    Ok(answer(q, &|_, r| r))
+}
+
 #[test]
 fn the_shop_has_one_row_per_unarchived_repo_that_has_the_branch() {
-    let rows = shop(&mut getter, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
+    let rows = shop(&mut getter, &mut poster, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
     // bdelanghe.github.io is archived, brand has no wip/bdelanghe
     assert_eq!(rows.len(), 1);
     let r = &rows[0];
@@ -69,17 +92,64 @@ fn the_shop_has_one_row_per_unarchived_repo_that_has_the_branch() {
     assert!(!r.other_wips_more);
 }
 
+/// Every repo is read in one GraphQL read per batch, never a REST call per repo: the branch, the
+/// plan at it and each repo's default branch are variables, never spliced into the query.
 #[test]
-fn a_branch_without_a_plan_file_has_no_slice_count_and_a_snapshot_says_null() {
-    // the contents lookup is a 404: the plan is absent, which is not a failure
+fn the_repos_are_read_in_one_graphql_read_per_batch() {
+    let mut asked = vec![];
+    let mut post = |q: &Value| -> anyhow::Result<Value> {
+        asked.push(q.clone());
+        poster(q)
+    };
+    let mut gets = vec![];
     let mut get = |p: &str| -> anyhow::Result<Value> {
-        if p.contains("/contents/") {
-            anyhow::bail!("GET {p} -> 404: not found");
-        }
+        gets.push(p.to_string());
         getter(p)
     };
-    assert_eq!(plan_slices(&mut get, "bdelanghe/cake", "wip/bdelanghe").unwrap(), None);
-    let rows = shop(&mut get, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
+    shop_all(&mut get, &mut post, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
+    drop((get, post));
+    assert_eq!(gets.len(), 1, "the listing only: {gets:?}");
+    assert_eq!(asked.len(), 1);
+    let v = &asked[0]["variables"];
+    assert_eq!(
+        (&v["owner"], &v["ref"], &v["plan"], &v["n0"], &v["d0"], &v["n1"], &v["d1"]),
+        (
+            &json!("bdelanghe"),
+            &json!("refs/heads/wip/bdelanghe"),
+            &json!("wip/bdelanghe:cake/live/pr.toml"),
+            &json!("brand"),
+            &json!("main"),
+            &json!("cake"),
+            &json!("main")
+        )
+    );
+    let query = asked[0]["query"].as_str().unwrap();
+    assert!(query.contains("r1:repository(owner:$owner,name:$n1)"), "{query}");
+    assert!(!query.contains("wip/bdelanghe"), "{query}");
+
+    // 120 repos: three reads of 50, 50 and 20
+    let listed: Vec<Value> =
+        (0..120).map(|i| json!({ "name": format!("r{i:03}"), "default_branch": "main" })).collect();
+    let mut sizes = vec![];
+    let mut post = |q: &Value| -> anyhow::Result<Value> {
+        sizes.push(q["variables"].as_object().unwrap().keys().filter(|k| k.starts_with('n')).count());
+        poster(q)
+    };
+    let (rows, no_wip) = shop_of(&mut post, "o", "wip/u", "u", &listed).unwrap();
+    drop(post);
+    assert_eq!(sizes, [BATCH, BATCH, 20]);
+    assert!(rows.is_empty() && no_wip.is_empty());
+}
+
+#[test]
+fn a_branch_without_a_plan_file_has_no_slice_count_and_a_snapshot_says_null() {
+    let mut post = |q: &Value| -> anyhow::Result<Value> {
+        Ok(answer(q, &|_, mut r| {
+            r["plan"] = Value::Null;
+            r
+        }))
+    };
+    let rows = shop(&mut getter, &mut post, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
     assert_eq!(rows[0].plan_slices, None);
     let v = serde_json::to_value(&rows[0]).unwrap();
     assert!(v["plan_slices"].is_null(), "{v}");
@@ -89,19 +159,19 @@ fn a_branch_without_a_plan_file_has_no_slice_count_and_a_snapshot_says_null() {
 }
 
 #[test]
-fn the_plan_is_asked_for_at_the_branch_and_any_other_failure_is_an_error() {
-    let mut asked: Vec<String> = vec![];
-    let mut get = |p: &str| -> anyhow::Result<Value> {
-        asked.push(p.into());
-        getter(p)
+fn a_plan_that_is_not_a_text_file_and_any_failed_read_are_errors() {
+    // a directory (or a binary) at the plan's path: an error, never a count
+    let mut post = |q: &Value| -> anyhow::Result<Value> {
+        Ok(answer(q, &|_, mut r| {
+            if !r["plan"].is_null() {
+                r["plan"] = json!({});
+            }
+            r
+        }))
     };
-    assert_eq!(plan_slices(&mut get, "bdelanghe/cake", "wip/bdelanghe").unwrap(), Some(2));
-    assert_eq!(asked, ["/repos/bdelanghe/cake/contents/cake/live/pr.toml?ref=wip%2Fbdelanghe"]);
-    let mut boom = |p: &str| -> anyhow::Result<Value> { anyhow::bail!("GET {p} -> 500: boom") };
-    assert!(plan_slices(&mut boom, "bdelanghe/cake", "wip/bdelanghe").is_err());
-    // a reply that is not a file (a directory listing has no content) is an error, never a count
-    let mut dir = |_: &str| -> anyhow::Result<Value> { Ok(json!([])) };
-    assert!(plan_slices(&mut dir, "bdelanghe/cake", "wip/bdelanghe").is_err());
+    assert!(shop(&mut getter, &mut post, "bdelanghe", "wip/bdelanghe", "bdelanghe").is_err());
+    let mut boom = |_: &Value| -> anyhow::Result<Value> { anyhow::bail!("POST /graphql -> 502: boom") };
+    assert!(shop(&mut getter, &mut boom, "bdelanghe", "wip/bdelanghe", "bdelanghe").is_err());
 }
 
 #[test]
@@ -113,22 +183,33 @@ fn slices_are_counted_by_their_table_headers() {
 
 #[test]
 fn other_wip_branches_are_named_up_to_a_cap_and_then_only_said_to_be_more() {
-    // 25 other wip branches, the branch itself and main: 20 are named, in GitHub's order
-    let mut list: Vec<Value> = vec![json!({ "name": "main" }), json!({ "name": "wip/bdelanghe" })];
-    for i in 0..25 {
-        list.push(json!({ "name": format!("wip/other-{i:02}") }));
-    }
-    let all = Value::Array(list);
-    let mut get = |p: &str| -> anyhow::Result<Value> {
-        // one short page: the list ends there
-        assert!(p.starts_with("/repos/o/r/branches?"), "{p}");
-        Ok(all.clone())
+    // 25 other wip branches and the branch itself, of which the read sends the first 22
+    let reply = |total: u64| {
+        let mut nodes = vec![json!({ "name": "bdelanghe" })];
+        nodes.extend((0..21).map(|i| json!({ "name": format!("other-{i:02}") })));
+        json!({
+            "wip": { "target": { "committedDate": "2026-12-01T00:00:00Z" }, "compare": { "aheadBy": 0, "behindBy": 1, "status": "BEHIND" } },
+            "plan": null,
+            "wips": { "totalCount": total, "nodes": nodes },
+            "pullRequests": { "nodes": [] },
+        })
     };
-    let (names, more) = other_wips(&mut get, "o/r", "wip/bdelanghe").unwrap();
+    let h = heads(&reply(26), "wip/bdelanghe", "bdelanghe").unwrap().unwrap();
+    let (names, more) = &h.other_wips;
     assert_eq!(names.len(), 20);
     assert_eq!((names[0].as_str(), names[19].as_str()), ("wip/other-00", "wip/other-19"));
-    assert!(more);
-    assert!(!names.iter().any(|n| n == "wip/bdelanghe" || n == "main"));
+    assert!(*more);
+    assert!(!names.iter().any(|n| n == "wip/bdelanghe"));
+    // one ahead of main, none behind: GitHub's compare of main...wip/bdelanghe says ahead
+    let t = h.tip.unwrap();
+    assert_eq!((t.ahead_by, t.behind_by, t.status.as_str()), (1, 0, "ahead"));
+    // the branch and exactly 20 others: all named, no more
+    let mut r = reply(21);
+    r["wips"]["nodes"].as_array_mut().unwrap().truncate(21);
+    let h = heads(&r, "wip/bdelanghe", "bdelanghe").unwrap().unwrap();
+    assert_eq!((h.other_wips.0.len(), h.other_wips.1), (20, false));
+    // a repo the reply has as null (gone since it was listed) is skipped
+    assert_eq!(heads(&Value::Null, "wip/bdelanghe", "bdelanghe").unwrap(), None);
 }
 
 #[test]
@@ -154,19 +235,9 @@ fn an_organization_is_read_before_a_users_public_repos() {
 }
 
 #[test]
-fn a_failure_that_is_not_a_missing_branch_is_an_error() {
-    let mut get = |p: &str| -> anyhow::Result<Value> {
-        if p.contains("/branches/") {
-            anyhow::bail!("GET {p} -> 500: boom");
-        }
-        getter(p)
-    };
-    assert!(shop(&mut get, "bdelanghe", "wip/bdelanghe", "bdelanghe").is_err());
-}
-
-#[test]
 fn open_prs_count_the_users_ready_and_draft_ones_only() {
-    // toolpath's recorded open stack: #359 ready, #360..#370 draft, all by bdelanghe
+    // toolpath's recorded open stack: #359 ready, #360..#370 draft, all by bdelanghe; given here
+    // as GraphQL sends a pull request
     let mut prs: Vec<Value> = vec![];
     for b in [
         "pr-01-convo-breakdowns",
@@ -182,30 +253,30 @@ fn open_prs_count_the_users_ready_and_draft_ones_only() {
         "pr-14-claims-audit",
         "pr-15-no-secrets",
     ] {
-        prs.extend(
-            golden(&format!("github/toolpath/pulls-head-{b}.json"))
-                .as_array()
-                .unwrap()
-                .clone(),
-        );
+        for p in golden(&format!("github/toolpath/pulls-head-{b}.json")).as_array().unwrap() {
+            prs.push(json!({
+                "number": p["number"],
+                "title": p["title"],
+                "isDraft": p["draft"],
+                "headRefName": p["head"]["ref"],
+                "author": { "login": p["user"]["login"] },
+            }));
+        }
     }
-    let all = Value::Array(prs);
-    let mut get = |_: &str| -> anyhow::Result<Value> { Ok(all.clone()) };
-    assert_eq!(open_prs(&mut get, "empathic/toolpath", "bdelanghe").unwrap(), (1, 11));
-    assert_eq!(open_prs(&mut get, "empathic/toolpath", "someone-else").unwrap(), (0, 0));
-    // the same pull requests one by one: what the counts count, each with its number, title and branch
-    let pulls = open_pulls(&mut get, "empathic/toolpath", "bdelanghe").unwrap();
+    let mut r = repo_reply("toolpath");
+    r["pullRequests"]["nodes"] = Value::Array(prs);
+    let pulls = heads(&r, "wip/bdelanghe", "bdelanghe").unwrap().unwrap().pulls;
+    assert_eq!(count_pulls(&pulls), (1, 11));
     assert_eq!(pulls.len(), 12);
-    assert_eq!(pulls.iter().filter(|p| p.draft).count(), 11);
     assert!(pulls.iter().all(|p| p.number > 0 && !p.title.is_empty() && !p.head_ref.is_empty()), "{pulls:?}");
     // the first of the stack as recorded: #359, the one that is ready, from its own branch
     assert_eq!((pulls[0].number, pulls[0].draft, pulls[0].head_ref.as_str()), (359, false, "pr/01-convo-breakdowns"));
-    assert!(open_pulls(&mut get, "empathic/toolpath", "someone-else").unwrap().is_empty());
+    assert!(heads(&r, "wip/bdelanghe", "someone-else").unwrap().unwrap().pulls.is_empty());
 }
 
 #[test]
 fn the_text_names_everything_in_a_line_per_repo() {
-    let rows = shop(&mut getter, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
+    let rows = shop(&mut getter, &mut poster, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
     assert_eq!(
         render("bdelanghe", "wip/bdelanghe", &rows),
         "bdelanghe: 1 repo(s) with wip/bdelanghe\n\
@@ -215,7 +286,7 @@ fn the_text_names_everything_in_a_line_per_repo() {
 
 #[test]
 fn the_page_is_one_file_with_a_real_table_and_nothing_to_fetch_or_run() {
-    let rows = shop(&mut getter, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
+    let rows = shop(&mut getter, &mut poster, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
     let page = html("bdelanghe", "wip/<x>", &rows, "2026-11-23");
     assert!(page.contains("<title>Cake shop</title>"));
     assert!(page.contains("<caption>1 repo(s) of bdelanghe with wip/&lt;x&gt;</caption>"));
@@ -239,20 +310,24 @@ fn the_day_of_unix_seconds() {
 #[test]
 fn a_repo_without_the_branch_comes_beside_the_rows_when_the_user_has_an_open_pr_there() {
     // nothing of his open in brand: no such row, and the rows are what `shop` gives
-    let (rows, no_wip) = shop_all(&mut getter, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
-    assert_eq!(rows, shop(&mut getter, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap());
+    let (rows, no_wip) = shop_all(&mut getter, &mut poster, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
+    assert_eq!(rows, shop(&mut getter, &mut poster, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap());
     assert!(no_wip.is_empty(), "{no_wip:?}");
 
-    let mut get = |p: &str| -> anyhow::Result<Value> {
-        if p.split('?').next() == Some("/repos/bdelanghe/brand/pulls") {
-            return Ok(json!([
-                { "number": 7, "title": "A new mark", "draft": true, "user": { "login": "bdelanghe" }, "head": { "ref": "new-mark" } },
-                { "number": 8, "title": "Not his", "draft": false, "user": { "login": "someone-else" }, "head": { "ref": "theirs" } },
-            ]));
+    let brand_pulls = |pulls: Value| {
+        move |q: &Value| -> anyhow::Result<Value> {
+            Ok(answer(q, &|name, mut r| {
+                if name == "brand" {
+                    r["pullRequests"]["nodes"] = pulls.clone();
+                }
+                r
+            }))
         }
-        getter(p)
     };
-    let (rows, no_wip) = shop_all(&mut get, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
+    let mine = json!({ "number": 7, "title": "A new mark", "isDraft": true, "headRefName": "new-mark", "author": { "login": "bdelanghe" } });
+    let theirs = json!({ "number": 8, "title": "Not his", "isDraft": false, "headRefName": "theirs", "author": { "login": "someone-else" } });
+    let mut post = brand_pulls(json!([mine, theirs]));
+    let (rows, no_wip) = shop_all(&mut getter, &mut post, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
     assert_eq!(rows.len(), 1, "brand is not a row: it has no wip");
     assert_eq!(no_wip.len(), 1);
     let o = &no_wip[0];
@@ -264,33 +339,16 @@ fn a_repo_without_the_branch_comes_beside_the_rows_when_the_user_has_an_open_pr_
     assert_eq!(v["pulls"][0]["head_ref"], json!("new-mark"));
 
     // only someone else's pull request there: still no such row
-    let mut get = |p: &str| -> anyhow::Result<Value> {
-        if p.split('?').next() == Some("/repos/bdelanghe/brand/pulls") {
-            return Ok(json!([{ "number": 8, "title": "Not his", "draft": false, "user": { "login": "someone-else" }, "head": { "ref": "theirs" } }]));
-        }
-        getter(p)
-    };
-    assert!(shop_all(&mut get, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap().1.is_empty());
+    let mut post = brand_pulls(json!([theirs]));
+    assert!(shop_all(&mut getter, &mut post, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap().1.is_empty());
 
-    // brand's pull requests answer 404 (gone, or not readable): brand is skipped, cake's row stays
-    let mut get = |p: &str| -> anyhow::Result<Value> {
-        if p.split('?').next() == Some("/repos/bdelanghe/brand/pulls") {
-            anyhow::bail!("GET {p} -> 404: not found");
-        }
-        getter(p)
+    // brand is null in the reply (gone, or not readable): brand is skipped, cake's row stays
+    let mut post = |q: &Value| -> anyhow::Result<Value> {
+        Ok(answer(q, &|name, r| if name == "brand" { Value::Null } else { r }))
     };
-    let (rows, no_wip) = shop_all(&mut get, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
+    let (rows, no_wip) = shop_all(&mut getter, &mut post, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
     assert_eq!(rows.len(), 1);
     assert!(no_wip.is_empty(), "{no_wip:?}");
-
-    // any other failure there is an error, never a silent gap
-    let mut get = |p: &str| -> anyhow::Result<Value> {
-        if p.split('?').next() == Some("/repos/bdelanghe/brand/pulls") {
-            anyhow::bail!("GET {p} -> 502: bad gateway");
-        }
-        getter(p)
-    };
-    assert!(shop_all(&mut get, "bdelanghe", "wip/bdelanghe", "bdelanghe").is_err());
 }
 
 /// His pull requests merged in the last seven days are one search for the whole owner; each comes
@@ -426,6 +484,26 @@ fn a_loose_branch_is_his_ahead_and_has_never_had_a_pull_request() {
     assert!(loose(&mut post, "bdelanghe", &repos, "wip/bdelanghe", "bdelanghe", 1_796_860_800).unwrap().is_empty());
     let mut post = |_: &Value| -> anyhow::Result<Value> { Ok(json!({ "repository": { "refs": null } })) };
     assert!(loose(&mut post, "bdelanghe", &repos, "wip/bdelanghe", "bdelanghe", 1_796_860_800).is_err());
+}
+
+/// A repo gone since it was listed comes back null beside a NOT_FOUND on its alias: the rest of
+/// the reply stands. Any other error fails the read, and so does a branch GitHub cannot compare.
+#[test]
+fn only_a_repo_not_found_is_let_through_and_an_uncomparable_branch_is_an_error() {
+    let data = json!({ "r0": null, "r1": repo_reply("cake") });
+    let gone = json!({ "type": "NOT_FOUND", "path": ["r0"], "message": "Could not resolve to a Repository" });
+    let v = heads_data(&json!({ "data": data, "errors": [gone] })).unwrap();
+    assert_eq!(v, data);
+    assert_eq!(heads_data(&json!({ "data": data })).unwrap(), data);
+    // deeper in a repo, or of another kind: an error
+    let deep = json!({ "type": "NOT_FOUND", "path": ["r1", "wip", "compare"] });
+    assert!(heads_data(&json!({ "data": data, "errors": [deep] })).is_err());
+    let timeout = json!({ "message": "timedout", "path": ["r1"] });
+    assert!(heads_data(&json!({ "data": data, "errors": [timeout] })).is_err());
+
+    let mut r = repo_reply("cake");
+    r["wip"]["compare"] = Value::Null;
+    assert!(heads(&r, "wip/bdelanghe", "bdelanghe").is_err());
 }
 
 /// A pull request is on the counter when it waits only on his key: his, ready, on the default

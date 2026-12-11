@@ -1,6 +1,7 @@
 //! `cake shop`: every repo of an owner that has a given branch (`wip/<user>`), and where that
-//! branch stands against the repo's default branch. Reads only, through the same caller-supplied
-//! `get` as `cake fetch` and `cake status`. With each row come two facts the shop page words: how
+//! branch stands against the repo's default branch. Reads only: the repo listing through the same
+//! caller-supplied `get` as `cake fetch` and `cake status`, the rest through GraphQL, one read per
+//! [`BATCH`] repos ([`shop_of`]). With each row come two facts the shop page words: how
 //! many slices the plan committed on the branch holds (`cake/live/pr.toml`), and the repo's other
 //! `wip/` branches.
 
@@ -101,12 +102,6 @@ pub const PLAN_PATH: &str = "cake/live/pr.toml";
 /// How many other wip branches a row names before it only says there are more.
 pub const OTHER_WIPS_MAX: usize = 20;
 
-/// `compare/{base}...{head}`: branch names keep their `/`, which GitHub reads as part of the name.
-fn compare_path(repo: &str, base: &str, head: &str) -> String {
-    let seg = |s: &str| enc(s).replace("%2F", "/");
-    format!("/repos/{repo}/compare/{}...{}?per_page=1", seg(base), seg(head))
-}
-
 /// Whether `e` is a GET that came back 404 (`gh_get` words it `GET path -> 404: ...`).
 fn is_not_found(e: &anyhow::Error) -> bool {
     e.to_string().contains("-> 404")
@@ -136,32 +131,6 @@ pub fn repos(get: Get, owner: &str, user: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// Standard base64 (what the contents API sends, broken into lines): `None` for a byte outside
-/// the alphabet. Padding and whitespace are skipped.
-fn base64(s: &str) -> Option<Vec<u8>> {
-    let mut out = vec![];
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1u32 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
 /// The `[[slice]]` table headers in a plan's text, counted by line (a header may carry spaces and
 /// a trailing comment). Not a TOML parse: a plan that does not parse still has its slices counted.
 pub fn count_slices(plan: &str) -> u64 {
@@ -173,55 +142,152 @@ pub fn count_slices(plan: &str) -> u64 {
         .count() as u64
 }
 
-/// The slices of the plan committed at `branch` of `repo` ([`PLAN_PATH`], read through the
-/// contents API); `None` when the branch has no such file (a 404).
-pub fn plan_slices(get: Get, repo: &str, branch: &str) -> Result<Option<u64>> {
-    Ok(plan_text(get, repo, branch)?.map(|t| count_slices(&t)))
+/// How many repos one GraphQL read of [`shop_of`] covers: aliases `r0` to `r49`.
+pub const BATCH: usize = 50;
+
+/// How many open pull requests of a repo [`shop_of`] reads (its first page, newest first): the
+/// user's among them are the ones the row names.
+pub const PULLS_READ: usize = 100;
+
+/// What [`shop_of`] reads of repo `i` of a batch, aliased `r<i>`: the branch's tip (its date, and
+/// how it compares with the default branch `$d<i>`), the plan at the branch, the repo's `wip/`
+/// branches (one more than can be named besides the branch itself) and its open pull requests.
+/// `compare` runs from the branch to the default branch, so its `aheadBy` is what the default
+/// branch has that the branch does not: GitHub's compare `behind_by` of `default...branch`.
+fn heads_fields(i: usize) -> String {
+    format!(
+        "r{i}:repository(owner:$owner,name:$n{i}){{\
+         wip:ref(qualifiedName:$ref){{target{{... on Commit{{committedDate}}}} compare(headRef:$d{i}){{aheadBy behindBy status}}}} \
+         plan:object(expression:$plan){{... on Blob{{text}}}} \
+         wips:refs(refPrefix:\"refs/heads/wip/\",first:{wips},orderBy:{{field:ALPHABETICAL,direction:ASC}}){{totalCount nodes{{name}}}} \
+         pullRequests(states:OPEN,first:{PULLS_READ},orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{number title isDraft headRefName author{{login}}}}}}}}",
+        wips = OTHER_WIPS_MAX + 2,
+    )
 }
 
-/// The text of the plan committed at `branch` of `repo` ([`PLAN_PATH`], read through the contents
-/// API); `None` when the branch has no such file (a 404).
-pub fn plan_text(get: Get, repo: &str, branch: &str) -> Result<Option<String>> {
-    let path = format!("/repos/{repo}/contents/{PLAN_PATH}?ref={}", enc(branch));
-    let v = match get(&path) {
-        Ok(v) => v,
-        Err(e) if is_not_found(&e) => return Ok(None),
-        Err(e) => return Err(e),
+/// The `data` of a raw GraphQL reply to a [`heads_query`], when its only errors are repos not found
+/// (each on a path that is one `r<i>` alias, which `data` then has as null, and [`shop_of`]
+/// skips): a repo deleted, renamed or unreadable since it was listed is not a failed snapshot. Any
+/// other error, a NOT_FOUND deeper in a repo included, is an error.
+pub fn heads_data(reply: &Value) -> Result<Value> {
+    let missing = |e: &Value| {
+        e["type"] == "NOT_FOUND"
+            && e["path"].as_array().is_some_and(|p| p.len() == 1 && p[0].as_str().is_some_and(|a| a.starts_with('r')))
     };
-    let bytes = v["content"]
-        .as_str()
-        .and_then(base64)
-        .ok_or_else(|| anyhow::anyhow!("GET {path}: no base64 file content"))?;
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    match reply["errors"].as_array() {
+        Some(errs) if !errs.iter().all(missing) => anyhow::bail!("POST /graphql: {reply}"),
+        _ if !reply["errors"].is_null() && !reply["errors"].is_array() => anyhow::bail!("POST /graphql: {reply}"),
+        _ => Ok(reply["data"].clone()),
+    }
 }
 
-/// The other branches of `repo` named `wip/...` (not `branch`), at most [`OTHER_WIPS_MAX`] names,
-/// and whether there are more.
-pub fn other_wips(get: Get, repo: &str, branch: &str) -> Result<(Vec<String>, bool)> {
-    let list = get_all(get, &format!("/repos/{repo}/branches"), None)?;
-    let mut names: Vec<String> = list
-        .iter()
-        .filter_map(|b| b["name"].as_str())
-        .filter(|n| n.starts_with("wip/") && *n != branch)
-        .map(str::to_string)
+/// The one GraphQL read of a batch of repo names (each with its default branch): the query and
+/// its variables.
+pub fn heads_query(owner: &str, branch: &str, batch: &[(&str, &str)]) -> Value {
+    let mut decl = String::from("$owner:String!,$ref:String!,$plan:String!");
+    let mut fields = String::new();
+    let mut vars = serde_json::Map::new();
+    vars.insert("owner".into(), json!(owner));
+    vars.insert("ref".into(), json!(format!("refs/heads/{branch}")));
+    vars.insert("plan".into(), json!(format!("{branch}:{PLAN_PATH}")));
+    for (i, (name, default)) in batch.iter().enumerate() {
+        decl.push_str(&format!(",$n{i}:String!,$d{i}:String!"));
+        fields.push_str(&heads_fields(i));
+        fields.push(' ');
+        vars.insert(format!("n{i}"), json!(name));
+        vars.insert(format!("d{i}"), json!(default));
+    }
+    json!({"query": format!("query({decl}){{{fields}}}"), "variables": vars})
+}
+
+/// What one repo's part of a [`heads_query`] reply says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heads {
+    /// the branch's tip, `None` when the repo has no such branch
+    pub tip: Option<Tip>,
+    /// the plan's text at the branch, `None` when there is no such file (or no branch)
+    pub plan: Option<String>,
+    /// the repo's other `wip/` branches, at most [`OTHER_WIPS_MAX`], and whether there are more
+    pub other_wips: (Vec<String>, bool),
+    /// the user's open pull requests there, newest first
+    pub pulls: Vec<Pull>,
+}
+
+/// Where the branch stands: as GitHub's REST compare of `default...branch` words it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tip {
+    pub ahead_by: u64,
+    pub behind_by: u64,
+    /// ahead, behind, diverged or identical
+    pub status: String,
+    /// committer date of the tip (ISO 8601)
+    pub last_commit: String,
+}
+
+/// One repo's part of a [`heads_query`] reply (`r<i>`); `None` when the repo is null (gone, or not
+/// readable). A plan that is there but not a text file is an error, never a count.
+pub fn heads(repo: &Value, branch: &str, user: &str) -> Result<Option<Heads>> {
+    if repo.is_null() {
+        return Ok(None);
+    }
+    let wip = &repo["wip"];
+    if !wip.is_null() && wip["compare"].is_null() {
+        // GitHub could not compare the branch with the default branch (no common history): an
+        // error, never a row that says nothing is ahead or behind
+        anyhow::bail!("{branch}: no compare with the default branch");
+    }
+    let tip = (!wip.is_null()).then(|| {
+        let c = &wip["compare"];
+        // the compare runs the other way (branch to default): its ahead is the branch's behind
+        let status = match c["status"].as_str().unwrap_or("") {
+            "AHEAD" => "behind",
+            "BEHIND" => "ahead",
+            "DIVERGED" => "diverged",
+            "IDENTICAL" => "identical",
+            _ => "",
+        };
+        Tip {
+            ahead_by: c["behindBy"].as_u64().unwrap_or(0),
+            behind_by: c["aheadBy"].as_u64().unwrap_or(0),
+            status: status.into(),
+            last_commit: wip["target"]["committedDate"].as_str().unwrap_or("").into(),
+        }
+    });
+    let plan = match &repo["plan"] {
+        Value::Null => None,
+        p => Some(
+            p["text"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("{PLAN_PATH} at {branch}: not a text file"))?
+                .to_string(),
+        ),
+    };
+    let mut wips: Vec<String> = repo["wips"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n["name"].as_str())
+        .map(|n| format!("wip/{n}"))
+        .filter(|n| n != branch)
         .collect();
-    let more = names.len() > OTHER_WIPS_MAX;
-    names.truncate(OTHER_WIPS_MAX);
-    Ok((names, more))
-}
-
-/// The open PRs of `repo` whose author is `user`, in GitHub's order.
-pub fn open_pulls(get: Get, repo: &str, user: &str) -> Result<Vec<Pull>> {
-    Ok(get_all(get, &format!("/repos/{repo}/pulls?state=open"), None)?
-        .iter()
-        .filter(|p| p["user"]["login"] == user)
+    // every wip branch the repo has, less the branch itself when it is one of them
+    let total = repo["wips"]["totalCount"].as_u64().unwrap_or(0);
+    let others = total.saturating_sub(u64::from(tip.is_some() && branch.starts_with("wip/")));
+    let more = others > OTHER_WIPS_MAX as u64 || wips.len() > OTHER_WIPS_MAX;
+    wips.truncate(OTHER_WIPS_MAX);
+    let pulls = repo["pullRequests"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["author"]["login"] == user)
         .map(|p| Pull {
             number: p["number"].as_u64().unwrap_or(0),
             title: p["title"].as_str().unwrap_or("").into(),
-            draft: p["draft"] == true,
-            head_ref: p["head"]["ref"].as_str().unwrap_or("").into(),
+            draft: p["isDraft"] == true,
+            head_ref: p["headRefName"].as_str().unwrap_or("").into(),
         })
-        .collect())
+        .collect();
+    Ok(Some(Heads { tip, plan, other_wips: (wips, more), pulls }))
 }
 
 /// (ready, draft): how many of `pulls` are ready for review and how many are drafts.
@@ -452,11 +518,6 @@ pub fn counter(post: Post, owner: &str, names: &[String], user: &str) -> Result<
     Ok(out)
 }
 
-/// (ready, draft): the open PRs of `repo` whose author is `user`.
-pub fn open_prs(get: Get, repo: &str, user: &str) -> Result<(u64, u64)> {
-    Ok(count_pulls(&open_pulls(get, repo, user)?))
-}
-
 /// A repo of the owner that does not have the branch but where the user has open PRs: work that is
 /// ordinary pull requests, not a wip. It has no plan and no compare, only what the repo listing
 /// and its PR list say.
@@ -473,25 +534,28 @@ pub struct NoWipRow {
     pub pushed_at: String,
 }
 
-/// One row per repo of `owner` that has `branch`; a repo without it is skipped (its branch lookup
-/// is a 404), any other failure is an error.
-pub fn shop(get: Get, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopRow>> {
-    Ok(shop_all(get, owner, branch, user)?.0)
+/// One row per repo of `owner` that has `branch`; a repo without it is skipped, any failure is an
+/// error. The repo listing is read through `get`, the rest through `post` ([`shop_of`]).
+pub fn shop(get: Get, post: Post, owner: &str, branch: &str, user: &str) -> Result<Vec<ShopRow>> {
+    Ok(shop_all(get, post, owner, branch, user)?.0)
 }
 
 /// [`shop`]'s rows, and beside them every repo of `owner` without `branch` where `user` has an
-/// open PR ([`NoWipRow`]). At least one more read (the open PRs, paged) for each repo without the
-/// branch; a 404 there skips the repo, any other failure is an error. The bakehouse policy does
-/// not apply to these.
-pub fn shop_all(get: Get, owner: &str, branch: &str, user: &str) -> Result<(Vec<ShopRow>, Vec<NoWipRow>)> {
+/// open PR ([`NoWipRow`]). The bakehouse policy does not apply to these.
+pub fn shop_all(get: Get, post: Post, owner: &str, branch: &str, user: &str) -> Result<(Vec<ShopRow>, Vec<NoWipRow>)> {
     let listed = repos(get, owner, user)?;
-    shop_of(get, owner, branch, user, &listed)
+    shop_of(post, owner, branch, user, &listed)
 }
 
 /// [`shop_all`] over a repo listing already read ([`repos`]), so a caller that needs the listing
-/// for something else as well reads it once.
+/// for something else as well reads it once. One GraphQL read ([`heads_query`]) for every
+/// [`BATCH`] repos, never one call per repo: the branch's tip and compare, the plan, the other
+/// wip branches and the open pull requests all come in it. A repo the reply has as null (gone
+/// since it was listed, or not readable) is skipped: a `post` that reads GitHub passes such a
+/// reply on through [`heads_data`] rather than failing on the error beside it. Of a repo with over [`PULLS_READ`] open pull
+/// requests only the newest that many are read.
 pub fn shop_of(
-    get: Get,
+    post: Post,
     owner: &str,
     branch: &str,
     user: &str,
@@ -499,24 +563,25 @@ pub fn shop_of(
 ) -> Result<(Vec<ShopRow>, Vec<NoWipRow>)> {
     let mut rows = vec![];
     let mut no_wip = vec![];
-    for r in listed {
-        let name = r["name"].as_str().unwrap_or_default().to_string();
-        let default = r["default_branch"].as_str().unwrap_or_default().to_string();
-        let repo = format!("{owner}/{name}");
-        let tip = match get(&format!("/repos/{repo}/branches/{}", enc(branch).replace("%2F", "/"))) {
-            Ok(v) => v,
-            Err(e) if is_not_found(&e) => {
-                // a repo that answers 404 here too (gone, or not readable) is skipped, as its branch was
-                let pulls = match open_pulls(get, &repo, user) {
-                    Ok(p) => p,
-                    Err(e) if is_not_found(&e) => continue,
-                    Err(e) => return Err(e),
-                };
-                if !pulls.is_empty() {
+    for chunk in listed.chunks(BATCH) {
+        let names: Vec<(&str, &str)> = chunk
+            .iter()
+            .map(|r| (r["name"].as_str().unwrap_or_default(), r["default_branch"].as_str().unwrap_or_default()))
+            .collect();
+        let data = post(&heads_query(owner, branch, &names))?;
+        for (i, r) in chunk.iter().enumerate() {
+            let (name, default) = (names[i].0.to_string(), names[i].1.to_string());
+            let Some(h) = heads(&data[format!("r{i}")], branch, user)
+                .map_err(|e| anyhow::anyhow!("GraphQL repository({owner}/{name}): {e}"))?
+            else {
+                continue;
+            };
+            let Some(tip) = h.tip else {
+                if !h.pulls.is_empty() {
                     no_wip.push(NoWipRow {
                         repo: name,
                         default_branch: default,
-                        pulls,
+                        pulls: h.pulls,
                         private: r["private"].as_bool().unwrap_or(false),
                         description: r["description"].as_str().map(str::to_string),
                         language: r["language"].as_str().map(str::to_string),
@@ -524,36 +589,29 @@ pub fn shop_of(
                     });
                 }
                 continue;
-            }
-            Err(e) => return Err(e),
-        };
-        let cmp = get(&compare_path(&repo, &default, branch))?;
-        let pulls = open_pulls(get, &repo, user)?;
-        let (prs_ready, prs_draft) = count_pulls(&pulls);
-        let plan = plan_text(get, &repo, branch)?;
-        let (wips, wips_more) = other_wips(get, &repo, branch)?;
-        rows.push(ShopRow {
-            repo: name,
-            default_branch: default,
-            ahead_by: cmp["ahead_by"].as_u64().unwrap_or(0),
-            behind_by: cmp["behind_by"].as_u64().unwrap_or(0),
-            status: cmp["status"].as_str().unwrap_or("").into(),
-            last_commit: tip["commit"]["commit"]["committer"]["date"]
-                .as_str()
-                .unwrap_or("")
-                .into(),
-            prs_ready,
-            prs_draft,
-            pulls,
-            private: r["private"].as_bool().unwrap_or(false),
-            description: r["description"].as_str().map(str::to_string),
-            language: r["language"].as_str().map(str::to_string),
-            pushed_at: r["pushed_at"].as_str().unwrap_or("").into(),
-            plan_slices: plan.as_deref().map(count_slices),
-            other_wips: wips,
-            other_wips_more: wips_more,
-            take_aways: plan.as_deref().map(take_aways).unwrap_or_default(),
-        });
+            };
+            let (prs_ready, prs_draft) = count_pulls(&h.pulls);
+            let (wips, wips_more) = h.other_wips;
+            rows.push(ShopRow {
+                repo: name,
+                default_branch: default,
+                ahead_by: tip.ahead_by,
+                behind_by: tip.behind_by,
+                status: tip.status,
+                last_commit: tip.last_commit,
+                prs_ready,
+                prs_draft,
+                pulls: h.pulls,
+                private: r["private"].as_bool().unwrap_or(false),
+                description: r["description"].as_str().map(str::to_string),
+                language: r["language"].as_str().map(str::to_string),
+                pushed_at: r["pushed_at"].as_str().unwrap_or("").into(),
+                plan_slices: h.plan.as_deref().map(count_slices),
+                other_wips: wips,
+                other_wips_more: wips_more,
+                take_aways: h.plan.as_deref().map(take_aways).unwrap_or_default(),
+            });
+        }
     }
     Ok((rows, no_wip))
 }
