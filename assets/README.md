@@ -17,6 +17,7 @@ Cut from the sticker sheet `cake-stickers-2026-11-12.png` (1536x1024, the calm s
 | `mark-iced.png` | check mark icon (beside the word "iced") | `cake serve ui` |
 | `mark-pinned.png` | lock icon (beside the word "pinned") | `cake serve ui` |
 | `mark-fridge.png` | snowflake icon (beside the link "fridge") | `cake serve ui` |
+| `fonts/nunito-latin-wght.woff2`, `fonts/OFL.txt` | (a font: no alt text) Nunito, the wordmark's face, Latin subset, every weight from 200 to 1000 in one variable file, with its SIL Open Font License | `cake serve ui`: the `--round` token's face (headings, chips, doors), loaded by ui.css's `@font-face`. From @fontsource-variable/nunito 5.3.1 (npm, sha512 u19JtI1Q…OXjPQ), unchanged. |
 | `icon-slice.png`, `icon-branch.png`, `icon-check.png`, `icon-lock.png`, `icon-snowflake.png`, `icon-oven.png` | the full-size icons from the sheet's bottom row: a cake slice, a git branch, a green check, a yellow padlock, a snowflake tile, an oven | source for the marks |
 | `mark.svg` | cake: a slice of rainbow layer cake with white icing and sprinkles | README footer, the cake shop page (`/`), `<link rel="icon" type="image/svg+xml">` |
 | `mark-sticker.svg` | (source only, not served) the fitted drawing with its sticker backing, one shared icing fill plus its ink line | input to `make-marks.ts` |
