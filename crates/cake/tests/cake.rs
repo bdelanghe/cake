@@ -430,6 +430,106 @@ fn ice_check_is_read_only_and_fails_without_a_matching_lock() {
     assert!(run(&["--check"]).status.success(), "lock matches");
 }
 
+/// A wip keeps its lock in its tree under `[fridge] never = ['cake/live/**']`: `cake ice` on the
+/// wip, then the lock committed on top. The plan sits untracked beside the tree.
+const LIVE_PLAN: &str = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt','shared.txt']\n[fridge]\ntake=['new.txt']\nwhy='held'\nnever=['cake/live/**']\n";
+
+fn iced_with_lock_on_top() -> tempfile::TempDir {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("plan.toml"), LIVE_PLAN).unwrap();
+    std::fs::create_dir_all(p.join("cake/live")).unwrap();
+    let o = ice_live(p, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    git(p, &["add", "cake/live/cake.lock"]);
+    git(p, &["commit", "-qm", "lock"]);
+    d
+}
+
+fn ice_live(p: &Path, extra: &[&str]) -> std::process::Output {
+    cake_bin()
+        .current_dir(p)
+        .args([
+            "ice",
+            "--repo",
+            ".",
+            "--plan",
+            "plan.toml",
+            "--lock",
+            "cake/live/cake.lock",
+            "--base",
+            "main",
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn ice_check_passes_a_wip_that_is_the_locks_wip_plus_a_lock_commit() {
+    let d = iced_with_lock_on_top();
+    let p = d.path();
+    let recorded = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(p)
+            .args(["rev-parse", "HEAD~1"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let recorded = recorded.trim();
+    let before = std::fs::read_to_string(p.join("cake/live/cake.lock")).unwrap();
+    let o = ice_live(p, &["--check", "--wip", "HEAD"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        out.contains(&format!(
+            "lock iced on {recorded}; later commits touch only never paths"
+        )),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("cake/live/cake.lock")).unwrap(),
+        before,
+        "--check writes nothing"
+    );
+    assert!(
+        ice_live(p, &["--check", "--wip", "HEAD~1"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn ice_check_fails_when_a_later_commit_touches_a_served_path() {
+    let d = iced_with_lock_on_top();
+    let p = d.path();
+    std::fs::write(p.join("a.txt"), "changed\n").unwrap();
+    git(p, &["commit", "-qam", "touches a served path"]);
+    let o = ice_live(p, &["--check", "--wip", "HEAD"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("stale or missing"));
+}
+
+#[test]
+fn ice_check_fails_when_the_lock_was_iced_on_a_non_ancestor() {
+    let d = iced_with_lock_on_top();
+    let p = d.path();
+    // the same lock file, committed on a line of history that does not contain the recorded wip
+    git(p, &["checkout", "-q", "-b", "other", "main"]);
+    git(p, &["checkout", "-q", "wip", "--", "cake/live/cake.lock"]);
+    git(p, &["commit", "-qm", "lock on another line"]);
+    let o = ice_live(p, &["--check", "--wip", "HEAD"]);
+    assert!(!o.status.success());
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("lock iced on"));
+}
+
 fn cake_json(d: &Path, verb: &[&str]) -> (bool, serde_json::Value) {
     let o = cake_bin()
         .current_dir(d)

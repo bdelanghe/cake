@@ -62,7 +62,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]]; declared only, not yet used to act; a [[bakehouse]] gh_user is the shop's reading token and declares nothing; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
-  ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
+  ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches (a wip that only adds commits touching [fridge] never paths on top of the wip the lock names passes, as `lock iced on <sha>; later commits touch only never paths`)
   plate <slice> / unplate <slice>   a plated slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unplated (cake.pins); pin and unpin are the same verbs
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash, the wip's line and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; a target naming its wip `branch` has the pinned wip force-pushed there first when origin holds another commit (leased on the hashed one, kept on backup/wip-origin-*, never a trunk, only on bobby's own order); then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent
   signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: the wip, when the target names its branch, and whether it is pushed; each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; flip draft and ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
@@ -643,6 +643,18 @@ fn main() -> Result<()> {
             let base = base_of(&cut);
             let check = args.iter().any(|a| a == "--check");
             let lock_path = arg(&args, "--lock", "cake.lock");
+            // --check on a wip that only adds commits touching `[fridge] never` paths (the lock
+            // committed on top of the wip it names) checks the wip the lock recorded: a lock
+            // cannot name the commit that holds it
+            let recorded = if check {
+                std::fs::read_to_string(&lock_path)
+                    .ok()
+                    .and_then(|t| lock::Lock::parse(&t).ok())
+                    .and_then(|d| lock::iced_below(&repo, &cut, &d, &wip))
+            } else {
+                None
+            };
+            let wip = recorded.clone().unwrap_or(wip);
             // named selectors: re-iced, a resolution whose inputs did not change reuses the lock's
             // record; the --check gate re-resolves every one and compares
             let prev = if check { None } else { prev_lock() };
@@ -767,6 +779,9 @@ fn main() -> Result<()> {
                 if !now.selectors.is_empty() {
                     v["selectors"] = json!(now.selectors);
                 }
+                if let Some(r) = &recorded {
+                    v["lock_iced_on"] = json!(r);
+                }
                 if let Some(p) = &pressure {
                     v["pressure"] = json!(p.rows);
                 }
@@ -779,11 +794,17 @@ fn main() -> Result<()> {
                 if let Some(p) = &pressure {
                     print!("{}", p.table());
                 }
-                println!(
-                    "iced: {} steps (slices + fridge); tree identical to {wip}; {lock_path} {}",
-                    now.steps.len(),
-                    if check { "matches" } else { "written" }
-                );
+                match &recorded {
+                    Some(r) => println!(
+                        "iced: {} steps (slices + fridge); lock iced on {r}; later commits touch only never paths; {lock_path} matches",
+                        now.steps.len()
+                    ),
+                    None => println!(
+                        "iced: {} steps (slices + fridge); tree identical to {wip}; {lock_path} {}",
+                        now.steps.len(),
+                        if check { "matches" } else { "written" }
+                    ),
+                }
             }
         }
         Some("crumbs") => {
