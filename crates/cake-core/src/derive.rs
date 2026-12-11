@@ -233,8 +233,32 @@ pub fn body(f: &Facts, place: &Place, proves: &[String]) -> String {
             b += &format!("- {p}\n");
         }
     }
-    b += "\n<!-- derived by cake serve pr from the commits and the cut: change those, not this body -->\n";
-    b
+    sign(b)
+}
+
+/// The last line of every PR body cake serves, whichever way the body was rendered: with the
+/// `cake` label and the `pr/*` branch, how a reader (or a search) tells cake's pull requests from
+/// anyone else's. A comment, so it never shows in the rendered body.
+pub const MARKER: &str =
+    "<!-- derived by cake serve pr from the commits and the cut: change those, not this body -->";
+
+/// `body` with [`MARKER`] as its last line, after a newline (a blank line when `body` ends with one,
+/// as both renderers' bodies do).
+pub fn sign(mut body: String) -> String {
+    body.push('\n');
+    body.push_str(MARKER);
+    body.push('\n');
+    body
+}
+
+/// `body` without the [`MARKER`] line [`sign`] put last: the text a person reads, for a page that
+/// shows the body as text rather than rendering it the way GitHub does. Unsigned bodies come back as
+/// they are.
+pub fn unsign(body: &str) -> &str {
+    body.strip_suffix('\n')
+        .and_then(|b| b.strip_suffix(MARKER))
+        .and_then(|b| b.strip_suffix('\n'))
+        .unwrap_or(body)
 }
 
 /// The body's stack, files and tests: what the slice's selectors resolve to.
