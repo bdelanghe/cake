@@ -40,5 +40,16 @@
           # The dependencies alone: what CI pushes to the binary cache so a machine build skips compiling them.
           deps = b.deps;
         });
+      # `cake hub proxy` as a per-user service (nix/hm-module.nix): services.cake-hub, a launchd agent on darwin and a
+      # systemd user service on Linux. It changes no caller; switching callers over is the owner's home config.
+      homeManagerModules.cake-hub = import ./nix/hm-module.nix { inherit self; };
+      # the module evaluated against stub options, on darwin and Linux (home-manager is not an input); `nix flake check
+      # --no-build` runs every expectation, since they are checked while the flake is evaluated
+      checks = forAll (pkgs: {
+        hm-module-eval = import ./nix/hm-module-check.nix {
+          inherit pkgs;
+          module = self.homeManagerModules.cake-hub;
+        };
+      });
     };
 }

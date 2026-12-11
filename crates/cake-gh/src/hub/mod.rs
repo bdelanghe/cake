@@ -26,6 +26,7 @@
 mod budget;
 mod cache;
 mod forward;
+pub mod gh_config;
 pub mod lease;
 mod spend;
 mod who;
@@ -186,6 +187,12 @@ fn let_in(cred: &std::io::Result<(u32, Option<i32>)>, me: u32) -> Option<Peer> {
 /// wrong is an error to fix by hand.
 fn private_dir(d: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
+    check_private_dir(d)
+}
+
+/// The check [`private_dir`] makes, alone: `d`, which must exist, is a directory of this user's
+/// that group and others cannot enter. Reads only, so a dry run can refuse what a write would.
+fn check_private_dir(d: &Path) -> std::io::Result<()> {
     let meta = std::fs::metadata(d)?;
     let why = if !meta.is_dir() {
         "is not a directory"
