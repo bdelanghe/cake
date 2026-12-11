@@ -403,6 +403,8 @@ fn every_route_keeps_the_same_rules() {
         "/t/1",
         "/how?page=2",
         "/how?page=6",
+        // the sign's first door: all his work, held to the same rules as every screen
+        "/mine",
     ] {
         assert!(seen.iter().any(|(q, _, _)| q == p), "{p} was not reached: {seen:?}");
     }
@@ -411,7 +413,7 @@ fn every_route_keeps_the_same_rules() {
 #[test]
 fn a_screen_past_the_end_of_a_rotary_is_not_found() {
     let s = start_full();
-    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/t/0?page=6", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q", "/how?page=7", "/how?page=0"] {
+    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/t/0?page=10", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q", "/how?page=7", "/how?page=0"] {
         assert_eq!(request(&s, "GET", p).0, 404, "{p}");
     }
 }
@@ -734,17 +736,17 @@ fn what_needs_him_keeps_the_sign_off_its_heading_and_its_arrow_at_the_foot() {
 #[test]
 fn a_cake_screen_lists_as_many_slices_as_the_budget_leaves_each_drawn_and_a_link() {
     let s = start_full();
-    // two bakers and how it works on the sign, three fixed links, two arrows: four links left,
-    // and a pull request card is two links (the slice and its review), so two cards a screen
+    // all his work, two bakers and how it works on the sign, three fixed links, two arrows: three
+    // links left, and a pull request card is two links (the slice and its review), so one card a screen
     let b = get(&s, "/t/0");
-    assert_eq!(b.matches("<a class=\"slice pr ").count(), 2, "{b}");
+    assert_eq!(b.matches("<a class=\"slice pr ").count(), 1, "{b}");
     assert!(b.contains("<a class=\"slice pr st-planned\" href=\"/t/0/s/one\"><svg class=\"sticker st-planned\""), "{b}");
     // a planned slice: its state, then what it does, as the link's name
     assert!(b.contains("<span class=\"badge state\">planned<span class=\"vh\">,</span></span><span class=\"badge\">pinned<span class=\"vh\">,</span></span></span><span class=\"slice-name\">Adds A</span>"), "{b}");
     // the whole cake is drawn scored for every slice, not only this screen's, and nothing is cut yet
     assert_eq!(b.matches("class=\"score\"").count(), 9, "{b}");
     assert!(b.contains("<span class=\"vh\">More slices of r</span>"), "{b}");
-    let last = get(&s, "/t/0?page=5");
+    let last = get(&s, "/t/0?page=9");
     assert_eq!(last.matches("<a class=\"slice pr ").count(), 1, "{last}");
     assert!(last.contains("href=\"/t/0/s/s9\""), "{last}");
     // a cake that is not a configured target has a screen here too, from the snapshot alone
@@ -1638,6 +1640,9 @@ fn mine_says_what_needs_him_and_lists_the_bakers() {
     });
     let b = get(&s, "/mine");
     assert!(b.contains("<h1>4 things need you</h1>"), "{b}");
+    // its door is the first on the sign of every screen, and marks this page
+    assert!(b.contains("<ul class=\"doors\" role=\"list\"><li><a class=\"how\" href=\"/mine\" aria-current=\"page\"><span aria-hidden=\"true\">★</span><span class=\"vh\">All my work</span></a></li>"), "{b}");
+    assert!(get(&s, "/how").contains("<ul class=\"doors\" role=\"list\"><li><a class=\"how\" href=\"/mine\"><span aria-hidden=\"true\">★</span>"));
     assert_eq!(b.matches("<h1").count(), 1, "{b}");
     // two kinds, most urgent first; the second kind starts on the second screen of /attention
     assert!(b.contains("<h2 id=\"mine-needs\">What needs you</h2><ul role=\"list\" aria-labelledby=\"mine-needs\"><li><a href=\"/attention?page=1\">1 cake with other wip branches to fold in</a></li><li><a href=\"/attention?page=2\">3 cakes with a slice cut and never served</a></li></ul>"), "{b}");
