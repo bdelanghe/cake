@@ -275,7 +275,7 @@ fn an_empathic_repository_is_refused_unsigned() {
     for repo in ["empathic/r", "Empathic/R"] {
         let o = w.push(&["--github-repo", repo, "--apply"]);
         assert!(!o.status.success());
-        assert!(text(&o).contains("Empathic"), "{}", text(&o));
+        assert!(text(&o).contains("rule \"empathic\""), "{}", text(&o));
         assert!(text(&o).contains("signature"), "{}", text(&o));
     }
     // or by where the remote points, whatever --github-repo says
@@ -285,7 +285,7 @@ fn an_empathic_repository_is_refused_unsigned() {
     );
     let o = w.push(&["--github-repo", "o/r", "--apply"]);
     assert!(!o.status.success());
-    assert!(text(&o).contains("Empathic"), "{}", text(&o));
+    assert!(text(&o).contains("rule \"empathic\""), "{}", text(&o));
     assert_eq!(w.origin_refs(), before);
     assert_eq!(w.calls(), "", "refused before GitHub was asked anything");
 }
@@ -316,8 +316,8 @@ fn a_renamed_or_transferred_repository_is_refused() {
     let before = w.origin_refs();
     // GitHub follows an old name to wherever the repository went: its full_name says where
     for (full, says) in [
-        ("empathic/r", "Empathic"),
-        ("Empathic/R", "Empathic"),
+        ("empathic/r", "rule \"empathic\""),
+        ("Empathic/R", "rule \"empathic\""),
         ("o/x", "renamed or transferred"),
         ("someone/r", "renamed or transferred"),
         ("", "no full_name"),
@@ -412,14 +412,230 @@ fn a_trunk_is_never_pushed() {
     let o = w.push(&["--github-repo", "o/r", "--apply"]);
     assert!(!o.status.success());
     assert!(text(&o).contains("default branch"), "{}", text(&o));
-    // a branch that is not a wip is never pushed this way
+    // a trunk by name is refused before anything is read, whether or not the clone has it
     std::fs::write(w.t.path().join("default"), "main").unwrap();
-    for b in ["main", "master", "cake/one"] {
+    for b in ["main", "master", "trunk"] {
         let o = w.push(&["--github-repo", "o/r", "--wip", b, "--apply"]);
         assert!(!o.status.success());
-        assert!(text(&o).contains("not a wip branch"), "{b}: {}", text(&o));
+        assert!(text(&o).contains("is a trunk"), "{b}: {}", text(&o));
+    }
+    // a branch the clone does not have
+    let o = w.push(&["--github-repo", "o/r", "--wip", "cake/one", "--apply"]);
+    assert!(!o.status.success());
+    assert!(text(&o).contains("no local branch cake/one"), "{}", text(&o));
+    assert_eq!(w.origin_refs(), before);
+}
+
+/// On top of `stood()`: a pull request's branch `pr/x` (one commit on the old main), pushed by
+/// its owner, fetched by `work`, then stood there by `cake stand --merge --apply` onto the moved
+/// main. Returns (origin's pr/x, the stood local pr/x).
+fn stood_pr(w: &W) -> (String, String) {
+    git(&w.seed, &["checkout", "-q", "-b", "pr/x", "origin/main~2"]);
+    commit(&w.seed, "f.txt", "f\n", "pr: f");
+    git(&w.seed, &["push", "-q", "origin", "pr/x"]);
+    git(&w.work, &["fetch", "-q", "origin"]);
+    git(&w.work, &["branch", "pr/x", "origin/pr/x"]);
+    let old = git(&w.work, &["rev-parse", "origin/pr/x"]);
+    let o = w.cake(&[
+        "stand", "--merge", "--wip", "pr/x", "--onto", "origin/main", "--apply", "--now",
+        "1795953600", "--json",
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    let new = git(&w.work, &["rev-parse", "pr/x"]);
+    assert_ne!(old, new, "the stand moved pr/x");
+    assert_eq!(git(&w.work, &["rev-parse", "pr/x^1"]), old, "a fast-forward of origin's");
+    (old, new)
+}
+
+/// A stood pull request's branch is pushed as a fast-forward: leased on origin's commit, no
+/// backup asked for (nothing is overwritten), and the output says so. In an Empathic repository
+/// it is refused, and the refusal prints the line Bobby signs for exactly this push.
+#[test]
+fn a_stood_pull_request_branch_is_pushed_as_a_fast_forward() {
+    let w = stood();
+    let (old, new) = stood_pr(&w);
+    // no backup keeps origin's pr/x, and none is needed
+    assert_eq!(
+        git(&w.work, &["for-each-ref", "--points-at", &old, "refs/heads/backup/"]),
+        ""
+    );
+    // Empathic: refused, with the signed-order line, before GitHub is asked anything
+    let before = w.origin_refs();
+    let o = w.push(&["--github-repo", "empathic/r", "--wip", "pr/x", "--apply"]);
+    assert!(!o.status.success());
+    let said = text(&o);
+    assert!(said.contains("rule \"empathic\"") && said.contains("nothing was sent"), "{said}");
+    assert!(said.contains(&format!("cake stand empathic/r pr/x {old} {new}")), "{said}");
+    assert_eq!(w.origin_refs(), before);
+    assert_eq!(w.calls(), "", "refused before GitHub was asked anything");
+
+    // a dry run: the leased command, a fast-forward, nothing sent
+    let v = w.pushed(&["--github-repo", "o/r", "--wip", "pr/x"]);
+    assert_eq!(v["state"], "would push", "{v}");
+    assert_eq!(v["fast_forward"], true, "{v}");
+    assert_eq!(v["backups"], serde_json::json!([]), "{v}");
+    assert_eq!(
+        v["command"],
+        format!(
+            "git -c core.fsmonitor=false push -q --force-with-lease=refs/heads/pr/x:{old} --no-recurse-submodules --no-follow-tags -- origin {new}:refs/heads/pr/x"
+        ),
+        "{v}"
+    );
+    assert_eq!(w.origin_refs(), before, "a dry run sends nothing");
+    let o = w.cake(&["stand", "--push", "--github-repo", "o/r", "--wip", "pr/x"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("no backup branch is needed"), "{}", text(&o));
+
+    // --apply: pushed, and origin has the merge commit, whose first parent is what it had
+    let v = w.pushed(&["--github-repo", "o/r", "--wip", "pr/x", "--apply"]);
+    assert_eq!(v["state"], "pushed", "{v}");
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/pr/x"]), new);
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/pr/x^1"]), old);
+    // nothing else on origin moved
+    assert_eq!(
+        git(&w.origin, &["rev-parse", "main"]),
+        git(&w.seed, &["rev-parse", "main"])
+    );
+    let v = w.pushed(&["--github-repo", "o/r", "--wip", "pr/x", "--apply"]);
+    assert_eq!(v["state"], "nothing to push", "{v}");
+    // in Empathic too: nothing to push is the same outcome, with nothing to sign
+    let v = w.pushed(&["--github-repo", "empathic/r", "--wip", "pr/x", "--apply"]);
+    assert_eq!(v["state"], "nothing to push", "{v}");
+    assert_eq!(v["command"], "", "{v}");
+}
+
+/// A pull request's branch whose local tip does not contain origin's commit would overwrite it:
+/// refused, nothing sent, origin unchanged.
+#[test]
+fn a_pull_request_branch_that_is_not_a_fast_forward_is_refused() {
+    let w = stood();
+    let (old, _) = stood_pr(&w);
+    // the local pr/x is rewritten to a commit that does not contain origin's
+    git(&w.work, &["checkout", "-q", "-b", "other", "origin/main"]);
+    let mine = commit(&w.work, "g.txt", "g\n", "not on origin's pr/x");
+    git(&w.work, &["update-ref", "refs/heads/pr/x", &mine]);
+    let before = w.origin_refs();
+    for apply in [false, true] {
+        let mut a = vec!["--github-repo", "o/r", "--wip", "pr/x"];
+        if apply {
+            a.push("--apply");
+        }
+        let o = w.push(&a);
+        assert!(!o.status.success(), "{}", text(&o));
+        let said = text(&o);
+        assert!(said.contains("not a fast-forward"), "{said}");
+        assert!(said.contains("nothing was sent"), "{said}");
+        assert!(said.contains("git reset --keep origin/pr/x"), "{said}");
+    }
+    // in Empathic too: refused before any line to sign is printed
+    let o = w.push(&["--github-repo", "empathic/r", "--wip", "pr/x", "--apply"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    let said = text(&o);
+    assert!(said.contains("not a fast-forward"), "{said}");
+    assert!(!said.contains("cake stand empathic/r"), "{said}");
+    assert_eq!(w.origin_refs(), before);
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/pr/x"]), old);
+
+    // the refusal's advice works on this diverged branch: pr/x back on origin's, stood again,
+    // and the push goes through (a dry run here)
+    git(&w.work, &["checkout", "-q", "pr/x"]);
+    git(&w.work, &["reset", "-q", "--keep", "origin/pr/x"]);
+    assert_eq!(git(&w.work, &["rev-parse", "pr/x"]), old);
+    git(&w.work, &["checkout", "-q", "other"]);
+    let o = w.cake(&[
+        "stand", "--merge", "--wip", "pr/x", "--onto", "origin/main", "--apply", "--now",
+        "1795953600", "--json",
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    let v = w.pushed(&["--github-repo", "o/r", "--wip", "pr/x"]);
+    assert_eq!(v["state"], "would push", "{v}");
+    assert_eq!(w.origin_refs(), before);
+}
+
+/// In Empathic, the line to sign is printed only for a push signed-serve would make: a
+/// fast-forward that is not cake's merge stand, a clone that does not record origin's default
+/// branch, and an origin that moved each get the reason instead, no line, nothing sent, and
+/// GitHub asked nothing.
+#[test]
+fn an_empathic_line_to_sign_is_printed_only_for_a_push_signed_serve_would_make() {
+    let w = stood();
+    let (old, new) = stood_pr(&w);
+    let before = w.origin_refs();
+    let empathic = ["--github-repo", "empathic/r", "--wip", "pr/x", "--apply"];
+    let refused = |says: &str| {
+        let o = w.push(&empathic);
+        assert!(!o.status.success(), "{says}: {}", text(&o));
+        let said = text(&o);
+        assert!(said.contains(says), "{says}: {said}");
+        assert!(said.contains("nothing was sent"), "{said}");
+        assert!(!said.contains("cake stand empathic/r"), "no line to sign: {said}");
+    };
+    // a plain commit on origin's pr/x: a fast-forward, and not the stand
+    let plain = git(
+        &w.work,
+        &["commit-tree", &format!("{old}^{{tree}}"), "-p", &old, "-m", "plain"],
+    );
+    git(&w.work, &["update-ref", "refs/heads/pr/x", &plain]);
+    refused("1 parent(s)");
+    // the stand, in a clone with no record of origin's default branch
+    git(&w.work, &["update-ref", "refs/heads/pr/x", &new]);
+    git(&w.work, &["remote", "set-head", "origin", "-d"]);
+    refused("git remote set-head origin --auto");
+    // recorded: the line
+    git(&w.work, &["remote", "set-head", "origin", "main"]);
+    let o = w.push(&empathic);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains(&format!("cake stand empathic/r pr/x {old} {new}")),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(w.origin_refs(), before);
+    // origin's pr/x moves after this clone fetched it
+    git(&w.seed, &["checkout", "-q", "pr/x"]);
+    let theirs = commit(&w.seed, "h.txt", "h\n", "theirs");
+    git(&w.seed, &["push", "-q", "origin", "pr/x"]);
+    refused("moved");
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/pr/x"]), theirs);
+    assert_eq!(w.calls(), "", "GitHub was asked nothing");
+}
+
+/// A branch that is not a wip is pushed only as the merge stand cake made of it on the trunk: a
+/// fast-forward of origin's that is a plain commit, or a merge of a commit that is not on
+/// origin's main, is refused, dry run or not, with nothing sent.
+#[test]
+fn a_fast_forward_that_is_not_a_cake_stand_merge_is_refused() {
+    let w = stood();
+    let (old, _) = stood_pr(&w);
+    // a plain commit on origin's pr/x: a fast-forward, and no merge
+    git(&w.work, &["checkout", "-q", "-b", "plain", &old]);
+    let plain = commit(&w.work, "g.txt", "g\n", "a plain commit on pr/x");
+    // a merge of origin's pr/x and a commit that is not on origin's main
+    git(&w.work, &["checkout", "-q", "-b", "side", "origin/main"]);
+    let side = commit(&w.work, "s.txt", "s\n", "not on the trunk");
+    git(&w.work, &["checkout", "-q", "--detach", &old]);
+    git(&w.work, &["merge", "-q", "--no-ff", "-m", "merge side", &side]);
+    let off_trunk = git(&w.work, &["rev-parse", "HEAD"]);
+    let before = w.origin_refs();
+    for (to, says) in [
+        (plain.as_str(), "1 parent(s)"),
+        (off_trunk.as_str(), "is not in origin's main"),
+    ] {
+        git(&w.work, &["update-ref", "refs/heads/pr/x", to]);
+        for apply in [false, true] {
+            let mut a = vec!["--github-repo", "o/r", "--wip", "pr/x"];
+            if apply {
+                a.push("--apply");
+            }
+            let o = w.push(&a);
+            assert!(!o.status.success(), "{to}: {}", text(&o));
+            let said = text(&o);
+            assert!(said.contains(says), "{says}: {said}");
+            assert!(said.contains("nothing was sent"), "{said}");
+        }
     }
     assert_eq!(w.origin_refs(), before);
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/pr/x"]), old);
 }
 
 #[test]

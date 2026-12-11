@@ -917,12 +917,41 @@ pub fn cake_told(slices: &[SliceState], look: &Look) -> String {
     format!("The drawing: {who}{with}, {does}.")
 }
 
-/// A slice's mascot in words, for a screen reader.
-pub fn slice_told(state: SliceState) -> &'static str {
-    match state {
-        SliceState::Served => "The drawing: a happy slice on a plate, holding a fork.",
-        SliceState::Planned => "The drawing: a slice with a dashed outline, peeking out and waiting.",
+/// Where a slice stands as a pull request: what a card's sticker and badge say. The sticker's
+/// icing colour is the state (`.st-<class>` in `ui.css`), and the badge beside it says the same in
+/// words, so no state is told by colour alone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PrState {
+    /// in the plan, no pull request yet
+    Planned,
+    Draft,
+    Open,
+    Merged,
+    /// checks on the head commit are failing
+    Failing,
+}
+
+impl PrState {
+    /// The state as one lowercase word: the badge, and the first words of a card's name.
+    pub fn word(self) -> &'static str {
+        match self {
+            PrState::Planned => "planned",
+            PrState::Draft => "draft",
+            PrState::Open => "open",
+            PrState::Merged => "merged",
+            PrState::Failing => "failing",
+        }
     }
+}
+
+/// A small slice sticker for a pull request card: a wedge of cake whose icing is the state's
+/// colour (the stylesheet's `.st-<word>`); a planned one is drawn dashed, as the big planned slice
+/// is. Decoration: the badge beside it says the state.
+pub fn pr_sticker(state: PrState) -> String {
+    format!(
+        "<svg class=\"sticker st-{}\" viewBox=\"0 0 40 32\" aria-hidden=\"true\" focusable=\"false\"><path class=\"cut\" d=\"M4 22 L36 11 V26 Q36 29 33 29 H7 Q4 29 4 26 Z\"/><path class=\"ice\" d=\"M4 22 L36 11 V17 Q32 21 28 17 Q25 23 21 19 Q16 25 12 20 Q8 23 4 20 Z\"/><circle class=\"spr\" cx=\"14\" cy=\"19\" r=\"1.4\"/><circle class=\"spr\" cx=\"24\" cy=\"15\" r=\"1.4\"/><circle class=\"spr\" cx=\"31\" cy=\"13.5\" r=\"1.4\"/></svg>",
+        state.word()
+    )
 }
 
 /// One open eye: cream with an ink edge, a pupil and a shine. Circles only.
@@ -1768,7 +1797,6 @@ mod tests {
                 drawn.push(face);
             }
         }
-        assert_ne!(slice_told(SliceState::Served), slice_told(SliceState::Planned));
     }
 
     #[test]

@@ -19,13 +19,43 @@ fn q(s: &str) -> String {
 /// base (`base = "main"`): its own PR on the trunk. `cake plan` then chains a slice onto another
 /// only where `cake deps` finds that it needs it ([`chain_by_deps`]).
 pub fn draft(units: &[Unit]) -> String {
-    draft_on(units, "main")
+    drafted(units, "main", None, false)
 }
 
-fn draft_on(units: &[Unit], trunk: &str) -> String {
+/// [`draft`] (with `[meta] base` when `base` is not `main`) for the repository `repo`
+/// (`owner/name`), written as `[meta] repo`. On an Empathic one no slice names a path of the Nix
+/// class ([`crate::cut::EMPATHIC_NIX`]), so the fridge holds it ([`Cut::never`]): a root file of
+/// it is left out of `pr/root`, a directory of nothing else gets no slice, and a directory that
+/// has some of it keeps its `dir/**`, whose glob reaches the Nix only as a glob does, which leaves
+/// it to the fridge.
+pub fn draft_in(units: &[Unit], base: &str, repo: Option<&str>) -> String {
+    drafted(units, base, repo, base != "main")
+}
+
+/// Every drafter's one path: `[meta]` (`base` when `name_base`, `repo` when known), then the
+/// slices, the Nix class left out on an Empathic `repo`.
+fn drafted(units: &[Unit], base: &str, repo: Option<&str>, name_base: bool) -> String {
+    let nix_out = repo.is_some_and(crate::cut::is_empathic);
+    let mut meta = String::new();
+    if name_base {
+        meta += &format!("base = {}\n", q(base));
+    }
+    if let Some(r) = repo {
+        meta += &format!("repo = {}\n", q(r));
+    }
+    let body = draft_on(units, base, nix_out);
+    if meta.is_empty() {
+        body
+    } else {
+        format!("[meta]\n{meta}\n{body}")
+    }
+}
+
+fn draft_on(units: &[Unit], trunk: &str, nix_out: bool) -> String {
+    let nix = |p: &str| nix_out && crate::cut::is_empathic_nix(p);
     let mut dirs: Vec<String> = Vec::new();
     let mut root: Vec<String> = Vec::new();
-    for u in units {
+    for u in units.iter().filter(|u| !nix(&u.path)) {
         match u.path.split_once('/') {
             Some((d, _)) => {
                 if !dirs.iter().any(|x| x == d) {
@@ -77,6 +107,35 @@ pub struct HunkRef {
     /// among owners; empty when the owner holds all of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<String>,
+    /// Added and removed lines the owner holds of the hunk: the whole hunk's when it holds all of
+    /// it, else the lines its selectors name. A whole-file unit (binary, rename, mode) counts 0.
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// The `+` and `-` lines of a hunk's text (its `@@` header and context lines are neither).
+fn changed_lines(body: &str) -> (u64, u64) {
+    body.lines().fold((0, 0), |(a, r), l| match l.as_bytes().first() {
+        Some(b'+') => (a + 1, r),
+        Some(b'-') => (a, r + 1),
+        _ => (a, r),
+    })
+}
+
+/// The lines named by selectors (`path:-N`, `path:+N-M`): (added, removed).
+fn selected_lines(lines: &[String]) -> (u64, u64) {
+    lines.iter().fold((0, 0), |(a, r), l| {
+        let Some((_, range)) = l.rsplit_once(':') else {
+            return (a, r);
+        };
+        let (sign, nums) = range.split_at(range.len().min(1));
+        let (from, to) = nums.split_once('-').unwrap_or((nums, nums));
+        let n = match (from.parse::<u64>(), to.parse::<u64>()) {
+            (Ok(f), Ok(t)) if t >= f => t - f + 1,
+            _ => 0,
+        };
+        if sign == "+" { (a + n, r) } else { (a, r + n) }
+    })
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -103,10 +162,20 @@ pub fn owners_of(units: &[Unit], owned: &crate::tree::Owned, cut: &Cut) -> Vec<O
                 .get(&o)
                 .map(|ix| {
                     ix.iter()
-                        .map(|&i| HunkRef {
-                            path: units[i].path.clone(),
-                            id: units[i].id.clone(),
-                            lines: owned.lines_held(&units[i], i, &o),
+                        .map(|&i| {
+                            let lines = owned.lines_held(&units[i], i, &o);
+                            let (added, removed) = if lines.is_empty() {
+                                changed_lines(&units[i].body)
+                            } else {
+                                selected_lines(&lines)
+                            };
+                            HunkRef {
+                                path: units[i].path.clone(),
+                                id: units[i].id.clone(),
+                                lines,
+                                added,
+                                removed,
+                            }
                         })
                         .collect()
                 })
@@ -169,9 +238,11 @@ fn edit_take(tbl: &mut toml::Table, selector: &str, add: bool) {
     }
 }
 
-/// [`draft`] with `[meta] base = "<stand>"` on top: a cake whose stand is not `main`.
-pub fn draft_with_base(units: &[Unit], base: &str) -> String {
-    format!("[meta]\nbase = {}\n\n{}", q(base), draft_on(units, base))
+/// [`draft_in`] with `[meta] base = "<stand>"` on top even when it is `main`: a cake drafted on a
+/// pop's stand (`cake new --from-pop`). On an Empathic `repo` the Nix stays in the fridge, as
+/// [`draft_in`] leaves it.
+pub fn draft_with_base(units: &[Unit], base: &str, repo: Option<&str>) -> String {
+    drafted(units, base, repo, true)
 }
 
 /// `plan` (as drafted by [`draft_with_base`]) with `[meta] trunk = "<trunk>"` under its base: the
@@ -330,4 +401,22 @@ pub fn untoss(plan: &str, taken: &Tossed) -> Result<String> {
         slices.insert(at, toml::Value::Table(table));
     }
     Ok(toml::to_string(&t)?)
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::{changed_lines, selected_lines};
+
+    #[test]
+    fn a_hunk_counts_its_plus_and_minus_lines_and_not_its_context() {
+        let body = "@@ -1,3 +1,4 @@\n a\n-b\n+B\n+C\n d\n";
+        assert_eq!(changed_lines(body), (2, 1));
+        assert_eq!(changed_lines(""), (0, 0));
+    }
+
+    #[test]
+    fn line_selectors_count_each_line_of_a_range() {
+        let ls = ["a.txt:-3".to_string(), "a.txt:-7-9".to_string(), "a.txt:+4-5".to_string()];
+        assert_eq!(selected_lines(&ls), (2, 4));
+    }
 }

@@ -804,6 +804,7 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
         expect_source: Some(&stood),
         expect_lease: Some(&origin_tip),
         audit: o.audit,
+        push_policy: None,
     });
     match p {
         Ok(p) => {

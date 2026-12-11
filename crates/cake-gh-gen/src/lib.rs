@@ -61,18 +61,6 @@ pub const OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "post",
-        "/repos/{owner}/{repo}/issues/{issue_number}/labels",
-        "",
-        "issues-add-labels-body",
-    ),
-    (
-        "post",
-        "/repos/{owner}/{repo}/statuses/{sha}",
-        "",
-        "repos-create-commit-status-body",
-    ),
-    (
-        "post",
         "/repos/{owner}/{repo}/stacks",
         // not `pull-request-stack`: that is the description's name for a PR's `stack` field
         // (base, size, position), a different shape

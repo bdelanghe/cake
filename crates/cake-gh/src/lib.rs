@@ -19,6 +19,7 @@ pub mod client;
 pub mod fakehub;
 pub mod land;
 pub mod phase;
+pub mod proof;
 pub mod read;
 pub mod shop;
 // written by cake-gh-gen (prettyplease); rustfmt would make it differ from what the generator writes
@@ -355,58 +356,30 @@ fn state_requests(
             }
         }
     }
-    // every PR cake serves carries CAKE_LABEL, so a search finds what cake cut. A slice that names
-    // its labels gets them plus CAKE_LABEL (set replaces them all, and is never empty now); a slice
-    // that names none leaves the PR's labels alone and only adds CAKE_LABEL when it is missing.
-    // GitHub makes a label that a set or an add names and the repository lacks.
+    // every PR cake serves carries the `cake` label, so what cake cut can be found and checked (Bobby,
+    // 2026-12-10): a plan that names labels gets them plus `cake`; one that names none keeps GitHub's
+    // and adds `cake`. Set replaces them all, and the list is never empty, so set is always the request.
+    let want = with_cake(w.labels.as_ref().unwrap_or(&p.labels));
     let got = sorted(&p.labels);
-    match &w.labels {
-        Some(want) => {
-            let want = sorted(&[want.as_slice(), &[CAKE_LABEL.to_string()]].concat());
-            if want != got {
-                differ("labels", json!(got), json!(want));
-                reqs.push(req(
-                    "PUT",
-                    format!("/repos/{repo}/issues/{n}/labels"),
-                    json!({ "labels": want }),
-                ));
-            }
-        }
-        None if !got.iter().any(|l| l == CAKE_LABEL) => {
-            let want = sorted(&[got.as_slice(), &[CAKE_LABEL.to_string()]].concat());
-            differ("labels", json!(got), json!(want));
-            reqs.push(req(
-                "POST",
-                format!("/repos/{repo}/issues/{n}/labels"),
-                json!({ "labels": [CAKE_LABEL] }),
-            ));
-        }
-        None => {}
+    if want != got {
+        differ("labels", json!(got), json!(want));
+        reqs.push(req(
+            "PUT",
+            format!("/repos/{repo}/issues/{n}/labels"),
+            json!({ "labels": want }),
+        ));
     }
     reqs
 }
 
-/// The label on every PR cake serves: what a search for cake's PRs filters on.
+/// The label on every PR cake serves.
 pub const CAKE_LABEL: &str = "cake";
 
-/// The context of the commit status cake posts on each served slice's head: the proof that every
-/// commit is the slice's (`Cake-Slice`) and signed.
-pub const SLICE_CONTEXT: &str = "cake/slice";
-
-/// The `cake/slice` commit status on `sha`, the head of `slice`'s branch: `why` is `None` when the
-/// proof holds (`success`), else what breaks it (`failure`). A commit status, not a check run: a
-/// check run needs a GitHub App, a status only the token that pushes.
-pub fn slice_status(repo: &str, slice: &str, sha: &str, why: Option<&str>) -> Request {
-    let (state, description) = match why {
-        None => ("success", "every commit names this slice and is signed".to_string()),
-        Some(w) => ("failure", w.chars().take(140).collect()),
-    };
-    Request {
-        method: "POST".into(),
-        path: format!("/repos/{repo}/statuses/{sha}"),
-        body: json!({ "state": state, "context": SLICE_CONTEXT, "description": description }),
-        slice: Some(slice.to_string()),
-    }
+/// `labels`, sorted, with [`CAKE_LABEL`] among them.
+pub fn with_cake(labels: &[String]) -> Vec<String> {
+    let mut l = labels.to_vec();
+    l.push(CAKE_LABEL.into());
+    sorted(&l)
 }
 
 /// One way GitHub differs from what the cake serves.
@@ -838,8 +811,6 @@ pub struct Fake {
     reviews: std::collections::BTreeMap<u64, Vec<(String, String)>>,
     /// branch -> the status checks its rules require
     required: std::collections::BTreeMap<String, Vec<String>>,
-    /// commit sha -> the commit statuses set on it, oldest first: (context, state, description)
-    statuses: std::collections::BTreeMap<String, Vec<(String, String, String)>>,
 }
 
 /// Percent-decode a path segment or query value.
@@ -881,11 +852,6 @@ fn not_found(message: impl Into<String>) -> (u16, Value) {
 }
 
 impl Fake {
-    /// The commit statuses set on `sha`, oldest first: (context, state, description).
-    pub fn statuses(&self, sha: &str) -> &[(String, String, String)] {
-        self.statuses.get(sha).map(Vec::as_slice).unwrap_or(&[])
-    }
-
     /// The check runs GitHub reports for a head commit: (name, status, conclusion).
     pub fn set_checks(&mut self, sha: &str, runs: &[(&str, &str, Option<&str>)]) {
         self.checks.insert(
@@ -1235,38 +1201,6 @@ impl Fake {
                 };
                 p.labels.clear();
                 Ok((204, Value::Null))
-            }
-            // issues/add-labels: the named labels join the ones already there; the reply is them all
-            ("POST", ["issues", n, "labels"]) => {
-                let n: u64 = n.parse()?;
-                let Some(p) = self.prs.iter_mut().find(|p| p.number == n) else {
-                    return Ok(not_found(format!("no issue {n}")));
-                };
-                let Some(list) = body["labels"].as_array().filter(|l| !l.is_empty()) else {
-                    return Ok(invalid("labels: at least one label name"));
-                };
-                for l in list.iter().filter_map(Value::as_str) {
-                    if !p.labels.iter().any(|h| h == l) {
-                        p.labels.push(l.to_string());
-                    }
-                }
-                let reply: Vec<Value> = p.labels.iter().map(|l| json!({ "name": l })).collect();
-                Ok((200, json!(reply)))
-            }
-            // repos/create-commit-status: 201 with the status; state is one of four words
-            ("POST", ["statuses", sha]) => {
-                let state = body["state"].as_str().unwrap_or("");
-                if !["error", "failure", "pending", "success"].contains(&state) {
-                    return Ok(invalid("state: error, failure, pending or success"));
-                }
-                let context = body["context"].as_str().unwrap_or("default").to_string();
-                let description = body["description"].as_str().unwrap_or("").to_string();
-                self.statuses.entry(sha.to_string()).or_default().push((
-                    context.clone(),
-                    state.to_string(),
-                    description.clone(),
-                ));
-                Ok((201, json!({ "sha": sha, "state": state, "context": context, "description": description })))
             }
             // GitHub's GraphQL answers 200 with `data` or `errors`. Two mutations are modelled (their
             // input is `pullRequestId`, golden graphql/pull-request-draft.graphql); any other

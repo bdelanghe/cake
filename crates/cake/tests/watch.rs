@@ -752,6 +752,20 @@ fn a_wip_the_plan_no_longer_cuts_sends_nothing() {
     assert!(!calls(&w).contains("-X POST"));
 }
 
+/// The pass reads the wip's head from a ref only its own fetch writes (`refs/cake/watch/<wip>`),
+/// and reports that commit: origin's wip, whatever FETCH_HEAD in the shared clone says by then.
+/// (The race itself, another fetch between this one and the read, is not staged here; this pins
+/// where the head comes from.)
+#[test]
+fn the_head_a_pass_reports_is_the_ref_its_own_fetch_wrote() {
+    let w = world();
+    let on_origin = git(&w.origin, &["rev-parse", "refs/heads/wip/x"]);
+    let v = watch(&w, &targets(&w, "o/r", false));
+    assert_eq!(v[0]["state"], "no-plan", "{v}");
+    assert_eq!(v[0]["head"], on_origin.trim(), "{v}");
+    assert_eq!(git(&w.work, &["rev-parse", "refs/cake/watch/wip/x"]).trim(), on_origin.trim());
+}
+
 #[test]
 fn no_plan_and_empathic_are_reported_and_send_nothing() {
     let w = world();

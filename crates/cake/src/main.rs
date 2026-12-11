@@ -14,6 +14,7 @@ mod locate;
 mod mascots;
 mod parts;
 mod pr_slice;
+mod push_policy;
 mod shop_refresh;
 mod signed;
 mod signed_plan;
@@ -21,6 +22,7 @@ mod ui;
 mod release;
 mod runs;
 mod standing;
+mod stood;
 mod watch;
 mod wip_push;
 
@@ -59,12 +61,13 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   hook pre-tool-use [--log FILE] [--reads-log FILE]     log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input. A gh call that reads GitHub (a fixed list of read verbs, and gh api GET) goes the same way to --reads-log FILE (default gh-reads.jsonl beside the write log); gh api graphql is a POST and stays in the write log
   budget [--for background|key-run] [--pool rest|graphql] [--github gh] [--json]   read-only (GET /rate_limit is outside the hourly limits; do not poll it in a tight loop): what is left of GitHub's hourly REST and GraphQL limits and when each resets, one line per pool, result first. The last 1500 of each pool (or half its limit, if less) are kept for runs under the owner's key (a landing, a signed serve): for a background caller (the default) a pool at or under that says `wait:`; for key-run a pool says `wait:` only when it is empty. --pool asks about the one pool a caller uses. Exit 0 go, 1 wait, 2 could not read. Before reading GitHub in a script: cake budget --pool rest || stop
   gh read --github-repo o/r [--pr N]... [--head BRANCH]... [--for background|key-run] [--github gh] [--json]   read-only, for jobs (Praxis): many pull requests in ONE GraphQL query (state, merged, draft, review decision, reviews, the head's check rollup) and each branch's open pull requests; spends only under budget's rule on the GraphQL pool (read first from GET /rate_limit): a read that would cut into the reserve is refused with exit 75, the shared GitHub budget is spent, saying what is left and when it resets, and nothing is sent
+  prove --github-repo o/r --pr N [--pr N]... [--github gh] [--dry-run]   cake/slice: each pull request passes only when every commit names exactly one slice in a Cake-Slice trailer and carries a signature GitHub verified; the verdict goes on its head commit as the commit status `cake/slice` (a status, since only a GitHub App may write check runs), one line per pull request; serve pr --github gh posts it on every PR it makes or changes; --dry-run reads and prints, posts nothing; exit 1 when one fails
   where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]]; declared only, not yet used to act; a [[bakehouse]] gh_user is the shop's reading token and declares nothing; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
-  ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches
+  ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches (a wip that only adds commits touching [fridge] never paths on top of the wip the lock names passes, as `lock iced on <sha>; later commits touch only never paths`)
   plate <slice> / unplate <slice>   a plated slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unplated (cake.pins); pin and unpin are the same verbs
-  signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash, the wip's line and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; a target naming its wip `branch` has the pinned wip force-pushed there first when origin holds another commit (leased on the hashed one, kept on backup/wip-origin-*, never a trunk, only on bobby's own order); then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent
+  signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash, the wip's line and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; a target naming its wip `branch` has the pinned wip force-pushed there first when origin holds another commit (leased on the hashed one, kept on backup/wip-origin-*, never a trunk, only on bobby's own order); then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent. `cake stand <repo> <branch> <old> <new>` (full commit ids), from bobby alone whatever senders lists: one leased fast-forward of a pull request's branch that stand --merge stood, only when the branch is no trunk, origin holds exactly old, new is a merge whose first parent is old and its tree is the merge stand of old on its second parent (signing.md)
   signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: the wip, when the target names its branch, and whether it is pushed; each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; flip draft and ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
   signed-orders --targets T [--repo o/r] [--slice ID] [--queue [--as cake-serve]]   with --queue (either form), also queue each order for Bobby's signature with the `#` lines above it as chitin's effect; none is queued if one cannot be served or its effect does not fit; print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*; each cake it starts gets T as $CAKE_TARGETS
@@ -84,7 +87,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   runs [tail ID | stop ID]   list the run records `land --queue` / `--prs` wrote in $RUNS_DIR (default ~/.local/state/runs), one plain line per run, newest first: id, state, mode, the pull request it is at, landed and skipped of the total, last update, and the last line of its log when it has one; a run whose state is still running but whose pid is gone, or is another process now (its start time is not the recorded one), is marked stale; read-only, no GitHub call; tail ID prints one run's line and the last 40 lines of its log; stop ID sends SIGTERM to a live run's process group, only for the run's owner
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes (that is stand --push, below), never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
   stand [--merge|--rebase] [--repo R] [--wip B] [--onto REF] [--apply]   a branch that is not wip/* (a pull request's) is stood by a merge, not a rebase, so its signed commits stay as they are: one merge commit of the stand into it, the merge GitHub will see (no .gitattributes merge driver); a conflicted file both sides declare merge=union keeps both sides' records (the stand's, then the branch's additions), any other conflict is refused, and so is a local branch behind its remote copy; --apply moves only the local branch (a fast-forward), sends nothing. --merge or --rebase picks either way on any branch
-  stand --push --github-repo o/r [--repo R] [--wip W] [--remote origin] [--github gh] [--apply]   push the stood wip (W, default the checked-out branch; wip/* only): reads origin again (git ls-remote) and refuses, sending nothing, unless it still holds the commit the clone last fetched, that commit is kept on a backup/wip-* branch (stand --apply makes it), and the repository is not Empathic (--github-repo or a push URL naming empathic/; those need Bobby's signed order); then one push with --force-with-lease on that full commit id, never to a trunk (GitHub's default branch, read now), and origin read back. A remote with no such wip is refused (the first push is yours). A dry run unless --apply; deletes nothing
+  stand --push --github-repo o/r [--repo R] [--wip W] [--remote origin] [--github gh] [--apply]   push the stood wip (W, default the checked-out branch; wip/*, or a stood pull request's branch as below): reads origin again (git ls-remote) and refuses, sending nothing, unless it still holds the commit the clone last fetched, that commit is kept on a backup/wip-* branch (stand --apply makes it), and no push policy rule requires a signature for the repository (the compiled policy/push.toml; a rule matches an owner or owner/repo, the most specific wins, and it is checked against --github-repo, the push URL and the name GitHub answers; empathic requires Bobby's; a policy cake cannot read refuses every push); then one push with --force-with-lease on that full commit id, never to a trunk (GitHub's default branch, read now), and origin read back. A remote with no such wip is refused (the first push is yours). A dry run unless --apply; deletes nothing. A branch that is not wip/* (a pull request's, stood by stand --merge) is pushed the same way only as a fast-forward of origin's commit, so no backup is needed; anything else is refused, and where the push policy requires a signature the refusal prints the line the rule's signer signs for it (cake stand <owner/repo> <branch> <old> <new>, carried out by signed-serve)
   stand --all --targets T [--github gh] [--apply] [--json]   stand every wip of the targets file, each on its own: fetch origin in its clone; skip it, saying so, when origin's wip already has its stand (origin/<the plan's trunk>, else origin's default branch); else stand --flatten onto it (same proof, tree check and backups); a refusal, predicted conflict (no side ref written), failed tree check or uncommitted change leaves that wip exactly as it was; after a stand, cake sync --apply (with a cake.lock) and cake ice on its plan files, and a failed re-ice puts the plan files and the wip back; then stand --push's steps, leased on the commit just fetched; an Empathic repository is stood and re-iced in the clone and never pushed (the push waits for the owner's signed order). One line per wip; exit 1 when any wip was left untouched, its re-ice failed or its push was refused. A dry run unless --apply
   pr-slice --wip COMMIT --pr-base REF --head REF [--plan PATH] [--base REF]   is a pull request exactly one planned slice, with its intent recorded? the plan (PATH, default cake/live/pr.toml) and the records are read from the pinned wip commit, never from the pull request: an extra or missing hunk, a need of a later slice, no intent record or a wrong one fails; reads only
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
@@ -99,7 +102,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   release-gate --github-repo o/r --sha COMMIT --check NAME... [--on main] [--github gh]   is this exact commit proven for a release? it is on the branch, and the latest GitHub Actions run of every named check on it succeeded: pending, skipped, cancelled or absent is refused; reads only
   list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
-  plan    draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written
+  plan [--github-repo o/r]   draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written. [meta] repo is --github-repo, else origin's on github.com; on an Empathic one Nix stays in the fridge
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (its token, read at run time, never by cake); push the slice branches first
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
@@ -111,7 +114,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   show --foryou | --fridge   the stale slices (oldest first, with land / fridge / toss), or the fridge and how long it has been there
   toss <slice|fridge> [--apply]   throw a slice away on purpose: a dry run says what goes; --apply takes it out of the plan and logs it (cake.oplog)
   undo    put back the last toss
-  new --from-pop <dir> [--wip REV] [--out plan.toml]   a pop's work becomes its own cake: a plan drafted on the pop's stand; refused if it edited a stick file
+  new --from-pop <dir> [--wip REV] [--out plan.toml] [--github-repo o/r]   a pop's work becomes its own cake: a plan drafted on the pop's stand; refused if it edited a stick file. [meta] repo as `plan` writes it; on an Empathic one Nix stays in the fridge
   (clock: --now <unix seconds> for reproducible output)
 every verb but unpin, signed-serve and serve ui takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
 
@@ -153,6 +156,31 @@ fn valued(args: &[String], flag: &str) -> Result<()> {
     Ok(())
 }
 
+/// Prove each pull request (cake-gh proof.rs) and, unless `dry`, post its `cake/slice` status.
+/// One line per pull request; returns how many failed the proof.
+fn prove_prs(url: &str, repo: &str, prs: &[u64], dry: bool) -> Result<usize> {
+    let mut failed = 0;
+    for &n in prs {
+        let (p, status) =
+            cake_gh::proof::prove(&mut |r| cake_gh::client::send(url, r), repo, n)?;
+        let state = status.body["state"].as_str().unwrap_or("");
+        let why = status.body["description"].as_str().unwrap_or("");
+        if state != "success" {
+            failed += 1;
+        }
+        if !dry {
+            let (code, reply) = cake_gh::client::send(url, &status)?;
+            if code >= 300 {
+                bail!("{repo}#{n}: posting cake/slice answered {code}: {reply}");
+            }
+        }
+        let head = &p.head[..p.head.len().min(12)];
+        let posted = if dry { "not posted (dry run)" } else { "posted" };
+        println!("{repo}#{n} {head}: cake/slice {state}: {why} ({posted})");
+    }
+    Ok(failed)
+}
+
 /// Append one line to a file (the op log is append-only).
 fn append_line(path: &str, line: &str) -> Result<()> {
     use std::io::Write;
@@ -169,6 +197,26 @@ fn append_line(path: &str, line: &str) -> Result<()> {
 fn remote_branch(repo: &std::path::Path, r: &str) -> Option<String> {
     tree::tree_of(repo, &format!("refs/remotes/{r}"))?;
     r.split_once('/').map(|(_, b)| b.to_string())
+}
+
+/// The repository `cake plan` drafts for, written as `[meta] repo`: `--github-repo` when given,
+/// else the repository origin's URL names on github.com. `None` when neither names one: the plan
+/// then has no repository, and no repository's rule (Empathic's Nix in the fridge) applies.
+fn plan_repo(args: &[String], repo: &std::path::Path) -> Option<String> {
+    let given = arg(args, "--github-repo", "");
+    if !given.is_empty() {
+        return Some(given);
+    }
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    wip_push::github_name(String::from_utf8_lossy(&o.stdout).trim())
 }
 
 /// The slices whose step tree in the lock is the one before it (the base's, for the first): they
@@ -623,6 +671,18 @@ fn main() -> Result<()> {
             let base = base_of(&cut);
             let check = args.iter().any(|a| a == "--check");
             let lock_path = arg(&args, "--lock", "cake.lock");
+            // --check on a wip that only adds commits touching `[fridge] never` paths (the lock
+            // committed on top of the wip it names) checks the wip the lock recorded: a lock
+            // cannot name the commit that holds it
+            let recorded = if check {
+                std::fs::read_to_string(&lock_path)
+                    .ok()
+                    .and_then(|t| lock::Lock::parse(&t).ok())
+                    .and_then(|d| lock::iced_below(&repo, &cut, &d, &wip))
+            } else {
+                None
+            };
+            let wip = recorded.clone().unwrap_or(wip);
             // named selectors: re-iced, a resolution whose inputs did not change reuses the lock's
             // record; the --check gate re-resolves every one and compares
             let prev = if check { None } else { prev_lock() };
@@ -747,6 +807,9 @@ fn main() -> Result<()> {
                 if !now.selectors.is_empty() {
                     v["selectors"] = json!(now.selectors);
                 }
+                if let Some(r) = &recorded {
+                    v["lock_iced_on"] = json!(r);
+                }
                 if let Some(p) = &pressure {
                     v["pressure"] = json!(p.rows);
                 }
@@ -759,11 +822,17 @@ fn main() -> Result<()> {
                 if let Some(p) = &pressure {
                     print!("{}", p.table());
                 }
-                println!(
-                    "iced: {} steps (slices + fridge); tree identical to {wip}; {lock_path} {}",
-                    now.steps.len(),
-                    if check { "matches" } else { "written" }
-                );
+                match &recorded {
+                    Some(r) => println!(
+                        "iced: {} steps (slices + fridge); lock iced on {r}; later commits touch only never paths; {lock_path} matches",
+                        now.steps.len()
+                    ),
+                    None => println!(
+                        "iced: {} steps (slices + fridge); tree identical to {wip}; {lock_path} {}",
+                        now.steps.len(),
+                        if check { "matches" } else { "written" }
+                    ),
+                }
             }
         }
         Some("crumbs") => {
@@ -1181,6 +1250,29 @@ fn main() -> Result<()> {
                 }
             }
             if !go {
+                std::process::exit(1);
+            }
+        }
+        Some("prove") => {
+            // cake/slice (cake-gh proof.rs): every commit of each pull request names one slice and is
+            // verified-signed; the status goes on its head. --dry-run reads and prints, posts nothing.
+            valued(&args, "--github-repo")?;
+            let gh_repo = arg(&args, "--github-repo", "");
+            if gh_repo.is_empty() {
+                bail!("prove needs --github-repo owner/name and one --pr N or more");
+            }
+            let prs: Vec<u64> = args
+                .windows(2)
+                .filter(|w| w[0] == "--pr")
+                .map(|w| w[1].parse().map_err(|_| anyhow::anyhow!("--pr {}: not a number", w[1])))
+                .collect::<Result<_>>()?;
+            if prs.is_empty() {
+                bail!("prove needs one --pr N or more");
+            }
+            let url = arg(&args, "--github", "gh");
+            let dry = args.iter().any(|a| a == "--dry-run");
+            let failed = prove_prs(&url, &gh_repo, &prs, dry)?;
+            if failed > 0 {
                 std::process::exit(1);
             }
         }
@@ -2412,12 +2504,15 @@ fn main() -> Result<()> {
                     // a stand has no plan, so no plan trunk beyond GitHub's and the remote's
                     plan_trunk: None,
                     apply,
-                    // never: an Empathic wip is pushed here only with the owner's signed order
+                    // never: where the push policy requires a signature, the push waits for
+                    // the signer's order
                     unattended_wip_push: None,
                     // by hand: the local wip and origin's wip as this clone last fetched it
                     expect_source: None,
                     expect_lease: None,
                     audit: None,
+                    // the compiled policy/push.toml
+                    push_policy: None,
                 })?;
                 if as_json {
                     show(serde_json::to_value(&done)?);
@@ -2894,6 +2989,11 @@ fn main() -> Result<()> {
             if gh_repo.is_empty() {
                 bail!("usage: cake serve pr --github-repo owner/name --dry-run");
             }
+            // an Empathic target is served only a plan that says it is Empathic, so its Nix stays in
+            // the fridge; refused before anything is read from GitHub, printed or sent
+            if let Some(why) = cut.refuses_target(&gh_repo) {
+                bail!("{why}");
+            }
             // only an iced cake is served
             let iced = match lock::ice(&repo, &base_of(&cut), &wip, &text, &cut) {
                 Ok(l) => l,
@@ -3009,9 +3109,7 @@ fn main() -> Result<()> {
             };
             // the plan's identity: sha256 of the exact requests (as the dry run prints them in
             // --json). --expect-plan <sha> refuses, before anything is read or sent, unless the
-            // requests about to be served are byte-for-byte the ones that were approved. The
-            // cake/slice statuses below are not in it: they judge the baked commit, which an
-            // approved order bakes after its hash was taken.
+            // requests about to be served are byte-for-byte the ones that were approved.
             let plan_sha256 = cake_core::pins::sha256(&serde_json::to_string(&requests)?);
             valued(&args, "--expect-plan")?;
             let expect = arg(&args, "--expect-plan", "");
@@ -3019,24 +3117,6 @@ fn main() -> Result<()> {
                 bail!(
                     "the plan changed since it was approved: expected {expect}, it is now {plan_sha256}; nothing was sent"
                 );
-            }
-            // cake/slice: a commit status on each served slice's baked branch head. It passes only
-            // when every commit since the PR's base names this slice (`Cake-Slice`) and is signed.
-            let mut requests = requests;
-            let mut status_at: Vec<(String, String)> = vec![];
-            for w in ws.list.iter().filter(|w| only.is_empty() || only.contains(&w.slice)) {
-                let Some(sha) = pr_slice::sha_of(&repo, &format!("refs/heads/{}", w.head)) else {
-                    continue;
-                };
-                let base = if cut.is_trunk(&w.base) {
-                    base_of(&cut)
-                } else {
-                    format!("refs/heads/{}", w.base)
-                };
-                let why = pr_slice::proof(&repo, &base, &sha, &w.slice)
-                    .unwrap_or_else(|e| Some(format!("could not read the commits: {e}")));
-                requests.push(cake_gh::slice_status(&gh_repo, &w.slice, &sha, why.as_deref()));
-                status_at.push((w.head.clone(), sha));
             }
             let served_heads: Vec<String> = heads_of(&cut)
                 .into_iter()
@@ -3126,12 +3206,6 @@ fn main() -> Result<()> {
                     let there = v["commit"]["sha"].as_str().unwrap_or("");
                     let there_tree = v["commit"]["commit"]["tree"]["sha"].as_str().unwrap_or("");
                     let local = tree::tree_of(&repo, &format!("refs/heads/{h}"));
-                    // cake/slice judged the local commit: where GitHub holds another, say nothing
-                    if let Some((_, sha)) = status_at.iter().find(|(b, s)| *b == h && s.as_str() != there) {
-                        eprintln!("{h}: GitHub has {there}, not the judged {sha}: no cake/slice status");
-                        let path = format!("/repos/{gh_repo}/statuses/{sha}");
-                        requests.retain(|r| r.path != path);
-                    }
                     if st != 200 {
                         wrong.push(format!("{h}: not on GitHub ({st})"));
                     } else if let Some(l) = local.filter(|l| l != there_tree) {
@@ -3149,6 +3223,16 @@ fn main() -> Result<()> {
             }
             if !dry {
                 let made = cake_gh::client::run_plan(&url, &requests)?;
+                // every PR this serve made or changed gets its cake/slice proof on its head (a fakehub
+                // has no statuses); a proof that cannot be posted is said, and the serve stands
+                if url == "gh" {
+                    let mut ns: Vec<u64> = made.iter().map(|(_, n)| *n).collect();
+                    ns.sort_unstable();
+                    ns.dedup();
+                    if let Err(e) = prove_prs(&url, &gh_repo, &ns, false) {
+                        eprintln!("cake/slice was not posted: {e:#}");
+                    }
+                }
                 if as_json {
                     show(json!({"iced": true, "served": made
                         .iter()
@@ -3166,7 +3250,7 @@ fn main() -> Result<()> {
             }
             if as_json {
                 show(
-                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies, "ready": ready, "stacks_apart": stacks_apart}),
+                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies, "held": unrendered, "ready": ready, "stacks_apart": stacks_apart}),
                 );
             } else {
                 // --bodies: each slice's derived title and body first
@@ -3204,6 +3288,7 @@ fn main() -> Result<()> {
         Some("plan") => {
             let base = arg(&args, "--base", "main");
             let us = tree::units(&repo, &base, &wip)?;
+            let gh_repo = plan_repo(&args, &repo);
             if let Some(i) = args.iter().position(|a| a == "--from-pr-records") {
                 let dir = args
                     .get(i + 1)
@@ -3223,8 +3308,15 @@ fn main() -> Result<()> {
                         .map(|s| s.to_string())
                         .collect();
                 }
-                let (text, rep) =
-                    cake_core::records::plan(&recs, &hold, &us, &base, linear, &never);
+                let (text, rep) = cake_core::records::plan(
+                    &recs,
+                    &hold,
+                    &us,
+                    &base,
+                    linear,
+                    &never,
+                    gh_repo.as_deref(),
+                );
                 if as_json {
                     show(json!({ "plan": text, "report": rep }));
                 } else {
@@ -3258,10 +3350,10 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             // every slice on the base, then chained where `cake deps` finds one needs another
+            let t = cake_core::plan::draft_in(&us, &base, gh_repo.as_deref());
             let mut text = if base == "main" {
-                cake_core::plan::draft(&us)
+                t
             } else {
-                let t = cake_core::plan::draft_with_base(&us, &base);
                 // a remote-tracking base (`origin/main`) is a ref git has, not a branch GitHub
                 // has: PRs on the base go into the branch, so say which
                 match remote_branch(&repo, &base) {
@@ -3555,7 +3647,9 @@ fn main() -> Result<()> {
                     touched.join(", ")
                 );
             }
-            let text = cake_core::plan::draft_with_base(&us, &stand);
+            // the pop's repository, as `cake plan` names it: on an Empathic one Nix stays in the fridge
+            let text =
+                cake_core::plan::draft_with_base(&us, &stand, plan_repo(&args, &pop).as_deref());
             let slices = text.matches("[[slice]]").count();
             let out = arg(&args, "--out", "");
             if !out.is_empty() {

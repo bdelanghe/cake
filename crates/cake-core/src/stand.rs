@@ -16,7 +16,7 @@
 //!   the wip's tree, so they are unaffected by the new commit ids; the plan is re-iced afterwards.
 //! - Nothing is pushed and nothing is deleted: the old tip is kept on `backup/wip-<UTC>`. The
 //!   push is a separate step, `cake stand --push` (the cake crate's `wip_push.rs`): leased on the
-//!   remote commit this kept on a backup, never to a trunk, never for an Empathic repository.
+//!   remote commit this kept on a backup, never to a trunk, never where its push policy (`policy/push.toml`) requires a signature.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -2360,7 +2360,7 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
                 r.remote
             ));
             not_done.push(format!(
-                "cake stand --push --wip {wip} --remote {} --github-repo <owner/name> --apply   (the same push by cake: leased on {rt}, refused if the remote moved or is Empathic)",
+                "cake stand --push --wip {wip} --remote {} --github-repo <owner/name> --apply   (the same push by cake: leased on {rt}, refused if the remote moved or its push policy requires a signature)",
                 r.remote
             ));
         }

@@ -51,6 +51,34 @@ pub struct Meta {
     pub branch: Option<String>,
     /// The most words a slice's `outcome` may have (default 6); `ice` fails a longer one.
     pub title_words: Option<usize>,
+    /// The GitHub repository the slices are cut for (`owner/name`). `cake plan` writes it from
+    /// `--github-repo`, else from origin's URL on github.com. Absent = unknown: no repository's
+    /// rule applies. On an Empathic one ([`is_empathic`]) the Nix class is never served
+    /// ([`Cut::never`]).
+    pub repo: Option<String>,
+}
+
+/// What no slice of an Empathic plan may serve, whatever its own `[fridge] never` says: any `*.nix`
+/// file, any `flake.lock`, and everything under a top-level `nix/`. Selectors, matched as a
+/// plan's own `never` is.
+pub const EMPATHIC_NIX: &[&str] = &["**.nix", "flake.lock", "**/flake.lock", "nix/**"];
+
+/// Why a slice of an Empathic plan may not serve the [`EMPATHIC_NIX`] class.
+pub const EMPATHIC_NIX_WHY: &str = "Nix stays in the fridge on Empathic repositories";
+
+/// Whether `repo` (`owner/name`, as `[meta] repo` names it) is an Empathic repository: the owner
+/// `empathic`, without regard to case, as GitHub compares owners. A URL naming an `empathic` owner
+/// counts too, as `cake stand --all` reads origin's.
+pub fn is_empathic(repo: &str) -> bool {
+    let r = repo.trim().to_ascii_lowercase();
+    r.starts_with("empathic/") || r.contains("/empathic/") || r.contains(":empathic/")
+}
+
+/// Whether `path` is in the [`EMPATHIC_NIX`] class.
+pub fn is_empathic_nix(path: &str) -> bool {
+    EMPATHIC_NIX
+        .iter()
+        .any(|s| *s == path || crate::resolve::glob(s, path))
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -177,6 +205,46 @@ impl Cut {
         }
     }
 
+    /// Whether the plan is for an Empathic repository: its `[meta] repo` says so ([`is_empathic`]).
+    pub fn empathic(&self) -> bool {
+        self.meta.repo.as_deref().is_some_and(is_empathic)
+    }
+
+    /// Why this plan may not be served to `target` (`owner/name`, the `--github-repo` of `serve
+    /// pr`), or `None` when it may. An Empathic target needs a plan that says it is Empathic
+    /// (`[meta] repo`): the rule that keeps Nix in the fridge is read from the plan alone, so a plan
+    /// without `repo`, or naming another repository, would serve Nix there. Refused rather than
+    /// filled in from the target, so what is served is always the plan on disk, as `ice --check`
+    /// and an approval's hash read it.
+    pub fn refuses_target(&self, target: &str) -> Option<String> {
+        if !is_empathic(target) || self.empathic() {
+            return None;
+        }
+        let has = match self.meta.repo.as_deref() {
+            None => "no [meta] repo".to_string(),
+            Some(r) => format!("[meta] repo = {r:?}"),
+        };
+        Some(format!(
+            "{target} is an Empathic repository and the plan has {has}, so Nix would not stay in the fridge: add [meta] repo = {target:?} to the plan and ice it again; nothing was sent"
+        ))
+    }
+
+    /// What no slice may serve, each selector with why when it is not the plan's own: `[fridge]
+    /// never`, then, on an Empathic plan, [`EMPATHIC_NIX`]. The one list resolve reads (so `ice`,
+    /// `ice --check`, `show`, `bake`, `serve` and `fix`'s re-ice) and ice by commit reads, so they
+    /// agree on what is the fridge's. The drafters (`cake plan`, `cake new --from-pop`, `plan
+    /// --from-pr-records`) have no plan yet: they leave the same [`EMPATHIC_NIX`] class out of
+    /// their slices.
+    pub fn never(&self) -> Vec<(&str, Option<&'static str>)> {
+        let nix: &[&str] = if self.empathic() { EMPATHIC_NIX } else { &[] };
+        self.fridge
+            .never
+            .iter()
+            .map(|n| (n.as_str(), None))
+            .chain(nix.iter().map(|n| (*n, Some(EMPATHIC_NIX_WHY))))
+            .collect()
+    }
+
     /// Whether owner `user`'s tree holds owner `has`'s hunks: `has` is `user` or a slice `user`
     /// stands on. The fridge holds everything; nothing but the fridge holds the fridge.
     pub fn sees(&self, user: &str, has: &str) -> bool {
@@ -187,5 +255,59 @@ impl Cut {
             return false;
         };
         self.chain_of(i).iter().any(|&j| self.slices[j].id == has)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_empathic_nix_class_is_nix_files_flake_locks_and_the_top_level_nix_folder() {
+        for p in ["flake.nix", "a/b/default.nix", "flake.lock", "nix/x.toml"] {
+            assert!(is_empathic_nix(p), "{p} is Nix");
+        }
+        for p in ["nixpkgs.md", "src/nix.rs", "docs/flake-notes.md"] {
+            assert!(!is_empathic_nix(p), "{p} is not Nix");
+        }
+    }
+
+    #[test]
+    fn only_an_empathic_plan_adds_the_nix_class_to_never() {
+        let plan = |repo: &str| {
+            Cut::parse(&format!(
+                "[meta]\n{repo}\n[fridge]\ntake = []\nnever = [\".qual\"]\n"
+            ))
+            .unwrap()
+        };
+        let sels = |c: &Cut| -> Vec<String> {
+            c.never().iter().map(|(n, _)| n.to_string()).collect()
+        };
+        let e = plan("repo = \"Empathic/clax\"");
+        assert!(e.empathic());
+        assert_eq!(sels(&e)[0], ".qual");
+        assert!(sels(&e).iter().any(|n| n == "**.nix"), "{:?}", sels(&e));
+        assert!(e.never().iter().skip(1).all(|(_, w)| *w == Some(EMPATHIC_NIX_WHY)));
+        for other in ["repo = \"bdelanghe/cake\"", ""] {
+            let c = plan(other);
+            assert!(!c.empathic());
+            assert_eq!(sels(&c), [".qual"]);
+        }
+    }
+
+    #[test]
+    fn an_empathic_target_refuses_a_plan_that_does_not_say_it_is_empathic() {
+        let plan =
+            |meta: &str| Cut::parse(&format!("[meta]\n{meta}\n[fridge]\ntake = []\n")).unwrap();
+        for meta in ["", "repo = \"bdelanghe/clax\""] {
+            let why = plan(meta).refuses_target("empathic/clax").expect(meta);
+            assert!(why.contains("[meta] repo = \"empathic/clax\""), "{why}");
+            assert!(why.contains("nothing was sent"), "{why}");
+            assert!(plan(meta).refuses_target("Empathic/clax").is_some(), "{meta}");
+        }
+        // an Empathic plan may go to any repository; any plan may go to one that is not Empathic
+        assert_eq!(plan("repo = \"empathic/clax\"").refuses_target("empathic/clax"), None);
+        assert_eq!(plan("").refuses_target("bdelanghe/clax"), None);
+        assert_eq!(plan("repo = \"bdelanghe/x\"").refuses_target("bdelanghe/clax"), None);
     }
 }

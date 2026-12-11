@@ -249,6 +249,20 @@ pub fn commit_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Re
     push_args(what, p, trunks)
 }
 
+/// The push of a pull request's branch that `cake stand --merge` stood (no `wip/*`: a wip has
+/// [`wip_push_args`]): [`commit_push_args`], one exact commit over the exact commit origin was
+/// seen to hold, never to a trunk. Whether it is a fast-forward (the lease an ancestor of what is
+/// pushed) is the caller's to check before it asks: this sees names, not history.
+pub fn stood_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
+    if short(p.branch).starts_with("wip/") {
+        bail!(
+            "{what}: `{}` is a wip branch, and a wip is pushed only by the wip push; nothing was sent",
+            p.branch
+        );
+    }
+    commit_push_args(what, p, trunks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +552,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{e}").contains("is a trunk"), "{e}");
+    }
+
+    #[test]
+    fn a_stood_branch_is_pushed_only_leased_on_full_ids_never_a_wip_or_a_trunk() {
+        let ok = |branch, lease, source| {
+            stood_push_args("stand --push", &Push { remote: "origin", branch, lease, source }, &["main"])
+        };
+        let a = ok("feature/x", OLD, NEW).unwrap();
+        assert!(a.contains(&format!("--force-with-lease=refs/heads/feature/x:{OLD}")), "{a:?}");
+        assert!(a.contains(&format!("{NEW}:refs/heads/feature/x")), "{a:?}");
+        for (branch, lease, source, says) in [
+            ("wip/bob", OLD, NEW, "is a wip branch"),
+            ("feature/x", "", NEW, "only with a lease"),
+            ("feature/x", &OLD[..39], NEW, "only with a lease"),
+            ("feature/x", OLD, "feature/x", "not a full commit id"),
+            ("main", OLD, NEW, "is a trunk"),
+        ] {
+            let e = ok(branch, lease, source).unwrap_err();
+            assert!(format!("{e}").contains(says), "{branch} {lease} {source}: {e}");
+        }
     }
 
     #[test]

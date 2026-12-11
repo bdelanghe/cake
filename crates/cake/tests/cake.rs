@@ -12,6 +12,27 @@ use cake_core::tree::{tree_check, units};
 const NO_STATE: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state");
 
 /// The cake binary, with [`NO_STATE`] as its state folder.
+/// the requests serve pr makes, but for the `cake` label every PR it serves carries (each checked here)
+fn but_labels(v: &serde_json::Value) -> Vec<serde_json::Value> {
+    let (labels, rest): (Vec<_>, Vec<_>) = v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition(|r| r["path"].as_str().unwrap().ends_with("/labels"));
+    for l in &labels {
+        assert_eq!(l["method"], "PUT", "{l}");
+        assert!(
+            l["body"]["labels"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("cake")),
+            "{l}"
+        );
+    }
+    rest
+}
+
 fn cake_bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
     c.env("XDG_STATE_HOME", NO_STATE);
@@ -430,6 +451,106 @@ fn ice_check_is_read_only_and_fails_without_a_matching_lock() {
     assert!(run(&["--check"]).status.success(), "lock matches");
 }
 
+/// A wip keeps its lock in its tree under `[fridge] never = ['cake/live/**']`: `cake ice` on the
+/// wip, then the lock committed on top. The plan sits untracked beside the tree.
+const LIVE_PLAN: &str = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt','shared.txt']\n[fridge]\ntake=['new.txt']\nwhy='held'\nnever=['cake/live/**']\n";
+
+fn iced_with_lock_on_top() -> tempfile::TempDir {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("plan.toml"), LIVE_PLAN).unwrap();
+    std::fs::create_dir_all(p.join("cake/live")).unwrap();
+    let o = ice_live(p, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    git(p, &["add", "cake/live/cake.lock"]);
+    git(p, &["commit", "-qm", "lock"]);
+    d
+}
+
+fn ice_live(p: &Path, extra: &[&str]) -> std::process::Output {
+    cake_bin()
+        .current_dir(p)
+        .args([
+            "ice",
+            "--repo",
+            ".",
+            "--plan",
+            "plan.toml",
+            "--lock",
+            "cake/live/cake.lock",
+            "--base",
+            "main",
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn ice_check_passes_a_wip_that_is_the_locks_wip_plus_a_lock_commit() {
+    let d = iced_with_lock_on_top();
+    let p = d.path();
+    let recorded = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(p)
+            .args(["rev-parse", "HEAD~1"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let recorded = recorded.trim();
+    let before = std::fs::read_to_string(p.join("cake/live/cake.lock")).unwrap();
+    let o = ice_live(p, &["--check", "--wip", "HEAD"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        out.contains(&format!(
+            "lock iced on {recorded}; later commits touch only never paths"
+        )),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("cake/live/cake.lock")).unwrap(),
+        before,
+        "--check writes nothing"
+    );
+    assert!(
+        ice_live(p, &["--check", "--wip", "HEAD~1"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn ice_check_fails_when_a_later_commit_touches_a_served_path() {
+    let d = iced_with_lock_on_top();
+    let p = d.path();
+    std::fs::write(p.join("a.txt"), "changed\n").unwrap();
+    git(p, &["commit", "-qam", "touches a served path"]);
+    let o = ice_live(p, &["--check", "--wip", "HEAD"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("stale or missing"));
+}
+
+#[test]
+fn ice_check_fails_when_the_lock_was_iced_on_a_non_ancestor() {
+    let d = iced_with_lock_on_top();
+    let p = d.path();
+    // the same lock file, committed on a line of history that does not contain the recorded wip
+    git(p, &["checkout", "-q", "-b", "other", "main"]);
+    git(p, &["checkout", "-q", "wip", "--", "cake/live/cake.lock"]);
+    git(p, &["commit", "-qm", "lock on another line"]);
+    let o = ice_live(p, &["--check", "--wip", "HEAD"]);
+    assert!(!o.status.success());
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("lock iced on"));
+}
+
 fn cake_json(d: &Path, verb: &[&str]) -> (bool, serde_json::Value) {
     let o = cake_bin()
         .current_dir(d)
@@ -540,6 +661,104 @@ fn crumbs_propose_prints_draft_slices_and_leaves_the_plan_alone() {
     std::fs::write(p.join("plan.toml"), text).unwrap();
     let (ok, v) = cake_json(p, &["ice"]);
     assert!(ok, "{v}");
+}
+
+/// `cake plan` in a clone of an Empathic repository (origin on github.com/empathic) names the
+/// repository in `[meta] repo` and leaves its Nix to the fridge; the draft is iced as written.
+#[test]
+fn plan_in_an_empathic_clone_keeps_nix_in_the_fridge() {
+    let d = repo();
+    let p = d.path();
+    git(p, &["remote", "add", "origin", "git@github.com:empathic/clax.git"]);
+    std::fs::write(p.join("flake.nix"), "{ }\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "nix"]);
+    let (ok, v) = cake_json(p, &["plan"]);
+    assert!(ok, "{v}");
+    let text = v["plan"].as_str().unwrap();
+    assert!(text.contains("repo = \"empathic/clax\""), "{text}");
+    assert!(!text.contains("flake.nix"), "{text}");
+    std::fs::write(p.join("plan.toml"), text).unwrap();
+    let (ok, v) = cake_json(p, &["ice"]);
+    assert!(ok, "{v}");
+}
+
+/// The Nix rule is read from the plan, so `serve pr` to an Empathic repository refuses a plan that
+/// does not say it is Empathic (no `[meta] repo`, or another one) before GitHub is read or sent
+/// anything, even when that plan ices and carries `flake.nix`. An Empathic plan is served, with
+/// the Nix left to the fridge.
+#[test]
+fn serve_pr_to_an_empathic_repository_refuses_a_plan_that_is_not_empathic() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(p.join("flake.nix"), "{ }\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "nix"]);
+    // a stand-in gh that logs every call: none may be made
+    let log = p.join("gh.log");
+    let gh = p.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncat > /dev/null\nprintf 'HTTP/2.0 404 Not Found\\n\\n{{\"message\":\"Not Found\"}}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let plan = |meta: &str| {
+        let text =
+            format!("{meta}[[slice]]\nid='pr/1'\ntitle='all'\ntake=['**']\n[fridge]\ntake=[]\n");
+        std::fs::write(p.join("plan.toml"), &text).unwrap();
+        text
+    };
+    let serve = |how: &[&str]| {
+        cake_bin()
+            .current_dir(p)
+            .env("CAKE_GH", &gh)
+            .args(["serve", "pr", "--repo", ".", "--wip", "wip", "--plan", "plan.toml"])
+            .args(["--github-repo", "empathic/clax", "--json"])
+            .args(how)
+            .output()
+            .unwrap()
+    };
+    for meta in ["", "[meta]\nrepo='bdelanghe/clax'\n"] {
+        plan(meta);
+        // the plan ices as it is: only the target makes it Empathic
+        let (ok, v) = cake_json(p, &["ice"]);
+        assert!(ok, "{meta:?}: {v}");
+        let hows: [&[&str]; 2] = [&["--github", "gh"], &["--dry-run"]];
+        for how in hows {
+            let o = serve(how);
+            assert!(!o.status.success(), "{meta:?} {how:?}");
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(
+                err.contains("Empathic") && err.contains("[meta] repo = \"empathic/clax\""),
+                "{meta:?} {how:?}: {err}"
+            );
+            assert!(
+                o.stdout.is_empty(),
+                "nothing printed: {}",
+                String::from_utf8_lossy(&o.stdout)
+            );
+        }
+    }
+    assert!(
+        !log.exists(),
+        "GitHub was called: {}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+    // the same plan, Empathic: the dry run is served, and flake.nix is the fridge's
+    let text = plan("[meta]\nrepo='empathic/clax'\n");
+    let o = serve(&["--dry-run"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["requests"][0]["path"], "/repos/empathic/clax/pulls", "{v}");
+    let us = units(p, "main", "wip").unwrap();
+    let owners = cake_core::plan::show(&us, &cut(&text)).unwrap();
+    let fridge = owners.iter().find(|o| o.owner == "fridge").expect("a fridge");
+    assert!(fridge.hunks.iter().any(|h| h.path == "flake.nix"), "{owners:?}");
 }
 
 #[test]
@@ -785,8 +1004,8 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
         "pinned = ready for review"
     );
     assert_eq!(
-        v["requests"][2]["body"]["draft"], true,
-        "pr/2 is still planning (after pr/1's cake label)"
+        but_labels(&v)[1]["body"]["draft"], true,
+        "pr/2 is still planning"
     );
     assert!(cake(&["ice", "--check"]).status.success());
     // a pinned slice's PR body may not move: the plan's subject changes, ice --check fails
@@ -917,19 +1136,23 @@ fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
     };
     let all = run(&[]);
     assert_eq!(
+        but_labels(&all).len(),
+        4,
+        "2 PRs, pr/1's reviewer, the stack"
+    );
+    assert_eq!(
         all["requests"].as_array().unwrap().len(),
         6,
-        "2 PRs, pr/1's reviewer, each PR's cake label, the stack"
+        "and each PR's cake label"
     );
     let one = run(&["--only", "pr/1"]);
-    let reqs = one["requests"].as_array().unwrap();
+    let reqs = &but_labels(&one);
     let paths: Vec<&str> = reqs.iter().map(|r| r["path"].as_str().unwrap()).collect();
     assert_eq!(
         paths,
         [
             "/repos/o/r/pulls",
-            "/repos/o/r/pulls/{pr:pr/1}/requested_reviewers",
-            "/repos/o/r/issues/{pr:pr/1}/labels"
+            "/repos/o/r/pulls/{pr:pr/1}/requested_reviewers"
         ]
     );
     assert_eq!(
@@ -968,8 +1191,8 @@ fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_t
             .starts_with("> **1/2 · A5 is kept · ready**\n\n`fix(a): a5 survives`\n\n")
     );
     assert_eq!(
-        v["requests"][2]["body"]["title"], "two",
-        "no outcome: the subject stays the title (after pr/1's cake label)"
+        but_labels(&v)[1]["body"]["title"], "two",
+        "no outcome: the subject stays the title"
     );
 }
 
@@ -998,9 +1221,14 @@ fn serve_pr_dry_run_prints_the_requests_and_sends_nothing() {
     let o = run(&["--github-repo", "o/r", "--dry-run"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    let reqs = v["requests"].as_array().unwrap();
-    assert_eq!(reqs.len(), 5, "2 PRs, each PR's cake label, 1 stack");
-    assert_eq!(reqs[4]["path"], "/repos/o/r/stacks");
+    let reqs = but_labels(&v);
+    assert_eq!(reqs.len(), 3, "2 PRs + 1 stack");
+    assert_eq!(
+        v["requests"].as_array().unwrap().len(),
+        5,
+        "and each PR's cake label"
+    );
+    assert_eq!(reqs[2]["path"], "/repos/o/r/stacks");
     assert_eq!(v["iced"], true, "serve pr checks the cake is iced first");
     // without --dry-run the real path is not built: it must refuse, not guess
     let o = run(&["--github-repo", "o/r"]);
@@ -1083,33 +1311,27 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    let paths: Vec<&str> = v["requests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["path"].as_str().unwrap())
-        .collect();
+    let reqs = but_labels(&v);
+    let paths: Vec<&str> = reqs.iter().map(|r| r["path"].as_str().unwrap()).collect();
     // the open PR's body is not what the repo derives: patched; pr/2 is created; the stack made
     assert_eq!(
         paths,
         [
             "/repos/o/r/pulls/1",
-            "/repos/o/r/issues/1/labels",
             "/repos/o/r/pulls",
-            "/repos/o/r/issues/{pr:pr/2}/labels",
             "/repos/o/r/stacks"
         ],
         "{v}"
     );
     assert!(
-        v["requests"][0]["body"]["body"]
+        reqs[0]["body"]["body"]
             .as_str()
             .unwrap()
             .contains("1 of 2 · into `main` · under `cake/pr/2`")
     );
-    assert_eq!(v["requests"][2]["body"]["base"], "cake/pr/1");
+    assert_eq!(reqs[1]["body"]["base"], "cake/pr/1");
     assert_eq!(
-        v["requests"][4]["body"]["pull_requests"],
+        reqs[2]["body"]["pull_requests"],
         serde_json::json!([1, {"$pr": "pr/2"}]),
         "the open PR keeps its number"
     );
@@ -1119,6 +1341,7 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         .iter()
         .map(|d| d["field"].as_str().unwrap())
         .collect();
+    // the open PR was cut before every PR carried the cake label: it gets it
     assert_eq!(fields, ["body", "labels", "pr", "stack"]);
     let states: Vec<&str> = v["branches"]
         .as_array()
@@ -1362,6 +1585,8 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
     assert!(err.contains("held back") && err.contains("pr/1"), "{err}");
     assert!(!err.contains("refused when sent"), "{err}");
     let out: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    // the dry run names the slice with no intent record, so a page can say it would not be sent
+    assert_eq!(out["held"], serde_json::json!(["pr/1"]));
     let two = out["bodies"]
         .as_array()
         .unwrap()
@@ -1862,6 +2087,51 @@ fn new_from_pop_drafts_a_plan_for_the_pops_work_on_its_own_stand() {
             plan_path.to_str().unwrap(),
             "--json",
         ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// A pop of an Empathic repository (origin on github.com/empathic) drafts as `cake plan` does
+/// there: `[meta] repo` names it, no slice names its Nix, and the plan ices with the Nix in the
+/// fridge.
+#[test]
+fn new_from_pop_of_an_empathic_repository_keeps_nix_in_the_fridge() {
+    let pop = pop_repo();
+    let p = pop.path();
+    git(p, &["remote", "add", "origin", "https://github.com/empathic/clax.git"]);
+    std::fs::create_dir_all(p.join("src/pkg")).unwrap();
+    std::fs::write(p.join("flake.nix"), "{ }\n").unwrap();
+    std::fs::write(p.join("src/pkg/default.nix"), "{ }\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "pop nix"]);
+    let out = tempfile::tempdir().unwrap();
+    let plan_path = out.path().join("plan.toml");
+    let o = cake_bin()
+        .args(["new", "--from-pop", p.to_str().unwrap(), "--wip", "work"])
+        .args(["--out", plan_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let plan = std::fs::read_to_string(&plan_path).unwrap();
+    assert!(plan.contains("repo = \"empathic/clax\""), "{plan}");
+    assert!(plan.contains("base = \"main\""), "{plan}");
+    assert!(!plan.contains(".nix"), "{plan}");
+    assert!(plan.contains("src/**"), "{plan}");
+    let c = cut(&plan);
+    let us = units(p, "main", "work").unwrap();
+    let owners = cake_core::plan::show(&us, &c).unwrap();
+    let mut fridge: Vec<&str> = owners
+        .iter()
+        .filter(|o| o.owner == "fridge")
+        .flat_map(|o| o.hunks.iter().map(|h| h.path.as_str()))
+        .collect();
+    fridge.sort();
+    assert_eq!(fridge, ["flake.nix", "src/pkg/default.nix"], "{plan}");
+    let o = cake_bin()
+        .current_dir(out.path())
+        .args(["ice", "--repo", p.to_str().unwrap(), "--wip", "work"])
+        .args(["--plan", plan_path.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
