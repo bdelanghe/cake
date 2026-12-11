@@ -69,6 +69,10 @@ pub struct Target {
     pub source: String,
     #[serde(skip)]
     pub unread: Option<String>,
+    /// the pins (`cake.pins` beside the plan in the wip): `signed_plan::pin` puts its copy here, or
+    /// names a file that does not exist when the wip has none. Never the serving clone's own file.
+    #[serde(skip)]
+    pub pins: PathBuf,
     /// the wip commit the plan was iced on (pinned: a later wip push changes nothing here)
     pub wip: String,
     /// the wip's branch on origin (`wip/*`). Named, a plan order also pushes the pinned wip there,
@@ -95,6 +99,9 @@ impl Target {
         a.extend(["--github".into(), "gh".into()]);
         a.extend(["--plan".into(), self.plan.to_string_lossy().to_string()]);
         a.extend(["--wip".into(), self.wip.clone()]);
+        if !self.pins.as_os_str().is_empty() {
+            a.extend(["--pins".into(), self.pins.to_string_lossy().to_string()]);
+        }
         if let Some(m) = &self.intents {
             a.extend(["--intents".into(), m.to_string_lossy().to_string()]);
         }

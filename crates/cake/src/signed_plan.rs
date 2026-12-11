@@ -41,11 +41,20 @@ pub fn pin(targets: &mut Targets) -> Result<Plans> {
     for (i, t) in targets.targets.iter_mut().enumerate() {
         t.source = t.plan.display().to_string();
         let copy = plans.0.join(format!("{i}.toml"));
+        let pins = plans.0.join(format!("{i}.pins"));
         match committed(t) {
-            Ok(text) => std::fs::write(&copy, text)?,
+            Ok(text) => {
+                std::fs::write(&copy, text)?;
+                // the pins beside the plan, from the same commit: absent there, the copy is never
+                // written and its path reads as no pins, whatever `cake.pins` the clone holds
+                if let Some(p) = committed_pins(t)? {
+                    std::fs::write(&pins, p)?;
+                }
+            }
             Err(e) => t.unread = Some(format!("{e:#}")),
         }
         t.plan = copy;
+        t.pins = pins;
     }
     Ok(plans)
 }
@@ -82,6 +91,32 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
         );
     }
     Ok(o.stdout)
+}
+
+/// `cake.pins` beside the plan in the pinned wip (called after `committed` checked the paths and
+/// the wip): none when the commit has no such file.
+fn committed_pins(t: &Target) -> Result<Option<Vec<u8>>> {
+    let path = t.plan.parent().unwrap_or(Path::new("")).join("cake.pins");
+    let spec = format!("{}:{}", t.wip, path.display());
+    let has = Command::new("git")
+        .arg("-C")
+        .arg(&t.clone)
+        .args(["cat-file", "-e", &spec])
+        .output()?;
+    if !has.status.success() {
+        return Ok(None);
+    }
+    let o = Command::new("git").arg("-C").arg(&t.clone).args(["show", &spec]).output()?;
+    if !o.status.success() {
+        bail!(
+            "the pins {} cannot be read from the pinned wip {} in {}: {}",
+            path.display(),
+            t.wip,
+            t.clone.display(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    Ok(Some(o.stdout))
 }
 
 /// A wip on a box without push credentials, as the targets file declares it:
