@@ -14,24 +14,24 @@
       "nodes": 25
     },
     "cake-planned": {
-      "words": 93,
-      "nodes": 20
+      "words": 95,
+      "nodes": 22
     },
     "slice-planned": {
       "words": 94,
-      "nodes": 18
+      "nodes": 20
     },
     "cake-served-pr-card": {
       "words": 114,
-      "nodes": 21
+      "nodes": 23
     },
     "slice-served": {
       "words": 131,
-      "nodes": 20
+      "nodes": 22
     },
     "slice-with-claim": {
       "words": 94,
-      "nodes": 18
+      "nodes": 20
     }
   }
 }
