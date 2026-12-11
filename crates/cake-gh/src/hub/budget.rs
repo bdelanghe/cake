@@ -407,6 +407,7 @@ fn hub_line(
         rate,
         ms: 0,
         refused: refused.map(str::to_string),
+        cache: None,
     }
 }
 

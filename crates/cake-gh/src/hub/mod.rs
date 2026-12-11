@@ -1,8 +1,9 @@
 //! `cake hub proxy`: one network proxy between every GitHub caller and api.github.com.
 //!
 //! It names the caller, keeps the last of each of GitHub's hourly pools for key runs, refuses a
-//! caller that is looping, logs what each call spent, and passes the call on. It caches nothing
-//! yet; the cache is a later layer.
+//! caller that is looping, answers repeat reads from a cache (a GET revalidated with its ETag, a
+//! background GraphQL query for a few seconds), logs what each call spent, and passes the call
+//! on.
 //!
 //! gh reaches it through its `http_unix_socket` setting: over the socket gh speaks plain
 //! HTTP/1.1 (no TLS) with `Host: api.github.com`, its own `Authorization`, and
@@ -18,11 +19,12 @@
 //! out other users only: any process of this user's uid, sandboxed or not, can read the key file
 //! and open the socket, and so acts on GitHub as the owner.
 //!
-//! The handling is a Tower stack, `caller → Who → Budget → Spend → Forward → upstream`, over
+//! The handling is a Tower stack, `caller → Who → Budget → Cache → Spend → Forward → upstream`, over
 //! `http::Request` and `http::Response` with an [`http_body_util`] boxed body, and no cake type
 //! in the layer signatures, so the same layers can mount in another Tower proxy.
 
 mod budget;
+mod cache;
 mod forward;
 pub mod lease;
 mod spend;
@@ -57,6 +59,10 @@ use tower_service::Service;
 pub use budget::{
     Budget, BudgetLayer, LOOP_LIMIT, LOOP_WINDOW, Limits, RATE_LIMIT_PATH, loop_key, pool_of, rate_limit_pools,
     reserve_message, resource_of,
+};
+pub use cache::{
+    CACHE_HEADER, Cache, CacheLayer, CacheOptions, CacheStore, GRAPHQL_TTL, REVALIDATED, Revalidating, TTL_HIT,
+    is_query,
 };
 pub use forward::{Forward, UPLOADS, is_local, strip_hop_by_hop};
 pub use lease::default_leases;
@@ -125,13 +131,14 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The hub's stack: Who, then Budget, then Spend, then Forward.
-pub type Stack = Who<Budget<Spend<Forward>>>;
+/// The hub's stack: Who, then Budget, then Cache, then Spend, then Forward.
+pub type Stack = Who<Budget<Cache<Spend<Forward>>>>;
 
 /// Build the stack over `forward`, logging calls and refusals into `book`, keeping the reserve
-/// with `limits`, and finding key-run leases in `leases`.
-pub fn stack(forward: Forward, book: Arc<Book>, limits: Arc<Limits>, leases: Option<PathBuf>) -> Stack {
-    WhoLayer::new(leases).layer(BudgetLayer::new(limits, book.clone()).layer(SpendLayer::new(book).layer(forward)))
+/// with `limits`, finding key-run leases in `leases`, and keeping answers with `cache`.
+pub fn stack(forward: Forward, book: Arc<Book>, limits: Arc<Limits>, leases: Option<PathBuf>, cache: CacheLayer) -> Stack {
+    let spend = SpendLayer::new(book.clone()).layer(forward);
+    WhoLayer::new(leases).layer(BudgetLayer::new(limits, book).layer(cache.layer(spend)))
 }
 
 /// The default socket: `$XDG_STATE_HOME/cake-hub/github.sock`, else
@@ -328,6 +335,8 @@ pub struct Options {
     /// a program and its first arguments, run with a pool's name, remaining and reset when the
     /// pool first reaches its reserve in a window
     pub on_reserve: Option<Vec<String>>,
+    /// what the cache keeps, if anything ([`CacheOptions::off`] for `--no-cache`)
+    pub cache: CacheOptions,
 }
 
 /// A hub with its listeners bound, not yet serving.
@@ -343,6 +352,7 @@ pub struct Hub {
     leases: Option<PathBuf>,
     loop_limit: usize,
     on_reserve: Option<Vec<String>>,
+    cache: CacheOptions,
     stack: Stack,
 }
 
@@ -420,6 +430,8 @@ impl Hub {
             None => None,
         };
         let book = Arc::new(book);
+        // kept per the token Forward sends under, by a keyed hash of it
+        let cache = CacheLayer::new(Arc::new(CacheStore::new(o.cache)), book.clone(), o.token.as_deref());
         Ok(Hub {
             unix,
             tcp,
@@ -430,7 +442,8 @@ impl Hub {
             leases: o.leases.clone(),
             loop_limit: o.loop_limit,
             on_reserve: o.on_reserve,
-            stack: stack(forward, book, limits, o.leases),
+            cache: o.cache,
+            stack: stack(forward, book, limits, o.leases, cache),
         })
     }
 
@@ -477,8 +490,15 @@ impl Hub {
             Some(c) => format!("; at a reserve it runs {}", c.join(" ")),
             None => String::new(),
         };
+        let cache = match (self.cache.on, self.cache.graphql_ttl.as_secs()) {
+            (false, _) => "Nothing is cached.".to_string(),
+            (true, 0) => "A repeat GET is revalidated with its ETag; GraphQL is not cached.".to_string(),
+            (true, s) => format!(
+                "A repeat GET is revalidated with its ETag, and a background caller's GraphQL query is answered from a {s}-second cache."
+            ),
+        };
         format!(
-            "cake hub proxy: serving {}; forwarding to {upstream}; logging to {log}; {SPEND_PATH} has the last hour's totals. Beyond its guards (the key, the Host, no browsers), background callers are refused at each pool's reserve (key runs: {key_runs}), and {loops}{event}. Nothing is cached.",
+            "cake hub proxy: serving {}; forwarding to {upstream}; logging to {log}; {SPEND_PATH} has the last hour's totals. Beyond its guards (the key, the Host, no browsers), background callers are refused at each pool's reserve (key runs: {key_runs}), and {loops}{event}. {cache}",
             on.join(" and ")
         )
     }
@@ -567,6 +587,7 @@ impl Service<Request<Incoming>> for Conn {
                 rate: Rate::default(),
                 ms: 0,
                 refused: None,
+                cache: None,
             };
             if tcp {
                 self.book.refused(entry);
