@@ -38,7 +38,7 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use tokio::time::{Instant, Sleep};
 use tower_service::Service;
 
-use super::who::CALLER_HEADER;
+use super::who::{CALLER_HEADER, KIND_HEADER};
 use super::{Body, BoxError, BoxFuture, GITHUB, UPSTREAM_TIMEOUT, refuse};
 
 /// GitHub's uploads host (`gh release upload` sends there), where uploads.github.com goes when
@@ -328,6 +328,7 @@ impl Service<Request<Body>> for Forward {
         parts.headers.remove(HOST);
         parts.headers.remove(AUTHORIZATION);
         parts.headers.remove(CALLER_HEADER);
+        parts.headers.remove(KIND_HEADER);
         if let Some(t) = &self.token {
             parts.headers.insert(AUTHORIZATION, t.clone());
         }
