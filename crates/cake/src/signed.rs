@@ -55,7 +55,7 @@ use serde_json::Value;
 #[path = "signed_ready.rs"]
 pub mod ready;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Target {
     /// `owner/name` on GitHub
     pub repo: String,
@@ -73,12 +73,17 @@ pub struct Target {
     /// names a file that does not exist when the wip has none. Never the serving clone's own file.
     #[serde(skip)]
     pub pins: PathBuf,
-    /// the wip commit the plan was iced on (pinned: a later wip push changes nothing here)
+    /// the wip commit the plan was iced on (pinned: a later wip push changes nothing here), or a
+    /// wip branch (`wip/*`), read at origin's head when orders are listed (`signed_plan::Wip`)
     pub wip: String,
     /// the wip's branch on origin (`wip/*`). Named, a plan order also pushes the pinned wip there,
     /// first, leased on the commit origin held when it was listed (docs/signing.md); absent, no
     /// order pushes the wip.
     pub branch: Option<String>,
+    /// the branch `wip` named, when it named one; `wip` is then the commit it was read at, which
+    /// every order for this target names (`... wip <commit> plan <sha256>`)
+    #[serde(skip)]
+    pub wip_branch: Option<String>,
     /// each slice's intent from the cycles (`serve pr --intents`); absent = the wip's records alone.
     /// An order's hash covers the text rendered from it, so a changed map refuses the order.
     pub intents: Option<PathBuf>,
@@ -107,6 +112,22 @@ impl Target {
         }
         a
     }
+
+    /// What an order for this target names before `plan`: ` wip <commit>` when its wip is a
+    /// branch (the commit it was read at, so the signature names what is baked), else nothing.
+    fn order_wip(&self) -> String {
+        self.wip_branch
+            .as_ref()
+            .map_or(String::new(), |_| format!(" wip {}", self.wip))
+    }
+
+    /// The wip as a listing shows it: the commit, and the branch it was read from when there is one.
+    fn wip_shown(&self) -> String {
+        match &self.wip_branch {
+            Some(b) => format!("{} (origin's head of {b}, read just now)", self.wip),
+            None => self.wip.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,17 +152,20 @@ mod each;
 /// One approval: what bobby signed. Either one slice, or every slice of one plan.
 #[derive(Debug, PartialEq)]
 pub enum Order {
-    /// `cake serve <repo> <slice> plan <sha256>`: one slice; the hash is that slice's dry run's.
+    /// `cake serve <repo> <slice> [wip <commit>] plan <sha256>`: one slice; the hash is that
+    /// slice's dry run's. `wip`: the commit a target whose wip is a branch was listed at.
     Slice {
         repo: String,
         slice: String,
+        wip: Option<String>,
         plan_sha256: String,
     },
-    /// `cake serve <repo> all <N> slices plan <sha256>`: all N slices of the plan; the hash is
-    /// the plan order's (`plan_order_hash`).
+    /// `cake serve <repo> all <N> slices [wip <commit>] plan <sha256>`: all N slices of the plan;
+    /// the hash is the plan order's (`plan_order_hash`).
     Plan {
         repo: String,
         slices: usize,
+        wip: Option<String>,
         plan_sha256: String,
     },
     /// `cake stand <repo> <branch> <old> <new>`: one leased fast-forward of a pull request's branch
@@ -164,6 +188,14 @@ impl Order {
             }
         }
     }
+
+    /// The wip commit the order names, if it names one.
+    pub fn wip(&self) -> Option<&str> {
+        match self {
+            Order::Slice { wip, .. } | Order::Plan { wip, .. } => wip.as_deref(),
+            Order::Stand { .. } => None,
+        }
+    }
 }
 
 /// The one sender whose order pushes a stood branch (`Order::Stand`). The `senders` list widens
@@ -173,7 +205,7 @@ impl Order {
 pub const STAND_SIGNER: &str = "bobby";
 
 /// What to send back for a text that is not an order.
-const NOT_AN_ORDER: &str = "not an order: send exactly `cake serve <owner/repo> <slice> plan <sha256>`, `cake serve <owner/repo> all <N> slices plan <sha256>` or `cake stand <owner/repo> <branch> <old commit> <new commit>`; nothing was sent";
+const NOT_AN_ORDER: &str = "not an order: send exactly `cake serve <owner/repo> <slice> [wip <commit>] plan <sha256>`, `cake serve <owner/repo> all <N> slices [wip <commit>] plan <sha256>` or `cake stand <owner/repo> <branch> <old commit> <new commit>`; nothing was sent";
 
 /// 40 lowercase hex digits: a full sha1 commit id, as a stand order names it.
 fn is_commit40(s: &str) -> bool {
@@ -223,39 +255,44 @@ fn count(s: &str) -> Option<usize> {
 }
 
 /// The order in `text`, or `None` when it is not exactly `cake serve <repo> <slice> plan <sha256>`
-/// or `cake serve <repo> all <N> slices plan <sha256>`. The forms are told apart by their word
-/// count (six and eight), so a slice named `all` is still a slice order in the six-word form.
+/// or `cake serve <repo> all <N> slices plan <sha256>`, either with `wip <commit>` before `plan`.
+/// The forms are told apart by their words in fixed places (`plan` second to last, `wip` and
+/// `slices` before it), so a slice named `all` is still a slice order. A stand order,
+/// `cake stand <repo> <branch> <old> <new>`, has no `plan` and is matched first.
 pub fn parse(text: &str) -> Option<Order> {
     let w: Vec<&str> = text.split_whitespace().collect();
-    match w.as_slice() {
-        ["cake", "serve", repo, slice, "plan", sha] if is_repo(repo) && is_sha256(sha) => {
-            Some(Order::Slice {
-                repo: repo.to_string(),
-                slice: slice.to_string(),
-                plan_sha256: sha.to_string(),
-            })
-        }
-        ["cake", "serve", repo, "all", n, "slices", "plan", sha]
-            if is_repo(repo) && is_sha256(sha) =>
-        {
-            count(n).map(|slices| Order::Plan {
-                repo: repo.to_string(),
-                slices,
-                plan_sha256: sha.to_string(),
-            })
-        }
-        ["cake", "stand", repo, branch, old, new]
-            if is_repo(repo)
-                && is_stand_branch(branch)
-                && is_commit40(old)
-                && is_commit40(new)
-                && old != new =>
-        {
-            Some(Order::Stand {
+    if let ["cake", "stand", repo, branch, old, new] = w.as_slice() {
+        return (is_repo(repo)
+            && is_stand_branch(branch)
+            && is_commit40(old)
+            && is_commit40(new)
+            && old != new)
+            .then(|| Order::Stand {
                 repo: repo.to_string(),
                 branch: branch.to_string(),
                 old: old.to_string(),
                 new: new.to_string(),
+            });
+    }
+    let (head, wip) = match w.as_slice() {
+        [head @ .., "wip", c, "plan", _] if is_commit40(c) => (head, Some(c.to_string())),
+        [head @ .., "plan", _] => (head, None),
+        _ => return None,
+    };
+    let sha = w.last().filter(|s| is_sha256(s))?.to_string();
+    match head {
+        ["cake", "serve", repo, slice] if is_repo(repo) => Some(Order::Slice {
+            repo: repo.to_string(),
+            slice: slice.to_string(),
+            wip,
+            plan_sha256: sha,
+        }),
+        ["cake", "serve", repo, "all", n, "slices"] if is_repo(repo) => {
+            count(n).map(|slices| Order::Plan {
+                repo: repo.to_string(),
+                slices,
+                wip,
+                plan_sha256: sha,
             })
         }
         _ => None,
@@ -1082,7 +1119,7 @@ pub fn plan_orders(
             "{}: one signature serves all {n} slices of {} from wip {}, in this order (origin was read just now, by git ls-remote in {}):",
             t.repo,
             t.source,
-            t.wip,
+            t.wip_shown(),
             t.clone.display()
         )));
         lines.extend(wip_shown(&t.repo, &scope.wip));
@@ -1111,8 +1148,10 @@ pub fn plan_orders(
             t.repo, scope.requests_sha256
         )));
         lines.push(format!(
-            "cake serve {} all {n} slices plan {}",
-            t.repo, scope.order_sha256
+            "cake serve {} all {n} slices{} plan {}",
+            t.repo,
+            t.order_wip(),
+            scope.order_sha256
         ));
     }
     Ok((lines, all))
@@ -1151,7 +1190,7 @@ pub fn orders(
                 Ok(b) => {
                     lines.extend(shown(&t.repo, &b));
                     let h = slice_order_hash(&b);
-                    lines.push(format!("cake serve {} {} plan {h}", t.repo, s.id));
+                    lines.push(format!("cake serve {} {}{} plan {h}", t.repo, s.id, t.order_wip()));
                 }
                 Err(e) => {
                     lines.push(comment(&format!("{} {}: {e:#}", t.repo, s.id)));
@@ -1579,12 +1618,14 @@ fn pack(lines: &[String], max: usize) -> Vec<String> {
 }
 
 /// Read the inbox once and act on every new message. `state` holds the ids already answered.
+/// `plans`: where the plan copy of an order's wip commit goes (`signed_plan::at_order`).
 pub fn serve_once(
     cake: &str,
     chitin: &str,
     title: &str,
     targets: &Targets,
     state: &Path,
+    plans: &crate::signed_plan::Plans,
 ) -> Result<()> {
     std::fs::create_dir_all(state)?;
     let done_path = state.join("done");
@@ -1636,20 +1677,6 @@ pub fn serve_once(
                         o.repo()
                     )],
                     Some(t) => match &o {
-                        Order::Slice {
-                            repo,
-                            slice,
-                            plan_sha256,
-                        } => vec![
-                            carry_out_slice(cake, t, repo, slice, plan_sha256)
-                                .unwrap_or_else(|e| format!("{slice}: nothing was sent: {e:#}")),
-                        ],
-                        Order::Plan {
-                            repo,
-                            slices,
-                            plan_sha256,
-                        } => carry_out_plan(cake, t, repo, *slices, plan_sha256, from)
-                            .unwrap_or_else(|e| vec![format!("{repo}: nothing was sent: {e:#}")]),
                         // a defence in depth: refused above for anyone but Bobby
                         Order::Stand { repo, branch, .. } if from != STAND_SIGNER => vec![format!(
                             "{repo} {branch}: nothing was sent: only {STAND_SIGNER}'s own signature orders a stand"
@@ -1664,6 +1691,38 @@ pub fn serve_once(
                                 format!("{repo} {branch}: nothing was sent: {e:#}")
                             }),
                         ],
+                        // the target at the wip the order names (a wip branch's commit is the order's)
+                        _ => match crate::signed_plan::at_order(t, o.wip(), plans) {
+                            Err(e) => vec![format!("{}: nothing was sent: {e:#}", o.repo())],
+                            Ok(at) => {
+                                let t = at.as_ref().unwrap_or(t);
+                                match &o {
+                                    Order::Slice {
+                                        repo,
+                                        slice,
+                                        plan_sha256,
+                                        ..
+                                    } => vec![
+                                        carry_out_slice(cake, t, repo, slice, plan_sha256)
+                                            .unwrap_or_else(|e| {
+                                                format!("{slice}: nothing was sent: {e:#}")
+                                            }),
+                                    ],
+                                    Order::Plan {
+                                        repo,
+                                        slices,
+                                        plan_sha256,
+                                        ..
+                                    } => carry_out_plan(cake, t, repo, *slices, plan_sha256, from)
+                                        .unwrap_or_else(|e| {
+                                            vec![format!("{repo}: nothing was sent: {e:#}")]
+                                        }),
+                                    Order::Stand { .. } => {
+                                        unreachable!("a stand order is carried out above")
+                                    }
+                                }
+                            }
+                        },
                     },
                 },
             }
@@ -1673,7 +1732,7 @@ pub fn serve_once(
         }
         let _ = run(state, chitin, &["ack", &id, "done"]);
         std::fs::write(&done_path, format!("{done}{id}\n"))?;
-        return serve_once(cake, chitin, title, targets, state);
+        return serve_once(cake, chitin, title, targets, state, plans);
     }
     Ok(())
 }
@@ -1694,6 +1753,7 @@ mod tests {
             Some(Order::Slice {
                 repo: "o/r".into(),
                 slice: "pr/1".into(),
+                wip: None,
                 plan_sha256: sha.clone(),
             })
         );
@@ -1702,6 +1762,7 @@ mod tests {
             Some(Order::Plan {
                 repo: "o/r".into(),
                 slices: 13,
+                wip: None,
                 plan_sha256: sha.clone(),
             })
         );
@@ -1773,6 +1834,7 @@ mod tests {
             Some(Order::Slice {
                 repo: "o/r".into(),
                 slice: "all".into(),
+                wip: None,
                 plan_sha256: sha.clone(),
             })
         );
@@ -1794,6 +1856,60 @@ mod tests {
             format!("cake serve o all 2 slices plan {sha}"),
             format!("cake serve o/r all 99999999999999999999999999 slices plan {sha}"),
             format!("cake serve o/r all 2 slices plan {}", &sha[..63]),
+        ] {
+            assert_eq!(parse(&text), None, "{text}");
+        }
+    }
+
+    /// Both forms may name the wip commit they were listed at, before `plan`; a slice named `all`
+    /// or `wip` is still a slice.
+    #[test]
+    fn both_forms_may_name_their_wip_commit() {
+        let (sha, c) = (sha(), "c".repeat(40));
+        assert_eq!(
+            parse(&format!("cake serve o/r pr/1 wip {c} plan {sha}")),
+            Some(Order::Slice {
+                repo: "o/r".into(),
+                slice: "pr/1".into(),
+                wip: Some(c.clone()),
+                plan_sha256: sha.clone(),
+            })
+        );
+        assert_eq!(
+            parse(&format!("cake serve o/r all 2 slices wip {c} plan {sha}")),
+            Some(Order::Plan {
+                repo: "o/r".into(),
+                slices: 2,
+                wip: Some(c.clone()),
+                plan_sha256: sha.clone(),
+            })
+        );
+        assert_eq!(
+            parse(&format!("cake serve o/r all wip {c} plan {sha}")),
+            Some(Order::Slice {
+                repo: "o/r".into(),
+                slice: "all".into(),
+                wip: Some(c.clone()),
+                plan_sha256: sha.clone(),
+            })
+        );
+        assert_eq!(
+            parse(&format!("cake serve o/r wip plan {sha}")),
+            Some(Order::Slice {
+                repo: "o/r".into(),
+                slice: "wip".into(),
+                wip: None,
+                plan_sha256: sha.clone(),
+            })
+        );
+        for text in [
+            // not a full commit id, or not lowercase, or in the wrong place
+            format!("cake serve o/r pr/1 wip {} plan {sha}", &c[..39]),
+            format!("cake serve o/r pr/1 wip {} plan {sha}", c.to_uppercase()),
+            format!("cake serve o/r pr/1 wip wip/bdelanghe plan {sha}"),
+            format!("cake serve o/r wip {c} pr/1 plan {sha}"),
+            format!("cake serve o/r all 2 slices wip {c} {sha}"),
+            format!("cake serve o/r all 2 slices wip {c} wip {c} plan {sha}"),
         ] {
             assert_eq!(parse(&text), None, "{text}");
         }
