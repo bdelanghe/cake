@@ -221,11 +221,11 @@ fn a_targets_file_says_whether_and_from_where_it_is_served() {
 }
 
 /// The GitHub account: the one a targets file declares for the repository (a `[[wip]]` that names
-/// it), names compared without regard to case, shown as declared and not yet used to act; a
-/// `[[bakehouse]] gh_user` (the shop's reading token) declares none; a declaration that cannot be
-/// used is an error, not the shell's account.
+/// it), names compared without regard to case, shown as what cake's GitHub calls act as (its pushes
+/// do not); a `[[bakehouse]] gh_user` (the shop's reading token) declares none; a declaration that
+/// cannot be used is an error, not the shell's account.
 #[test]
-fn it_names_the_github_account_declared_for_the_repository_and_that_it_is_not_yet_used() {
+fn it_names_the_github_account_declared_for_the_repository_and_what_acts_as_it() {
     let w = world();
     write_plan(&w);
     // none declared
@@ -265,7 +265,7 @@ fn it_names_the_github_account_declared_for_the_repository_and_that_it_is_not_ye
     assert!(
         line.starts_with("github account: widget-bot declared (by [[wip]] repo = \"Acme/Widget\" in ")
             && line.ends_with(
-                "), not yet used to act: pushes and GitHub calls still run as gh's own login"
+                "): cake's GitHub calls with --github gh act as it; pushes still use the shell's git credentials"
             ),
         "{text}"
     );
