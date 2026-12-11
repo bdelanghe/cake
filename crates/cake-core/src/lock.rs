@@ -308,6 +308,35 @@ pub fn ice_with(
     })
 }
 
+/// The wip a lock was iced on, when `wip` is only that wip plus commits that touch nothing but
+/// `[fridge] never` paths (the lock and plan a wip keeps in its own tree): `Some(recorded wip)`.
+/// A lock cannot name the commit that holds it, so `ice --check` on the tip re-ices the recorded
+/// wip instead. `None` (check `wip` itself, as ever) when `wip` is the recorded wip, the recorded
+/// wip is not an ancestor of it, or any commit between them touches a path `never` does not name.
+pub fn iced_below(repo: &Path, cut: &Cut, on_disk: &Lock, wip: &str) -> Option<String> {
+    let tip = tree::rev(repo, wip).ok()?;
+    let rec = tree::rev(repo, &on_disk.wip).ok()?;
+    if tip == rec || !tree::is_ancestor(repo, &rec, &tip) {
+        return None;
+    }
+    let range = format!("{rec}..{tip}");
+    let commits = tree::git(repo, &["rev-list", &range], &[], None).ok()?;
+    for c in commits.lines().filter(|l| !l.is_empty()) {
+        let parent = tree::rev(repo, &format!("{c}^1")).ok()?;
+        for u in tree::units(repo, &parent, c).ok()? {
+            if !cut
+                .fridge
+                .never
+                .iter()
+                .any(|n| crate::resolve::claims(n, &u))
+            {
+                return None;
+            }
+        }
+    }
+    Some(rec)
+}
+
 /// Why `on_disk` no longer matches a fresh `now`; empty = still iced.
 pub fn stale(on_disk: &Lock, now: &Lock) -> Vec<String> {
     let mut why = Vec::new();
