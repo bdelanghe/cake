@@ -29,28 +29,33 @@ const INK: &str = "var(--on-layer)";
 const CREAM: &str = "var(--cream)";
 const SPONGE: [&str; 6] = [
     "var(--sponge-lemon)",
-    "var(--bake)",
-    "var(--wip)",
-    "var(--serve)",
-    "var(--fridge)",
-    "var(--iced)",
+    "var(--sponge-honey)",
+    "var(--sponge-berry)",
+    "var(--sponge-grape)",
+    "var(--sponge-sky)",
+    "var(--sponge-mint)",
 ];
-const FILLING: [&str; 4] = ["var(--wip)", "var(--cream)", "var(--bad-chip)", "var(--serve)"];
+const FILLING: [&str; 4] = [
+    "var(--filling-berry)",
+    "var(--filling-cream)",
+    "var(--filling-cherry)",
+    "var(--filling-grape)",
+];
 const SPRINKLE: [&str; 5] = [
-    "var(--wip)",
-    "var(--iced)",
-    "var(--fridge)",
-    "var(--pin)",
-    "var(--serve)",
+    "var(--sprinkle-berry)",
+    "var(--sprinkle-mint)",
+    "var(--sprinkle-sky)",
+    "var(--sprinkle-gold)",
+    "var(--sprinkle-grape)",
 ];
 /// The layers inside every cake, top to bottom: the cake mark's own rainbow.
 const RAINBOW: [&str; 6] = [
-    "var(--wip)",
-    "var(--bake)",
-    "var(--pin)",
-    "var(--iced)",
-    "var(--fridge)",
-    "var(--serve)",
+    "var(--sponge-berry)",
+    "var(--sponge-honey)",
+    "var(--sponge-lemon)",
+    "var(--sponge-mint)",
+    "var(--sponge-sky)",
+    "var(--sponge-grape)",
 ];
 
 /// The most score lines drawn on a top: past this they are too close to tell apart, and the
@@ -156,7 +161,7 @@ fn oddities(all: &[Tier]) -> String {
     let m = &all[2];
     let (ex, ey) = (CX, m.top + m.ry + 5.0);
     s += &format!(
-        "<circle cx=\"{}\" cy=\"{}\" r=\"6.5\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2\"/><circle cx=\"{}\" cy=\"{}\" r=\"3\" fill=\"var(--fridge)\" stroke=\"{INK}\" stroke-width=\"1.5\"/><circle cx=\"{}\" cy=\"{}\" r=\"1.3\" fill=\"{INK}\"/>",
+        "<circle cx=\"{}\" cy=\"{}\" r=\"6.5\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2\"/><circle cx=\"{}\" cy=\"{}\" r=\"3\" fill=\"var(--accent-sky)\" stroke=\"{INK}\" stroke-width=\"1.5\"/><circle cx=\"{}\" cy=\"{}\" r=\"1.3\" fill=\"{INK}\"/>",
         n(ex),
         n(ey),
         n(ex + 1.5),
@@ -166,20 +171,20 @@ fn oddities(all: &[Tier]) -> String {
     );
     // a lightning bolt beside the cake, left
     s += &format!(
-        "<polygon points=\"14,52 6,74 13,74 9,92 24,66 16,66 21,52\" fill=\"var(--pin)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
+        "<polygon points=\"14,52 6,74 13,74 9,92 24,66 16,66 21,52\" fill=\"var(--accent-gold)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
     );
     // a flag on a pole, right
     s += &format!(
-        "<path d=\"M108 40 V92\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><path d=\"M108 42 L119 47 L108 53 Z\" fill=\"var(--bad-chip)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
+        "<path d=\"M108 40 V92\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><path d=\"M108 42 L119 47 L108 53 Z\" fill=\"var(--accent-cherry)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
     );
     // a crescent moon, top left
     s += &format!(
-        "<path d=\"M26 5 A10 10 0 1 0 34 21 A12 12 0 0 1 26 5 Z\" fill=\"var(--serve)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
+        "<path d=\"M26 5 A10 10 0 1 0 34 21 A12 12 0 0 1 26 5 Z\" fill=\"var(--accent-grape)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>"
     );
     // a lollipop in the second tier from the top, leaning right
     let p = &all[3];
     s += &format!(
-        "<path d=\"M{} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><circle cx=\"{}\" cy=\"{}\" r=\"6\" fill=\"var(--wip)\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M{} {} a3 3 0 1 1 3 3 a1.5 1.5 0 1 1 -1.5 -1.5\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"1.4\" stroke-linecap=\"round\"/>",
+        "<path d=\"M{} {} L{} {}\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><circle cx=\"{}\" cy=\"{}\" r=\"6\" fill=\"var(--accent-berry)\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M{} {} a3 3 0 1 1 3 3 a1.5 1.5 0 1 1 -1.5 -1.5\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"1.4\" stroke-linecap=\"round\"/>",
         n(CX + p.rx * 0.5),
         n(p.top + p.ry + 2.0),
         n(CX + p.rx * 0.5 + 6.0),
@@ -220,7 +225,7 @@ fn rim(t: &Tier, a: f64, down: f64) -> (f64, f64) {
 fn sparkle(x: f64, y: f64, r: f64) -> String {
     let k = r * 0.3;
     format!(
-        "<path class=\"sparkle\" d=\"M{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} Z\" fill=\"var(--pin)\" stroke=\"{INK}\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/>",
+        "<path class=\"sparkle\" d=\"M{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} L{} {} Z\" fill=\"var(--crown)\" stroke=\"{INK}\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/>",
         n(x),
         n(y - r),
         n(x + k),
@@ -265,7 +270,7 @@ fn heart(x: f64, y: f64, r: f64, fill: &str) -> String {
 fn topping(kind: u64, y: f64) -> String {
     match kind {
         0 => format!(
-            "<path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"4.5\" stroke-linecap=\"round\"/><path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linecap=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"5.5\" fill=\"var(--bad-chip)\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
+            "<path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{CREAM}\" stroke-width=\"4.5\" stroke-linecap=\"round\"/><path d=\"M{CX} {y0} q3 -6 7 -7\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linecap=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"5.5\" fill=\"var(--accent-cherry)\" stroke=\"{INK}\" stroke-width=\"2.5\"/>",
             n(y - 4.0),
             y0 = n(y - 9.0)
         ),
@@ -273,7 +278,7 @@ fn topping(kind: u64, y: f64) -> String {
             let mut s = String::new();
             for dx in [-9.0, 0.0, 9.0] {
                 s += &format!(
-                    "<rect x=\"{}\" y=\"{}\" width=\"3\" height=\"10\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.5\"/><circle cx=\"{}\" cy=\"{}\" r=\"2.5\" fill=\"var(--bake)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
+                    "<rect x=\"{}\" y=\"{}\" width=\"3\" height=\"10\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"1.5\"/><circle cx=\"{}\" cy=\"{}\" r=\"2.5\" fill=\"var(--accent-honey)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
                     n(CX + dx - 1.5),
                     n(y - 11.0),
                     n(CX + dx),
@@ -283,7 +288,7 @@ fn topping(kind: u64, y: f64) -> String {
             s
         }
         2 => format!(
-            "<path d=\"M54 {} Q60 {} 66 {} Q64 {} 60 {} Q56 {} 54 {} Z\" fill=\"var(--bad-chip)\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"2.5\" fill=\"var(--iced)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
+            "<path d=\"M54 {} Q60 {} 66 {} Q64 {} 60 {} Q56 {} 54 {} Z\" fill=\"var(--accent-cherry)\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/><circle cx=\"{CX}\" cy=\"{}\" r=\"2.5\" fill=\"var(--accent-leaf)\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
             n(y - 8.0),
             n(y - 14.0),
             n(y - 8.0),
@@ -302,18 +307,18 @@ fn topping(kind: u64, y: f64) -> String {
                 pts += &format!("{},{} ", n(CX + r * a.cos()), n(y - 6.0 + r * a.sin()));
             }
             format!(
-                "<polygon points=\"{}\" fill=\"var(--pin)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>",
+                "<polygon points=\"{}\" fill=\"var(--accent-gold)\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>",
                 pts.trim_end()
             )
         }
-        _ => heart(CX, y - 9.0, 4.0, "var(--wip)"),
+        _ => heart(CX, y - 9.0, 4.0, "var(--accent-berry)"),
     }
 }
 
 /// The crown of the cake of the day, standing on (`CX`, `y`).
 fn crown(y: f64) -> String {
     let mut s = format!(
-        "<path d=\"M49 {} L47 {} L53.5 {} L60 {} L66.5 {} L73 {} L71 {} Z\" fill=\"var(--pin)\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
+        "<path d=\"M49 {} L47 {} L53.5 {} L60 {} L66.5 {} L73 {} L71 {} Z\" fill=\"var(--crown)\" stroke=\"{INK}\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>",
         n(y),
         n(y - 12.0),
         n(y - 6.0),
@@ -322,7 +327,7 @@ fn crown(y: f64) -> String {
         n(y - 12.0),
         n(y)
     );
-    for (x, dy, fill) in [(47.0, 12.0, "var(--wip)"), (60.0, 15.0, "var(--fridge)"), (73.0, 12.0, "var(--wip)")] {
+    for (x, dy, fill) in [(47.0, 12.0, "var(--accent-berry)"), (60.0, 15.0, "var(--accent-sky)"), (73.0, 12.0, "var(--accent-berry)")] {
         s += &format!(
             "<circle cx=\"{}\" cy=\"{}\" r=\"2.6\" fill=\"{fill}\" stroke=\"{INK}\" stroke-width=\"1.5\"/>",
             n(x),
@@ -492,7 +497,7 @@ pub fn cake_svg(slices: &[SliceState], look: &Look, class: &str) -> String {
         );
         s += &drips(t, 0.0, PI);
         if look.epic && i == 1 {
-            s += &heart(CX, t.top + t.ry + 4.0, 3.2, "var(--bad-chip)");
+            s += &heart(CX, t.top + t.ry + 4.0, 3.2, "var(--accent-cherry)");
         }
     }
     // the top tier: sliced
@@ -618,7 +623,7 @@ pub fn slice_svg(state: SliceState, look: &Look) -> String {
 pub fn baker_svg(name: &str) -> String {
     let h = hash(name);
     let face = SPONGE[(h % 6) as usize];
-    let cheeks = if (h >> 8) % 2 == 0 { "var(--wip)" } else { "var(--bad-chip)" };
+    let cheeks = if (h >> 8) % 2 == 0 { "var(--cheek)" } else { "var(--cheek-red)" };
     format!(
         "<svg class=\"baker-art\" viewBox=\"0 0 32 32\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"16\" cy=\"21\" r=\"9\" fill=\"{face}\" stroke=\"{INK}\" stroke-width=\"2\"/><path d=\"M9 13 Q5 12 6 8 Q7 4 11 5 Q13 1 17 2.5 Q21 1 22.5 5 Q27 4.5 26.5 9 Q26.5 12.5 23 13 Z\" fill=\"{CREAM}\" stroke=\"{INK}\" stroke-width=\"2\" stroke-linejoin=\"round\"/><circle cx=\"12.6\" cy=\"20\" r=\"1.3\" fill=\"{INK}\"/><circle cx=\"19.4\" cy=\"20\" r=\"1.3\" fill=\"{INK}\"/><circle cx=\"10.5\" cy=\"23.5\" r=\"1.6\" fill=\"{cheeks}\"/><circle cx=\"21.5\" cy=\"23.5\" r=\"1.6\" fill=\"{cheeks}\"/><path d=\"M13 24.5 Q16 27.5 19 24.5\" fill=\"none\" stroke=\"{INK}\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></svg>"
     )
