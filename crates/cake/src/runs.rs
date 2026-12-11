@@ -1026,6 +1026,12 @@ mod tests {
     #[test]
     fn a_record_with_no_start_time_needs_the_whole_command_line() {
         let me = std::process::id();
+        // Where the command line cannot be read (macOS's /bin/ps inside a Nix build sandbox), `alive`
+        // can only say the pid exists, so there is no command line to hold a record to.
+        if command_of(me).is_none() {
+            eprintln!("skip: this process's command line cannot be read here");
+            return;
+        }
         let command = std::env::args().collect::<Vec<_>>().join(" ");
         assert!(alive(me, &command, None), "{command}");
         let mut part = command.clone();
