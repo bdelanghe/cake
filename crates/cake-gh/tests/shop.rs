@@ -324,7 +324,8 @@ fn a_repo_without_the_branch_comes_beside_the_rows_when_the_user_has_an_open_pr_
             }))
         }
     };
-    let mine = json!({ "number": 7, "title": "A new mark", "isDraft": true, "headRefName": "new-mark", "author": { "login": "bdelanghe" } });
+    let mine = json!({ "number": 7, "title": "A new mark", "isDraft": true, "headRefName": "new-mark", "author": { "login": "bdelanghe" },
+        "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS" } } }] } });
     let theirs = json!({ "number": 8, "title": "Not his", "isDraft": false, "headRefName": "theirs", "author": { "login": "someone-else" } });
     let mut post = brand_pulls(json!([mine, theirs]));
     let (rows, no_wip) = shop_all(&mut getter, &mut post, "bdelanghe", "wip/bdelanghe", "bdelanghe").unwrap();
@@ -337,6 +338,8 @@ fn a_repo_without_the_branch_comes_beside_the_rows_when_the_user_has_an_open_pr_
     // the snapshot's shape
     let v = serde_json::to_value(o).unwrap();
     assert_eq!(v["pulls"][0]["head_ref"], json!("new-mark"));
+    // its checks at the head, in lower case; none read is no field at all
+    assert_eq!(v["pulls"][0]["checks"], json!("success"));
 
     // only someone else's pull request there: still no such row
     let mut post = brand_pulls(json!([theirs]));

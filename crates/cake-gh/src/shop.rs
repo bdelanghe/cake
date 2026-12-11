@@ -56,6 +56,10 @@ pub struct Pull {
     pub draft: bool,
     /// the branch it is served from (GitHub's `head.ref`)
     pub head_ref: String,
+    /// its checks at the head, as GitHub rolls them up, in lower case (`success`, `failure`,
+    /// `pending`, `error`, `expected`); `None` when it has none
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<String>,
 }
 
 /// The label that makes a slice a take-away for another repo: `take-away:<repo>`.
@@ -160,7 +164,7 @@ fn heads_fields(i: usize) -> String {
          wip:ref(qualifiedName:$ref){{target{{... on Commit{{committedDate}}}} compare(headRef:$d{i}){{aheadBy behindBy status}}}} \
          plan:object(expression:$plan){{... on Blob{{text}}}} \
          wips:refs(refPrefix:\"refs/heads/wip/\",first:{wips},orderBy:{{field:ALPHABETICAL,direction:ASC}}){{totalCount nodes{{name}}}} \
-         pullRequests(states:OPEN,first:{PULLS_READ},orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{number title isDraft headRefName author{{login}}}}}}}}",
+         pullRequests(states:OPEN,first:{PULLS_READ},orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{number title isDraft headRefName author{{login}} commits(last:1){{nodes{{commit{{statusCheckRollup{{state}}}}}}}}}}}}}}",
         wips = OTHER_WIPS_MAX + 2,
     )
 }
@@ -285,6 +289,9 @@ pub fn heads(repo: &Value, branch: &str, user: &str) -> Result<Option<Heads>> {
             title: p["title"].as_str().unwrap_or("").into(),
             draft: p["isDraft"] == true,
             head_ref: p["headRefName"].as_str().unwrap_or("").into(),
+            checks: p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"]
+                .as_str()
+                .map(str::to_lowercase),
         })
         .collect();
     Ok(Some(Heads { tip, plan, other_wips: (wips, more), pulls }))

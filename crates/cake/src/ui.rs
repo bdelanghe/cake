@@ -324,6 +324,9 @@ const FRIDGE: usize = 4;
 const WINDOW: usize = 3;
 /// The pull requests listed on the screen of a cake with no wip; past them, "And more."
 const OTHER_PULLS: usize = 5;
+/// The slices (his open pull requests) listed on one screen of a cake that is not a configured
+/// target: each may be a link, and the sign, the diff and the arrows take the rest of the budget.
+const SLICES_LISTED: usize = 4;
 /// How many pull requests on the counter a need names in its own sentence.
 const COUNTER_NAMED: usize = 3;
 
@@ -904,7 +907,7 @@ impl Ui {
             }
             ["how"] => self.how(page_no),
             ["bakers"] => self.bakers_page(page_no),
-            ["c", owner, name] => self.repo_page(owner, name),
+            ["c", owner, name] => self.repo_page(owner, name, page_no),
             ["t", n] => {
                 let i = self.idx(n)?;
                 self.cached(i, &format!("p{page_no}"), || self.target(i, page_no))?
@@ -1908,15 +1911,20 @@ impl Ui {
     /// and its wip stand, your pull requests there, what of it needs you, and one link to the
     /// wip's diff in Changeling. `None` (a 404) for a baker or a repository the snapshot does
     /// not hold.
-    fn repo_page(&self, owner: &str, name: &str) -> Option<String> {
+    fn repo_page(&self, owner: &str, name: &str, page_no: usize) -> Option<String> {
         if !self.shop_owners().iter().any(|o| o.as_str() == owner) {
             return None;
         }
         let (rows, observed, branch) = self.shop_rows(owner).ok()?;
         let Some(r) = rows.iter().find(|r| r["repo"].as_str() == Some(name)) else {
             // not a wip: a repository where only his pull requests are open
-            return self.other_page(owner, name);
+            return if page_no == 1 { self.other_page(owner, name) } else { None };
         };
+        let pulls: Vec<&Value> = r["pulls"].as_array().into_iter().flatten().collect();
+        let start = (page_no - 1).saturating_mul(SLICES_LISTED);
+        if page_no > 1 && start >= pulls.len() {
+            return None;
+        }
         let c = self.row_cake(owner, r)?;
         let base = r["default_branch"].as_str().filter(|d| !d.is_empty());
         let base_name = base.unwrap_or("its default branch");
@@ -1953,6 +1961,15 @@ impl Ui {
                 count(ready, "open pull request")
             ),
         };
+        if !pulls.is_empty() {
+            b += &self.slices_list(owner, name, &pulls, start);
+            b += &rotary(
+                &format!("/c/{}/{}", ref_path(owner), ref_path(name)),
+                page_no,
+                start.saturating_add(SLICES_LISTED) < pulls.len(),
+                &format!("slices of {name}"),
+            );
+        }
         let wips: Vec<&str> = r["other_wips"]
             .as_array()
             .into_iter()
@@ -1963,19 +1980,72 @@ impl Ui {
             let more = if r["other_wips_more"] == true { ", and more" } else { "" };
             b += &format!("<p>Other wip branches: {}{more}.</p>", esc(&wips.join(", ")));
         }
-        b += &self.cut_and_eaten(owner, name, false);
+        // the counter's slices are named in the list above when there is one
+        b += &self.cut_and_eaten(owner, name, !pulls.is_empty());
         b += "</div></div>";
         if let Some(branch) = branch.as_deref()
             && let Some(link) = changeling_diff(self.targets.changeling.as_deref(), &c.repo, base, branch)
         {
             b += &format!("<p class=\"acts\">{link}</p>");
         }
-        Some(self.page(
+        Some(self.paged(
+            page_no,
             &format!("cake shop: {}", c.repo),
             &format!("The {} cake", c.repo),
             Door::Baker(owner),
             &b,
+            Dress::default(),
         ))
+    }
+
+    /// The slices of a cake that is not a configured target, one screen of them from `start`: his
+    /// open pull requests there, each its number (a link to review it in Changeling, when there
+    /// is one), its title, whether it is a draft, ready, or on the counter, and how its checks
+    /// stand. The ones that wait only on his key come first.
+    fn slices_list(&self, owner: &str, name: &str, pulls: &[&Value], start: usize) -> String {
+        let plated: Vec<u64> = self
+            .shop_list(owner, "counter")
+            .iter()
+            .find(|c| c["repo"].as_str() == Some(name))
+            .and_then(|c| c["numbers"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect();
+        let mut pulls = pulls.to_vec();
+        pulls.sort_by_key(|p| !p["number"].as_u64().is_some_and(|n| plated.contains(&n)));
+        let repo = format!("{owner}/{name}");
+        let mut b = String::from("<ul class=\"pulls\">");
+        for p in pulls.iter().skip(start).take(SLICES_LISTED) {
+            let n = p["number"].as_u64().unwrap_or(0);
+            let number = match self.targets.changeling.as_deref() {
+                Some(at) => format!(
+                    "<a href=\"{}/gh/{}/pull/{n}\">Pull request {n}</a>",
+                    esc(at.trim_end_matches('/')),
+                    ref_path(&repo)
+                ),
+                None => format!("Pull request {n}"),
+            };
+            let title = match p["title"].as_str().filter(|t| !t.is_empty()) {
+                Some(t) => format!(": {}", esc(t)),
+                None => String::new(),
+            };
+            let state = if p["draft"] == true {
+                "still in draft"
+            } else if plated.contains(&n) {
+                "ready for review, on the counter"
+            } else {
+                "ready for review"
+            };
+            let checks = match p["checks"].as_str() {
+                Some("success") => ", checks passed",
+                Some("failure" | "error") => ", checks failing",
+                Some("pending" | "expected") => ", checks running",
+                _ => "",
+            };
+            b += &format!("<li>{number}{title}, {state}{checks}.</li>");
+        }
+        b + "</ul>"
     }
 
     /// `/t/N` and `/t/N?page=<n>`: one configured cake's own screen. Whether it is iced, the cake
