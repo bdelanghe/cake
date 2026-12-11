@@ -2929,3 +2929,45 @@ fn cake_red_commits_the_record_and_its_selector_onto_the_base_and_pushes_nothing
     assert_eq!(calls().len(), 2);
     assert_eq!(worktrees(), 1);
 }
+
+/// Every live wip keeps its cut file at `cake/live/pr.toml`, where `cake where` finds it: cutting
+/// there needs no `--plan` or `--lock`. ice writes the lock beside the plan, ice --check reads it
+/// there, and bake cuts the slice. With no cut file at all, the error names the file it looked for.
+#[test]
+fn a_live_wip_cuts_with_no_plan_or_lock_flags() {
+    let d = repo();
+    let p = d.path();
+    let run = |a: &[&str]| {
+        cake_bin()
+            .current_dir(p)
+            .args(a)
+            .args(["--wip", "wip"])
+            .output()
+            .unwrap()
+    };
+    let o = run(&["ice"]);
+    assert!(!o.status.success(), "no cut file yet");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("cake/slice/cut.toml") && err.contains("--plan"), "{err}");
+
+    std::fs::create_dir_all(p.join("cake/live")).unwrap();
+    std::fs::write(p.join("cake/live/pr.toml"), LIVE_PLAN).unwrap();
+    let o = run(&["ice"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(p.join("cake/live/cake.lock").is_file(), "the lock is beside the live plan");
+    assert!(!p.join("cake.lock").exists(), "not at the top");
+    let o = run(&["ice", "--check"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    let o = run(&["bake", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["applied"], false, "a dry cut");
+    assert_eq!(v["branches"][0]["slice"], "pr/1", "{v}");
+
+    // an explicit --plan keeps the old default lock, cake.lock where cake runs
+    std::fs::write(p.join("plan.toml"), LIVE_PLAN).unwrap();
+    let o = run(&["ice", "--plan", "plan.toml"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(p.join("cake.lock").is_file());
+}
