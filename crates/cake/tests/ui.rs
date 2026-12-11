@@ -1859,20 +1859,32 @@ fn a_slice_on_the_counter_needs_only_him() {
     assert!(b.contains("<p>1 slice on the counter. It is ready, with every check passed, and waits only for your key.</p><p>There may be more.</p>"), "{b}");
     assert!(!get(&s, "/c/o/loose").contains("on the counter"), "the loose cake has nothing on the counter");
 
-    // a wip's screen does not list his pull requests, so there the counter names its own: each
-    // with its title from the wip's row, the first five, then that there are more
+    // a wip's screen lists its slices, his open pull requests there: each its number, a link to
+    // review it in Changeling, its title, where it stands and how its checks stand; the counter
+    // then only counts its own, since the list names them
     let s = start_with(|root| {
+        let mut pulls = vec![
+            serde_json::json!({ "number": 9, "title": "A <lid>", "draft": false, "head_ref": "lid", "checks": "success" }),
+            serde_json::json!({ "number": 8, "title": "", "draft": false, "head_ref": "pan" }),
+        ];
+        pulls.extend((4..=7).rev().map(|n| serde_json::json!({ "number": n, "title": format!("Slice {n}"), "draft": n == 4, "head_ref": format!("s{n}"), "checks": "failure" })));
         let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": [{
             "repo": "r", "default_branch": "main", "ahead_by": 1, "behind_by": 0,
-            "prs_ready": 2, "prs_draft": 0, "plan_slices": 2,
+            "prs_ready": 5, "prs_draft": 1, "plan_slices": 6,
             "other_wips": [], "other_wips_more": false,
-            "pulls": [
-                { "number": 9, "title": "A <lid>", "draft": false, "head_ref": "lid" },
-                { "number": 8, "title": "", "draft": false, "head_ref": "pan" },
-            ],
-        }], "counter": [{ "repo": "r", "numbers": [9, 8, 7, 6, 5, 4], "more": false }] });
+            "pulls": pulls,
+        }], "counter": [{ "repo": "r", "numbers": [9, 8, 7, 6, 5], "more": false }] });
         std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
     });
     let b = get(&s, "/c/o/r");
-    assert!(b.contains("<p>6 slices on the counter. Each is ready, with every check passed, and waits only for your key.</p><ul><li>Pull request 9: A &lt;lid&gt;.</li><li>Pull request 8.</li><li>Pull request 7.</li><li>Pull request 6.</li><li>Pull request 5.</li></ul><p>And more.</p>"), "{b}");
+    assert!(b.contains("<p>5 slices on the counter. Each is ready, with every check passed, and waits only for your key.</p>"), "{b}");
+    assert!(!b.contains("<li>Pull request 9: A &lt;lid&gt;.</li>"), "the counter names them again: {b}");
+    assert!(b.contains("<ul class=\"pulls\"><li><a href=\"https://changeling.example/gh/o/r/pull/9\">Pull request 9</a>: A &lt;lid&gt;, ready for review, on the counter, checks passed.</li><li><a href=\"https://changeling.example/gh/o/r/pull/8\">Pull request 8</a>, ready for review, on the counter.</li>"), "{b}");
+    // one screen holds four; the rest are a rotary away
+    assert_eq!(b.matches("<li><a href=\"https://changeling.example/gh/o/r/pull/").count(), 4, "{b}");
+    assert!(b.contains("<a class=\"arrow next\" href=\"/c/o/r?page=2\"><span class=\"vh\">More slices of r</span>"), "{b}");
+    let two = get(&s, "/c/o/r?page=2");
+    assert!(two.contains("<title>cake shop: o/r, screen 2</title>"), "{two}");
+    assert!(two.contains("Pull request 5</a>: Slice 5, ready for review, on the counter, checks failing.</li><li><a href=\"https://changeling.example/gh/o/r/pull/4\">Pull request 4</a>: Slice 4, still in draft, checks failing.</li></ul>"), "{two}");
+    assert_eq!(request(&s, "GET", "/c/o/r?page=3").0, 404);
 }
