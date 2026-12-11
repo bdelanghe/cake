@@ -18,6 +18,7 @@ hub = [
     "dep:hyper-rustls",
     "dep:hyper-util",
     "dep:libc",
+    "dep:serde_yaml",
     "dep:tokio",
     "dep:tower-layer",
     "dep:tower-service",
@@ -42,6 +43,8 @@ hyper-util = { version = "=0.1.21", default-features = false, features = ["clien
 # the one crate the hub adds: TLS to api.github.com (rustls on ring, Mozilla's roots compiled in)
 hyper-rustls = { version = "=0.27.10", default-features = false, features = ["http1", "tls12", "ring", "webpki-tokio"], optional = true }
 libc = { version = "=0.2.190", optional = true }
+# `cake hub gh-config` reads and writes gh's config.yml (the workspace's pin, already in Cargo.lock for jj-verbs)
+serde_yaml = { workspace = true, optional = true }
 tower-layer = { version = "=0.3.3", optional = true }
 tower-service = { version = "=0.3.3", optional = true }
 
