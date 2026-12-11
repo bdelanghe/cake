@@ -308,8 +308,10 @@ fn bare(title: &str, h1: &str, body: &str) -> String {
 /// The most links and buttons any one screen holds, the sign's doors included.
 pub const TARGET_BUDGET: usize = 12;
 /// The most bakers that get a door of their own on the sign; with more, one further door leads to
-/// the screen that lists them all.
-const BAKER_DOORS: usize = 4;
+/// the screen that lists them all. One fewer than before the sign held the door to all his work, so
+/// the sign's most is still six doors. A shop with three bakers or fewer never used that sixth
+/// door: its sign is one link longer now, and each of its screens holds one item fewer.
+const BAKER_DOORS: usize = 3;
 /// The pins on one screen: each is three lines.
 const PINS: usize = 3;
 /// The entries on one screen of a fridge: each is a selector, its state and its reason.
@@ -330,6 +332,8 @@ enum Door<'a> {
     Window(&'a str),
     Bakers,
     How,
+    /// all his work on one screen (`/mine`)
+    Mine,
     Nowhere,
 }
 
@@ -1004,6 +1008,9 @@ impl Ui {
     fn doors(&self, here: Door) -> String {
         let bakers = self.shop_owners();
         let mut s = String::from("<nav aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">");
+        // first on the sign, so it is the first link a screen reader reaches on every screen
+        let at = if here == Door::Mine { " aria-current=\"page\"" } else { "" };
+        s += &format!("<li><a class=\"how\" href=\"/mine\"{at}><span aria-hidden=\"true\">★</span><span class=\"vh\">All my work</span></a></li>");
         for baker in bakers.iter().take(BAKER_DOORS) {
             let at = if here == Door::Window(baker.as_str()) {
                 " aria-current=\"page\""
@@ -1065,10 +1072,11 @@ impl Ui {
         )
     }
 
-    /// How many links the sign holds: never more than `BAKER_DOORS + 2`.
+    /// How many links the sign holds: never more than `BAKER_DOORS + 3` (all his work, the
+    /// bakers, more bakers, how it works).
     fn door_count(&self) -> usize {
         let bakers = self.shop_owners().len();
-        bakers.min(BAKER_DOORS) + usize::from(bakers > BAKER_DOORS) + 1
+        bakers.min(BAKER_DOORS) + usize::from(bakers > BAKER_DOORS) + 2
     }
 
     /// How many links of its own kind (cakes, slices, pins, bakers) one screen may list: what
@@ -1828,7 +1836,7 @@ impl Ui {
             let age = if mins < 120 { count(mins, "minute") } else { count(mins / 60, "hour") };
             b += &format!("<p class=\"muted small read\">The oldest reading from GitHub here is {age} old, so this may be behind.</p>");
         }
-        self.page("cake shop: all my work", &h1, Door::Nowhere, &b)
+        self.page("cake shop: all my work", &h1, Door::Mine, &b)
     }
 
     /// `/bakers` and `/bakers?page=<n>`: every baker, as many a screen as the budget leaves, in a
