@@ -250,9 +250,23 @@ fn count(s: &str) -> Option<usize> {
 /// The order in `text`, or `None` when it is not exactly `cake serve <repo> <slice> plan <sha256>`
 /// or `cake serve <repo> all <N> slices plan <sha256>`, either with `wip <commit>` before `plan`.
 /// The forms are told apart by their words in fixed places (`plan` second to last, `wip` and
-/// `slices` before it), so a slice named `all` is still a slice order.
+/// `slices` before it), so a slice named `all` is still a slice order. A stand order,
+/// `cake stand <repo> <branch> <old> <new>`, has no `plan` and is matched first.
 pub fn parse(text: &str) -> Option<Order> {
     let w: Vec<&str> = text.split_whitespace().collect();
+    if let ["cake", "stand", repo, branch, old, new] = w.as_slice() {
+        return (is_repo(repo)
+            && is_stand_branch(branch)
+            && is_commit40(old)
+            && is_commit40(new)
+            && old != new)
+            .then(|| Order::Stand {
+                repo: repo.to_string(),
+                branch: branch.to_string(),
+                old: old.to_string(),
+                new: new.to_string(),
+            });
+    }
     let (head, wip) = match w.as_slice() {
         [head @ .., "wip", c, "plan", _] if is_commit40(c) => (head, Some(c.to_string())),
         [head @ .., "plan", _] => (head, None),
@@ -272,20 +286,6 @@ pub fn parse(text: &str) -> Option<Order> {
                 slices,
                 wip,
                 plan_sha256: sha,
-            })
-        }
-        ["cake", "stand", repo, branch, old, new]
-            if is_repo(repo)
-                && is_stand_branch(branch)
-                && is_commit40(old)
-                && is_commit40(new)
-                && old != new =>
-        {
-            Some(Order::Stand {
-                repo: repo.to_string(),
-                branch: branch.to_string(),
-                old: old.to_string(),
-                new: new.to_string(),
             })
         }
         _ => None,
