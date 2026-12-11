@@ -92,8 +92,9 @@ jobs:
   # The land signature's tests, on every pull request: the one part of cake whose tests must run BEFORE a merge,
   # because what they hold is the gate on landing itself (2026-12-08: #185 and #187 merged with no test run on the
   # pull request; `unit` and `nix` below run only after the merge). Narrow on purpose, so the pull request stays
-  # fast: the cake-sign crate and cake's land_sign test, nothing else. Both shapes: default features is the packaged
-  # binary (the compiled root key, no test signer), and test-signers is where the signed landings are exercised.
+  # fast: the cake-sign crate and cake's land_sign test, nothing else. Three shapes: default features is the packaged
+  # binary (the compiled root key, no test signer, Touch ID only), test-signers is where the signed landings are
+  # exercised, and test-signers with passkey runs the passkey path the packaged binary leaves out (docs/landing.md).
   # Not a required context: main's ruleset names `test` only, and this file changes no ruleset.
   sign:
     if: github.event_name == 'pull_request'
@@ -117,6 +118,10 @@ jobs:
         run: |
           cargo test -p cake-sign --features test-signers --locked
           cargo test -p cake --test land_sign --features test-signers --locked
+      - name: cargo test (cake-sign and land_sign, with the test signers and the passkey path)
+        run: |
+          cargo test -p cake-sign --features test-signers,passkey --locked
+          cargo test -p cake --test land_sign --features test-signers,passkey --locked
 
   # The standing tests, on every pull request, as `sign` is for the land signature: `cake stand --all` force-pushes
   # wips unattended, so its tests must run BEFORE a merge, not first on main in `unit` (2026-12-09: the review of the

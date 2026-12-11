@@ -1362,6 +1362,14 @@ fn take_once(state: &Path, id: &str, text: &str, p: &PasskeyProof) -> Result<()>
 
 // ---- The one step `cake land` takes ----------------------------------------------------------
 
+/// Whether this build accepts a passkey signature at all. A compile-time fact (the `passkey`
+/// feature, off in the packaged binary): no flag, environment variable or file changes it.
+pub const PASSKEY: bool = cfg!(feature = "passkey");
+
+/// Why a build without the `passkey` feature refuses anything but Touch ID.
+pub const TOUCH_ID_ONLY: &str =
+    "this cake signs a landing with Touch ID only, on Bobby's Mac (it is built without the passkey path)";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Touch ID here; if it is cancelled or there is none, the passkey link
@@ -1389,6 +1397,10 @@ impl Mode {
 ///    and wait up to `wait` seconds for the sign page to store a passkey signature. With `wait`
 ///    0 it stops after printing the link.
 ///
+/// In a build without the `passkey` feature (the packaged one) only step 2 exists: a stored
+/// passkey signature is not read, however valid, `Mode::Passkey` is refused, and a cancelled or
+/// unavailable Touch ID fails with nothing written and no link.
+///
 /// `say` gets the lines a person should read (the text to sign, the link).
 pub fn obtain(
     st: &Statement,
@@ -1401,7 +1413,13 @@ pub fn obtain(
 ) -> Result<Proof> {
     let (text, id) = (st.text(), st.id());
     writeln!(say, "cake asks Bobby to sign exactly this: {text}")?;
+    if !PASSKEY && mode == Mode::Passkey {
+        bail!("not signed: {TOUCH_ID_ONLY}; nothing was sent");
+    }
     let stored = |say: &mut dyn Write| -> Result<Option<Proof>> {
+        if !PASSKEY {
+            return Ok(None);
+        }
         let Some(p) = read_proof(state, &id) else {
             return Ok(None);
         };
@@ -1431,7 +1449,7 @@ pub fn obtain(
         "a landing that bypasses branch rules is signed with Touch ID only, never a passkey";
     if st.bypass {
         ensure!(mode != Mode::Passkey, "not signed: {BYPASS}; nothing was sent");
-        if read_proof(state, &id).is_some() {
+        if PASSKEY && read_proof(state, &id).is_some() {
             retire_proof(state, &id, "refused");
             writeln!(say, "a stored passkey signature for this was set aside: {BYPASS}.")?;
         }
@@ -1453,6 +1471,9 @@ pub fn obtain(
         }
         if mode == Mode::TouchId {
             bail!("not signed: {why}; nothing was sent");
+        }
+        if !PASSKEY {
+            bail!("not signed: {why}; {TOUCH_ID_ONLY}; nothing was sent");
         }
         if st.bypass {
             bail!("not signed: {why}; {BYPASS}; nothing was sent");
@@ -1916,6 +1937,30 @@ mod tests {
         }
     }
 
+    /// The packaged shape: a passkey signature that is Bobby's, fresh, under a grant and for
+    /// exactly this statement lands nothing and is not consumed, and no link or request is
+    /// written, whatever the mode.
+    #[cfg(not(feature = "passkey"))]
+    #[test]
+    fn without_the_passkey_feature_a_valid_passkey_signature_counts_for_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (s, c, root) = (st("empathic/toolpath", 360, HEAD), cfg(d.path(), None), testkey::spki(&ROOT));
+        let proof = pass_proof(&s.text(), now(), 5);
+        // it is valid: the checks `obtain` runs with the feature on accept it
+        verify_passkey(&c.passkeys(&root).unwrap(), &s.text(), &proof, now(), PROOF_MAX_AGE).unwrap();
+        write_proof(d.path(), &s.id(), &proof).unwrap();
+        for mode in [Mode::Auto, Mode::TouchId, Mode::Passkey] {
+            let mut out = Vec::new();
+            let e = obtain(&s, d.path(), &c, &root, mode, 900, &mut out).unwrap_err().to_string();
+            let out = String::from_utf8(out).unwrap();
+            assert!(e.contains("not signed") && e.contains("nothing was sent"), "{mode:?}: {e}");
+            assert!(!out.contains("https://"), "{mode:?}: {out}");
+        }
+        assert!(read_proof(d.path(), &s.id()).is_some());
+        assert!(read_request(d.path(), &s.id()).is_none());
+    }
+
+    #[cfg(feature = "passkey")]
     #[test]
     fn with_no_signature_obtain_prints_one_link_and_sends_nothing() {
         let d = tempfile::tempdir().unwrap();
@@ -1931,6 +1976,7 @@ mod tests {
         assert_eq!(read_request(d.path(), &s.id()).unwrap().text, s.text());
     }
 
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_stored_passkey_signature_is_used_once_and_only_for_its_own_statement() {
         let d = tempfile::tempdir().unwrap();
@@ -2386,14 +2432,18 @@ mod tests {
             assert_eq!(out.matches("https://").count(), 0, "{mode:?}: {out}");
             assert!(read_request(d.path(), &s.id()).is_none(), "{mode:?}");
         }
-        // the same passkey signature over the same pull request without the bypass does sign
-        let plain = st("empathic/toolpath", 360, HEAD);
-        write_proof(d.path(), &plain.id(), &pass_proof(&plain.text(), now(), 5)).unwrap();
-        assert_eq!(obtain(&plain, d.path(), &c, &root, Mode::Auto, 0, &mut Vec::new()).unwrap().by, "passkey");
+        // in a passkey build, the same passkey signature over the same pull request without the
+        // bypass does sign
+        if PASSKEY {
+            let plain = st("empathic/toolpath", 360, HEAD);
+            write_proof(d.path(), &plain.id(), &pass_proof(&plain.text(), now(), 5)).unwrap();
+            assert_eq!(obtain(&plain, d.path(), &c, &root, Mode::Auto, 0, &mut Vec::new()).unwrap().by, "passkey");
+        }
     }
 
     /// Where no grant counts, a cancelled or missing Touch ID gives no link: the reason and what
     /// renews the grant instead.
+    #[cfg(feature = "passkey")]
     #[test]
     fn with_no_grant_obtain_offers_no_link() {
         let d = tempfile::tempdir().unwrap();
