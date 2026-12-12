@@ -97,14 +97,14 @@ take = [
   "crates/cake/src/ui.css:-241",
   "crates/cake/src/ui.css:-254",
   "crates/cake/src/ui.css:-259",
-  "crates/cake/src/ui.rs:+317-321",
-  "crates/cake/src/ui.rs:+334-336",
-  "crates/cake/src/ui.rs:+347",
-  "crates/cake/src/ui.rs:+352",
-  "crates/cake/src/ui.rs:+1206-1207",
-  "crates/cake/src/ui.rs:+1210-1216",
-  "crates/cake/src/ui.rs:+1218-1219",
-  "crates/cake/src/ui.rs:+1242",
+  "crates/cake/src/ui.rs:+357-361",
+  "crates/cake/src/ui.rs:+374-376",
+  "crates/cake/src/ui.rs:+387",
+  "crates/cake/src/ui.rs:+392",
+  "crates/cake/src/ui.rs:+1315-1316",
+  "crates/cake/src/ui.rs:+1319-1325",
+  "crates/cake/src/ui.rs:+1327-1328",
+  "crates/cake/src/ui.rs:+1351",
   "crates/cake/src/ui.rs:-315-318",
   "crates/cake/src/ui.rs:-331-332",
   "crates/cake/src/ui.rs:-343",
@@ -160,7 +160,7 @@ draft = false
 take = [
   "crates/cake-core/src/qual.rs",
   "docs/reference.md",
-  "crates/cake/src/ui.rs:+2622-2634",
+  "crates/cake/src/ui.rs:+2718-2730",
   "crates/cake/tests/ui.rs:+1121-1147",
 ]
 
@@ -177,7 +177,7 @@ take = [
   "crates/cake-core/src/qual.rs:+472",
   "crates/cake-core/src/qual.rs:+504-515",
   "crates/cake-core/src/qual.rs:+653-686",
-  "crates/cake/src/ui.rs:+2647-2657",
+  "crates/cake/src/ui.rs:+2743-2753",
   "crates/cake/tests/ui.rs:+1148-1159",
   "docs/reference.md:+248",
   # "Selector kind: path." is three more words on a slice page
@@ -185,6 +185,106 @@ take = [
   "design/page-budget.json:+33",
   "design/page-budget.json:-21",
   "design/page-budget.json:-33",
+]
+
+
+# The tree check (Bobby 2026-12-12, via the consolidator: our checks verify, not stamp). A
+# Cake-Slice trailer alone is a stamp: cake/slice now bakes the plan at the wip it runs in and
+# fails a head whose tree is not that slice's, naming the paths that differ. Its main.rs and
+# reference.md lines are claimed by line selector; the rest of main.rs is people-while-green's.
+[[slice]]
+id = "tree-check"
+base = "main"
+title = "cake/slice: a pull request passes only when its head's tree is the slice the plan bakes"
+draft = false
+take = [
+  "crates/cake-gh/src/proof.rs",
+  "crates/cake-gh/tests/proof.rs",
+  "crates/cake/tests/cake.rs",
+  "crates/cake/src/main.rs:+67",
+  "crates/cake/src/main.rs:+192-255",
+  "crates/cake/src/main.rs:+261",
+  "crates/cake/src/main.rs:+266-271",
+  "crates/cake/src/main.rs:+1477-1479",
+  "crates/cake/src/main.rs:+1495-1498",
+  "crates/cake/src/main.rs:+3575-3577",
+  "crates/cake/src/main.rs:-65",
+  "crates/cake/src/main.rs:-188-189",
+  "crates/cake/src/main.rs:-199-200",
+  "crates/cake/src/main.rs:-1380-1381",
+  "crates/cake/src/main.rs:-1397",
+  "crates/cake/src/main.rs:-3474",
+  "docs/reference.md:+199",
+  "docs/reference.md:-199",
+]
+
+# Shared verb runs (the consolidator 2026-12-12: GET /api/t/0 on Bobby's tailnet page hung 15 s
+# with no bytes, "fix it with a timeout and a stale-but-served answer"). Each request ran its own
+# `cake show`, minutes on toolpath, and every reload piled one more on. Its ui.rs lines are
+# claimed by line selector; the rest of ui.rs is baker-door's.
+[[slice]]
+id = "verb-runs"
+base = "main"
+title = "cake serve ui: a slow verb runs once, and no request waits on it past six seconds"
+draft = false
+take = [
+  "crates/cake/src/ui.rs:+55-56",
+  "crates/cake/src/ui.rs:+93-96",
+  "crates/cake/src/ui.rs:+112-147",
+  "crates/cake/src/ui.rs:+990-991",
+  "crates/cake/src/ui.rs:+993-1072",
+  "crates/cake/src/ui.rs:+1089",
+  "crates/cake/src/ui.rs:+1177-1178",
+  "crates/cake/src/ui.rs:+1181-1183",
+  "crates/cake/src/ui.rs:+1186",
+  "crates/cake/src/ui.rs:+1189-1193",
+  "crates/cake/src/ui.rs:+3233-3234",
+  "crates/cake/src/ui.rs:+3259-3266",
+  "crates/cake/src/ui.rs:+3338-3394",
+  "crates/cake/src/ui.rs:-53-54",
+  "crates/cake/src/ui.rs:-917",
+  "crates/cake/src/ui.rs:-935-944",
+  "crates/cake/src/ui.rs:-1032-1033",
+  "crates/cake/src/ui.rs:-1036",
+  "crates/cake/src/ui.rs:-1039",
+  "crates/cake/src/ui.rs:-1042",
+]
+
+# One table of operations (Bobby 2026-12-12: "lets make sure we build cli, mcp, amd web-mcp for
+# cake"): the CLI, serve ui's /api, its WebMCP tools and a new `cake mcp` all come from ops.rs,
+# and a test fails when a verb is in one surface and not another. Writes are dry runs that return
+# the apply line. It stands on verb-runs: /api/t/<n> answers from the shared run.
+[[slice]]
+id = "ops-surfaces"
+base = "verb-runs"
+title = "cake: one table of operations; the CLI, /api, WebMCP and a new cake mcp come from it"
+draft = false
+take = [
+  "crates/cake/src/ops.rs",
+  "crates/cake/src/mcp.rs",
+  "crates/cake/tests/surfaces.rs",
+  "crates/cake/src/main.rs:+12",
+  "crates/cake/src/main.rs:+17",
+  "crates/cake/src/main.rs:+70-71",
+  "crates/cake/src/main.rs:+126",
+  "crates/cake/src/main.rs:+1409-1430",
+  "crates/cake/src/main.rs:-122",
+  "crates/cake/src/ui.rs:+540-542",
+  "crates/cake/src/ui.rs:+2989-2996",
+  "crates/cake/src/ui.rs:+3000-3003",
+  "crates/cake/src/ui.rs:+3005-3015",
+  "crates/cake/src/ui.rs:+3024",
+  "crates/cake/src/ui.rs:+3269",
+  "crates/cake/src/ui.rs:+3279-3290",
+  "crates/cake/src/ui.rs:+3293",
+  "crates/cake/src/ui.rs:-490-501",
+  "crates/cake/src/ui.rs:-1831-1843",
+  "crates/cake/src/ui.rs:-2800-2804",
+  "crates/cake/src/ui.rs:-2808-2810",
+  "crates/cake/src/ui.rs:-2812-2813",
+  "crates/cake/src/ui.rs:-2822",
+  "crates/cake/src/ui.rs:-3057",
+  "crates/cake/src/ui.rs:-3069",
 ]
 
 [fridge]
