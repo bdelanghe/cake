@@ -2017,6 +2017,36 @@ fn read_stream(s: &Server, path: &str, wait: std::time::Duration, until: &str) -
 }
 
 #[test]
+fn sitemap_lists_the_top_pages_and_each_answers() {
+    let s = start();
+    let (st, r) = request(&s, "GET", "/sitemap.xml");
+    assert_eq!(st, 200, "{r}");
+    assert!(r.contains("Content-Type: application/xml"), "{r}");
+    let body = body_of(&r);
+    assert!(
+        body.starts_with(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">"
+        ),
+        "{body}"
+    );
+    // absolute https on the Host the request carried
+    let paths: Vec<&str> = body
+        .split("<loc>https://localhost")
+        .skip(1)
+        .map(|p| p.split("</loc>").next().unwrap())
+        .collect();
+    assert_eq!(body.matches("<loc>").count(), paths.len(), "{body}");
+    for want in ["/", "/attention", "/mine", "/how", "/bakers"] {
+        assert!(paths.contains(&want), "{want} is not listed: {paths:?}");
+    }
+    // a page the sitemap names must be one the server answers
+    for p in &paths {
+        assert_eq!(request(&s, "GET", p).0, 200, "{p} is listed but does not answer 200");
+    }
+    assert_eq!(request(&s, "HEAD", "/sitemap.xml").0, 200);
+}
+
+#[test]
 fn api_is_json_read_only_and_listed() {
     let s = start();
     // the listing names every endpoint, and each one it names answers
