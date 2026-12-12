@@ -5,7 +5,7 @@
 # fixed idioms
 1px 2 the visually hidden text (.vh): one device pixel, the standard screen-reader-only clip
 0deg 3 the rest rotation every landing, forking and falling animation ends or starts at
-90deg 1 the awning stripes run across: a direction, not a size
+90deg 2 the awning stripes run across, and so do the chosen panel's: a direction, not a size
 
 # media queries cannot read custom properties; tests/parts.rs holds these to the bp-wide token
 900px 2 the wide breakpoint, equal to the bp-wide token (the shop, and how it works)
