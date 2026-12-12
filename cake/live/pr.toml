@@ -113,8 +113,8 @@ take = [
   "crates/cake/tests/ui.rs:+511",
   "crates/cake/tests/ui.rs:+607-608",
   "crates/cake/tests/ui.rs:+790-795",
-  "crates/cake/tests/ui.rs:+1625-1627",
-  "crates/cake/tests/ui.rs:+2214-2248",
+  "crates/cake/tests/ui.rs:+1652-1654",
+  "crates/cake/tests/ui.rs:+2241-2275",
   "crates/cake/tests/ui.rs:-238",
   "crates/cake/tests/ui.rs:-241",
   "crates/cake/tests/ui.rs:-497-498",
@@ -138,6 +138,22 @@ take = [
   "crates/cake-gh/tests/serve_update.rs",
   "crates/cake/src/main.rs",
   "docs/naming.md",
+]
+
+# Qual tags (Bobby 2026-12-12: "I like the tags we can flag it. flag the pressnece not the
+# absence"): each kind of open claim on a slice is a qual:<kind> label on its PR and a tag on its
+# shop page. Its lines in the shop's two files are claimed by line selector.
+[[slice]]
+id = "qual-tags"
+# its own pull request on main
+base = "main"
+title = "cake serve pr: a qual:<kind> tag for each kind of open claim on a slice, on its PR and its shop page"
+draft = false
+take = [
+  "crates/cake-core/src/qual.rs",
+  "docs/reference.md",
+  "crates/cake/src/ui.rs:+2578-2590",
+  "crates/cake/tests/ui.rs:+1095-1121",
 ]
 
 [fridge]
