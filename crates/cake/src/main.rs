@@ -633,7 +633,8 @@ fn gh_get(client: &cake_gh::client::Client, path: &str) -> Result<serde_json::Va
 /// Ask the people a slice names only while its open PR's checks pass right now: for each want whose
 /// PR is open, ready and has green checks on its head (the branch's required checks included), stop
 /// holding its people back. A want with no such PR, or a read with no client (recorded replies),
-/// keeps them held, so a PR that is new, pending or failing pings nobody.
+/// keeps them held, so a PR that is new, pending or failing pings nobody. A PR whose checks fail has
+/// the people its slice names taken off (`withdraw_people`), to be asked again once it is green.
 fn clear_defer_where_green(
     ws: &mut cake_gh::Wants,
     open: &[cake_gh::Pr],
@@ -665,8 +666,11 @@ fn clear_defer_where_green(
         )?;
         let checks = cake_gh::land::Checks::from_github(&v)?
             .requiring(&v, required.as_deref().unwrap_or(&[]))?;
-        if matches!(checks, cake_gh::land::Checks::Green) {
-            w.defer_people = false;
+        match checks {
+            cake_gh::land::Checks::Green => w.defer_people = false,
+            // red: the people the slice names come off until it is green again
+            cake_gh::land::Checks::Failed(_) => w.withdraw_people = true,
+            _ => {}
         }
     }
     Ok(())

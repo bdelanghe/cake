@@ -30,7 +30,9 @@
 
 - **planning:** the slice's PR is open and ready for review (cake opens no drafts) and free to change. In every repository no
   assignee or reviewer is requested unless that PR's head checks are passing right now, so a slice whose checks are pending or
-  failing pings nobody. Where the base branch's rules require named checks, those are the ones that count.
+  failing pings nobody. When a PR's checks fail, `cake serve pr --update` takes the assignees and reviewers the slice names
+  off it (anyone else GitHub has stays), and asks them again once its checks pass; while they fail, `ice --check` counts
+  people held back as matching the plan. Where the base branch's rules require named checks, those are the ones that count.
 - **plated:** `cake plate <slice>` records the slice's tree and the sha256 of its PR body in `cake.pins`. `cake ice --check` fails if the slice's tree or PR body moves, until `cake unplate <slice>`. The
   glance still prints this phase as `pinned`: changing the word changes every plated body, so it waits for a re-plate.
 - **ready:** every PR is ready for review from the start; people are requested only while its head checks pass.
