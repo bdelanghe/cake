@@ -6,13 +6,18 @@ separately; this directory only produces the static build it serves).
 ## Source of truth
 
 - **Tokens**: `tokens.json` (W3C Design Tokens Community Group format — `$value`, `$type`,
-  `$description`). Colour (the themes, the layers, the cake makers' palette, the cake parts and the
-  shop front), radius, border width, size (tap, gap, text), breakpoint, motion (durations, easings,
-  a tempo that scales them all), tilt angles, sprinkle parameters, shadow and font-family tokens
-  live here, once. State colours mark states and nothing else; a cake picks the names of cake parts
-  (`color.cake`). `gen-tokens.test.ts` checks the contrast, the distance between a cake part and a
-  state, that no raw colour is written outside `tokens.json`, and that every colour a page or
-  drawing names is a token.
+  `$description`). Colour, radius, border width, size (tap, gap, text), breakpoint, motion
+  (durations, easings, a tempo that scales them all), tilt angles, sprinkle parameters, shadow and
+  font-family tokens live here, once.
+  Colour comes in two tiers: `palette` holds the only literal colours, and `text`, `surface`,
+  `state`, `cake`, `shop`, `mark`, `mascot` and `art` each give a palette colour a meaning, for the
+  light theme and for the dark. Only the colours with a meaning are written out, so nothing can use
+  a paint directly. A paint's name says its hue and how strong it is (pale, soft, plain, deep), or,
+  for a shade of one drawing's own, its hue and what it was first mixed for. State colours mark
+  states and nothing else; a cake picks the names of cake parts (`color.cake`).
+  `gen-tokens.test.ts` checks that every colour names a paint and every paint is used, the
+  contrast, the distance between a cake part and a state, that no raw colour is written outside
+  `tokens.json`, and that every colour a page or drawing names is a token.
   `gen-tokens.ts` renders it to `tokens.css` (a `:root` block, a `prefers-color-scheme: dark`
   block guarded against an explicit `data-theme="light"`, and a `[data-theme="dark"]` override for
   a manual switch). `crates/cake/src/ui.rs` `include_str!`s `tokens.css` directly — it holds no

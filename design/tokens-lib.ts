@@ -5,7 +5,14 @@
 // browser; it cannot bundle `node:fs` for it — that split is the whole reason this file exists
 // separately from gen-tokens.ts).
 
-export type ColorToken = { $type: "color"; $value: string; $description?: string };
+/** A paint: a literal colour. Only color.palette holds these. */
+export type PaletteToken = { $value: string; $description?: string };
+/** A colour with a meaning: an alias for the light theme, and one for the dark. */
+export type ColorToken = {
+  $value: string;
+  $extensions: { cake: { dark: string } };
+  $description?: string;
+};
 export type DimensionToken = { $type: "dimension"; $value: string; $description?: string };
 export type FontFamilyToken = { $type: "fontFamily"; $value: string[]; $description?: string };
 export type ShadowToken = {
@@ -26,17 +33,14 @@ export type NumberToken = {
   $extensions?: { "place.cake.control"?: { min: number; max: number; step: number } };
 };
 
+/** The groups that give a colour a meaning, in tokens.css order. The palette is not one: its paints
+ * are never written out, so nothing can use a paint directly. */
+export const COLOR_GROUPS = ["text", "surface", "state", "cake", "shop", "mark", "mascot", "art"] as const;
+export type ColorGroup = (typeof COLOR_GROUPS)[number];
+export type Theme = "light" | "dark";
+
 export interface Tokens {
-  color: {
-    light: Record<string, ColorToken>;
-    dark: Record<string, ColorToken>;
-    layer: Record<string, ColorToken>;
-    mascot: Record<string, ColorToken>;
-    cake: Record<string, ColorToken>;
-    shop: Record<string, ColorToken>;
-    mark: Record<string, ColorToken>;
-    art: Record<string, ColorToken>;
-  };
+  color: { palette: Record<string, PaletteToken> } & Record<ColorGroup, Record<string, ColorToken>>;
   dimension: Record<string, DimensionToken>;
   duration: Record<string, DurationToken>;
   cubicBezier: Record<string, CubicBezierToken>;
@@ -50,22 +54,13 @@ export function cubicBezierValue(v: [number, number, number, number]): string {
   return `cubic-bezier(${v.join(",")})`;
 }
 
-/** Every token whose CSS value is the same in both themes, in tokens.css order after the
- * light colours: the layer, mascot, cake, shop, mark and art colours, then the scalar groups. One list, so
- * render() and flatten() cannot disagree about which groups exist. */
-function fixedTokens(t: Tokens): { name: string; value: string; description: string; type: string; inCss: boolean }[] {
-  const out: { name: string; value: string; description: string; type: string; inCss: boolean }[] = [];
-  const add = (group: Record<string, { $value: unknown; $description?: string }>, type: string, value: (v: any) => string, inCss = true) => {
-    for (const [name, tok] of tokenEntries(group)) out.push({ name, value: value(tok.$value), description: tok.$description ?? "", type, inCss });
+/** Every token that is not a colour, in tokens.css order after the colours: the scalar groups.
+ * One list, so render() and flatten() cannot disagree about which groups exist. */
+function scalarTokens(t: Tokens): { name: string; value: string; description: string; type: string }[] {
+  const out: { name: string; value: string; description: string; type: string }[] = [];
+  const add = (group: Record<string, { $value: unknown; $description?: string }>, type: string, value: (v: any) => string) => {
+    for (const [name, tok] of tokenEntries(group)) out.push({ name, value: value(tok.$value), description: tok.$description ?? "", type });
   };
-  add(t.color.layer, "color", String);
-  add(t.color.mascot, "color", String);
-  add(t.color.cake, "color", String);
-  add(t.color.shop, "color", String);
-  add(t.color.mark, "color", String);
-  // the art colours are for the drawn files only (design/gen-assets.ts): they are tokens, and
-  // they are not custom properties, so no page pays for them and no stylesheet rule can lean on one
-  add(t.color.art, "color", String, false);
   add(t.dimension, "dimension", String);
   add(t.duration, "duration", String);
   add(t.cubicBezier, "cubicBezier", cubicBezierValue);
@@ -76,14 +71,14 @@ function fixedTokens(t: Tokens): { name: string; value: string; description: str
   return out;
 }
 
-/** A token group (color.light, color.layer, ...) may carry its own "$description" alongside its
+/** A token group (color.text, color.state, ...) may carry its own "$description" alongside its
  * tokens (documenting the group, not a token). Entries, with those `$`-prefixed group keys left
  * out. */
 export function tokenEntries<T>(group: Record<string, T>): [string, T][] {
   return Object.entries(group).filter(([k]) => !k.startsWith("$"));
 }
 
-/** An alias like "{color.light.ink}" resolves to the CSS custom property of its last segment
+/** An alias like "{color.text.ink}" resolves to the CSS custom property of its last segment
  * ("--ink"), never to the literal colour: a shadow that names ink must track ink through both
  * themes, not freeze at whichever value it had when tokens.json was read. */
 export function resolveAlias(value: string): string {
@@ -91,6 +86,25 @@ export function resolveAlias(value: string): string {
   if (!m) return value;
   const segs = m[1].split(".");
   return `var(--${segs[segs.length - 1]})`;
+}
+
+/** A colour alias followed to its paint, in one theme. Throws on an alias that names nothing, or
+ * that goes round in a circle, so a misspelt token fails the generator instead of reaching a
+ * page. */
+export function colorValue(t: Tokens, alias: string, theme: Theme, seen: string[] = []): string {
+  const m = alias.match(/^\{color\.([\w-]+)\.([\w-]+)\}$/);
+  if (!m) throw new Error(`${alias}: a colour outside the palette must name another token`);
+  if (seen.includes(alias)) throw new Error(`${[...seen, alias].join(" -> ")}: goes round in a circle`);
+  const [, group, name] = m;
+  if (group === "palette") {
+    const paint = Object.hasOwn(t.color.palette, name) ? t.color.palette[name] : undefined;
+    if (!paint) throw new Error(`${alias}: no such paint`);
+    return paint.$value;
+  }
+  const g = COLOR_GROUPS.includes(group as ColorGroup) ? t.color[group as ColorGroup] : undefined;
+  const tok = g && Object.hasOwn(g, name) ? g[name] : undefined;
+  if (!tok) throw new Error(`${alias}: no such token`);
+  return colorValue(t, theme === "dark" ? tok.$extensions.cake.dark : tok.$value, theme, [...seen, alias]);
 }
 
 // CSS generic font keywords are never quoted; every other family name is, even a one-word one
@@ -105,10 +119,10 @@ export function shadowValue(s: ShadowToken["$value"]): string {
   return `${s.offsetX} ${s.offsetY} ${s.blur} ${resolveAlias(s.color)}`;
 }
 
-/** One flat list of every token, for Storybook's Tokens table: name, the CSS variable it
- * generates, its light and dark value (dark is the same as light when a token has no dark
- * override — the six layer colours and bad-chip/on-layer), its description, and its $type (the
- * table's swatch is decorative; the value is always shown as text too). */
+/** One flat list of every token: name, the CSS variable it generates, its light and dark value (a
+ * colour's as the paint it names), its description, its $type, and for a colour the group that
+ * says what it means. Storybook's Tokens table and the tests read this (the table's swatch is
+ * decorative; the value is always shown as text too). */
 export interface FlatToken {
   name: string;
   cssVar: string;
@@ -116,6 +130,7 @@ export interface FlatToken {
   dark: string;
   description: string;
   type: string;
+  group?: ColorGroup;
   /** false for a token that is no custom property in tokens.css: the art colours, which only
    * the drawn files read. Absent means true. */
   inCss?: boolean;
@@ -123,39 +138,46 @@ export interface FlatToken {
 
 export function flatten(t: Tokens): FlatToken[] {
   const out: FlatToken[] = [];
-  for (const [name, tok] of tokenEntries(t.color.light)) {
-    const d = t.color.dark[name];
-    out.push({
-      name,
-      cssVar: name,
-      light: tok.$value,
-      dark: d ? d.$value : tok.$value,
-      description: tok.$description ?? "",
-      type: "color",
-    });
+  for (const group of COLOR_GROUPS) {
+    for (const [name, tok] of tokenEntries(t.color[group])) {
+      out.push({
+        name,
+        cssVar: name,
+        light: colorValue(t, tok.$value, "light"),
+        dark: colorValue(t, tok.$extensions.cake.dark, "dark"),
+        description: tok.$description ?? "",
+        type: "color",
+        group,
+        // the art colours are for the drawn files only (design/gen-assets.ts): they are tokens, and
+        // they are not custom properties, so no page pays for them and no stylesheet rule can lean on one
+        ...(group === "art" ? { inCss: false } : {}),
+      });
+    }
   }
-  for (const f of fixedTokens(t)) {
-    out.push({ name: f.name, cssVar: f.name, light: f.value, dark: f.value, description: f.description, type: f.type, inCss: f.inCss });
+  for (const f of scalarTokens(t)) {
+    out.push({ name: f.name, cssVar: f.name, light: f.value, dark: f.value, description: f.description, type: f.type });
   }
   return out;
 }
 
 /** Renders tokens.css: byte for byte what `bun design/gen-tokens.ts` writes, so the drift test
- * can call it directly instead of shelling back out to a separate process. */
+ * can call it directly instead of shelling back out to a separate process. Only the colours with a
+ * meaning are written, never the palette; the dark blocks hold the colours whose dark paint is not
+ * their light one. */
 export function render(t: Tokens): string {
-  const root: string[] = [];
-  for (const [name, tok] of tokenEntries(t.color.light)) root.push(`--${name}:${tok.$value}`);
-  for (const f of fixedTokens(t)) if (f.inCss) root.push(`--${f.name}:${f.value}`);
-
-  const dark: string[] = [];
-  for (const [name, tok] of tokenEntries(t.color.dark)) dark.push(`--${name}:${tok.$value}`);
+  const flat = flatten(t).filter((x) => x.inCss !== false);
+  const root = flat.map((x) => `--${x.cssVar}:${x.light}`).join(";");
+  const dark = flat
+    .filter((x) => x.dark !== x.light)
+    .map((x) => `--${x.cssVar}:${x.dark}`)
+    .join(";");
 
   return (
     "/* GENERATED by design/gen-tokens.ts from design/tokens.json. Do not hand-edit: edit\n" +
     " * tokens.json and run `bun design/gen-tokens.ts` (or `node design/gen-tokens.ts`). */\n" +
-    `:root{${root.join(";")}}\n` +
-    `@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){${dark.join(";")}}}\n` +
-    `:root[data-theme="dark"]{${dark.join(";")}}\n`
+    `:root{${root}}\n` +
+    `@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){${dark}}}\n` +
+    `:root[data-theme="dark"]{${dark}}\n`
   );
 }
 
@@ -190,18 +212,18 @@ export const TEXT_PAIRS: [string, string, string][] = [
   ["page", "ink", "the current door in the nav, inverted"],
 ];
 
-/** Every layer colour a chip can be painted in carries --on-layer text, in both themes. */
+/** Every state colour a chip can be painted in carries --on-layer text, in both themes. */
 export function chipBackgrounds(t: Tokens): string[] {
-  return tokenEntries(t.color.layer)
-    .map(([name]) => name)
-    .filter((name) => name !== "on-layer");
+  return tokenEntries(t.color.state).map(([name]) => name);
 }
 
-/** A token's hex in one theme: the dark override when there is one, else its one value. */
-export function colorIn(t: Tokens, theme: "light" | "dark", name: string): string {
-  const pick = t.color[theme]?.[name] ?? t.color.light[name] ?? t.color.layer?.[name] ?? t.color.cake?.[name] ?? t.color.shop?.[name];
-  if (!pick) throw new Error(`no colour token ${name}`);
-  return pick.$value;
+/** A colour token's hex in one theme, by its name, from whichever group gives it its meaning: the
+ * paint its alias names. A paint is not a token: naming one here throws, as does a name nothing
+ * holds. */
+export function colorIn(t: Tokens, theme: Theme, name: string): string {
+  const group = COLOR_GROUPS.find((g) => Object.hasOwn(t.color[g], name) && !name.startsWith("$"));
+  if (!group) throw new Error(`no colour token ${name}`);
+  return colorValue(t, `{color.${group}.${name}}`, theme);
 }
 
 /** Every pair whose contrast cake depends on, as [foreground token, background token, where]: the
@@ -272,9 +294,9 @@ export function tokenControls(t: Tokens): TokenControl[] {
     out.push({ name, category: "size", description: tok.$description ?? "", value: v, unit: m[2], range: onSteps(sizeFloor(name, v), v, screen ? Math.min(v * 2, 100) : v * 2, step) });
   }
   const chips = chipBackgrounds(t);
-  const palette = [...new Set(chips.map((n) => t.color.layer[n].$value))];
+  const choices = [...new Set(chips.map((n) => colorIn(t, "light", n)))];
   for (const name of chips) {
-    out.push({ name, category: "colour", description: t.color.layer[name].$description ?? "", value: t.color.layer[name].$value, unit: "", options: palette });
+    out.push({ name, category: "colour", description: t.color.state[name].$description ?? "", value: colorIn(t, "light", name), unit: "", options: choices });
   }
   return out;
 }
@@ -314,15 +336,6 @@ export const ASSETS_NOT_RENDERED: Record<string, string> = {
   "mark-chocolate.svg": "written by assets/make-marks.ts: the mark's paths with a chocolate palette swapped in, not a template",
 };
 
-/** A colour token's hex in one theme, from any colour group: the theme's own colours first, then
- * the fixed groups (layer, mascot, cake, shop, mark, art). */
-export function hexIn(t: Tokens, theme: "light" | "dark", name: string): string {
-  const groups = [t.color[theme], t.color.light, t.color.layer, t.color.mascot, t.color.cake, t.color.shop, t.color.mark, t.color.art];
-  const pick = groups.find((g) => g && Object.hasOwn(g, name))?.[name];
-  if (!pick) throw new Error(`no colour token ${name}`);
-  return pick.$value;
-}
-
 // a colour-valued attribute or CSS property, and the values it may hold in a template: a
 // {{token}}, or a value that is no colour of its own
 const COLOUR_PROP = /\b(fill|stroke|stop-color|flood-color|lighting-color|color)\s*(=\s*["']|:\s*)([^"';>]*)/g;
@@ -334,7 +347,7 @@ const NOT_A_COLOUR = /^(\{\{[\w-]+\}\}|none|url\(#[\w-]+\)|currentColor|inherit|
 export function renderAsset(t: Tokens, template: string, theme: "light" | "dark"): string {
   const stray = [...template.matchAll(COLOUR_PROP)].map((m) => m[3].trim()).filter((v) => !NOT_A_COLOUR.test(v));
   if (stray.length) throw new Error(`a template holds a colour of its own: ${stray.join(" ")}`);
-  const out = template.replace(/\{\{([\w-]+)\}\}/g, (_, name: string) => hexIn(t, theme, name));
+  const out = template.replace(/\{\{([\w-]+)\}\}/g, (_, name: string) => colorIn(t, theme, name));
   if (out.includes("{{")) throw new Error(`a placeholder is left unfilled: ${out.match(/\{\{[^}]*\}\}?/)![0]}`);
   return out;
 }
