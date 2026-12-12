@@ -50,8 +50,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use cake_core::{cut::Cut, pins::Pins};
@@ -88,6 +88,10 @@ pub struct Ui {
     pub links: Links,
     /// Slice pages by (target, slice) and a digest of everything they are made from.
     cache: Mutex<HashMap<(usize, String), (String, String)>>,
+    /// The slow verb runs (`show`, `serve pr --dry-run`) every page and `/api` request shares.
+    runs: Runs,
+    /// How long a request waits for a run: [`VERB_WAIT`] (a test shortens it).
+    wait: Duration,
     active: AtomicUsize,
     /// `/events` subscribers. One watcher (`watch_shop`) feeds all of them.
     events: Mutex<Events>,
@@ -102,6 +106,42 @@ struct Events {
     last: Option<(String, String)>,
     subscribers: Vec<mpsc::Sender<(String, String)>>,
 }
+
+/// The slow verb runs, by (the wip's directory, the verb): a verb such as `show` on a big wip
+/// takes minutes, and a request that ran its own copy of it piled one more process on every reload
+/// and held its connection until then (GET /api/t/0 hung). So per (wip, verb) at most one run goes
+/// at a time, its last answer is kept, and a request waits for it only [`VERB_WAIT`].
+type Runs = Arc<(Mutex<HashMap<(PathBuf, String), Run>>, Condvar)>;
+
+#[derive(Default)]
+struct Run {
+    /// The digest of what the run asked for last is made from (the verb's arguments, the wip
+    /// commit among them, and the plan, lock, pins and GitHub snapshot).
+    wanted: String,
+    /// The last run that answered: its digest and value. An earlier one is served, said to be
+    /// earlier, while the run for what is wanted now goes.
+    done: Option<(String, Value)>,
+    /// The last run that failed: its digest and why. Not kept as an answer, so asking again retries.
+    failed: Option<(String, String)>,
+    /// The digest of the run going now.
+    going: Option<String>,
+}
+
+/// How long a request waits for a verb's run before it is answered without it: with the last
+/// answer, said to be earlier, or, when there has been none, a 503 to ask again.
+const VERB_WAIT: Duration = Duration::from_secs(6);
+
+/// The error of a verb whose run is still going and has no earlier answer to give.
+#[derive(Debug)]
+struct Pending;
+
+impl std::fmt::Display for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("still being worked out; ask again in a few seconds")
+    }
+}
+
+impl std::error::Error for Pending {}
 
 /// How often the watcher looks at the shop. It sends only when what it sees has changed.
 const WATCH_EVERY: Duration = Duration::from_secs(2);
@@ -914,8 +954,89 @@ impl Ui {
         )
     }
 
-    /// Run a cake verb for the wip with `--json`; its stdout as a JSON value.
+    /// A cake verb's `--json` answer for the wip, shared (see [`Runs`]): this run's, or when it is
+    /// not done within [`VERB_WAIT`] the last one's, or a [`Pending`] error when there is none.
     fn verb(&self, w: &Wip, verb: &[&str]) -> Result<Value> {
+        self.shared(w, verb).map(|(v, _)| v)
+    }
+
+    /// As [`Ui::verb`], with whether the answer is a run of what is wanted now (`true`) or an
+    /// earlier one's (`false`).
+    fn shared(&self, w: &Wip, verb: &[&str]) -> Result<(Value, bool)> {
+        let args = self.verb_args(w, verb)?;
+        let rd = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+        let d = &w.dir;
+        let key = digest(&[
+            args.join("\0"),
+            rd(d.join("plan.toml")),
+            rd(d.join("cake.lock")),
+            rd(d.join("cake.pins")),
+            rd(d.join("github.pulls.json")),
+            rd(d.join("github.stacks.json")),
+        ]);
+        let slot = (w.dir.clone(), verb.join(" "));
+        let (lock, cv) = &*self.runs;
+        let mut runs = lock.lock().map_err(|_| anyhow::anyhow!("cake {}: a run panicked", verb.join(" ")))?;
+        let deadline = Instant::now() + self.wait;
+        loop {
+            let run = runs.entry(slot.clone()).or_default();
+            run.wanted = key.clone();
+            if let Some((k, v)) = &run.done
+                && *k == key
+            {
+                return Ok((v.clone(), true));
+            }
+            if let Some((k, e)) = &run.failed
+                && *k == key
+                && run.going.is_none()
+            {
+                // said once, to the request that waited for it; the next request runs it again
+                let e = e.clone();
+                run.failed = None;
+                bail!("{e}");
+            }
+            if run.going.is_none() {
+                run.going = Some(key.clone());
+                let (all, cake, args, slot, key) = (self.runs.clone(), self.cake.clone(), args.clone(), slot.clone(), key.clone());
+                std::thread::spawn(move || {
+                    let got = run_json(&cake, &args);
+                    let (lock, cv) = &*all;
+                    if let Ok(mut runs) = lock.lock() {
+                        let run = runs.entry(slot).or_default();
+                        run.going = None;
+                        match got {
+                            Ok(v) => run.done = Some((key, v)),
+                            Err(e) => run.failed = Some((key, e)),
+                        }
+                    }
+                    cv.notify_all();
+                });
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return match &run.done {
+                    Some((_, v)) => Ok((v.clone(), false)),
+                    None => Err(Pending.into()),
+                };
+            }
+            runs = cv
+                .wait_timeout(runs, left)
+                .map_err(|_| anyhow::anyhow!("cake {}: a run panicked", verb.join(" ")))?
+                .0;
+        }
+    }
+
+    /// Whether every shared run the wip's pages asked for last answered what was wanted: a page
+    /// built while one was still going, or from an earlier answer, is not kept.
+    fn settled(&self, w: &Wip) -> bool {
+        let Ok(runs) = self.runs.0.lock() else { return false };
+        runs.iter()
+            .filter(|((dir, _), _)| *dir == w.dir)
+            .all(|(_, r)| r.done.as_ref().is_some_and(|(k, _)| *k == r.wanted))
+    }
+
+    /// The arguments of a cake verb for the wip, `--json` and the wip's own files included.
+    fn verb_args(&self, w: &Wip, verb: &[&str]) -> Result<Vec<String>> {
         let d = &w.dir;
         let s = |p: PathBuf| p.to_string_lossy().to_string();
         let mut a: Vec<String> = verb.iter().map(|x| x.to_string()).collect();
@@ -932,16 +1053,7 @@ impl Ui {
             "--pins".into(),
             s(d.join("cake.pins")),
         ]);
-        let o = Command::new(&self.cake).args(&a).output()?;
-        let out = String::from_utf8_lossy(&o.stdout);
-        match serde_json::from_str(out.trim()) {
-            Ok(v) => Ok(v),
-            Err(_) => bail!(
-                "cake {}: {}",
-                verb.join(" "),
-                String::from_utf8_lossy(&o.stderr).trim()
-            ),
-        }
+        Ok(a)
     }
 
     /// What `cake fetch --out github.pulls.json --stacks github.stacks.json` wrote beside the plan.
@@ -1029,17 +1141,23 @@ impl Ui {
             .lock()
             .ok()
             .and_then(|c| c.get(&slot).filter(|(k, _)| *k == key).map(|(_, h)| h.clone()));
-        let html = match hit {
-            Some(h) => h,
+        let (html, settled) = match hit {
+            Some(h) => (h, true),
             None => {
                 let Some(h) = build()? else { return Ok(None) };
-                if let Ok(mut c) = self.cache.lock() {
+                // a page built while a verb's run was going is a stopgap: served, never kept
+                let settled = self.settled(w);
+                if settled && let Ok(mut c) = self.cache.lock() {
                     c.insert(slot, (key, h.clone()));
                 }
-                h
+                (h, settled)
             }
         };
-        Ok(Some(html.replace(PROVENANCE, &self.provenance(w))))
+        let mut said = self.provenance(w);
+        if !settled {
+            said += "<span class=\"vh\">.</span> <span aria-hidden=\"true\">·</span> <strong>still being worked out: parts of this page are from an earlier run, or missing; reload in a little while</strong>";
+        }
+        Ok(Some(html.replace(PROVENANCE, &said)))
     }
 
     /// The page at `path`, with `query` (`baker=`, `page=`); `None` is a 404. A `page` that is not
@@ -3028,6 +3146,8 @@ impl Ui {
             shop_dir,
             links: Links::Changeling,
             cache: Mutex::new(HashMap::new()),
+            runs: Runs::default(),
+            wait: VERB_WAIT,
             active: AtomicUsize::new(0),
             events: Mutex::new(Events::default()),
             watching: AtomicBool::new(false),
@@ -3050,6 +3170,14 @@ fn sitemap(host: &str) -> String {
     }
     x.push_str("</urlset>\n");
     x
+}
+
+/// Run `cake <args>` (a verb with `--json`); its stdout as a JSON value, else what it said.
+fn run_json(cake: &str, args: &[String]) -> std::result::Result<Value, String> {
+    let verb = args.iter().take_while(|a| *a != "--json").cloned().collect::<Vec<_>>().join(" ");
+    let o = Command::new(cake).args(args).output().map_err(|e| format!("cake {verb}: {e}"))?;
+    serde_json::from_str(String::from_utf8_lossy(&o.stdout).trim())
+        .map_err(|_| format!("cake {verb}: {}", String::from_utf8_lossy(&o.stderr).trim()))
 }
 
 /// A JSON reply: no caching (it is live state), GET and HEAD only; HEAD gets the head alone.
@@ -3110,4 +3238,61 @@ pub fn load_targets(path: &Path) -> Result<Targets> {
         bail!("{}: changeling is an https:// address", path.display());
     }
     Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wip in a fresh repo, and a stand-in `cake` that counts its runs and takes a second each.
+    fn world() -> (tempfile::TempDir, Ui) {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        let git = |a: &[&str]| assert!(Command::new("git").current_dir(p).args(a).status().unwrap().success());
+        git(&["init", "-q", "-b", "wip"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "w"]);
+        std::fs::write(p.join("plan.toml"), "").unwrap();
+        let cake = p.join("cake.sh");
+        std::fs::write(
+            &cake,
+            format!("#!/bin/sh\necho x >> '{0}/runs'\nsleep 1\necho \"{{\\\"run\\\":$(wc -l < '{0}/runs' | tr -d ' ')}}\"\n", p.display()),
+        )
+        .unwrap();
+        assert!(Command::new("chmod").args(["+x", &cake.to_string_lossy()]).status().unwrap().success());
+        let targets: Targets = toml::from_str(&format!(
+            "[[wip]]\nrepo = \"o/r\"\nclone = \"{0}\"\nbranch = \"wip\"\ndir = \"{0}\"\n",
+            p.display()
+        ))
+        .unwrap();
+        let mut ui = Ui::new(cake.to_string_lossy().to_string(), targets, vec![], None);
+        ui.wait = Duration::from_millis(200);
+        (t, ui)
+    }
+
+    fn runs(t: &tempfile::TempDir) -> usize {
+        std::fs::read_to_string(t.path().join("runs")).unwrap_or_default().lines().count()
+    }
+
+    #[test]
+    fn a_slow_verb_runs_once_and_a_request_never_waits_for_it_past_the_wait() {
+        let (t, ui) = world();
+        let w = ui.wip(0).unwrap();
+        let started = Instant::now();
+        // nothing earlier to give: a Pending, within the wait, and a second ask joins the same run
+        assert!(ui.shared(w, &["show"]).unwrap_err().is::<Pending>());
+        assert!(ui.shared(w, &["show"]).unwrap_err().is::<Pending>());
+        assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(runs(&t), 1, "two asks, one run");
+        assert_eq!(ui.shared(w, &["show"]).unwrap(), (serde_json::json!({"run": 1}), true));
+        assert!(ui.settled(w));
+        // the plan changes: the earlier answer is served, said to be earlier, while the new run goes
+        std::fs::write(t.path().join("plan.toml"), "# moved\n").unwrap();
+        assert_eq!(ui.shared(w, &["show"]).unwrap(), (serde_json::json!({"run": 1}), false));
+        assert!(!ui.settled(w), "a page built now is not kept");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(ui.shared(w, &["show"]).unwrap(), (serde_json::json!({"run": 2}), true));
+        assert_eq!(runs(&t), 2);
+        assert!(ui.settled(w));
+    }
 }
