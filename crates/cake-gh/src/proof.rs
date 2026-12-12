@@ -1,6 +1,12 @@
 //! `cake/slice`: the proof cake leaves on a pull request it serves (Bobby, 2026-12-10: "proven
 //! would be best"). It passes only when every commit of the pull request names exactly one slice
-//! in a `Cake-Slice` trailer and carries a signature GitHub verified.
+//! in a `Cake-Slice` trailer.
+//!
+//! A signature is not part of the proof. A slice's commits are unsigned on purpose, so the same
+//! wip and plan give the same commits, and what reaches the trunk is signed when it lands
+//! (docs/signing.md, "Who signs what"). A proof that asked for a signature failed on every slice
+//! cake serves, so `cake/slice` was red on every pull request until it landed. The read still
+//! carries `signature.isValid`, and the description says how many commits are signed.
 //!
 //! It is a commit status (`POST /repos/{o}/{r}/statuses/{sha}`, context `cake/slice`), not a check
 //! run: GitHub lets only a GitHub App write check runs, and cake sends as a person through gh. A
@@ -103,8 +109,9 @@ pub fn slice_of(message: &str) -> Option<String> {
     }
 }
 
-/// The status: `success` when every commit names one slice and is verified-signed, else
-/// `failure`, with a description that names the first commit that is not and how many are not.
+/// The status: `success` when every commit names one slice, signed or not, else `failure`, with a
+/// description that names the first commit that does not and how many do not. A passing
+/// description says how many of the commits are signed.
 pub fn verdict(p: &PullCommits) -> (&'static str, String) {
     if p.total > MAX_COMMITS || (p.commits.len() as u64) < p.total {
         return (
@@ -120,20 +127,18 @@ pub fn verdict(p: &PullCommits) -> (&'static str, String) {
         .iter()
         .filter_map(|c| {
             let short = &c.oid[..c.oid.len().min(7)];
-            match (slice_of(&c.message).is_some(), c.verified) {
-                (true, true) => None,
-                (false, true) => Some(format!("{short} names no one slice (Cake-Slice)")),
-                (true, false) => Some(format!("{short} has no verified signature")),
-                (false, false) => Some(format!(
-                    "{short} names no one slice (Cake-Slice) and has no verified signature"
-                )),
-            }
+            slice_of(&c.message)
+                .is_none()
+                .then(|| format!("{short} names no one slice (Cake-Slice)"))
         })
         .collect();
     let n = p.commits.len();
+    let signed = p.commits.iter().filter(|c| c.verified).count();
     let description = match wrong.as_slice() {
-        [] if n == 1 => "its commit names its slice and is signed".to_string(),
-        [] => format!("all {n} commits name their slice and are signed"),
+        [] if n == 1 && signed == 1 => "its commit names its slice (signed)".to_string(),
+        [] if n == 1 => "its commit names its slice (unsigned; signed when it lands)".to_string(),
+        [] if signed == n => format!("all {n} commits name their slice (all signed)"),
+        [] => format!("all {n} commits name their slice ({signed} signed; signed when it lands)"),
         [one] => one.clone(),
         [first, ..] => format!("{first}; {} of {n} commits fail", wrong.len()),
     };

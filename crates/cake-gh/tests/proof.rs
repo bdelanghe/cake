@@ -24,27 +24,34 @@ fn a_slice_is_named_by_one_trailer_in_the_last_paragraph() {
 }
 
 #[test]
-fn it_passes_only_when_every_commit_names_its_slice_and_is_verified() {
+fn it_passes_when_every_commit_names_its_slice_signed_or_not() {
     let good = "a\n\nCake-Slice: s";
     let (st, d) = verdict(&pull(vec![commit("aaaaaaaa1", good, true)]));
-    assert_eq!((st, d.as_str()), ("success", "its commit names its slice and is signed"));
+    assert_eq!((st, d.as_str()), ("success", "its commit names its slice (signed)"));
     let (st, d) = verdict(&pull(vec![commit("aaaaaaaa1", good, true), commit("bbbbbbbb2", good, true)]));
-    assert_eq!((st, d.as_str()), ("success", "all 2 commits name their slice and are signed"));
+    assert_eq!((st, d.as_str()), ("success", "all 2 commits name their slice (all signed)"));
 
+    // a slice's commits are unsigned on purpose (docs/signing.md): that alone passes
     let (st, d) = verdict(&pull(vec![commit("aaaaaaaa1", good, false)]));
-    assert_eq!((st, d.as_str()), ("failure", "aaaaaaa has no verified signature"));
+    assert_eq!(
+        (st, d.as_str()),
+        ("success", "its commit names its slice (unsigned; signed when it lands)")
+    );
+    let (st, d) = verdict(&pull(vec![commit("aaaaaaaa1", good, true), commit("bbbbbbbb2", good, false)]));
+    assert_eq!(
+        (st, d.as_str()),
+        ("success", "all 2 commits name their slice (1 signed; signed when it lands)")
+    );
+
     let (st, d) = verdict(&pull(vec![commit("aaaaaaaa1", "a", true)]));
     assert_eq!((st, d.as_str()), ("failure", "aaaaaaa names no one slice (Cake-Slice)"));
     let (st, d) = verdict(&pull(vec![
         commit("aaaaaaaa1", good, true),
         commit("bbbbbbbb2", "b", false),
-        commit("cccccccc3", good, false),
+        commit("cccccccc3", "c", false),
     ]));
     assert_eq!(st, "failure");
-    assert_eq!(
-        d,
-        "bbbbbbb names no one slice (Cake-Slice) and has no verified signature; 2 of 3 commits fail"
-    );
+    assert_eq!(d, "bbbbbbb names no one slice (Cake-Slice); 2 of 3 commits fail");
     assert!(d.chars().count() <= 140);
 }
 
@@ -76,7 +83,7 @@ fn a_reply_is_read_and_proven_against_its_head() {
         "headRefOid": "f00d",
         "commits": {"totalCount": 2, "nodes": [
             {"commit": {"oid": "1111111a", "message": "a\n\nCake-Slice: s", "signature": {"isValid": true}}},
-            {"commit": {"oid": "2222222b", "message": "b\n\nCake-Slice: s", "signature": null}},
+            {"commit": {"oid": "2222222b", "message": "b\n\nno trailer", "signature": null}},
         ]},
     }}}});
     let p = read(&reply).unwrap();
@@ -96,7 +103,7 @@ fn a_reply_is_read_and_proven_against_its_head() {
     assert_eq!(sent.len(), 1, "one read");
     assert_eq!(r.path, "/repos/o/r/statuses/f00d");
     assert_eq!(r.body["state"], "failure");
-    assert_eq!(r.body["description"], "2222222 has no verified signature");
+    assert_eq!(r.body["description"], "2222222 names no one slice (Cake-Slice)");
 
     assert!(read(&json!({"errors": [{"message": "no"}]})).is_err());
     assert!(read(&json!({"data": {"repository": {"pullRequest": null}}})).is_err());
