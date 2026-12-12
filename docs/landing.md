@@ -8,7 +8,7 @@ This is the part of cake that **merges and pushes**. Everything in the README qu
 
 Every chain is its own queue; each pass lands from the first chain with a ready run (`land::plan_land_after`), and `--apply` repeats until none is ready.
 
-`cake land --queue <file.toml>` and `cake land --github-repo o/r --prs 1,2,3` are a different landing, for pull requests that are not slices: no plan is read, and each pull request's change is signed as one commit by the user's own git key before GitHub squash-merges it, with no bypass. It is described in docs/reference.md, "Landing ordinary pull requests".
+`cake land --queue <file.toml>` and `cake land --github-repo o/r --prs 1,2,3` are a different landing, for pull requests that are not slices: no plan is read, and each pull request's change is signed as one commit by the user's own git key (or, with `--signer github`, made and signed by GitHub, for the account's own pull requests) before GitHub squash-merges it, with no bypass. It is described in docs/reference.md, "Landing ordinary pull requests".
 
 ## Approvals
 

@@ -20,6 +20,31 @@ echo "$*" >> "$D/gh.log"
 if [ "$2" = --hostname ]; then a=$1; shift 3; set -- "$a" "$@"; fi
 body=$(cat)
 reply() { printf 'HTTP/2.0 %s\n\n' "$1"; }
+# GitHub makes a commit itself (`--signer github`): on the branch named, whose head must be the one
+# named; a modified file keeps its mode and a new one is 100644. Needs jq.
+if [ "$2" = graphql ] && printf '%s' "$body" | grep -q createCommitOnBranch; then
+  v=$(printf '%s' "$body" | jq -c .variables)
+  b=$(printf '%s' "$v" | jq -r .branch); head=$(printf '%s' "$v" | jq -r .head)
+  if [ "$(git -C "$O" rev-parse -q --verify "refs/heads/$b")" != "$head" ]; then
+    reply '200 OK'; printf '{"data":null,"errors":[{"message":"Expected branch to point to %s"}]}' "$head"; exit 0
+  fi
+  idx="$D/index.$$"
+  GIT_INDEX_FILE=$idx git -C "$O" read-tree "$head"
+  printf '%s' "$v" | jq -r '.add[] | .path + "\t" + .contents' | while IFS="$(printf '\t')" read -r p c; do
+    blob=$(printf '%s' "$c" | base64 -d | git -C "$O" hash-object -w --stdin)
+    mode=$(git -C "$O" ls-tree "$head" -- "$p" | cut -d' ' -f1)
+    GIT_INDEX_FILE=$idx git -C "$O" update-index --add --cacheinfo "${mode:-100644},$blob,$p"
+  done
+  printf '%s' "$v" | jq -r '.del[] | .path' | while read -r p; do
+    GIT_INDEX_FILE=$idx git -C "$O" update-index --force-remove -- "$p"
+  done
+  tree=$(GIT_INDEX_FILE=$idx git -C "$O" write-tree); rm -f "$idx"
+  msg=$(printf '%s\n\n%s' "$(printf '%s' "$v" | jq -r .headline)" "$(printf '%s' "$v" | jq -r .body)")
+  new=$(git -C "$O" -c user.name=GitHub -c user.email=noreply@github.com commit-tree -p "$head" -m "$msg" "$tree")
+  git -C "$O" update-ref "refs/heads/$b" "$new"
+  echo "$new" >> "$D/github-made"
+  reply '200 OK'; printf '{"data":{"createCommitOnBranch":{"commit":{"oid":"%s"}}}}' "$new"; exit 0
+fi
 if [ "$2" = graphql ]; then
   n=$(printf '%s' "$body" | sed -n 's/.*"id":"PR_\([0-9]*\)".*/\1/p')
   echo false > "$D/pr/$n/draft"
@@ -30,6 +55,18 @@ fi
 method=$3
 path=${4%%\?*}
 case "$method $path" in
+  'GET user')
+    reply '200 OK'; printf '{"login":"me"}' ;;
+  'POST repos/o/r/git/refs')
+    ref=$(printf '%s' "$body" | jq -r .ref); sha=$(printf '%s' "$body" | jq -r .sha)
+    if git -C "$O" rev-parse -q --verify "$ref" > /dev/null; then reply '422 Unprocessable Entity'; printf '{"message":"Reference already exists"}'; exit 0; fi
+    git -C "$O" update-ref "$ref" "$sha"; echo "$ref" >> "$D/refs-made"
+    reply '201 Created'; printf '{"ref":"%s"}' "$ref" ;;
+  'DELETE repos/o/r/git/refs/'*)
+    ref=${path#repos/o/r/git/}
+    if ! git -C "$O" rev-parse -q --verify "$ref" > /dev/null; then reply '422 Unprocessable Entity'; printf '{"message":"Reference does not exist"}'; exit 0; fi
+    git -C "$O" update-ref -d "$ref"
+    reply '204 No Content' ;;
   'GET repos/o/r')
     if [ -f "$D/no-push" ]; then may=false; else may=true; fi
     reply '200 OK'; printf '{"default_branch":"main","full_name":"o/r","permissions":{"push":%s}}' "$may" ;;
@@ -40,7 +77,7 @@ case "$method $path" in
     reply '200 OK'; cat "$D/checks.json" ;;
   'GET repos/o/r/commits/'*)
     sha=${path##*/}
-    if [ ! -f "$D/unverified" ] && git -C "$O" cat-file commit "$sha" 2>/dev/null | sed '/^$/q' | grep -q '^gpgsig '; then v=true; why=valid; else v=false; why=unsigned; fi
+    if [ ! -f "$D/unverified" ] && { git -C "$O" cat-file commit "$sha" 2>/dev/null | sed '/^$/q' | grep -q '^gpgsig ' || grep -qx "$sha" "$D/github-made" 2>/dev/null; }; then v=true; why=valid; else v=false; why=unsigned; fi
     reply '200 OK'; printf '{"sha":"%s","commit":{"verification":{"verified":%s,"reason":"%s"}}}' "$sha" "$v" "$why" ;;
   'PUT repos/o/r/pulls/'*'/merge')
     n=${path%/merge}; n=${n##*/}; d="$D/pr/$n"
@@ -70,8 +107,8 @@ case "$method $path" in
     state=open; merged=false
     case "$(cat "$d/state")" in merged) state=closed; merged=true ;; closed) state=closed ;; esac
     reply '200 OK'
-    printf '{"number":%s,"state":"%s","merged":%s,"merge_commit_sha":"%s","title":"%s","draft":%s,"node_id":"PR_%s","mergeable_state":"%s","head":{"ref":"%s","sha":"%s","repo":{"full_name":"o/r"}},"base":{"ref":"%s"}}' \
-      "$n" "$state" "$merged" "$(cat "$d/merge_commit" 2>/dev/null)" "$(cat "$d/title")" "$(cat "$d/draft")" "$n" "$(cat "$d/mergeable")" "$branch" "$head" "$(cat "$d/base")" ;;
+    printf '{"number":%s,"state":"%s","merged":%s,"merge_commit_sha":"%s","title":"%s","draft":%s,"node_id":"PR_%s","mergeable_state":"%s","head":{"ref":"%s","sha":"%s","repo":{"full_name":"o/r"}},"base":{"ref":"%s"},"user":{"login":"%s"}}' \
+      "$n" "$state" "$merged" "$(cat "$d/merge_commit" 2>/dev/null)" "$(cat "$d/title")" "$(cat "$d/draft")" "$n" "$(cat "$d/mergeable")" "$branch" "$head" "$(cat "$d/base")" "$(cat "$d/author" 2>/dev/null || echo me)" ;;
   *)
     reply '404 Not Found'; printf '{"message":"Not Found"}' ;;
 esac
@@ -1095,6 +1132,107 @@ fn a_held_lock_stops_the_run_and_one_let_go_does_not() {
     assert!(path.exists());
     let o = w.land(&["--github-repo", "o/r", "--prs", "7,8"]);
     assert!(o.status.success(), "{}", all(&o));
+}
+
+/// The stand-in makes GitHub's own commits with jq; without it these tests say so and pass.
+fn has_jq() -> bool {
+    let there = Command::new("jq").arg("--version").output().is_ok_and(|o| o.status.success());
+    if !there {
+        eprintln!("jq is not on PATH: the --signer github tests need it for the stand-in gh");
+    }
+    there
+}
+
+/// `--signer github`: GitHub makes the one commit on a scratch branch at the trunk's tip, as the
+/// account gh acts as. No key signs, the scratch branch is gone after, and what is pushed and
+/// merged is exactly that commit, holding the built tree, an executable keeping its mode.
+#[test]
+fn signer_github_has_github_make_the_commit_and_no_key_signs() {
+    if !has_jq() {
+        return;
+    }
+    let w = world();
+    w.git(&w.seed, &["checkout", "-q", "main"]);
+    std::fs::write(w.seed.join("run.sh"), "#!/bin/sh\necho one\n").unwrap();
+    std::fs::set_permissions(w.seed.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    w.git(&w.seed, &["add", "-A"]);
+    w.git(&w.seed, &["commit", "-q", "-m", "a script"]);
+    w.git(&w.seed, &["push", "-q", &w.origin.to_string_lossy(), "HEAD:refs/heads/main"]);
+    let base = w.at("main");
+    let head = w.branch(
+        "fix/one",
+        "main",
+        &[("a.txt", "one\nTWO\nthree\n"), ("run.sh", "#!/bin/sh\necho TWO\n"), ("new.txt", "new\n")],
+        "shout two",
+    );
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--signer", "github"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("--signer github"), "the line that acts keeps the signer: {}", out(&o));
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--signer", "github", "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 Shout the second line"), "{}", all(&o));
+    assert_eq!(w.signatures(), 0, "no key signed");
+    let heads = w.heads();
+    assert_eq!(heads.len(), 1);
+    let (n, original, made) = heads[0].clone();
+    assert_eq!((n, original), (7, head.clone()));
+    // GitHub's commit: on the trunk's tip, the branch's whole change, the executable still one
+    assert_eq!(w.at(&format!("{made}^")), base);
+    assert_eq!(w.git(&w.origin, &["log", "-1", "--format=%cn", &made]), "GitHub");
+    assert_eq!(
+        w.git(&w.origin, &["diff", "--name-only", &format!("{made}^"), &made]),
+        "a.txt\nnew.txt\nrun.sh"
+    );
+    assert!(w.git(&w.origin, &["ls-tree", &made, "run.sh"]).starts_with("100755 "));
+    assert_eq!(
+        w.git(&w.origin, &["log", "-1", "--format=%B", &made]),
+        "Shout the second line\n\n- shout two"
+    );
+    assert_eq!(w.merge_body(7), json!({ "merge_method": "squash", "sha": made }));
+    // the scratch branch was made at the trunk's tip and is gone
+    let made_refs = std::fs::read_to_string(w.data.join("refs-made")).unwrap();
+    assert_eq!(made_refs.trim(), format!("refs/heads/cake-land/github-sign/7-{}", &base[..12]));
+    assert!(w.git(&w.origin, &["for-each-ref", "refs/heads/cake-land"]).is_empty());
+}
+
+/// `--signer github` signs only the account's own pull requests, and never a change under
+/// `.github/` or one GitHub cannot make exactly: those stop before anything is written.
+#[test]
+fn signer_github_refuses_another_accounts_pr_and_what_it_cannot_make() {
+    if !has_jq() {
+        return;
+    }
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    w.set(7, "author", "someone");
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--signer", "github", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        out(&o).starts_with("stopped: 7 it was opened by someone, and --signer github has GitHub sign as me"),
+        "{}",
+        all(&o)
+    );
+
+    std::fs::create_dir_all(w.seed.join(".github")).unwrap();
+    w.branch("ci/change", "main", &[(".github/ci.yml", "on: push\n")], "change the checks");
+    w.pr(8, "Change the checks", "ci/change", "main", false);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "8", "--signer", "github", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("under .github/, which keeps your own key"), "{}", all(&o));
+
+    assert!(w.writes().is_empty(), "{:?}", w.writes());
+    assert!(!w.data.join("refs-made").exists());
+    assert_eq!(w.signatures(), 0);
+    // the same pull request lands with the user's own key
+    let o = w.land(&["--github-repo", "o/r", "--prs", "8", "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert_eq!(w.signatures(), 1);
+
+    let o = w.land(&["--github-repo", "o/r", "--prs", "8", "--signer", "gpg"]);
+    assert!(!o.status.success());
+    assert!(all(&o).contains("--signer is git or github"), "{}", all(&o));
 }
 
 #[test]
