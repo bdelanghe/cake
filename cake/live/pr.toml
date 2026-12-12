@@ -172,6 +172,11 @@ take = [
   "crates/cake/src/ui.rs:+2603-2613",
   "crates/cake/tests/ui.rs:+1122-1133",
   "docs/reference.md:+248",
+  # "Selector kind: path." is three more words on a slice page
+  "design/page-budget.json:+21",
+  "design/page-budget.json:+33",
+  "design/page-budget.json:-21",
+  "design/page-budget.json:-33",
 ]
 
 [fridge]
