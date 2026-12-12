@@ -386,6 +386,73 @@ fn nobody_is_asked_until_the_prs_checks_are_passing_in_any_repository() {
 }
 
 #[test]
+fn a_red_pr_gives_back_the_people_cake_asked_and_asks_them_again_once_green() {
+    // Bobby 2026-12-12: "make sure nothing in failing is in alex review"
+    let mut c = chain(&["a"]);
+    c.slices[0].reviewers = Some(vec!["octo".into()]);
+    c.slices[0].assignees = Some(vec!["octo".into()]);
+    let mut f = Fake::default();
+    f.run(&plan_pr(&c, "o/r").unwrap()).unwrap();
+    let with = |defer: bool, withdraw: bool| {
+        let mut w = wants(&c).unwrap();
+        for x in &mut w.list {
+            x.defer_people = defer;
+            x.withdraw_people = withdraw;
+        }
+        w
+    };
+    // green: the people the slice names are asked; someone else is asked by hand beside them
+    let (open, stacks) = state(&mut f);
+    f.run(&plan_update_with(&with(false, false), "o/r", &open, &stacks).unwrap().requests)
+        .unwrap();
+    let n = open[0].number;
+    f.handle(
+        "POST",
+        &format!("/repos/o/r/pulls/{n}/requested_reviewers"),
+        json!({"reviewers": ["someone"]}),
+    )
+    .unwrap();
+    let (open, stacks) = state(&mut f);
+    assert_eq!(open[0].reviewers, ["octo", "someone"]);
+    assert_eq!(open[0].assignees, ["octo"]);
+    // red: octo comes off as reviewer and assignee, and that is drift until done; someone stays
+    let u = plan_update_with(&with(true, true), "o/r", &open, &stacks).unwrap();
+    let sent: Vec<(&str, &str)> =
+        u.requests.iter().map(|r| (r.method.as_str(), r.path.as_str())).collect();
+    assert_eq!(
+        sent,
+        [
+            ("DELETE", format!("/repos/o/r/issues/{n}/assignees").as_str()),
+            ("DELETE", format!("/repos/o/r/pulls/{n}/requested_reviewers").as_str()),
+        ]
+    );
+    assert_eq!(u.requests[1].body, json!({"reviewers": ["octo"]}));
+    let fields: Vec<&str> = u.differences.iter().map(|d| d.field.as_str()).collect();
+    assert_eq!(fields, ["assignees", "reviewers"]);
+    f.run(&u.requests).unwrap();
+    let (open, stacks) = state(&mut f);
+    assert_eq!(open[0].reviewers, ["someone"]);
+    assert!(open[0].assignees.is_empty());
+    // still red, people withheld: what ice --check reads matches the plan, nothing to send
+    let u = plan_update_with(&with(true, true), "o/r", &open, &stacks).unwrap();
+    assert!(u.requests.is_empty() && u.differences.is_empty(), "{u:?}");
+    // pending again (a new push): nobody is added, nobody removed
+    let u = plan_update_with(&with(true, false), "o/r", &open, &stacks).unwrap();
+    assert!(u.requests.is_empty() && u.differences.is_empty(), "{u:?}");
+    // green again: octo is asked again (and, green, the plan owns the whole list, as before)
+    let u = plan_update_with(&with(false, false), "o/r", &open, &stacks).unwrap();
+    let back: Vec<(&str, &Value)> = u
+        .requests
+        .iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| (r.path.as_str(), &r.body))
+        .collect();
+    assert_eq!(back.len(), 2, "{u:?}");
+    assert!(back.iter().any(|(_, b)| **b == json!({"assignees": ["octo"]})), "{back:?}");
+    assert!(back.iter().any(|(_, b)| **b == json!({"reviewers": ["octo"]})), "{back:?}");
+}
+
+#[test]
 fn a_draft_left_by_an_earlier_cake_is_marked_ready_and_a_plan_draft_flag_changes_nothing() {
     let mut c = chain(&["a"]);
     // read for old plans, ignored: the plan says draft, the PR is still opened ready
