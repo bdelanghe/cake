@@ -2575,6 +2575,19 @@ impl Ui {
             },
             Err(e) => b += &plain_error("This slice's pull request text", e),
         }
+        // the tags its pull request carries, one for each kind of open claim on the slice: what is
+        // there is flagged, never what is not (Bobby 2026-12-12)
+        if let Ok(records) = cake_core::qual::read(&w.clone, &self.rev(w)?) {
+            let (_, claims) = cake_core::qual::for_slice(id, &[], &records);
+            let tags: Vec<String> = cake_core::qual::labels(&claims)
+                .into_iter()
+                .filter(|l| l.starts_with("qual:"))
+                .map(|l| format!("<span class=\"badge\">{}<span class=\"vh\">,</span></span>", esc(&l)))
+                .collect();
+            if !tags.is_empty() {
+                b += &format!("<p class=\"small\">Tags: {}</p>", tags.join(" "));
+            }
+        }
         b += "</div>";
         // 2. the selector: the rules, not the hunks
         b += "<h2>Selector</h2><div class=\"card\">";
