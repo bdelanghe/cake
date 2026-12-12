@@ -241,24 +241,36 @@ fn pid_exists(pid: i32) -> bool {
 /// to its command instead: the pid's whole command line must be the record's `command`. When
 /// that cannot be read either, the run counts as live.
 pub fn alive(pid: u32, command: &str, started: Option<&str>) -> bool {
+    alive_by(pid, command, started, &Procs { exists: pid_exists, start_time, command_of })
+}
+
+/// What `alive` asks the machine about a pid: whether it exists, when it started, what it runs.
+/// Tests hand it a process table of their own instead of the live one.
+struct Procs {
+    exists: fn(i32) -> bool,
+    start_time: fn(i32) -> Option<String>,
+    command_of: fn(u32) -> Option<String>,
+}
+
+fn alive_by(pid: u32, command: &str, started: Option<&str>, procs: &Procs) -> bool {
     let Ok(p) = i32::try_from(pid) else {
         return false;
     };
-    if !pid_exists(p) {
+    if !(procs.exists)(p) {
         return false;
     }
     if let Some(recorded) = started.filter(|s| !s.is_empty())
-        && let Some(now) = start_time(p)
+        && let Some(now) = (procs.start_time)(p)
     {
         return now == recorded;
     }
-    match command_of(pid) {
+    match (procs.command_of)(pid) {
         Some(running) => {
             let command = command.trim();
             !command.is_empty() && running.trim() == command
         }
         // the pid ended between the two looks, or its command line cannot be read
-        None => pid_exists(p),
+        None => (procs.exists)(p),
     }
 }
 
@@ -1025,19 +1037,53 @@ mod tests {
     /// part of the command a pid runs now is not it.
     #[test]
     fn a_record_with_no_start_time_needs_the_whole_command_line() {
-        let me = std::process::id();
-        // Where the command line cannot be read (macOS's /bin/ps inside a Nix build sandbox), `alive`
-        // can only say the pid exists, so there is no command line to hold a record to.
-        if command_of(me).is_none() {
-            eprintln!("skip: this process's command line cannot be read here");
-            return;
-        }
-        let command = std::env::args().collect::<Vec<_>>().join(" ");
-        assert!(alive(me, &command, None), "{command}");
-        let mut part = command.clone();
-        part.pop();
-        assert!(!alive(me, &part, None), "{part}");
-        assert!(!alive(me, &format!("{command} --one-at-a-time"), None));
+        // a process table of the test's own: pid 4242 exists, started at "t1", runs `cake land --queue q.toml`
+        let table = Procs {
+            exists: |p| p == 4242,
+            start_time: |_| Some("t1".into()),
+            command_of: |_| Some("cake land --queue q.toml".into()),
+        };
+        let command = "cake land --queue q.toml";
+        assert!(alive_by(4242, command, None, &table));
+        assert!(!alive_by(4242, "cake land --queue q.tom", None, &table), "a part of it");
+        assert!(!alive_by(4242, "cake land --queue q.toml --one-at-a-time", None, &table));
+        assert!(!alive_by(4242, "", None, &table), "no command to hold it to");
+        assert!(!alive_by(4243, command, None, &table), "no such pid");
+    }
+
+    /// A pid given again to another process: with a recorded start time the start time decides,
+    /// without one the command line does. Neither reads the live process table.
+    #[test]
+    fn a_pid_given_again_is_not_the_run() {
+        let table = Procs {
+            exists: |p| p == 4242,
+            start_time: |_| Some("t2".into()),
+            command_of: |_| Some("sleep 600".into()),
+        };
+        let command = "cake land --queue q.toml";
+        // started at another time than the record's
+        assert!(!alive_by(4242, command, Some("t1"), &table));
+        assert!(alive_by(4242, command, Some("t2"), &table));
+        // a record with no start time, and a pid that runs another command
+        assert!(!alive_by(4242, command, None, &table));
+        assert!(!alive_by(4242, command, Some(""), &table));
+        // a start time that cannot be read falls back to the command line
+        let unreadable = Procs { start_time: |_| None, ..table };
+        assert!(!alive_by(4242, command, Some("t1"), &unreadable));
+    }
+
+    /// Only when neither the start time nor the command line can be read does a pid that exists
+    /// count as live.
+    #[test]
+    fn a_pid_that_exists_and_cannot_be_read_counts_as_live() {
+        let table = Procs {
+            exists: |p| p == 4242,
+            start_time: |_| None,
+            command_of: |_| None,
+        };
+        assert!(alive_by(4242, "cake land", Some("t1"), &table));
+        assert!(alive_by(4242, "cake land", None, &table));
+        assert!(!alive_by(4243, "cake land", None, &table));
     }
 
     #[test]
