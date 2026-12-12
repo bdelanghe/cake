@@ -125,6 +125,21 @@ take = [
   "crates/cake/tests/ui.rs:-1566",
 ]
 
+# People only while green (Bobby 2026-12-12: "make sure nothing in failing is in alex review"):
+# a red PR gives back the assignees and reviewers its slice names, and gets them again once green.
+[[slice]]
+id = "people-while-green"
+# its own pull request on main: no file of it is in another slice
+base = "main"
+title = "cake serve pr: a red PR gives back the people cake asked, and asks them again once green"
+draft = false
+take = [
+  "crates/cake-gh/src/lib.rs",
+  "crates/cake-gh/tests/serve_update.rs",
+  "crates/cake/src/main.rs",
+  "docs/naming.md",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"
