@@ -113,8 +113,8 @@ take = [
   "crates/cake/tests/ui.rs:+511",
   "crates/cake/tests/ui.rs:+607-608",
   "crates/cake/tests/ui.rs:+790-795",
-  "crates/cake/tests/ui.rs:+1652-1654",
-  "crates/cake/tests/ui.rs:+2241-2275",
+  "crates/cake/tests/ui.rs:+1664-1666",
+  "crates/cake/tests/ui.rs:+2253-2287",
   "crates/cake/tests/ui.rs:-238",
   "crates/cake/tests/ui.rs:-241",
   "crates/cake/tests/ui.rs:-497-498",
@@ -154,6 +154,24 @@ take = [
   "docs/reference.md",
   "crates/cake/src/ui.rs:+2578-2590",
   "crates/cake/tests/ui.rs:+1095-1121",
+]
+
+# Selector kinds (Bobby 2026-12-12: "similarly we should see if the cake was built from semantic
+# selectors. it shold be"): each slice's shop page names the kinds of rule it is cut by, and a
+# slice cut by named selectors alone is tagged sel:semantic. It stands on qual-tags: the same files.
+[[slice]]
+id = "sel-tags"
+base = "qual-tags"
+title = "cake: each slice names its selector kinds; one cut by named selectors alone is tagged sel:semantic"
+draft = false
+take = [
+  "crates/cake-core/src/resolve.rs",
+  "crates/cake-core/src/qual.rs:+472",
+  "crates/cake-core/src/qual.rs:+504-515",
+  "crates/cake-core/src/qual.rs:+653-686",
+  "crates/cake/src/ui.rs:+2604-2614",
+  "crates/cake/tests/ui.rs:+1122-1133",
+  "docs/reference.md:+248",
 ]
 
 [fridge]
