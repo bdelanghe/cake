@@ -1033,6 +1033,33 @@ fn the_qualifier_is_the_claim_the_title_and_body_are_rendered_from() {
     assert!(get(&s, "/t/0/s/two").contains("No claim yet"));
 }
 
+#[test]
+fn a_slice_page_flags_each_kind_of_open_claim_as_its_pull_requests_tag_and_never_an_absent_one() {
+    let s = start_with_intent();
+    let line = |id: &str, kind: &str, extra: &str| {
+        format!(
+            "{{\"metabox\":\"1\",\"type\":\"annotation\",\"subject\":\"a.txt\",\"issuer\":\"seat:t\",\"created_at\":\"2026-12-02T00:00:01Z\",\"id\":\"{id}\",\"body\":{{\"kind\":\"{kind}\",\"summary\":\"{kind} {id}\",\"tags\":[\"slice:one\"]{extra}}}}}\n"
+        )
+    };
+    let w = s.dir.parent().unwrap().join("work");
+    let mut q = std::fs::read_to_string(w.join(".qual")).unwrap();
+    q += &line("pass1", "pass", "");
+    q += &line("con1", "concern", "");
+    // a blocker superseded by a pass is gone, and so is its tag
+    q += &line("blk1", "blocker", "");
+    q += &line("pass2", "pass", ",\"supersedes\":\"blk1\"");
+    std::fs::write(w.join(".qual"), q).unwrap();
+    git(&w, &["add", "-A"]);
+    git(&w, &["commit", "-qm", "claims"]);
+    let b = get(&s, "/t/0/s/one");
+    let tag = |t: &str| format!("<span class=\"badge\">{t}<span class=\"vh\">,</span></span>");
+    let tags = format!("<p class=\"small\">Tags: {} {}</p>", tag("qual:concern"), tag("qual:pass"));
+    assert!(b.contains(&tags), "{b}");
+    assert!(!b.contains("qual:blocker"), "a superseded claim's tag stays: {b}");
+    // a slice with no claim has no tags line at all: nothing marks what is missing
+    assert!(!get(&s, "/t/0/s/two").contains("Tags:"));
+}
+
 /// A served PR for slice `one`, as the snapshot's list holds it.
 fn serve_one(s: &Server, extra: serde_json::Value) {
     let golden = std::fs::read_to_string(
