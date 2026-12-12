@@ -24,3 +24,15 @@ export function guideHtml(guide) {
     "</div>"
   );
 }
+
+// A part whose fragment is a bare list item, as the page writes it inside its own list, and the list a story (and the
+// accessibility check) puts around it so the item is not an orphan: the page's own list for that part.
+export const LISTS = {
+  "slice-card": { open: '<ul class="slices" role="list">', close: "</ul>" },
+};
+
+/** A part's fragment as it stands on a page: inside its list when it is a list item, else as it is. */
+export function inList(name, html) {
+  const list = LISTS[name];
+  return list ? list.open + html + list.close : html;
+}

@@ -49,6 +49,14 @@ States: served, planned.
 - Do: Show its state as a shape, not only a colour.
 - Don't: Put a planned slice on a plate. It has not left the cake.
 
+### slice-card
+
+States: merged, open, failing, draft, planned.
+
+- When to use: For one slice of a plan as a pull request, in the list on its cake's screen.
+- Do: Say the state in a word beside the sticker.
+- Don't: Tell a state by the sticker's colour alone.
+
 ### baker
 
 States: sugarplum, bdelanghe.

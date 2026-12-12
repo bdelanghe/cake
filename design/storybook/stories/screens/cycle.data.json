@@ -1,20 +1,32 @@
 {
-  "about": "A made-up cycle, like the parts' own fixtures: the baker sugarplum's two weeks before the fair. A goal is a cake and a step is a slice. No real plan is in this file. Each goal names the cake part that draws it, each step the slice part and, when it has one, the status mark; the count a drawing shows is the part's own, so the steps of the goal below match the cake it names.",
+  "about": "A made-up cycle, like the parts' own fixtures: the baker sugarplum's two weeks before the fair. A goal is a cake and a step is a slice. No real plan is in this file. Each goal on the shelf names the cake part that draws it. The goal on its stand names its cake part and, in order, the state of each step's pull request card; the card's number, words and title are the part's own, and the cake part shows as many slices served as there are cards with a pull request.",
   "name": "Two weeks to the fair",
   "shelf": [
-    { "name": "Open the fair stall", "cake": "open", "href": "/c/sugarplum/fair-stall" },
-    { "name": "Fit the second oven", "cake": "scored", "href": "/c/sugarplum/second-oven" },
-    { "name": "Print the price list", "cake": "nearly-gone", "href": "/c/sugarplum/price-list" }
+    {
+      "name": "Open the fair stall",
+      "cake": "open",
+      "href": "/c/sugarplum/fair-stall"
+    },
+    {
+      "name": "Fit the second oven",
+      "cake": "scored",
+      "href": "/c/sugarplum/second-oven"
+    },
+    {
+      "name": "Print the price list",
+      "cake": "nearly-gone",
+      "href": "/c/sugarplum/price-list"
+    }
   ],
   "goal": {
     "name": "Open the fair stall",
     "cake": "on-its-stand",
     "steps": [
-      { "name": "Book the pitch", "slice": "served", "href": "/c/sugarplum/fair-stall/book-the-pitch" },
-      { "name": "Paint the sign", "slice": "served", "href": "/c/sugarplum/fair-stall/paint-the-sign" },
-      { "name": "Bake the samples", "slice": "planned", "mark": "pinned", "href": "/c/sugarplum/fair-stall/bake-the-samples" },
-      { "name": "Price the boxes", "slice": "planned", "href": "/c/sugarplum/fair-stall/price-the-boxes" },
-      { "name": "Pack the van", "slice": "planned", "mark": "fridge", "href": "/c/sugarplum/fair-stall/pack-the-van" }
+      "merged",
+      "open",
+      "failing",
+      "draft",
+      "planned"
     ]
   }
 }

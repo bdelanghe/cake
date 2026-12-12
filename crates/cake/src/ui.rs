@@ -715,6 +715,41 @@ pub(crate) fn changeling_pr(at: Option<&str>, repo: &str, n: u64) -> Option<Stri
     ))
 }
 
+/// A pull request card from plain values: the list item `Ui::card` writes for a slice, and what
+/// the `slice-card` part shows (`parts.rs`), so a story and the page are the same markup. `href`
+/// is the slice's own screen, already escaped; `pr` is the pull request's number and its checks in
+/// words, `None` for a slice that is only planned; `review` is the link to review it, or nothing.
+pub(crate) fn pr_card(href: &str, state: PrState, pr: Option<(u64, &str)>, title: &str, pinned: bool, review: &str) -> String {
+    let mut words = vec![state.word()];
+    if let Some((_, checks)) = pr {
+        words.push(checks);
+    }
+    if pinned {
+        words.push("pinned");
+    }
+    let badges: String = words
+        .iter()
+        .enumerate()
+        .map(|(k, x)| {
+            format!(
+                "<span class=\"badge{}\">{x}<span class=\"vh\">,</span></span>",
+                if k == 0 { " state" } else { "" }
+            )
+        })
+        .collect();
+    let num = pr.map_or_else(String::new, |(number, _)| {
+        format!(
+            "<span class=\"pr-num\"><span aria-hidden=\"true\">#</span><span class=\"vh\">PR </span>{number}<span class=\"vh\">,</span></span>"
+        )
+    });
+    format!(
+        "<li><a class=\"slice pr st-{}\" href=\"{href}\">{}{num}<span class=\"badges\">{badges}</span><span class=\"slice-name\">{}</span></a>{review}</li>",
+        state.word(),
+        art::pr_sticker(state),
+        esc(title)
+    )
+}
+
 impl Ui {
     fn wip(&self, i: usize) -> Result<&Wip> {
         self.targets
@@ -2157,40 +2192,16 @@ impl Ui {
     /// in Changeling. A screen reader reads the link as "PR 151, open, checks passing, <title>":
     /// the words are in the page in that order, and the picture is skipped.
     fn card(&self, i: usize, w: &Wip, sl: &cake_core::cut::Slice, pr: Option<&Pr>, pinned: bool) -> String {
-        let state = pr.map_or(PrState::Planned, Pr::state);
-        let title = pr.map_or_else(|| sl.outcome.as_deref().unwrap_or(&sl.title), |p| p.title.as_str());
-        let mut words = vec![state.word()];
-        if let Some(p) = pr {
-            words.push(p.checks());
-        }
-        if pinned {
-            words.push("pinned");
-        }
-        let badges: String = words
-            .iter()
-            .enumerate()
-            .map(|(k, x)| {
-                format!(
-                    "<span class=\"badge{}\">{x}<span class=\"vh\">,</span></span>",
-                    if k == 0 { " state" } else { "" }
-                )
-            })
-            .collect();
-        let num = pr.map_or_else(String::new, |p| {
-            format!(
-                "<span class=\"pr-num\"><span aria-hidden=\"true\">#</span><span class=\"vh\">PR </span>{}<span class=\"vh\">,</span></span>",
-                p.number
-            )
-        });
         let review = pr
             .and_then(|p| changeling_pr(self.targets.changeling.as_deref(), &w.repo, p.number))
             .unwrap_or_default();
-        format!(
-            "<li><a class=\"slice pr st-{}\" href=\"/t/{i}/s/{}\">{}{num}<span class=\"badges\">{badges}</span><span class=\"slice-name\">{}</span></a>{review}</li>",
-            state.word(),
-            esc(&sl.id),
-            art::pr_sticker(state),
-            esc(title)
+        pr_card(
+            &format!("/t/{i}/s/{}", esc(&sl.id)),
+            pr.map_or(PrState::Planned, Pr::state),
+            pr.map(|p| (p.number, p.checks())),
+            pr.map_or_else(|| sl.outcome.as_deref().unwrap_or(&sl.title), |p| p.title.as_str()),
+            pinned,
+            &review,
         )
     }
 
