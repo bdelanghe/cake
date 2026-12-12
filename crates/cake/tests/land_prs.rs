@@ -1183,8 +1183,7 @@ fn a_second_live_run_on_the_same_repo_is_refused() {
 
 /// A pid is given again to other processes (in a fresh container, the same pid with the same
 /// command line is common): a running record whose pid exists, runs its command, but started at
-/// another time is an older run's, stale, and refuses nothing. A pid that runs another command
-/// is stale too.
+/// another time is an older run's, stale, and refuses nothing.
 #[test]
 fn a_running_record_whose_pid_was_given_again_is_stale_and_refuses_nothing() {
     let w = world();
@@ -1195,11 +1194,9 @@ fn a_running_record_whose_pid_was_given_again_is_stale_and_refuses_nothing() {
     let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     v["pid_start"] = json!("1");
     std::fs::write(&path, v.to_string()).unwrap();
-    // and one whose pid (this test's) runs another command than its own
-    let other = "20261210T090000Z-cake-land";
-    let mut o_v = record(other, "running", std::process::id());
-    o_v["repo"] = json!("o/r");
-    std::fs::write(w.dir.join("runs").join(format!("{other}.json")), o_v.to_string()).unwrap();
+    // (a pid that runs another command than the record's is held stale by the unit tests in
+    // runs.rs, over a process table of their own: a live pid's command line cannot be read in
+    // every build sandbox)
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
         .arg("runs")
         .env("RUNS_DIR", w.dir.join("runs"))
@@ -1207,7 +1204,6 @@ fn a_running_record_whose_pid_was_given_again_is_stale_and_refuses_nothing() {
         .unwrap();
     let text = out(&o);
     assert!(text.contains(&format!("{id}: stale (pid ")), "{text}");
-    assert!(text.contains(&format!("{other}: stale (pid ")), "{text}");
     let o = w.land(&["--queue", &queue, "--apply"]);
     assert!(o.status.success(), "{}", all(&o));
     assert_eq!(w.signatures(), 2, "{}", all(&o));
