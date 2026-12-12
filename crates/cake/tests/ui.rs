@@ -465,6 +465,8 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     assert_eq!(b.matches("id=\"day-more\"").count(), 1, "{b}");
     // the most urgent rule first: another wip branch, before a wip that is behind
     assert!(b.contains("<span class=\"day-name\">gamma</span>"), "{b}");
+    // other wip branches are about the repository's branches: the name stands alone under that shout
+    assert!(b.contains("<span class=\"day-loud\">Too many wips!</span><span class=\"day-name\">gamma</span>"), "{b}");
     assert!(b.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{b}");
     // the cake of the day is the grand one: a crown and sparkles, and confetti when the page opens
     assert_eq!(b.matches("class=\"sparkle\"").count(), 4, "{b}");
@@ -530,12 +532,17 @@ fn what_needs_him_is_one_thing_a_screen_with_every_word_and_one_action() {
     assert!(a.contains("<h1>What needs you</h1>"), "{a}");
     assert!(a.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{a}");
     assert!(a.contains("<a href=\"/c/o/gamma\">Open the gamma cake</a>"), "{a}");
+    // other wip branches: the name alone
+    assert!(a.contains("<h2 class=\"day-name\">gamma</h2>"), "{a}");
     let a = get(&s, "/attention?page=2");
     assert!(a.contains("The wip of o/alpha is 3 commits behind main, so no slice can be served. Standing it on main is fleet work, not yours, and it is pending."), "{a}");
     // standing is never his: no card tells him to run cake stand
     assert!(!a.contains("run cake stand"), "{a}");
+    // a wip that is behind, or whose plan is missing: what needs him is the wip, and the heading says so
+    assert!(a.contains("<h2 class=\"day-name\"><span class=\"day-kind\">the wip of </span>alpha</h2>"), "{a}");
     let a = get(&s, "/attention?page=3");
     assert!(a.contains("o/beta has pull requests open but its plan is not in the repository."), "{a}");
+    assert!(a.contains("<h2 class=\"day-name\"><span class=\"day-kind\">the wip of </span>beta</h2>"), "{a}");
     // a plan that is there but has no slices is not called missing, and its next step is true
     let a = get(&s, "/attention?page=4");
     assert!(
