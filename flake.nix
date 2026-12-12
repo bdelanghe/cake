@@ -33,12 +33,59 @@
             nativeCheckInputs = [ pkgs.git ];
           });
         };
+      # The design system's Storybook as a static site, built from this commit alone: the parts this very cake writes
+      # (`cake ui parts`), the component stories generated from them, then `storybook build`. A host serves the result
+      # as it is, so what it shows is derived from the commit it pins and never built by hand. npm's packages come from
+      # the lock: the hash below changes only when design/storybook/package-lock.json does, and is printed by
+      #   nix run --inputs-from . nixpkgs#prefetch-npm-deps -- design/storybook/package-lock.json
+      design = pkgs: cake:
+        let fs = pkgs.lib.fileset; in
+        pkgs.buildNpmPackage {
+          pname = "cake-design";
+          version = "0.1.0";
+          # design/ and the images its stories show; nothing generated is in the flake's source (design/.gitignore)
+          src = fs.toSource {
+            root = ./.;
+            fileset = fs.unions [ ./design ./assets ];
+          };
+          npmRoot = "design/storybook";
+          npmDeps = pkgs.fetchNpmDeps {
+            name = "cake-design-npm-deps";
+            src = fs.toSource {
+              root = ./design/storybook;
+              fileset = fs.unions [ ./design/storybook/package.json ./design/storybook/package-lock.json ];
+            };
+            hash = "sha256-n2mexw0sR00wwM0cNBUp8YlVlMOMul8kq5w5sukgb+I=";
+          };
+          # as CI installs them (`npm ci --ignore-scripts`): no package's install script runs
+          npmFlags = [ "--ignore-scripts" ];
+          npmRebuildFlags = [ "--ignore-scripts" ];
+          nativeBuildInputs = [ cake ];
+          buildPhase = ''
+            runHook preBuild
+            cake ui parts --out design/parts
+            cd design/storybook
+            node scripts/generate-stories.mjs
+            STORYBOOK_DISABLE_TELEMETRY=1 node_modules/.bin/storybook build -o "$out"
+            # Storybook's note of when and with what it was built: no page reads it, and it differs every build
+            rm -f "$out/project.json"
+            runHook postBuild
+          '';
+          # the site is the whole output; there is no npm package to install
+          installPhase = ''
+            runHook preInstall
+            test -f "$out/index.html" && test -f "$out/index.json"
+            runHook postInstall
+          '';
+        };
     in {
       packages = forAll (pkgs:
         let b = build pkgs; in {
           inherit (b) default;
           # The dependencies alone: what CI pushes to the binary cache so a machine build skips compiling them.
           deps = b.deps;
+          # The Storybook, built: `nix build .#design` (design/README.md).
+          design = design pkgs b.default;
         });
       # `cake hub proxy` as a per-user service (nix/hm-module.nix): services.cake-hub, a launchd agent on darwin and a
       # systemd user service on Linux. It changes no caller; switching callers over is the owner's home config.
