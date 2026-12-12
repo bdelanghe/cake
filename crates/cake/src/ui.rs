@@ -370,6 +370,10 @@ const PINS: usize = 3;
 const FRIDGE: usize = 4;
 /// The cakes on one screen of the window's shelf.
 const WINDOW: usize = 3;
+/// Beside the shop snapshots: `stand/<owner>/<name>.json`, the last `cake stand --all` outcome of
+/// a repository that is no target of this page, kept there by the host that stands the shop's
+/// rows (`stood`).
+pub const STAND_DIR: &str = "stand";
 /// The pull requests listed on the screen of a cake with no wip; past them, "And more."
 const OTHER_PULLS: usize = 5;
 /// The slices (his open pull requests) listed on one screen of a cake that is not a configured
@@ -1566,11 +1570,31 @@ impl Ui {
     /// the record `cake watch` overwrites each pass, at the entry's `stand_record` or beside the
     /// plan. `None` when no such entry exists, or its record is missing, does not parse, or carries
     /// no time.
+    ///
+    /// A repository with no such entry may still have been stood: a host that runs `cake stand
+    /// --all` over the shop's own rows (no target of this page) keeps each outcome at
+    /// `<shop_dir>/stand/<owner>/<name>.json` ([`STAND_DIR`]). That record is read the same way,
+    /// and only for the wip branch it names.
     fn stood(&self, repo: &str, branch: Option<&str>) -> Option<Value> {
         let w = self.targets.wips.iter().find(|w| {
             w.repo == repo && (w.stand || w.stand_record.is_some()) && branch.is_none_or(|b| w.branch == b)
-        })?;
-        let rec = crate::standing::read_record(w)?;
+        });
+        let rec = match w {
+            Some(w) => crate::standing::read_record(w)?,
+            None => {
+                let (owner, name) = repo.split_once('/')?;
+                let ok = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\']);
+                if !ok(owner) || !ok(name) {
+                    return None;
+                }
+                let at = self.shop_dir.as_ref()?.join(STAND_DIR).join(owner).join(format!("{name}.json"));
+                let rec: Value = serde_json::from_str(&std::fs::read_to_string(at).ok()?).ok()?;
+                if rec["repo"].as_str() != Some(repo) || branch.is_some_and(|b| rec["branch"].as_str() != Some(b)) {
+                    return None;
+                }
+                rec
+            }
+        };
         rec["at"].as_u64().filter(|&t| t > 0)?;
         Some(rec)
     }
@@ -1626,9 +1650,17 @@ impl Ui {
         let snapshot_at = observed.and_then(instant);
         // a stand skipped because another run held the clone or the fetch failed says nothing
         // about the wip: the snapshot's own rule holds
+        // A stand that could not finish also still speaks for a newer snapshot that counts exactly
+        // the lag the stand saw: neither main nor origin's wip has moved since. (`cake stand --apply`
+        // asks for a fresh snapshot when it ends, so a stand waiting for his signature would
+        // otherwise turn back into "pending" at the next snapshot.)
         let fresh = stood.filter(|rec| {
-            snapshot_at.is_some_and(|s| rec["at"].as_u64().is_some_and(|at| at > s))
-                && rec["transient"].as_str().is_none_or(str::is_empty)
+            let newer = snapshot_at.is_some_and(|s| rec["at"].as_u64().is_some_and(|at| at > s));
+            let same_lag = crate::standing::STUCK.contains(&rec["state"].as_str().unwrap_or(""))
+                && behind > 0
+                && rec["behind"].as_u64() == Some(behind)
+                && rec["at"].as_u64().is_some_and(|at| at > 0);
+            (newer || same_lag) && rec["transient"].as_str().is_none_or(str::is_empty)
         });
         if let Some(rec) = fresh {
             use crate::standing as st;
