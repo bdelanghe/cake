@@ -1,8 +1,8 @@
-use cake_gh::proof::{Commit, PullCommits, prove, query, read, slice_of, status, verdict};
+use cake_gh::proof::{Commit, PullCommits, Tree, head_slice, prove, query, read, slice_of, status, verdict, verdict_tree};
 use serde_json::json;
 
 fn commit(oid: &str, message: &str, verified: bool) -> Commit {
-    Commit { oid: oid.into(), message: message.into(), verified }
+    Commit { oid: oid.into(), message: message.into(), verified, tree: format!("t-{oid}") }
 }
 
 fn pull(commits: Vec<Commit>) -> PullCommits {
@@ -98,6 +98,7 @@ fn a_reply_is_read_and_proven_against_its_head() {
         },
         "o/r",
         3,
+        &mut |_, _, _| panic!("a head that names no slice has no tree to check"),
     )
     .unwrap();
     assert_eq!(sent.len(), 1, "one read");
@@ -107,4 +108,46 @@ fn a_reply_is_read_and_proven_against_its_head() {
 
     assert!(read(&json!({"errors": [{"message": "no"}]})).is_err());
     assert!(read(&json!({"data": {"repository": {"pullRequest": null}}})).is_err());
+}
+
+#[test]
+fn the_heads_tree_must_be_the_slice_the_plan_bakes() {
+    let good = "feat: x\n\nCake-Slice: x";
+    let mut p = pull(vec![commit("aaaaaaaa1", good, false)]);
+    assert_eq!(head_slice(&p), None, "only the head commit's trailer picks the slice");
+    p.head = "aaaaaaaa1".into();
+    assert_eq!(head_slice(&p), Some(("x".into(), "t-aaaaaaaa1".into())));
+    let wip = "0123456789abcdef0123456789abcdef01234567".to_string();
+
+    let (st, d) = verdict_tree(&p, Some(&Tree::Same { slice: "x".into(), wip: wip.clone() }));
+    assert_eq!(st, "success", "{d}");
+    assert!(d.starts_with("tree is slice x at wip 0123456;"), "{d}");
+
+    let paths = vec!["a.rs".into(), "b.rs".into(), "c.rs".into(), "d.rs".into()];
+    let (st, d) = verdict_tree(&p, Some(&Tree::Differs { slice: "x".into(), wip: wip.clone(), paths }));
+    assert_eq!((st, d.as_str()), ("failure", "tree is not slice x at wip 0123456: a.rs, b.rs (+2 more)"));
+
+    let (st, d) = verdict_tree(&p, Some(&Tree::NotPlanned { slice: "x".into(), wip: wip.clone() }));
+    assert_eq!((st, d.as_str()), ("failure", "names slice x, which the plan at wip 0123456 does not have"));
+
+    // a trailer failure is said first, whatever the tree
+    let bad = pull(vec![commit("aaaaaaaa1", "no trailer", true)]);
+    assert_eq!(verdict_tree(&bad, None).1, "aaaaaaa names no one slice (Cake-Slice)");
+
+    // prove hands the head's slice and tree to the check, and its answer decides
+    let reply = json!({"data": {"repository": {"pullRequest": {
+        "headRefOid": "f00d",
+        "commits": {"totalCount": 1, "nodes": [
+            {"commit": {"oid": "f00d", "message": good, "tree": {"oid": "beef"}, "signature": null}},
+        ]},
+    }}}});
+    let mut asked = vec![];
+    let (_, r) = prove(&mut |_| Ok((200, reply.clone())), "o/r", 3, &mut |s, t, h| {
+        asked.push((s.to_string(), t.to_string(), h.to_string()));
+        Ok(Tree::Differs { slice: s.into(), wip: wip.clone(), paths: vec!["a.rs".into()] })
+    })
+    .unwrap();
+    assert_eq!(asked, [("x".to_string(), "beef".to_string(), "f00d".to_string())]);
+    assert_eq!(r.body["state"], "failure");
+    assert_eq!(r.body["description"], "tree is not slice x at wip 0123456: a.rs");
 }

@@ -52,8 +52,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use cake_core::{cut::Cut, pins::Pins};
@@ -90,6 +90,10 @@ pub struct Ui {
     pub links: Links,
     /// Slice pages by (target, slice) and a digest of everything they are made from.
     cache: Mutex<HashMap<(usize, String), (String, String)>>,
+    /// The slow verb runs (`show`, `serve pr --dry-run`) every page and `/api` request shares.
+    runs: Runs,
+    /// How long a request waits for a run: [`VERB_WAIT`] (a test shortens it).
+    wait: Duration,
     active: AtomicUsize,
     /// `/events` subscribers. One watcher (`watch_shop`) feeds all of them.
     events: Mutex<Events>,
@@ -104,6 +108,42 @@ struct Events {
     last: Option<(String, String)>,
     subscribers: Vec<mpsc::Sender<(String, String)>>,
 }
+
+/// The slow verb runs, by (the wip's directory, the verb): a verb such as `show` on a big wip
+/// takes minutes, and a request that ran its own copy of it piled one more process on every reload
+/// and held its connection until then (GET /api/t/0 hung). So per (wip, verb) at most one run goes
+/// at a time, its last answer is kept, and a request waits for it only [`VERB_WAIT`].
+type Runs = Arc<(Mutex<HashMap<(PathBuf, String), Run>>, Condvar)>;
+
+#[derive(Default)]
+struct Run {
+    /// The digest of what the run asked for last is made from (the verb's arguments, the wip
+    /// commit among them, and the plan, lock, pins and GitHub snapshot).
+    wanted: String,
+    /// The last run that answered: its digest and value. An earlier one is served, said to be
+    /// earlier, while the run for what is wanted now goes.
+    done: Option<(String, Value)>,
+    /// The last run that failed: its digest and why. Not kept as an answer, so asking again retries.
+    failed: Option<(String, String)>,
+    /// The digest of the run going now.
+    going: Option<String>,
+}
+
+/// How long a request waits for a verb's run before it is answered without it: with the last
+/// answer, said to be earlier, or, when there has been none, a 503 to ask again.
+const VERB_WAIT: Duration = Duration::from_secs(6);
+
+/// The error of a verb whose run is still going and has no earlier answer to give.
+#[derive(Debug)]
+struct Pending;
+
+impl std::fmt::Display for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("still being worked out; ask again in a few seconds")
+    }
+}
+
+impl std::error::Error for Pending {}
 
 /// How often the watcher looks at the shop. It sends only when what it sees has changed.
 const WATCH_EVERY: Duration = Duration::from_secs(2);
@@ -497,18 +537,9 @@ fn count(n: u64, what: &str) -> String {
     }
 }
 
-/// The read-only WebMCP tools every screen offers an agent in the page: one per CLI verb, each
-/// fetching the matching `/api/*` body (the same JSON the command prints). `document.modelContext`
-/// first, `navigator.modelContext` after it; a browser with neither, or a refusal, is ignored.
-/// No tool writes anything: the shop answers GET and HEAD only.
-const WEBMCP_SCRIPT: &str = "<script type=\"text/javascript\">(function(){var c=document.modelContext||(navigator&&navigator.modelContext);if(!c||typeof c.registerTool!=='function')return;\
-var A={readOnlyHint:true,untrustedContentHint:true};\
-function get(u){return fetch(u,{headers:{accept:'application/json'}}).then(function(r){return r.text()}).then(function(t){return{content:[{type:'text',text:t}]}})}\
-function reg(t){try{Promise.resolve(c.registerTool(t)).catch(function(){})}catch(e){}}\
-reg({name:'cake_shop',title:'Cakes in the shop',description:'Read-only. Every cake in the shop, by baker, with its slices. Same data as `cake shop --owner <owner> --json`. Optional baker narrows it to one owner.',inputSchema:{type:'object',properties:{baker:{type:'string'}}},annotations:A,execute:function(a){var b=a&&a.baker;return get('/api/shop'+(b?'?baker='+encodeURIComponent(b):''))}});\
-reg({name:'cake_show',title:'One cake',description:'Read-only. One cake and its slices, n being the target number from cake_shop. Same data as `cake show --json`.',inputSchema:{type:'object',properties:{n:{type:'integer',minimum:0}},required:['n']},annotations:A,execute:function(a){return get('/api/t/'+encodeURIComponent(String(a&&a.n)))}});\
-reg({name:'cake_attention',title:'What needs attention',description:'Read-only. What needs him, most urgent first. Same data as `cake show --foryou --json`.',inputSchema:{type:'object',properties:{}},annotations:A,execute:function(){return get('/api/attention')}});\
-})()</script>";
+/// The read-only WebMCP tools every screen offers an agent in the page, rendered from cake's one
+/// table of operations (ops.rs): one per op with an `/api` route, each fetching it.
+const WEBMCP_SCRIPT: crate::ops::WebMcpScript = crate::ops::WebMcpScript;
 
 /// Rewrites each `<time data-local>` as the day it is in the viewer's own time zone (`1 December`).
 const LOCAL_DAY_SCRIPT: &str ="<script>for(const t of document.querySelectorAll('time[data-local]')){const d=new Date(t.dateTime);if(!isNaN(d))t.textContent=d.toLocaleDateString(undefined,{day:'numeric',month:'long'})}</script>";
@@ -956,8 +987,89 @@ impl Ui {
         )
     }
 
-    /// Run a cake verb for the wip with `--json`; its stdout as a JSON value.
+    /// A cake verb's `--json` answer for the wip, shared (see [`Runs`]): this run's, or when it is
+    /// not done within [`VERB_WAIT`] the last one's, or a [`Pending`] error when there is none.
     fn verb(&self, w: &Wip, verb: &[&str]) -> Result<Value> {
+        self.shared(w, verb).map(|(v, _)| v)
+    }
+
+    /// As [`Ui::verb`], with whether the answer is a run of what is wanted now (`true`) or an
+    /// earlier one's (`false`).
+    fn shared(&self, w: &Wip, verb: &[&str]) -> Result<(Value, bool)> {
+        let args = self.verb_args(w, verb)?;
+        let rd = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+        let d = &w.dir;
+        let key = digest(&[
+            args.join("\0"),
+            rd(d.join("plan.toml")),
+            rd(d.join("cake.lock")),
+            rd(d.join("cake.pins")),
+            rd(d.join("github.pulls.json")),
+            rd(d.join("github.stacks.json")),
+        ]);
+        let slot = (w.dir.clone(), verb.join(" "));
+        let (lock, cv) = &*self.runs;
+        let mut runs = lock.lock().map_err(|_| anyhow::anyhow!("cake {}: a run panicked", verb.join(" ")))?;
+        let deadline = Instant::now() + self.wait;
+        loop {
+            let run = runs.entry(slot.clone()).or_default();
+            run.wanted = key.clone();
+            if let Some((k, v)) = &run.done
+                && *k == key
+            {
+                return Ok((v.clone(), true));
+            }
+            if let Some((k, e)) = &run.failed
+                && *k == key
+                && run.going.is_none()
+            {
+                // said once, to the request that waited for it; the next request runs it again
+                let e = e.clone();
+                run.failed = None;
+                bail!("{e}");
+            }
+            if run.going.is_none() {
+                run.going = Some(key.clone());
+                let (all, cake, args, slot, key) = (self.runs.clone(), self.cake.clone(), args.clone(), slot.clone(), key.clone());
+                std::thread::spawn(move || {
+                    let got = run_json(&cake, &args);
+                    let (lock, cv) = &*all;
+                    if let Ok(mut runs) = lock.lock() {
+                        let run = runs.entry(slot).or_default();
+                        run.going = None;
+                        match got {
+                            Ok(v) => run.done = Some((key, v)),
+                            Err(e) => run.failed = Some((key, e)),
+                        }
+                    }
+                    cv.notify_all();
+                });
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return match &run.done {
+                    Some((_, v)) => Ok((v.clone(), false)),
+                    None => Err(Pending.into()),
+                };
+            }
+            runs = cv
+                .wait_timeout(runs, left)
+                .map_err(|_| anyhow::anyhow!("cake {}: a run panicked", verb.join(" ")))?
+                .0;
+        }
+    }
+
+    /// Whether every shared run the wip's pages asked for last answered what was wanted: a page
+    /// built while one was still going, or from an earlier answer, is not kept.
+    fn settled(&self, w: &Wip) -> bool {
+        let Ok(runs) = self.runs.0.lock() else { return false };
+        runs.iter()
+            .filter(|((dir, _), _)| *dir == w.dir)
+            .all(|(_, r)| r.done.as_ref().is_some_and(|(k, _)| *k == r.wanted))
+    }
+
+    /// The arguments of a cake verb for the wip, `--json` and the wip's own files included.
+    fn verb_args(&self, w: &Wip, verb: &[&str]) -> Result<Vec<String>> {
         let d = &w.dir;
         let s = |p: PathBuf| p.to_string_lossy().to_string();
         let mut a: Vec<String> = verb.iter().map(|x| x.to_string()).collect();
@@ -974,16 +1086,7 @@ impl Ui {
             "--pins".into(),
             s(d.join("cake.pins")),
         ]);
-        let o = Command::new(&self.cake).args(&a).output()?;
-        let out = String::from_utf8_lossy(&o.stdout);
-        match serde_json::from_str(out.trim()) {
-            Ok(v) => Ok(v),
-            Err(_) => bail!(
-                "cake {}: {}",
-                verb.join(" "),
-                String::from_utf8_lossy(&o.stderr).trim()
-            ),
-        }
+        Ok(a)
     }
 
     /// What `cake fetch --out github.pulls.json --stacks github.stacks.json` wrote beside the plan.
@@ -1071,17 +1174,23 @@ impl Ui {
             .lock()
             .ok()
             .and_then(|c| c.get(&slot).filter(|(k, _)| *k == key).map(|(_, h)| h.clone()));
-        let html = match hit {
-            Some(h) => h,
+        let (html, settled) = match hit {
+            Some(h) => (h, true),
             None => {
                 let Some(h) = build()? else { return Ok(None) };
-                if let Ok(mut c) = self.cache.lock() {
+                // a page built while a verb's run was going is a stopgap: served, never kept
+                let settled = self.settled(w);
+                if settled && let Ok(mut c) = self.cache.lock() {
                     c.insert(slot, (key, h.clone()));
                 }
-                h
+                (h, settled)
             }
         };
-        Ok(Some(html.replace(PROVENANCE, &self.provenance(w))))
+        let mut said = self.provenance(w);
+        if !settled {
+            said += "<span class=\"vh\">.</span> <span aria-hidden=\"true\">·</span> <strong>still being worked out: parts of this page are from an earlier run, or missing; reload in a little while</strong>";
+        }
+        Ok(Some(html.replace(PROVENANCE, &said)))
     }
 
     /// The page at `path`, with `query` (`baker=`, `page=`); `None` is a 404. A `page` that is not
@@ -1878,19 +1987,6 @@ impl Ui {
                 (owner, shelf)
             })
             .collect()
-    }
-
-    /// `GET /api/`: the endpoints, each with the command that prints the same thing.
-    fn api_index() -> Value {
-        serde_json::json!({
-            "endpoints": [
-                {"path": "/api/", "what": "this list", "cli": null},
-                {"path": "/api/shop", "what": "the cakes of every baker (add ?baker=<owner> for one)", "cli": "cake shop --owner <owner> --json"},
-                {"path": "/api/t/<n>", "what": "one cake's slices, n the target number", "cli": "cake show --json --wip <rev> --repo <clone>"},
-                {"path": "/api/attention", "what": "what needs him, most urgent first", "cli": "cake show --foryou --json"},
-                {"path": "/events", "what": "server-sent events: the /api/shop body on connect, then again only when it changes", "cli": null},
-            ],
-        })
     }
 
     /// `GET /api/shop`: the cakes the shop window draws, by baker, as the screens read them
@@ -2890,20 +2986,33 @@ impl Ui {
         if path == "/events" {
             return self.events_stream(s, method, query);
         }
-        let rest = path.strip_prefix("/api/").unwrap_or("");
-        let seg: Vec<&str> = if rest.is_empty() { vec![] } else { rest.split('/').collect() };
-        let (status, body) = match seg.as_slice() {
-            [] => ("200 OK", Self::api_index().to_string()),
-            ["shop"] => match self.api_shop(query) {
+        // a route is answered only when cake's table of operations (ops.rs) declares it, so /api/
+        // lists exactly what answers; a declared route with no arm here is a 404 its test catches
+        let found = if path == "/api" || path == "/api/" { None } else { crate::ops::route(path) };
+        let cap = |k: &str| found.as_ref().and_then(|(_, c)| c.iter().find(|(n, _)| *n == k)).map(|(_, v)| v.as_str());
+        let mut headers = "";
+        let (status, body) = match found.as_ref().map(|(op, _)| op.name) {
+            None if path == "/api" || path == "/api/" => ("200 OK", crate::ops::api_index().to_string()),
+            Some("cake_shop") => match self.api_shop(query) {
                 Some(v) => ("200 OK", v.to_string()),
                 None => ("404 Not Found", err("no such baker")),
             },
-            ["attention"] => ("200 OK", self.api_attention().to_string()),
-            // exactly what `cake show --json` prints for the target
-            ["t", n] => match self.idx(n).and_then(|i| self.wip(i)) {
+            Some("cake_attention") => ("200 OK", self.api_attention().to_string()),
+            // exactly what `cake show --json` prints for the target: this wip's, or within VERB_WAIT
+            // an earlier run's (and a header says so), or a 503 to ask again; never a hung request
+            Some("cake_show") => match self.idx(cap("n").unwrap_or("")).and_then(|i| self.wip(i)) {
                 Err(_) => ("404 Not Found", err("no such target")),
-                Ok(w) => match self.verb(w, &["show"]) {
-                    Ok(v) => ("200 OK", v.to_string()),
+                Ok(w) => match self.shared(w, &["show"]) {
+                    Ok((v, fresh)) => {
+                        if !fresh {
+                            headers = "X-Cake-Earlier: an earlier run's answer; this wip's is still being worked out\r\n";
+                        }
+                        ("200 OK", v.to_string())
+                    }
+                    Err(e) if e.is::<Pending>() => {
+                        headers = "Retry-After: 5\r\n";
+                        ("503 Service Unavailable", err(&format!("this target is {e}")))
+                    }
                     Err(e) => (
                         "500 Internal Server Error",
                         err(&format!("this target cannot be shown right now: {}", plain_why("This target", &e))),
@@ -2912,7 +3021,7 @@ impl Ui {
             },
             _ => ("404 Not Found", err("no such endpoint: GET /api/ lists them")),
         };
-        json_reply(s, method, status, &body)
+        reply_with(s, method, status, "application/json", headers, &body)
     }
 
     /// `GET /events`: server-sent events. One `shop` event with the `/api/shop` body when the
@@ -3121,6 +3230,8 @@ impl Ui {
             shop_dir,
             links: Links::Changeling,
             cache: Mutex::new(HashMap::new()),
+            runs: Runs::default(),
+            wait: VERB_WAIT,
             active: AtomicUsize::new(0),
             events: Mutex::new(Events::default()),
             watching: AtomicBool::new(false),
@@ -3145,9 +3256,17 @@ fn sitemap(host: &str) -> String {
     x
 }
 
+/// Run `cake <args>` (a verb with `--json`); its stdout as a JSON value, else what it said.
+fn run_json(cake: &str, args: &[String]) -> std::result::Result<Value, String> {
+    let verb = args.iter().take_while(|a| *a != "--json").cloned().collect::<Vec<_>>().join(" ");
+    let o = Command::new(cake).args(args).output().map_err(|e| format!("cake {verb}: {e}"))?;
+    serde_json::from_str(String::from_utf8_lossy(&o.stdout).trim())
+        .map_err(|_| format!("cake {verb}: {}", String::from_utf8_lossy(&o.stderr).trim()))
+}
+
 /// A JSON reply: no caching (it is live state), GET and HEAD only; HEAD gets the head alone.
 fn json_reply(s: &mut TcpStream, method: &str, status: &str, body: &str) -> Result<()> {
-    reply(s, method, status, "application/json", body)
+    reply_with(s, method, status, "application/json", "", body)
 }
 
 /// A no-cache reply of `content_type`, GET and HEAD only; HEAD gets the head alone.
@@ -3158,8 +3277,20 @@ fn reply(
     content_type: &str,
     body: &str,
 ) -> Result<()> {
+    reply_with(s, method, status, content_type, "", body)
+}
+
+/// As [`reply`], with `headers`: further header lines, each ending in CRLF.
+fn reply_with(
+    s: &mut TcpStream,
+    method: &str,
+    status: &str,
+    content_type: &str,
+    headers: &str,
+    body: &str,
+) -> Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: GET, HEAD\r\n{headers}\r\n",
         body.len()
     );
     s.write_all(head.as_bytes())?;
@@ -3203,4 +3334,61 @@ pub fn load_targets(path: &Path) -> Result<Targets> {
         bail!("{}: changeling is an https:// address", path.display());
     }
     Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wip in a fresh repo, and a stand-in `cake` that counts its runs and takes a second each.
+    fn world() -> (tempfile::TempDir, Ui) {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        let git = |a: &[&str]| assert!(Command::new("git").current_dir(p).args(a).status().unwrap().success());
+        git(&["init", "-q", "-b", "wip"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "w"]);
+        std::fs::write(p.join("plan.toml"), "").unwrap();
+        let cake = p.join("cake.sh");
+        std::fs::write(
+            &cake,
+            format!("#!/bin/sh\necho x >> '{0}/runs'\nsleep 1\necho \"{{\\\"run\\\":$(wc -l < '{0}/runs' | tr -d ' ')}}\"\n", p.display()),
+        )
+        .unwrap();
+        assert!(Command::new("chmod").args(["+x", &cake.to_string_lossy()]).status().unwrap().success());
+        let targets: Targets = toml::from_str(&format!(
+            "[[wip]]\nrepo = \"o/r\"\nclone = \"{0}\"\nbranch = \"wip\"\ndir = \"{0}\"\n",
+            p.display()
+        ))
+        .unwrap();
+        let mut ui = Ui::new(cake.to_string_lossy().to_string(), targets, vec![], None);
+        ui.wait = Duration::from_millis(200);
+        (t, ui)
+    }
+
+    fn runs(t: &tempfile::TempDir) -> usize {
+        std::fs::read_to_string(t.path().join("runs")).unwrap_or_default().lines().count()
+    }
+
+    #[test]
+    fn a_slow_verb_runs_once_and_a_request_never_waits_for_it_past_the_wait() {
+        let (t, ui) = world();
+        let w = ui.wip(0).unwrap();
+        let started = Instant::now();
+        // nothing earlier to give: a Pending, within the wait, and a second ask joins the same run
+        assert!(ui.shared(w, &["show"]).unwrap_err().is::<Pending>());
+        assert!(ui.shared(w, &["show"]).unwrap_err().is::<Pending>());
+        assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(runs(&t), 1, "two asks, one run");
+        assert_eq!(ui.shared(w, &["show"]).unwrap(), (serde_json::json!({"run": 1}), true));
+        assert!(ui.settled(w));
+        // the plan changes: the earlier answer is served, said to be earlier, while the new run goes
+        std::fs::write(t.path().join("plan.toml"), "# moved\n").unwrap();
+        assert_eq!(ui.shared(w, &["show"]).unwrap(), (serde_json::json!({"run": 1}), false));
+        assert!(!ui.settled(w), "a page built now is not kept");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(ui.shared(w, &["show"]).unwrap(), (serde_json::json!({"run": 2}), true));
+        assert_eq!(runs(&t), 2);
+        assert!(ui.settled(w));
+    }
 }
