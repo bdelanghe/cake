@@ -9,9 +9,11 @@ name: baseline
 # by local path, so bumping it bumps them all.
 on:
   pull_request:
+  # check.yml's `eat` starts this on each slice head it pushes (its token's pull_request runs wait for approval)
+  workflow_dispatch:
 
 concurrency:
-  group: baseline-${{ github.event.pull_request.number }}
+  group: baseline-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
