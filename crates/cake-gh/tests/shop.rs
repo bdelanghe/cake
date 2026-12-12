@@ -7,7 +7,7 @@ mod common;
 
 use cake_gh::shop::{
     BATCH, count_pulls, count_slices, counter, heads, heads_data, html, iso_day, loose, render, repos, shop, shop_all,
-    shop_of,
+    shop_of, shop_one,
 };
 use common::golden;
 use serde_json::{Value, json};
@@ -90,6 +90,52 @@ fn the_shop_has_one_row_per_unarchived_repo_that_has_the_branch() {
     assert_eq!(r.plan_slices, Some(2));
     assert_eq!(r.other_wips, ["wip/old"]);
     assert!(!r.other_wips_more);
+}
+
+/// `--repo o/r`: one GET of that repo and one GraphQL read naming only it; never `/user`, never the
+/// owner's listing (a workflow's own token can do neither).
+#[test]
+fn one_repo_is_read_without_listing_the_owner_or_asking_who_the_caller_is() {
+    let mut gets: Vec<String> = vec![];
+    let mut get = |p: &str| -> anyhow::Result<Value> {
+        gets.push(p.into());
+        if p == "/repos/bdelanghe/cake" {
+            let all = golden("github/shop/repos-bdelanghe.json");
+            return Ok(all
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["name"] == "cake")
+                .unwrap()
+                .clone());
+        }
+        getter(p)
+    };
+    let mut asked = vec![];
+    let mut post = |q: &Value| -> anyhow::Result<Value> {
+        asked.push(q.clone());
+        poster(q)
+    };
+    let rows = shop_one(
+        &mut get,
+        &mut post,
+        "bdelanghe/cake",
+        "wip/bdelanghe",
+        "bdelanghe",
+    )
+    .unwrap();
+    drop((get, post));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].repo, "cake");
+    assert_eq!(rows[0].plan_slices, Some(2));
+    assert_eq!(gets, ["/repos/bdelanghe/cake"]);
+    assert_eq!(asked.len(), 1);
+    let v = &asked[0]["variables"];
+    assert_eq!(
+        (&v["owner"], &v["n0"]),
+        (&json!("bdelanghe"), &json!("cake"))
+    );
+    assert!(v.get("n1").is_none(), "no other repo is asked about: {v}");
 }
 
 /// Every repo is read in one GraphQL read per batch, never a REST call per repo: the branch, the

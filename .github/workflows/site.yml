@@ -1,0 +1,78 @@
+name: site
+# Builds the public shop (cake.place) as static files and checks that nothing private is in them.
+# It DEPLOYS NOTHING: no token but the workflow's own read-only one, no secret. A deploy job comes
+# in a later PR, after the Cloudflare token and the domain's DNS exist (site/README.md).
+#
+# Two builds, one cake binary:
+# - the demo (made-up bakery, site/build.sh), for the shape of the site and its gate;
+# - the live shop (site/build-live.sh): the real bdelanghe/cake and no other repo, read with the
+#   workflow's own GITHUB_TOKEN (contents and pull requests, read). Its output is the artifact.
+# Both go through site/gate.sh, which fails the run on any other owner, repo or tailnet host.
+#
+# On a push to main (the cake's own landing), on a pull request that touches the site, and daily
+# (a PR's state and CI move without a push). GitHub-hosted runners: the repository is public, so
+# they are free; the self-hosted pool in check.yml is for the merge gate and is not used here.
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'site/**'
+      - 'crates/**'
+      - 'assets/**'
+      - 'design/tokens.css'
+      - 'Cargo.lock'
+      - '.github/workflows/site.yml'
+  pull_request:
+    paths:
+      - 'site/**'
+      - 'crates/**'
+      - 'assets/**'
+      - 'design/tokens.css'
+      - 'Cargo.lock'
+      - '.github/workflows/site.yml'
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: site-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v7.0.1; the whole history and every branch: the live build reads the wip
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: cargo build (the one crate; both builds need the cake binary)
+        run: cargo build --locked -p cake
+      - name: the privacy gate catches what it should
+        run: site/gate.sh --self-test
+      - name: the demo shop (a made-up bakery, cake serve ui --demo, crawled)
+        run: site/build.sh target/debug/cake "$RUNNER_TEMP/demo"
+      - name: nothing private in the demo
+        run: site/gate.sh "$RUNNER_TEMP/demo"
+      - name: the live shop (bdelanghe/cake alone, cake serve ui --public, crawled)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: site/build-live.sh target/debug/cake site/out
+      - name: nothing but bdelanghe/cake in the live shop
+        run: site/gate.sh --live site/out
+      # actions/upload-artifact v7.0.2: the folder a later deploy job would publish, to look at
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: site
+          path: site/out
+          retention-days: 7
+          if-no-files-found: error

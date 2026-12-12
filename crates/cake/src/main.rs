@@ -76,9 +76,9 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*; each cake it starts gets T as $CAKE_TARGETS
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
-  shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE]   every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only. The snapshot also holds the owner's bakehouse (one GraphQL read): every non-archived repo the token sees, ranked by its default branch's last commit, with fork, mirror, push rights (whether cake can serve there), GitHub's language colours and topics, its workspace packages (crates/*, packages/*), its description as GitHub renders it, the take-aways other repos' plans label for it (`take-away:<repo>`), and storefront art seeded from the owner; --no-forks, --no-mirrors and --recent-days N leave repos out of the window and count them; --as LOGIN is whose wip and PRs (default: the token's login)
+  shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE] [--repo o/r [--as USER]]   (--repo: that one repo only, no listing of the owner, no /user call and none of the owner-wide reads, for a token that sees only it) every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only. The snapshot also holds the owner's bakehouse (one GraphQL read): every non-archived repo the token sees, ranked by its default branch's last commit, with fork, mirror, push rights (whether cake can serve there), GitHub's language colours and topics, its workspace packages (crates/*, packages/*), its description as GitHub renders it, the take-aways other repos' plans label for it (`take-away:<repo>`), and storefront art seeded from the owner; --no-forks, --no-mirrors and --recent-days N leave repos out of the window and count them; --as LOGIN is whose wip and PRs (default: the token's login)
   shop --targets T [--out-dir DIR]   one shop snapshot per bakehouse: each owner of a [[wip]] target and each [[bakehouse]] table (owner, gh_user, no_forks, no_mirrors, recent_days, branch), written as DIR/shop-<owner>.json (DIR defaults to T's directory); a bakehouse with gh_user is read with that gh login's token, set for its run alone
-  serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]...   read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
+  serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]... [--demo | --public]   (--demo: no diff link; --public: diff links to github.com; neither names a tailnet address, for a crawl that is published) read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
   land ... [--sign auto|touch-id|passkey] [--sign-wait SECONDS]   empathic/*: cake merges nothing there without Bobby's own signature over exactly the merge it sends, `cake land: squash-merge <repo>#<n> into <base> at head <sha>`. cake shows that line and asks for the signature itself, by Touch ID on Bobby's Mac; if that is cancelled or there is no signer, nothing is sent. Only a build with the `passkey` feature (the packaged cake has none, and no setting turns it on) also takes `--sign passkey`, and when Touch ID is cancelled or absent prints ONE https link to sign with a passkey (works from iPhone), then waits --sign-wait seconds (default 900; 0 prints the link and stops). The gate is cake's own; GitHub does not enforce it. The signature is verified against Bobby's key compiled into cake, recorded in the audit line and named in the squash commit. No chitin message id is involved
@@ -1586,72 +1586,83 @@ fn main() -> Result<()> {
             // every repo of --owner that has --branch, against its default branch: read-only
             let client = cake_gh::client::Client::ambient(&arg(&args, "--github", "gh"));
             let get = &mut |p: &str| gh_get(&client, p);
-            // whose wip and PRs: --as, else the token's own login
+            // --repo o/r: that one repo only (never the owner's other repos, never `/user`), for a
+            // token that sees only it (a workflow's own); the owner-wide reads below are skipped
+            let only = arg(&args, "--repo", "");
+            // whose wip and PRs: --as, else the token's own login (with --repo: the repo's owner)
             let user = match arg(&args, "--as", "").as_str() {
+                "" if !only.is_empty() => only.split('/').next().unwrap_or_default().to_string(),
                 "" => cake_gh::shop::login(get)?,
                 u => u.to_string(),
             };
-            let owner = arg(&args, "--owner", "empathic");
+            let owner = match only.as_str() {
+                "" => arg(&args, "--owner", "empathic"),
+                o => o.split('/').next().unwrap_or_default().to_string(),
+            };
             let branch = arg(&args, "--branch", &format!("wip/{user}"));
             // `no_wip`: the repos without the branch where the user has open PRs (work that is not a wip)
-            // the repo listing is read once, for the rows and for `loose` below
-            let listed = cake_gh::shop::repos(get, &owner, &user)?;
-            // one GraphQL read per 50 repos for the rest, never one REST call per repo
-            let (rows, no_wip) = cake_gh::shop::shop_of(
-                &mut |q: &serde_json::Value| gh_graphql_heads(&client, q),
-                &owner,
-                &branch,
-                &user,
-                &listed,
-            )?;
-            let policy = cake_gh::bakehouse::Policy {
-                no_forks: args.iter().any(|a| a == "--no-forks"),
-                no_mirrors: args.iter().any(|a| a == "--no-mirrors"),
-                recent_days: match arg(&args, "--recent-days", "").as_str() {
-                    "" => None,
-                    d => Some(d.parse().map_err(|_| anyhow::anyhow!("--recent-days takes a number of days"))?),
-                },
+            // the repo listing is read once, for the rows and for `loose` below; --repo lists nothing
+            let post = &mut |q: &serde_json::Value| gh_graphql_heads(&client, q);
+            let (rows, no_wip, listed) = if only.is_empty() {
+                let listed = cake_gh::shop::repos(get, &owner, &user)?;
+                // one GraphQL read per 50 repos for the rest, never one REST call per repo
+                let (rows, no_wip) = cake_gh::shop::shop_of(post, &owner, &branch, &user, &listed)?;
+                (rows, no_wip, listed)
+            } else {
+                (cake_gh::shop::shop_one(get, post, &only, &branch, &user)?, vec![], vec![])
             };
-            let mut bakehouse =
-                cake_gh::bakehouse::bakehouse(&mut |q: &serde_json::Value| gh_graphql(&client, q), &owner, policy, ts)?;
-            cake_gh::bakehouse::join(&mut bakehouse, &rows);
             // `observed`: the day this was read from GitHub, so the shop window can say how old it is
             // `observed_at`: the same moment to the second (UTC), so a page can show it in the viewer's zone
             let at = format!("{}T{:02}:{:02}:{:02}Z", cake_gh::shop::iso_day(ts), ts % 86400 / 3600, ts % 3600 / 60, ts % 60);
             let mut snapshot = json!({"owner": owner, "branch": branch, "observed": cake_gh::shop::iso_day(ts), "observed_at": at, "repos": rows});
-            snapshot["bakehouse"] = json!(bakehouse);
             snapshot["no_wip"] = json!(no_wip);
-            // `eaten`: his pull requests merged in the last days, for the whole owner in one search
-            // The search has its own, smaller rate limit: when it fails the rest of the snapshot is
-            // still written, with why in `eaten_error` and no `eaten` (a reader then says nothing of it).
-            match cake_gh::shop::eaten(get, &owner, &user, ts) {
-                Ok((eaten, eaten_more)) => {
-                    snapshot["eaten"] = json!(eaten);
-                    snapshot["eaten_more"] = json!(eaten_more);
+            // --repo: the bakehouse, eaten, loose and counter read the whole owner; a token that sees
+            // one repo cannot, and a published snapshot names no other repo
+            if only.is_empty() {
+                let policy = cake_gh::bakehouse::Policy {
+                    no_forks: args.iter().any(|a| a == "--no-forks"),
+                    no_mirrors: args.iter().any(|a| a == "--no-mirrors"),
+                    recent_days: match arg(&args, "--recent-days", "").as_str() {
+                        "" => None,
+                        d => Some(d.parse().map_err(|_| anyhow::anyhow!("--recent-days takes a number of days"))?),
+                    },
+                };
+                let mut bakehouse =
+                    cake_gh::bakehouse::bakehouse(&mut |q: &serde_json::Value| gh_graphql(&client, q), &owner, policy, ts)?;
+                cake_gh::bakehouse::join(&mut bakehouse, &rows);
+                snapshot["bakehouse"] = json!(bakehouse);
+                // `eaten`: his pull requests merged in the last days, for the whole owner in one search
+                // The search has its own, smaller rate limit: when it fails the rest of the snapshot is
+                // still written, with why in `eaten_error` and no `eaten` (a reader then says nothing of it).
+                match cake_gh::shop::eaten(get, &owner, &user, ts) {
+                    Ok((eaten, eaten_more)) => {
+                        snapshot["eaten"] = json!(eaten);
+                        snapshot["eaten_more"] = json!(eaten_more);
+                    }
+                    Err(e) => snapshot["eaten_error"] = json!(e.to_string()),
                 }
-                Err(e) => snapshot["eaten_error"] = json!(e.to_string()),
-            }
-            // `loose`: his branches that are ahead and never had a pull request, one GraphQL read for
-            // each repo pushed to lately. When that fails the rest of the snapshot is still written,
-            // with why in `loose_error` and no `loose`.
-            match cake_gh::shop::loose(
-                &mut |q: &serde_json::Value| gh_graphql(&client, q),
-                &owner,
-                &listed,
-                &branch,
-                &user,
-                ts,
-            ) {
-                Ok(loose) => snapshot["loose"] = json!(loose),
-                Err(e) => snapshot["loose_error"] = json!(e.to_string()),
-            }
-            // `counter`: his pull requests that wait only on his key, one GraphQL read for each repo
-            // where a pull request of his is ready. It fails soft, like the two above.
-            let mut plated: Vec<String> = rows.iter().filter(|r| r.prs_ready > 0).map(|r| r.repo.clone()).collect();
-            plated.extend(no_wip.iter().filter(|r| r.pulls.iter().any(|p| !p.draft)).map(|r| r.repo.clone()));
-            match cake_gh::shop::counter(&mut |q: &serde_json::Value| gh_graphql(&client, q), &owner, &plated, &user) {
-                Ok(counter) => snapshot["counter"] = json!(counter),
-                Err(e) => snapshot["counter_error"] = json!(e.to_string()),
+                // `loose`: his branches that are ahead and never had a pull request, one GraphQL read for
+                // each repo pushed to lately. When that fails the rest of the snapshot is still written,
+                // with why in `loose_error` and no `loose`.
+                match cake_gh::shop::loose(
+                    &mut |q: &serde_json::Value| gh_graphql(&client, q),
+                    &owner,
+                    &listed,
+                    &branch,
+                    &user,
+                    ts,
+                ) {
+                    Ok(loose) => snapshot["loose"] = json!(loose),
+                    Err(e) => snapshot["loose_error"] = json!(e.to_string()),
+                }
+                // `counter`: his pull requests that wait only on his key, one GraphQL read for each repo
+                // where a pull request of his is ready. It fails soft, like the two above.
+                let mut plated: Vec<String> = rows.iter().filter(|r| r.prs_ready > 0).map(|r| r.repo.clone()).collect();
+                plated.extend(no_wip.iter().filter(|r| r.pulls.iter().any(|p| !p.draft)).map(|r| r.repo.clone()));
+                match cake_gh::shop::counter(&mut |q: &serde_json::Value| gh_graphql(&client, q), &owner, &plated, &user) {
+                    Ok(counter) => snapshot["counter"] = json!(counter),
+                    Err(e) => snapshot["counter_error"] = json!(e.to_string()),
+                }
             }
             let html_path = arg(&args, "--html", "");
             if !html_path.is_empty() {
@@ -1841,12 +1852,21 @@ fn main() -> Result<()> {
             let l = std::net::TcpListener::bind(&listen)?;
             let targets_path = std::path::Path::new(&t);
             let shop_dir = targets_path.parent().map(std::path::Path::to_path_buf);
-            let ui = std::sync::Arc::new(ui::Ui::new(
+            let mut ui = ui::Ui::new(
                 std::env::current_exe()?.to_string_lossy().to_string(),
                 ui::load_targets(targets_path)?,
                 allow,
                 shop_dir,
-            ));
+            );
+            // --demo / --public: no link to a tailnet address on any page, so a crawl of them can
+            // be published (--public: the diff links go to github.com, for repos public there)
+            let has = |f: &str| args.iter().any(|a| a == f);
+            if has("--public") {
+                ui.links = ui::Links::GitHub;
+            } else if has("--demo") {
+                ui.links = ui::Links::None;
+            }
+            let ui = std::sync::Arc::new(ui);
             println!("listening on http://{}", l.local_addr()?);
             ui.serve(l)?;
         }

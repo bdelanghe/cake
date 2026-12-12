@@ -189,12 +189,13 @@ pub(crate) fn line_selector(s: &str) -> Option<(&str, bool, usize, usize)> {
 /// with `*` a glob.
 fn claim(selector: &str, u: &Unit, line: Option<&Line>) -> Option<Strength> {
     if let Some((p, text)) = selector.split_once('~') {
-        let changed = u
-            .body
-            .lines()
-            .filter(|l| l.starts_with('+') || l.starts_with('-'))
-            .any(|l| l.contains(text));
-        return (p == u.path && changed).then_some(Strength::Hunk);
+        // the path first: reading a unit of another file is all cost
+        let changed = p == u.path
+            && u.body
+                .lines()
+                .filter(|l| l.starts_with('+') || l.starts_with('-'))
+                .any(|l| l.contains(text));
+        return changed.then_some(Strength::Hunk);
     }
     if let Some((p, id)) = selector.split_once('#') {
         return (p == u.path && id == u.id).then_some(Strength::Hunk);
@@ -224,6 +225,10 @@ fn selected(sels: &[&Selection], u: &Unit, line: Option<&Line>) -> Option<Streng
 
 /// Whether `selector` claims any of `u`.
 pub fn claims(selector: &str, u: &Unit) -> bool {
+    // a `path~text` selector answers for the whole unit: once, not once per changed line
+    if selector.contains('~') {
+        return claim(selector, u, None).is_some();
+    }
     let ls = lines(u);
     if ls.is_empty() {
         claim(selector, u, None).is_some()
@@ -410,6 +415,24 @@ pub fn resolve(units: &[Unit], cut: &Cut) -> Result<Owned, Vec<Problem>> {
         let mut contested: Vec<(Vec<&str>, Vec<usize>)> = vec![];
         // the slices already named for carrying what is never served, once per unit
         let mut carried: Vec<&str> = vec![];
+        // a `path~text` selector claims every line of the unit or none of them, and to know which
+        // it reads the whole unit: asked once per unit here, not once per changed line. Asked per
+        // line, a unit of thousands of lines (a wip far behind its base) cost its length squared
+        // for every such selector in the plan, minutes in a debug build.
+        let by_text: std::collections::HashSet<&str> = owners
+            .iter()
+            .flat_map(|(_, takes, _)| takes.iter())
+            .chain(cut.fridge.never.iter())
+            .map(String::as_str)
+            .filter(|t| t.contains('~') && claim(t, u, None).is_some())
+            .collect();
+        let claim = |t: &str, u: &Unit, l: Option<&Line>| {
+            if t.contains('~') {
+                by_text.contains(t).then_some(Strength::Hunk)
+            } else {
+                claim(t, u, l)
+            }
+        };
         for (j, &l) in atoms.iter().enumerate() {
             // never served: the fridge's, whoever else names it; a slice that does is a problem
             if let Some((never, why)) = nevers
