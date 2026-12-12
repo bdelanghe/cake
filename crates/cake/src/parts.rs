@@ -413,6 +413,8 @@ fn components() -> Vec<Part> {
                 loud: "3 COMMITS BEHIND!".to_string(),
                 short: "behind main".to_string(),
                 what: "The wip of sugarplum/teacake is 3 commits behind main, so no slice can be served. Standing it on main is fleet work, not yours, and it is pending.".to_string(),
+                hand: false,
+                act: None,
             })),
         ),
         part(
