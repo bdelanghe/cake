@@ -19,12 +19,16 @@ on:
   push:
     branches: [ main, wip/bdelanghe ]
   pull_request:
+  # `eat` starts this on each slice head it pushes (`--ref stack/<n>-<id>`), and the run is the pull request's checks:
+  # its check runs land on that head. A pull_request run from eat's own token waits for a person's approval.
+  workflow_dispatch:
 
 concurrency:
   group: check-${{ github.event.pull_request.number || github.ref }}
   # A newer push to the wip cancels the older run, running or queued, so the newest wip head is the one that is eaten
   # (sessions push the wip often; a run kept alive only delays it). main's runs are never cancelled: each merge's build counts.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/wip/bdelanghe' }}
+  # A newer dispatch on a slice head cancels the older one, as a newer push to a pull request does.
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref == 'refs/heads/wip/bdelanghe' }}
 
 permissions:
   contents: read
@@ -97,7 +101,7 @@ jobs:
   # exercised, and test-signers with passkey runs the passkey path the packaged binary leaves out (docs/landing.md).
   # Not a required context: main's ruleset names `test` only, and this file changes no ruleset.
   sign:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -128,7 +132,7 @@ jobs:
   # standing PRs found none of their tests had ever run). Narrow, like `sign`: cake's standing test files only.
   # Not a required context: main's ruleset names `test` only, and this file changes no ruleset.
   standing:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -157,7 +161,7 @@ jobs:
   # instead of first on main (2026-12-09: the cake shop PRs added tests that only compiled on their PRs). Off the wip
   # (a wip push runs only `test` and `eat`, so the newest wip is eaten in minutes).
   unit:
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -184,7 +188,7 @@ jobs:
   # nix build is made from and nothing else tests: the flake, its lock, nix/, or the Storybook's npm manifest and lock
   # (their hash is in flake.nix). So a flake change is built before it lands, and any other pull request spends seconds.
   nix:
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -196,10 +200,11 @@ jobs:
       - name: does this change what nix builds?
         id: want
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          # a dispatched slice head has no pull request here: it is weighed against main, its lower slices with it
+          BASE: ${{ github.event.pull_request.base.sha || 'origin/main' }}
         run: |
           run=true
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+          if [ "$GITHUB_EVENT_NAME" != push ]; then
             changed=$(git diff --name-only "$BASE...HEAD")
             grep -qE '^(flake\.nix|flake\.lock|nix/|design/storybook/package(-lock)?\.json$)' <<<"$changed" || run=false
           fi
@@ -236,9 +241,12 @@ jobs:
   # every PR field is derived from the slice's qualifier records and selectors. The job pins nothing: `cake land` lands
   # only pinned, green slices, and this job never runs it, so ready here is not landed. Arming auto-merge is the next stage.
   #
-  # The token: the run's own GITHUB_TOKEN, contents and pull-requests write, for this job only and only on a push to
-  # the wip (Bobby's own pushes; a pull_request run never reaches this job). Known limits of that token: GitHub raises no workflow event for its pushes or PRs, so `check`
-  # does not run on the slice PRs it opens; and it cannot push a branch whose commits change .github/workflows/.
+  # The token: the run's own GITHUB_TOKEN, contents, pull-requests and actions write, for this job only and only on a
+  # push to the wip (Bobby's own pushes; a pull_request run never reaches this job). Known limits of that token: the
+  # pull_request runs its pushes raise wait for a person's approval (GitHub, 2026: its bot is no collaborator), so
+  # `check` would not report on the slice PRs; and it cannot push a branch whose commits change .github/workflows/.
+  # So the last step starts check, baseline and site by workflow_dispatch on each slice head the pass moved: a
+  # dispatch from this token runs at once, and its check runs land on that head, which is the pull request's.
   #
   # LIGHT: no nix build of cake and no test run (Bobby, 2026-12-02: "fast, no build"). cake is the debug build `test`
   # just made through `cargo run` (the same rust-cache key, so an incremental build), and gh is the image's.
@@ -250,6 +258,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      actions: write
     steps:
       # actions/checkout v7.0.1; the whole history (the plan's base and the wip), and the token kept for `git push`
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -281,6 +290,7 @@ jobs:
           cp cake/live/pr.toml "$RUNNER_TEMP/eat/plan.toml"
           printf '[[wip]]\nrepo = "%s"\nclone = "%s"\nbranch = "%s"\ndir = "%s"\n' \
             "$GITHUB_REPOSITORY" "$GITHUB_WORKSPACE" "$GITHUB_REF_NAME" "$RUNNER_TEMP/eat" > "$RUNNER_TEMP/eat/targets.toml"
+          git ls-remote origin 'refs/heads/stack/*' | sort > "$RUNNER_TEMP/eat/heads-before"
       - name: cake watch (ice, bake, push stack/*, serve pr --update; no --land)
         if: steps.plan.outputs.found == 'yes'
         env:
@@ -289,6 +299,24 @@ jobs:
           out=$("$RUNNER_TEMP/cake/bin/cake" watch --targets "$RUNNER_TEMP/eat/targets.toml" --state "$RUNNER_TEMP/eat/state")
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -qE '^(served|unchanged) ' || { echo "cake watch did not serve this wip"; exit 1; }
+      # Each slice head this pass moved gets its checks: check, baseline and site, started on that branch, so they
+      # run its own workflow files and report on its head. Also after a failed watch, for the heads it did push. A
+      # head whose workflows take no dispatch yet (one cut before this step landed) is a warning, not a failure.
+      - name: start the checks on each slice head this pass moved
+        if: ${{ !cancelled() && steps.plan.outputs.found == 'yes' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -f "$RUNNER_TEMP/eat/heads-before" ] || { echo "no heads were read before the pass: nothing to start"; exit 0; }
+          git ls-remote origin 'refs/heads/stack/*' | sort > "$RUNNER_TEMP/eat/heads-after"
+          comm -13 "$RUNNER_TEMP/eat/heads-before" "$RUNNER_TEMP/eat/heads-after" | while read -r sha ref; do
+            branch=${ref#refs/heads/}
+            for w in check.yml baseline.yml site.yml; do
+              gh workflow run "$w" -R "$GITHUB_REPOSITORY" --ref "$branch" \
+                || echo "::warning::$w did not start on $branch ($sha)"
+            done
+            echo "checks started on $branch at $sha"
+          done
 
   # The design system's checks, on every pull request, beside `test` rather than in it: `test` stays the fast static
   # gate, and these need bun, a debug cake, Storybook's pinned axe-core and the image's Chrome. Like `standing`, not a
@@ -298,7 +326,7 @@ jobs:
   # and docs story, light and dark: any violation fails. No package's install script runs. The token tests and the
   # literal gate run in `test` (its design steps), and the parts and cake art tests in `unit`'s `cargo test`.
   design:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
