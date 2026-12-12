@@ -4,19 +4,25 @@
 # Landings: contract paths (.github, crates/cake/src/accept.rs, crates/cake-gh/src/land.rs) on
 # Bobby's per-plan signature; everything else under his bdelanghe/cake ruling (chitin 774b3a0e).
 #
-# Re-stood on main 34c141f on 2026-12-11. The plan before it (12-02) is on
-# backup/wip-bdelanghe-23df88e: its slices had landed, and its [meta.site] (the cake.place
-# guard) is not on main.
+# Cake eats cake (Bobby 2026-12-12): this repository develops through cake, as changeling does.
+# 2026-12-12 the other wip branch was folded in with `cake stand --flatten`: wip/cake-design-rebased
+# (its old tip on backup/wip-20261212-182103) is the first commit on top of main, and this wip
+# (old tip 29db0bd on backup/wip-20261212-182121) the second. The design wip held nothing main and
+# this wip lacked, so every file it conflicted on took main's side. day-kind landed as #254 and is gone from here.
+# The plan before the 12-11 re-stand (12-02) is on backup/wip-bdelanghe-23df88e.
 [meta]
 base = "origin/main"
 trunk = "main"
 branch = "stack/{n}-{slug}"
+repo = "bdelanghe/cake"
 
-# The day kind: a wip that is behind, or whose plan is not right, is about the wip of that
-# repository, and the cake of the day and the attention page say "the wip of" before its name.
+# The baker's door on what needs you (Bobby 2026-12-12, on /?baker=empathic: "should just show
+# baked by empathic"; "for cake is should say baked by bdelanghe"). The cake of the day leads to
+# /attention?baker=<owner>, which lists that baker's cakes alone, and every card names its baker.
 [[slice]]
-id = "day-kind"
-title = "cake shop: what is shouted about is the wip, not the repository"
+id = "baker-door"
+title = "cake shop: behind a baker's door, what needs you is that baker's alone, and each card says who baked it"
+draft = false
 take = [
   "crates/cake/src/ui.css",
   "crates/cake/src/ui.rs",
@@ -29,6 +35,7 @@ take = [
 [[slice]]
 id = "two-tier-palette"
 title = "design: two-tier colour, a palette of paints and the groups that give them a meaning"
+draft = false
 take = [
   "assets/make-wordmark-shop.ts",
   "design/README.md",
