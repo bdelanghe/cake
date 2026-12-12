@@ -139,6 +139,32 @@ pub const OPS: &[Op] = &[
         ok_exit: &[0],
     },
     Op {
+        name: "cake_pipeline",
+        title: "The pipeline",
+        about: "Each slice and its pull request as one record, the schema Changeling reads: key, id, head, stage, next, why, owner. The shop numbers each revision; since returns only the records revised after that seq.",
+        effect: Effect::Read,
+        verb: &["show"],
+        fixed: &["--pipeline", "--json"],
+        params: &[
+            Param {
+                name: "github_repo",
+                kind: Kind::Str,
+                flag: Some("--github-repo"),
+                required: false,
+                about: "one repository, owner/name",
+            },
+            Param {
+                name: "since",
+                kind: Kind::Str,
+                flag: None,
+                required: false,
+                about: "the seq last read, in digits: only records revised after it (the shop's numbering)",
+            },
+        ],
+        api: Some("/api/pipeline"),
+        ok_exit: &[0],
+    },
+    Op {
         name: "cake_status",
         title: "Where each slice's pull request stands",
         about: "Per slice of the checkout's plan: its pull request, state, draft, mergeability, every check and the review decision.",
