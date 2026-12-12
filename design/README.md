@@ -103,6 +103,7 @@ design/
   check-literals.sh     # CI merge gate: no colour literal in ui.css or the drawings, no size/time/turn
                         #   literal in ui.css unless literals-allowed.txt lists it, its count and why
   colour-scan.pl        # check-literals.sh's colour scan: CSS values and art.rs strings only
+  screen-scan.pl        # check-literals.sh's screen scan: a screen story holds nothing of its own
   check-literals.test.sh # self-test: each literal the gate must catch, and each thing it must not
   literals-allowed.txt  # the literals still fixed, each with its reason
   SUMMARY.md            # generated, committed: the tokens, parts and recipe on one page
@@ -157,6 +158,29 @@ light and dark, in a headless Chrome on the same machine. Any violation fails it
 answer. CI's `design` job runs it; `just a11y` runs it here. axe reads each story alone, so the rules
 about a whole document (one `h1`, one `main`) are for the pages' own tests
 (`crates/cake/tests/ui.rs`). What axe could not decide is printed and is not a failure.
+
+## Screens
+
+A design for a page is a screen: a story in `storybook/stories/screens/`, titled `Screens/...`, that
+places the system's components and holds nothing of its own. Start from what exists (the host's
+`sitemap.xml` and this Storybook's `index.json` list every component and state). A piece the screen
+needs and the system lacks is added first as a component, in `crates/cake/src/parts.rs`, so it
+arrives as a generated story with its guidance; then the screen uses it.
+
+`check-literals.sh` holds every file in `screens/` to that (`screen-scan.pl` lists the rules):
+
+- imports only the generated parts (`design/parts/`), the tokens (`design/tokens.*`), the
+  Storybook's chrome (`.storybook/`), the guide helper (`scripts/guide.mjs`) and files beside it;
+- no inline style: no `style=""`, `<style>`, `.style`, `cssText`, `setProperty` or constructed
+  stylesheet, so layout and looks come from the system's classes;
+- no colour, size or font of its own: no colour function, quoted hex colour, or `fill`, `stroke`,
+  `color`, `stop-color` or `background` attribute holding anything but `var(--token)`,
+  `currentColor`, `none`, `inherit` or `url(#id)`; no number with a CSS unit; no `width=""` or
+  `height=""` number; no `font-family`, `font-size`, `font` or `@font-face`;
+- the directory holds stories, their helpers (`.js`, `.mjs`) and their data (`.json`) only, so no
+  stylesheet sits beside a screen; and no story outside it is titled `Screens/...`.
+
+There are no screens yet; an empty or missing `screens/` passes.
 
 ## What is not done, or only partly
 

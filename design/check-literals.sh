@@ -5,6 +5,8 @@
 #     declaration values or in art.rs's string literals (selectors, token names and Rust code are not colours);
 #   - any length, angle or time literal (px rem em ch vw svh vmin deg turn s ms and kin) in ui.css
 #     that design/literals-allowed.txt does not list, with how many times and why.
+#   - anything of its own in a screen story (design/storybook/stories/screens/): an import from outside
+#     the system, an inline style, or a colour, size or font literal. A screen only places components.
 # Comments are ignored. Percentages and fr are proportions (keyframe stops, layout shares) and are
 # not gated. Static and fast: bash, perl, grep and awk only, so it runs in the `test` merge gate.
 set -euo pipefail
@@ -63,7 +65,43 @@ if ! awk -v allowfile="$allow" '
   fail=1
 fi
 
+# Screens: a screen is a story in design/storybook/stories/screens/ that places the system's components and
+# holds nothing of its own. Each file there is read by design/screen-scan.pl (its rules are listed at its
+# top): no import from outside the system, no inline style, and no colour, size or font literal. The
+# directory holds stories (.stories.js, .stories.mjs), their helpers (.js, .mjs) and their data (.json)
+# and nothing else, so a stylesheet cannot sit beside a screen. A story there is titled "Screens/...", and
+# no story anywhere else is, so a screen cannot be written outside the gate. No screens yet is a pass.
+stories=design/storybook/stories
+screens=$stories/screens
+nscreens=0
+if [ -d "$screens" ]; then
+  [ -f design/screen-scan.pl ] || { echo "::error::design/screen-scan.pl is missing: update design/check-literals.sh"; exit 1; }
+  while IFS= read -r -d '' f; do
+    case "$f" in
+      *.stories.js|*.stories.mjs)
+        nscreens=$((nscreens + 1))
+        grep -qE "title:[[:space:]]*[\"'\`]Screens/" "$f" || { echo "::error file=$f::a story in $screens is titled \"Screens/...\""; fail=1; } ;;
+      *.js|*.mjs|*.json) ;;
+      *) echo "::error file=$f::$screens holds stories (.stories.js, .stories.mjs), helpers (.js, .mjs) and data (.json) only"; fail=1; continue ;;
+    esac
+    hits=$(perl design/screen-scan.pl "$f")
+    if [ -n "$hits" ]; then
+      printf '%s\n' "$hits"
+      echo "::error file=$f::a screen places the system's components and holds no import from outside it, no inline style, and no colour, size or font of its own (see design/screen-scan.pl)"
+      fail=1
+    fi
+  done < <(find "$screens" -type f -print0 | sort -z)
+fi
+if [ -d "$stories" ]; then
+  stray=$({ grep -rlE --include='*.stories.js' --include='*.stories.mjs' "title:[[:space:]]*[\"'\`]Screens/" "$stories" || true; } | { grep -v "^$screens/" || true; })
+  if [ -n "$stray" ]; then
+    printf '%s\n' "$stray"
+    echo "::error::the stories above are titled \"Screens/...\" outside $screens: a screen lives there, under the gate"
+    fail=1
+  fi
+fi
+
 if [ "$fail" = 0 ]; then
-  echo "design literals: ok ($(grep -c . <<<"$found" || true) allowed values in ui.css, no colour literals)"
+  echo "design literals: ok ($(grep -c . <<<"$found" || true) allowed values in ui.css, no colour literals, $nscreens screen(s) hold nothing of their own)"
 fi
 exit "$fail"
