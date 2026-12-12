@@ -49,8 +49,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use cake_sign::delegation::Act;
 use serde::Deserialize;
 use serde_json::Value;
+
+#[path = "signed_delegated.rs"]
+mod delegated;
+pub use delegated::Delegated;
 
 #[path = "signed_ready.rs"]
 pub mod ready;
@@ -140,6 +145,11 @@ pub struct Targets {
     /// so a fleet seat he names here may order one. The plan sha check is unchanged for every sender.
     #[serde(default = "default_senders")]
     pub senders: Vec<String>,
+    /// the standing delegation's files and whether a covered order is carried out
+    /// (`signed_delegated.rs`); set by `cake signed-serve` from its state dir, never read from
+    /// the targets file. `None`: a sender `senders` does not list is acked unread, as before.
+    #[serde(skip)]
+    pub delegation: Option<Delegated>,
 }
 
 fn default_senders() -> Vec<String> {
@@ -364,14 +374,17 @@ pub fn check_base(t: &Target) -> Result<()> {
 
 /// `slice`'s own request hash, with what those requests do (`effects`), from one dry run:
 /// `serve pr --update --github gh --only <slice>`. Reads GitHub (gets only), sends nothing.
-fn slice_plan_hash(cake: &str, t: &Target, repo: &str, slice: &str) -> Result<(String, Vec<String>)> {
+fn slice_plan_hash(cake: &str, t: &Target, repo: &str, slice: &str) -> Result<Own> {
     plan_hash(cake, t, repo, Some(slice))
 }
+
+/// A dry run's request hash, the `#` lines of what its requests do, and the act each one is.
+type Own = (String, Vec<String>, Vec<Act>);
 
 /// The plan hash of the dry run `serve pr --update --github gh [--only <slice>]` in `t`'s clone:
 /// one slice's requests with `only`, every request the whole plan would send without it. Reads
 /// GitHub (gets only), sends nothing.
-fn plan_hash(cake: &str, t: &Target, repo: &str, only: Option<&str>) -> Result<(String, Vec<String>)> {
+fn plan_hash(cake: &str, t: &Target, repo: &str, only: Option<&str>) -> Result<Own> {
     check_base(t)?;
     let shared = t.serve_args(repo);
     let mut a: Vec<&str> = shared.iter().map(String::as_str).collect();
@@ -380,8 +393,8 @@ fn plan_hash(cake: &str, t: &Target, repo: &str, only: Option<&str>) -> Result<(
     }
     a.extend(["--dry-run", "--json"]);
     let v: Value = serde_json::from_str(&run(&t.clone, cake, &a)?)?;
-    let shown = effects(repo, &v["requests"])?;
-    v["plan_sha256"].as_str().map(|sha| (sha.to_string(), shown)).ok_or_else(|| {
+    let (shown, acts) = effect_acts(repo, &v["requests"])?;
+    v["plan_sha256"].as_str().map(|sha| (sha.to_string(), shown, acts)).ok_or_else(|| {
         anyhow::anyhow!(
             "{}: the dry run printed no plan sha256",
             only.unwrap_or("the whole plan")
@@ -533,6 +546,8 @@ pub struct Branch {
     pub requests_sha256: String,
     /// what those requests do, for the signer (`effects`)
     pub effects: Vec<String>,
+    /// the act each of those requests is (`effect_acts`), for a delegation's check
+    pub acts: Vec<Act>,
 }
 
 /// The wip as a plan order covers it: the target's wip branch, what origin holds for it, and the
@@ -814,7 +829,7 @@ fn remote_head(t: &Target, branch: &str) -> Result<Option<String>> {
 
 /// `slice`'s branch in what `cake bake --json` printed, with what origin holds for it and its own
 /// requests: everything an order's hash covers about one slice, for both forms of order.
-fn branch_of(t: &Target, slice: &str, baked: &Value, own: (String, Vec<String>)) -> Result<Branch> {
+fn branch_of(t: &Target, slice: &str, baked: &Value, own: Own) -> Result<Branch> {
     let b = baked["branches"]
         .as_array()
         .and_then(|l| l.iter().find(|b| b["slice"] == slice))
@@ -834,7 +849,7 @@ fn branch_of(t: &Target, slice: &str, baked: &Value, own: (String, Vec<String>))
     // what origin holds for the branch now: listed for the signer, hashed, and the lease
     let was = remote_head(t, &branch)
         .with_context(|| format!("{slice}: read origin for its branch {branch}"))?;
-    let (requests_sha256, effects) = own;
+    let (requests_sha256, effects, acts) = own;
     Ok(Branch {
         slice: slice.into(),
         branch,
@@ -842,6 +857,7 @@ fn branch_of(t: &Target, slice: &str, baked: &Value, own: (String, Vec<String>))
         was,
         requests_sha256,
         effects,
+        acts,
     })
 }
 
@@ -889,7 +905,7 @@ pub fn plan_scope(cake: &str, t: &Target, repo: &str) -> Result<PlanScope> {
         bail!("the plan has no slices, so there is no plan order");
     }
     // every slice's own request hash, kept: it is that slice's `--expect-plan` when it is sent
-    let mut own: Vec<(String, Vec<String>)> = vec![];
+    let mut own: Vec<Own> = vec![];
     let mut unservable: Vec<String> = vec![];
     for s in &cut.slices {
         match slice_plan_hash(cake, t, repo, &s.id) {
@@ -938,8 +954,16 @@ pub fn plan_scope(cake: &str, t: &Target, repo: &str) -> Result<PlanScope> {
 /// or removed, label, flip and changed field. A request with no line here is an error, so an order
 /// never sends what its listing did not show.
 fn effects(repo: &str, requests: &Value) -> Result<Vec<String>> {
+    effect_acts(repo, requests).map(|(lines, _)| lines)
+}
+
+/// [`effects`], with the act each request is (`cake_sign::delegation::Act`): one matcher sorts a
+/// request into both, so what a delegation checks is what the signer's `#` lines show. The acts
+/// have one entry per request (none for "changes nothing").
+fn effect_acts(repo: &str, requests: &Value) -> Result<(Vec<String>, Vec<Act>)> {
     let at = format!("/repos/{repo}/");
     let mut out: Vec<String> = vec![];
+    let mut acts: Vec<Act> = vec![];
     for r in requests.as_array().into_iter().flatten() {
         let (method, path) = (
             r["method"].as_str().unwrap_or(""),
@@ -970,22 +994,25 @@ fn effects(repo: &str, requests: &Value) -> Result<Vec<String>> {
                 Err(_) => None,
             }
         };
-        let line = match method {
+        let (act, line) = match method {
             "POST" if rest == "pulls" => {
                 let b = body.ok_or_else(unknown)?;
                 let known = ["title", "head", "base", "body"];
                 if b.keys().any(|k| !known.contains(&k.as_str())) {
                     return Err(unknown());
                 }
-                format!(
-                    "opens a new pull request ready for review, base {}, title {}",
-                    r["body"]["base"], r["body"]["title"]
+                (
+                    Act::OpenPrs,
+                    format!(
+                        "opens a new pull request ready for review, base {}, title {}",
+                        r["body"]["base"], r["body"]["title"]
+                    ),
                 )
             }
             "POST" if path == "/graphql" => {
                 let q = r["body"]["query"].as_str().unwrap_or("");
                 if q.contains("markPullRequestReadyForReview") {
-                    "makes its pull request ready for review".to_string()
+                    (Act::MarkReady, "makes its pull request ready for review".to_string())
                 } else {
                     return Err(unknown());
                 }
@@ -1000,37 +1027,47 @@ fn effects(repo: &str, requests: &Value) -> Result<Vec<String>> {
                         _ => return Err(unknown()),
                     });
                 }
-                format!("{pr}: {}", does.join(", "))
+                (Act::EditPrs, format!("{pr}: {}", does.join(", ")))
             }
             _ => {
                 let asked = of("pulls/", "/requested_reviewers");
                 let assigned = of("issues/", "/assignees");
                 let labels = of("issues/", "/labels");
                 match (method, asked, assigned, labels) {
-                    ("POST", Some(pr), _, _) => {
-                        format!("{pr}: asks for review: {}", names("reviewers")?)
+                    ("POST", Some(pr), _, _) => (
+                        Act::Reviewers,
+                        format!("{pr}: asks for review: {}", names("reviewers")?),
+                    ),
+                    ("DELETE", Some(pr), _, _) => (
+                        Act::Reviewers,
+                        format!("{pr}: removes review requests: {}", names("reviewers")?),
+                    ),
+                    ("POST", _, Some(pr), _) => (
+                        Act::Assignees,
+                        format!("{pr}: assigns: {}", names("assignees")?),
+                    ),
+                    ("DELETE", _, Some(pr), _) => (
+                        Act::Assignees,
+                        format!("{pr}: unassigns: {}", names("assignees")?),
+                    ),
+                    ("PUT", _, _, Some(pr)) => (
+                        Act::Labels,
+                        format!("{pr}: labels become exactly: {}", names("labels")?),
+                    ),
+                    ("DELETE", _, _, Some(pr)) => {
+                        (Act::Labels, format!("{pr}: removes every label"))
                     }
-                    ("DELETE", Some(pr), _, _) => {
-                        format!("{pr}: removes review requests: {}", names("reviewers")?)
-                    }
-                    ("POST", _, Some(pr), _) => format!("{pr}: assigns: {}", names("assignees")?),
-                    ("DELETE", _, Some(pr), _) => {
-                        format!("{pr}: unassigns: {}", names("assignees")?)
-                    }
-                    ("PUT", _, _, Some(pr)) => {
-                        format!("{pr}: labels become exactly: {}", names("labels")?)
-                    }
-                    ("DELETE", _, _, Some(pr)) => format!("{pr}: removes every label"),
                     _ => return Err(unknown()),
                 }
             }
         };
         out.push(line);
+        acts.push(act);
     }
     if out.is_empty() {
         out.push("changes nothing on its pull request".into());
     }
-    Ok(out)
+    Ok((out, acts))
 }
 
 /// What pushing a baked branch does to origin, from what origin itself answered (`remote_head`):
@@ -1047,6 +1084,33 @@ fn push_of(b: &Branch) -> Push {
         Some(c) if c == b.commit => Push::Unchanged,
         Some(_) => Push::Replaced,
     }
+}
+
+/// Every act a one-slice order does: its requests' acts, and pushing its branch unless origin
+/// already holds the baked commit. Sorted, each once.
+pub fn slice_acts(b: &Branch) -> Vec<Act> {
+    let mut a = b.acts.clone();
+    if !matches!(push_of(b), Push::Unchanged) {
+        a.push(Act::PushSlices);
+    }
+    a.sort();
+    a.dedup();
+    a
+}
+
+/// Every act a plan order does: each slice's ([`slice_acts`]), the stack requests, and pushing
+/// the wip when it would. Sorted, each once.
+pub fn plan_acts(s: &PlanScope) -> Vec<Act> {
+    let mut a: Vec<Act> = s.branches.iter().flat_map(slice_acts).collect();
+    if !s.stacks.apart.is_empty() || !s.stacks.made.is_empty() {
+        a.push(Act::Stacks);
+    }
+    if s.wip.pushes() {
+        a.push(Act::PushWip);
+    }
+    a.sort();
+    a.dedup();
+    a
 }
 
 /// One line of a `#` comment: never an order, whatever the text holds. Every control character
@@ -1610,6 +1674,44 @@ fn pack(lines: &[String], max: usize) -> Vec<String> {
     out
 }
 
+/// Carry out a serve order (one slice or a whole plan) for target `t` at the wip the order names
+/// (a wip branch's commit is the order's); the reply lines. Bobby's path, and a delegated order's.
+fn serve_order(
+    cake: &str,
+    t: &Target,
+    o: &Order,
+    from: &str,
+    plans: &crate::signed_plan::Plans,
+) -> Vec<String> {
+    match crate::signed_plan::at_order(t, o.wip(), plans) {
+        Err(e) => vec![format!("{}: nothing was sent: {e:#}", o.repo())],
+        Ok(at) => {
+            let t = at.as_ref().unwrap_or(t);
+            match o {
+                Order::Slice {
+                    repo,
+                    slice,
+                    plan_sha256,
+                    ..
+                } => vec![
+                    carry_out_slice(cake, t, repo, slice, plan_sha256)
+                        .unwrap_or_else(|e| format!("{slice}: nothing was sent: {e:#}")),
+                ],
+                Order::Plan {
+                    repo,
+                    slices,
+                    plan_sha256,
+                    ..
+                } => carry_out_plan(cake, t, repo, *slices, plan_sha256, from)
+                    .unwrap_or_else(|e| vec![format!("{repo}: nothing was sent: {e:#}")]),
+                Order::Stand { repo, branch, .. } => vec![format!(
+                    "{repo} {branch}: nothing was sent: a stand order is carried out only on {STAND_SIGNER}'s own signature"
+                )],
+            }
+        }
+    }
+}
+
 /// Read the inbox once and act on every new message. `state` holds the ids already answered.
 /// `plans`: where the plan copy of an order's wip commit goes (`signed_plan::at_order`).
 pub fn serve_once(
@@ -1652,10 +1754,18 @@ pub fn serve_once(
             _ => None,
         };
         let bobbys_stand = matches!(order, Some(Order::Stand { .. })) && from == STAND_SIGNER;
-        let replies: Vec<String> = if let Some(r) = not_bobbys_stand {
+        // revoking a delegation narrows, so any verified sender's word does it
+        let revoked = targets.delegation.as_ref().and_then(|g| g.revoke_reply(text));
+        let replies: Vec<String> = if let Some(r) = revoked {
+            vec![r]
+        } else if let Some(r) = not_bobbys_stand {
             vec![r]
         } else if !bobbys_stand && !targets.senders.iter().any(|s| s == from) {
-            vec![]
+            // an unlisted sender's serve order is answered only when a delegation names it
+            match (&targets.delegation, &order) {
+                (Some(g), Some(o)) => g.consider(cake, targets, &id, from, text, o, plans),
+                _ => vec![],
+            }
         } else {
             match order {
                 None => vec![NOT_AN_ORDER.to_string()],
@@ -1684,38 +1794,7 @@ pub fn serve_once(
                                 format!("{repo} {branch}: nothing was sent: {e:#}")
                             }),
                         ],
-                        // the target at the wip the order names (a wip branch's commit is the order's)
-                        _ => match crate::signed_plan::at_order(t, o.wip(), plans) {
-                            Err(e) => vec![format!("{}: nothing was sent: {e:#}", o.repo())],
-                            Ok(at) => {
-                                let t = at.as_ref().unwrap_or(t);
-                                match &o {
-                                    Order::Slice {
-                                        repo,
-                                        slice,
-                                        plan_sha256,
-                                        ..
-                                    } => vec![
-                                        carry_out_slice(cake, t, repo, slice, plan_sha256)
-                                            .unwrap_or_else(|e| {
-                                                format!("{slice}: nothing was sent: {e:#}")
-                                            }),
-                                    ],
-                                    Order::Plan {
-                                        repo,
-                                        slices,
-                                        plan_sha256,
-                                        ..
-                                    } => carry_out_plan(cake, t, repo, *slices, plan_sha256, from)
-                                        .unwrap_or_else(|e| {
-                                            vec![format!("{repo}: nothing was sent: {e:#}")]
-                                        }),
-                                    Order::Stand { .. } => {
-                                        unreachable!("a stand order is carried out above")
-                                    }
-                                }
-                            }
-                        },
+                        _ => serve_order(cake, t, &o, from, plans),
                     },
                 },
             }
@@ -1916,6 +1995,7 @@ mod tests {
             was: was.map(String::from),
             requests_sha256: "b".repeat(64),
             effects: vec![],
+            acts: vec![],
         }
     }
 
