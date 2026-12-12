@@ -7,11 +7,11 @@
 - `crawl.sh`: the crawl both use. A static host ignores a query string, so `/t/0?page=2` is saved as `/t/0/page-2` and `/?baker=x` as `/`.
 - `gate.sh`: the privacy gate, a scan of what ships. Demo mode: no tailnet address, private owner or tool, machine path, name or email. `--live DIR`: no tailnet address, no email, no machine path, no repo but `bdelanghe/cake`, no owner but bdelanghe, and no link to a host but github.com (cake.place and the SVG namespace too). A match fails the build. `--self-test` proves both modes.
 - `wrangler.jsonc`: Cloudflare Workers static assets for `cake.place`, serving `out/`.
-- `.github/workflows/site.yml`: on GitHub-hosted runners (the repo is public, so free), builds the demo and the live shop, runs both gates, uploads the live site as an artifact. Runs on a push to main, on a pull request touching the site, and daily (a PR's state moves without a push). It deploys nothing.
+- `.github/workflows/site.yml`: on GitHub-hosted runners (the repo is public, so free), builds the demo and the live shop, runs both gates, uploads the live site as an artifact. Woken by events, never a timer: a push to main (every landing), a finished `check` run (a PR's CI moved; run from main, on main's code), and a pull request touching the site. It deploys nothing.
 
 ## Not done yet (needs Bobby, or a token an agent mints later)
 
-- the deploy job (`wrangler deploy` from `site/`, on a push to main and the daily run only);
+- the deploy job (`wrangler deploy` from `site/`, on a push to main and a finished `check` run only, never on a pull request);
 - the Cloudflare API token as a GitHub secret. Scoped to this one site: Account, Workers Scripts, Edit; Zone (cake.place only), Workers Routes, Edit and DNS, Edit. Plus the account id as `CLOUDFLARE_ACCOUNT_ID`. Check the exact names in Cloudflare's token screen when it is minted;
 - the DNS for `www`, DNSSEC and the anti-spoofing records;
 - the landing page, `/design/` and `/docs/`;

@@ -9,19 +9,19 @@ name: site
 #   workflow's own GITHUB_TOKEN (contents and pull requests, read). Its output is the artifact.
 # Both go through site/gate.sh, which fails the run on any other owner, repo or tailnet host.
 #
-# On a push to main (the cake's own landing), on a pull request that touches the site, and daily
-# (a PR's state and CI move without a push). GitHub-hosted runners: the repository is public, so
-# they are free; the self-hosted pool in check.yml is for the merge gate and is not used here.
+# Woken by events, never a timer:
+# - a push to main: every landing, whatever it touches, since a landing changes what the shop shows;
+# - a finished `check` run (workflow_run): a pull request's CI moved, so its state in the shop did.
+#   workflow_run runs this file from main, on main's code, so the PR's own code is never built here;
+# - a pull request that touches the site: the build and its gate run on the change itself.
+# GitHub-hosted runners: the repository is public, so they are free; the self-hosted pool in
+# check.yml is for the merge gate and is not used here.
 on:
   push:
     branches: [ main ]
-    paths:
-      - 'site/**'
-      - 'crates/**'
-      - 'assets/**'
-      - 'design/tokens.css'
-      - 'Cargo.lock'
-      - '.github/workflows/site.yml'
+  workflow_run:
+    workflows: [ check ]
+    types: [ completed ]
   pull_request:
     paths:
       - 'site/**'
@@ -30,13 +30,12 @@ on:
       - 'design/tokens.css'
       - 'Cargo.lock'
       - '.github/workflows/site.yml'
-  schedule:
-    - cron: '17 5 * * *'
   workflow_dispatch:
 
+# A burst of finished check runs collapses to the newest: only the shop's latest state matters.
 concurrency:
   group: site-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_run' }}
 
 permissions:
   contents: read
