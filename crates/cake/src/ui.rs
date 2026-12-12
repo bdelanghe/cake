@@ -2576,6 +2576,17 @@ impl Ui {
         if !sl.selects.is_empty() {
             b += &format!("<p>Named selectors: {}.</p>", codes(&sl.selects));
         }
+        // the kinds of rule it is cut by; one cut by named selectors alone carries the tag its pull
+        // request does (sel:semantic), and any other kind is just named, never marked as lacking
+        let kinds = cake_core::resolve::selector_kinds(&sl.take, &sl.selects);
+        if !kinds.is_empty() {
+            let flag = if kinds == ["semantic"] {
+                " <span class=\"badge\">sel:semantic</span>"
+            } else {
+                ""
+            };
+            b += &format!("<p class=\"small\">Selector kind: {}.{flag}</p>", kinds.join(", "));
+        }
         if !cut.fridge.never.is_empty() {
             b += &format!("<p class=\"muted\">No slice takes {}.</p>", codes(&cut.fridge.never));
         }

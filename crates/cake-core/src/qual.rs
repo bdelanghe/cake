@@ -469,6 +469,7 @@ pub fn render(
     }
     let inputs = crate::pins::sha256(&inputs.to_string());
     let labels = labels(&claims);
+    let labels = [labels, semantic(take, sel)].concat();
     Some(Fields {
         title: first.summary.clone(),
         body: body(&intents, &claims),
@@ -499,6 +500,18 @@ pub fn labels(claims: &[&Record]) -> Vec<String> {
     let mut labels = vec!["cake".to_string()];
     labels.extend(kinds.into_iter().map(|k| format!("qual:{k}")));
     labels
+}
+
+/// `sel:semantic` for a slice cut by named selectors alone (Bobby 2026-12-12: "we should see if
+/// the cake was built from semantic selectors"), else nothing: any other kind of selector is
+/// shown on the shop's slice page, never flagged as lacking ([`crate::resolve::selector_kinds`]).
+pub fn semantic(take: &[String], sel: &Selected) -> Vec<String> {
+    let names: Vec<String> = sel.selectors.iter().map(|(s, _)| s.name.clone()).collect();
+    if crate::resolve::selector_kinds(take, &names) == ["semantic"] {
+        vec!["sel:semantic".to_string()]
+    } else {
+        vec![]
+    }
 }
 
 #[cfg(test)]
@@ -637,6 +650,40 @@ mod tests {
         assert!(!f.body.contains("pass22") && !f.body.contains("con333"));
         // each open claim's kind is a tag, what stops the merge first
         assert_eq!(f.labels, ["cake", "qual:concern", "qual:pass"]);
+    }
+
+    #[test]
+    fn a_slice_cut_by_named_selectors_alone_is_flagged_semantic_and_any_other_is_not() {
+        use crate::resolve::selector_kinds;
+        let s = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // each kind as `claim` reads it, in one order, once
+        assert_eq!(
+            selector_kinds(&s(&["a.rs:+1-3", "b/**", "c.rs", "d.rs#ab12", "e.rs~retry", "f.rs"]), &s(&["retry"])),
+            ["semantic", "text", "hunk", "lines", "path", "glob"]
+        );
+        assert_eq!(selector_kinds(&[], &s(&["retry"])), ["semantic"]);
+        assert!(selector_kinds(&[], &[]).is_empty());
+        let rs = parse(&line("int1", "a.rs", "intent", "Do it", r#","tags":["slice:s"]"#));
+        let record = "a".repeat(64);
+        let file = format!(
+            "name = \"retry\"\nrecord = {record:?}\n\n[[find]]\nengine = \"tree-sitter\"\nlang = \"rust\"\nquery = '''(function_item) @item'''\n"
+        );
+        let sel = crate::selector::Selector::parse("retry", &file).unwrap();
+        let res: crate::selector::Record = toml::from_str(
+            "name = \"retry\"\nfile_sha256 = \"f\"\nengine = \"tree-sitter\"\nversions = []\ninputs_sha256 = \"i\"\nspans = []\nlines = 0\nselected_sha256 = \"s\"\n",
+        )
+        .unwrap();
+        let semantic = Selected {
+            selectors: vec![(sel, res)],
+            pressure: vec![],
+        };
+        let at = |take: &[String], sel: &Selected| {
+            render("s", take, sel, &facts(&["a.rs"]), &place(), &rs).unwrap().labels
+        };
+        assert_eq!(at(&[], &semantic), ["cake", "sel:semantic"]);
+        // a path beside the selector, or no selector at all: no flag, and nothing marks the lack
+        assert_eq!(at(&s(&["a.rs"]), &semantic), ["cake"]);
+        assert_eq!(at(&s(&["a.rs"]), &none()), ["cake"]);
     }
 
     #[test]
