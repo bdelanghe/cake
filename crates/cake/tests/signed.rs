@@ -99,6 +99,7 @@ fn world() -> World {
              *repos/o/r/branches/*) b=${{4#repos/o/r/branches/}}; b=${{b%% *}}\n\
                if c=$(git --git-dir='{origin}' rev-parse -q --verify \"refs/heads/$b\"); then t=$(git --git-dir='{origin}' rev-parse \"$c^{{tree}}\"); printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"%s\",\"commit\":{{\"tree\":{{\"sha\":\"%s\"}}}}}}}}' \"$c\" \"$t\"; else printf 'HTTP/2.0 404 Not Found\\n\\n{{}}'; fi ;;\n\
              *\\ repos/o/r\\ -i) printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"main\",\"full_name\":\"o/r\"}}' ;;\n\
+             */check-runs*) printf 'HTTP/2.0 200 OK\\n\\n{{\"total_count\":0,\"check_runs\":[]}}' ;;\n\
              *-X\\ GET*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\n\
              esac\n",
@@ -499,29 +500,28 @@ fn pr_1_also(w: &World, fields: &str) {
 }
 
 #[test]
-fn an_order_shows_every_person_and_label_and_a_draft_asks_nobody() {
+fn an_order_names_nobody_while_the_checks_are_not_known_to_pass_and_a_plan_draft_flag_changes_nothing() {
     let people = "reviewers=['ann','bo']\nassignees=['cy']\nlabels=['l1']\n";
-    // ready: each person and label is named above the order, in both forms
+    // a new pull request has no passing checks yet: nobody is named above the order, in either
+    // form, and the label is still shown
     let w = world();
     pr_1_also(&w, people);
     for extra in [vec!["--slice", "pr/1"], vec!["--plan-order"]] {
         let out = String::from_utf8(orders(&w, &extra).stdout).unwrap();
-        for line in [
-            "# o/r pr/1: the new pull request: asks for review: ann, bo\n",
-            "# o/r pr/1: the new pull request: assigns: cy\n",
-            // labels are derived, so the plan's typed one is neither sent nor shown
-            "# o/r pr/1: the new pull request: labels become exactly: cake\n",
-        ] {
-            assert!(out.contains(line), "{line}: {out}");
-        }
+        // labels are derived, so the plan's typed one is neither sent nor shown
+        let line = "# o/r pr/1: the new pull request: labels become exactly: cake\n";
+        assert!(out.contains(line), "{line}: {out}");
         assert!(!out.contains("l1\n"), "{out}");
+        assert!(!out.contains("asks for review") && !out.contains("assigns:"), "{out}");
     }
-    // a draft: nobody is asked, whatever the plan names; what is sent is what was shown
+    // an old plan's `draft = true` is read and ignored: the pull request opens ready, and nobody is
+    // asked; what is sent is what was shown
     let w = world();
     pr_1_also(&w, &format!("draft=true\n{people}"));
     let out = String::from_utf8(orders(&w, &["--slice", "pr/1"]).stdout).unwrap();
-    assert!(out.contains("opens a new pull request as a draft"), "{out}");
-    assert!(!out.contains("asks for review") && !out.contains("assigns"), "{out}");
+    assert!(out.contains("opens a new pull request ready for review"), "{out}");
+    assert!(!out.contains("draft"), "{out}");
+    assert!(!out.contains("asks for review") && !out.contains("assigns:"), "{out}");
     let line = out.lines().last().unwrap();
     inbox(
         &w,
@@ -533,25 +533,26 @@ fn an_order_shows_every_person_and_label_and_a_draft_asks_nobody() {
     for path in ["requested_reviewers", "/assignees"] {
         assert!(!calls.contains(path), "{path}: {calls}");
     }
+    assert!(!calls.contains("\"draft\""), "{calls}");
 }
 
 #[test]
-fn a_slice_plated_in_the_wip_is_ordered_ready_and_a_pins_file_in_the_clone_changes_nothing() {
+fn a_slice_plated_in_the_wip_is_ordered_ready_as_before_and_a_pins_file_in_the_clone_changes_nothing() {
     let w = world();
     pr_1_also(&w, "draft=true\n");
     pin_the_plan(&w);
-    let draft = String::from_utf8(orders(&w, &["--slice", "pr/1"]).stdout).unwrap();
-    assert!(draft.contains("opens a new pull request as a draft"), "{draft}");
+    let unplated = String::from_utf8(orders(&w, &["--slice", "pr/1"]).stdout).unwrap();
+    assert!(unplated.contains("opens a new pull request ready for review"), "{unplated}");
     // a pins file in the serving clone's own folder is not the wip's: the order stays as it was
-    let draft_sha = plan_sha(&w);
+    let unplated_sha = plan_sha(&w);
     std::fs::write(
         w.work.join("cake.pins"),
         "[[pin]]\nslice='pr/1'\ntree='0'\nbody_sha256='0'\n",
     )
     .unwrap();
-    assert_eq!(plan_sha(&w), draft_sha);
+    assert_eq!(plan_sha(&w), unplated_sha);
     std::fs::remove_file(w.work.join("cake.pins")).unwrap();
-    // plated beside the plan and committed in the wip: the order makes it ready
+    // plated beside the plan and committed in the wip: the wip commit changes, so the order does
     let o = cake(
         &w,
         &["plate", "pr/1", "--plan", PLAN, "--wip", "wip", "--pins", "cake/live/cake.pins"],
@@ -563,9 +564,11 @@ fn a_slice_plated_in_the_wip_is_ordered_ready_and_a_pins_file_in_the_clone_chang
     let new = git(&w.work, &["rev-parse", "wip"]);
     let t = std::fs::read_to_string(&w.targets).unwrap();
     std::fs::write(&w.targets, t.replace(&old, &new)).unwrap();
+    // every pull request opens ready and its people wait for passing checks, so plating changes
+    // nothing that is sent: the order is the one the unplated slice had
     let ready = String::from_utf8(orders(&w, &["--slice", "pr/1"]).stdout).unwrap();
     assert!(ready.contains("opens a new pull request ready for review"), "{ready}");
-    assert_ne!(plan_sha(&w), draft_sha);
+    assert_eq!(plan_sha(&w), unplated_sha);
     // and serve, re-deriving it with the same pins, sends it ready
     let line = ready.lines().last().unwrap();
     inbox(
@@ -579,10 +582,20 @@ fn a_slice_plated_in_the_wip_is_ordered_ready_and_a_pins_file_in_the_clone_chang
 }
 
 #[test]
-fn an_order_signed_before_a_person_was_added_or_the_code_changed_sends_nothing() {
+fn an_order_signed_before_a_person_was_added_asks_no_one_and_one_signed_before_the_code_changed_sends_nothing() {
+    // a person added after the signature waits for passing checks like any other: the new pull
+    // request has none, so the signed order is served as it was shown and nobody is asked
     let w = world();
     let old = plan_sha(&w);
     pr_1_also(&w, "reviewers=['ann']\n");
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m0", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {old}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("pr/1: served "), "{calls}");
+    assert!(!calls.contains("requested_reviewers"), "{calls}");
     let refused = |w: &World, id: &str| {
         inbox(
             w,
@@ -594,7 +607,6 @@ fn an_order_signed_before_a_person_was_added_or_the_code_changed_sends_nothing()
         assert!(!calls.contains("-X POST"), "{calls}");
         assert!(cake_branches_on_origin(w).is_empty(), "{calls}");
     };
-    refused(&w, "m1");
     // the requests are the same and the commit is not: the push was not the one shown
     let w = world();
     let requests = dry_run_sha(&w, Some("pr/1"));
@@ -991,12 +1003,20 @@ fn an_order_whose_lines_chitin_would_cut_queues_nothing() {
     // "nothing was queued")
     assert!(err.contains("its effect is") && err.contains("nothing was queued"), "{err}");
     // and one slice that does not fit leaves the one that does unqueued
-    let file = w.work.join("cake/live/pr.toml");
+    // (a long title, from pr/2's intent: the people a plan names wait for passing checks, so they
+    // are not in a new pull request's order)
+    let file = w.work.join(".qual");
     let text = std::fs::read_to_string(&file).unwrap();
-    let long = format!("title='two'\nassignees=['{}']", "t".repeat(300));
-    std::fs::write(&file, text.replace("title='two'", &long)).unwrap();
+    let long = format!("B arrives{}", "t".repeat(300));
+    std::fs::write(&file, text.replace("B arrives", &long)).unwrap();
+    let old = git(&w.work, &["rev-parse", "wip"]);
+    git(&w.work, &["add", ".qual"]);
+    git(&w.work, &["commit", "-q", "--amend", "--no-edit"]);
+    let new = git(&w.work, &["rev-parse", "wip"]);
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    std::fs::write(&w.targets, t.replace(&old, &new)).unwrap();
     let o = orders(&w, &["--queue"]);
-    assert!(!o.status.success());
+    assert!(!o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
         err.contains("cake serve o/r pr/2")
@@ -1084,7 +1104,7 @@ fn signed_orders_plan_order_prints_one_line_that_signed_serve_accepts() {
     for words in [
         "(2 created, 0 unchanged, 0 replaced)",
         "may create its pull request or change that pull request's title, body and base",
-        "flip it between draft and ready",
+        "mark it ready for review",
         "add or remove its reviewers, assignees and labels",
         "it cannot close, merge or delete a pull request or a branch",
         "it is refused, with nothing sent, if the wip pin, the plan, any commit listed above (on origin or pushed) or any request has changed",

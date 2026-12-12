@@ -657,7 +657,7 @@ fn crumbs_propose_prints_draft_slices_and_leaves_the_plan_alone() {
     assert_eq!(std::fs::read_to_string(p.join("plan.toml")).unwrap(), before);
     assert!(!p.join("cake.lock").exists());
     let text = format!("{before}{}", v["plan"].as_str().unwrap());
-    assert_eq!(cut(&text).slices[1].draft, Some(true));
+    assert_eq!(cut(&text).slices[1].draft, None);
     std::fs::write(p.join("plan.toml"), text).unwrap();
     let (ok, v) = cake_json(p, &["ice"]);
     assert!(ok, "{v}");
@@ -974,7 +974,7 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
     };
-    // drafting: the glance says planning, and the PR is a draft
+    // planning: the glance says planning, and the PR is opened ready all the same
     let v = serve();
     let body = v["requests"][0]["body"]["body"]
         .as_str()
@@ -986,8 +986,11 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
         ),
         "{body}"
     );
-    assert_eq!(v["requests"][0]["body"]["draft"], true);
-    // pin: ready for review, and the glance says pinned
+    assert!(
+        v["requests"][0]["body"].get("draft").is_none(),
+        "a plan draft flag changes nothing: every PR is opened ready"
+    );
+    // pin: the glance says pinned
     assert!(cake(&["ice"]).status.success());
     let o = cake(&["plate", "pr/1"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -1001,11 +1004,11 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
     );
     assert!(
         v["requests"][0]["body"].get("draft").is_none(),
-        "pinned = ready for review"
+        "pinned is ready for review"
     );
-    assert_eq!(
-        but_labels(&v)[1]["body"]["draft"], true,
-        "pr/2 is still planning"
+    assert!(
+        but_labels(&v)[1]["body"].get("draft").is_none(),
+        "pr/2 is still planning, and ready all the same"
     );
     assert!(cake(&["ice", "--check"]).status.success());
     // a pinned slice's PR body may not move: the plan's subject changes, ice --check fails
@@ -1135,26 +1138,17 @@ fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
         serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
     };
     let all = run(&[]);
-    assert_eq!(
-        but_labels(&all).len(),
-        4,
-        "2 PRs, pr/1's reviewer, the stack"
-    );
+    // pr/1's reviewer is not asked yet: people wait until a PR's checks pass
+    assert_eq!(but_labels(&all).len(), 3, "2 PRs and the stack");
     assert_eq!(
         all["requests"].as_array().unwrap().len(),
-        6,
+        5,
         "and each PR's cake label"
     );
     let one = run(&["--only", "pr/1"]);
     let reqs = &but_labels(&one);
     let paths: Vec<&str> = reqs.iter().map(|r| r["path"].as_str().unwrap()).collect();
-    assert_eq!(
-        paths,
-        [
-            "/repos/o/r/pulls",
-            "/repos/o/r/pulls/{pr:pr/1}/requested_reviewers"
-        ]
-    );
+    assert_eq!(paths, ["/repos/o/r/pulls"]);
     assert_eq!(
         reqs[0]["body"]["title"], "1/2 First thing",
         "its place in the whole plan"
@@ -1188,7 +1182,7 @@ fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_t
         v["requests"][0]["body"]["body"]
             .as_str()
             .unwrap()
-            .starts_with("> **1/2 · A5 is kept · ready**\n\n`fix(a): a5 survives`\n\n")
+            .starts_with("> **1/2 · A5 is kept · planning**\n\n`fix(a): a5 survives`\n\n")
     );
     assert_eq!(
         but_labels(&v)[1]["body"]["title"], "two",
@@ -1610,7 +1604,7 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
 fn ice_check_fails_when_github_drifted_from_what_the_cake_derives() {
     let d = repo();
     let p = d.path();
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\nreviewers=['octo']\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\nreviewers=[]\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
     let cake = |a: &[&str]| {
         cake_bin()
             .current_dir(p)
@@ -1671,9 +1665,10 @@ fn ice_check_fails_when_github_drifted_from_what_the_cake_derives() {
     };
     let o = check(&[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    // a reviewer removed by hand on GitHub is drift: the plan says octo
+    // a reviewer asked by hand on GitHub is drift: the plan says nobody. (People a plan names wait
+    // for passing checks, so only an empty list is held to before then.)
     f.handle(
-        "DELETE",
+        "POST",
         "/repos/o/r/pulls/1/requested_reviewers",
         serde_json::json!({"reviewers": ["octo"]}),
     )

@@ -33,7 +33,8 @@ fn the_readme_example_plan_parses_with_every_key_it_shows() {
     assert!(core.prose.is_some());
     let cli = &c.slices[1];
     assert_eq!(cli.base.as_deref(), Some("pr/core"));
-    assert_eq!(cli.draft, Some(true));
+    // every PR opens ready, so the example names no draft
+    assert_eq!(cli.draft, None);
     assert_eq!(cli.reviewers.as_deref(), Some(&["octocat".to_string()][..]));
     assert_eq!(
         cli.check.as_deref(),

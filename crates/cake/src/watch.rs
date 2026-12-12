@@ -3,8 +3,8 @@
 //! 1. `cake sync --apply` onto the trunk: slices the trunk already has leave the plan (once the
 //!    author has rebased the wip; these steps never rewrite it; only a stand does, below);
 //! 2. `cake ice` on the new head: a plan that no longer cuts the wip is reported, nothing is sent;
-//! 3. a pinned slice whose tree moved is unpinned: changed content goes back to planning (its PR
-//!    to draft) until it is pinned again;
+//! 3. a pinned slice whose tree moved is unpinned: changed content goes back to planning (on
+//!    Empathic its people are unrequested; the PR stays ready) until it is pinned again;
 //! 4. `cake bake --apply`, gated by the plan's `[meta] gate` when it has one: a slice that does
 //!    not build is reported, nothing is sent;
 //! 5. each slice branch (stack/*, pr/*, cake/* only) is pushed with a lease on what was there

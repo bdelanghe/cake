@@ -89,7 +89,7 @@ pub fn propose(cut: &Cut, units: &[Unit], records: &[Record]) -> Proposal {
     for (slice, title, hunks) in made {
         let take: Vec<String> = hunks.iter().map(|h| format!("  {},\n", quoted(h))).collect();
         out.plan += &format!(
-            "\n[[slice]]\nid = {}\nbase = \"main\"\ndraft = true\ntitle = {}\ntake = [\n{}]\n",
+            "\n[[slice]]\nid = {}\nbase = \"main\"\ntitle = {}\ntake = [\n{}]\n",
             quoted(slice),
             quoted(title),
             take.concat()
@@ -139,7 +139,7 @@ mod tests {
         assert_eq!(p.slices, ["hi", "count"]);
         assert!(p.left.is_empty(), "{:?}", p.left);
         let cut = Cut::parse(&format!("{PLAN}{}", p.plan)).unwrap();
-        assert!(cut.slices[1..].iter().all(|s| s.draft == Some(true)));
+        assert!(cut.slices[1..].iter().all(|s| s.draft.is_none()));
         assert_eq!(cut.slices[1].title, "Say \"hi\"");
         let owned = resolve(&units, &cut).unwrap();
         // the hunk the plan already had stays with its slice

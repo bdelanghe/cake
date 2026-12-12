@@ -4,7 +4,9 @@
 mod common;
 
 use cake_core::cut::Cut;
-use cake_gh::{Fake, Pr, Stack, app_footer, plan_pr, plan_update, substitute};
+use cake_gh::{
+    Fake, Pr, Stack, app_footer, plan_pr, plan_update, plan_update_with, substitute, wants,
+};
 use common::{conforms, spec, toolpath_open_stack};
 use serde_json::{Value, json};
 
@@ -28,9 +30,20 @@ fn cut_of(prs: &[Pr], extra: &str) -> Cut {
     Cut::parse(&t).unwrap()
 }
 
+/// The recorded stack as cake leaves it now: every PR ready. (The recording has drafts, cut by an
+/// earlier cake; serving marks those ready, which
+/// `a_draft_left_by_an_earlier_cake_is_marked_ready_and_a_plan_draft_flag_changes_nothing` covers.)
+fn toolpath_open_stack_ready() -> Vec<Pr> {
+    let mut prs = toolpath_open_stack();
+    for p in &mut prs {
+        p.draft = false;
+    }
+    prs
+}
+
 #[test]
 fn the_open_toolpath_stack_served_onto_itself_changes_no_pr_and_makes_the_native_stack() {
-    let prs = toolpath_open_stack();
+    let prs = toolpath_open_stack_ready();
     let u = plan_update(&cut_of(&prs, ""), "empathic/toolpath", &prs, &[]).unwrap();
     // every branch, base, title and body already matches: no PR is created or patched. These were
     // cut before every PR carried the cake label, so each gets it, keeping the labels it has
@@ -61,7 +74,7 @@ fn the_open_toolpath_stack_served_onto_itself_changes_no_pr_and_makes_the_native
 
 #[test]
 fn a_slice_dropped_from_the_middle_retargets_the_next_pr_and_names_the_dropped_one() {
-    let prs = toolpath_open_stack();
+    let prs = toolpath_open_stack_ready();
     // without pr/06-resume-fixes (#361): pr/07 (#362) now sits on pr/02
     let kept: Vec<Pr> = prs
         .iter()
@@ -259,15 +272,20 @@ fn cut_first(prs: &[Pr], first: &str) -> Cut {
 }
 
 #[test]
-fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_match() {
-    let prs = toolpath_open_stack();
-    // #359 is ready with akesling requested (recorded); the plan says draft, no reviewers, one label,
-    // and names an assignee, whom a draft does not assign
+fn the_plan_owns_reviewers_assignees_and_labels_and_github_is_made_to_match() {
+    let prs = toolpath_open_stack_ready();
+    // #359 is ready with akesling requested (recorded); the plan says no reviewers, one label, and
+    // names an assignee. The PR's checks are passing (people are no longer held back), so the
+    // assignee is asked at once
     let c = cut_first(
         &prs,
-        "draft = true\nreviewers = []\nassignees = [\"bdelanghe\"]\nlabels = [\"cake\"]",
+        "reviewers = []\nassignees = [\"bdelanghe\"]\nlabels = [\"cake\"]",
     );
-    let u = plan_update(&c, "empathic/toolpath", &prs, &[]).unwrap();
+    let mut w = wants(&c).unwrap();
+    for x in &mut w.list {
+        x.defer_people = false;
+    }
+    let u = plan_update_with(&w, "empathic/toolpath", &prs, &[]).unwrap();
     let mine: Vec<_> = u
         .requests
         .iter()
@@ -280,7 +298,7 @@ fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_matc
     assert_eq!(
         sent,
         [
-            ("POST", "/graphql"),
+            ("POST", "/repos/empathic/toolpath/issues/359/assignees"),
             (
                 "DELETE",
                 "/repos/empathic/toolpath/pulls/359/requested_reviewers"
@@ -288,16 +306,7 @@ fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_matc
             ("PUT", "/repos/empathic/toolpath/issues/359/labels"),
         ]
     );
-    assert_eq!(
-        mine[0].body["variables"]["id"], "PR_kwDOROwo188AAAABIvXIRw",
-        "by the PR's node id"
-    );
-    assert!(
-        mine[0].body["query"]
-            .as_str()
-            .unwrap()
-            .contains("convertPullRequestToDraft(input: {pullRequestId: $id})")
-    );
+    assert_eq!(mine[0].body, json!({"assignees": ["bdelanghe"]}));
     assert_eq!(mine[1].body, json!({"reviewers": ["akesling"]}));
     let fields: Vec<&str> = u
         .differences
@@ -305,14 +314,14 @@ fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_matc
         .filter(|d| d.pr == Some(359))
         .map(|d| d.field.as_str())
         .collect();
-    assert_eq!(fields, ["draft", "reviewers", "labels"]);
+    assert_eq!(fields, ["assignees", "reviewers", "labels"]);
     for r in mine.iter().filter(|r| r.path != "/graphql") {
         conforms(&spec(), r).unwrap_or_else(|e| panic!("{} {}: {e}", r.method, r.path));
     }
     // absent fields are not managed: no request, no difference, but for the cake label, which
     // every PR cake serves carries (added to the labels GitHub has)
     let quiet = plan_update(
-        &cut_first(&prs, "draft = false"),
+        &cut_first(&prs, ""),
         "empathic/toolpath",
         &prs,
         &[],
@@ -329,21 +338,29 @@ fn the_plan_owns_draft_reviewers_assignees_and_labels_and_github_is_made_to_matc
 }
 
 #[test]
-fn a_draft_asks_nobody_and_a_draft_someone_was_asked_on_keeps_them() {
+fn nobody_is_asked_until_the_prs_checks_are_passing_in_any_repository() {
     let people = |r: &cake_gh::Request| {
         r.path.ends_with("/requested_reviewers") || r.path.ends_with("/assignees")
     };
-    // a new draft: created, nobody asked; its labels are set
+    // a new slice, whatever the repository: created ready (no draft flag), nobody asked; labels
+    // are set
+    for repo in ["empathic/x", "o/r"] {
+        let mut c = chain(&["a"]);
+        c.meta.repo = Some(repo.into());
+        c.slices[0].reviewers = Some(vec!["octo".into()]);
+        c.slices[0].assignees = Some(vec!["octo".into()]);
+        c.slices[0].labels = Some(vec!["cake".into()]);
+        let reqs = plan_pr(&c, "o/r").unwrap();
+        assert!(reqs[0].body.get("draft").is_none(), "{reqs:?}");
+        assert!(!reqs.iter().any(people), "{reqs:?}");
+        assert!(reqs.iter().any(|r| r.path.ends_with("/labels")), "{reqs:?}");
+    }
     let mut c = chain(&["a"]);
-    c.slices[0].draft = Some(true);
     c.slices[0].reviewers = Some(vec!["octo".into()]);
     c.slices[0].assignees = Some(vec!["octo".into()]);
     c.slices[0].labels = Some(vec!["cake".into()]);
     let reqs = plan_pr(&c, "o/r").unwrap();
-    assert_eq!(reqs[0].body["draft"], true);
-    assert!(!reqs.iter().any(people), "{reqs:?}");
-    assert!(reqs.iter().any(|r| r.path.ends_with("/labels")), "{reqs:?}");
-    // an open draft with someone else asked: nobody is added, nobody is removed
+    // the open PR with someone else asked: nobody is added, nobody is removed
     let mut f = Fake::default();
     f.run(&reqs).unwrap();
     let (open, _) = state(&mut f);
@@ -357,10 +374,55 @@ fn a_draft_asks_nobody_and_a_draft_someone_was_asked_on_keeps_them() {
     let (open, stacks) = state(&mut f);
     let u = plan_update(&c, "o/r", &open, &stacks).unwrap();
     assert!(u.requests.is_empty() && u.differences.is_empty(), "{u:?}");
-    // ready: the people the slice names are asked
-    c.slices[0].draft = Some(false);
-    let u = plan_update(&c, "o/r", &open, &stacks).unwrap();
+    // once the PR's checks are passing the people the slice names are asked at once
+    let mut w = wants(&c).unwrap();
+    for x in &mut w.list {
+        x.defer_people = false;
+    }
+    let u = plan_update_with(&w, "o/r", &open, &stacks).unwrap();
     assert_eq!(u.requests.iter().filter(|r| people(r)).count(), 3, "{u:?}");
+    let reqs = cake_gh::plan_pr_with(&w, "o/r").unwrap();
+    assert!(reqs.iter().any(people), "{reqs:?}");
+}
+
+#[test]
+fn a_draft_left_by_an_earlier_cake_is_marked_ready_and_a_plan_draft_flag_changes_nothing() {
+    let mut c = chain(&["a"]);
+    // read for old plans, ignored: the plan says draft, the PR is still opened ready
+    c.slices[0].draft = Some(true);
+    let reqs = plan_pr(&c, "o/r").unwrap();
+    assert!(reqs[0].body.get("draft").is_none(), "{reqs:?}");
+    let mut f = Fake::default();
+    f.run(&reqs).unwrap();
+    let (open, stacks) = state(&mut f);
+    let a = &open[0];
+    assert!(!a.draft);
+    // someone (or an earlier cake) makes it a draft: serving marks it ready, by node id
+    f.handle(
+        "POST",
+        "/graphql",
+        json!({"query": "mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }", "variables": {"id": a.node_id}}),
+    )
+    .unwrap();
+    let (open, stacks2) = state(&mut f);
+    assert!(open[0].draft);
+    let _ = stacks;
+    let u = plan_update(&c, "o/r", &open, &stacks2).unwrap();
+    let fields: Vec<&str> = u.differences.iter().map(|d| d.field.as_str()).collect();
+    assert_eq!(fields, ["draft"], "{u:?}");
+    let g: Vec<_> = u.requests.iter().filter(|r| r.path == "/graphql").collect();
+    assert_eq!(g.len(), 1, "{u:?}");
+    assert!(
+        g[0].body["query"]
+            .as_str()
+            .unwrap()
+            .contains("markPullRequestReadyForReview(input: {pullRequestId: $id})")
+    );
+    assert_eq!(g[0].body["variables"]["id"], json!(open[0].node_id));
+    f.run(&u.requests).unwrap();
+    let (open, stacks3) = state(&mut f);
+    assert!(!open[0].draft);
+    assert!(plan_update(&c, "o/r", &open, &stacks3).unwrap().differences.is_empty());
 }
 
 #[test]
@@ -380,16 +442,33 @@ fn on_fakehub_a_new_slice_gets_its_state_and_a_drifted_one_is_put_back() {
     c.slices[1].labels = Some(vec!["cake".into()]);
     c.slices[1].draft = Some(false);
     let mut f = Fake::default();
-    // the new PR's number is not known yet: its state requests name it {pr:b}
+    // the new PR has no passing checks yet: it opens ready with its label (its state requests name
+    // it {pr:b}, its number not known yet), and nobody is assigned or asked
     let reqs = plan_pr(&c, "o/r").unwrap();
     assert!(
         reqs.iter()
-            .any(|r| r.path == "/repos/o/r/issues/{pr:b}/assignees")
+            .any(|r| r.path == "/repos/o/r/issues/{pr:b}/labels"),
+        "{reqs:?}"
+    );
+    assert!(
+        !reqs.iter().any(|r| r.path.ends_with("/assignees")
+            || r.path.ends_with("/requested_reviewers")),
+        "{reqs:?}"
     );
     f.run(&reqs).unwrap();
     let (open, stacks) = state(&mut f);
     let b = open.iter().find(|p| p.head == "cake/b").unwrap();
     assert!(!b.draft);
+    assert!(b.assignees.is_empty() && b.reviewers.is_empty(), "{b:?}");
+    // its checks pass (`cake serve pr --update` clears the hold): the people it names are asked
+    let mut c = wants(&c).unwrap();
+    for x in &mut c.list {
+        x.defer_people = false;
+    }
+    let u = plan_update_with(&c, "o/r", &open, &stacks).unwrap();
+    f.run(&u.requests).unwrap();
+    let (open, stacks) = state(&mut f);
+    let b = open.iter().find(|p| p.head == "cake/b").unwrap();
     assert_eq!(
         (&b.assignees, &b.reviewers, &b.labels),
         (
@@ -399,7 +478,7 @@ fn on_fakehub_a_new_slice_gets_its_state_and_a_drifted_one_is_put_back() {
         )
     );
     assert!(
-        plan_update(&c, "o/r", &open, &stacks)
+        plan_update_with(&c, "o/r", &open, &stacks)
             .unwrap()
             .differences
             .is_empty()
@@ -418,13 +497,13 @@ fn on_fakehub_a_new_slice_gets_its_state_and_a_drifted_one_is_put_back() {
     )
     .unwrap();
     let (open, stacks) = state(&mut f);
-    let u = plan_update(&c, "o/r", &open, &stacks).unwrap();
+    let u = plan_update_with(&c, "o/r", &open, &stacks).unwrap();
     let fields: Vec<&str> = u.differences.iter().map(|d| d.field.as_str()).collect();
     assert_eq!(fields, ["draft", "reviewers"]);
     f.run(&u.requests).unwrap();
     let (open, stacks) = state(&mut f);
     assert!(
-        plan_update(&c, "o/r", &open, &stacks)
+        plan_update_with(&c, "o/r", &open, &stacks)
             .unwrap()
             .differences
             .is_empty()

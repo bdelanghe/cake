@@ -69,9 +69,9 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   slice   derive each slice's patch and tree from the plan into --out (default cake-out)
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches (a wip that only adds commits touching [fridge] never paths on top of the wip the lock names passes, as `lock iced on <sha>; later commits touch only never paths`)
-  plate <slice> / unplate <slice>   a plated slice is done planning: serve marks its PR ready, and ice --check fails if its tree or PR body moves until it is unplated (cake.pins); pin and unpin are the same verbs
+  plate <slice> / unplate <slice>   a plated slice is done planning: ice --check fails if its tree or PR body moves until it is unplated (cake.pins); pin and unpin are the same verbs
   signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash, the wip's line and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; a target naming its wip `branch` has the pinned wip force-pushed there first when origin holds another commit (leased on the hashed one, kept on backup/wip-origin-*, never a trunk, only on bobby's own order); then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent. `cake stand <repo> <branch> <old> <new>` (full commit ids), from bobby alone whatever senders lists: one leased fast-forward of a pull request's branch that stand --merge stood, only when the branch is no trunk, origin holds exactly old, new is a merge whose first parent is old and its tree is the merge stand of old on its second parent (signing.md)
-  signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: the wip, when the target names its branch, and whether it is pushed; each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; flip draft and ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
+  signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: the wip, when the target names its branch, and whether it is pushed; each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; mark ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
   signed-orders --targets T [--repo o/r] [--slice ID] [--queue [--as cake-serve]]   with --queue (either form), also queue each order for Bobby's signature with the `#` lines above it as chitin's effect; none is queued if one cannot be served or its effect does not fit; print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero. A target whose `wip` is a branch (wip/*) is read at origin's head now, and its orders, either form, name that commit before `plan` (`... wip <commit> plan <sha256>`): signed-serve bakes from the commit the signed order names, and refuses an order for that target that names none
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*; each cake it starts gets T as $CAKE_TARGETS
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
@@ -364,9 +364,6 @@ fn derived_wants(
             // as on a body derived from the commits
             w.body = derive::sign(r.body);
             w.labels = Some(r.labels);
-            if pins.get(&w.slice).is_some() {
-                w.draft = false;
-            }
             continue;
         }
         held.push(w.slice.clone());
@@ -383,18 +380,9 @@ fn derived_wants(
                 String::new()
             }
         };
-        // a pinned slice is done planning: its PR is ready for review
-        let pinned = pins.get(&w.slice).is_some();
-        if pinned {
-            w.draft = false;
-        }
-        let phase = if pinned {
-            "pinned"
-        } else if w.draft {
-            "planning"
-        } else {
-            "ready"
-        };
+        // every PR is ready for review; the people its plan names are asked only while its checks
+        // pass (`clear_defer_where_green`), whether or not the slice is plated
+        let phase = if pins.get(&w.slice).is_some() { "pinned" } else { "planning" };
         // the glance: place, what it does, its phase; then why, in one sentence
         let what = s.outcome.clone().unwrap_or(subject);
         let mut glance = format!("> **{}/{} · {what} · {phase}**\n", w.n, w.m);
@@ -636,6 +624,48 @@ fn gh_get(client: &cake_gh::client::Client, path: &str) -> Result<serde_json::Va
     Ok(v)
 }
 
+/// Ask the people a slice names only while its open PR's checks pass right now: for each want whose
+/// PR is open, ready and has green checks on its head (the branch's required checks included), stop
+/// holding its people back. A want with no such PR, or a read with no client (recorded replies),
+/// keeps them held, so a PR that is new, pending or failing pings nobody.
+fn clear_defer_where_green(
+    ws: &mut cake_gh::Wants,
+    open: &[cake_gh::Pr],
+    client: Option<&cake_gh::client::Client>,
+    gh_repo: &str,
+    trunk: &str,
+) -> Result<()> {
+    let Some(c) = client else { return Ok(()) };
+    let mut required: Option<Vec<String>> = None;
+    for w in ws.list.iter_mut() {
+        let Some(p) = open
+            .iter()
+            .find(|p| p.head == w.head && p.state == "open" && !p.draft && !p.head_sha.is_empty())
+        else {
+            continue;
+        };
+        if required.is_none() {
+            required = Some(cake_gh::read::required_checks(&serde_json::Value::Array(
+                cake_gh::read::get_all(
+                    &mut |q: &str| gh_get(c, q),
+                    &format!("/repos/{gh_repo}/rules/branches/{}", cake_gh::read::enc(trunk)),
+                    None,
+                )?,
+            )));
+        }
+        let v = cake_gh::land::check_runs(
+            &mut |q: &str| gh_get(c, q),
+            &format!("/repos/{gh_repo}/commits/{}/check-runs", p.head_sha),
+        )?;
+        let checks = cake_gh::land::Checks::from_github(&v)?
+            .requiring(&v, required.as_deref().unwrap_or(&[]))?;
+        if matches!(checks, cake_gh::land::Checks::Green) {
+            w.defer_people = false;
+        }
+    }
+    Ok(())
+}
+
 /// One GraphQL read through `client` (as [`gh_get`]): the reply's `data`; a reply with `errors`
 /// (GitHub answers those with a 200) is an error.
 fn gh_graphql(
@@ -856,8 +886,9 @@ fn main() -> Result<()> {
                     && let Some((open, stacks)) =
                         github_state(&args, client.as_ref(), &gh_repo, &heads_of(&cut))?
                 {
-                    let (ws, _) =
+                    let (mut ws, _) =
                         derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?, &args)?;
+                    clear_defer_where_green(&mut ws, &open, client.as_ref(), &gh_repo, cut.trunk())?;
                     let drift =
                         cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?.differences;
                     if !drift.is_empty() {
@@ -1138,7 +1169,7 @@ fn main() -> Result<()> {
                 }
                 pins.save(&path)?;
                 println!(
-                    "{slice}: unplated; free to change (its PR goes back to its plan's draft state on the next serve)"
+                    "{slice}: unplated; free to change (its PR stays ready; on an Empathic repo its people are held back again on the next serve)"
                 );
                 return Ok(());
             }
@@ -3207,7 +3238,7 @@ fn main() -> Result<()> {
                 );
             }
             // titles and bodies are derived from the repo, never taken from the plan
-            let (ws, unrendered) =
+            let (mut ws, unrendered) =
                 derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?, &args)?;
             // a PR needs a diff and a base branch GitHub has: refuse before anything is printed or sent
             let empty = empty_slices(&repo, &base_of(&cut), &iced)?;
@@ -3248,6 +3279,7 @@ fn main() -> Result<()> {
                     let mine = |p: &&cake_gh::Pr| p.head == w.head && p.state == "open" && !p.draft;
                     ready.extend(open.iter().find(mine).map(|p| json!({"slice": w.slice, "pr": p.number})));
                 }
+                clear_defer_where_green(&mut ws, &open, client.as_ref(), &gh_repo, cut.trunk())?;
                 let u = cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?;
                 (u.requests, u.differences, u.unstacked)
             } else {

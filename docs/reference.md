@@ -11,7 +11,7 @@ The README has the idea and a dry-run quick start. This is the rest. Merging, ap
 3. **Bake.** `cake bake --apply` makes one local branch per slice from the wip (nothing is pushed).
 4. **Push** the slice branches (you, or `cake watch`; `cake serve` never pushes).
 5. **Serve.** `cake serve pr --github-repo o/r --dry-run`, then `--github gh`: one PR per slice, one native GitHub Stack per chain. Run again with `--update` after anything moves.
-6. **Plate.** `cake plate <slice>` (or `cake pin`, its first name) says a slice is done planning: it is plated, its PR is marked ready and `ice --check` holds it still. `cake unplate` (or `unpin`) frees it.
+6. **Plate.** `cake plate <slice>` (or `cake pin`, its first name) says a slice is done planning: it is plated and `ice --check` holds it still (every PR is already ready; plating no longer changes who is asked). `cake unplate` (or `unpin`) frees it.
 7. **Watch GitHub.** `cake fetch` and `cake status` read the PRs, checks and reviews.
 8. **Land.** `cake land --github-repo o/r --github gh --apply` merges the ready run from the bottom (landing.md).
 9. **Sync.** After the author rebases the wip onto the trunk, `cake sync --apply` drops what landed. When every slice has landed, the cake is eaten.
@@ -44,7 +44,7 @@ id = "pr/cli"
 title = "feat(cli): list verb"
 base = "pr/core"                # stands on that slice; omitted = on the one before it
 take = ["crates/cli/**"]
-draft = true                    # PR state lives here: draft, assignees, reviewers, labels
+# PR state lives here: assignees, reviewers, labels
 reviewers = ["octocat"]
 check = "cargo test {crates} -- --include-ignored"  # this slice's own check, not [meta] check
 
@@ -75,7 +75,7 @@ Every key:
 | | `base` | the earlier slice it stands on, or the trunk; absent = the previous slice |
 | | `commit` | the slice is a whole commit of the wip's history (its tree is that commit's tree) |
 | | `outcome`, `prose`, `proves` | PR title, baked commit body, the claims it proves |
-| | `draft`, `assignees`, `reviewers`, `labels` | PR state; absent = cake leaves it alone (except the `cake` label, which every PR cake serves carries) |
+| | `assignees`, `reviewers`, `labels` | PR state (a `draft` key in an old plan is read and ignored: every PR opens ready); absent = cake leaves it alone (except the `cake` label, which every PR cake serves carries) |
 | | `head` | pin the branch name of an already-open PR |
 | | `body` | a body for the PR before derivation; `serve pr` replaces it with the derived one |
 | | `stale_after` | this slice's own threshold |
@@ -222,7 +222,7 @@ Every verb but `unpin`, `signed-serve`, `passkeys`, `serve ui` and `hub proxy` t
 One account (`derived_wants` in `crates/cake/src/main.rs`, over `cake_gh::wants`, which only holds the plan's defaults): `serve pr` **derives** both and ignores the plan's `body`.
 - **Prose.** If the slice has `prose`, that is the prose (it is also the body of the commit `bake` makes). Otherwise: the commits in `base..wip` that change only the slice's files (outside the fridge; `wip:` and `HOLD` commits are private and never prose). A squashed wip has no per-slice commit, and the body says so.
 - **Title.** The lead commit's subject, else the plan's `title`. With an `outcome` the title is `<n>/<m> <outcome>` and the subject moves to the first line of the body.
-- **Body.** It opens with a glance, `> **n/m · outcome · phase**` and the first sentence of `## Why` (phase: planning = draft, pinned, ready), then the stack position and base, the files with their sizes, the `#[test]` functions the slice adds, and the slice's `proves`. See naming.md.
+- **Body.** It opens with a glance, `> **n/m · outcome · phase**` and the first sentence of `## Why` (phase: planning, pinned), then the stack position and base, the files with their sizes, the `#[test]` functions the slice adds, and the slice's `proves`. See naming.md.
 
 **Gap (not yet true: "the plan is the only owner").** The plan owns title and prose only where it sets `outcome` and `prose`. Without them, `serve pr` reads commit messages from `base..wip` (`crates/cake-core/src/derive.rs`, `rev-list base..wip` then `git log -1` per commit), which assumes a multi-commit wip; with a one-commit wip that touches several slices no commit "changes only this slice's files", so the body says there is no prose. Making the plan the sole owner (no commit reads) is a code change for its own PR.
 
@@ -242,9 +242,9 @@ A **chain** is a run of slices each standing on the one before; a slice whose `b
 
 - `--dry-run` prints the GitHub requests and sends nothing. Only an iced cake is served.
 - `--github gh` uses real GitHub through `gh api`; gh reads its own token at run time. State is read per slice branch (`GET …/pulls?head=owner:branch`, then `GET …/stacks?pull_request=N`). Before sending anything, every slice's branch must be on GitHub (`GET …/branches/{b}`) at the same tree as the local baked branch, else nothing is sent (a commit GitHub rewrote with the same tree is reconciled; signing.md). A GraphQL `errors` reply stops the run.
-- `--github http://127.0.0.1:PORT` sends to a local **fakehub** (`cargo build -p cake-gh --features fake --bin fakehub`; binds loopback only, no token, no TLS). It implements the PR, Stack, check-run, review, branch-rule and merge-async routes, `GET /user`, and the two GraphQL draft/ready mutations.
+- `--github http://127.0.0.1:PORT` sends to a local **fakehub** (`cargo build -p cake-gh --features fake --bin fakehub`; binds loopback only, no token, no TLS). It implements the PR, Stack, check-run, review, branch-rule and merge-async routes, `GET /user`, and the two GraphQL draft/ready mutations (cake itself only sends ready).
 - `--update [--open pulls.json] [--stacks stacks.json] [--remote R]` serves onto what is already open: a slice whose branch has an open PR keeps it and gets a `PATCH` for each of base, title, body that differs (an app's footer on the body is kept); a missing one is created; the Stack is kept, extended with `add`, or unstacked and made again. Every difference is named (also an open PR on a slice's branch no slice serves). `--remote R` compares each slice's tree with `R/<branch>`.
-- PR state lives in the plan: `draft`, `assignees`, `reviewers`, `labels` per slice (absent = not managed). Every PR cake serves carries the `cake` label besides: added to the plan's labels, or to GitHub's when the plan names none, so what cake cut can always be found. Serving makes GitHub match (REST for assignees, reviewers, labels; GraphQL `markPullRequestReadyForReview` / `convertPullRequestToDraft` for draft, the one thing REST cannot set).
+- PR state lives in the plan: `assignees`, `reviewers`, `labels` per slice (absent = not managed). Every PR cake serves carries the `cake` label besides: added to the plan's labels, or to GitHub's when the plan names none, so what cake cut can always be found. Serving makes GitHub match (REST for assignees, reviewers, labels; GraphQL `markPullRequestReadyForReview` for a draft left by an earlier cake, the one thing REST cannot set; cake never makes a draft).
 - `[fridge] never = [...]` is what no slice may serve; `plan --from-pr-records` writes `pr/**`, `.qual`, `**/.qual`, `CLAUDE.md~qualifier` (or `--never SEL`). (`.qual` files are records of the separate `qualifier` review tool; qualifier.md describes how a slice proves records. It says itself it is a convention no code enforces.)
 
 ## The GitHub account
@@ -529,7 +529,7 @@ A slice is fresh until it is `stale_after` old, then stale: the default is 7 day
 
 ## Naming
 
-See naming.md: `cake plate <slice>` / `unplate` (or `pin` / `unpin`; planning → plated: PR ready, held still by `ice --check`); every body opens with a glance `n/m · outcome · phase` and the why in one sentence. Slice ids are stable (`Cake-Slice` trailer); a slice `outcome` makes the PR title `<n>/<m> <outcome>`; `[meta] branch` names new branches; an open PR keeps its head.
+See naming.md: `cake plate <slice>` / `unplate` (or `pin` / `unpin`; planning → plated: held still by `ice --check`; every PR is ready, and people are asked only while its head checks pass); every body opens with a glance `n/m · outcome · phase` and the why in one sentence. Slice ids are stable (`Cake-Slice` trailer); a slice `outcome` makes the PR title `<n>/<m> <outcome>`; `[meta] branch` names new branches; an open PR keeps its head.
 
 ## GitHub wire types are generated
 

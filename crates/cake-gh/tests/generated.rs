@@ -58,7 +58,13 @@ fn every_request_body_cake_builds_is_a_generated_request_type() {
         "[meta]\nbase='main'\n[[slice]]\nid='a'\ntitle='a'\ntake=['a']\n[[slice]]\nid='b'\ntitle='b'\nbody='x'\nassignees=['me']\nreviewers=['you']\nlabels=['cake']\ntake=['b']\n[fridge]\ntake=[]\n",
     )
     .unwrap();
-    let mut reqs = cake_gh::plan_pr(&c, "o/r").unwrap();
+    // people are held back until a PR's checks pass; these bodies must be built, so release them
+    let held_free = |c: &cake_core::cut::Cut| {
+        let mut w = cake_gh::wants(c).unwrap();
+        w.list.iter_mut().for_each(|x| x.defer_people = false);
+        w
+    };
+    let mut reqs = cake_gh::plan_pr_with(&held_free(&c), "o/r").unwrap();
     // and the update requests: a PR that drifted on every field
     let mut f = cake_gh::Fake::default();
     f.run(&reqs).unwrap();
@@ -79,7 +85,7 @@ fn every_request_body_cake_builds_is_a_generated_request_type() {
         .map(|v| cake_gh::Pr::from_github(v).unwrap())
         .collect();
     reqs.extend(
-        cake_gh::plan_update(&c, "o/r", &open, &[])
+        cake_gh::plan_update_with(&held_free(&c), "o/r", &open, &[])
             .unwrap()
             .requests,
     );
