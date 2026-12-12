@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::mascots;
 use crate::ui;
-use crate::ui::art::{self, Look, SliceState};
+use crate::ui::art::{self, Look, PrState, SliceState};
 
 /// One rendered fragment: `name` groups states of the same component (`Components/<name>` in
 /// Storybook); `state` is the variant; `file` is where it was written, relative to `--out`;
@@ -131,7 +131,7 @@ const fn derived(kind: &'static str, says: &'static str, file: &'static str, wor
 
 /// When to use each component, and what to do and not do with it: only what a rule or the code
 /// already holds.
-const GUIDE: [(&str, &[Line]); 15] = [
+const GUIDE: [(&str, &[Line]); 16] = [
     (
         "cake",
         &[
@@ -155,6 +155,14 @@ const GUIDE: [(&str, &[Line]); 15] = [
             derived(WHEN, "For one slice of a plan, in the list on its cake's screen.", UI_TESTS, "a_cake_screen_lists_as_many_slices_as_the_budget_leaves_each_drawn_and_a_link"),
             says(DO, "Show its state as a shape, not only a colour.", ART, "a_slice_is_drawn_by_its_state_in_shape_not_only_colour"),
             says(DONT, "Put a planned slice on a plate. It has not left the cake.", ART, "plate, because it has not left the cake."),
+        ],
+    ),
+    (
+        "slice-card",
+        &[
+            says(WHEN, "For one slice of a plan as a pull request, in the list on its cake's screen.", UI, "One slice of a cake screen as a pull request card"),
+            says(DO, "Say the state in a word beside the sticker.", ART, "the badge beside it says the state"),
+            says(DONT, "Tell a state by the sticker's colour alone.", ART, "so no state is told by colour alone"),
         ],
     ),
     (
@@ -307,12 +315,13 @@ fn components() -> Vec<Part> {
             "The cake of another repository: a cake is built from a hash of its name.",
             art::cake_svg(&slices(1, 2), &Look::of("bdelanghe/cake"), "cake-art"),
         ),
-        // the same drawing as `open`, at the size its own screen gives it (`.cake-art.big`)
+        // the drawing at the size its own screen gives it (`.cake-art.big`); its slices are the five `slice-card`
+        // states below, four of them with a pull request, so a screen can place the cake above exactly its cards
         part(
             "cake",
             "on-its-stand",
-            "A cake on its stand, with two of five slices served: the same cake, drawn big above its slices on its own screen.",
-            art::cake_svg(&slices(2, 3), &look, "cake-art big"),
+            "A cake on its stand, with four of five slices served: the same cake, drawn big above its slices on its own screen.",
+            art::cake_svg(&slices(4, 1), &look, "cake-art big"),
         ),
         // cake of the day: the same cake at its grandest
         part(
@@ -333,6 +342,38 @@ fn components() -> Vec<Part> {
             "planned",
             "A planned slice: peeking out and waiting, no plate, a dashed outline; it has not left the cake.",
             art::slice_svg(SliceState::Planned, &look),
+        ),
+        // slice card: one slice as a pull request, by the function the cake's own screen writes its list with. Each
+        // fragment is a bare list item, as on the page; the list around it is the page's (`ul.slices`), and a story's.
+        part(
+            "slice-card",
+            "merged",
+            "A pull request card, merged: a sticker, number 148, the words merged and checks passing, then the title.",
+            ui::pr_card("/t/0/s/weigh", PrState::Merged, Some((148, "checks passing")), "Weigh the flour", false, ""),
+        ),
+        part(
+            "slice-card",
+            "open",
+            "A pull request card, open and pinned: a sticker, number 149, the words open, checks passing and pinned, then the title.",
+            ui::pr_card("/t/0/s/whisk", PrState::Open, Some((149, "checks passing")), "Whisk the eggs", true, ""),
+        ),
+        part(
+            "slice-card",
+            "failing",
+            "A pull request card whose checks fail: a sticker, number 150, the words failing and checks failing, then the title.",
+            ui::pr_card("/t/0/s/fold", PrState::Failing, Some((150, "checks failing")), "Fold in the butter", false, ""),
+        ),
+        part(
+            "slice-card",
+            "draft",
+            "A pull request card, a draft: a sticker, number 151, the words draft and checks not fetched, then the title.",
+            ui::pr_card("/t/0/s/line", PrState::Draft, Some((151, "checks not fetched")), "Line the tin <with paper>", false, ""),
+        ),
+        part(
+            "slice-card",
+            "planned",
+            "A card for a slice with no pull request yet: a dashed sticker, the word planned, then the title.",
+            ui::pr_card("/t/0/s/light", PrState::Planned, None, "Light the oven", false, ""),
         ),
         // baker: a face under a chef's hat, from a hash of the baker's name
         part("baker", "sugarplum", "The baker sugarplum.", art::baker_svg("sugarplum")),

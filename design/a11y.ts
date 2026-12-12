@@ -12,7 +12,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { guideHtml } from "./storybook/scripts/guide.mjs";
+import { guideHtml, inList } from "./storybook/scripts/guide.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PARTS = join(here, "parts");
@@ -40,7 +40,7 @@ export type Result = { checked: number; stories: number; passes: number; incompl
 /** Every fragment, every docs story and every screen, as the html Storybook shows. */
 export async function stories(): Promise<Story[]> {
   const index: { name: string; state: string; file: string }[] = JSON.parse(readFileSync(join(PARTS, "parts.json"), "utf8"));
-  const found = index.map((p) => ({ id: `${p.name}.${p.state}`, html: readFileSync(join(PARTS, p.file), "utf8") }));
+  const found = index.map((p) => ({ id: `${p.name}.${p.state}`, html: inList(p.name, readFileSync(join(PARTS, p.file), "utf8")) }));
   for (const g of JSON.parse(readFileSync(join(PARTS, "guide.json"), "utf8"))) found.push({ id: `${g.name}.guide`, html: guideHtml(g) });
   for (const dir of HAND_WRITTEN.map((d) => join(here, "storybook/stories", d)).filter((d) => existsSync(d))) {
     for (const file of [...new Bun.Glob("*.stories.js").scanSync(dir)].sort()) {

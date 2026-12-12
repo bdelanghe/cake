@@ -140,6 +140,9 @@ div.feature .day-short{text-decoration:none}
    icing and a badge in words. The words come state and checks first for a screen reader (the
    order in the page), the title and number first for the eye (order) */
 .slices>li{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(--r);box-shadow:var(--drop);padding:calc(var(--gap)/2) var(--gap);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0 var(--gap)}
+/* a card is a box of its own colour, as .card is: its words stand on it, so no halo of the page (in the dark theme the
+   halo is dark, and it smudged the dark words of a state badge) */
+main .slices>li{text-shadow:none}
 .slice.pr{flex:1 1 0;min-width:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;text-align:left;gap:calc(var(--gap)/4) calc(var(--gap)/2)}
 .sticker{order:0;flex:none;width:var(--tap);height:auto}
 .sticker .cut{fill:var(--cream);stroke:var(--ink);stroke-width:2;stroke-linejoin:round}
@@ -152,7 +155,9 @@ div.feature .day-short{text-decoration:none}
 .slice.pr .slice-name{order:2;flex:1 1 0;min-width:0}
 .badges{order:3;flex:1 0 100%;display:flex;flex-wrap:wrap;gap:calc(var(--gap)/4) calc(var(--gap)/3);margin:0}
 .badge{display:inline-block;border:var(--line) solid var(--ink);border-radius:var(--pill);padding:0 calc(var(--gap)/2);font-size:var(--text-s);line-height:1.4;background:var(--icing)}
-.badge.state{color:var(--on-layer)}
+/* the dark words go with a state's own colour; a planned card's badge has none (it stands on the icing), so it keeps
+   the theme's ink, which the dark theme turns light */
+.pr:is(.st-draft,.st-open,.st-merged,.st-failing) .state{color:var(--on-layer)}
 .pr.st-draft .state{background:var(--bake)}.pr.st-open .state{background:var(--serve)}
 .pr.st-merged .state{background:var(--iced)}.pr.st-failing .state{background:var(--bad-chip)}
 .review{display:inline-flex;align-items:center;min-height:var(--tap);font-weight:700;font-size:var(--text-s)}

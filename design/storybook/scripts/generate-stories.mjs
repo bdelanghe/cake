@@ -18,7 +18,7 @@
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { guideHtml, htmlEscape } from "./guide.mjs";
+import { guideHtml, htmlEscape, LISTS } from "./guide.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PARTS_DIR = join(here, "../../parts");
@@ -42,13 +42,10 @@ function titleCase(s) {
     .join(" ");
 }
 
-// Two components' fragments are a bare `<li>` (slice_row) or `<li>` wrapping a difference
-// sentence (parts.rs wraps diff_sentence's plain text to match how the real target/slice pages
-// embed it) — valid only inside a `<ol>`/`<ul>`. The real pages always supply that list; this
-// display wrapper (generated story text only, never design/parts/*.html) supplies the same one
-// so axe's `listitem` rule does not flag an orphaned list item.
-const LIST_WRAPPER = { "slice-row": "ol", "difference-line": "ul" };
-
+// A component whose fragment is a bare `<li>` (the pull request card) is valid only inside a list. The real page always
+// supplies that list; this display wrapper (generated story text only, never design/parts/*.html) supplies the same one,
+// from guide.mjs's LISTS, so axe's `listitem` rule does not flag an orphaned list item and the card is laid out as on
+// the page.
 function storyFile(name, group, guide) {
   const title = `Components/${titleCase(name)}`;
   const lines = [
@@ -68,15 +65,15 @@ function storyFile(name, group, guide) {
   // anywhere obvious, so spelled out here.
   lines.push("", `export default { title: ${JSON.stringify(title)} };`, "");
   lines.push("export const WhenAndHow = {", `  render: () => ${JSON.stringify(guideHtml(guide))},`, "};", "");
-  const tag = LIST_WRAPPER[name];
+  const list = LISTS[name];
   for (const p of group) {
     const exportName = pascal(p.state);
     // the fragment is already real HTML from cake's own renderer: inserted as-is (concatenation,
     // never re-parsed or re-escaped). The caption is plain text from parts.json: HTML-escaped
     // here, at generation time, then embedded as a JS string literal (JSON.stringify handles the
     // JS-side escaping), so it is safe either way the fixture text turns out to read.
-    const canvasOpen = tag ? `<div class="cake-story-canvas"><${tag}>` : '<div class="cake-story-canvas">';
-    const canvasClose = tag ? `</${tag}></div>` : "</div>";
+    const canvasOpen = list ? `<div class="cake-story-canvas">${list.open}` : '<div class="cake-story-canvas">';
+    const canvasClose = list ? `${list.close}</div>` : "</div>";
     const open = JSON.stringify(`<div class="cake-story">${canvasOpen}`);
     const close = JSON.stringify(`${canvasClose}<p class="cake-story-caption">${htmlEscape(p.description)}</p></div>`);
     lines.push(
