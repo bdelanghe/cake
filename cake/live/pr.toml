@@ -57,6 +57,74 @@ take = [
   "design/tokens.json",
 ]
 
+# The awning (Bobby 2026-12-12: "we the barkieries are the awning", the name "smaller like a
+# sticker that is in ther upper left", and "the cake could just be waving in the window"). It
+# stands on baker-door: the same three files, so its own lines are claimed by line selector, which
+# beats baker-door's exact paths. Line numbers are the wip's (+) and origin/main's (-).
+[[slice]]
+id = "awning"
+base = "baker-door"
+title = "cake shop: the bakers are the awning, the name a sticker, and the cake waves in the window"
+draft = false
+take = [
+  "crates/cake/src/ui/art.rs",
+  "design/literals-allowed.txt",
+  "crates/cake/src/ui.css:+31-48",
+  "crates/cake/src/ui.css:+51-55",
+  "crates/cake/src/ui.css:+57-58",
+  "crates/cake/src/ui.css:+62",
+  "crates/cake/src/ui.css:+64",
+  "crates/cake/src/ui.css:+127-131",
+  "crates/cake/src/ui.css:+242",
+  "crates/cake/src/ui.css:+260-261",
+  "crates/cake/src/ui.css:+274",
+  "crates/cake/src/ui.css:-31-32",
+  "crates/cake/src/ui.css:-35-39",
+  "crates/cake/src/ui.css:-41-42",
+  "crates/cake/src/ui.css:-47",
+  "crates/cake/src/ui.css:-50",
+  "crates/cake/src/ui.css:-215",
+  "crates/cake/src/ui.css:-221",
+  "crates/cake/src/ui.css:-224-225",
+  "crates/cake/src/ui.css:-241",
+  "crates/cake/src/ui.css:-254",
+  "crates/cake/src/ui.css:-259",
+  "crates/cake/src/ui.rs:+316-320",
+  "crates/cake/src/ui.rs:+333-335",
+  "crates/cake/src/ui.rs:+346",
+  "crates/cake/src/ui.rs:+351",
+  "crates/cake/src/ui.rs:+1177-1178",
+  "crates/cake/src/ui.rs:+1181-1187",
+  "crates/cake/src/ui.rs:+1189-1190",
+  "crates/cake/src/ui.rs:+1213",
+  "crates/cake/src/ui.rs:-315-318",
+  "crates/cake/src/ui.rs:-331-332",
+  "crates/cake/src/ui.rs:-343",
+  "crates/cake/src/ui.rs:-346",
+  "crates/cake/src/ui.rs:-1164",
+  "crates/cake/src/ui.rs:-1167-1171",
+  "crates/cake/src/ui.rs:-1173-1183",
+  "crates/cake/src/ui.rs:-1206-1208",
+  "crates/cake/tests/ui.rs:+238-239",
+  "crates/cake/tests/ui.rs:+242-243",
+  "crates/cake/tests/ui.rs:+501-503",
+  "crates/cake/tests/ui.rs:+505",
+  "crates/cake/tests/ui.rs:+507-508",
+  "crates/cake/tests/ui.rs:+511",
+  "crates/cake/tests/ui.rs:+607-608",
+  "crates/cake/tests/ui.rs:+790-795",
+  "crates/cake/tests/ui.rs:+1625-1627",
+  "crates/cake/tests/ui.rs:+2214-2248",
+  "crates/cake/tests/ui.rs:-238",
+  "crates/cake/tests/ui.rs:-241",
+  "crates/cake/tests/ui.rs:-497-498",
+  "crates/cake/tests/ui.rs:-500",
+  "crates/cake/tests/ui.rs:-502-503",
+  "crates/cake/tests/ui.rs:-506",
+  "crates/cake/tests/ui.rs:-733-736",
+  "crates/cake/tests/ui.rs:-1566",
+]
+
 [fridge]
 take = []
 why = "the live plan itself: never served"

@@ -1,18 +1,23 @@
-plan_sha256 = "64f108ac1de782d85b184ca4d4b4a2d2f15508779054e88029fbb5c06f288b5c"
+plan_sha256 = "7302b8b2b7e421bdb98f3f0ea4493a529cbd76f9be86d8fa13eca11b998abcb3"
 base = "48c2badaa7d8fae4e8228acf603a9927b5400619"
-wip = "4b99247d7a2eddda3131c1341e6d68b6ffe4c684"
-final_tree = "0047223ca8f6d8a729e27e898f8e491cf3000aad"
+wip = "494281b15208956c01fe2d5be4b7b789f1dabad6"
+final_tree = "96926680b00a3753ee2303f6af5968426cabf5f1"
 
 [[steps]]
 owner = "baker-door"
-tree = "e26519935619219e8cf57c88662327861e141b30"
+tree = "bcbfb73725f0c2bad7c0d5d89addbfb4da6e108d"
 baked = 1797100042
 
 [[steps]]
 owner = "two-tier-palette"
-tree = "06f00c18aa0a1f4730a04c4219d8ed128361ff13"
+tree = "c67fa52b18b419718f18a1b541f330d3698c6767"
 baked = 1797100042
 
 [[steps]]
+owner = "awning"
+tree = "bc937f0bf3d69eda55255029f1093c9a792eb265"
+baked = 1797101155
+
+[[steps]]
 owner = "fridge"
-tree = "0047223ca8f6d8a729e27e898f8e491cf3000aad"
+tree = "96926680b00a3753ee2303f6af5968426cabf5f1"
