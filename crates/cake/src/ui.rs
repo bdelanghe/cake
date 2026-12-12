@@ -42,6 +42,11 @@
 //! watcher shared by all subscribers. Each screen also registers read-only WebMCP tools
 //! (`cake_shop`, `cake_show`, `cake_attention`) through `document.modelContext` (or
 //! `navigator.modelContext`); each description names the CLI command that prints the same thing.
+//!
+//! `/api/pipeline` is every target's `cake show --pipeline` records, the schema Changeling reads,
+//! each numbered by the revision that last changed it: `?since=<seq>` gives only the later ones.
+//! `/events` also sends each record revised after `?since=<seq>` (or `Last-Event-ID`) as a
+//! `pipeline` event whose id is its seq; its WebMCP tool is `cake_pipeline`.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -99,6 +104,59 @@ pub struct Ui {
     events: Mutex<Events>,
     /// Whether the one watcher has been started (it starts with the first subscriber).
     watching: AtomicBool,
+    /// The pipeline records, numbered (see [`Pipeline`]).
+    pipeline: Mutex<Pipeline>,
+}
+
+/// One event for an `/events` subscriber: the `/api/shop` body (its digest the id), or one
+/// pipeline record (its seq the id).
+#[derive(Clone)]
+enum Ev {
+    Shop(String, String),
+    Pipeline(u64, String),
+}
+
+/// Every target's `cake show --pipeline` records, each numbered by the revision that last changed
+/// it. The numbers start at the time this shop started, in milliseconds, so a seq an earlier run
+/// handed out is below all of this run's and gets the whole snapshot.
+struct Pipeline {
+    start: u64,
+    seq: u64,
+    /// by key: the target it came from, its seq, the record
+    by_key: HashMap<String, (usize, u64, Value)>,
+}
+
+impl Pipeline {
+    fn new() -> Pipeline {
+        let start = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Pipeline { start, seq: start, by_key: HashMap::new() }
+    }
+
+    /// The seq a reader's `since` stands for in this run: 0 (everything) when it is none, or one
+    /// this run never handed out.
+    fn since(&self, since: Option<&str>) -> u64 {
+        since
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|s| *s >= self.start && *s <= self.seq)
+            .unwrap_or(0)
+    }
+
+    /// The records revised after `since`, oldest revision first; `repo` narrows to one repository.
+    fn after(&self, since: u64, repo: Option<&str>) -> Vec<(u64, Value)> {
+        let mut v: Vec<(u64, Value)> = self
+            .by_key
+            .values()
+            .filter(|(_, s, r)| {
+                *s > since && repo.is_none_or(|w| r["key"].as_str().is_some_and(|k| k.starts_with(&format!("{w}:"))))
+            })
+            .map(|(_, s, r)| (*s, r.clone()))
+            .collect();
+        v.sort_by_key(|(s, _)| *s);
+        v
+    }
 }
 
 /// What the one `/events` watcher last saw, and who is listening.
@@ -106,7 +164,7 @@ pub struct Ui {
 struct Events {
     /// The `/api/shop` body last seen and its digest, once the watcher has read one.
     last: Option<(String, String)>,
-    subscribers: Vec<mpsc::Sender<(String, String)>>,
+    subscribers: Vec<mpsc::Sender<Ev>>,
 }
 
 /// The slow verb runs, by (the wip's directory, the verb): a verb such as `show` on a big wip
@@ -2048,6 +2106,58 @@ impl Ui {
         serde_json::json!({ "needs": needs })
     }
 
+    /// Read every target's `cake show --pipeline` (a shared run, so never longer than the wait),
+    /// number each record that changed and send it to the `/events` subscribers. A target whose
+    /// run is still going, or failed, keeps its last records and is named in what this returns; a
+    /// slice gone from its plan leaves the pipeline. Each record's `plan` is `<repo>@<wip branch>`,
+    /// never a path on this machine.
+    fn pipeline_refresh(&self) -> Vec<String> {
+        let mut unsettled = Vec::new();
+        let mut changed = Vec::new();
+        for (i, w) in self.targets.wips.iter().enumerate() {
+            let open = self.snapshot(w).map(|(p, _)| p.to_string_lossy().to_string());
+            let mut verb = vec!["show", "--pipeline", "--github-repo", w.repo.as_str()];
+            if let Some(o) = &open {
+                verb.extend(["--open", o.as_str()]);
+            }
+            let got = match self.shared(w, &verb) {
+                Ok((v, fresh)) => {
+                    if !fresh {
+                        unsettled.push(w.repo.clone());
+                    }
+                    v
+                }
+                Err(e) => {
+                    if !e.is::<Pending>() {
+                        eprintln!("cake serve ui: {}: show --pipeline: {e:#}", w.repo);
+                    }
+                    unsettled.push(w.repo.clone());
+                    continue;
+                }
+            };
+            let mut p = self.pipeline.lock().unwrap_or_else(|p| p.into_inner());
+            let mut seen = std::collections::HashSet::new();
+            for mut r in got["records"].as_array().cloned().unwrap_or_default() {
+                r["plan"] = Value::String(format!("{}@{}", w.repo, w.branch));
+                let Some(k) = r["key"].as_str().map(str::to_string) else { continue };
+                seen.insert(k.clone());
+                if p.by_key.get(&k).is_some_and(|(_, _, old)| *old == r) {
+                    continue;
+                }
+                p.seq += 1;
+                let q = p.seq;
+                changed.push(Ev::Pipeline(q, r.to_string()));
+                p.by_key.insert(k, (i, q, r));
+            }
+            p.by_key.retain(|k, (t, _, _)| *t != i || seen.contains(k));
+        }
+        if !changed.is_empty() {
+            let mut ev = self.events.lock().unwrap_or_else(|p| p.into_inner());
+            ev.subscribers.retain(|t| changed.iter().all(|c| t.send(c.clone()).is_ok()));
+        }
+        unsettled
+    }
+
     /// Needs in the one order every screen shows them: most urgent rule first, and within a rule
     /// as they came. `/attention` lists this order, and `/mine` links into it by card.
     fn ordered(needs: impl Iterator<Item = Need>) -> Vec<Need> {
@@ -2940,7 +3050,7 @@ impl Ui {
 
     /// The request line and the Host header, read within MAX_REQUEST_BYTES; `Err(status)` for a
     /// request that is too long or has no end to its head.
-    fn read_head(s: &TcpStream) -> Result<(String, String), &'static str> {
+    fn read_head(s: &TcpStream) -> Result<(String, String, Option<String>), &'static str> {
         let mut r = BufReader::new(s.take(MAX_REQUEST_BYTES));
         let mut line = String::new();
         let n = r.read_line(&mut line).map_err(|_| "400 Bad Request")?;
@@ -2952,6 +3062,7 @@ impl Ui {
             });
         }
         let mut host = String::new();
+        let mut last_event = None;
         loop {
             let mut h = String::new();
             let n = r.read_line(&mut h).map_err(|_| "400 Bad Request")?;
@@ -2964,10 +3075,12 @@ impl Ui {
             if let Some((k, v)) = h.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("host") {
                     host = v.trim().to_string();
+                } else if k.trim().eq_ignore_ascii_case("last-event-id") {
+                    last_event = Some(v.trim().to_string());
                 }
             }
         }
-        Ok((line, host))
+        Ok((line, host, last_event))
     }
 
     /// `/api/*` and `/events`: the same data as the screens, as JSON, for agents and scripts.
@@ -2998,6 +3111,16 @@ impl Ui {
                 None => ("404 Not Found", err("no such baker")),
             },
             Some("cake_attention") => ("200 OK", self.api_attention().to_string()),
+            // never waits past VERB_WAIT for a target: one still being worked out keeps its last
+            // records and is named in `unsettled`
+            Some("cake_pipeline") => {
+                let unsettled = self.pipeline_refresh();
+                let repo = query_value(query, "github_repo").map(|v| v.replace("%2F", "/").replace("%2f", "/").to_ascii_lowercase());
+                let p = self.pipeline.lock().unwrap_or_else(|p| p.into_inner());
+                let records: Vec<Value> =
+                    p.after(p.since(query_value(query, "since")), repo.as_deref()).into_iter().map(|(_, r)| r).collect();
+                ("200 OK", serde_json::json!({ "seq": p.seq, "records": records, "unsettled": unsettled }).to_string())
+            }
             // exactly what `cake show --json` prints for the target: this wip's, or within VERB_WAIT
             // an earlier run's (and a header says so), or a 503 to ask again; never a hung request
             Some("cake_show") => match self.idx(cap("n").unwrap_or("")).and_then(|i| self.wip(i)) {
@@ -3046,20 +3169,36 @@ impl Ui {
             ev.last.clone()
         };
         self.start_watcher();
-        // the id the subscriber already holds: the first event with that id is not sent again
-        let mut held = query_value(query, "since").map(str::to_string);
+        // the id the subscriber already holds: a pipeline seq of this run, else a shop digest,
+        // whose event is not sent again
+        let since = query_value(query, "since");
+        let mut sent = self.pipeline.lock().unwrap_or_else(|p| p.into_inner()).since(since);
+        let mut held = since.filter(|_| sent == 0).map(str::to_string);
         if let Some((d, b)) = &first {
             if held.as_deref() == Some(d.as_str()) {
                 held = None;
             } else {
-                send_event(s, d, b)?;
+                send_event(s, "shop", d, b)?;
             }
+        }
+        // the records revised since then; one revised meanwhile comes again on the channel, and
+        // a seq already sent is never sent twice
+        let behind = self.pipeline.lock().unwrap_or_else(|p| p.into_inner()).after(sent, None);
+        for (q, r) in behind {
+            send_event(s, "pipeline", &q.to_string(), &r.to_string())?;
+            sent = q;
         }
         loop {
             match rx.recv_timeout(Duration::from_secs(15)) {
-                Ok((d, b)) => {
+                Ok(Ev::Shop(d, b)) => {
                     if held.take().as_deref() != Some(d.as_str()) {
-                        send_event(s, &d, &b)?;
+                        send_event(s, "shop", &d, &b)?;
+                    }
+                }
+                Ok(Ev::Pipeline(q, b)) => {
+                    if q > sent {
+                        send_event(s, "pipeline", &q.to_string(), &b)?;
+                        sent = q;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => s.write_all(b": ping\n\n")?,
@@ -3088,9 +3227,10 @@ impl Ui {
                     if ev.last.as_ref().is_none_or(|(l, _)| *l != d) {
                         ev.last = Some((d.clone(), body.clone()));
                         // a subscriber that went away has dropped its end: forget it
-                        ev.subscribers.retain(|t| t.send((d.clone(), body.clone())).is_ok());
+                        ev.subscribers.retain(|t| t.send(Ev::Shop(d.clone(), body.clone())).is_ok());
                     }
                 }
+                me.pipeline_refresh();
                 std::thread::sleep(WATCH_EVERY);
             }
         });
@@ -3107,7 +3247,7 @@ impl Ui {
             drain(s);
             Ok(())
         };
-        let (line, host) = match Self::read_head(&s) {
+        let (line, host, last_event) = match Self::read_head(&s) {
             Ok(x) => x,
             Err(status) => return refuse(&mut s, status),
         };
@@ -3135,6 +3275,15 @@ impl Ui {
             return Ok(());
         }
         if path == "/api" || path.starts_with("/api/") || path == "/events" {
+            // an EventSource that reconnects says where it was in Last-Event-ID, not the query
+            let resumed;
+            let query = match last_event.filter(|_| path == "/events" && query_value(query, "since").is_none()) {
+                Some(id) if id.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+                    resumed = format!("since={id}");
+                    resumed.as_str()
+                }
+                _ => query,
+            };
             return self.api(&mut s, method, path, query);
         }
         if path == "/sitemap.xml" && (method == "GET" || method == "HEAD") {
@@ -3235,6 +3384,7 @@ impl Ui {
             active: AtomicUsize::new(0),
             events: Mutex::new(Events::default()),
             watching: AtomicBool::new(false),
+            pipeline: Mutex::new(Pipeline::new()),
         }
     }
 }
@@ -3302,8 +3452,8 @@ fn reply_with(
 }
 
 /// One server-sent event: the body is one line of JSON, the id its digest.
-fn send_event(s: &mut TcpStream, id: &str, body: &str) -> Result<()> {
-    s.write_all(format!("event: shop\nid: {id}\ndata: {body}\n\n").as_bytes())?;
+fn send_event(s: &mut TcpStream, event: &str, id: &str, body: &str) -> Result<()> {
+    s.write_all(format!("event: {event}\nid: {id}\ndata: {body}\n\n").as_bytes())?;
     s.flush()?;
     Ok(())
 }
