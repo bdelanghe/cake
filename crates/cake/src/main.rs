@@ -16,6 +16,7 @@ mod mcp;
 mod mascots;
 mod ops;
 mod parts;
+mod pipeline;
 mod pr_slice;
 mod push_policy;
 mod shop_refresh;
@@ -119,6 +120,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   show    the whole cake: every owner with its hunks, each selecting slice's pressure against the lock, and whether it is iced
   move <path#id> <owner|fridge>   send one hunk elsewhere; re-ices, and leaves the plan alone if it would not be iced
   show --foryou | --fridge   the stale slices (oldest first, with land / fridge / toss), or the fridge and how long it has been there
+  show --pipeline [--github-repo o/r] [--open pulls.json] [--json]   read-only: each slice and its pull request as one pipeline record (key owner/repo:<slice>, id, head, stage, next, why, owner, plan, slice), the schema Changeling reads: planned (To ice), iced (To bake), baked (To serve) or served, from the plan, the wip, the baked branches and the GitHub snapshot --open names (without it no slice is served); a served one's later stages are Changeling's to place. --github-repo defaults to the plan's [meta] repo. `cake serve ui` serves the records of every target with a seq at /api/pipeline?since=<seq> and as `pipeline` events on /events
   toss <slice|fridge> [--apply]   throw a slice away on purpose: a dry run says what goes; --apply takes it out of the plan and logs it (cake.oplog)
   undo    put back the last toss
   new --from-pop <dir> [--wip REV] [--out plan.toml] [--github-repo o/r]   a pop's work becomes its own cake: a plan drafted on the pop's stand; refused if it edited a stick file. [meta] repo as `plan` writes it; on an Empathic one Nix stays in the fridge
@@ -3728,6 +3730,75 @@ fn main() -> Result<()> {
                 }
                 v
             };
+            // --pipeline: each slice and its pull request as one record of the schema cake and
+            // Changeling share (pipeline.rs), from the plan, the wip, the baked branches and the
+            // GitHub snapshot --open names (without one, no slice is seen as served)
+            if args.iter().any(|a| a == "--pipeline") {
+                let gh_repo = match args.iter().position(|a| a == "--github-repo") {
+                    Some(i) => args.get(i + 1).cloned(),
+                    None => cut.meta.repo.clone(),
+                }
+                .context("show --pipeline needs --github-repo, or a plan whose [meta] names its repo")?;
+                let open = match args.iter().position(|a| a == "--open") {
+                    Some(i) => {
+                        let f = args.get(i + 1).context("--open takes the file `cake fetch` wrote")?;
+                        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f)?)?;
+                        cake_gh::flatten(&v)
+                            .into_iter()
+                            .map(cake_gh::Pr::from_github)
+                            .collect::<Result<Vec<_>>>()?
+                    }
+                    None => vec![],
+                };
+                let commit = |r: &str| -> Option<String> {
+                    let o = std::process::Command::new("git")
+                        .current_dir(&repo)
+                        .args(["rev-parse", "-q", "--verify", &format!("{r}^{{commit}}")])
+                        .output()
+                        .ok()?;
+                    o.status
+                        .success()
+                        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                };
+                let slices: Vec<pipeline::Slice> = cut
+                    .slices
+                    .iter()
+                    .map(|s| {
+                        let head = cake_gh::head_of(&cut, &s.id);
+                        let baked = commit(&format!("refs/heads/{head}"))
+                            .or_else(|| commit(&format!("refs/remotes/origin/{head}")));
+                        pipeline::Slice { id: s.id.clone(), head, baked }
+                    })
+                    .collect();
+                let not_iced = match (&shown, &iced) {
+                    (Err(why), _) => Some(why.first().map(|w| w.to_string()).unwrap_or_else(|| "the plan does not resolve".into())),
+                    (Ok(_), Some(r)) => Some(r.first().map(|w| w.to_string()).unwrap_or_else(|| "the plan does not ice".into())),
+                    (Ok(_), None) => None,
+                };
+                let wip_sha = commit(&wip).unwrap_or_else(|| wip.clone());
+                let records = pipeline::records(&pipeline::Inputs {
+                    repo: &gh_repo,
+                    plan: &plan,
+                    wip: &wip_sha,
+                    not_iced: not_iced.as_deref(),
+                    slices: &slices,
+                    open: &open,
+                });
+                if as_json {
+                    show(json!({ "records": records }));
+                } else {
+                    for r in &records {
+                        println!(
+                            "{}  {}  {}{}",
+                            r["key"].as_str().unwrap_or(""),
+                            r["stage"].as_str().unwrap_or(""),
+                            r["next"].as_str().unwrap_or("(Changeling places it)"),
+                            r["why"].as_str().map(|w| format!(": {w}")).unwrap_or_default()
+                        );
+                    }
+                }
+                return Ok(());
+            }
             match (&shown, as_json) {
                 (Ok(owners), true) => show(with_pressure(
                     json!({"iced": iced.is_none(), "reasons": iced.unwrap_or_default(), "owners": owners, "shelf": shelf}),
