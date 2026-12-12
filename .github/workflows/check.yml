@@ -180,8 +180,11 @@ jobs:
   # passes `cargo test` above and fails here, in cake's own CI, instead of in the machine build that pins cake
   # (2026-12-01: the stand test called perl and turned home's main red).
   #
+  # On main, every push. On a pull request the job always reports, and builds only when the change touches what the
+  # nix build is made from and nothing else tests: the flake, its lock, nix/, or the Storybook's npm manifest and lock
+  # (their hash is in flake.nix). So a flake change is built before it lands, and any other pull request spends seconds.
   nix:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -190,14 +193,38 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: does this change what nix builds?
+        id: want
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed=$(git diff --name-only "$BASE...HEAD")
+            grep -qE '^(flake\.nix|flake\.lock|nix/|design/storybook/package(-lock)?\.json$)' <<<"$changed" || run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "nix build: $run"
       # cachix/install-nix-action v32.1.0 (flakes on)
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+        if: steps.want.outputs.run == 'true'
       - name: nix build (the package, with its tests)
+        if: steps.want.outputs.run == 'true'
         run: nix build --print-build-logs .#default
       # The smoke test of the BUILT binary (a green test run does not prove the packaged CLI starts): the cake/self
       # gate again, this time by the store's cake instead of `cargo run`.
       - name: the built cake runs (cake/self by the nix-built binary)
+        if: steps.want.outputs.run == 'true'
         run: ./result/bin/cake ice --check --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949
+      # The Storybook as a host serves it: the parts by the cake just built, the stories, the static site. It must
+      # list the component stories and the docs, or the site would be an empty shell.
+      - name: nix build .#design (the Storybook, built from this commit alone)
+        if: steps.want.outputs.run == 'true'
+        run: |
+          nix build --print-build-logs --out-link result-design .#design
+          jq -e '[.entries | keys[] | select(startswith("components-"))] | length > 0' result-design/index.json
+          jq -e '[.entries | keys[] | select(startswith("docs-"))] | length > 0' result-design/index.json
+          test ! -e result-design/project.json
 
   # cake eats its own wip (Bobby, 2026-12-01: "make sure cake is always caking"). After the static gate passes on a push
   # to wip/bdelanghe, one `cake watch` pass over this checkout: ice the live plan, bake one commit per slice, push the

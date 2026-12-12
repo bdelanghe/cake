@@ -145,6 +145,12 @@ the build works mounted at `/cake/` rather than a domain root.
 The recipes are in the repository's `justfile` and need `bun`, `npm` and a built `cake`. None of
 them builds cake: use the installed one, or build it where builds are meant to run.
 
+The same site is a flake package, for a host to serve: `nix build .#design` builds cake from the
+commit, writes the parts with it, generates the stories and runs `storybook build`; its output is
+the static site. A host that pins this repository serves exactly what the pinned commit holds, with
+no build by hand. CI's `nix` job builds it. When `storybook/package-lock.json` changes, the hash in
+`flake.nix` changes with it (the comment there has the command).
+
 To regenerate the tokens after editing `tokens.json`, then check and commit the result:
 
 ```sh
