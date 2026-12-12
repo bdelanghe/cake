@@ -26,7 +26,7 @@ A line marked derived follows from its source, which does not say it in so many 
 
 ### cake
 
-States: whole, scored, open, nearly-gone, another-name.
+States: whole, scored, open, nearly-gone, another-name, on-its-stand.
 
 - When to use: To show one repository, and where its slices stand. (derived)
 - Do: Put the words beside it. They carry every fact; the drawing is hidden from a screen reader.
