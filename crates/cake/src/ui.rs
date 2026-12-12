@@ -527,18 +527,9 @@ fn count(n: u64, what: &str) -> String {
     }
 }
 
-/// The read-only WebMCP tools every screen offers an agent in the page: one per CLI verb, each
-/// fetching the matching `/api/*` body (the same JSON the command prints). `document.modelContext`
-/// first, `navigator.modelContext` after it; a browser with neither, or a refusal, is ignored.
-/// No tool writes anything: the shop answers GET and HEAD only.
-const WEBMCP_SCRIPT: &str = "<script type=\"text/javascript\">(function(){var c=document.modelContext||(navigator&&navigator.modelContext);if(!c||typeof c.registerTool!=='function')return;\
-var A={readOnlyHint:true,untrustedContentHint:true};\
-function get(u){return fetch(u,{headers:{accept:'application/json'}}).then(function(r){return r.text()}).then(function(t){return{content:[{type:'text',text:t}]}})}\
-function reg(t){try{Promise.resolve(c.registerTool(t)).catch(function(){})}catch(e){}}\
-reg({name:'cake_shop',title:'Cakes in the shop',description:'Read-only. Every cake in the shop, by baker, with its slices. Same data as `cake shop --owner <owner> --json`. Optional baker narrows it to one owner.',inputSchema:{type:'object',properties:{baker:{type:'string'}}},annotations:A,execute:function(a){var b=a&&a.baker;return get('/api/shop'+(b?'?baker='+encodeURIComponent(b):''))}});\
-reg({name:'cake_show',title:'One cake',description:'Read-only. One cake and its slices, n being the target number from cake_shop. Same data as `cake show --json`.',inputSchema:{type:'object',properties:{n:{type:'integer',minimum:0}},required:['n']},annotations:A,execute:function(a){return get('/api/t/'+encodeURIComponent(String(a&&a.n)))}});\
-reg({name:'cake_attention',title:'What needs attention',description:'Read-only. What needs him, most urgent first. Same data as `cake show --foryou --json`.',inputSchema:{type:'object',properties:{}},annotations:A,execute:function(){return get('/api/attention')}});\
-})()</script>";
+/// The read-only WebMCP tools every screen offers an agent in the page, rendered from cake's one
+/// table of operations (ops.rs): one per op with an `/api` route, each fetching it.
+const WEBMCP_SCRIPT: crate::ops::WebMcpScript = crate::ops::WebMcpScript;
 
 /// Rewrites each `<time data-local>` as the day it is in the viewer's own time zone (`1 December`).
 const LOCAL_DAY_SCRIPT: &str ="<script>for(const t of document.querySelectorAll('time[data-local]')){const d=new Date(t.dateTime);if(!isNaN(d))t.textContent=d.toLocaleDateString(undefined,{day:'numeric',month:'long'})}</script>";
@@ -1946,19 +1937,6 @@ impl Ui {
             .collect()
     }
 
-    /// `GET /api/`: the endpoints, each with the command that prints the same thing.
-    fn api_index() -> Value {
-        serde_json::json!({
-            "endpoints": [
-                {"path": "/api/", "what": "this list", "cli": null},
-                {"path": "/api/shop", "what": "the cakes of every baker (add ?baker=<owner> for one)", "cli": "cake shop --owner <owner> --json"},
-                {"path": "/api/t/<n>", "what": "one cake's slices, n the target number", "cli": "cake show --json --wip <rev> --repo <clone>"},
-                {"path": "/api/attention", "what": "what needs him, most urgent first", "cli": "cake show --foryou --json"},
-                {"path": "/events", "what": "server-sent events: the /api/shop body on connect, then again only when it changes", "cli": null},
-            ],
-        })
-    }
-
     /// `GET /api/shop`: the cakes the shop window draws, by baker, as the screens read them
     /// (`?baker=<owner>` for one). It is built from the same `shelf` the window uses, so the two
     /// cannot disagree; the snapshot `cake shop --owner <owner> --json` prints is the file behind
@@ -2915,20 +2893,33 @@ impl Ui {
         if path == "/events" {
             return self.events_stream(s, method, query);
         }
-        let rest = path.strip_prefix("/api/").unwrap_or("");
-        let seg: Vec<&str> = if rest.is_empty() { vec![] } else { rest.split('/').collect() };
-        let (status, body) = match seg.as_slice() {
-            [] => ("200 OK", Self::api_index().to_string()),
-            ["shop"] => match self.api_shop(query) {
+        // a route is answered only when cake's table of operations (ops.rs) declares it, so /api/
+        // lists exactly what answers; a declared route with no arm here is a 404 its test catches
+        let found = if path == "/api" || path == "/api/" { None } else { crate::ops::route(path) };
+        let cap = |k: &str| found.as_ref().and_then(|(_, c)| c.iter().find(|(n, _)| *n == k)).map(|(_, v)| v.as_str());
+        let mut headers = "";
+        let (status, body) = match found.as_ref().map(|(op, _)| op.name) {
+            None if path == "/api" || path == "/api/" => ("200 OK", crate::ops::api_index().to_string()),
+            Some("cake_shop") => match self.api_shop(query) {
                 Some(v) => ("200 OK", v.to_string()),
                 None => ("404 Not Found", err("no such baker")),
             },
-            ["attention"] => ("200 OK", self.api_attention().to_string()),
-            // exactly what `cake show --json` prints for the target
-            ["t", n] => match self.idx(n).and_then(|i| self.wip(i)) {
+            Some("cake_attention") => ("200 OK", self.api_attention().to_string()),
+            // exactly what `cake show --json` prints for the target: this wip's, or within VERB_WAIT
+            // an earlier run's (and a header says so), or a 503 to ask again; never a hung request
+            Some("cake_show") => match self.idx(cap("n").unwrap_or("")).and_then(|i| self.wip(i)) {
                 Err(_) => ("404 Not Found", err("no such target")),
-                Ok(w) => match self.verb(w, &["show"]) {
-                    Ok(v) => ("200 OK", v.to_string()),
+                Ok(w) => match self.shared(w, &["show"]) {
+                    Ok((v, fresh)) => {
+                        if !fresh {
+                            headers = "X-Cake-Earlier: an earlier run's answer; this wip's is still being worked out\r\n";
+                        }
+                        ("200 OK", v.to_string())
+                    }
+                    Err(e) if e.is::<Pending>() => {
+                        headers = "Retry-After: 5\r\n";
+                        ("503 Service Unavailable", err(&format!("this target is {e}")))
+                    }
                     Err(e) => (
                         "500 Internal Server Error",
                         err(&format!("this target cannot be shown right now: {}", plain_why("This target", &e))),
@@ -2937,7 +2928,7 @@ impl Ui {
             },
             _ => ("404 Not Found", err("no such endpoint: GET /api/ lists them")),
         };
-        json_reply(s, method, status, &body)
+        reply_with(s, method, status, "application/json", headers, &body)
     }
 
     /// `GET /events`: server-sent events. One `shop` event with the `/api/shop` body when the
@@ -3182,7 +3173,7 @@ fn run_json(cake: &str, args: &[String]) -> std::result::Result<Value, String> {
 
 /// A JSON reply: no caching (it is live state), GET and HEAD only; HEAD gets the head alone.
 fn json_reply(s: &mut TcpStream, method: &str, status: &str, body: &str) -> Result<()> {
-    reply(s, method, status, "application/json", body)
+    reply_with(s, method, status, "application/json", "", body)
 }
 
 /// A no-cache reply of `content_type`, GET and HEAD only; HEAD gets the head alone.
@@ -3193,8 +3184,20 @@ fn reply(
     content_type: &str,
     body: &str,
 ) -> Result<()> {
+    reply_with(s, method, status, content_type, "", body)
+}
+
+/// As [`reply`], with `headers`: further header lines, each ending in CRLF.
+fn reply_with(
+    s: &mut TcpStream,
+    method: &str,
+    status: &str,
+    content_type: &str,
+    headers: &str,
+    body: &str,
+) -> Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: GET, HEAD\r\n{headers}\r\n",
         body.len()
     );
     s.write_all(head.as_bytes())?;
