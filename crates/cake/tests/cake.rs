@@ -1460,6 +1460,71 @@ fn serve_pr_json_is_one_json_document_when_it_posts_the_cake_slice_proof() {
     assert_eq!(out["served"][0]["pr"], 7);
 }
 
+/// `cake prove --dry-run` in the fixture's checkout, against a fake gh whose pull request #7 has
+/// one commit naming slice `named`, with tree `tree`: its exit status and stdout.
+fn prove_against(p: &std::path::Path, named: &str, tree: &str) -> (bool, String) {
+    let head = "0000000000000000000000000000000000000001";
+    let gh = p.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\ncat > /dev/null\ncase \"$*\" in\n *graphql*) printf 'HTTP/2.0 200 OK\\n\\n{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"headRefOid\":\"{head}\",\"commits\":{{\"totalCount\":1,\"nodes\":[{{\"commit\":{{\"oid\":\"{head}\",\"message\":\"one\\\\n\\\\nCake-Slice: {named}\",\"tree\":{{\"oid\":\"{tree}\"}},\"signature\":null}}}}]}}}}}}}}}}' ;;\n *) printf 'HTTP/2.0 500 Nope\\n\\n{{}}' ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = cake_bin()
+        .current_dir(p)
+        .env("CAKE_GH", &gh)
+        .args(["prove", "--github-repo", "o/r", "--pr", "7", "--dry-run"])
+        .args(["--wip", "wip", "--plan", "plan.toml"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(out.contains("not posted (dry run)"), "{out}{}", String::from_utf8_lossy(&o.stderr));
+    (o.status.success(), out)
+}
+
+#[test]
+fn cake_slice_passes_a_head_only_when_its_tree_is_the_slice_the_plan_bakes() {
+    let d = intended();
+    let p = d.path();
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
+    )
+    .unwrap();
+    let o = cake_bin()
+        .current_dir(p)
+        .args(["bake", "--json", "--wip", "wip", "--plan", "plan.toml"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let baked: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let tree = baked["branches"][0]["tree"].as_str().unwrap().to_string();
+
+    // the baked tree, unsigned: it passes, and says what it checked
+    let (ok, out) = prove_against(p, "pr/1", &tree);
+    assert!(ok, "{out}");
+    assert!(out.contains("cake/slice success: tree is slice pr/1 at wip"), "{out}");
+
+    // the trailer names the slice but the tree is not its tree: it fails, naming the paths
+    let other = String::from_utf8(
+        std::process::Command::new("git").arg("-C").arg(p).args(["rev-parse", "main^{tree}"]).output().unwrap().stdout,
+    )
+    .unwrap();
+    let (ok, out) = prove_against(p, "pr/1", other.trim());
+    assert!(!ok, "{out}");
+    assert!(out.contains("cake/slice failure: tree is not slice pr/1 at wip"), "{out}");
+    assert!(out.contains("a.txt"), "the paths that differ are named: {out}");
+
+    // a slice the plan does not have fails
+    let (ok, out) = prove_against(p, "pr/9", &tree);
+    assert!(!ok, "{out}");
+    assert!(out.contains("names slice pr/9, which the plan at wip"), "{out}");
+}
+
 #[test]
 fn serve_pr_stops_when_a_slice_branch_requires_signed_commits() {
     let d = intended();

@@ -62,7 +62,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   hook pre-tool-use [--log FILE] [--reads-log FILE]     log-only, for the plugin in plugin/: reads one Claude Code PreToolUse event (JSON) on stdin and, for a Bash call, appends one JSON line per git, gh or jj WRITE verb in the command (tool and verb words only, never the arguments; with ts, cwd, session) to FILE (default $XDG_STATE_HOME/cake/vcs-writes.jsonl); prints nothing, refuses nothing, exits 0 on any input. A gh call that reads GitHub (a fixed list of read verbs, and gh api GET) goes the same way to --reads-log FILE (default gh-reads.jsonl beside the write log); gh api graphql is a POST and stays in the write log
   budget [--for background|key-run] [--pool rest|graphql] [--github gh] [--json]   read-only (GET /rate_limit is outside the hourly limits; do not poll it in a tight loop): what is left of GitHub's hourly REST and GraphQL limits and when each resets, one line per pool, result first. The last 1500 of each pool (or half its limit, if less) are kept for runs under the owner's key (a landing, a signed serve): for a background caller (the default) a pool at or under that says `wait:`; for key-run a pool says `wait:` only when it is empty. --pool asks about the one pool a caller uses. Exit 0 go, 1 wait, 2 could not read. Before reading GitHub in a script: cake budget --pool rest || stop
   gh read --github-repo o/r [--pr N]... [--head BRANCH]... [--for background|key-run] [--github gh] [--json]   read-only, for jobs (Praxis): many pull requests in ONE GraphQL query (state, merged, draft, review decision, reviews, the head's check rollup) and each branch's open pull requests; spends only under budget's rule on the GraphQL pool (read first from GET /rate_limit): a read that would cut into the reserve is refused with exit 75, the shared GitHub budget is spent, saying what is left and when it resets, and nothing is sent
-  prove --github-repo o/r --pr N [--pr N]... [--github gh] [--dry-run]   cake/slice: each pull request passes only when every commit names exactly one slice in a Cake-Slice trailer and carries a signature GitHub verified; the verdict goes on its head commit as the commit status `cake/slice` (a status, since only a GitHub App may write check runs), one line per pull request; serve pr --github gh posts it on every PR it makes or changes; --dry-run reads and prints, posts nothing; exit 1 when one fails
+  prove --github-repo o/r --pr N [--pr N]... [--plan P] [--wip W] [--base B] [--github gh] [--dry-run]   cake/slice, run in the wip's checkout: each pull request passes only when every commit names exactly one slice in a Cake-Slice trailer and its head's tree is the tree the plan bakes that slice to at the wip (else it fails, naming the paths that differ); a signature is not asked for (slices are signed when they land), the description says how many are; the verdict goes on its head commit as the commit status `cake/slice` (a status, since only a GitHub App may write check runs), one line per pull request; serve pr --github gh posts it on every PR it makes or changes; --dry-run reads and prints, posts nothing; exit 1 when one fails
   hub proxy [--socket PATH] [--listen 127.0.0.1:PORT] [--upstream URL] [--upstream-timeout SECS] [--log FILE] [--loop-limit N] [--on-reserve CMD] [--no-cache] [--graphql-ttl TTL]   a logging proxy to GitHub that keeps the reserve for key runs, serving until stopped: gh reaches it by its http_unix_socket setting (PATH, default $XDG_STATE_HOME/cake-hub/github.sock, this user only: the socket 0600 in a 0700 directory, which must be this user's and closed to others, and a peer of another uid is refused), anything else by the loopback address, naming itself with an X-Cake-Caller header and sending the key from hub.key beside the socket (new at each start, 0600) in X-Cake-Hub-Key, with a Host of localhost, 127.0.0.1, [::1] or github.localhost. A request from a browser (Origin or Sec-Fetch-Site) is refused on either listener. Each call goes by its Host (api.github.com to URL, default https://api.github.com; uploads.github.com to https://uploads.github.com; any other Host is refused with 421, as are CONNECT with 405 and a target that is not a path with 400) under the hub's own token (GH_TOKEN, else `gh auth token`, read once; the caller's token is dropped, and the hub's is never printed) and its answer streams back; SECS (default 120) is how long the exchange may stay quiet: no answer head SECS after the request's last byte is a 504, and an answer body that sends nothing for SECS is cut off. One JSON line per call to FILE (default spend.jsonl beside the socket): time, caller (on the socket the process name and pid, on TCP the header or the address), user agent, method, path (never the query), GraphQL operation, status, from (upstream, or hub for the hub's own refusals, 502s and 504s) and GitHub's x-ratelimit-* headers; the file is 0600. GET /_cake/spend answers the last hour's totals per caller and per resource, refusals per caller, and is never forwarded. Each caller is a key run or background: on the socket a key run is a process that holds, or descends from one that holds, a lease (a file named by its pid in key-runs beside the socket, under 12 hours old, not dated ahead of the clock, written after its holder started, in a directory of this user's that no one else can write; cake land and signed-serve take no lease yet); on TCP one that sends X-Cake-Caller-Kind: key-run, believed only with the hub's key. A background call to a pool (core, graphql, search, ...) whose last x-ratelimit-* answer left `cake budget`'s reserve or less, in a window not yet over, gets a 429 (GitHub budget reserve reached: N of M <pool> left until HH:MMZ; key runs only.) with Retry-After and is never sent; a pool not yet seen is no reason to refuse. A background caller (on the socket, per session) sending one request (method, path and query, body) more than N times a minute (default 20, 0 never) gets a 429 that says it is looping; a body not read (chunked, or over 64 KiB) is never counted. Each refusal is logged with refused: reserve or loop. The first answer in a window that puts a pool at its reserve (a per-minute pool: at most once in 15 minutes) runs CMD (split on spaces, no shell) with -- and the pool, remaining and reset appended, with no *TOKEN* variable in its environment, never waited for and stopped after 30 seconds; the fleet points it at chitin say. A repeat GET whose 200 had an ETag (or Last-Modified) goes on with If-None-Match (or If-Modified-Since), and GitHub's 304, which costs no rate limit, is answered with the kept 200 and the 304's fresh x-ratelimit-* headers (logged with cache: revalidated); kept per hub token, URL and Accept, in memory, at most 200 answers of at most 1 MiB; never a non-GET, a caller's own conditional request, no-store, Set-Cookie or a non-200. A background caller's GraphQL query (not one that says mutation) is answered from what the same query and variables got less than TTL seconds ago (default 30, 0 off; logged with cache: ttl, never sent), and any write clears what is kept; key runs always go. --no-cache turns both off
   where [--repo DIR] [--targets FILE]...   read-only: for the checkout DIR is in (default the current directory), one fact per line: its top directory, repository, branch, whether a targets file serves it (from this directory or another clone; FILE, else $CAKE_TARGETS, else the serving job's own file), the GitHub account a targets file declares for the repository (gh_user = 'LOGIN' in its [[wip]]; cake's GitHub calls with --github gh act as it, pushes do not; a [[bakehouse]] gh_user is the shop's reading token and declares nothing; names compared without regard to case; a declaration that cannot be used is an error), the plan, the wip and whether it is on the plan's base, then the next command (to run from the top directory) and why; writes, fetches and sends nothing
   hub gh-config --dir D [--socket PATH] [--apply] | --dir D --check   a gh config directory that sends gh's calls to the hub: D/config.yml (0600, D 0700, by temp file and rename) holding http_unix_socket: PATH (default the socket `hub proxy` binds), with any other keys of an existing config.yml kept (one that is not YAML settings or holds a token, and a D with hosts.yml, are refused); no token and nothing of your own gh config; prints the GH_CONFIG_DIR=D line. A dry run unless --apply, ending with the apply line. --check: exit 0 when D's config names a socket where something answers GET /_cake/spend like a hub (200, JSON; it checks no more than that), within 5 seconds in all, else 1 with why. It changes no caller: a caller uses D once its own environment sets GH_CONFIG_DIR
@@ -185,19 +185,86 @@ fn valued(args: &[String], flag: &str) -> Result<()> {
     Ok(())
 }
 
-/// Prove each pull request (cake-gh proof.rs) and, unless `dry`, post its `cake/slice` status.
-/// One line per pull request, to `say`; returns how many failed the proof.
+/// What the plan bakes each slice to at one wip: cake/slice's tree check (cake-gh proof.rs). A
+/// served head passes only when its tree is the one baked here for the slice its trailer names.
+struct Bakes {
+    repo: PathBuf,
+    /// the wip's full commit id
+    wip: String,
+    baked: Vec<cake_core::bake::Baked>,
+}
+
+impl Bakes {
+    /// Bake (in the object store only) every slice of the iced plan at `wip`.
+    fn new(repo: &std::path::Path, base: &str, wip: &str, cut: &Cut, iced: &lock::Lock) -> Result<Bakes> {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "--verify", &format!("{wip}^{{commit}}")])
+            .output()?;
+        if !o.status.success() {
+            bail!("the wip {wip} is not a commit in {}", repo.display());
+        }
+        let wip = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        let baked = cake_core::bake::bake(repo, base, &wip, cut, iced, |id| cake_gh::head_of(cut, id), None, None)?;
+        Ok(Bakes { repo: repo.to_path_buf(), wip, baked })
+    }
+
+    /// The plan at `plan`, iced at `wip`, baked.
+    fn of_plan(repo: &std::path::Path, plan: &str, base: Option<&str>, wip: &str) -> Result<Bakes> {
+        let text = read_plan(plan)?;
+        let cut = Cut::parse(&text)?;
+        let base = base.unwrap_or(cut.meta.base.as_deref().unwrap_or("main")).to_string();
+        let iced = lock::ice(repo, &base, wip, &text, &cut).map_err(|why| {
+            anyhow::anyhow!("the plan is not iced at {wip}, so no head can be checked against it: {}", why.join("; "))
+        })?;
+        Bakes::new(repo, &base, wip, &cut, &iced)
+    }
+
+    /// The head `head`, whose tree is `tree`, against slice `slice`.
+    fn check(&self, slice: &str, tree: &str, head: &str) -> cake_gh::proof::Tree {
+        use cake_gh::proof::Tree;
+        let (slice, wip) = (slice.to_string(), self.wip.clone());
+        match self.baked.iter().find(|b| b.slice == slice) {
+            None => Tree::NotPlanned { slice, wip },
+            Some(b) if b.tree == tree => Tree::Same { slice, wip },
+            Some(b) => Tree::Differs { paths: self.paths(&b.tree, tree, head), slice, wip },
+        }
+    }
+
+    /// The paths that differ between the baked tree and the head's. The head may not be in this
+    /// clone yet: it is fetched from origin (a read). Empty when it cannot be.
+    fn paths(&self, want: &str, tree: &str, head: &str) -> Vec<String> {
+        let git = |a: &[&str]| {
+            std::process::Command::new("git").arg("-C").arg(&self.repo).args(a).output().ok().filter(|o| o.status.success())
+        };
+        if git(&["cat-file", "-e", &format!("{tree}^{{tree}}")]).is_none() {
+            let _ = git(&["fetch", "-q", "--no-tags", "origin", head]);
+        }
+        git(&["diff-tree", "-r", "--name-only", want, tree])
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Prove each pull request (cake-gh proof.rs) against what `bakes` baked, and, unless `dry`, post
+/// its `cake/slice` status. One line per pull request, to `say`; returns how many failed the proof.
 fn prove_prs(
     url: &str,
     repo: &str,
     prs: &[u64],
     dry: bool,
+    bakes: &Bakes,
     say: &mut dyn FnMut(&str),
 ) -> Result<usize> {
     let mut failed = 0;
     for &n in prs {
-        let (p, status) =
-            cake_gh::proof::prove(&mut |r| cake_gh::client::send(url, r), repo, n)?;
+        let (p, status) = cake_gh::proof::prove(
+            &mut |r| cake_gh::client::send(url, r),
+            repo,
+            n,
+            &mut |slice, tree, head| Ok(bakes.check(slice, tree, head)),
+        )?;
         let state = status.body["state"].as_str().unwrap_or("");
         let why = status.body["description"].as_str().unwrap_or("");
         if state != "success" {
@@ -1377,8 +1444,9 @@ fn main() -> Result<()> {
             }
         }
         Some("prove") => {
-            // cake/slice (cake-gh proof.rs): every commit of each pull request names one slice and is
-            // verified-signed; the status goes on its head. --dry-run reads and prints, posts nothing.
+            // cake/slice (cake-gh proof.rs): every commit of each pull request names one slice, and the
+            // head's tree is that slice baked at the wip; the status goes on its head. --dry-run reads
+            // and prints, posts nothing.
             valued(&args, "--github-repo")?;
             let gh_repo = arg(&args, "--github-repo", "");
             if gh_repo.is_empty() {
@@ -1394,7 +1462,10 @@ fn main() -> Result<()> {
             }
             let url = arg(&args, "--github", "gh");
             let dry = args.iter().any(|a| a == "--dry-run");
-            let failed = prove_prs(&url, &gh_repo, &prs, dry, &mut |l| println!("{l}"))?;
+            // the trees the heads must have: the plan baked at the wip this checkout stands on
+            let base = arg(&args, "--base", "");
+            let bakes = Bakes::of_plan(&repo, &plan, (!base.is_empty()).then_some(base.as_str()), &wip)?;
+            let failed = prove_prs(&url, &gh_repo, &prs, dry, &bakes, &mut |l| println!("{l}"))?;
             if failed > 0 {
                 std::process::exit(1);
             }
@@ -3471,7 +3542,9 @@ fn main() -> Result<()> {
                     // the proof lines go to stderr: stdout is the serve's own answer, and with
                     // --json it is one JSON document, which signed-serve parses
                     let say = &mut |l: &str| eprintln!("{l}");
-                    if let Err(e) = prove_prs(&url, &gh_repo, &ns, false, say) {
+                    let proved = Bakes::new(&repo, &base_of(&cut), &wip, &cut, &iced)
+                        .and_then(|bakes| prove_prs(&url, &gh_repo, &ns, false, &bakes, say));
+                    if let Err(e) = proved {
                         eprintln!("cake/slice was not posted: {e:#}");
                     }
                 }
