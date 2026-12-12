@@ -4,7 +4,7 @@
 //! GitHub facts this encodes, checked against GitHub's published OpenAPI description
 //! (github/rest-api-description c66e298, extract in `tests/golden/openapi/pulls-and-stacks.json`)
 //! and against recorded real responses (`tests/golden/github/`):
-//! - a PR is `POST /repos/{o}/{r}/pulls` (`head` and `base` required; `title`, `body`, `draft`),
+//! - a PR is `POST /repos/{o}/{r}/pulls` (`head` and `base` required; `title`, `body`; never `draft`: every PR opens ready),
 //!   retargeted or retitled by `PATCH /repos/{o}/{r}/pulls/{n}` (`base`, `title`, `body`, `state`),
 //!   found by `GET /repos/{o}/{r}/pulls?head=owner:ref&state=open`;
 //! - a native Stack is `POST /repos/{o}/{r}/stacks {"pull_requests":[bottom..top]}` (2 to 100 PR
@@ -102,7 +102,11 @@ pub struct Want {
     pub base: String,
     pub title: String,
     pub body: String,
-    pub draft: bool,
+    /// Hold the people the slice names back: no PR is a draft (an open PR is ready), and nobody is
+    /// assigned or asked to review unless the PR's checks are passing right now. It starts set in
+    /// every repository; `cake serve pr --update` and `ice --check` clear it for a slice whose open
+    /// PR has green checks.
+    pub defer_people: bool,
     /// `None`: not managed (left as GitHub has it)
     pub assignees: Option<Vec<String>>,
     pub reviewers: Option<Vec<String>>,
@@ -169,7 +173,7 @@ pub fn wants(cut: &Cut) -> Result<Wants> {
             base,
             title: s.title.clone(),
             body: s.body.clone().unwrap_or_default(),
-            draft: s.draft.unwrap_or(false),
+            defer_people: true,
             assignees: s.assignees.clone(),
             reviewers: s.reviewers.clone(),
             labels: s.labels.clone(),
@@ -194,9 +198,6 @@ fn create_pr(repo: &str, w: &Want) -> Request {
         path: format!("/repos/{repo}/pulls"),
         body: {
             let mut b = json!({ "title": w.title, "body": w.body, "head": w.head, "base": w.base });
-            if w.draft {
-                b["draft"] = json!(true);
-            }
             b
         },
         slice: Some(w.slice.clone()),
@@ -251,7 +252,7 @@ fn sorted(v: &[String]) -> Vec<String> {
 }
 
 /// The requests that make `have` (the open PR, or `None` for one about to be created) hold `w`'s
-/// draft state, assignees, reviewers and labels; each difference is pushed to `diffs`.
+/// ready state, assignees, reviewers and labels; each difference is pushed to `diffs`.
 fn state_requests(
     repo: &str,
     w: &Want,
@@ -265,7 +266,7 @@ fn state_requests(
         base: w.base.clone(),
         title: w.title.clone(),
         body: w.body.clone(),
-        draft: w.draft,
+        draft: false,
         state: "open".into(),
         node_id: String::new(),
         assignees: vec![],
@@ -293,14 +294,11 @@ fn state_requests(
         // the slice it serves (a `--only` serve keeps it); its reply is the PR, or GraphQL data
         slice: Some(w.slice.clone()),
     };
-    // draft <-> ready has no REST field: GitHub's GraphQL mutations, by the PR's node id
-    if p.draft != w.draft {
-        differ("draft", json!(p.draft), json!(w.draft));
-        let m = if w.draft {
-            "convertPullRequestToDraft"
-        } else {
-            "markPullRequestReadyForReview"
-        };
+    // every PR cake serves is ready for review; a draft left by an earlier cake is marked ready.
+    // draft -> ready has no REST field: GitHub's GraphQL mutation, by the PR's node id
+    if p.draft {
+        differ("draft", json!(true), json!(false));
+        let m = "markPullRequestReadyForReview";
         reqs.push(req(
             "POST",
             "/graphql".into(),
@@ -310,12 +308,12 @@ fn state_requests(
             }),
         ));
     }
-    // a draft needs nobody yet: the people its slice names are asked when it is ready, and the people
-    // already asked stay. Only an empty list, which says remove them, acts on a draft.
-    fn named(people: &Option<Vec<String>>, draft: bool) -> Option<&Vec<String>> {
-        people.as_ref().filter(|l| !draft || l.is_empty())
+    // a slice held back (`defer_people`) needs nobody yet: the people it names are asked once its
+    // checks pass, and the people already asked stay. Only an empty list, which says remove them, acts.
+    fn named(people: &Option<Vec<String>>, defer: bool) -> Option<&Vec<String>> {
+        people.as_ref().filter(|l| !defer || l.is_empty())
     }
-    if let Some(want) = named(&w.assignees, w.draft) {
+    if let Some(want) = named(&w.assignees, w.defer_people) {
         let (want, got) = (sorted(want), sorted(&p.assignees));
         if want != got {
             differ("assignees", json!(got), json!(want));
@@ -337,7 +335,7 @@ fn state_requests(
             }
         }
     }
-    if let Some(want) = named(&w.reviewers, w.draft) {
+    if let Some(want) = named(&w.reviewers, w.defer_people) {
         let (want, got) = (sorted(want), sorted(&p.reviewers));
         if want != got {
             differ("reviewers", json!(got), json!(want));
@@ -425,7 +423,7 @@ impl std::fmt::Display for Difference {
 }
 
 /// What serving onto an existing GitHub state takes: the requests, in order, and every difference
-/// they settle (or, for `draft`, only name: the REST API cannot change it).
+/// they settle (a draft left by an earlier cake is marked ready through GraphQL, the one thing REST cannot set).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Update {
     pub requests: Vec<Request>,

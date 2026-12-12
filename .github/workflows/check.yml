@@ -231,11 +231,10 @@ jobs:
   # stack/* branches with a lease, `cake serve pr --update` through gh. No second pipeline: watch is the verb the
   # serving host runs (crates/cake/src/watch.rs); this job only gives it a checkout, a token and an empty state dir.
   #
-  # DRAFTS ONLY, and no auto-merge, until PR fields are derived. Today a slice's PR title and body come from the plan's
-  # hand-typed title, outcome and prose; Bobby's rule (2026-12-02) is that every PR field is derived from the slice's
-  # qualifier records and selectors. So the job serves a copy of the plan with `draft = true` on every slice (a slice
-  # that already says `draft` is a duplicate key, and the job fails closed), and pins nothing: an unpinned slice is
-  # never marked ready, and `cake land` lands only pinned, ready slices. Arming auto-merge is the next stage, not this.
+  # READY, and no auto-merge, until PR fields are derived (Bobby, 2026-12-12: no drafts; every PR opens ready). Today a
+  # slice's PR title and body come from the plan's hand-typed title, outcome and prose; Bobby's rule (2026-12-02) is that
+  # every PR field is derived from the slice's qualifier records and selectors. The job pins nothing: `cake land` lands
+  # only pinned, green slices, and this job never runs it, so ready here is not landed. Arming auto-merge is the next stage.
   #
   # The token: the run's own GITHUB_TOKEN, contents and pull-requests write, for this job only and only on a push to
   # the wip (Bobby's own pushes; a pull_request run never reaches this job). Known limits of that token: GitHub raises no workflow event for its pushes or PRs, so `check`
@@ -275,11 +274,11 @@ jobs:
         run: |
           cargo build --locked -q -p cake
           mkdir -p "$RUNNER_TEMP/cake/bin" && cp target/debug/cake "$RUNNER_TEMP/cake/bin/cake"
-      - name: the plan, every slice a draft
+      - name: the plan, as the wip has it
         if: steps.plan.outputs.found == 'yes'
         run: |
           mkdir -p "$RUNNER_TEMP/eat/state"
-          awk '{ print } $0 == "[[slice]]" { print "draft = true" }' cake/live/pr.toml > "$RUNNER_TEMP/eat/plan.toml"
+          cp cake/live/pr.toml "$RUNNER_TEMP/eat/plan.toml"
           printf '[[wip]]\nrepo = "%s"\nclone = "%s"\nbranch = "%s"\ndir = "%s"\n' \
             "$GITHUB_REPOSITORY" "$GITHUB_WORKSPACE" "$GITHUB_REF_NAME" "$RUNNER_TEMP/eat" > "$RUNNER_TEMP/eat/targets.toml"
       - name: cake watch (ice, bake, push stack/*, serve pr --update; no --land)

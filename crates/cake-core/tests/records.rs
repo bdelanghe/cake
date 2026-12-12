@@ -104,9 +104,9 @@ fn linear_stacks_every_record_on_the_one_before_as_cut_sh_does() {
     let cut = Cut::parse(&text).unwrap();
     assert!(cut.slices.iter().all(|s| s.base.is_none()), "{text}");
     assert!(rep.base_unresolved.is_empty());
-    // nothing of the record is copied as the body (cake serve pr derives it); drafts, as pr/open.sh
+    // nothing of the record is copied as the body (cake serve pr derives it); ready, never draft
     assert!(cut.slices.iter().all(|s| s.body.is_none()), "{text}");
-    assert!(cut.slices.iter().all(|s| s.draft == Some(true)));
+    assert!(cut.slices.iter().all(|s| s.draft.is_none()));
     // the ids are the branch names; PRs on the base go into main
     assert_eq!(cut.meta.head_prefix.as_deref(), Some(""));
     assert_eq!(cut.meta.trunk.as_deref(), Some("main"));

@@ -345,9 +345,7 @@ pub fn plan(
         if let Some(b) = &bases[i] {
             out += &format!("base = {}\n", q(b));
         }
-        // the body is derived by `cake serve pr`, never copied from the record; draft as
-        // pr/open.sh opens it
-        out += "draft = true\n";
+        // the body is derived by `cake serve pr`, never copied from the record; the PR opens ready
         if !r.prose.is_empty() {
             out += &format!("prose = {}\n", q(&r.prose));
         }

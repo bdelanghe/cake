@@ -973,25 +973,18 @@ fn effects(repo: &str, requests: &Value) -> Result<Vec<String>> {
         let line = match method {
             "POST" if rest == "pulls" => {
                 let b = body.ok_or_else(unknown)?;
-                let known = ["title", "head", "base", "body", "draft"];
+                let known = ["title", "head", "base", "body"];
                 if b.keys().any(|k| !known.contains(&k.as_str())) {
                     return Err(unknown());
                 }
-                let state = if r["body"]["draft"] == true {
-                    "as a draft"
-                } else {
-                    "ready for review"
-                };
                 format!(
-                    "opens a new pull request {state}, base {}, title {}",
+                    "opens a new pull request ready for review, base {}, title {}",
                     r["body"]["base"], r["body"]["title"]
                 )
             }
             "POST" if path == "/graphql" => {
                 let q = r["body"]["query"].as_str().unwrap_or("");
-                if q.contains("convertPullRequestToDraft") {
-                    "makes its pull request a draft".to_string()
-                } else if q.contains("markPullRequestReadyForReview") {
+                if q.contains("markPullRequestReadyForReview") {
                     "makes its pull request ready for review".to_string()
                 } else {
                     return Err(unknown());
@@ -1133,7 +1126,7 @@ pub fn plan_orders(
             lines.extend(shown(&t.repo, b));
         }
         lines.push(comment(&format!(
-            "{}: this one signature force-pushes {n} branches to origin of {} ({new} created, {unchanged} unchanged, {replaced} replaced){} and, for each of the {n} slices, may create its pull request or change that pull request's title, body and base, flip it between draft and ready, and add or remove its reviewers, assignees and labels; it {}; it cannot close, merge or delete a pull request or a branch; it is refused, with nothing sent, if the wip pin, the plan, any commit listed above (on origin or pushed) or any request has changed when it is carried out",
+            "{}: this one signature force-pushes {n} branches to origin of {} ({new} created, {unchanged} unchanged, {replaced} replaced){} and, for each of the {n} slices, may create its pull request or change that pull request's title, body and base, mark it ready for review, and add or remove its reviewers, assignees and labels; it {}; it cannot close, merge or delete a pull request or a branch; it is refused, with nothing sent, if the wip pin, the plan, any commit listed above (on origin or pushed) or any request has changed when it is carried out",
             t.repo,
             t.clone.display(),
             match (scope.wip.pushes(), scope.wip.branch.as_deref()) {
@@ -2067,9 +2060,8 @@ mod tests {
         let shown = effects(
             "o/r",
             &serde_json::json!([
-                req("POST", "/repos/o/r/pulls", serde_json::json!({"title": "T", "head": "h", "base": "main", "body": "b", "draft": true})),
+                req("POST", "/repos/o/r/pulls", serde_json::json!({"title": "T", "head": "h", "base": "main", "body": "b"})),
                 req("PATCH", "/repos/o/r/pulls/7", serde_json::json!({"title": "U", "base": "dev", "body": "c"})),
-                req("POST", "/graphql", flip("convertPullRequestToDraft")),
                 req("POST", "/graphql", flip("markPullRequestReadyForReview")),
                 req("POST", "/repos/o/r/pulls/{pr:pr/1}/requested_reviewers", serde_json::json!({"reviewers": ["ann", "bo"]})),
                 req("DELETE", "/repos/o/r/pulls/7/requested_reviewers", serde_json::json!({"reviewers": ["cy"]})),
@@ -2083,9 +2075,8 @@ mod tests {
         assert_eq!(
             shown,
             [
-                "opens a new pull request as a draft, base \"main\", title \"T\"",
+                "opens a new pull request ready for review, base \"main\", title \"T\"",
                 "#7: base becomes \"dev\", body text changes, title becomes \"U\"",
-                "makes its pull request a draft",
                 "makes its pull request ready for review",
                 "the new pull request: asks for review: ann, bo",
                 "#7: removes review requests: cy",

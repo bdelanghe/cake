@@ -88,7 +88,7 @@ pub struct Slice {
     /// The earlier slice this one stacks on; absent = the previous slice (or the base).
     pub base: Option<String>,
     pub body: Option<String>,
-    /// Open the PR as a draft (absent = ready for review).
+    /// Read for old plans but ignored: every PR is opened ready for review, never draft.
     pub draft: Option<bool>,
     /// The PR's state lives here; GitHub is its projection. Absent = cake leaves that field alone;
     /// present (even empty) = GitHub is made to hold exactly this list.

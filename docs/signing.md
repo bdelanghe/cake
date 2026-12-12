@@ -56,7 +56,7 @@ The hash is the sha256 of two lines, each ending in one newline: `cake slice ord
 (below). So it covers the commit that is pushed and what origin held: a changed plan, commit, origin branch or pull request is refused.
 An order signed before this format named only the slice's request hash; none matches now.
 Above the line `cake signed-orders` prints `#` lines, never an order, with everything that signing it does: the branch, what origin has and
-what is pushed (a force push says so), then every reviewer, assignee, label, draft or ready flip, title and base, and that the body
+what is pushed (a force push says so), then every reviewer, assignee, label, mark-ready, title and base, and that the body
 changes. They are rendered from the requests the hash covers. A request it cannot show gets no order. So nothing is sent that was not
 shown. The same lines are printed per slice above a plan order.
 
@@ -152,7 +152,7 @@ its order's hash is still its own, through the commit lines.
   (no branch, for `none`). So a branch is replaced only when origin still holds the commit the `#` line showed; a branch that
   moved, appeared or went away after the order was listed is refused, not overwritten.
 - **Pull requests, one per slice.** For each slice it can: create the pull request; change an open one's title, body and base
-  (the base change retargets it); flip it between draft and ready; add or remove its reviewers, assignees and labels, where the
+  (the base change retargets it); mark it ready for review; add or remove its reviewers, assignees and labels, where the
   plan sets them. These are the requests a per-slice order sends.
 - **What it cannot do:** close or merge a pull request, delete a pull request or a branch, or push a branch outside the three
   prefixes.
