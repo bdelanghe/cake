@@ -684,6 +684,56 @@ fn a_missing_unreadable_or_stale_stand_record_falls_back_to_the_snapshot() {
     assert!(a.contains(SNAPSHOT_ITEM), "{a}");
 }
 
+/// A stand that waits for his signature keeps speaking for the row after the snapshot is read
+/// again (a stand asks for a fresh one when it ends), as long as the new snapshot counts the lag
+/// the stand saw. A lag that moved since is the snapshot's again.
+#[test]
+fn a_stuck_stand_speaks_for_a_newer_snapshot_with_the_same_lag() {
+    let at = "cake-x/stand.json";
+    let on = "stand = true\n";
+    let a = get(&standing_page(3, T, "wip/x", on, at, rec("stood-push-waits-signature", 3, "o/r is an Empathic repository", OLD)), "/attention");
+    assert!(a.contains("the push waits for your signed order") && !a.contains("is pending"), "{a}");
+    // main moved on since the stand: 4 behind now, the stand saw 3
+    let a = get(&standing_page(4, T, "wip/x", on, at, rec("stood-push-waits-signature", 3, "o/r is an Empathic repository", OLD)), "/attention");
+    assert!(a.contains("is 4 commits behind main, so no slice can be served") && !a.contains("signed order"), "{a}");
+    // only a stand that did not finish: an old stood-and-pushed record at the same count hides nothing
+    let a = get(&standing_page(3, T, "wip/x", on, at, rec("stood-and-pushed", 3, "", OLD)), "/attention");
+    assert!(a.contains(SNAPSHOT_ITEM), "{a}");
+}
+
+/// A repository that is no target of the page: a host that stands the shop's rows keeps each
+/// outcome at `<shop dir>/stand/<owner>/<name>.json`, and the page reads it like a target's.
+#[test]
+fn a_shop_row_with_no_target_reads_its_stand_record_beside_the_snapshots() {
+    let page = |behind: u64, branch: &'static str, record: Option<String>| {
+        start_with(move |root| {
+            let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed_at": "2026-11-22T03:10:00Z", "repos": [{
+                "repo": "q", "default_branch": "main", "ahead_by": 1, "behind_by": behind,
+                "prs_ready": 0, "prs_draft": 0, "plan_slices": 2,
+                "other_wips": [], "other_wips_more": false,
+            }]});
+            std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+            if let Some(r) = record {
+                let mut v: serde_json::Value = serde_json::from_str(&r).unwrap();
+                v["repo"] = serde_json::json!("o/q");
+                v["branch"] = serde_json::json!(branch);
+                std::fs::create_dir_all(root.join("stand/o")).unwrap();
+                std::fs::write(root.join("stand/o/q.json"), v.to_string()).unwrap();
+            }
+        })
+    };
+    let pending = "The wip of o/q is 3 commits behind main, so no slice can be served.";
+    let a = get(&page(3, "wip/x", None), "/attention");
+    assert!(a.contains(pending), "{a}");
+    let a = get(&page(3, "wip/x", rec("stood-push-waits-signature", 3, "o/q is an Empathic repository", NEW)), "/attention");
+    assert!(a.contains("The wip of o/q is 3 commits behind main. cake stood it in its clone, and the push waits for your signed order"), "{a}");
+    let a = get(&page(3, "wip/x", rec("stood-and-pushed", 3, "", NEW)), "/attention");
+    assert!(!a.contains("o/q is 3 commits behind"), "{a}");
+    // a record for another wip branch is not this row's
+    let a = get(&page(3, "wip/y", rec("stood-and-pushed", 3, "", NEW)), "/attention");
+    assert!(a.contains(pending), "{a}");
+}
+
 /// `stand_record`: the page reads the record where the entry says, and an entry with only
 /// `stand_record` (no `stand = true`) is read too.
 #[test]
