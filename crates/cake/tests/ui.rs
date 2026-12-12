@@ -237,10 +237,12 @@ fn rules(path: &str, body: &str) -> Vec<String> {
     let mut say = |what: String| broken.push(format!("{path}: {what}"));
     // one shared layout
     for (part, times) in [
-        ("<div class=\"awning\" aria-hidden=\"true\">", 1),
+        // one awning: the doors (the shop's navigation), or on a page with no doors a drawn one
+        ("class=\"awning\"", 1),
         ("<header class=\"sign\">", 1),
         // the shop's name is the README's wordmark with "shop" in the same lettering, one image
-        // per ink (CSS shows the one for the theme), each named "cake shop"; its burst takes no click
+        // per ink, each named "cake shop" (CSS shows the light ink on the cream sticker); its
+        // burst takes no click
         ("<p class=\"name\"><img class=\"wordmark ink-light\" src=\"/assets/wordmark-shop.svg\" alt=\"cake shop\"><img class=\"wordmark ink-dark\" src=\"/assets/wordmark-shop-dark.svg\" alt=\"cake shop\"><span class=\"burst\" aria-hidden=\"true\">", 1),
         ("<main>", 1),
         ("<h1", 1),
@@ -498,16 +500,17 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     // and a screen reader hears the drawing in words
     assert!(b.contains("<span class=\"day-loud\">1 slice on the counter!</span>"), "{b}");
     assert!(b.contains("The cake of the day wears a crown, with sparkles all around."), "{b}");
-    // behind a baker's door the sign shows that baker only, a drawn baker and the name, and a
-    // way back to all the bakers: another baker is never beside these cakes
+    // the bakers are the awning: every baker's panel, a drawn baker and the name, on every
+    // screen, and the panel of the baker whose door the page is behind is the one marked; the
+    // cakes on it are that baker's alone. No way back is needed: the other panels are it.
     // the window is the very page its baker's door leads to; a cake's screen is further in behind it
-    assert!(b.contains("<nav aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">"), "{b}");
+    assert!(b.contains("<nav class=\"awning\" aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">"), "{b}");
     assert!(b.contains("<a href=\"/?baker=o\" aria-current=\"page\"><svg class=\"baker-art\""), "{b}");
-    assert!(!b.contains("<a href=\"/?baker=p\">"), "{b}");
-    assert!(b.contains("<a class=\"how back\" href=\"/bakers\"><span aria-hidden=\"true\">←</span><span class=\"vh\">Back to all bakers</span></a>"), "{b}");
+    assert!(b.contains("<a href=\"/?baker=p\"><svg class=\"baker-art\""), "{b}");
+    assert!(!b.contains("Back to all bakers"), "{b}");
     assert!(get(&s, "/bakers").contains("<a href=\"/?baker=p\">Cakes by p</a>"));
     // only the name to see; the link's whole name says where it leads, as the list of bakers does
-    assert_eq!(b.matches("<span class=\"vh\">Cakes by </span>").count(), 1, "{b}");
+    assert_eq!(b.matches("<span class=\"vh\">Cakes by </span>").count(), 2, "{b}");
     let inside = get(&s, "/t/0/pins");
     assert!(inside.contains("<a href=\"/?baker=o\" aria-current=\"true\"><svg class=\"baker-art\""), "{inside}");
     // the name is drawn as a sign, over its real text
@@ -619,6 +622,8 @@ fn with_a_baker_chosen_what_needs_him_is_that_bakers_alone_and_each_card_names_i
     // and the sign marks p's door, never o's
     assert!(p.contains("<a href=\"/?baker=p\" aria-current=\"true\">"), "{p}");
     assert!(!p.contains("<a href=\"/?baker=o\" aria-current"), "{p}");
+    // on the awning o's panel is there too, unmarked, as the way to o
+    assert!(p.contains("<a href=\"/?baker=o\"><svg class=\"baker-art\""), "{p}");
     let o = get(&s, "/attention?baker=o");
     assert!(o.contains("<h2 class=\"day-name\">gamma</h2><p class=\"day-by\">baked by o</p>"), "{o}");
     assert!(!o.contains("p/cake") && !o.contains("baked by p"), "p's cake behind o's door: {o}");
@@ -807,10 +812,12 @@ fn what_needs_him_keeps_the_sign_off_its_heading_and_its_arrow_at_the_foot() {
         let at = css.find(&format!("{sel}{{")).unwrap_or_else(|| panic!("no rule {sel}"));
         &css[at..at + css[at..].find('}').unwrap()]
     };
-    // the name spills down only on a quiet page, and only on a wide screen
-    assert!(!rule(".sign .name").contains("-1.6"), "{}", rule(".sign .name"));
-    let wide = &css[css.find("@media (min-width:900px)").unwrap()..];
-    assert!(wide.contains(".quiet .sign .name{margin-bottom:calc(var(--face)*-1.6)}"), "{wide}");
+    // the name is a sticker on the awning's corner: it spills onto no page, and takes no click
+    let sticker = rule(".sign .name");
+    assert!(sticker.contains("position:absolute") && sticker.contains("pointer-events:none"), "{sticker}");
+    assert!(!css.contains(".quiet .sign .name"), "{css}");
+    // the awning keeps room for the sticker, so it covers no door
+    assert!(rule(".awning .doors").contains("var(--face)*3.6"), "{}", rule(".awning .doors"));
     // the burst arcs over the name: no piece is pushed lower (onto the heading) for coming later
     let burst = rule(".burst i");
     assert!(!burst.contains("var(--i)*var(--gap)"), "{burst}");
@@ -1649,7 +1656,9 @@ fn an_owner_with_only_a_snapshot_is_a_baker_after_the_owners_of_targets() {
     let home = get(&s, "/");
     assert!(home.contains("<a href=\"/?baker=o\" aria-current=\"page\">"), "the window still opens on o: {home}");
     assert!(get(&s, "/bakers").contains("<a href=\"/?baker=p\">"), "p is not a baker: {home}");
-    assert!(!home.contains("<a href=\"/?baker=p\">"), "p is beside o's cakes: {home}");
+    // p's panel is on the awning, unmarked; p's cakes are not on o's shelf
+    assert!(home.contains("<a href=\"/?baker=p\">"), "p is not on the awning: {home}");
+    assert!(!home.contains("href=\"/c/p/pie\""), "p's cake is beside o's cakes: {home}");
     assert!(!home.contains("baker=q") && !home.contains("baker=a"), "{home}");
     let p = get(&s, "/?baker=p");
     assert!(p.contains("<a href=\"/?baker=p\" aria-current=\"page\">"), "{p}");
@@ -2248,4 +2257,39 @@ fn every_screen_registers_read_only_webmcp_tools() {
         // read tools only: every description says so
         assert!(b.matches("Read-only.").count() >= 3, "{p}");
     }
+}
+
+/// The bakers are the awning, the shop's name is a sticker, and the cake waves in the window
+/// (Bobby 2026-12-12). The awning is the shop's one navigation: all his work at one end, every
+/// baker's panel, how cake works at the other end, each a link with a whole name, and only the
+/// panel the page stands behind is marked. The cake in the window is drawn round a drawing a
+/// screen reader skips, and its hand moves only for a reader who has not asked for stillness.
+#[test]
+fn the_bakers_are_the_awning_the_name_a_sticker_and_the_cake_waves_in_the_window() {
+    let s = start_full();
+    let b = get(&s, "/?baker=p");
+    let at = b.find("<nav class=\"awning\" aria-label=\"Shop\">").unwrap_or_else(|| panic!("no awning: {b}"));
+    let nav = &b[at..at + b[at..].find("</nav>").unwrap()];
+    assert!(nav.starts_with("<nav class=\"awning\" aria-label=\"Shop\"><ul class=\"doors\" role=\"list\"><li><a class=\"how\" href=\"/mine\">"), "{nav}");
+    assert!(nav.ends_with("<span class=\"vh\">How it works</span></a></li></ul>"), "{nav}");
+    assert!(nav.contains("<a href=\"/?baker=p\" aria-current=\"page\"><svg class=\"baker-art\""), "{nav}");
+    assert!(nav.contains("<a href=\"/?baker=o\"><svg class=\"baker-art\""), "{nav}");
+    assert_eq!(nav.matches("aria-current").count(), 1, "{nav}");
+    assert_eq!(nav.matches("<span class=\"vh\">Cakes by </span>").count(), 2, "{nav}");
+    // the sticker sits in the sign beside the awning, before it, as the page's first image
+    let sign = &b[b.find("<header class=\"sign\">").unwrap()..b.find("</header>").unwrap()];
+    assert!(sign.find("<p class=\"name\">").unwrap() < sign.find("<nav class=\"awning\"").unwrap(), "{sign}");
+    // the cake of the day's drawing is skipped by a screen reader; its words are read
+    let art = &b[b.find("<svg class=\"cake-art epic\"").unwrap_or_else(|| panic!("no cake of the day: {b}"))..];
+    assert!(art[..art.find('>').unwrap()].contains("aria-hidden=\"true\""), "{}", &art[..200]);
+
+    let css = &b[b.find("<style>").unwrap()..b.find("</style>").unwrap()];
+    let motion = css.find("@media (prefers-reduced-motion:no-preference)").unwrap();
+    // the window is drawn round the cake of the day, still
+    assert!(css[..motion].contains(".day .cake-art.epic{"), "{css}");
+    // the hanging hand waves only inside the block for readers who have not asked for stillness
+    assert!(css[motion..].contains(".feature .cake-art .hand{"), "{css}");
+    assert!(!css[..motion].contains(".hand{"), "{css}");
+    // and the cake of the day no longer bobs: it waves from the window and stays put
+    assert!(!css.contains("animation:bob"), "{css}");
 }

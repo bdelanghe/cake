@@ -314,10 +314,11 @@ struct Dress {
 }
 
 /// The shop's name on the sign: the README's wordmark with "shop" set in the same lettering
-/// (assets/make-wordmark-shop.ts makes both inks from assets/wordmark.svg), bursting out of the
-/// sign with a pop of sprinkles. The ink follows the page's theme (the system's, or a
-/// `data-theme` that overrides it), so it is two images and CSS shows one; a screen reader hears
-/// "cake shop" once. Nothing in the burst takes a click: the doors beside it stay reachable.
+/// (assets/make-wordmark-shop.ts makes both inks from assets/wordmark.svg), a sticker slapped on
+/// the upper left corner over the awning, with a pop of sprinkles (Bobby 2026-12-12: "this can be
+/// smaller like a sticker that is in ther upper left"). The sticker is cream in either theme, so
+/// CSS shows the light ink on it; a screen reader hears "cake shop" once. Nothing in the sticker
+/// takes a click: the doors on the awning beside it stay reachable.
 fn sign_name() -> String {
     let mut burst = String::from("<span class=\"burst\" aria-hidden=\"true\">");
     for i in 0..12 {
@@ -330,8 +331,9 @@ fn sign_name() -> String {
 }
 
 /// The one layout every page is rendered under, an error included: sprinkles behind everything,
-/// the awning, the sign (the shop's name and `doors`, the navigation), then `<main>` with the
-/// page's own `<h1>` and `body`. `title` names the browser tab.
+/// the sign (the shop's name as a sticker, and `doors`, the navigation, which is the awning),
+/// then `<main>` with the page's own `<h1>` and `body`. A page with no doors still has its
+/// awning, drawn and silent. `title` names the browser tab.
 fn shell(title: &str, h1: &str, doors: &str, body: &str, dress: Dress) -> String {
     let mut confetti = String::new();
     if dress.party {
@@ -342,12 +344,12 @@ fn shell(title: &str, h1: &str, doors: &str, body: &str, dress: Dress) -> String
         confetti += "</div>";
     }
     format!(
-        "{}<body>{}{confetti}<div class=\"shop{}\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\">{}{doors}</header><main><h1{}>{}</h1>{body}</main></div>{WEBMCP_SCRIPT}</body></html>",
+        "{}<body>{}{confetti}<div class=\"shop{}\"><header class=\"sign\">{}{}</header><main><h1{}>{}</h1>{body}</main></div>{WEBMCP_SCRIPT}</body></html>",
         head(title),
         art::sprinkles_svg(),
-        // only a page whose heading is not drawn lets the shop's name spill down into `<main>`
         if dress.quiet { " quiet" } else { "" },
         sign_name(),
+        if doors.is_empty() { "<div class=\"awning\" aria-hidden=\"true\"></div>" } else { doors },
         if dress.quiet { " class=\"vh\"" } else { "" },
         esc(h1)
     )
@@ -1201,26 +1203,20 @@ impl Ui {
         ))
     }
 
-    /// The doors on the sign, the one navigation every page carries: a door per baker (an owner
+    /// The doors on the sign, the one navigation every page carries, drawn as the shop's awning
+    /// (Bobby 2026-12-12: "the barkieries are the awning"): a striped panel per baker (an owner
     /// of a configured target, drawn as a face under a chef's hat beside the name, and named
     /// `Cakes by <baker>` for a screen reader, so the link says where it leads on its own) up to
-    /// [`BAKER_DOORS`], one door to all the bakers when there are more, and how cake works (a
-    /// question mark, named in full for a screen reader). `here` marks the door the page stands
-    /// behind: `aria-current="page"` when the page is the one the door leads to, `"true"` when
-    /// it is a screen further in behind that door. The navigation is named for the shop, since
-    /// it holds how cake works as well as the bakers.
+    /// [`BAKER_DOORS`], one door to all the bakers when there are more, and at the awning's ends
+    /// all his work (a star) and how cake works (a question mark), each named in full for a
+    /// screen reader. Every baker is on the awning on every screen; `here` marks the panel the
+    /// page stands behind: `aria-current="page"` when the page is the one the door leads to,
+    /// `"true"` when it is a screen further in behind that door. Behind a door the page shows
+    /// that baker's cakes alone; the other panels are the way to the others. The navigation is
+    /// named for the shop, since it holds how cake works as well as the bakers.
     fn doors(&self, here: Door) -> String {
-        let mut bakers = self.shop_owners();
-        // behind one baker's door the sign shows that baker only, and a way back to all of them:
-        // another baker's cakes are one step back, never beside these
-        let inside = match here {
-            Door::Baker(b) | Door::Window(b) => Some(b),
-            _ => None,
-        };
-        if let Some(b) = inside {
-            bakers.retain(|x| x.as_str() == b);
-        }
-        let mut s = String::from("<nav aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">");
+        let bakers = self.shop_owners();
+        let mut s = String::from("<nav class=\"awning\" aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">");
         // first on the sign, so it is the first link a screen reader reaches on every screen
         let at = if here == Door::Mine { " aria-current=\"page\"" } else { "" };
         s += &format!("<li><a class=\"how\" href=\"/mine\"{at}><span aria-hidden=\"true\">★</span><span class=\"vh\">All my work</span></a></li>");
@@ -1243,9 +1239,7 @@ impl Ui {
                 art::baker_svg(baker)
             );
         }
-        if inside.is_some() {
-            s += "<li><a class=\"how back\" href=\"/bakers\"><span aria-hidden=\"true\">←</span><span class=\"vh\">Back to all bakers</span></a></li>";
-        } else if bakers.len() > BAKER_DOORS {
+        if bakers.len() > BAKER_DOORS {
             let beyond = matches!(here, Door::Baker(b) | Door::Window(b) if !bakers.iter().take(BAKER_DOORS).any(|x| x.as_str() == b));
             let at = if here == Door::Bakers {
                 " aria-current=\"page\""

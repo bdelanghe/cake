@@ -1311,7 +1311,8 @@ fn mascot(look: &Look, base: &Tier, mood: Mood) -> String {
     let (left, right) = (CX - base.rx, CX + base.rx);
     // a wide cake reaches out less, so its mittens stay inside the picture
     let reach = (left - MITTEN_R - MITTEN_OUT - 1.0).clamp(1.0, 5.5);
-    let wave = if mood == Mood::Asleep { "" } else { " class=\"wave\"" };
+    // an asleep cake's hand hangs down; in the shop's window it still waves, sleepily (ui.css)
+    let wave = if mood == Mood::Asleep { " class=\"hand\"" } else { " class=\"wave\"" };
     let mut s = layer("feet", look.feet, &feet(look.feet));
     let (hx, hy) = hand(left, y, -reach, dl);
     s += &layer("props", look.prop, &prop(look.prop, hx, hy));
@@ -2340,5 +2341,14 @@ mod tests {
             assert!(inside(x) && inside(y) && inside(x + dx) && inside(y + dy), "{d}");
         }
         assert_eq!(svg, sprinkles_svg(), "the same every time");
+    }
+
+    #[test]
+    fn an_asleep_cake_keeps_a_hand_to_wave_from_the_window_and_an_awake_one_waves() {
+        let asleep = cake_svg(&[], &Look::epic("cake shop"), "cake-art epic");
+        assert!(asleep.contains("data-mood=\"asleep\""), "{asleep}");
+        assert!(asleep.contains("<g class=\"hand\">") && !asleep.contains("<g class=\"wave\">"), "{asleep}");
+        let eager = cake_svg(&[SliceState::Planned], &Look::epic("cake shop"), "cake-art epic");
+        assert!(eager.contains("<g class=\"wave\">") && !eager.contains("<g class=\"hand\">"), "{eager}");
     }
 }
