@@ -1411,6 +1411,56 @@ fn a_branch_github_rewrote_with_the_same_tree_is_reconciled_and_a_different_tree
 }
 
 #[test]
+fn serve_pr_json_is_one_json_document_when_it_posts_the_cake_slice_proof() {
+    // signed-serve parses `serve pr --json`'s stdout; the proof line it posts after sending once
+    // went to stdout ahead of the JSON, so every signed serve failed after its first slice
+    let d = intended();
+    let p = d.path();
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
+    )
+    .unwrap();
+    let o = cake_bin()
+        .current_dir(p)
+        .args(["bake", "--apply", "--json", "--wip", "wip", "--plan", "plan.toml"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let baked: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let tree = baked["branches"][0]["tree"].as_str().unwrap().to_string();
+    let head = "0000000000000000000000000000000000000001";
+    let gh = p.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\ncat > /dev/null\ncase \"$*\" in\n *graphql*) printf 'HTTP/2.0 200 OK\\n\\n{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"headRefOid\":\"{head}\",\"commits\":{{\"totalCount\":1,\"nodes\":[{{\"commit\":{{\"oid\":\"{head}\",\"message\":\"one\",\"signature\":{{\"isValid\":false}}}}}}]}}}}}}}}}}' ;;\n *rules/branches/*) printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n *branches/*) printf 'HTTP/2.0 200 OK\\n\\n{{\"commit\":{{\"sha\":\"{head}\",\"commit\":{{\"tree\":{{\"sha\":\"{tree}\"}}}}}}}}' ;;\n *) printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7}}' ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = cake_bin()
+        .current_dir(p)
+        .env("CAKE_GH", &gh)
+        .args(["serve", "pr", "--github-repo", "o/r", "--github", "gh", "--json"])
+        .args(["--wip", "wip", "--plan", "plan.toml"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    // the proof was posted, and said on stderr
+    assert!(err.contains("o/r#7") && err.contains("cake/slice"), "{err}");
+    let out: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not one JSON document ({e}): {}",
+            String::from_utf8_lossy(&o.stdout)
+        )
+    });
+    assert_eq!(out["served"][0]["pr"], 7);
+}
+
+#[test]
 fn serve_pr_stops_when_a_slice_branch_requires_signed_commits() {
     let d = intended();
     let p = d.path();

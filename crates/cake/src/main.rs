@@ -186,8 +186,14 @@ fn valued(args: &[String], flag: &str) -> Result<()> {
 }
 
 /// Prove each pull request (cake-gh proof.rs) and, unless `dry`, post its `cake/slice` status.
-/// One line per pull request; returns how many failed the proof.
-fn prove_prs(url: &str, repo: &str, prs: &[u64], dry: bool) -> Result<usize> {
+/// One line per pull request, to `say`; returns how many failed the proof.
+fn prove_prs(
+    url: &str,
+    repo: &str,
+    prs: &[u64],
+    dry: bool,
+    say: &mut dyn FnMut(&str),
+) -> Result<usize> {
     let mut failed = 0;
     for &n in prs {
         let (p, status) =
@@ -205,7 +211,7 @@ fn prove_prs(url: &str, repo: &str, prs: &[u64], dry: bool) -> Result<usize> {
         }
         let head = &p.head[..p.head.len().min(12)];
         let posted = if dry { "not posted (dry run)" } else { "posted" };
-        println!("{repo}#{n} {head}: cake/slice {state}: {why} ({posted})");
+        say(&format!("{repo}#{n} {head}: cake/slice {state}: {why} ({posted})"));
     }
     Ok(failed)
 }
@@ -1388,7 +1394,7 @@ fn main() -> Result<()> {
             }
             let url = arg(&args, "--github", "gh");
             let dry = args.iter().any(|a| a == "--dry-run");
-            let failed = prove_prs(&url, &gh_repo, &prs, dry)?;
+            let failed = prove_prs(&url, &gh_repo, &prs, dry, &mut |l| println!("{l}"))?;
             if failed > 0 {
                 std::process::exit(1);
             }
@@ -3462,7 +3468,10 @@ fn main() -> Result<()> {
                     let mut ns: Vec<u64> = made.iter().map(|(_, n)| *n).collect();
                     ns.sort_unstable();
                     ns.dedup();
-                    if let Err(e) = prove_prs(&url, &gh_repo, &ns, false) {
+                    // the proof lines go to stderr: stdout is the serve's own answer, and with
+                    // --json it is one JSON document, which signed-serve parses
+                    let say = &mut |l: &str| eprintln!("{l}");
+                    if let Err(e) = prove_prs(&url, &gh_repo, &ns, false, say) {
                         eprintln!("cake/slice was not posted: {e:#}");
                     }
                 }
