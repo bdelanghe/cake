@@ -21,13 +21,21 @@ repo = "bdelanghe/cake"
 # say baked by bdelanghe"). The cake of the day leads to /attention?baker=<owner>, which lists that
 # baker's cakes alone, and every card names its baker. The shop window's reading budget rises by
 # the two words of "baked by" (design/page-budget.json).
+# The shop fixes ride here (Bobby 2026-12-12: "a lot of the website is broken… the UI moves what
+# needs you to the right spot but shouldn't say it"): /attention lists only what waits on his hand
+# (a signature, a word, a key), every card on one screen with a button for its next action and one
+# to open its cake; fleet work (a wip behind, other wip branches, a slice never served) is said on
+# its cake's own screen; the heading is for a screen reader; the cake of the day is never fleet
+# work; how old the reading is sits in the page's foot. They rewrite the same lines this slice
+# writes in ui.rs and tests/ui.rs, so they cannot be a slice of their own on main.
 [[slice]]
 id = "baker-door"
 # its own pull request on main: no file of it is in the other slice
 base = "main"
-title = "cake shop: behind a baker's door, what needs you is that baker's alone, and each card says who baked it"
+title = "cake shop: what needs you is only what waits on his hand, on one screen, behind each baker's door"
 draft = false
 take = [
+  "crates/cake/src/parts.rs",
   "crates/cake/src/ui.css",
   "crates/cake/src/ui.rs",
   "crates/cake/tests/ui.rs",
@@ -75,9 +83,9 @@ take = [
   "crates/cake/src/ui.css:+62",
   "crates/cake/src/ui.css:+64",
   "crates/cake/src/ui.css:+127-131",
-  "crates/cake/src/ui.css:+242",
-  "crates/cake/src/ui.css:+260-261",
-  "crates/cake/src/ui.css:+274",
+  "crates/cake/src/ui.css:+252",
+  "crates/cake/src/ui.css:+270-271",
+  "crates/cake/src/ui.css:+284",
   "crates/cake/src/ui.css:-31-32",
   "crates/cake/src/ui.css:-35-39",
   "crates/cake/src/ui.css:-41-42",
@@ -89,14 +97,14 @@ take = [
   "crates/cake/src/ui.css:-241",
   "crates/cake/src/ui.css:-254",
   "crates/cake/src/ui.css:-259",
-  "crates/cake/src/ui.rs:+316-320",
-  "crates/cake/src/ui.rs:+333-335",
-  "crates/cake/src/ui.rs:+346",
-  "crates/cake/src/ui.rs:+351",
-  "crates/cake/src/ui.rs:+1177-1178",
-  "crates/cake/src/ui.rs:+1181-1187",
-  "crates/cake/src/ui.rs:+1189-1190",
-  "crates/cake/src/ui.rs:+1213",
+  "crates/cake/src/ui.rs:+317-321",
+  "crates/cake/src/ui.rs:+334-336",
+  "crates/cake/src/ui.rs:+347",
+  "crates/cake/src/ui.rs:+352",
+  "crates/cake/src/ui.rs:+1206-1207",
+  "crates/cake/src/ui.rs:+1210-1216",
+  "crates/cake/src/ui.rs:+1218-1219",
+  "crates/cake/src/ui.rs:+1242",
   "crates/cake/src/ui.rs:-315-318",
   "crates/cake/src/ui.rs:-331-332",
   "crates/cake/src/ui.rs:-343",
@@ -105,16 +113,16 @@ take = [
   "crates/cake/src/ui.rs:-1167-1171",
   "crates/cake/src/ui.rs:-1173-1183",
   "crates/cake/src/ui.rs:-1206-1208",
-  "crates/cake/tests/ui.rs:+238-239",
-  "crates/cake/tests/ui.rs:+242-243",
-  "crates/cake/tests/ui.rs:+501-503",
-  "crates/cake/tests/ui.rs:+505",
-  "crates/cake/tests/ui.rs:+507-508",
-  "crates/cake/tests/ui.rs:+511",
-  "crates/cake/tests/ui.rs:+607-608",
-  "crates/cake/tests/ui.rs:+790-795",
-  "crates/cake/tests/ui.rs:+1664-1666",
-  "crates/cake/tests/ui.rs:+2253-2287",
+  "crates/cake/tests/ui.rs:+240-241",
+  "crates/cake/tests/ui.rs:+244-245",
+  "crates/cake/tests/ui.rs:+503-505",
+  "crates/cake/tests/ui.rs:+507",
+  "crates/cake/tests/ui.rs:+509-510",
+  "crates/cake/tests/ui.rs:+513",
+  "crates/cake/tests/ui.rs:+625-626",
+  "crates/cake/tests/ui.rs:+815-820",
+  "crates/cake/tests/ui.rs:+1698-1700",
+  "crates/cake/tests/ui.rs:+2300-2334",
   "crates/cake/tests/ui.rs:-238",
   "crates/cake/tests/ui.rs:-241",
   "crates/cake/tests/ui.rs:-497-498",
@@ -152,8 +160,8 @@ draft = false
 take = [
   "crates/cake-core/src/qual.rs",
   "docs/reference.md",
-  "crates/cake/src/ui.rs:+2578-2590",
-  "crates/cake/tests/ui.rs:+1095-1121",
+  "crates/cake/src/ui.rs:+2622-2634",
+  "crates/cake/tests/ui.rs:+1121-1147",
 ]
 
 # Selector kinds (Bobby 2026-12-12: "similarly we should see if the cake was built from semantic
@@ -169,8 +177,8 @@ take = [
   "crates/cake-core/src/qual.rs:+472",
   "crates/cake-core/src/qual.rs:+504-515",
   "crates/cake-core/src/qual.rs:+653-686",
-  "crates/cake/src/ui.rs:+2603-2613",
-  "crates/cake/tests/ui.rs:+1122-1133",
+  "crates/cake/src/ui.rs:+2647-2657",
+  "crates/cake/tests/ui.rs:+1148-1159",
   "docs/reference.md:+248",
   # "Selector kind: path." is three more words on a slice page
   "design/page-budget.json:+21",

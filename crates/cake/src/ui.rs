@@ -14,8 +14,8 @@
 //! Pages: `/` (`?baker=<owner>`, `&page=<n>`) the shop window: the cake of the day (the first
 //! thing that needs him, drawn at its grandest, almost no words) and the baker's cakes, each
 //! drawn (`ui/art.rs`: a cake is built from a hash of its name) and each one link to its own
-//! screen; `/attention` (`?baker=<owner>` for one baker's) what needs him, one thing a screen,
-//! every word to see, each card naming who baked it; `/how` how cake
+//! screen; `/attention` (`?baker=<owner>` for one baker's) what waits on his hand, all on one
+//! screen, every word to see, each card naming who baked it; `/how` how cake
 //! works; `/bakers` every baker; `/c/<owner>/<name>` a cake that is not a configured target,
 //! from the shop snapshot; `/t/N` a configured cake: iced or not, its slices (each a pull
 //! request card) and its drift from GitHub; `/t/N/s/ID` one slice, as a pull request (its title and
@@ -36,7 +36,8 @@
 //! The same data is there for agents and scripts, read-only (GET and HEAD, like everything here):
 //! `GET /api/` lists the endpoints; `/api/t/<n>` is exactly what `cake show --json` prints for
 //! target n; `/api/shop` (`?baker=<owner>` for one) is built from the same shelf the shop window
-//! shows, and `/api/attention` from the same `needs()` the attention page lists. `GET /events` is
+//! shows, and `/api/attention` from the same `needs()`, each marked `hand` when it waits on his
+//! hand and so is one the attention page lists. `GET /events` is
 //! server-sent events: the `/api/shop` body on connect, and again only when it changes, from one
 //! watcher shared by all subscribers. Each screen also registers read-only WebMCP tools
 //! (`cake_shop`, `cake_show`, `cake_attention`) through `document.modelContext` (or
@@ -423,6 +424,12 @@ pub(crate) struct Need {
     pub(crate) short: String,
     /// the whole of it: what is wrong, and the next step
     pub(crate) what: String,
+    /// whether it waits on his own hand (a signature, a word, a review). Everything else is
+    /// fleet work: it shows on its cake's own screen, never under what needs him (Bobby
+    /// 2026-12-12: "the UI moves what needs you to the right spot but shouldn't say it")
+    pub(crate) hand: bool,
+    /// the card's next action, when it has a place of its own to go: (its words, where it goes)
+    pub(crate) act: Option<(String, String)>,
 }
 
 /// Every cake of one baker, what of it needs him, and how the baker was read.
@@ -671,6 +678,28 @@ pub(crate) fn day_html(need: Option<&Need>) -> String {
         ),
     };
     s + "</section>"
+}
+
+/// The foot of a page read from GitHub snapshots, when one of them is old: how old the oldest is,
+/// and that a fresh reading has been asked for when one was. Small and muted, in the page's own
+/// footer under everything else, so it never lies over a drawing; a polite status for a screen
+/// reader. Nothing when no snapshot behind the page is old. `old`: (baker, its snapshot's age,
+/// whether a fresh one was asked for), from `ask_fresh`.
+fn read_note<'a>(old: impl Iterator<Item = &'a (String, std::time::Duration, bool)>) -> String {
+    let (mut oldest, mut asked, mut any) = (0u64, false, false);
+    for (_, age, ask) in old {
+        oldest = oldest.max(age.as_secs() / 60);
+        asked |= *ask;
+        any = true;
+    }
+    if !any {
+        return String::new();
+    }
+    let age = if oldest < 120 { count(oldest, "minute") } else { count(oldest / 60, "hour") };
+    let ask = if asked { " A fresh reading has been asked for." } else { "" };
+    format!(
+        "<footer class=\"read-note\"><p class=\"muted small\" role=\"status\">What GitHub showed here was read {age} ago, so it may be behind.{ask}</p></footer>"
+    )
 }
 
 /// An age in whole words (`45 seconds`, `15 days`): a screen reader says `15d` as "fifteen d".
@@ -1609,6 +1638,8 @@ impl Ui {
             loud,
             short: short.to_string(),
             what,
+            hand: false,
+            act: None,
         };
         let mut v = vec![];
         let base = r["default_branch"]
@@ -1661,7 +1692,10 @@ impl Ui {
                 } else {
                     "BEHIND!".to_string()
                 };
-                v.push(need(2, loud, &format!("behind {base}"), what));
+                let mut n = need(2, loud, &format!("behind {base}"), what);
+                // only a push that waits for his signed order needs his hand; the rest is fleet work
+                n.hand = state == st::WAITS_SIGNATURE;
+                v.push(n);
             }
         } else if behind > 0 {
             v.push(need(
@@ -1772,6 +1806,11 @@ impl Ui {
                 loud,
                 short: "waiting only for your key".to_string(),
                 what,
+                hand: true,
+                // landing is done on GitHub, so the action goes there; a shop with no links (the demo) has none
+                act: (!matches!(self.links, Links::None)).then(|| {
+                    (format!("Land pull request {}", numbers[0]), format!("https://github.com/{}/pull/{}", ref_path(&c.repo), numbers[0]))
+                }),
             });
         }
         // rule 5, after everything a wip itself needs: a slice that was cut and never served (the
@@ -1806,6 +1845,8 @@ impl Ui {
                 loud: "Cut and never served!".to_string(),
                 short: "a slice cut and never served".to_string(),
                 what,
+                hand: false,
+                act: None,
             });
         }
         Shelf {
@@ -1820,6 +1861,12 @@ impl Ui {
     /// rule, in the order of the bakers and of each baker's shelf.
     fn needs(&self) -> Vec<Need> {
         Self::ordered(self.shelves().into_iter().flat_map(|(_, s)| s.needs))
+    }
+
+    /// What waits on his own hand (`Need::hand`), most urgent first: what `/attention`, `/mine`
+    /// and the cake of the day show. Fleet work stays on its cake's own screen.
+    fn hand_needs(&self) -> Vec<Need> {
+        self.needs().into_iter().filter(|n| n.hand).collect()
     }
 
     /// Every baker with its shelf, in the order of the bakers.
@@ -1898,6 +1945,7 @@ impl Ui {
                     "loud": n.loud,
                     "short": n.short,
                     "what": n.what,
+                    "hand": n.hand,
                 })
             })
             .collect();
@@ -1905,7 +1953,7 @@ impl Ui {
     }
 
     /// Needs in the one order every screen shows them: most urgent rule first, and within a rule
-    /// as they came. `/attention` pages through this order, and `/mine` links into it by number.
+    /// as they came. `/attention` lists this order, and `/mine` links into it by card.
     fn ordered(needs: impl Iterator<Item = Need>) -> Vec<Need> {
         let mut found: Vec<Need> = needs.collect();
         found.sort_by_key(|n| n.rule);
@@ -1922,7 +1970,8 @@ impl Ui {
             Some(v) => Some(bakers.iter().find(|b| b.as_str() == v || ref_path(b.as_str()) == v)?.clone()),
             None => bakers.first().cloned(),
         };
-        let mut needs = self.needs();
+        // the cake of the day is what waits on his hand, never fleet work such as a wip behind
+        let mut needs = self.hand_needs();
         let Some(owner) = owner else {
             let day = day_html(needs.first());
             if page_no > 1 {
@@ -2007,14 +2056,17 @@ impl Ui {
         ))
     }
 
-    /// `/attention`, `/attention?baker=<owner>` and `&page=<n>`: one thing that needs him per
-    /// screen, with every word of it to see (the first screen's cake of the day shows only a name
-    /// and a few words, and links here), who baked it, its one action, and a rotary to the rest.
-    /// With a baker, only that baker's cakes, behind its door on the sign, as its window shows
-    /// them. `None` (a 404) for an unknown baker or past the end.
+    /// `/attention` and `/attention?baker=<owner>`: everything that waits on his hand, on one
+    /// screen (Bobby 2026-12-12: one a screen through six screens was too slow). Each is a card:
+    /// its cake, its name, who baked it, every word of it, its next action when that has a place
+    /// to go, and a button to open its cake. Where it sits says what it is, so no heading is drawn:
+    /// the `<h1>` is for a screen reader. Fleet work (a wip behind, other wip branches, a plan to
+    /// put right, a slice never served) is not here: it is on its cake's own screen. With nothing,
+    /// one line says so. With a baker, only that baker's cakes, behind its door on the sign.
+    /// `None` (a 404) for an unknown baker or any screen after the first.
     ///
-    /// `old`: the bakers whose snapshot is older than a minute (from `ask_fresh`). The card on
-    /// screen says how old its own baker's reading is, and that a fresh one was asked for when it
+    /// `old`: the bakers whose snapshot is older than a minute (from `ask_fresh`). The page's foot
+    /// says how old the oldest reading behind it is, and that a fresh one was asked for when it
     /// was; it never promises when one comes, since only the host loop reads GitHub.
     fn attention(&self, query: &str, page_no: usize, old: &[(String, std::time::Duration, bool)]) -> Option<String> {
         let owner = match query_value(query, "baker") {
@@ -2022,57 +2074,51 @@ impl Ui {
             Some(v) => Some(self.shop_owners().into_iter().find(|b| b.eq_ignore_ascii_case(v) || ref_path(b.as_str()) == v)?),
             None => None,
         };
-        let mut needs = self.needs();
+        if page_no > 1 {
+            return None;
+        }
+        let mut needs = self.hand_needs();
         if let Some(o) = &owner {
             // another baker's cake never shows behind this baker's door
             needs.retain(|n| baker_of(&n.repo).eq_ignore_ascii_case(o));
         }
-        if page_no > 1 && page_no > needs.len() {
-            return None;
-        }
-        let base = match &owner {
-            Some(o) => format!("/attention?baker={}", ref_path(o)),
-            None => "/attention".to_string(),
-        };
-        let b = match needs.get(page_no - 1) {
-            None => day_html(None),
-            Some(n) => format!(
-                "<section class=\"day\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{kind}{}</h2><p class=\"day-by\">baked by {}</p><span class=\"vh\">{}</span><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
-                art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
-                esc(&n.name),
-                esc(baker_of(&n.repo)),
-                esc(&art::cake_told(&n.slices, &Look::epic(&n.repo))),
-                esc(&n.what),
-                n.href,
-                esc(&n.name),
-                rotary(&base, page_no, page_no < needs.len(), "that needs you"),
-                kind = day_kind(n)
-            ),
-        };
-        // what GitHub showed may be behind it already: say so in words, and never reload the page
-        let baker = needs.get(page_no - 1).map(|n| baker_of(&n.repo));
-        let b = match old.iter().find(|(o, _, _)| Some(o.as_str()) == baker) {
-            Some((_, age, asked)) => {
-                let mins = age.as_secs() / 60;
-                let age = if mins < 120 { count(mins, "minute") } else { count(mins / 60, "hour") };
-                let ask = if *asked { " A fresh reading has been asked for." } else { "" };
-                b + &format!(
-                    "<p class=\"muted small read\">What GitHub showed here was read {age} ago, so it may be behind.{ask}</p>"
-                )
+        let mut b = String::new();
+        if needs.is_empty() {
+            b += "<p>Nothing needs you.</p>";
+        } else {
+            b += "<ul class=\"needs\" role=\"list\">";
+            for (i, n) in needs.iter().enumerate() {
+                let act = n.act.as_ref().map_or(String::new(), |(words, href)| {
+                    format!("<a class=\"button\" href=\"{}\">{}</a>", esc(href), esc(words))
+                });
+                b += &format!(
+                    "<li id=\"need-{}\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{kind}{}</h2><p class=\"day-by\">baked by {}</p><span class=\"vh\">{}</span><p>{}</p><p class=\"acts\">{act}<a class=\"button\" href=\"{}\">Open {}</a></p></div></div></li>",
+                    i + 1,
+                    art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art"),
+                    esc(&n.name),
+                    esc(baker_of(&n.repo)),
+                    esc(&art::cake_told(&n.slices, &Look::epic(&n.repo))),
+                    esc(&n.what),
+                    n.href,
+                    esc(&n.name),
+                    kind = day_kind(n)
+                );
             }
-            None => b,
-        };
-        let dress = Dress { quiet: false, party: !needs.is_empty() };
+            b += "</ul>";
+        }
+        // what GitHub showed may be behind it already: say so in the foot, and never reload the page
+        b += &read_note(old.iter().filter(|(o, _, _)| owner.as_ref().is_none_or(|w| w.eq_ignore_ascii_case(o))));
+        let dress = Dress { quiet: true, party: !needs.is_empty() };
         let here = match &owner {
             Some(o) => Door::Baker(o.as_str()),
             None => Door::Nowhere,
         };
-        Some(self.paged(page_no, "cake shop: what needs you", "What needs you", here, &b, dress))
+        Some(self.dressed("cake shop: what needs you", "What needs you", here, &b, dress))
     }
 
     /// `/mine`: all of his work on one screen, in words. The heading says how many things need
-    /// him; under it one link per kind of need, most urgent first, each to the first screen of
-    /// that kind in `/attention` (whose rotary carries on to the rest); then the bakers, each a
+    /// his hand; under it one link per kind of need, most urgent first, each to the first card of
+    /// that kind in `/attention`; then the bakers, each a
     /// link to its window with how many cakes it has and how many of them need him. A baker not
     /// read from GitHub yet is said to be so, never counted as nothing. No drawing carries a
     /// fact here: it is the list to hear first.
@@ -2084,14 +2130,14 @@ impl Ui {
         let bakers: Vec<(String, usize, usize, bool)> = shelves
             .iter()
             .map(|(owner, shelf)| {
-                let mut waiting: Vec<&str> = shelf.needs.iter().map(|n| n.repo.as_str()).collect();
+                let mut waiting: Vec<&str> = shelf.needs.iter().filter(|n| n.hand).map(|n| n.repo.as_str()).collect();
                 waiting.sort_unstable();
                 waiting.dedup();
                 (owner.clone(), shelf.cakes.len(), waiting.len(), shelf.readable)
             })
             .collect();
-        let needs = Self::ordered(shelves.into_iter().flat_map(|(_, s)| s.needs));
-        // (rule, its first screen in `/attention`, how many)
+        let needs = Self::ordered(shelves.into_iter().flat_map(|(_, s)| s.needs).filter(|n| n.hand));
+        // (rule, its first card in `/attention`, how many)
         let mut kinds: Vec<(u8, usize, u64)> = vec![];
         for (i, n) in needs.iter().enumerate() {
             match kinds.last_mut() {
@@ -2110,10 +2156,11 @@ impl Ui {
         if kinds.is_empty() {
             b += if unread { "<p>Nothing is known to need you so far.</p>" } else { "<p>All caught up.</p>" };
         } else {
-            b += "<h2 id=\"mine-needs\">What needs you</h2><ul role=\"list\" aria-labelledby=\"mine-needs\">";
+            // where the list sits says what it is: its heading is for a screen reader only
+            b += "<h2 id=\"mine-needs\" class=\"vh\">What needs you</h2><ul role=\"list\" aria-labelledby=\"mine-needs\">";
             for (rule, first, n) in &kinds {
                 b += &format!(
-                    "<li><a href=\"/attention?page={first}\">{} with {}</a></li>",
+                    "<li><a href=\"/attention#need-{first}\">{} with {}</a></li>",
                     count(*n, "cake"),
                     need_kind(*rule)
                 );
@@ -2146,11 +2193,8 @@ impl Ui {
                 b += "<p>And more.</p>";
             }
         }
-        // what GitHub showed may be behind it already: say so in words, as `/attention` does
-        if let Some(mins) = old.iter().map(|(_, age, _)| age.as_secs() / 60).max() {
-            let age = if mins < 120 { count(mins, "minute") } else { count(mins / 60, "hour") };
-            b += &format!("<p class=\"muted small read\">The oldest reading from GitHub here is {age} old, so this may be behind.</p>");
-        }
+        // what GitHub showed may be behind it already: say so in the foot, as `/attention` does
+        b += &read_note(old.iter());
         self.page("cake shop: all my work", &h1, Door::Mine, &b)
     }
 

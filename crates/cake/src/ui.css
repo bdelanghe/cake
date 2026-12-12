@@ -147,7 +147,17 @@ div.feature .day-short{text-decoration:none}
 .cake-name{display:block;font:800 var(--text-m)/1.2 var(--round);text-decoration:underline;text-underline-offset:var(--line);overflow-wrap:anywhere}
 /* the foot: the rotary's arrows at the two ends, the day the shelf was read between them */
 .foot{position:relative;min-height:var(--arrow)}
-.read{position:absolute;inset:0 calc(var(--arrow) + var(--gap));margin:0;display:flex;align-items:center;justify-content:center;text-align:center}
+.foot .read{position:absolute;inset:0 calc(var(--arrow) + var(--gap));margin:0;display:flex;align-items:center;justify-content:center;text-align:center}
+/* how old a page's reading from GitHub is: the page's own foot, under everything, never over a drawing */
+main>.read-note{margin-top:auto;padding-top:var(--gap);text-align:center}
+.read-note p{margin:0}
+/* what waits on his hand, every card on one screen */
+.needs{list-style:none;margin:0;padding:0;display:grid;gap:var(--gap)}
+.needs .feature{align-items:flex-start}
+/* a button: the card's next action and the way to its cake */
+.button{display:inline-flex;align-items:center;min-height:var(--tap);padding:0 var(--gap);border:var(--b) solid var(--on-layer);border-radius:var(--pill);background:var(--cream);color:var(--on-layer);box-shadow:var(--drop);font-weight:700;text-decoration:none}
+main .button{text-shadow:none}
+.acts .button{margin:calc(var(--gap)/4) 0}
 .rotary{display:flex;justify-content:space-between;gap:var(--gap)}
 .arrow{display:inline-flex;align-items:center;justify-content:center;width:var(--arrow);height:var(--arrow);border:var(--b) solid var(--ink);border-radius:var(--pill);background:var(--door);box-shadow:var(--drop)}
 .arrow.next{margin-left:auto}
