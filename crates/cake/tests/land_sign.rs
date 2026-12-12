@@ -102,6 +102,11 @@ fn land(w: &World, repo: &str) -> std::process::Output {
 /// `land` with the signing environment given. Nothing of this machine's own signing setup leaks
 /// in: no seat file, no signer (so a test never raises a real Touch ID prompt), no sign page.
 fn land_signing(w: &World, repo: &str, env: &[(&str, &str)]) -> std::process::Output {
+    land_signing_with(w, repo, env, &[])
+}
+
+/// [`land_signing`], with more arguments after the rest (`--sign passkey`).
+fn land_signing_with(w: &World, repo: &str, env: &[(&str, &str)], more: &[&str]) -> std::process::Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
     c.current_dir(&w.dir)
         // never the host's state folder: a landing asks for fresh shop snapshots there
@@ -125,6 +130,7 @@ fn land_signing(w: &World, repo: &str, env: &[(&str, &str)]) -> std::process::Ou
         .args(["--sign-wait", "0"])
         .arg("--state")
         .arg(w.dir.join("state"))
+        .args(more)
         .output()
         .unwrap()
 }
@@ -301,6 +307,7 @@ fn a_signer_that_is_not_bobbys_key_lands_nothing() {
 /// Touch ID cancelled (the signer's exit 2) where no passkey grant counts (none can here: only
 /// Bobby's real key signs one): cake prints the text, offers NO link that would lead to a
 /// signature it refuses, says what renews the grant, and sends nothing.
+#[cfg(feature = "passkey")]
 #[test]
 fn a_cancelled_touch_id_with_no_passkey_grant_gives_no_link_and_sends_nothing() {
     let w = world();
@@ -318,6 +325,54 @@ fn a_cancelled_touch_id_with_no_passkey_grant_gives_no_link_and_sends_nothing() 
     assert_eq!(merges(&w), 0);
 }
 
+/// The packaged cake signs with Touch ID only. Touch ID cancelled (the signer's exit 2), with a
+/// sign page configured, under `--sign auto` and `--sign passkey`: no link, no request file,
+/// nothing sent.
+#[cfg(not(feature = "passkey"))]
+#[test]
+fn a_cancelled_touch_id_fails_closed_with_no_link() {
+    for sign in ["auto", "passkey"] {
+        let w = world();
+        let cancel = script(&w, "cancel-signer", "cat > /dev/null; echo 'not signed: Authentication canceled.' >&2; exit 2");
+        let o = land_signing_with(
+            &w,
+            "empathic/toolpath",
+            &[("CAKE_SE_SIGNER", &cancel), ("CAKE_SIGN_ORIGIN", "https://sign.example.test")],
+            &["--sign", sign],
+        );
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{sign}");
+        assert!(err.contains("Touch ID only"), "{sign}: {err}");
+        assert_eq!(err.matches("https://").count(), 0, "{sign}: {err}");
+        assert!(!w.dir.join("state/land-sign").exists(), "{sign}: a request was written");
+        assert_eq!(merges(&w), 0, "{sign}");
+    }
+}
+
+/// The packaged cake has no sign page to serve and no passkey grant to read or sign.
+#[cfg(not(feature = "passkey"))]
+#[test]
+fn the_sign_page_and_the_grant_do_not_start() {
+    let d = tempfile::tempdir().unwrap();
+    let verbs: [&[&str]; 3] = [
+        &["serve", "sign", "--listen", "127.0.0.1:0", "--login", "someone@example.test"],
+        &["passkeys"],
+        &["passkeys", "grant", "--all"],
+    ];
+    for args in verbs {
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(d.path())
+            .args(args)
+            .env("CAKE_SIGN_SEAT", d.path().join("no-seat.json"))
+            .env("CAKE_SIGN_GRANT", d.path().join("grant.json"))
+            .env_remove("CAKE_SE_SIGNER")
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("Touch ID only"), "{args:?}: {o:?}");
+    }
+}
+
 /// A file dropped where the sign page stores passkey signatures, by someone with no passkey,
 /// lands nothing.
 #[test]
@@ -333,7 +388,9 @@ fn an_agent_written_signature_file_lands_nothing() {
     .unwrap();
     let o = land_signing(&w, "empathic/toolpath", &[("CAKE_SIGN_ORIGIN", "https://sign.example.test")]);
     assert!(!o.status.success());
-    assert!(String::from_utf8_lossy(&o.stderr).contains("refused"));
+    // a passkey build reads the file and refuses it; the packaged one does not read it at all
+    let want = if cfg!(feature = "passkey") { "refused" } else { "Touch ID only" };
+    assert!(String::from_utf8_lossy(&o.stderr).contains(want));
     assert_eq!(merges(&w), 0);
 }
 
@@ -439,7 +496,30 @@ mod signed {
         cake_sign::write_proof(&w.dir.join("state"), &for_st.id(), &cake_sign::PasskeyProof { iat, assertion: a }).unwrap();
     }
 
+    /// The packaged shape, with a test key as the root: a passkey signature that is Bobby's,
+    /// fresh, under a grant and over exactly this landing lands nothing, whatever `--sign` says,
+    /// and is not consumed.
+    #[cfg(not(feature = "passkey"))]
+    #[test]
+    fn a_valid_passkey_signature_lands_nothing_without_the_passkey_build() {
+        for sign in ["auto", "passkey"] {
+            let (w, rp, root) = passkey_world();
+            let st = statement("empathic/toolpath");
+            store(&w, &rp, &PASS, &st, &st);
+            let file = w.dir.join(format!("state/land-sign/{}.passkey.json", st.id()));
+            let env = [("CAKE_SIGN_ORIGIN", ORIGIN), ("CAKE_TEST_ROOT_SPKI", root.as_str())];
+            let o = land_signing_with(&w, "empathic/toolpath", &env, &["--sign", sign]);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success(), "{sign}: a passkey signature landed in a Touch ID only build");
+            assert!(err.contains("Touch ID only"), "{sign}: {err}");
+            assert_eq!(err.matches("https://").count(), 0, "{sign}: {err}");
+            assert_eq!(merges(&w), 0, "{sign}");
+            assert!(file.exists(), "{sign}: the stored signature was consumed");
+        }
+    }
+
     /// Away from the Mac: the passkey signature the sign page stored lands it, with no Touch ID.
+    #[cfg(feature = "passkey")]
     #[test]
     fn bobbys_passkey_signature_lands_it_once() {
         let (w, rp, root) = passkey_world();
@@ -468,6 +548,7 @@ mod signed {
 
     /// Used means used: the stored signature put back where the sign page left it (a copy kept,
     /// a rename undone) does not land a second time.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_passkey_signature_put_back_after_use_lands_nothing() {
         let (w, rp, root) = passkey_world();
@@ -487,6 +568,7 @@ mod signed {
 
     /// A passkey signature is good for as long as the page's challenge is, five minutes, and no
     /// longer.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_passkey_signature_older_than_five_minutes_lands_nothing() {
         let (w, rp, root) = passkey_world();
@@ -528,6 +610,7 @@ mod signed {
     /// Bobby's real passkey signature over another head, another repository, another PR, another
     /// base or a bypass of the branch's rules does not land this one, and neither does another
     /// key's over this one.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_passkey_signature_over_anything_else_lands_nothing() {
         let this = statement("empathic/toolpath");
@@ -555,6 +638,7 @@ mod signed {
     }
 
     /// Touch ID cancelled, and a grant that counts: the text and ONE https link, nothing sent.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_cancelled_touch_id_gives_one_passkey_link_and_sends_nothing() {
         let (w, _, root) = passkey_world();
@@ -577,6 +661,7 @@ mod signed {
     /// A registered, endorsed passkey lands nothing by itself: without a grant, with one that
     /// expired, with one issued before the floor, with one for another passkey, with one an
     /// agent signed, and with one made to last longer than 90 days.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_passkey_with_no_grant_that_counts_lands_nothing() {
         let now = cake_sign::now();
@@ -616,6 +701,7 @@ mod signed {
         }
     }
 
+    #[cfg(feature = "passkey")]
     fn passkeys(w: &World, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
         c.current_dir(&w.dir)
@@ -632,6 +718,7 @@ mod signed {
         c.arg("passkeys").args(args).output().unwrap()
     }
 
+    #[cfg(feature = "passkey")]
     fn grant_on_disk(w: &World) -> cake_sign::Grant {
         cake_sign::read_grant(&w.dir.join("grant.json")).unwrap()
     }
@@ -639,6 +726,7 @@ mod signed {
     /// The one step Bobby takes: `cake passkeys grant --all` asks the (stand-in) Touch ID once
     /// for every registered passkey and writes the grant; after that a plain `cake passkeys
     /// grant` renews it, and a passkey lands again.
+    #[cfg(feature = "passkey")]
     #[test]
     fn one_touch_id_grants_the_registered_passkeys_and_a_passkey_lands_again() {
         let (w, rp, root) = passkey_world();
@@ -678,6 +766,7 @@ mod signed {
     /// A passkey Bobby dropped stays dropped through every later renewal, though chitin still
     /// holds it, endorsed; it comes back only by name. Two passkeys under one label are never
     /// granted together.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_renewal_does_not_bring_back_a_dropped_passkey_and_one_label_names_one_passkey() {
         let (w, rp, root) = passkey_world();
@@ -752,6 +841,7 @@ mod signed {
     /// A lost phone and its replacement, named alike. With the new phone's entry hidden from
     /// the credentials file, the label as cake shortens it, or any other short form, asks
     /// nothing and changes nothing; the hash names the one meant.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_shortened_label_adds_no_passkey_and_the_hash_does() {
         let (w, rp, root) = passkey_world();
@@ -778,6 +868,7 @@ mod signed {
     /// Revoking is raising the floor (in a release; here the test build's stand-in for it). It
     /// ends the grant on disk; deleting the grant file does not let anything start over below
     /// it; the older grant put back counts for nothing; the grant Bobby signs afterwards counts.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_raised_floor_ends_the_grant_and_deleting_the_grant_file_does_not_undo_it() {
         let (w, rp, root) = passkey_world();
@@ -818,6 +909,7 @@ mod signed {
 
     /// Only Bobby's Touch ID grants: a signer with another key, a cancelled prompt and more than
     /// 90 days all leave the grant file as it was.
+    #[cfg(feature = "passkey")]
     #[test]
     fn a_grant_bobby_did_not_sign_changes_nothing() {
         let (w, _, root) = passkey_world();
