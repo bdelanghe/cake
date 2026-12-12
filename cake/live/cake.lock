@@ -1,7 +1,7 @@
-plan_sha256 = "0227c01ed62221373731f0aec083d53d82b9cdbd4a701a7678579eb270cc06ef"
+plan_sha256 = "54a6a26c70592d63e1ef0fc43cae7434c25a19771848590270e38e9e1e66a63d"
 base = "2b2351428f63c2da0025f2094b494b524904f5ee"
-wip = "f9aa6eafd73abde9b34b161e87ea76bb6d07a975"
-final_tree = "0bbd9b06e717f143379b3c72181797c9944c1fe7"
+wip = "283547f3dce0231de481215912c643800940becb"
+final_tree = "e9c29f590fa3565d6e95b5d1306aa0412557d1f8"
 
 [[steps]]
 owner = "baker-door"
@@ -49,5 +49,10 @@ tree = "1d531e0185386061b66fb7537a4bb368f7f28fe2"
 baked = 1797103713
 
 [[steps]]
+owner = "pipeline-feed"
+tree = "e9035a6785584eb5ace622663c8e977d2eaec52c"
+baked = 1797106258
+
+[[steps]]
 owner = "fridge"
-tree = "0bbd9b06e717f143379b3c72181797c9944c1fe7"
+tree = "e9c29f590fa3565d6e95b5d1306aa0412557d1f8"
