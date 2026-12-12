@@ -307,6 +307,13 @@ fn components() -> Vec<Part> {
             "The cake of another repository: a cake is built from a hash of its name.",
             art::cake_svg(&slices(1, 2), &Look::of("bdelanghe/cake"), "cake-art"),
         ),
+        // the same drawing as `open`, at the size its own screen gives it (`.cake-art.big`)
+        part(
+            "cake",
+            "on-its-stand",
+            "A cake on its stand, with two of five slices served: the same cake, drawn big above its slices on its own screen.",
+            art::cake_svg(&slices(2, 3), &look, "cake-art big"),
+        ),
         // cake of the day: the same cake at its grandest
         part(
             "cake-of-the-day",

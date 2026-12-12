@@ -9,6 +9,7 @@ import cakeWhole from "../../../parts/cake.whole.html?raw";
 import cakeScored from "../../../parts/cake.scored.html?raw";
 import cakeOpen from "../../../parts/cake.open.html?raw";
 import cakeNearlyGone from "../../../parts/cake.nearly-gone.html?raw";
+import cakeOnItsStand from "../../../parts/cake.on-its-stand.html?raw";
 import sliceServed from "../../../parts/slice.served.html?raw";
 import slicePlanned from "../../../parts/slice.planned.html?raw";
 import markPinned from "../../../parts/status-mark.pinned.html?raw";
@@ -24,6 +25,7 @@ const FRAGMENTS = {
   "cake.scored": cakeScored,
   "cake.open": cakeOpen,
   "cake.nearly-gone": cakeNearlyGone,
+  "cake.on-its-stand": cakeOnItsStand,
   "slice.served": sliceServed,
   "slice.planned": slicePlanned,
   "status-mark.pinned": markPinned,

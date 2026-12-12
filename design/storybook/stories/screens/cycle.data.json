@@ -8,7 +8,7 @@
   ],
   "goal": {
     "name": "Open the fair stall",
-    "cake": "open",
+    "cake": "on-its-stand",
     "steps": [
       { "name": "Book the pitch", "slice": "served", "href": "/c/sugarplum/fair-stall/book-the-pitch" },
       { "name": "Paint the sign", "slice": "served", "href": "/c/sugarplum/fair-stall/paint-the-sign" },
