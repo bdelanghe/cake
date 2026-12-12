@@ -2935,6 +2935,9 @@ impl Ui {
         if path == "/api" || path.starts_with("/api/") || path == "/events" {
             return self.api(&mut s, method, path, query);
         }
+        if path == "/sitemap.xml" && (method == "GET" || method == "HEAD") {
+            return reply(&mut s, method, "200 OK", "application/xml", &sitemap(&host));
+        }
         let (status, body) = if method != "GET" && method != "HEAD" {
             (
                 "405 Method Not Allowed",
@@ -3032,10 +3035,38 @@ impl Ui {
     }
 }
 
+/// The pages with a fixed address (`route`'s one- and two-segment screens; the per-target and
+/// per-repo pages hang off these). `/sitemap.xml` lists them, and a test asks each to answer 200.
+const TOP_PAGES: &[&str] = &["/", "/attention", "/mine", "/how", "/bakers"];
+
+/// `/sitemap.xml`: a sitemaps.org urlset of the top-level pages, absolute https on the Host the
+/// request came in on (the host check has already passed, so it is localhost or an --allow-host name).
+fn sitemap(host: &str) -> String {
+    let mut x = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+    );
+    for p in TOP_PAGES {
+        x.push_str(&format!("<url><loc>{}</loc></url>\n", esc(&format!("https://{host}{p}"))));
+    }
+    x.push_str("</urlset>\n");
+    x
+}
+
 /// A JSON reply: no caching (it is live state), GET and HEAD only; HEAD gets the head alone.
 fn json_reply(s: &mut TcpStream, method: &str, status: &str, body: &str) -> Result<()> {
+    reply(s, method, status, "application/json", body)
+}
+
+/// A no-cache reply of `content_type`, GET and HEAD only; HEAD gets the head alone.
+fn reply(
+    s: &mut TcpStream,
+    method: &str,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
         body.len()
     );
     s.write_all(head.as_bytes())?;
