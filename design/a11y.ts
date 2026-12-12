@@ -1,5 +1,5 @@
 // design/a11y.ts: the accessibility gate. axe-core, every rule it has on by default, over every part
-// `cake ui parts` writes and every docs story, in the light theme and the dark, in a real browser.
+// `cake ui parts` writes, every docs story and every screen, in the light theme and the dark, in a real browser.
 // Any violation fails it. Nothing is hosted: it writes one page (axe, the stylesheet and every
 // fragment inside it) and reads the result back from a headless Chrome on this machine.
 //
@@ -20,19 +20,34 @@ const AXE = process.env.AXE ?? join(here, "storybook/node_modules/axe-core/axe.m
 const ASSETS = join(here, "../assets");
 const TYPES: Record<string, string> = { svg: "image/svg+xml", png: "image/png" };
 
+// the stories written by hand: the docs, and the screens made of the parts
+const HAND_WRITTEN = ["docs", "screens"];
+
+// A screen takes a fragment the way the Storybook build does, `import html from "….html?raw"`
+// (Vite's suffix: the file's text). Bun has no such suffix, so here it means the same thing.
+Bun.plugin({
+  name: "raw",
+  setup(build) {
+    build.onResolve({ filter: /\.html\?raw$/ }, (a) => ({ path: join(dirname(a.importer), a.path.slice(0, -"?raw".length)) }));
+    build.onLoad({ filter: /\.html$/ }, (a) => ({ contents: `export default ${JSON.stringify(readFileSync(a.path, "utf8"))};`, loader: "js" }));
+  },
+});
+
 type Story = { id: string; html: string };
 export type Finding = { story: string; theme: string; rule: string; impact: string; help: string; target: string };
 export type Result = { checked: number; stories: number; passes: number; incomplete: Finding[]; violations: Finding[] };
 
-/** Every fragment and every docs story, as the html Storybook shows. */
+/** Every fragment, every docs story and every screen, as the html Storybook shows. */
 export async function stories(): Promise<Story[]> {
   const index: { name: string; state: string; file: string }[] = JSON.parse(readFileSync(join(PARTS, "parts.json"), "utf8"));
   const found = index.map((p) => ({ id: `${p.name}.${p.state}`, html: readFileSync(join(PARTS, p.file), "utf8") }));
   for (const g of JSON.parse(readFileSync(join(PARTS, "guide.json"), "utf8"))) found.push({ id: `${g.name}.guide`, html: guideHtml(g) });
-  for (const file of [...new Bun.Glob("*.stories.js").scanSync(join(here, "storybook/stories/docs"))].sort()) {
-    const { default: meta, ...shown } = await import(join(here, "storybook/stories/docs", file));
-    for (const [name, story] of Object.entries(shown) as [string, { render: () => string }][]) {
-      found.push({ id: `${meta.title}/${name}`, html: story.render() });
+  for (const dir of HAND_WRITTEN.map((d) => join(here, "storybook/stories", d)).filter((d) => existsSync(d))) {
+    for (const file of [...new Bun.Glob("*.stories.js").scanSync(dir)].sort()) {
+      const { default: meta, ...shown } = await import(join(dir, file));
+      for (const [name, story] of Object.entries(shown) as [string, { render: () => string }][]) {
+        found.push({ id: `${meta.title}/${name}`, html: story.render() });
+      }
     }
   }
   return found.map((s) => ({ ...s, html: inlineAssets(s.html) }));

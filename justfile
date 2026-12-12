@@ -23,7 +23,7 @@ summary cake="cake": (design-parts cake)
 summary-check cake="cake": (design-parts cake)
     bun test design/gen-summary.test.ts
 
-# the accessibility gate: axe over every part and docs story; needs a Chrome (CHROME=path names one)
+# the accessibility gate: axe over every part, docs story and screen; needs a Chrome (CHROME=path names one)
 a11y cake="cake": (design-parts cake)
     bun test design/a11y.test.ts
     npm ci --ignore-scripts --prefix design/storybook
