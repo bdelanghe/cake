@@ -222,6 +222,58 @@ covers the commits and requests the `#` lines are rendered from, not the lines t
 so an order whose lines do not fit is refused and no order of that run is queued. Nor is any when a slice cannot be served,
 or when a printed line is neither a `# ` line nor a slice or plan order (a stand order, below, is never queued this way).
 
+## Standing delegation (`cake delegation`)
+
+Most serve orders are routine work on Bobby's own wips. A standing delegation lets named fleet seats order that work without
+his signature on each order. He signs it once, with Touch ID, for at most 30 days (`crates/cake-sign/src/delegation.rs`).
+
+**What he signs.** One line, which the Touch ID prompt shows whole (300 characters at most), for example:
+
+    cake: serve orders from personal-break-glass, work-break-glass may push slice branches, open PRs, edit PRs, mark PRs ready, set labels, change stacks in empathic. Never merge, close, delete, push a wip or ask or assign anyone. From now, 2026-12-12 00:00:00, to 2027-01-11 00:00:00 UTC.
+
+- It is signed by the same root as a landing and a grant (`BOBBY_SPKI`, through `chitin-se`), so it needs no new key.
+- The recipient line is `cake-serve-delegation`, so a landing, a grant and a delegation never verify as one another.
+- Only Touch ID signs one. A delegation is standing authority, and like a grant, a passkey cannot sign it.
+
+**What it may name.** The acts are a fixed list: `push-slices`, `open-prs`, `edit-prs`, `mark-ready`, `labels` and `stacks`. The
+list has no delegable word for the following, so they are never delegated:
+- asking for review or removing a review request (each notifies a person);
+- assigning or unassigning (each notifies a person);
+- pushing a wip (`bobby`'s own order only);
+- a stand order;
+- merging, closing or deleting (no serve order does these).
+
+It covers only `cake serve` orders, and only for the targets file's repositories: the wips home declares.
+
+**When it counts.** All of these must hold:
+- it is signed by the root, unchanged;
+- it is issued no later than the clock, plus a minute;
+- it is issued no earlier than `DELEGATION_NOT_BEFORE`, which is compiled in;
+- it has not expired;
+- its id is not in the state dir's `delegation-revoked`.
+
+**What signed-serve does.** It handles an order from a sender `senders` does not list as follows:
+- If no delegation names the sender, the order is acked unread, as before.
+- If one does, signed-serve computes the order's scope exactly as for Bobby's order (the same dry run and dry bake).
+- The order's hash must equal the hash computed now.
+- Each request is sorted into an act by the matcher that writes the `#` lines (`effect_acts`). Pushing a branch that origin does not already hold is `push-slices`. A wip that would be pushed is `push-wip`.
+- Every act must be one the delegation names. Otherwise the reply says which act is outside the delegation, nothing is sent, and the sender queues the order for bobby as before.
+- Each decision is one line in `delegated.jsonl` in the state dir. The file is append-only and synced, and each line holds time, msg_id, sender, order, delegation id, decision, reason, acts and phase.
+- With `--apply-delegated`, a covered order is carried out on Bobby's path, which checks the hash again. The `attempt` line is written first; if it cannot be written, nothing is sent. A `result` line follows.
+- Without `--apply-delegated`, the decision is `would-carry-out`, nothing is sent, and the sender is told to queue the order for bobby.
+
+**Revoking.** Revoking narrows, so it needs no signature. There are three ways:
+- `cake delegation revoke <id> --state D --apply`;
+- the chitin text `cake revoke delegation <id>` to cake-serve, from any verified sender;
+- a cake release that raises `DELEGATION_NOT_BEFORE`, which ends every delegation issued before it, whatever is on disk.
+
+Deleting `delegation.json` also stops the delegation, until a copy is put back. Anyone who can write the state dir can make
+signed-serve refuse an order, never carry one out.
+
+**Signing one.** `cake delegation propose --state D --from SEAT... --repo OWNER... --act ACT...` prints the exact text and changes
+nothing. With `--apply`, it asks Touch ID once and writes `D/delegation.json`. `cake delegation status --state D` says whether
+the delegation counts.
+
 ## Pushing a stood pull request branch in Empathic (`cake stand <owner/repo> <branch> <old> <new>`)
 
 `cake stand --merge` stands a pull request's branch by one merge commit of the stand into it, so the branch's own (signed)
