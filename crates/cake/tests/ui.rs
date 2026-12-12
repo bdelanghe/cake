@@ -1985,3 +1985,138 @@ fn a_slice_on_the_counter_needs_only_him() {
     assert!(two.contains("Pull request 5</a>: Slice 5, ready for review, on the counter, checks failing.</li><li><a href=\"https://changeling.example/gh/o/r/pull/4\">Pull request 4</a>: Slice 4, still in draft, checks failing.</li></ul>"), "{two}");
     assert_eq!(request(&s, "GET", "/c/o/r?page=3").0, 404);
 }
+
+/// The body of a plain reply: what follows the blank line after the head.
+fn body_of(reply: &str) -> &str {
+    reply.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("")
+}
+
+/// Open `GET path`, read what arrives for up to `wait`, and return it (head included). The stream
+/// stays open on the server's side, so this stops on the timeout, not on the end of the reply.
+fn read_stream(s: &Server, path: &str, wait: std::time::Duration, until: &str) -> String {
+    let mut c = TcpStream::connect(&s.addr).unwrap();
+    c.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .unwrap();
+    let end = std::time::Instant::now() + wait;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while std::time::Instant::now() < end {
+        c.set_read_timeout(Some(end - std::time::Instant::now())).unwrap();
+        match c.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if !until.is_empty() && String::from_utf8_lossy(&out).contains(until) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[test]
+fn api_is_json_read_only_and_listed() {
+    let s = start();
+    // the listing names every endpoint, and each one it names answers
+    let (st, r) = request(&s, "GET", "/api/");
+    assert_eq!(st, 200, "{r}");
+    assert!(r.contains("Content-Type: application/json"), "{r}");
+    let list: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    let paths: Vec<&str> = list["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    for want in ["/api/", "/api/shop", "/api/t/<n>", "/api/attention", "/events"] {
+        assert!(paths.contains(&want), "{want} is not listed: {paths:?}");
+    }
+    assert_eq!(request(&s, "GET", "/api").0, 200);
+
+    // the shop and the attention list are objects with their one key
+    let (st, r) = request(&s, "GET", "/api/shop");
+    assert_eq!(st, 200, "{r}");
+    let shop: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    assert!(shop["bakers"].is_array(), "{r}");
+    assert_eq!(request(&s, "GET", "/api/shop?baker=nobody").0, 404);
+    let (st, r) = request(&s, "GET", "/api/attention");
+    assert_eq!(st, 200, "{r}");
+    let attn: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    assert!(attn["needs"].is_array(), "{r}");
+
+    // one cake's slices: what `cake show --json` prints for the target
+    let (st, r) = request(&s, "GET", "/api/t/0");
+    assert_eq!(st, 200, "{r}");
+    let show: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    assert!(show.is_object(), "{r}");
+    assert_eq!(request(&s, "GET", "/api/t/99").0, 404);
+    assert_eq!(request(&s, "GET", "/api/t/x").0, 404);
+    assert_eq!(request(&s, "GET", "/api/nothing").0, 404);
+
+    // an error is a sentence in JSON, never the raw error
+    let (_, r) = request(&s, "GET", "/api/t/99");
+    let e: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    assert!(e["error"].is_string(), "{r}");
+
+    // GET and HEAD only; HEAD has the head and no body
+    for p in ["/api/", "/api/shop", "/api/t/0", "/api/attention", "/events"] {
+        let (st, r) = request(&s, "POST", p);
+        assert_eq!(st, 405, "POST {p}: {r}");
+        assert!(r.contains("Allow: GET, HEAD"), "{r}");
+    }
+    let (st, r) = request(&s, "HEAD", "/api/shop");
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(body_of(&r), "", "{r}");
+    assert!(r.contains("Content-Length:"), "{r}");
+
+    // a host that is not allowed gets nothing, here as everywhere
+    let (st, _) = raw(&s, "GET /api/shop HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+    assert_eq!(st, 403);
+}
+
+#[test]
+fn events_send_the_shop_once_and_again_only_on_change() {
+    let s = start();
+    let wait = std::time::Duration::from_secs(10);
+    let r = read_stream(&s, "/events", wait, "\n\n");
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    assert!(r.contains("Content-Type: text/event-stream"), "{r}");
+    let ev = body_of(&r);
+    assert!(ev.starts_with("event: shop\nid: "), "{r}");
+    let id = ev.lines().nth(1).unwrap().trim_start_matches("id: ").to_string();
+    let data = ev.lines().nth(2).unwrap().strip_prefix("data: ").unwrap();
+    // the event's data is the /api/shop body
+    let (_, api) = request(&s, "GET", "/api/shop");
+    assert_eq!(data, body_of(&api));
+
+    // a subscriber that already holds this one is sent nothing until something changes
+    let r = read_stream(
+        &s,
+        &format!("/events?since={id}"),
+        std::time::Duration::from_secs(5),
+        "event:",
+    );
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    assert!(!body_of(&r).contains("event:"), "the same body was sent again: {r}");
+}
+
+#[test]
+fn every_screen_registers_read_only_webmcp_tools() {
+    let s = start();
+    for p in ["/", "/c/o/r", "/t/0"] {
+        let (st, b) = request(&s, "GET", p);
+        if st != 200 {
+            continue; // not every path exists in the fixture; the ones that do must carry the tools
+        }
+        assert!(b.contains("document.modelContext"), "{p}: {b}");
+        assert!(b.contains("navigator.modelContext"), "{p}: {b}");
+        for tool in ["cake_shop", "cake_show", "cake_attention"] {
+            assert!(b.contains(tool), "{p} lacks {tool}");
+        }
+        assert!(b.contains("readOnlyHint") && b.contains("untrustedContentHint"), "{p}");
+        // read tools only: every description says so
+        assert!(b.matches("Read-only.").count() >= 3, "{p}");
+    }
+}
