@@ -12,6 +12,13 @@
 //! else signs), delete a branch, or touch the user's checkout (it works in its own bare clone,
 //! `<state>/clone`).
 //!
+//! `--signer github` is the one other way: GitHub makes the commit itself (GraphQL
+//! `createCommitOnBranch`, on a scratch branch at the trunk's tip) and signs it as the account gh
+//! acts as, so no key is used at all. It signs only pull requests that account opened, and never a
+//! change under `.github/` or one GitHub cannot make exactly (a new executable, a mode change, a
+//! link): those stop, for `--signer git`. The commit's tree must be the one built here, or nothing
+//! is pushed.
+//!
 //! The decisions are plain functions over values (the queue, [`standing`], [`stacked_base`],
 //! [`Watch`], [`mergeable`], the output lines); the effects (git, GitHub, the state directory)
 //! are the methods of `Land`. Every sleep goes through one `Sleeper`.
@@ -54,7 +61,126 @@ pub const CONFLICT: &str = "conflict";
 pub const STOPPED: &str = "stopped";
 pub const NOT_REACHED: &str = "not-reached";
 
-const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--github gh]";
+const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]";
+
+// ---------------------------------------------------------------- who signs
+
+/// Who signs the one commit a landing makes (`--signer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signer {
+    /// `git commit-tree -S` under the user's own git configuration (the default)
+    Git,
+    /// GitHub, as the account gh acts as: GraphQL `createCommitOnBranch`
+    GitHub,
+}
+
+pub fn signer_of(word: &str) -> Result<Signer> {
+    match word {
+        "git" => Ok(Signer::Git),
+        "github" => Ok(Signer::GitHub),
+        _ => bail!("--signer is git or github, not `{word}`; nothing was done"),
+    }
+}
+
+/// One path of the change GitHub is asked to make: its blob in the built tree, or `None` to delete it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    pub path: String,
+    pub blob: Option<String>,
+}
+
+/// The change from the trunk's tree to the built tree, from `git diff-tree -r -z --no-renames`,
+/// as `createCommitOnBranch` can make it, or why it cannot. GitHub keeps a modified file's mode
+/// and gives a new file 100644 (measured 2026-12-12 on bdelanghe/cake), and it takes no links
+/// and no submodules. A path under `.github/` is refused too: workflows and repository settings
+/// keep the user's own key, so a change cannot rewrite the checks that gate it and land itself.
+pub fn github_changes(raw: &[u8]) -> std::result::Result<Vec<Change>, String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut fields = text.split('\0').filter(|f| !f.is_empty());
+    let mut out = vec![];
+    while let Some(meta) = fields.next() {
+        let path = fields
+            .next()
+            .ok_or_else(|| format!("git diff-tree gave `{meta}` with no path"))?
+            .to_string();
+        let m: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let [from, to, _, blob, status] = m[..] else {
+            return Err(format!("git diff-tree gave `{meta}`, not a change"));
+        };
+        if path == ".github" || path.starts_with(".github/") {
+            return Err(format!(
+                "it changes {path}, under .github/, which keeps your own key"
+            ));
+        }
+        let regular = |mode: &str| mode == "100644" || mode == "100755";
+        match status {
+            "A" if to == "100644" => out.push(Change {
+                path,
+                blob: Some(blob.to_string()),
+            }),
+            "A" => {
+                return Err(format!(
+                    "it adds {path} with mode {to}, and GitHub makes a new file 100644"
+                ));
+            }
+            "M" if from == to && regular(to) => out.push(Change {
+                path,
+                blob: Some(blob.to_string()),
+            }),
+            "D" if regular(from) => out.push(Change { path, blob: None }),
+            _ => {
+                return Err(format!(
+                    "it changes {path} from mode {from} to {to} ({status}), which GitHub cannot make"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Standard base64, padded: what GraphQL's `Base64String` takes.
+pub fn base64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            s.push(if i <= c.len() {
+                A[(n >> shift) as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+    }
+    s
+}
+
+/// The request that has GitHub make one commit on `branch`, whose head must be `head`:
+/// `message`'s first line is the headline, the rest the body.
+pub fn commit_on_branch(
+    repo: &str,
+    branch: &str,
+    head: &str,
+    message: &str,
+    adds: &[(String, String)],
+    dels: &[String],
+) -> Value {
+    let (headline, body) = message.split_once('\n').unwrap_or((message, ""));
+    json!({
+        "query": "mutation($repo: String!, $branch: String!, $head: GitObjectID!, $headline: String!, $body: String!, $add: [FileAddition!]!, $del: [FileDeletion!]!) { createCommitOnBranch(input: {branch: {repositoryNameWithOwner: $repo, branchName: $branch}, expectedHeadOid: $head, message: {headline: $headline, body: $body}, fileChanges: {additions: $add, deletions: $del}}) { commit { oid } } }",
+        "variables": {
+            "repo": repo,
+            "branch": branch,
+            "head": head,
+            "headline": headline.trim(),
+            "body": body.trim(),
+            "add": adds.iter().map(|(p, c)| json!({ "path": p, "contents": c })).collect::<Vec<_>>(),
+            "del": dels.iter().map(|p| json!({ "path": p })).collect::<Vec<_>>(),
+        },
+    })
+}
 
 // ---------------------------------------------------------------- the queue
 
@@ -208,6 +334,8 @@ pub struct View {
     pub same_repo: bool,
     /// the commit a merged pull request became on its base (`merge_commit_sha`)
     pub merge_commit: String,
+    /// who opened it (`user.login`)
+    pub author: String,
 }
 
 pub fn view_of(repo: &str, n: u64, v: &Value) -> Result<View> {
@@ -226,6 +354,7 @@ pub fn view_of(repo: &str, n: u64, v: &Value) -> Result<View> {
             .as_str()
             .is_some_and(|f| f.eq_ignore_ascii_case(repo)),
         merge_commit: text(&v["merge_commit_sha"]),
+        author: text(&v["user"]["login"]),
     };
     if view.state.is_empty() || view.branch.is_empty() || !trunk::is_commit_id(&view.head) {
         bail!("GitHub's answer for pull request {n} names no state, no branch or no head commit");
@@ -1295,6 +1424,10 @@ struct Land {
     merged_as: BTreeMap<u64, String>,
     /// the run's record (`cake runs` reads it)
     rec: std::rc::Rc<Recorder>,
+    /// who signs (`--signer`)
+    signer: Signer,
+    /// the account gh acts as, with `--signer github` (GitHub signs as it)
+    viewer: String,
 }
 
 impl Land {
@@ -1407,6 +1540,13 @@ impl Land {
             return Err(stopped(format!(
                 "its branch is not in {} (a fork?), and the signed commit is pushed only to a branch of the repository itself",
                 self.hub.repo
+            )));
+        }
+        if self.signer == Signer::GitHub && !view.author.eq_ignore_ascii_case(&self.viewer) {
+            return Err(stopped(format!(
+                "it was opened by {}, and --signer github has GitHub sign as {}: it signs only that account's own pull requests",
+                if view.author.is_empty() { "nobody GitHub names" } else { view.author.as_str() },
+                self.viewer
             )));
         }
         Ok(())
@@ -1551,6 +1691,13 @@ impl Land {
                 "it has no change left against {trunk} (was it landed another way?)"
             )));
         }
+        if self.signer == Signer::GitHub {
+            github_changes(&self.git_diff_tree(onto, &tree)?).map_err(|why| {
+                stopped(format!(
+                    "--signer github cannot make this commit: {why}; land it with --signer git"
+                ))
+            })?;
+        }
         let stat = stat_words(&self.git.ok(&["diff", "--shortstat", onto, &tree])?);
         Ok(Built {
             tree,
@@ -1599,11 +1746,20 @@ impl Land {
             .message_for(n, &view.title, head, onto, &built.base)
             .map_err(|e| acting(format!("{e:#}")))?;
         let file = self.state.join(format!("message-{n}.txt"));
-        std::fs::write(&file, text)
+        std::fs::write(&file, &text)
             .map_err(|e| acting(format!("cannot write {}: {e}", file.display())))?;
         self.rec.at(n, runs::SIGNING);
-        eprintln!("{n}: signing one commit (your own git signing key)");
-        let signed = self.git.sign(&built.tree, onto, &file).map_err(|e| {
+        let signed = match self.signer {
+            Signer::Git => {
+                eprintln!("{n}: signing one commit (your own git signing key)");
+                self.git.sign(&built.tree, onto, &file)
+            }
+            Signer::GitHub => {
+                eprintln!("{n}: GitHub makes and signs one commit (as {})", self.viewer);
+                self.github_commit(n, &built.tree, onto, &text)
+            }
+        }
+        .map_err(|e| {
             acting(format!(
                 "the commit was not signed ({e:#}); nothing was pushed"
             ))
@@ -1671,6 +1827,125 @@ impl Land {
         self.rec.phase(runs::PUSHED);
         eprintln!("{n}: sent {} to {}", short(&signed), view.branch);
         Ok(signed)
+    }
+
+    /// `git diff-tree -r -z --no-renames old new`, as git wrote it.
+    fn git_diff_tree(&self, old: &str, new: &str) -> std::result::Result<Vec<u8>, Stop> {
+        let o = self
+            .git
+            .raw(&["diff-tree", "-r", "-z", "--no-renames", old, new])
+            .map_err(Stop::from)?;
+        if !o.status.success() {
+            return Err(stopped(format!(
+                "git diff-tree {} {}: {}",
+                short(old),
+                short(new),
+                String::from_utf8_lossy(&o.stderr).trim()
+            )));
+        }
+        Ok(o.stdout)
+    }
+
+    /// Step 5 with `--signer github`: GitHub makes the commit of `tree` on `parent` and signs it
+    /// as the account gh acts as. It is made on a scratch branch at `parent` (a pull request's
+    /// branch cannot pass through the trunk's tip: GitHub closes a pull request with no commits),
+    /// fetched, and held to the built tree, its one parent and GitHub's word that it is verified,
+    /// all before the scratch branch is deleted again, whatever happened. The commit.
+    fn github_commit(&self, n: u64, tree: &str, parent: &str, message: &str) -> Result<String> {
+        let changes = github_changes(
+            &self
+                .git_diff_tree(parent, tree)
+                .map_err(|s| anyhow::anyhow!(s.detail))?,
+        )
+        .map_err(|why| anyhow::anyhow!("GitHub cannot make this commit: {why}"))?;
+        let mut adds = vec![];
+        let mut dels = vec![];
+        for c in changes {
+            match c.blob {
+                Some(blob) => {
+                    let o = self.git.raw(&["cat-file", "blob", &blob])?;
+                    if !o.status.success() {
+                        bail!("git cat-file blob {blob} (for {}) failed", c.path);
+                    }
+                    adds.push((c.path, base64(&o.stdout)));
+                }
+                None => dels.push(c.path),
+            }
+        }
+        let scratch = format!("cake-land/github-sign/{n}-{}", short(parent));
+        let refs = format!("/repos/{}/git/refs", self.hub.repo);
+        let gone = format!("{refs}/heads/{scratch}");
+        // a scratch branch a killed run left behind is not this run's to build on
+        let _ = self.hub.send("DELETE", gone.clone(), Value::Null);
+        let (st, v) = self.hub.send(
+            "POST",
+            refs,
+            json!({ "ref": format!("refs/heads/{scratch}"), "sha": parent }),
+        )?;
+        if st >= 300 {
+            bail!(
+                "the scratch branch {scratch} could not be made (HTTP {st}: {})",
+                said(&v)
+            );
+        }
+        let made = self.commit_on_scratch(&scratch, tree, parent, message, &adds, &dels);
+        match self.hub.send("DELETE", gone, Value::Null) {
+            Ok((st, _)) if st < 300 => {}
+            Ok((st, v)) => eprintln!(
+                "{n}: the scratch branch {scratch} was not deleted (HTTP {st}: {}); delete it by hand",
+                said(&v)
+            ),
+            Err(e) => eprintln!(
+                "{n}: the scratch branch {scratch} was not deleted ({e:#}); delete it by hand"
+            ),
+        }
+        made
+    }
+
+    fn commit_on_scratch(
+        &self,
+        scratch: &str,
+        tree: &str,
+        parent: &str,
+        message: &str,
+        adds: &[(String, String)],
+        dels: &[String],
+    ) -> Result<String> {
+        let (st, v) = self.hub.send(
+            "POST",
+            "/graphql".to_string(),
+            commit_on_branch(&self.hub.repo, scratch, parent, message, adds, dels),
+        )?;
+        let oid = v
+            .pointer("/data/createCommitOnBranch/commit/oid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if st >= 300 || v.get("errors").is_some_and(|e| !e.is_null()) || !trunk::is_commit_id(&oid) {
+            bail!("GitHub made no commit (HTTP {st}: {v})");
+        }
+        self.git.fetch_commit(&oid)?;
+        if self.git.tree_of(&oid)? != tree {
+            bail!(
+                "the commit GitHub made, {}, does not hold the tree that was built",
+                short(&oid)
+            );
+        }
+        if self.git.parents(&oid)? != [parent.to_string()] {
+            bail!(
+                "the commit GitHub made, {}, does not stand on {} alone",
+                short(&oid),
+                short(parent)
+            );
+        }
+        let (verified, reason) = self.verified(&oid);
+        if !verified {
+            bail!(
+                "GitHub does not show the commit it made, {}, as verified ({reason})",
+                short(&oid)
+            );
+        }
+        Ok(oid)
     }
 
     /// A pull request whose base is not the trunk is pointed at it.
@@ -2231,9 +2506,11 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         "--github",
         "--state",
         "--heads-from",
+        "--signer",
     ] {
         crate::valued(args, f)?;
     }
+    let signer = signer_of(&crate::arg(args, "--signer", "git"))?;
     // the flags of the slice landing mean nothing here, and must not be read as agreed to
     for f in [
         "--plan",
@@ -2297,6 +2574,16 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     };
     // the trunk is what GitHub says it is, never assumed
     let trunk_name = cake_gh::client::default_branch(&github, &queue.repo)?;
+    // GitHub signs as the account gh acts as: whose pull requests --signer github may sign
+    let viewer = if signer == Signer::GitHub {
+        let me = hub.get("/user")?;
+        match me["login"].as_str() {
+            Some(l) if !l.is_empty() => l.to_string(),
+            _ => bail!("GitHub names no account for gh (GET /user); nothing was done"),
+        }
+    } else {
+        String::new()
+    };
     // before any signature: may the account gh acts as push here at all? (gh's account is also
     // the one git pushes as, through gh's credential helper)
     if apply {
@@ -2363,6 +2650,8 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         lines: !as_json,
         merged_as: BTreeMap::new(),
         rec: rec.clone(),
+        signer,
+        viewer,
     };
     let prs = land.go(&queue, apply, has("--one-at-a-time"))?;
     let report = Report {
@@ -2938,5 +3227,107 @@ mod tests {
         let mut headless = pr.clone();
         headless["head"]["sha"] = "main".into();
         assert!(view_of("o/r", 7, &headless).is_err());
+        assert_eq!(v.author, "");
+        let mut opened = pr.clone();
+        opened["user"] = json!({ "login": "someone" });
+        assert_eq!(view_of("o/r", 7, &opened).unwrap().author, "someone");
+    }
+
+    #[test]
+    fn the_signer_is_git_or_github_and_nothing_else() {
+        assert_eq!(signer_of("git").unwrap(), Signer::Git);
+        assert_eq!(signer_of("github").unwrap(), Signer::GitHub);
+        assert!(signer_of("GitHub").is_err());
+        assert!(signer_of("").is_err());
+    }
+
+    #[test]
+    fn base64_is_standard_and_padded() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64(&[0xff, 0xfe, 0x00, 0x10]), "//4AEA==");
+    }
+
+    /// `git diff-tree -r -z --no-renames` lines, as git writes them.
+    fn diff_tree(lines: &[(&str, &str, &str, &str)]) -> Vec<u8> {
+        let mut out = vec![];
+        for (from, to, status, path) in lines {
+            let (a, b) = (A, B);
+            out.extend_from_slice(format!(":{from} {to} {a} {b} {status}\0{path}\0").as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn github_makes_what_it_can_make_exactly_and_nothing_under_dot_github() {
+        let ok = github_changes(&diff_tree(&[
+            ("000000", "100644", "A", "new.txt"),
+            ("100644", "100644", "M", "a b.txt"),
+            ("100755", "100755", "M", "run.sh"),
+            ("100644", "000000", "D", "old.txt"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            ok,
+            [
+                Change { path: "new.txt".into(), blob: Some(B.into()) },
+                Change { path: "a b.txt".into(), blob: Some(B.into()) },
+                Change { path: "run.sh".into(), blob: Some(B.into()) },
+                Change { path: "old.txt".into(), blob: None },
+            ]
+        );
+        assert!(github_changes(b"").unwrap().is_empty());
+        for (line, why) in [
+            (("100644", "100644", "M", ".github/workflows/ci.yml"), "under .github/"),
+            (("000000", "100644", "A", ".github"), "under .github/"),
+            (("000000", "100755", "A", "new.sh"), "mode 100755"),
+            (("100644", "100755", "M", "run.sh"), "from mode 100644 to 100755"),
+            (("000000", "120000", "A", "link"), "mode 120000"),
+            (("160000", "160000", "M", "sub"), "from mode 160000"),
+            (("120000", "000000", "D", "link"), "from mode 120000"),
+            (("100644", "120000", "T", "a.txt"), "(T)"),
+        ] {
+            let e = github_changes(&diff_tree(&[line])).unwrap_err();
+            assert!(e.contains(why), "{line:?}: {e}");
+        }
+        // a path under .github/ refuses the whole change, wherever it is
+        assert!(github_changes(&diff_tree(&[
+            ("100644", "100644", "M", "a.txt"),
+            ("100644", "100644", "M", ".github/CODEOWNERS"),
+        ]))
+        .is_err());
+        // a not-.github path that only starts alike is a path like any other
+        assert!(github_changes(&diff_tree(&[("000000", "100644", "A", ".githubx")])).is_ok());
+    }
+
+    #[test]
+    fn the_commit_request_names_the_branch_its_head_and_the_change() {
+        let v = commit_on_branch(
+            "o/r",
+            "cake-land/github-sign/7-abc",
+            A,
+            "Fix it\n\n- one\n- two\n",
+            &[("a.txt".to_string(), "Zm9v".to_string())],
+            &["old.txt".to_string()],
+        );
+        assert!(v["query"].as_str().unwrap().contains("createCommitOnBranch"));
+        assert_eq!(
+            v["variables"],
+            json!({
+                "repo": "o/r",
+                "branch": "cake-land/github-sign/7-abc",
+                "head": A,
+                "headline": "Fix it",
+                "body": "- one\n- two",
+                "add": [{ "path": "a.txt", "contents": "Zm9v" }],
+                "del": [{ "path": "old.txt" }],
+            })
+        );
+        let one = commit_on_branch("o/r", "b", A, "Only a title\n", &[], &[]);
+        assert_eq!(one["variables"]["headline"], "Only a title");
+        assert_eq!(one["variables"]["body"], "");
     }
 }
