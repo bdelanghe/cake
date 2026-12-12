@@ -177,7 +177,7 @@ take = [
   "crates/cake-core/src/qual.rs:+472",
   "crates/cake-core/src/qual.rs:+504-515",
   "crates/cake-core/src/qual.rs:+653-686",
-  "crates/cake/src/ui.rs:+2743-2753",
+  "crates/cake/src/ui.rs:+2744-2754",
   "crates/cake/tests/ui.rs:+1148-1159",
   "docs/reference.md:+248",
   # "Selector kind: path." is three more words on a slice page
