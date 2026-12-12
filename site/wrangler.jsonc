@@ -1,0 +1,21 @@
+// Cloudflare Workers static assets for cake.place: no Worker code, only the files `site/build.sh`
+// writes into site/out. NOTHING HERE HAS BEEN DEPLOYED: no deploy runs from CI yet, and the
+// domain's DNS and the deploy token are made later (see the plan in the PR).
+//
+// `wrangler deploy` (run from site/) uploads ./out. The custom domain makes Cloudflare write the
+// DNS record and the certificate for cake.place itself; workers.dev stays on for a first look.
+{
+  "$schema": "https://workers.cloudflare.com/wrangler-config-schema.json",
+  "name": "cake-place",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./out",
+    // /t/0 is served from t/0/index.html
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none"
+  },
+  "routes": [
+    { "pattern": "cake.place", "custom_domain": true }
+  ]
+}

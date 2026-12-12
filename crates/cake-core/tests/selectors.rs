@@ -9,7 +9,7 @@ use std::process::Command;
 use cake_core::cut::Cut;
 use cake_core::diff::lines;
 use cake_core::lock::{Lock, ice, stale};
-use cake_core::resolve::resolve;
+use cake_core::resolve::{claims, resolve};
 use cake_core::selector::{self, Lang, Selector, Side};
 use cake_core::tree::units;
 use sha2::{Digest, Sha256};
@@ -472,6 +472,41 @@ fn a_selector_beats_a_path_and_a_glob_and_contests_a_line_or_hunk_claim() {
     let why = problems(p, &never);
     assert!(
         why.iter().any(|w| w.starts_with("s1: carries src/lib.rs#")),
+        "{why:?}"
+    );
+}
+
+#[test]
+fn a_text_selector_takes_every_line_of_its_hunk_or_none() {
+    let d = lib_repo();
+    let p = d.path();
+    let us = units(p, "main", "wip").unwrap();
+    let hunk = us.iter().find(|u| u.body.contains("n.min(cap)")).unwrap();
+    assert!(claims("src/lib.rs~n.min", hunk));
+    assert!(!claims("src/lib.rs~nowhere", hunk));
+    assert!(!claims("src/other.rs~n.min", hunk));
+    let other = us.iter().find(|u| u.body.contains("    30")).unwrap();
+    assert!(!claims("src/lib.rs~n.min", other));
+
+    // the whole hunk (-6 +6 +7) goes with the text, over the glob; the other hunks do not
+    let lock = iced(p, &plan(&[(&[], &["src/lib.rs~n.min"]), (&[], &["src/**"])], &[]));
+    let s1 = blob(p, &lock.steps[0].tree, "src/lib.rs");
+    assert!(
+        s1.contains("let cap = 5;") && s1.contains("n.min(cap)") && !s1.contains("n * 2"),
+        "{s1}"
+    );
+    assert!(!s1.contains("    10") && !s1.contains("    30"), "{s1}");
+
+    // the same text in two slices: every line of the hunk is contested
+    let why = problems(
+        p,
+        &plan(
+            &[(&[], &["src/lib.rs~n.min"]), (&[], &["src/lib.rs~n.min", "src/**"])],
+            &[],
+        ),
+    );
+    assert!(
+        why.iter().any(|w| w.starts_with("contested: ") && w.ends_with("claimed by s1, s2")),
         "{why:?}"
     );
 }

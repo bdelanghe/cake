@@ -51,6 +51,19 @@ use crate::watch::{Targets, Wip};
 pub(crate) mod art;
 use art::{Look, PrState, SliceState};
 
+/// Where a page's diff and review links go, and whether `/how` hands off to Changeling. Only
+/// [`Links::Changeling`] (the default) names a tailnet address; the other two are for a crawl that
+/// is published (site/build.sh, site/build-live.sh).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Links {
+    /// the targets file's Changeling: the default
+    Changeling,
+    /// `--demo`: no diff or review link at all (made-up repos that GitHub does not have)
+    None,
+    /// `--public`: links to the compare and pull request views on github.com, for public repos
+    GitHub,
+}
+
 pub struct Ui {
     pub cake: String,
     pub targets: Targets,
@@ -59,6 +72,8 @@ pub struct Ui {
     /// The targets file's own directory: where `shop-<owner>.json` is looked for. `None` when the
     /// targets file has no parent to speak of (it was given as a bare filename).
     pub shop_dir: Option<PathBuf>,
+    /// Where the diff and review links go (see [`Links`]).
+    pub links: Links,
     /// Slice pages by (target, slice) and a digest of everything they are made from.
     cache: Mutex<HashMap<(usize, String), (String, String)>>,
     active: AtomicUsize,
@@ -750,7 +765,44 @@ pub(crate) fn pr_card(href: &str, state: PrState, pr: Option<(u64, &str)>, title
     )
 }
 
+/// The compare view of `branch` (against `base` when known) on github.com, for [`Links::GitHub`].
+fn github_diff(repo: &str, base: Option<&str>, branch: &str) -> String {
+    let spec = match base {
+        Some(b) => format!("{}...{}", ref_path(b), ref_path(branch)),
+        None => ref_path(branch),
+    };
+    format!(
+        "<a href=\"https://github.com/{}/compare/{spec}\"><span class=\"vh\">{} {} </span>diff on GitHub</a>",
+        ref_path(repo),
+        esc(repo),
+        esc(branch)
+    )
+}
+
 impl Ui {
+    /// The diff link for `branch` of `repo`, wherever [`Ui::links`] says they go.
+    fn diff_link(&self, repo: &str, base: Option<&str>, branch: &str) -> Option<String> {
+        match self.links {
+            Links::Changeling => {
+                changeling_diff(self.targets.changeling.as_deref(), repo, base, branch)
+            }
+            Links::None => None,
+            Links::GitHub => Some(github_diff(repo, base, branch)),
+        }
+    }
+
+    /// The review link for pull request `n` of `repo`, wherever [`Ui::links`] says they go.
+    fn review_link(&self, repo: &str, n: u64) -> Option<String> {
+        match self.links {
+            Links::Changeling => changeling_pr(self.targets.changeling.as_deref(), repo, n),
+            Links::None => None,
+            Links::GitHub => Some(format!(
+                "<a class=\"review\" href=\"https://github.com/{}/pull/{n}\">Review on GitHub<span class=\"vh\"> PR {n}</span></a>",
+                ref_path(repo)
+            )),
+        }
+    }
+
     fn wip(&self, i: usize) -> Result<&Wip> {
         self.targets
             .wips
@@ -1930,11 +1982,12 @@ impl Ui {
     fn how(&self, page_no: usize) -> Option<String> {
         let mut b = mascots::how_html(page_no)?;
         if page_no == mascots::how_step_screens() {
-            let changeling = match self.targets.changeling.as_deref() {
-                Some(at) => format!("<a href=\"{}\">Changeling</a>", esc(at.trim_end_matches('/'))),
-                None => "Changeling".to_string(),
+            let into = match (self.links, self.targets.changeling.as_deref()) {
+                (Links::Changeling, Some(at)) => format!("into <a href=\"{}\">Changeling</a>", esc(at.trim_end_matches('/'))),
+                (Links::Changeling, None) => "into Changeling".to_string(),
+                _ => "to its pull request on GitHub".to_string(),
             };
-            b += &format!("<p class=\"how-then\">Then review and land: follow a served slice into {changeling}. cake does not grow its own review screen.</p>");
+            b += &format!("<p class=\"how-then\">Then review and land: follow a served slice {into}. cake does not grow its own review screen.</p>");
         }
         b += &rotary("/how", page_no, page_no < mascots::how_screens(), "of how cake works");
         Some(self.paged(page_no, "cake shop: how cake works", "How cake works", Door::How, &b, Dress::default()))
@@ -2019,7 +2072,7 @@ impl Ui {
         b += &self.cut_and_eaten(owner, name, !pulls.is_empty());
         b += "</div></div>";
         if let Some(branch) = branch.as_deref()
-            && let Some(link) = changeling_diff(self.targets.changeling.as_deref(), &c.repo, base, branch)
+            && let Some(link) = self.diff_link(&c.repo, base, branch)
         {
             b += &format!("<p class=\"acts\">{link}</p>");
         }
@@ -2173,7 +2226,7 @@ impl Ui {
         };
         b += &format!(
             "<p class=\"acts\">{} <a href=\"/t/{i}/fridge\">Held back (fridge)<span class=\"vh\"> on {}</span>: hunks in no PR</a> <a href=\"/t/{i}/pins\">Pinned PR bodies<span class=\"vh\"> on {}</span></a></p><p class=\"muted small facts\">{iced}{PROVENANCE}</p>",
-            changeling_diff(self.targets.changeling.as_deref(), &w.repo, cut.meta.trunk.as_deref(), &w.branch).unwrap_or_default(),
+            self.diff_link(&w.repo, cut.meta.trunk.as_deref(), &w.branch).unwrap_or_default(),
             esc(name),
             esc(name)
         );
@@ -2193,7 +2246,7 @@ impl Ui {
     /// the words are in the page in that order, and the picture is skipped.
     fn card(&self, i: usize, w: &Wip, sl: &cake_core::cut::Slice, pr: Option<&Pr>, pinned: bool) -> String {
         let review = pr
-            .and_then(|p| changeling_pr(self.targets.changeling.as_deref(), &w.repo, p.number))
+            .and_then(|p| self.review_link(&w.repo, p.number))
             .unwrap_or_default();
         pr_card(
             &format!("/t/{i}/s/{}", esc(&sl.id)),
@@ -2287,7 +2340,10 @@ impl Ui {
         }
         b += "<p class=\"acts\">";
         if let Some(p) = &pr {
-            b += &changeling_pr(self.targets.changeling.as_deref(), &w.repo, p.number).unwrap_or_default();
+            // the GitHub link just after is the review link when the pages are not for the tailnet
+            if self.links == Links::Changeling {
+                b += &changeling_pr(self.targets.changeling.as_deref(), &w.repo, p.number).unwrap_or_default();
+            }
             b += &format!(" <a href=\"{}\">pull request {} on GitHub</a>", esc(&p.url), p.number);
         }
         b += &format!(" <a href=\"/t/{i}\">Back to the {} cake</a></p><p class=\"muted small\">{PROVENANCE}</p>", esc(name));
@@ -2669,6 +2725,7 @@ impl Ui {
             targets,
             allow_hosts: allow_hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect(),
             shop_dir,
+            links: Links::Changeling,
             cache: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
         }

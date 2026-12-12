@@ -554,6 +554,23 @@ pub fn shop_all(get: Get, post: Post, owner: &str, branch: &str, user: &str) -> 
     shop_of(post, owner, branch, user, &listed)
 }
 
+/// The shop of ONE repo (`owner/name`): its row, or no row when it lacks `branch`. It never lists
+/// the owner's repos and never asks who the caller is (`/user`), so a token that sees only this
+/// repo (a workflow's own `GITHUB_TOKEN`) is enough, and no other repo of the owner is read. `user`
+/// is whose open PRs are counted. The repo object is read through `get`, the rest through `post`
+/// ([`shop_of`], one GraphQL read).
+pub fn shop_one(
+    get: Get,
+    post: Post,
+    repo: &str,
+    branch: &str,
+    user: &str,
+) -> Result<Vec<ShopRow>> {
+    let owner = repo.split('/').next().unwrap_or_default();
+    let r = get(&format!("/repos/{repo}"))?;
+    Ok(shop_of(post, owner, branch, user, std::slice::from_ref(&r))?.0)
+}
+
 /// [`shop_all`] over a repo listing already read ([`repos`]), so a caller that needs the listing
 /// for something else as well reads it once. One GraphQL read ([`heads_query`]) for every
 /// [`BATCH`] repos, never one call per repo: the branch's tip and compare, the plan, the other

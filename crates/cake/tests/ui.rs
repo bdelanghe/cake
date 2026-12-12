@@ -33,6 +33,11 @@ impl Drop for Server {
 /// targets file's own directory, so a test can write a `shop-<owner>.json` there before the
 /// server starts; `start()` is this with nothing extra.
 fn start_with(before: impl FnOnce(&Path)) -> Server {
+    start_with_args(before, &[])
+}
+
+/// `start_with`, and `extra` flags (e.g. `--demo`) on the `cake serve ui` command line.
+fn start_with_args(before: impl FnOnce(&Path), extra: &[&str]) -> Server {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().to_path_buf();
     let work = root.join("work");
@@ -72,6 +77,7 @@ fn start_with(before: impl FnOnce(&Path)) -> Server {
         .args(["serve", "ui", "--targets"])
         .arg(&t)
         .args(["--listen", "127.0.0.1:0", "--allow-host", "cake.tailnet.example"])
+        .args(extra)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1262,6 +1268,48 @@ fn a_non_loopback_listen_address_is_refused() {
             String::from_utf8_lossy(&o.stderr)
         );
     }
+}
+
+#[test]
+fn demo_mode_has_no_link_to_a_tailnet_address_and_no_dead_link() {
+    let s = start_with_args(|_| {}, &["--demo"]);
+    let seen = crawl(&s);
+    assert_eq!(dead(&seen), Vec::<String>::new());
+    // every page of the crawl, not only the ones a test names
+    for (path, _, _) in &seen {
+        if path.starts_with("/assets/") || path == "/favicon.ico" {
+            continue;
+        }
+        let page = get(&s, path);
+        assert!(!page.contains("ts.net"), "{path}: a tailnet address");
+        assert!(!page.contains("Changeling"), "{path}: a link to Changeling");
+    }
+    // and the handoff still says where review happens
+    let how = get(&s, "/how?page=2");
+    assert!(
+        how.contains("Then review and land: follow a served slice to its pull request on GitHub."),
+        "{how}"
+    );
+}
+
+#[test]
+fn public_mode_links_the_diff_to_github_and_names_no_tailnet_address() {
+    let s = start_with_args(|_| {}, &["--public"]);
+    let seen = crawl(&s);
+    assert_eq!(dead(&seen), Vec::<String>::new());
+    for (path, _, _) in &seen {
+        if path.starts_with("/assets/") || path == "/favicon.ico" {
+            continue;
+        }
+        let page = get(&s, path);
+        assert!(!page.contains("ts.net"), "{path}: a tailnet address");
+        assert!(!page.contains("Changeling"), "{path}: a link to Changeling");
+    }
+    let t = get(&s, "/t/0");
+    assert!(
+        t.contains("<a href=\"https://github.com/o/r/compare/main...wip/x\"><span class=\"vh\">o/r wip/x </span>diff on GitHub</a>"),
+        "{t}"
+    );
 }
 
 #[test]
