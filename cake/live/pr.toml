@@ -16,9 +16,11 @@ trunk = "main"
 branch = "stack/{n}-{slug}"
 repo = "bdelanghe/cake"
 
-# The baker's door on what needs you (Bobby 2026-12-12, on /?baker=empathic: "should just show
-# baked by empathic"; "for cake is should say baked by bdelanghe"). The cake of the day leads to
-# /attention?baker=<owner>, which lists that baker's cakes alone, and every card names its baker.
+# The baker's door on what needs you (Bobby 2026-12-12: with another baker chosen, the cake of the
+# day still opened onto this cake's card; it should show only that baker's, and "for cake is should
+# say baked by bdelanghe"). The cake of the day leads to /attention?baker=<owner>, which lists that
+# baker's cakes alone, and every card names its baker. The shop window's reading budget rises by
+# the two words of "baked by" (design/page-budget.json).
 [[slice]]
 id = "baker-door"
 # its own pull request on main: no file of it is in the other slice
@@ -29,6 +31,7 @@ take = [
   "crates/cake/src/ui.css",
   "crates/cake/src/ui.rs",
   "crates/cake/tests/ui.rs",
+  "design/page-budget.json",
 ]
 
 # The two-tier palette (7ed91da, ported onto main's token set): color.palette holds the only
