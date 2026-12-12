@@ -1119,6 +1119,18 @@ fn a_slice_page_flags_each_kind_of_open_claim_as_its_pull_requests_tag_and_never
     assert!(!get(&s, "/t/0/s/two").contains("Tags:"));
 }
 
+#[test]
+fn a_slice_page_names_the_kinds_of_selector_it_is_cut_by_and_flags_only_a_semantic_one() {
+    let s = start();
+    let b = get(&s, "/t/0/s/one");
+    assert!(b.contains("<p class=\"small\">Selector kind: path.</p>"), "{b}");
+    assert!(!b.contains("sel:semantic"), "a path is named, never flagged: {b}");
+    std::fs::write(s.dir.join("plan.toml"), PLAN.replace("take=['a.txt']", "take=['a.txt:+2', 'a*']")).unwrap();
+    let b = get(&s, "/t/0/s/one");
+    assert!(b.contains("<p class=\"small\">Selector kind: lines, glob.</p>"), "{b}");
+    assert!(!b.contains("sel:semantic"), "{b}");
+}
+
 /// A served PR for slice `one`, as the snapshot's list holds it.
 fn serve_one(s: &Server, extra: serde_json::Value) {
     let golden = std::fs::read_to_string(
