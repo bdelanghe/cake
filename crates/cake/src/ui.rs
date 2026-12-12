@@ -14,7 +14,8 @@
 //! Pages: `/` (`?baker=<owner>`, `&page=<n>`) the shop window: the cake of the day (the first
 //! thing that needs him, drawn at its grandest, almost no words) and the baker's cakes, each
 //! drawn (`ui/art.rs`: a cake is built from a hash of its name) and each one link to its own
-//! screen; `/attention` what needs him, one thing a screen, every word to see; `/how` how cake
+//! screen; `/attention` (`?baker=<owner>` for one baker's) what needs him, one thing a screen,
+//! every word to see, each card naming who baked it; `/how` how cake
 //! works; `/bakers` every baker; `/c/<owner>/<name>` a cake that is not a configured target,
 //! from the shop snapshot; `/t/N` a configured cake: iced or not, its slices (each a pull
 //! request card) and its drift from GitHub; `/t/N/s/ID` one slice, as a pull request (its title and
@@ -626,6 +627,12 @@ fn day_kind(n: &Need) -> &'static str {
     if n.rule == 2 || n.rule == 3 { "<span class=\"day-kind\">the wip of </span>" } else { "" }
 }
 
+/// Who baked a cake: the owner of its repository (`bdelanghe` for `bdelanghe/cake`). Every card
+/// of something that needs him names it, since the cards of every baker meet on `/attention`.
+fn baker_of(repo: &str) -> &str {
+    repo.split('/').next().unwrap_or(repo)
+}
+
 /// The cake of the day: the first thing that needs him, its own cake with a crown on and
 /// sparkles around it, under why it needs him, shouted, as big as the screen allows, with almost no
 /// other words to see: the cake's name and a few words. The whole of it is one link to the screen
@@ -633,16 +640,20 @@ fn day_kind(n: &Need) -> &'static str {
 /// name, the few words and where it leads. The full sentence, with the drawing told in words, is
 /// a paragraph after the link that describes it (`aria-describedby`), so a list of links stays
 /// short and nothing is lost. With nothing that needs him, a cake and three words, and no link.
+/// Under the name it says who baked it, and it leads to what needs him from that baker only, so
+/// the window of one baker never opens onto another baker's cake.
 pub(crate) fn day_html(need: Option<&Need>) -> String {
     let mut s = String::from(
         "<section class=\"day\" aria-labelledby=\"day\"><h2 id=\"day\" class=\"vh\">Cake of the day</h2>",
     );
     s += &match need {
         Some(n) => format!(
-            "<a class=\"feature\" href=\"/attention\" aria-describedby=\"day-more\">{}<span class=\"words\"><span class=\"day-loud\">{}</span>{kind}<span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. Open what needs you.</span></span></a><p id=\"day-more\" class=\"vh\">{} {} {}</p>",
+            "<a class=\"feature\" href=\"/attention?baker={}\" aria-describedby=\"day-more\">{}<span class=\"words\"><span class=\"day-loud\">{}</span>{kind}<span class=\"day-name\">{}</span><span class=\"day-by\">baked by {}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. Open what needs you.</span></span></a><p id=\"day-more\" class=\"vh\">{} {} {}</p>",
+            ref_path(baker_of(&n.repo)),
             art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
             esc(&n.loud),
             esc(&n.name),
+            esc(baker_of(&n.repo)),
             esc(&n.short),
             esc(&n.what),
             DAY_LOOK,
@@ -1056,7 +1067,7 @@ impl Ui {
             }
             ["attention"] => {
                 let old = self.ask_fresh();
-                self.attention(page_no, &old)
+                self.attention(query, page_no, &old)
             }
             ["mine"] if page_no == 1 => {
                 let old = self.ask_fresh();
@@ -2002,34 +2013,50 @@ impl Ui {
         ))
     }
 
-    /// `/attention` and `/attention?page=<n>`: one thing that needs him per screen, with every
-    /// word of it to see (the first screen's cake of the day shows only a name and a few words,
-    /// and links here), its one action, and a rotary to the rest. `None` (a 404) past the end.
+    /// `/attention`, `/attention?baker=<owner>` and `&page=<n>`: one thing that needs him per
+    /// screen, with every word of it to see (the first screen's cake of the day shows only a name
+    /// and a few words, and links here), who baked it, its one action, and a rotary to the rest.
+    /// With a baker, only that baker's cakes, behind its door on the sign, as its window shows
+    /// them. `None` (a 404) for an unknown baker or past the end.
     ///
     /// `old`: the bakers whose snapshot is older than a minute (from `ask_fresh`). The card on
     /// screen says how old its own baker's reading is, and that a fresh one was asked for when it
     /// was; it never promises when one comes, since only the host loop reads GitHub.
-    fn attention(&self, page_no: usize, old: &[(String, std::time::Duration, bool)]) -> Option<String> {
-        let needs = self.needs();
+    fn attention(&self, query: &str, page_no: usize, old: &[(String, std::time::Duration, bool)]) -> Option<String> {
+        let owner = match query_value(query, "baker") {
+            // GitHub logins are not case-sensitive, and a cake of the day names its baker as its repository does
+            Some(v) => Some(self.shop_owners().into_iter().find(|b| b.eq_ignore_ascii_case(v) || ref_path(b.as_str()) == v)?),
+            None => None,
+        };
+        let mut needs = self.needs();
+        if let Some(o) = &owner {
+            // another baker's cake never shows behind this baker's door
+            needs.retain(|n| baker_of(&n.repo).eq_ignore_ascii_case(o));
+        }
         if page_no > 1 && page_no > needs.len() {
             return None;
         }
+        let base = match &owner {
+            Some(o) => format!("/attention?baker={}", ref_path(o)),
+            None => "/attention".to_string(),
+        };
         let b = match needs.get(page_no - 1) {
             None => day_html(None),
             Some(n) => format!(
-                "<section class=\"day\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{kind}{}</h2><span class=\"vh\">{}</span><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
+                "<section class=\"day\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{kind}{}</h2><p class=\"day-by\">baked by {}</p><span class=\"vh\">{}</span><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
                 art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
                 esc(&n.name),
+                esc(baker_of(&n.repo)),
                 esc(&art::cake_told(&n.slices, &Look::epic(&n.repo))),
                 esc(&n.what),
                 n.href,
                 esc(&n.name),
-                rotary("/attention", page_no, page_no < needs.len(), "that needs you"),
+                rotary(&base, page_no, page_no < needs.len(), "that needs you"),
                 kind = day_kind(n)
             ),
         };
         // what GitHub showed may be behind it already: say so in words, and never reload the page
-        let baker = needs.get(page_no - 1).and_then(|n| n.repo.split('/').next());
+        let baker = needs.get(page_no - 1).map(|n| baker_of(&n.repo));
         let b = match old.iter().find(|(o, _, _)| Some(o.as_str()) == baker) {
             Some((_, age, asked)) => {
                 let mins = age.as_secs() / 60;
@@ -2042,7 +2069,11 @@ impl Ui {
             None => b,
         };
         let dress = Dress { quiet: false, party: !needs.is_empty() };
-        Some(self.paged(page_no, "cake shop: what needs you", "What needs you", Door::Nowhere, &b, dress))
+        let here = match &owner {
+            Some(o) => Door::Baker(o.as_str()),
+            None => Door::Nowhere,
+        };
+        Some(self.paged(page_no, "cake shop: what needs you", "What needs you", here, &b, dress))
     }
 
     /// `/mine`: all of his work on one screen, in words. The heading says how many things need

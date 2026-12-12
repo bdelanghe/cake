@@ -371,7 +371,8 @@ fn every_route_keeps_the_same_rules() {
         .filter(|p| !p.starts_with("/assets/"))
         .collect();
     // the pages no link leads to: what is not there, what cannot be shown, a screen past the end
-    for p in ["/nope", "/t/9", "/?page=0", "/?baker=nobody", "/attention?page=99", "/t/0?page=99", "/bakers"] {
+    // (`/attention` with no baker: the cards of every baker, reached from `/mine` as `?page=1`)
+    for p in ["/nope", "/t/9", "/?page=0", "/?baker=nobody", "/attention?page=99", "/attention?baker=nobody", "/t/0?page=99", "/bakers", "/attention"] {
         pages.push(p.to_string());
     }
     let mut broken: Vec<String> = vec![];
@@ -392,9 +393,10 @@ fn every_route_keeps_the_same_rules() {
         "/?baker=o",
         "/?baker=p",
         "/?baker=o&page=2",
-        "/attention",
-        "/attention?page=2",
-        "/attention?page=3",
+        // a baker's cake of the day leads to what needs him from that baker
+        "/attention?baker=o",
+        "/attention?baker=o&page=2",
+        "/attention?baker=o&page=3",
         "/how",
         "/c/o/alpha",
         "/t/0",
@@ -419,7 +421,7 @@ fn every_route_keeps_the_same_rules() {
 #[test]
 fn a_screen_past_the_end_of_a_rotary_is_not_found() {
     let s = start_full();
-    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/t/0?page=10", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q", "/how?page=7", "/how?page=0"] {
+    for p in ["/?baker=o&page=3", "/?page=0", "/?page=x", "/?baker=nobody", "/attention?page=5", "/attention?baker=nobody", "/attention?baker=o&page=5","/t/0?page=10", "/t/0/pins?page=4", "/t/0/fridge?page=2", "/bakers?page=2", "/c/o/nothing", "/c/p/q", "/how?page=7", "/how?page=0"] {
         assert_eq!(request(&s, "GET", p).0, 404, "{p}");
     }
 }
@@ -455,7 +457,7 @@ fn the_window_shows_the_cake_of_the_day_first_and_three_drawn_cakes_a_screen() {
     let day = b.find("Cake of the day").expect("the cake of the day");
     let shelf = b.find("<ul class=\"shelf\"").expect("the shelf");
     assert!(day < shelf, "{b}");
-    assert!(b.contains("<a class=\"feature\" href=\"/attention\" aria-describedby=\"day-more\">"), "{b}");
+    assert!(b.contains("<a class=\"feature\" href=\"/attention?baker=o\" aria-describedby=\"day-more\">"), "{b}");
     // the link's own name is one short line that ends with where it leads; the whole sentence and
     // the drawing in words are the paragraph that describes it, outside the link
     assert!(
@@ -554,9 +556,59 @@ fn what_needs_him_is_one_thing_a_screen_with_every_word_and_one_action() {
     // nothing needs him: a cake and three words, no link to nowhere
     let s = start();
     let b = get(&s, "/");
-    assert!(b.contains("Nothing needs you.") && !b.contains("href=\"/attention\""), "{b}");
+    assert!(b.contains("Nothing needs you.") && !b.contains("href=\"/attention"), "{b}");
     assert!(b.contains("<span class=\"day-loud\">All caught up!</span>"), "{b}");
     assert!(get(&s, "/attention").contains("Nothing needs you."));
+}
+
+/// Bobby, 2026-12-12, on `/?baker=empathic`, whose cake of the day opened onto bdelanghe/cake:
+/// with a baker chosen it "should just show baked by empathic", and "for cake is should say baked
+/// by bdelanghe". So behind a baker's door what needs him is that baker's alone, and every card of
+/// what needs him names who baked it.
+#[test]
+fn with_a_baker_chosen_what_needs_him_is_that_bakers_alone_and_each_card_names_its_baker() {
+    let s = start_with(|root| {
+        // two bakers, each with one repository that has another wip branch: one thing each
+        for (owner, name, other) in [("o", "gamma", "wip/old"), ("p", "cake", "wip/design")] {
+            let row = serde_json::json!({
+                "repo": name,
+                "default_branch": "main",
+                "ahead_by": 2,
+                "behind_by": 0,
+                "status": "ahead",
+                "last_commit": "2026-11-20T00:00:00Z",
+                "prs_ready": 0,
+                "prs_draft": 0,
+                "private": false,
+                "plan_slices": 3,
+                "other_wips": [other],
+                "other_wips_more": false,
+            });
+            let snapshot = serde_json::json!({ "owner": owner, "branch": "wip/x", "observed": "2026-11-22", "repos": [row] });
+            std::fs::write(root.join(format!("shop-{owner}.json")), snapshot.to_string()).unwrap();
+        }
+    });
+    // p's window: its cake of the day says who baked it, and leads to what needs him from p
+    let window = get(&s, "/?baker=p");
+    assert!(window.contains("<span class=\"day-name\">cake</span><span class=\"day-by\">baked by p</span>"), "{window}");
+    assert!(window.contains("<a class=\"feature\" href=\"/attention?baker=p\" aria-describedby=\"day-more\">"), "{window}");
+    // behind p's door: p's cake alone, named as p's, and no arrow on to another baker's
+    let p = get(&s, "/attention?baker=p");
+    assert!(p.contains("<h2 class=\"day-name\">cake</h2><p class=\"day-by\">baked by p</p>"), "{p}");
+    assert!(p.contains("p/cake has other wip branches where one belongs."), "{p}");
+    assert!(!p.contains("o/gamma") && !p.contains("baked by o"), "o's cake behind p's door: {p}");
+    assert!(!p.contains("class=\"arrow next\""), "{p}");
+    // and the sign shows p alone, as p's window does
+    assert!(p.contains("<a href=\"/?baker=p\" aria-current=\"true\">"), "{p}");
+    assert!(!p.contains("<a href=\"/?baker=o\""), "{p}");
+    let o = get(&s, "/attention?baker=o");
+    assert!(o.contains("<h2 class=\"day-name\">gamma</h2><p class=\"day-by\">baked by o</p>"), "{o}");
+    assert!(!o.contains("p/cake") && !o.contains("baked by p"), "p's cake behind o's door: {o}");
+    // with no baker chosen every baker's cards meet, each still naming its baker
+    let all: String = (1..=2).map(|n| get(&s, &format!("/attention?page={n}"))).collect();
+    assert!(all.contains("baked by o</p>") && all.contains("baked by p</p>"), "{all}");
+    assert_eq!(request(&s, "GET", "/attention?baker=p&page=2").0, 404);
+    assert_eq!(request(&s, "GET", "/attention?baker=nobody").0, 404);
 }
 
 /// The snapshot below was read at 2026-11-22T03:10:00Z; a record at `NEW` is after it, one at `OLD`
