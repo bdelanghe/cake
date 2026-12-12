@@ -31,15 +31,27 @@
 //! shop-<owner>.json` writes (a cron or `cake watch`-style job runs it; this page never does). An
 //! owner with no such file, or one `cake shop` could not fully write, says so in words and still
 //! shows that owner's configured targets.
+//!
+//! The same data is there for agents and scripts, read-only (GET and HEAD, like everything here):
+//! `GET /api/` lists the endpoints; `/api/t/<n>` is exactly what `cake show --json` prints for
+//! target n; `/api/shop` (`?baker=<owner>` for one) is built from the same shelf the shop window
+//! shows, and `/api/attention` from the same `needs()` the attention page lists. `GET /events` is
+//! server-sent events: the `/api/shop` body on connect, and again only when it changes, from one
+//! watcher shared by all subscribers. Each screen also registers read-only WebMCP tools
+//! (`cake_shop`, `cake_show`, `cake_attention`) through `document.modelContext` (or
+//! `navigator.modelContext`); each description names the CLI command that prints the same thing.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use cake_core::{cut::Cut, pins::Pins};
@@ -77,7 +89,22 @@ pub struct Ui {
     /// Slice pages by (target, slice) and a digest of everything they are made from.
     cache: Mutex<HashMap<(usize, String), (String, String)>>,
     active: AtomicUsize,
+    /// `/events` subscribers. One watcher (`watch_shop`) feeds all of them.
+    events: Mutex<Events>,
+    /// Whether the one watcher has been started (it starts with the first subscriber).
+    watching: AtomicBool,
 }
+
+/// What the one `/events` watcher last saw, and who is listening.
+#[derive(Default)]
+struct Events {
+    /// The `/api/shop` body last seen and its digest, once the watcher has read one.
+    last: Option<(String, String)>,
+    subscribers: Vec<mpsc::Sender<(String, String)>>,
+}
+
+/// How often the watcher looks at the shop. It sends only when what it sees has changed.
+const WATCH_EVERY: Duration = Duration::from_secs(2);
 
 /// Where a cached page gets its wip commit and snapshot age put in (those age without the page changing).
 const PROVENANCE: &str = "<!--provenance-->";
@@ -129,20 +156,26 @@ pub(crate) fn esc(s: &str) -> String {
 /// error, a path, a stack of contexts) is never put on the page: it goes to this server's stderr, the
 /// service's log, for whoever keeps it.
 pub(crate) fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
+    let why = plain_why(what, e);
+    format!(
+        "<p class=\"bad\">{} cannot be shown right now: {why}.</p>",
+        esc(what)
+    )
+}
+
+/// The plain sentence `plain_error` and the JSON replies share: the cause a person can act on, never
+/// the command's own output (that goes to stderr, the service's log).
+fn plain_why(what: &str, e: &dyn std::fmt::Display) -> &'static str {
     let text = format!("{e:#}");
     eprintln!("{what}: {text}");
-    let why = if text.contains("bad object") || text.contains("unknown revision") {
+    if text.contains("bad object") || text.contains("unknown revision") {
         // a commit the clone has not fetched, or a base the plan misnames: both read the same from here
         "the plan names a commit or branch this target's clone does not have"
     } else if text.contains("No such file or directory") {
         "a file, directory or program this target needs is not where it is expected"
     } else {
         "cake could not read this target"
-    };
-    format!(
-        "<p class=\"bad\">{} cannot be shown right now: {why}.</p>",
-        esc(what)
-    )
+    }
 }
 
 /// A ref as a URL path: its slashes stay (Changeling and GitHub read `wip/x` as written), every
@@ -307,7 +340,7 @@ fn shell(title: &str, h1: &str, doors: &str, body: &str, dress: Dress) -> String
         confetti += "</div>";
     }
     format!(
-        "{}<body>{}{confetti}<div class=\"shop{}\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\">{}{doors}</header><main><h1{}>{}</h1>{body}</main></div></body></html>",
+        "{}<body>{}{confetti}<div class=\"shop{}\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\">{}{doors}</header><main><h1{}>{}</h1>{body}</main></div>{WEBMCP_SCRIPT}</body></html>",
         head(title),
         art::sprinkles_svg(),
         // only a page whose heading is not drawn lets the shop's name spill down into `<main>`
@@ -409,6 +442,21 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
+/// How a slice's state is written in the JSON the API serves.
+fn slice_word(s: SliceState) -> &'static str {
+    match s {
+        SliceState::Served => "served",
+        SliceState::Planned => "planned",
+    }
+}
+
+/// A short stable digest of a body, the id of the event that carries it.
+fn body_digest(body: &str) -> String {
+    let mut h = DefaultHasher::new();
+    body.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
 /// Which screen of a rotary a query asks for: the first when it names none, `None` for a `page`
 /// that is not a number from 1 up.
 fn page_no(query: &str) -> Option<usize> {
@@ -439,8 +487,21 @@ fn count(n: u64, what: &str) -> String {
     }
 }
 
+/// The read-only WebMCP tools every screen offers an agent in the page: one per CLI verb, each
+/// fetching the matching `/api/*` body (the same JSON the command prints). `document.modelContext`
+/// first, `navigator.modelContext` after it; a browser with neither, or a refusal, is ignored.
+/// No tool writes anything: the shop answers GET and HEAD only.
+const WEBMCP_SCRIPT: &str = "<script type=\"text/javascript\">(function(){var c=document.modelContext||(navigator&&navigator.modelContext);if(!c||typeof c.registerTool!=='function')return;\
+var A={readOnlyHint:true,untrustedContentHint:true};\
+function get(u){return fetch(u,{headers:{accept:'application/json'}}).then(function(r){return r.text()}).then(function(t){return{content:[{type:'text',text:t}]}})}\
+function reg(t){try{Promise.resolve(c.registerTool(t)).catch(function(){})}catch(e){}}\
+reg({name:'cake_shop',title:'Cakes in the shop',description:'Read-only. Every cake in the shop, by baker, with its slices. Same data as `cake shop --owner <owner> --json`. Optional baker narrows it to one owner.',inputSchema:{type:'object',properties:{baker:{type:'string'}}},annotations:A,execute:function(a){var b=a&&a.baker;return get('/api/shop'+(b?'?baker='+encodeURIComponent(b):''))}});\
+reg({name:'cake_show',title:'One cake',description:'Read-only. One cake and its slices, n being the target number from cake_shop. Same data as `cake show --json`.',inputSchema:{type:'object',properties:{n:{type:'integer',minimum:0}},required:['n']},annotations:A,execute:function(a){return get('/api/t/'+encodeURIComponent(String(a&&a.n)))}});\
+reg({name:'cake_attention',title:'What needs attention',description:'Read-only. What needs him, most urgent first. Same data as `cake show --foryou --json`.',inputSchema:{type:'object',properties:{}},annotations:A,execute:function(){return get('/api/attention')}});\
+})()</script>";
+
 /// Rewrites each `<time data-local>` as the day it is in the viewer's own time zone (`1 December`).
-const LOCAL_DAY_SCRIPT: &str = "<script>for(const t of document.querySelectorAll('time[data-local]')){const d=new Date(t.dateTime);if(!isNaN(d))t.textContent=d.toLocaleDateString(undefined,{day:'numeric',month:'long'})}</script>";
+const LOCAL_DAY_SCRIPT: &str ="<script>for(const t of document.querySelectorAll('time[data-local]')){const d=new Date(t.dateTime);if(!isNaN(d))t.textContent=d.toLocaleDateString(undefined,{day:'numeric',month:'long'})}</script>";
 
 /// An ISO day (`2026-12-01`) as `1 December`; anything else as it is.
 fn day_words(iso: &str) -> String {
@@ -1767,6 +1828,77 @@ impl Ui {
             .collect()
     }
 
+    /// `GET /api/`: the endpoints, each with the command that prints the same thing.
+    fn api_index() -> Value {
+        serde_json::json!({
+            "endpoints": [
+                {"path": "/api/", "what": "this list", "cli": null},
+                {"path": "/api/shop", "what": "the cakes of every baker (add ?baker=<owner> for one)", "cli": "cake shop --owner <owner> --json"},
+                {"path": "/api/t/<n>", "what": "one cake's slices, n the target number", "cli": "cake show --json --wip <rev> --repo <clone>"},
+                {"path": "/api/attention", "what": "what needs him, most urgent first", "cli": "cake show --foryou --json"},
+                {"path": "/events", "what": "server-sent events: the /api/shop body on connect, then again only when it changes", "cli": null},
+            ],
+        })
+    }
+
+    /// `GET /api/shop`: the cakes the shop window draws, by baker, as the screens read them
+    /// (`?baker=<owner>` for one). It is built from the same `shelf` the window uses, so the two
+    /// cannot disagree; the snapshot `cake shop --owner <owner> --json` prints is the file behind
+    /// it. `None` for an unknown baker.
+    fn api_shop(&self, query: &str) -> Option<Value> {
+        let want = query_value(query, "baker");
+        let mut bakers = Vec::new();
+        for (owner, shelf) in self.shelves() {
+            if want.is_some_and(|v| owner != v && ref_path(&owner) != v) {
+                continue;
+            }
+            let cakes: Vec<Value> = shelf
+                .cakes
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "repo": c.repo,
+                        "name": c.name,
+                        "href": c.href,
+                        "slices": c.slices.iter().map(|s| slice_word(*s)).collect::<Vec<_>>(),
+                        "line": c.line,
+                    })
+                })
+                .collect();
+            bakers.push(serde_json::json!({
+                "owner": owner,
+                "observed": shelf.observed,
+                "readable": shelf.readable,
+                "cakes": cakes,
+            }));
+        }
+        if want.is_some() && bakers.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({ "bakers": bakers }))
+    }
+
+    /// `GET /api/attention`: what needs him, in the order every screen shows it.
+    fn api_attention(&self) -> Value {
+        let needs: Vec<Value> = self
+            .needs()
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "rule": n.rule,
+                    "repo": n.repo,
+                    "name": n.name,
+                    "href": n.href,
+                    "slices": n.slices.iter().map(|s| slice_word(*s)).collect::<Vec<_>>(),
+                    "loud": n.loud,
+                    "short": n.short,
+                    "what": n.what,
+                })
+            })
+            .collect();
+        serde_json::json!({ "needs": needs })
+    }
+
     /// Needs in the one order every screen shows them: most urgent rule first, and within a rule
     /// as they came. `/attention` pages through this order, and `/mine` links into it by number.
     fn ordered(needs: impl Iterator<Item = Need>) -> Vec<Need> {
@@ -2649,7 +2781,120 @@ impl Ui {
         Ok((line, host))
     }
 
-    fn handle(&self, mut s: TcpStream) -> Result<()> {
+    /// `/api/*` and `/events`: the same data as the screens, as JSON, for agents and scripts.
+    /// Read-only (GET and HEAD, like everything here); an error body is `{"error": <plain sentence>}`,
+    /// never the raw error, which goes to the log.
+    fn api(self: &Arc<Self>, s: &mut TcpStream, method: &str, path: &str, query: &str) -> Result<()> {
+        let err = |m: &str| serde_json::json!({ "error": m }).to_string();
+        if method != "GET" && method != "HEAD" {
+            return json_reply(
+                s,
+                method,
+                "405 Method Not Allowed",
+                &err("read only: this answers GET and HEAD only"),
+            );
+        }
+        if path == "/events" {
+            return self.events_stream(s, method, query);
+        }
+        let rest = path.strip_prefix("/api/").unwrap_or("");
+        let seg: Vec<&str> = if rest.is_empty() { vec![] } else { rest.split('/').collect() };
+        let (status, body) = match seg.as_slice() {
+            [] => ("200 OK", Self::api_index().to_string()),
+            ["shop"] => match self.api_shop(query) {
+                Some(v) => ("200 OK", v.to_string()),
+                None => ("404 Not Found", err("no such baker")),
+            },
+            ["attention"] => ("200 OK", self.api_attention().to_string()),
+            // exactly what `cake show --json` prints for the target
+            ["t", n] => match self.idx(n).and_then(|i| self.wip(i)) {
+                Err(_) => ("404 Not Found", err("no such target")),
+                Ok(w) => match self.verb(w, &["show"]) {
+                    Ok(v) => ("200 OK", v.to_string()),
+                    Err(e) => (
+                        "500 Internal Server Error",
+                        err(&format!("this target cannot be shown right now: {}", plain_why("This target", &e))),
+                    ),
+                },
+            },
+            _ => ("404 Not Found", err("no such endpoint: GET /api/ lists them")),
+        };
+        json_reply(s, method, status, &body)
+    }
+
+    /// `GET /events`: server-sent events. One `shop` event with the `/api/shop` body when the
+    /// subscriber connects (unless `?since=<id>` is already the current one), then another only when
+    /// the body changes. The `id` of an event is the digest of its body. Between events the stream
+    /// carries only a comment line so a closed client is noticed; that never resends a body.
+    fn events_stream(self: &Arc<Self>, s: &mut TcpStream, method: &str, query: &str) -> Result<()> {
+        s.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
+        )?;
+        if method == "HEAD" {
+            drain(s);
+            return Ok(());
+        }
+        // `serve` gives every connection a 5 s timeout; a stream is open for as long as the client is
+        let _ = s.set_read_timeout(None);
+        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+        let (tx, rx) = mpsc::channel();
+        let first = {
+            let mut ev = self.events.lock().unwrap_or_else(|p| p.into_inner());
+            ev.subscribers.push(tx);
+            ev.last.clone()
+        };
+        self.start_watcher();
+        // the id the subscriber already holds: the first event with that id is not sent again
+        let mut held = query_value(query, "since").map(str::to_string);
+        if let Some((d, b)) = &first {
+            if held.as_deref() == Some(d.as_str()) {
+                held = None;
+            } else {
+                send_event(s, d, b)?;
+            }
+        }
+        loop {
+            match rx.recv_timeout(Duration::from_secs(15)) {
+                Ok((d, b)) => {
+                    if held.take().as_deref() != Some(d.as_str()) {
+                        send_event(s, &d, &b)?;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => s.write_all(b": ping\n\n")?,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+
+    /// The one watcher for all `/events` subscribers: it starts with the first of them and reads the
+    /// `/api/shop` body every WATCH_EVERY; only a body that differs from the last is sent on.
+    fn start_watcher(self: &Arc<Self>) {
+        if self
+            .watching
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let me = Arc::clone(self);
+        std::thread::spawn(move || {
+            loop {
+                if let Some(v) = me.api_shop("") {
+                    let body = v.to_string();
+                    let d = body_digest(&body);
+                    let mut ev = me.events.lock().unwrap_or_else(|p| p.into_inner());
+                    if ev.last.as_ref().is_none_or(|(l, _)| *l != d) {
+                        ev.last = Some((d.clone(), body.clone()));
+                        // a subscriber that went away has dropped its end: forget it
+                        ev.subscribers.retain(|t| t.send((d.clone(), body.clone())).is_ok());
+                    }
+                }
+                std::thread::sleep(WATCH_EVERY);
+            }
+        });
+    }
+
+    fn handle(self: &Arc<Self>, mut s: TcpStream) -> Result<()> {
         let refuse = |s: &mut TcpStream, status: &str| -> Result<()> {
             let body = bare(status, status, "<p>Refused.</p>");
             write!(
@@ -2686,6 +2931,9 @@ impl Ui {
             }
             drain(&mut s);
             return Ok(());
+        }
+        if path == "/api" || path.starts_with("/api/") || path == "/events" {
+            return self.api(&mut s, method, path, query);
         }
         let (status, body) = if method != "GET" && method != "HEAD" {
             (
@@ -2778,8 +3026,31 @@ impl Ui {
             links: Links::Changeling,
             cache: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
+            events: Mutex::new(Events::default()),
+            watching: AtomicBool::new(false),
         }
     }
+}
+
+/// A JSON reply: no caching (it is live state), GET and HEAD only; HEAD gets the head alone.
+fn json_reply(s: &mut TcpStream, method: &str, status: &str, body: &str) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes())?;
+    if method != "HEAD" {
+        s.write_all(body.as_bytes())?;
+    }
+    drain(s);
+    Ok(())
+}
+
+/// One server-sent event: the body is one line of JSON, the id its digest.
+fn send_event(s: &mut TcpStream, id: &str, body: &str) -> Result<()> {
+    s.write_all(format!("event: shop\nid: {id}\ndata: {body}\n\n").as_bytes())?;
+    s.flush()?;
+    Ok(())
 }
 
 /// End a reply without losing it: closing a socket with unread request bytes in its buffer makes
