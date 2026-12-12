@@ -21,6 +21,8 @@ repo = "bdelanghe/cake"
 # /attention?baker=<owner>, which lists that baker's cakes alone, and every card names its baker.
 [[slice]]
 id = "baker-door"
+# its own pull request on main: no file of it is in the other slice
+base = "main"
 title = "cake shop: behind a baker's door, what needs you is that baker's alone, and each card says who baked it"
 draft = false
 take = [
@@ -34,6 +36,8 @@ take = [
 # name its paints for light and dark. tokens.css keeps every variable and value main renders.
 [[slice]]
 id = "two-tier-palette"
+# its own pull request on main: no file of it is in the other slice
+base = "main"
 title = "design: two-tier colour, a palette of paints and the groups that give them a meaning"
 draft = false
 take = [
