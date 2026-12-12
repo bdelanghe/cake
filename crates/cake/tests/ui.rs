@@ -1651,8 +1651,9 @@ fn a_cakes_screen_says_what_was_cut_and_never_served_and_what_was_eaten() {
 
 /// A slice cut and never served needs him: a cake on the shelf whose repository has a loose
 /// branch the snapshot names raises it, after everything a wip itself needs (here, a cake with
-/// other wip branches comes first). Branches the snapshot only counts as old raise nothing, and
-/// neither does a repository that is not a cake. The words are about the slice, not the repository.
+/// other wip branches comes first). Branches the snapshot only counts as old raise nothing. A
+/// repository with nothing else is a cake because of that branch, last on the shelf, and raises
+/// it too. The words are about the slice, not the repository.
 #[test]
 fn a_slice_cut_and_never_served_needs_him() {
     let s = start_with(|root| {
@@ -1673,7 +1674,7 @@ fn a_slice_cut_and_never_served_needs_him() {
                 { "name": "idea-2", "ahead_by": 1, "last_commit": "2026-12-07" },
             ], "older": 0, "more": false },
             { "repo": "old", "branches": [], "older": 4, "more": false },
-            { "repo": "not-a-cake", "branches": [{ "name": "x", "ahead_by": 1, "last_commit": "2026-12-01" }], "older": 0, "more": false },
+            { "repo": "idea-only", "branches": [{ "name": "x", "ahead_by": 1, "last_commit": "2026-12-01" }], "older": 0, "more": false },
         ]);
         let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": repos, "no_wip": no_wip, "loose": loose });
         std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
@@ -1690,8 +1691,10 @@ fn a_slice_cut_and_never_served_needs_him() {
     assert!(a.contains("<a href=\"/c/o/loose\">Open the loose cake</a>"), "{a}");
     let one = get(&s, "/attention?page=3");
     assert!(one.contains("<p>1 slice of o/single was cut and never served: only, a branch that is pushed and ahead with no pull request. Next: serve it as a pull request, or delete the branch if it is done with.</p>"), "{one}");
-    // and no more: nothing is raised for `old` or for a repository that is not on the shelf
-    assert_eq!(request(&s, "GET", "/attention?page=4").0, 404);
+    // a repository with no wip and no pull request is on the shelf for its branch, after the others
+    assert!(get(&s, "/attention?page=4").contains("<p>1 slice of o/idea-only was cut and never served: x, a branch"));
+    // and no more: nothing is raised for `old`
+    assert_eq!(request(&s, "GET", "/attention?page=5").0, 404);
 }
 
 /// `/mine` is all of his work in words: the one heading says how many things need him, each kind
@@ -1862,6 +1865,45 @@ fn no_page_is_over_its_reading_budget() {
         }
     }
     assert!(over.is_empty(), "{}", over.join("\n"));
+}
+
+/// A repository whose only work is a slice cut and never served (no wip, no open pull request, a
+/// named branch in the snapshot's `loose`) is a cake too: a whole one, on the shelf, with its own
+/// screen, and it raises the need. Otherwise that work is nowhere in the shop.
+#[test]
+fn a_repository_with_only_a_slice_never_served_is_a_whole_cake() {
+    let s = start_with(|root| {
+        let loose = serde_json::json!([
+            { "repo": "idea", "branches": [{ "name": "spike", "ahead_by": 2, "last_commit": "2026-12-08" }], "older": 0, "more": false },
+            // only old branches, none named: not a cake
+            { "repo": "attic", "branches": [], "older": 3, "more": false },
+            // a repository with open pull requests is already a cake: one cake, not two
+            { "repo": "both", "branches": [{ "name": "try", "ahead_by": 1, "last_commit": "2026-12-08" }], "older": 0, "more": false },
+        ]);
+        let no_wip = serde_json::json!([
+            { "repo": "both", "default_branch": "main", "pulls": [{ "number": 1, "title": "A mark", "draft": false, "head_ref": "mark" }], "private": false },
+        ]);
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": [], "no_wip": no_wip, "loose": loose });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let shelf = get(&s, "/?baker=o");
+    assert!(shelf.contains("<span class=\"cake-name\">idea</span><span class=\"vh\">: 1 slice cut and never served, no pull request open, and no wip here.</span>"), "{shelf}");
+    assert!(!shelf.contains("/c/o/attic"), "{shelf}");
+    // `both` is one cake, not two: it is the cake of the day (the first need), so it is drawn above
+    // the shelf, and the shelf holds the two others (the configured target and `idea`)
+    assert!(shelf.contains("<span class=\"day-name\">both</span>"), "{shelf}");
+    assert!(!shelf.contains("<a class=\"cake\" href=\"/c/o/both\">"), "{shelf}");
+    assert_eq!(shelf.matches("<a class=\"cake\" ").count(), 2, "{shelf}");
+    let b = get(&s, "/c/o/idea");
+    assert!(b.contains("<h1>The o/idea cake</h1>"), "{b}");
+    assert!(b.contains("<p>1 slice cut and never served, no pull request open, and no wip here.</p>"), "{b}");
+    assert!(!b.contains("Its slices are your open pull requests") && !b.contains("<ul></ul>"), "{b}");
+    assert!(b.contains("spike"), "the screen names the branch: {b}");
+    assert_eq!(request(&s, "GET", "/c/o/attic").0, 404);
+    // both raise the need, the shelf's order
+    let a = get(&s, "/attention");
+    assert!(a.contains("1 slice of o/both was cut and never served"), "{a}");
+    assert!(get(&s, "/attention?page=2").contains("1 slice of o/idea was cut and never served"));
 }
 
 /// A slice on the counter needs him, and only him: a cake whose repository has pull requests that

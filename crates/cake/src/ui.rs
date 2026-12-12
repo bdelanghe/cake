@@ -1275,8 +1275,30 @@ impl Ui {
     /// The snapshot's `no_wip` for one baker: the repositories without the wip branch where he
     /// has open pull requests (`cake shop` writes them beside `repos`). Empty for a snapshot that
     /// is missing, does not parse, or was written by an older `cake shop`, which has no such field.
+    ///
+    /// After them, a row made here for each repository that is in neither list, is not a configured
+    /// target (whose own screen, `/t/N`, already says what it holds), and whose only work
+    /// is a slice cut and never served (a named branch in the snapshot's `loose`): its name, no
+    /// pull requests, and `cut`, how many such branches. Without it that work is on no shelf at all.
     fn shop_others(&self, owner: &str) -> Vec<Value> {
-        self.shop_list(owner, "no_wip")
+        let Some(snap) = self.shop_snapshot(owner) else {
+            return vec![];
+        };
+        let mut out = snap["no_wip"].as_array().cloned().unwrap_or_default();
+        let wips = snap["repos"].as_array().cloned().unwrap_or_default();
+        for l in snap["loose"].as_array().into_iter().flatten() {
+            let Some(name) = l["repo"].as_str().filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let cut = l["branches"].as_array().map_or(0, Vec::len);
+            let has = |rows: &[Value]| rows.iter().any(|r| r["repo"].as_str() == Some(name));
+            let target = self.targets.wips.iter().any(|w| w.repo == format!("{owner}/{name}"));
+            if cut == 0 || target || has(&out[..]) || has(&wips[..]) {
+                continue;
+            }
+            out.push(serde_json::json!({ "repo": name, "pulls": [], "cut": cut }));
+        }
+        out
     }
 
     /// A baker's whole snapshot, as `cake shop` wrote it; `None` when it is missing or is not JSON.
@@ -1391,22 +1413,34 @@ impl Ui {
 
     /// The cake for a repository with no wip: its slices are his open pull requests there, each
     /// one served (a pull request is a slice out of the cake, whether or not a plan cut it).
-    /// `None` for a row with no name or no pull request.
+    /// A row with no pull request but with `cut` (see [`Self::shop_others`]) is a whole cake: nothing
+    /// is out of it yet, and its line says what was cut and never served.
+    /// `None` for a row with no name, or with neither.
     fn other_cake(owner: &str, r: &Value) -> Option<Cake> {
         let name = r["repo"].as_str().filter(|n| !n.is_empty())?;
-        let open = r["pulls"].as_array().map(Vec::len).filter(|n| *n > 0)?;
+        let open = r["pulls"].as_array().map_or(0, Vec::len);
+        let cut = r["cut"].as_u64().unwrap_or(0);
+        if open == 0 && cut == 0 {
+            return None;
+        }
+        let line = if open > 0 {
+            format!("{} open, and no wip here.", count(open as u64, "pull request"))
+        } else {
+            format!("{} cut and never served, no pull request open, and no wip here.", count(cut, "slice"))
+        };
         Some(Cake {
             repo: format!("{owner}/{name}"),
             name: name.to_string(),
             href: format!("/c/{}/{}", ref_path(owner), ref_path(name)),
             slices: vec![SliceState::Served; open.min(art::SCORES_MAX)],
-            line: format!("{} open, and no wip here.", count(open as u64, "pull request")),
+            line,
         })
     }
 
     /// `/c/<owner>/<name>` for a repository with no wip: the cake drawn, and his open pull
     /// requests there in words, the first [`OTHER_PULLS`] of them. Read from the snapshot's
-    /// `no_wip`; `None` (a 404) when it does not hold the repository.
+    /// `no_wip`, and its `loose` for a repository that has neither; `None` (a 404) when neither
+    /// holds the repository.
     fn other_page(&self, owner: &str, name: &str) -> Option<String> {
         let others = self.shop_others(owner);
         let r = others.iter().find(|r| r["repo"].as_str() == Some(name))?;
@@ -1419,8 +1453,11 @@ impl Ui {
             b += &format!("<p>{}</p>", esc(d));
         }
         b += &format!("<p>{}</p>", esc(&c.line));
-        b += "<p>Its slices are your open pull requests:</p><ul>";
         let mut pulls: Vec<&Value> = r["pulls"].as_array().into_iter().flatten().collect();
+        // a cake whose only work was cut and never served has no pull request to list
+        if !pulls.is_empty() {
+            b += "<p>Its slices are your open pull requests:</p><ul>";
+        }
         // the ones that wait only on his key say so, where they are listed
         let counter = self.shop_list(owner, "counter");
         let plated: Vec<u64> = counter
@@ -1447,7 +1484,9 @@ impl Ui {
                 esc(p["title"].as_str().unwrap_or(""))
             );
         }
-        b += "</ul>";
+        if !pulls.is_empty() {
+            b += "</ul>";
+        }
         if pulls.len() > OTHER_PULLS {
             b += "<p>And more.</p>";
         }
@@ -1621,7 +1660,8 @@ impl Ui {
                 cakes.push(self.target_cake(i, w));
             }
         }
-        // last, the repositories with no wip where his pull requests are open
+        // last, the repositories with no wip where his pull requests are open, or where a slice
+        // was cut and never served
         for o in self.shop_others(owner) {
             if let Some(c) = Self::other_cake(owner, &o)
                 && !cakes.iter().any(|k| k.repo == c.repo)
