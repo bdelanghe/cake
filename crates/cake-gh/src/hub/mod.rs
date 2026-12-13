@@ -2,8 +2,8 @@
 //!
 //! It names the caller, keeps the last of each of GitHub's hourly pools for key runs, refuses a
 //! caller that is looping, answers repeat reads from a cache (a GET revalidated with its ETag, a
-//! background GraphQL query for a few seconds), logs what each call spent, and passes the call
-//! on.
+//! background GraphQL query for a few minutes, and a background read's last good answer, stale,
+//! in place of a refusal), logs what each call spent, and passes the call on.
 //!
 //! gh reaches it through its `http_unix_socket` setting: over the socket gh speaks plain
 //! HTTP/1.1 (no TLS) with `Host: api.github.com`, its own `Authorization`, and
@@ -65,8 +65,8 @@ pub use budget::{
     reserve_message, resource_of,
 };
 pub use cache::{
-    CACHE_HEADER, Cache, CacheLayer, CacheOptions, CacheStore, GRAPHQL_TTL, REVALIDATED, Revalidating, TTL_HIT,
-    TokenId, is_query,
+    CACHE_HEADER, Cache, CacheLayer, CacheOptions, CacheStore, GRAPHQL_TTL, REVALIDATED, Revalidating, STALE_HEADER,
+    STALE_MAX, STALE_REASON_HEADER, TTL_HIT, TokenId, is_query,
 };
 pub use forward::{Forward, UPLOADS, is_local, strip_hop_by_hop};
 pub use lease::default_leases;
