@@ -358,6 +358,28 @@ fn bobbys_signed_order_bakes_pushes_serves_and_replies_with_the_link() {
 }
 
 #[test]
+fn a_refused_order_is_answered_on_its_own_thread() {
+    // the clax order of 2026-12-12: refused, and the refusal went unthreaded to bobby's inbox, so it looked silent
+    let w = world();
+    let wrong = "1".repeat(64);
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "conversation_id": "clax-plan-1", "from": "bobby",
+            "text": format!("cake serve o/r pr/1 plan {wrong}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(
+        calls.contains(
+            "chitin say --as cake-serve --conversation clax-plan-1 --in-reply-to m1 bobby "
+        ),
+        "{calls}"
+    );
+    assert!(!calls.contains("chitin say --as cake-serve bobby"), "{calls}");
+    assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+}
+
+#[test]
 fn a_targets_intents_map_is_rendered_hashed_and_sent_and_a_changed_map_is_refused() {
     let w = world();
     let without = orders(&w, &["--slice", "pr/1"]);
