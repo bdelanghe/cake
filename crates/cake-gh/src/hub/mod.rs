@@ -142,6 +142,23 @@ pub fn stack(forward: Forward, book: Arc<Book>, limits: Arc<Limits>, leases: Opt
     WhoLayer::new(leases).layer(BudgetLayer::new(limits, book).layer(cache.layer(spend)))
 }
 
+/// The same stack for a proxy that fronts many callers, each with a token of its own (galaxy's
+/// http-proxy mounts it): Forward passes each request's own `Authorization` to `upstream` and
+/// the hub holds no token ([`Forward::passthrough`]), and the cache in `store` keeps every answer
+/// under a keyed hash of the token that fetched it ([`CacheLayer::per_caller`]). The two come
+/// only together, so no caller is ever given an answer another caller's token fetched.
+pub fn passthrough_stack(
+    upstream: &str,
+    book: Arc<Book>,
+    limits: Arc<Limits>,
+    leases: Option<PathBuf>,
+    store: Arc<CacheStore>,
+) -> Result<Stack> {
+    let forward = Forward::passthrough(upstream)?;
+    let cache = CacheLayer::per_caller(store, book.clone());
+    Ok(stack(forward, book, limits, leases, cache))
+}
+
 /// The default socket: `$XDG_STATE_HOME/cake-hub/github.sock`, else
 /// `$HOME/.local/state/cake-hub/github.sock`. Empty variables count as unset.
 pub fn default_socket(xdg_state_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {

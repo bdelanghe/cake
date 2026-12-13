@@ -34,7 +34,8 @@ cake-core = { path = "../cake-core" }
 serde.workspace = true
 serde_json.workspace = true
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "json"], optional = true }
-tokio = { version = "=1.52.3", default-features = false, features = ["rt-multi-thread", "net", "macros", "sync", "io-util", "time"], optional = true }
+# a floor, not a pin: the hub mounts as a library in proxies (galaxy) on a newer tokio
+tokio = { version = "1.52.3", default-features = false, features = ["rt-multi-thread", "net", "macros", "sync", "io-util", "time"], optional = true }
 bytes = { version = "=1.12.1", optional = true }
 http = { version = "=1.5.0", optional = true }
 http-body-util = { version = "=0.1.5", optional = true }
@@ -49,6 +50,6 @@ tower-layer = { version = "=0.3.3", optional = true }
 tower-service = { version = "=0.3.3", optional = true }
 
 [dev-dependencies]
-tokio = { version = "=1.52.3", default-features = false, features = ["rt-multi-thread", "net", "macros", "sync", "io-util"] }
+tokio = { version = "1.52.3", default-features = false, features = ["rt-multi-thread", "net", "macros", "sync", "io-util"] }
 toml.workspace = true
 tempfile.workspace = true

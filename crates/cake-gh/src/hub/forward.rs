@@ -96,6 +96,9 @@ pub struct Forward {
     /// upstream itself (a test's fake)
     uploads: String,
     token: Option<HeaderValue>,
+    /// pass each caller's own `Authorization` on (and set none of the hub's): see
+    /// [`Forward::passthrough`]
+    caller_token: bool,
     /// how long the exchange may stay quiet: no frame of the request moving and no answer head,
     /// or no more of the answer's body
     timeout: Duration,
@@ -108,6 +111,7 @@ impl std::fmt::Debug for Forward {
             .field("base", &self.base)
             .field("uploads", &self.uploads)
             .field("token", &self.token.as_ref().map(|_| "(set)"))
+            .field("caller_token", &self.caller_token)
             .field("timeout", &self.timeout)
             .finish()
     }
@@ -151,8 +155,25 @@ impl Forward {
             base,
             uploads,
             token,
+            caller_token: false,
             timeout: UPSTREAM_TIMEOUT,
         })
+    }
+
+    /// Forward to `upstream` under each caller's own token: the request's `Authorization` goes
+    /// on as it came, and the hub holds and sets none. For a proxy that fronts many callers,
+    /// each with a token of its own. Use it through [`super::passthrough_stack`], whose cache
+    /// keeps answers per caller token; a fixed-token cache in front of it would give one
+    /// caller's answers to another.
+    pub fn passthrough(upstream: &str) -> Result<Forward> {
+        let mut f = Forward::new(upstream, None)?;
+        f.caller_token = true;
+        Ok(f)
+    }
+
+    /// Whether the caller's own token is passed on ([`Forward::passthrough`]).
+    pub fn passes_caller_token(&self) -> bool {
+        self.caller_token
     }
 
     /// The same, with `timeout` as the quiet time: an answer's head that has not come `timeout`
@@ -326,11 +347,13 @@ impl Service<Request<Body>> for Forward {
         strip_hop_by_hop(&mut parts.headers);
         // the client sets Host from the upstream's authority
         parts.headers.remove(HOST);
-        parts.headers.remove(AUTHORIZATION);
         parts.headers.remove(CALLER_HEADER);
         parts.headers.remove(KIND_HEADER);
-        if let Some(t) = &self.token {
-            parts.headers.insert(AUTHORIZATION, t.clone());
+        if !self.caller_token {
+            parts.headers.remove(AUTHORIZATION);
+            if let Some(t) = &self.token {
+                parts.headers.insert(AUTHORIZATION, t.clone());
+            }
         }
         let moved = Moved::now();
         let body = Marked {

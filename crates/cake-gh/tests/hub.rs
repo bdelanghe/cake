@@ -1340,3 +1340,54 @@ async fn a_gh_query_that_accepts_gzip_is_kept_and_given_again_uncompressed() {
     assert!(head.contains("\r\ncontent-encoding: gzip"), "{head}");
     assert_eq!(hub.sent(), 2);
 }
+
+/// The stack another proxy mounts (galaxy's http-proxy), called as a Tower service: each
+/// caller's own token reaches GitHub, and no caller revalidates or is given what another's
+/// token fetched.
+mod passthrough {
+    use std::sync::Arc;
+
+    use cake_gh::hub::{Book, CacheOptions, CacheStore, Limits, full, passthrough_stack};
+    use http::Request;
+    use http_body_util::BodyExt;
+    use tower_service::Service;
+
+    use super::fake_github;
+
+    #[tokio::test]
+    async fn each_callers_token_reaches_github_and_its_answers_stay_its_own() {
+        let (addr, seen, _) = fake_github().await;
+        let store = Arc::new(CacheStore::new(CacheOptions::default()));
+        let limits = Arc::new(Limits::new(0, None));
+        let mut svc =
+            passthrough_stack(&format!("http://{addr}"), Arc::new(Book::default()), limits, None, store).unwrap();
+        let mut get = async |token: &str| {
+            let req = Request::get("/cached/user")
+                .header("host", "api.github.com")
+                .header("authorization", token)
+                .body(full(""))
+                .unwrap();
+            std::future::poll_fn(|cx| svc.poll_ready(cx)).await.unwrap();
+            let res = svc.call(req).await.unwrap();
+            let status = res.status();
+            let cache = res.headers().get("x-cake-cache").map(|v| v.to_str().unwrap().to_string());
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (status.as_u16(), cache, String::from_utf8(body.to_vec()).unwrap())
+        };
+        assert_eq!(get("token caller-a").await, (200, None, r#"{"login":"octocat"}"#.into()));
+        assert_eq!(get("token caller-b").await, (200, None, r#"{"login":"octocat"}"#.into()));
+        let (status, cache, _) = get("token caller-a").await;
+        assert_eq!((status, cache.as_deref()), (200, Some("revalidated")));
+
+        let seen: Vec<String> = seen.lock().unwrap().iter().map(|r| r.to_ascii_lowercase()).collect();
+        assert_eq!(seen.len(), 3);
+        let auth = |r: &str| -> Vec<String> {
+            r.split("\r\n").filter(|l| l.starts_with("authorization:")).map(String::from).collect()
+        };
+        assert_eq!(auth(&seen[0]), ["authorization: token caller-a"], "{}", seen[0]);
+        assert_eq!(auth(&seen[1]), ["authorization: token caller-b"], "{}", seen[1]);
+        assert!(!seen[1].contains("if-none-match"), "b had nothing of its own to revalidate: {}", seen[1]);
+        assert_eq!(auth(&seen[2]), ["authorization: token caller-a"], "{}", seen[2]);
+        assert!(seen[2].contains("\r\nif-none-match: \"v1\"\r\n"), "a revalidates its own: {}", seen[2]);
+    }
+}
