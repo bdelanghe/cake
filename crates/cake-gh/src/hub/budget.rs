@@ -10,7 +10,8 @@
 //!   stands, so a slow answer cannot raise it.
 //! - **The reserve.** The rule is [`crate::reserve`]'s, the same one `cake budget` applies. A
 //!   background request whose pool has been seen, whose window is not over and which has the
-//!   reserve or less left gets a 429 and is never sent. A pool not yet seen (or whose window is
+//!   reserve or less left gets a 429 and is never sent, unless it may write: a write goes on
+//!   marked [`super::pace::Reserved`], and Pace holds it until the pool resets. A pool not yet seen (or whose window is
 //!   over) is no reason to refuse: the request goes, and its answer says. A key run (Who's
 //!   [`Caller::kind`]) is never refused here; GitHub refuses it when the pool is empty.
 //! - **Loops.** A background caller (its name, user agent and, on the socket, its process's
@@ -54,6 +55,7 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 use super::cache::{CacheStore, TokenId};
+use super::pace::{Reserved, may_write};
 use super::spend::{BY_HUB, Book, Entry, Rate, SPEND_PATH, graphql_operation, rate};
 use super::who::Caller;
 use super::{Body, BoxFuture, ByHub, full, now, plain, refuse};
@@ -176,7 +178,7 @@ pub fn session_of(pid: i32) -> i32 {
 /// A request with what tells its body apart: a body of known length (its Content-Length, or none
 /// at all) of at most [`BODY_MAX`] is read whole and handed on as the same bytes; any other
 /// (chunked, or larger) streams through unread, with none.
-async fn peek_body(req: Request<Body>) -> Result<(Request<Body>, Option<Bytes>), Response<Body>> {
+pub(super) async fn peek_body(req: Request<Body>) -> Result<(Request<Body>, Option<Bytes>), Response<Body>> {
     let chunked = req.headers().contains_key(TRANSFER_ENCODING);
     let size = req.body().size_hint().exact();
     match size {
@@ -569,8 +571,18 @@ where
             // a TCP key run is a caller that could read this user's key file, not any client
             // that reaches the loopback port; it is still not a lock against this user's own
             // processes.
+            let mut req = req;
             if caller.kind == Kind::Background {
-                if let Some(p) = resource_of(&method, &path).and_then(|r| limits.held(whose, r, now())) {
+                let held = resource_of(&method, &path).and_then(|r| limits.held(whose, r, now()));
+                // a write at the reserve is not refused: Pace holds it until the pool resets
+                let held = match held {
+                    Some(p) if may_write(&method, &path, body.as_deref()) => {
+                        req.extensions_mut().insert(Reserved { reset: p.reset });
+                        None
+                    }
+                    held => held,
+                };
+                if let Some(p) = held {
                     let message = reserve_message(&p);
                     let details = json!({
                         "refused": "reserve",

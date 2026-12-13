@@ -3,7 +3,7 @@
 #![cfg(feature = "hub")]
 
 use cake_gh::hub::gh_config::{CHECK_TIMEOUT, apply, check, plan};
-use cake_gh::hub::{CacheOptions, Hub, LOOP_LIMIT, Options, UPSTREAM_TIMEOUT};
+use cake_gh::hub::{CacheOptions, Hub, LOOP_LIMIT, Options, PaceOptions, UPSTREAM_TIMEOUT};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_config_written_for_the_hubs_socket_passes_the_check_on_a_running_hub() {
@@ -34,6 +34,7 @@ async fn a_config_written_for_the_hubs_socket_passes_the_check_on_a_running_hub(
         loop_limit: LOOP_LIMIT,
         on_reserve: None,
         cache: CacheOptions::default(),
+        pace: PaceOptions::default(),
     })
     .await
     .unwrap();

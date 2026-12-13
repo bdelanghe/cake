@@ -19,7 +19,9 @@
 //! out other users only: any process of this user's uid, sandboxed or not, can read the key file
 //! and open the socket, and so acts on GitHub as the owner.
 //!
-//! The handling is a Tower stack, `caller → Who → Budget → Cache → Spend → Forward → upstream`, over
+//! The handling is a Tower stack, `caller → Who → Budget → Cache → Pace → Spend → Forward →
+//! upstream` (Pace keeps each token under GitHub's secondary limits and holds writes while the
+//! primary budget is out), over
 //! `http::Request` and `http::Response` with an [`http_body_util`] boxed body, and no cake type
 //! in the layer signatures, so the same layers can mount in another Tower proxy.
 
@@ -28,6 +30,7 @@ mod cache;
 mod forward;
 pub mod gh_config;
 pub mod lease;
+mod pace;
 mod spend;
 mod who;
 
@@ -67,6 +70,10 @@ pub use cache::{
 };
 pub use forward::{Forward, UPLOADS, is_local, strip_hop_by_hop};
 pub use lease::default_leases;
+pub use pace::{
+    GRAPHQL_POINTS, Lanes, Limited, Pace, PaceLayer, PaceOptions, READ_WAIT_MAX, READS, REST_POINTS, Reserved,
+    SECONDARY_HOLD, limited, may_write,
+};
 pub use spend::{Book, Entry, Rate, SPEND_PATH, Spend, SpendLayer, graphql_operation, named_operation, rate, totals};
 pub use who::{CALLER_HEADER, Caller, KEY_HEADER, KIND_HEADER, Peer, Who, WhoLayer, admit, kind, process_name};
 
@@ -132,20 +139,36 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The hub's stack: Who, then Budget, then Cache, then Spend, then Forward.
-pub type Stack = Who<Budget<Cache<Spend<Forward>>>>;
+/// The hub's stack: Who, then Budget, then Cache, then Pace, then Spend, then Forward.
+pub type Stack = Who<Budget<Cache<Pace<Spend<Forward>>>>>;
 
 /// Build the stack over `forward`, logging calls and refusals into `book`, keeping the reserve
-/// with `limits`, finding key-run leases in `leases`, and keeping answers with `cache`.
-pub fn stack(forward: Forward, book: Arc<Book>, limits: Arc<Limits>, leases: Option<PathBuf>, cache: CacheLayer) -> Stack {
+/// with `limits`, finding key-run leases in `leases`, keeping answers with `cache`, and pacing
+/// writes as `pace` says.
+pub fn stack(
+    forward: Forward,
+    book: Arc<Book>,
+    limits: Arc<Limits>,
+    leases: Option<PathBuf>,
+    cache: CacheLayer,
+    pace: PaceOptions,
+) -> Stack {
     let budget = BudgetLayer::new(limits, book.clone());
-    layered(forward, book, budget, leases, cache)
+    layered(forward, book, budget, leases, cache, pace)
 }
 
-/// Who, `budget`, `cache`, then Spend into `book`, over `forward`.
-fn layered(forward: Forward, book: Arc<Book>, budget: BudgetLayer, leases: Option<PathBuf>, cache: CacheLayer) -> Stack {
+/// Who, `budget`, `cache`, Pace, then Spend into `book`, over `forward`.
+fn layered(
+    forward: Forward,
+    book: Arc<Book>,
+    budget: BudgetLayer,
+    leases: Option<PathBuf>,
+    cache: CacheLayer,
+    pace: PaceOptions,
+) -> Stack {
     let spend = SpendLayer::new(book).layer(forward);
-    WhoLayer::new(leases).layer(budget.layer(cache.layer(spend)))
+    let paced = PaceLayer::new(pace).layer(spend);
+    WhoLayer::new(leases).layer(budget.layer(cache.layer(paced)))
 }
 
 /// The same stack for a proxy that fronts many callers, each with a token of its own (galaxy's
@@ -155,7 +178,8 @@ fn layered(forward: Forward, book: Arc<Book>, budget: BudgetLayer, leases: Optio
 /// only together, so no caller is ever given an answer another caller's token fetched. The
 /// Budget keeps each token's pools and loop counts apart under the same hash
 /// ([`BudgetLayer::per_caller`]), so one token at its reserve never refuses another's request,
-/// and `/_cake/spend` shows each caller only the calls made under its own token.
+/// and `/_cake/spend` shows each caller only the calls made under its own token. Pace keeps each
+/// token's queue apart under the same hash, with the default [`PaceOptions`].
 pub fn passthrough_stack(
     upstream: &str,
     book: Arc<Book>,
@@ -166,7 +190,7 @@ pub fn passthrough_stack(
     let forward = Forward::passthrough(upstream)?;
     let budget = BudgetLayer::per_caller(limits, book.clone(), store.clone());
     let cache = CacheLayer::per_caller(store, book.clone());
-    Ok(layered(forward, book, budget, leases, cache))
+    Ok(layered(forward, book, budget, leases, cache, PaceOptions::default()))
 }
 
 /// The default socket: `$XDG_STATE_HOME/cake-hub/github.sock`, else
@@ -371,6 +395,8 @@ pub struct Options {
     pub on_reserve: Option<Vec<String>>,
     /// what the cache keeps, if anything ([`CacheOptions::off`] for `--no-cache`)
     pub cache: CacheOptions,
+    /// how writes are paced ([`PaceOptions::default`]: a second apart, 80 a minute)
+    pub pace: PaceOptions,
 }
 
 /// A hub with its listeners bound, not yet serving.
@@ -477,7 +503,7 @@ impl Hub {
             loop_limit: o.loop_limit,
             on_reserve: o.on_reserve,
             cache: o.cache,
-            stack: stack(forward, book, limits, o.leases, cache),
+            stack: stack(forward, book, limits, o.leases, cache, o.pace),
         })
     }
 
