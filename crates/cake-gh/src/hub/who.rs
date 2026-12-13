@@ -69,7 +69,7 @@ pub fn admit(
     let host = headers.get(HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     if !is_local(host) {
         let why = format!(
-            "cake hub: Host {host:?} is not this machine; on TCP the hub answers to localhost, 127.0.0.1, [::1] and github.localhost\n"
+            "cake hub: Host {host:?} is not this machine; on TCP the hub answers to localhost, 127.0.0.1, [::1], github.localhost and gh-passthrough.localhost\n"
         );
         return Err((StatusCode::MISDIRECTED_REQUEST, why));
     }
@@ -325,7 +325,13 @@ mod tests {
         let key = Some(&b"k3y"[..]);
         let local = headers(&[("host", "127.0.0.1:8787")]);
         assert_eq!(admit(&tcp, &local, key, key), Ok(()));
-        for host in ["localhost:8787", "[::1]:8787", "GitHub.localhost", "github.localhost:443"] {
+        for host in [
+            "localhost:8787",
+            "[::1]:8787",
+            "GitHub.localhost",
+            "github.localhost:443",
+            "gh-passthrough.localhost:8180",
+        ] {
             assert_eq!(admit(&tcp, &headers(&[("host", host)]), key, key), Ok(()), "{host}");
         }
         let status = |r: Result<(), (StatusCode, String)>| r.unwrap_err().0;

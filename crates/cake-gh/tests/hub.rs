@@ -254,6 +254,7 @@ fn options(dir: &Path, upstream: String) -> Options {
             write_gap: Duration::ZERO,
             ..PaceOptions::default()
         },
+        passthrough: false,
     }
 }
 
@@ -936,6 +937,7 @@ async fn the_hub_refuses_a_listener_off_this_machine_and_a_live_socket() {
         on_reserve: None,
         cache: CacheOptions::default(),
         pace: PaceOptions::default(),
+        passthrough: false,
     };
     let e = Hub::bind(opts(None, "0.0.0.0:0")).await.err().unwrap();
     assert!(format!("{e}").contains("not a loopback address"), "{e}");
@@ -1450,6 +1452,54 @@ async fn a_gh_query_that_accepts_gzip_is_kept_and_given_again_uncompressed() {
     assert_eq!(status, 200, "{head}");
     assert!(head.contains("\r\ncontent-encoding: gzip"), "{head}");
     assert_eq!(hub.sent(), 2);
+}
+
+#[tokio::test]
+async fn a_passthrough_hub_refuses_to_hold_a_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    // options() gives the hub HUB_TOKEN
+    let o = Options {
+        passthrough: true,
+        ..options(&tmp.path().join("hub"), "http://127.0.0.1:9".into())
+    };
+    let e = Hub::bind(o).await.err().unwrap();
+    assert!(format!("{e}").contains("holds no token"), "{e}");
+}
+
+#[tokio::test]
+async fn a_passthrough_hub_sends_each_callers_own_token_and_never_one_of_its_own() {
+    let (upstream, seen, rates) = fake_github().await;
+    let hub = bind_on(format!("http://{upstream}"), seen, rates, |o| {
+        o.passthrough = true;
+        o.token = None;
+        o.leases = None;
+    })
+    .await;
+    // on TCP with the hub's key, by the name the localhost Caddy serves it under, with exactly
+    // the Authorization given (`send` always adds one of its own)
+    let get = |auth: &str| {
+        format!(
+            "GET /user HTTP/1.1\r\nHost: gh-passthrough.localhost:8180\r\nX-Cake-Hub-Key: {}\r\n{auth}User-Agent: {AGENT}\r\nAccept: application/vnd.github+json\r\nConnection: close\r\n\r\n",
+            hub.tcp.key
+        )
+    };
+    let tcp = || TcpStream::connect(hub.tcp.addr);
+    let (status, _, body) = raw(tcp().await.unwrap(), get("Authorization: token caller-a\r\n").as_bytes()).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = raw(tcp().await.unwrap(), get("").as_bytes()).await;
+    assert_eq!(status, 200, "no token is a caller of its own: {body}");
+
+    let seen: Vec<String> = hub.seen.lock().unwrap().iter().map(|r| r.to_ascii_lowercase()).collect();
+    assert_eq!(seen.len(), 2);
+    let auth = |r: &str| -> Vec<String> {
+        r.split("\r\n").filter(|l| l.starts_with("authorization:")).map(String::from).collect()
+    };
+    assert_eq!(auth(&seen[0]), ["authorization: token caller-a"], "the caller's own, alone: {}", seen[0]);
+    assert!(auth(&seen[1]).is_empty(), "the hub adds none of its own: {}", seen[1]);
+    for r in &seen {
+        assert!(!r.contains(&HUB_TOKEN.to_ascii_lowercase()), "{r}");
+        assert!(!r.contains("x-cake-hub-key") && !r.contains(hub.tcp.key), "the key stays with the hub: {r}");
+    }
 }
 
 /// The stack another proxy mounts (galaxy's http-proxy), called as a Tower service: each

@@ -188,9 +188,23 @@ pub fn passthrough_stack(
     store: Arc<CacheStore>,
 ) -> Result<Stack> {
     let forward = Forward::passthrough(upstream)?;
+    Ok(passthrough_over(forward, book, limits, leases, store, PaceOptions::default()))
+}
+
+/// [`passthrough_stack`] over a [`Forward::passthrough`] already made (`cake hub proxy
+/// --passthrough` gives it the upstream timeout first), paced by `pace`.
+fn passthrough_over(
+    forward: Forward,
+    book: Arc<Book>,
+    limits: Arc<Limits>,
+    leases: Option<PathBuf>,
+    store: Arc<CacheStore>,
+    pace: PaceOptions,
+) -> Stack {
+    debug_assert!(forward.passes_caller_token());
     let budget = BudgetLayer::per_caller(limits, book.clone(), store.clone());
     let cache = CacheLayer::per_caller(store, book.clone());
-    Ok(layered(forward, book, budget, leases, cache, PaceOptions::default()))
+    layered(forward, book, budget, leases, cache, pace)
 }
 
 /// The default socket: `$XDG_STATE_HOME/cake-hub/github.sock`, else
@@ -397,6 +411,9 @@ pub struct Options {
     pub cache: CacheOptions,
     /// how writes are paced ([`PaceOptions::default`]: a second apart, 80 a minute)
     pub pace: PaceOptions,
+    /// serve [`passthrough_stack`]: each caller's own `Authorization` goes on, the hub holds no
+    /// token (`token` must be none), and answers, pools and spend are kept per caller token
+    pub passthrough: bool,
 }
 
 /// A hub with its listeners bound, not yet serving.
@@ -413,6 +430,8 @@ pub struct Hub {
     loop_limit: usize,
     on_reserve: Option<Vec<String>>,
     cache: CacheOptions,
+    /// each caller's own token goes on ([`Options::passthrough`])
+    passthrough: bool,
     stack: Stack,
 }
 
@@ -440,6 +459,9 @@ impl Hub {
         if let Some(a) = o.listen.filter(|a| !a.ip().is_loopback()) {
             bail!("--listen {a} is not a loopback address; the hub answers this machine only");
         }
+        if o.passthrough && o.token.is_some() {
+            bail!("a passthrough hub holds no token: each caller's own goes on");
+        }
         // a relative path is made absolute first, so the directory checked below is the one
         // used (the current directory for a bare file name), and is never skipped
         for p in [&mut o.socket, &mut o.log, &mut o.key].into_iter().flatten() {
@@ -462,7 +484,12 @@ impl Hub {
             Some(p) => Some(claim_key(p)?),
             None => None,
         };
-        let forward = Forward::new(&o.upstream, o.token.as_deref())?.with_timeout(o.upstream_timeout);
+        let forward = if o.passthrough {
+            Forward::passthrough(&o.upstream)?
+        } else {
+            Forward::new(&o.upstream, o.token.as_deref())?
+        }
+        .with_timeout(o.upstream_timeout);
         let book = Book::open(o.log.as_deref()).with_context(|| match &o.log {
             Some(p) => format!("opening the spend log {}", p.display()),
             None => "opening the spend log".into(),
@@ -490,8 +517,15 @@ impl Hub {
             None => None,
         };
         let book = Arc::new(book);
-        // kept per the token Forward sends under, by a keyed hash of it
-        let cache = CacheLayer::new(Arc::new(CacheStore::new(o.cache)), book.clone(), o.token.as_deref());
+        let store = Arc::new(CacheStore::new(o.cache));
+        let stack = if o.passthrough {
+            // answers, pools and spend kept per caller token
+            passthrough_over(forward, book.clone(), limits, o.leases.clone(), store, o.pace)
+        } else {
+            // kept per the token Forward sends under, by a keyed hash of it
+            let cache = CacheLayer::new(store, book.clone(), o.token.as_deref());
+            stack(forward, book.clone(), limits, o.leases.clone(), cache, o.pace)
+        };
         Ok(Hub {
             unix,
             tcp,
@@ -503,7 +537,8 @@ impl Hub {
             loop_limit: o.loop_limit,
             on_reserve: o.on_reserve,
             cache: o.cache,
-            stack: stack(forward, book, limits, o.leases, cache, o.pace),
+            passthrough: o.passthrough,
+            stack,
         })
     }
 
@@ -557,8 +592,15 @@ impl Hub {
                 "A repeat GET is revalidated with its ETag, and a background caller's GraphQL query is answered from a {s}-second cache."
             ),
         };
+        let forwarding = if self.passthrough {
+            format!(
+                "forwarding to {upstream} under each caller's own token (the hub holds none); answers, pools and spend are kept per caller token"
+            )
+        } else {
+            format!("forwarding to {upstream}")
+        };
         format!(
-            "cake hub proxy: serving {}; forwarding to {upstream}; logging to {log}; {SPEND_PATH} has the last hour's totals. Beyond its guards (the key, the Host, no browsers), background callers are refused at each pool's reserve (key runs: {key_runs}), and {loops}{event}. {cache}",
+            "cake hub proxy: serving {}; {forwarding}; logging to {log}; {SPEND_PATH} has the last hour's totals. Beyond its guards (the key, the Host, no browsers), background callers are refused at each pool's reserve (key runs: {key_runs}), and {loops}{event}. {cache}",
             on.join(" and ")
         )
     }

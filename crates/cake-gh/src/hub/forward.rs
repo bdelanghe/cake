@@ -54,12 +54,13 @@ fn host_name(host: &str) -> String {
     }
 }
 
-/// Whether a Host names this machine as the hub answers it: `localhost`, `127.0.0.1`, `[::1]`
-/// or `github.localhost` (the name Caddy serves it under), with any port.
+/// Whether a Host names this machine as the hub answers it: `localhost`, `127.0.0.1`, `[::1]`,
+/// `github.localhost` or `gh-passthrough.localhost` (the names Caddy serves the hub and the
+/// passthrough hub under, passing the Host on unchanged), with any port.
 pub fn is_local(host: &str) -> bool {
     matches!(
         host_name(host).as_str(),
-        "localhost" | "127.0.0.1" | "[::1]" | "github.localhost"
+        "localhost" | "127.0.0.1" | "[::1]" | "github.localhost" | "gh-passthrough.localhost"
     )
 }
 
@@ -434,6 +435,7 @@ mod tests {
         assert_eq!(get(&gh, q, Some("api.github.com")).unwrap(), format!("https://api.github.com{q}"));
         assert_eq!(get(&gh, "/user", Some("API.GitHub.com:443")).unwrap(), "https://api.github.com/user");
         assert_eq!(get(&gh, "/user", Some("github.localhost:8443")).unwrap(), "https://api.github.com/user");
+        assert_eq!(get(&gh, "/user", Some("gh-passthrough.localhost:8180")).unwrap(), "https://api.github.com/user");
         assert_eq!(get(&gh, "/user", Some("127.0.0.1:8787")).unwrap(), "https://api.github.com/user");
         for host in ["github.com", "codeload.github.com", "objects.githubusercontent.com", "api.github.com.evil.example"] {
             let (status, why) = get(&gh, "/x", Some(host)).unwrap_err();
