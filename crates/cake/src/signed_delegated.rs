@@ -4,7 +4,8 @@
 //!
 //! 1. the delegation counts (signed by the root, in date, not before the floor, not revoked),
 //!    names the sender and covers the repository, and the order is a serve order (one slice or a
-//!    whole plan: never a stand order);
+//!    whole plan: never a stand order) or an up-to-main order, which is admitted only when the
+//!    delegation covers the repository of every cake it names;
 //! 2. the order's scope is computed exactly as for Bobby's order (the same dry run and dry bake),
 //!    and the hash the order names must be the one computed, so the acts checked are the ones the
 //!    hash covers;
@@ -51,12 +52,33 @@ pub enum Decision {
 }
 
 /// Step 1: the delegation counts at `now` against `root` and `floor`, names `from`, covers the
-/// order's repository, and the order is a serve order.
-pub fn admits(d: &Delegation, root: &str, now: u64, floor: u64, revoked: &[String], from: &str, o: &Order) -> Result<()> {
+/// order's repository, and the order is a serve order. An up-to-main order names cakes, not a
+/// repository: it is admitted only when the delegation covers the repository of every cake it
+/// names, as `up_to_main` (the targets file's `[up_to_main]` table) resolves them.
+#[allow(clippy::too_many_arguments)]
+pub fn admits(
+    d: &Delegation,
+    root: &str,
+    now: u64,
+    floor: u64,
+    revoked: &[String],
+    from: &str,
+    o: &Order,
+    up_to_main: Option<&super::up_to_main::UpToMain>,
+) -> Result<()> {
     if matches!(o, Order::Stand { .. }) {
         bail!("a stand order is bobby's own, never delegated");
     }
     d.verify(root, now, floor, revoked)?;
+    if let Order::UpToMain { names } = o {
+        if !d.from.iter().any(|s| s == from) {
+            bail!("the delegation does not name {from}");
+        }
+        for repo in super::up_to_main::repos(up_to_main, names)? {
+            d.covers(from, &repo)?;
+        }
+        return Ok(());
+    }
     d.covers(from, o.repo())
 }
 
@@ -97,6 +119,7 @@ impl Delegated {
         &self,
         cake: &str,
         targets: &Targets,
+        state: &Path,
         msg_id: &str,
         from: &str,
         text: &str,
@@ -118,6 +141,7 @@ impl Delegated {
             &delegation::revoked(&self.revoked),
             from,
             o,
+            targets.up_to_main.as_ref(),
         ) {
             Err(e) => Decision::Outside(format!("{e:#}")),
             Ok(()) => match scope_acts(cake, targets, o, plans) {
@@ -164,10 +188,7 @@ impl Delegated {
                         "{repo}: nothing was sent: the delegation receipt could not be written ({e:#})"
                     )];
                 }
-                let replies = match targets.targets.iter().find(|t| t.repo == repo) {
-                    Some(t) => serve_order(cake, t, o, from, plans),
-                    None => vec![format!("{repo}: not a cake-serve target; nothing was sent")],
-                };
+                let replies = serve_order(cake, targets, state, msg_id, o, from, plans);
                 let _ = self.receipt(line("carried-out", &replies.join(" | "), &acts, "result"));
                 replies
             }
@@ -177,6 +198,11 @@ impl Delegated {
 
 /// Steps 2 and 3: the order's scope, held to the hash it names, and every act it does.
 fn scope_acts(cake: &str, targets: &Targets, o: &Order, plans: &crate::signed_plan::Plans) -> Result<Vec<Act>> {
+    // an up-to-main order only starts the deploy pipeline, whose run opens pull requests: delegated
+    // as opening them, like a serve order. Removing this arm makes it "never delegated" again.
+    if matches!(o, Order::UpToMain { .. }) {
+        return Ok(vec![Act::OpenPrs]);
+    }
     let Some(t) = targets.targets.iter().find(|t| t.repo == o.repo()) else {
         bail!("{}: not a cake-serve target", o.repo());
     };
@@ -203,6 +229,7 @@ fn scope_acts(cake: &str, targets: &Targets, o: &Order, plans: &crate::signed_pl
             Ok(plan_acts(&s))
         }
         Order::Stand { .. } => bail!("a stand order is bobby's own, never delegated"),
+        Order::UpToMain { .. } => bail!("an up-to-main order is never delegated"),
     }
 }
 
@@ -233,7 +260,7 @@ mod tests {
     #[test]
     fn an_unsigned_delegation_admits_nothing() {
         let d = proposal();
-        let e = admits(&d, cake_sign::BOBBY_SPKI, d.issued + 10, delegation::DELEGATION_NOT_BEFORE, &[], "work-break-glass", &slice())
+        let e = admits(&d, cake_sign::BOBBY_SPKI, d.issued + 10, delegation::DELEGATION_NOT_BEFORE, &[], "work-break-glass", &slice(), None)
             .unwrap_err()
             .to_string();
         assert!(e.contains("not signed"), "{e}");
@@ -247,7 +274,7 @@ mod tests {
             old: "1".repeat(40),
             new: "2".repeat(40),
         };
-        let e = admits(&proposal(), cake_sign::BOBBY_SPKI, 0, 0, &[], "work-break-glass", &stand)
+        let e = admits(&proposal(), cake_sign::BOBBY_SPKI, 0, 0, &[], "work-break-glass", &stand, None)
             .unwrap_err()
             .to_string();
         assert!(e.contains("never delegated"), "{e}");
@@ -264,17 +291,45 @@ mod tests {
         d.sig = cake_sign::testkey::sign(&ROOT, bytes.as_bytes());
         let now = d.issued + 10;
         let floor = delegation::DELEGATION_NOT_BEFORE;
-        admits(&d, &root, now, floor, &[], "work-break-glass", &slice()).unwrap();
-        assert!(admits(&d, &root, now, floor, &[], "personal-desktop", &slice()).is_err());
+        admits(&d, &root, now, floor, &[], "work-break-glass", &slice(), None).unwrap();
+        assert!(admits(&d, &root, now, floor, &[], "personal-desktop", &slice(), None).is_err());
         let home = Order::Slice {
             repo: "bdelanghe/home".into(),
             slice: "pr/1".into(),
             wip: None,
             plan_sha256: "a".repeat(64),
         };
-        assert!(admits(&d, &root, now, floor, &[], "work-break-glass", &home).is_err());
-        assert!(admits(&d, &root, now, floor, &[d.id()], "work-break-glass", &slice()).is_err());
-        assert!(admits(&d, &root, d.expires, floor, &[], "work-break-glass", &slice()).is_err());
+        assert!(admits(&d, &root, now, floor, &[], "work-break-glass", &home, None).is_err());
+        assert!(admits(&d, &root, now, floor, &[d.id()], "work-break-glass", &slice(), None).is_err());
+        assert!(admits(&d, &root, d.expires, floor, &[], "work-break-glass", &slice(), None).is_err());
+
+        // an up-to-main order: every cake it names must be in a repository the delegation covers
+        let dir = tempfile::tempdir().unwrap();
+        let pipeline = serde_json::json!({"cakes": [
+            {"repo": "empathic/clax", "pin": "clax"},
+            {"repo": "empathic/facto", "pin": null},
+            {"repo": "bdelanghe/home", "pin": null},
+        ]});
+        std::fs::write(dir.path().join("pipeline.json"), pipeline.to_string()).unwrap();
+        let cfg = super::super::up_to_main::UpToMain {
+            trigger: dir.path().join("trigger"),
+            pipeline: dir.path().join("pipeline.json"),
+        };
+        let up = |names: &[&str]| Order::UpToMain {
+            names: names.iter().map(|n| n.to_string()).collect(),
+        };
+        admits(&d, &root, now, floor, &[], "work-break-glass", &up(&["clax", "facto"]), Some(&cfg)).unwrap();
+        // one cake outside the delegation's repositories refuses the whole order
+        let e = admits(&d, &root, now, floor, &[], "work-break-glass", &up(&["clax", "home"]), Some(&cfg));
+        assert!(e.is_err(), "{e:?}");
+        // a name the pipeline does not know has no repository to cover
+        let e = admits(&d, &root, now, floor, &[], "work-break-glass", &up(&["planar"]), Some(&cfg))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not a cake of the pipeline"), "{e}");
+        // with no [up_to_main] table nothing resolves, so nothing is admitted
+        assert!(admits(&d, &root, now, floor, &[], "work-break-glass", &up(&["clax"]), None).is_err());
+        assert!(admits(&d, &root, now, floor, &[], "personal-desktop", &up(&["clax"]), Some(&cfg)).is_err());
     }
 
     #[test]
