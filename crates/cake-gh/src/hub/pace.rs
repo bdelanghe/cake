@@ -10,7 +10,9 @@
 //!   at least [`PaceOptions::write_gap`] apart, at most [`PaceOptions::writes_per_minute`] in any
 //!   minute (GitHub allows 80 content-creating requests a minute; every write is counted). A key
 //!   run (Who's [`Caller::kind`]) goes to the front of the queue, still one write at a time.
-//! - **Reads** go at most [`READS`] at a time upstream.
+//! - **Reads** go one at a time upstream per identity ([`PaceOptions::reads`], default [`READS`]):
+//!   GitHub asks that one token's requests be sent serially, not concurrently, to stay under its
+//!   secondary limit. A read never waits on a write, which has its own queue.
 //! - **Points.** GitHub's secondary limit counts points a minute: 2000 for GraphQL, 900 for REST;
 //!   a query or a REST read is 1 point, a mutation or a REST write 5. Each request is charged
 //!   before it is sent, against [`GRAPHQL_POINTS`] and [`REST_POINTS`] (a little under GitHub's),
@@ -53,8 +55,8 @@ use super::who::Caller;
 use super::{Body, BoxFuture, full, json_response, now, refuse};
 use crate::reserve::Caller as Kind;
 
-/// At most this many reads of one identity are upstream at once.
-pub const READS: usize = 8;
+/// By default, at most this many reads of one identity are upstream at once ([`PaceOptions::reads`]).
+pub const READS: usize = 1;
 
 /// GraphQL points one identity may spend a minute (GitHub's secondary limit is 2000).
 pub const GRAPHQL_POINTS: u32 = 1800;
@@ -81,6 +83,8 @@ pub struct PaceOptions {
     pub write_gap: Duration,
     /// the most writes one identity starts in any minute
     pub writes_per_minute: usize,
+    /// the most reads of one identity upstream at once (at least one)
+    pub reads: usize,
 }
 
 impl Default for PaceOptions {
@@ -88,6 +92,7 @@ impl Default for PaceOptions {
         PaceOptions {
             write_gap: Duration::from_secs(1),
             writes_per_minute: 80,
+            reads: READS,
         }
     }
 }
@@ -490,15 +495,30 @@ async fn clear(lane: &Lane, go: &Go, o: &PaceOptions) -> Result<(), u64> {
 }
 
 /// Every identity's queue.
-#[derive(Default)]
 pub struct Lanes {
     lanes: Mutex<HashMap<Option<TokenId>, Arc<Lane>>>,
+    /// each lane's reads at once
+    reads: usize,
+}
+
+impl Default for Lanes {
+    fn default() -> Self {
+        Lanes::new(READS)
+    }
 }
 
 /// Past this many identities, idle ones are let go.
 const LANES_MAX: usize = 1024;
 
 impl Lanes {
+    /// Lanes whose reads go at most `reads` at a time (at least one).
+    pub fn new(reads: usize) -> Self {
+        Lanes {
+            lanes: Mutex::default(),
+            reads: reads.max(1),
+        }
+    }
+
     fn get(&self, who: Option<TokenId>) -> Arc<Lane> {
         let mut m = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         if m.len() >= LANES_MAX && !m.contains_key(&who) {
@@ -507,7 +527,7 @@ impl Lanes {
         m.entry(who)
             .or_insert_with(|| {
                 Arc::new(Lane {
-                    reads: Arc::new(Semaphore::new(READS)),
+                    reads: Arc::new(Semaphore::new(self.reads)),
                     state: Mutex::new(State::default()),
                 })
             })
@@ -530,7 +550,7 @@ pub struct PaceLayer {
 impl PaceLayer {
     pub fn new(o: PaceOptions) -> Self {
         PaceLayer {
-            lanes: Arc::default(),
+            lanes: Arc::new(Lanes::new(o.reads)),
             o,
         }
     }
