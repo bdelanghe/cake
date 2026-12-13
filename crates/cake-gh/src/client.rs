@@ -103,7 +103,13 @@ pub struct Client {
     base: String,
     token: Option<Token>,
     require_fresh: bool,
+    /// the name this client's requests give the cake hub ([`CALLER_HEADER`]), when it has one
+    caller: Option<String>,
 }
+
+/// The header a request names its caller with, for the cake hub's spend totals (`/_cake/spend`
+/// groups by it on the hub's loopback listener; on its socket the process name wins).
+pub const CALLER_HEADER: &str = "X-Cake-Caller";
 
 impl Client {
     /// No token of its own: gh's keyring (or the caller's `GH_TOKEN`) decides, as [`send`] does.
@@ -112,7 +118,14 @@ impl Client {
             base: base.to_string(),
             token: None,
             require_fresh: false,
+            caller: None,
         }
+    }
+
+    /// This client, with every request naming `name` in [`CALLER_HEADER`].
+    pub fn with_caller(mut self, name: &str) -> Self {
+        self.caller = Some(name.to_string());
+        self
     }
 
     /// Every request of this client is sent with `token`, to github.com through gh. Any other
@@ -125,6 +138,7 @@ impl Client {
             base: base.to_string(),
             token: Some(token),
             require_fresh: false,
+            caller: None,
         })
     }
 
@@ -149,7 +163,14 @@ impl Client {
                 Some(_) => "gh".to_string(),
                 None => std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
             };
-            return send_gh_on(&gh, req, self.token.as_ref(), on_github, self.require_fresh);
+            return send_gh_on(
+                &gh,
+                req,
+                self.token.as_ref(),
+                on_github,
+                self.require_fresh,
+                self.caller.as_deref(),
+            );
         }
         if self.token.is_some() {
             bail!("{}: a token is sent to {TOKEN_HOST} only", self.base);
@@ -161,9 +182,16 @@ impl Client {
             let timeout = Some(std::time::Duration::from_secs(30));
             stream.set_read_timeout(timeout)?;
             stream.set_write_timeout(timeout)?;
-            return send_http_on(stream, "api.github.com", req, None, self.require_fresh);
+            return send_http_on(
+                stream,
+                "api.github.com",
+                req,
+                None,
+                self.require_fresh,
+                self.caller.as_deref(),
+            );
         }
-        send_http(&self.base, req, self.require_fresh)
+        send_http(&self.base, req, self.require_fresh, self.caller.as_deref())
     }
 
     /// [`default_branch`], asked by this client.
@@ -225,11 +253,19 @@ fn hub_key_from(file: Option<&str>, env: Option<&str>) -> Result<Option<String>>
     Ok(Some(key.to_string()))
 }
 
-/// The head of one HTTP/1.1 request to the loopback `addr`; `key` adds `X-Cake-Hub-Key`.
-fn http_head(addr: &str, req: &Request, len: usize, key: Option<&str>) -> String {
+/// The head of one HTTP/1.1 request to the loopback `addr`; `key` adds `X-Cake-Hub-Key`, `caller`
+/// adds [`CALLER_HEADER`].
+fn http_head(
+    addr: &str,
+    req: &Request,
+    len: usize,
+    key: Option<&str>,
+    caller: Option<&str>,
+) -> String {
     let key = key.map(|k| format!("X-Cake-Hub-Key: {k}\r\n")).unwrap_or_default();
+    let caller = caller.map(|n| format!("{CALLER_HEADER}: {n}\r\n")).unwrap_or_default();
     format!(
-        "{} {} HTTP/1.1\r\nHost: {addr}\r\n{key}Connection: close\r\nUser-Agent: cake-gh/{}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n",
+        "{} {} HTTP/1.1\r\nHost: {addr}\r\n{key}{caller}Connection: close\r\nUser-Agent: cake-gh/{}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n",
         req.method, req.path, env!("CARGO_PKG_VERSION")
     )
 }
@@ -237,7 +273,12 @@ fn http_head(addr: &str, req: &Request, len: usize, key: Option<&str>) -> String
 /// One request to a loopback fakehub, or to a cake hub's loopback listener with its key
 /// ([`HUB_KEY_FILE_ENV`], [`HUB_KEY_ENV`]). The key goes to loopback alone: `loopback_authority`
 /// refuses every other address before the key is read.
-fn send_http(base: &str, req: &Request, require_fresh: bool) -> Result<(u16, Value)> {
+fn send_http(
+    base: &str,
+    req: &Request,
+    require_fresh: bool,
+    caller: Option<&str>,
+) -> Result<(u16, Value)> {
     let addr = loopback_authority(base)?;
     let key = hub_key_from(
         std::env::var(HUB_KEY_FILE_ENV).ok().as_deref(),
@@ -249,6 +290,7 @@ fn send_http(base: &str, req: &Request, require_fresh: bool) -> Result<(u16, Val
         req,
         key.as_deref(),
         require_fresh,
+        caller,
     )
 }
 
@@ -258,6 +300,7 @@ fn send_http_on(
     req: &Request,
     key: Option<&str>,
     require_fresh: bool,
+    caller: Option<&str>,
 ) -> Result<(u16, Value)> {
     if !req.path.starts_with('/')
         || req
@@ -272,7 +315,7 @@ fn send_http_on(
     } else {
         req.body.to_string()
     };
-    let head = http_head(host, req, payload.len(), key);
+    let head = http_head(host, req, payload.len(), key, caller);
     stream.write_all(head.as_bytes())?;
     stream.write_all(payload.as_bytes())?;
     let mut raw = Vec::new();
@@ -410,7 +453,7 @@ pub fn send_gh(gh: &str, req: &Request) -> Result<(u16, Value)> {
 /// `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`, and a path that is not a plain API path
 /// (a URL, `//host/…`) is refused before gh is started. With `None` it is [`send_gh`] unchanged.
 pub fn send_gh_as(gh: &str, req: &Request, token: Option<&Token>) -> Result<(u16, Value)> {
-    send_gh_on(gh, req, token, false, false)
+    send_gh_on(gh, req, token, false, false, None)
 }
 
 /// [`send_gh_as`]; with `on_github` gh is pointed at github.com (`--hostname github.com` and
@@ -422,6 +465,7 @@ fn send_gh_on(
     token: Option<&Token>,
     on_github: bool,
     require_fresh: bool,
+    caller: Option<&str>,
 ) -> Result<(u16, Value)> {
     use std::process::{Command, Stdio};
     let on_github = on_github || token.is_some();
@@ -453,6 +497,9 @@ fn send_gh_on(
         c.args(["-X", &req.method, req.path.trim_start_matches('/')]);
     }
     c.arg("-i");
+    if let Some(n) = caller {
+        c.arg("-H").arg(format!("{CALLER_HEADER}: {n}"));
+    }
     let body = (!req.body.is_null()).then(|| req.body.to_string());
     if body.is_some() {
         c.args(["--input", "-"]);
@@ -560,10 +607,10 @@ mod tests {
 
     #[test]
     fn the_hub_key_is_one_header_sent_only_when_a_key_is_set() {
-        let with = http_head("127.0.0.1:8443", &get(), 0, Some("k3y"));
+        let with = http_head("127.0.0.1:8443", &get(), 0, Some("k3y"), None);
         assert!(with.starts_with("GET /user HTTP/1.1\r\nHost: 127.0.0.1:8443\r\nX-Cake-Hub-Key: k3y\r\n"), "{with}");
         assert!(with.ends_with("Content-Length: 0\r\n\r\n"), "{with}");
-        let without = http_head("127.0.0.1:8443", &get(), 0, None);
+        let without = http_head("127.0.0.1:8443", &get(), 0, None, None);
         assert!(!without.to_ascii_lowercase().contains("x-cake-hub-key"), "{without}");
     }
 

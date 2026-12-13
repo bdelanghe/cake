@@ -26,6 +26,7 @@ pub mod proof;
 pub mod read;
 pub mod reserve;
 pub mod shop;
+pub mod shop_since;
 // written by cake-gh-gen (prettyplease); rustfmt would make it differ from what the generator writes
 #[rustfmt::skip]
 pub mod generated;

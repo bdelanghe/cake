@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use crate::bakehouse::Post;
 use crate::read::{Get, enc, get_all};
 
-/// One repo that has the branch.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// One repo that has the branch. Read back from a kept snapshot by the incremental refresh
+/// ([`crate::shop_since`]); a field an older snapshot lacks comes back empty.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShopRow {
     pub repo: String,
     pub default_branch: String,
@@ -28,6 +29,7 @@ pub struct ShopRow {
     pub prs_draft: u64,
     /// Each of those open PRs, in GitHub's order: what the counts above count. A reader of an older
     /// snapshot, which has no such field, has only the counts.
+    #[serde(default)]
     pub pulls: Vec<Pull>,
     /// From the repo listing already fetched by `repos`: no extra call per repo.
     pub private: bool,
@@ -40,16 +42,19 @@ pub struct ShopRow {
     pub plan_slices: Option<u64>,
     /// The repo's other branches named `wip/...` (never `branch` itself), in GitHub's order, at
     /// most [`OTHER_WIPS_MAX`] of them.
+    #[serde(default)]
     pub other_wips: Vec<String>,
     /// There are more other wip branches than `other_wips` names.
+    #[serde(default)]
     pub other_wips_more: bool,
     /// The plan's slices labelled [`TAKE_AWAY`]`<repo>`: ideas cut here for another repo, never
     /// served here. Empty when the plan has none, is absent, or does not parse.
+    #[serde(default)]
     pub take_aways: Vec<TakeAway>,
 }
 
 /// One open pull request by the user: a slice that is out of the cake, whether or not a plan cut it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pull {
     pub number: u64,
     pub title: String,
@@ -60,13 +65,17 @@ pub struct Pull {
     /// `pending`, `error`, `expected`); `None` when it has none
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checks: Option<String>,
+    /// when GitHub last saw it change (`updatedAt`, ISO 8601): what makes it hot for a day
+    /// ([`crate::shop_since::HOT_SECS`]). `None` in an older snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 /// The label that makes a slice a take-away for another repo: `take-away:<repo>`.
 pub const TAKE_AWAY: &str = "take-away:";
 
 /// One slice of a plan that is an idea for another repo of the same owner.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TakeAway {
     /// the slice id, e.g. `01:agent-loop`
     pub slice: String,
@@ -164,7 +173,7 @@ fn heads_fields(i: usize) -> String {
          wip:ref(qualifiedName:$ref){{target{{... on Commit{{committedDate}}}} compare(headRef:$d{i}){{aheadBy behindBy status}}}} \
          plan:object(expression:$plan){{... on Blob{{text}}}} \
          wips:refs(refPrefix:\"refs/heads/wip/\",first:{wips},orderBy:{{field:ALPHABETICAL,direction:ASC}}){{totalCount nodes{{name}}}} \
-         pullRequests(states:OPEN,first:{PULLS_READ},orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{number title isDraft headRefName author{{login}} commits(last:1){{nodes{{commit{{statusCheckRollup{{state}}}}}}}}}}}}}}",
+         pullRequests(states:OPEN,first:{PULLS_READ},orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{number title isDraft headRefName updatedAt author{{login}} commits(last:1){{nodes{{commit{{statusCheckRollup{{state}}}}}}}}}}}}}}",
         wips = OTHER_WIPS_MAX + 2,
     )
 }
@@ -292,6 +301,7 @@ pub fn heads(repo: &Value, branch: &str, user: &str) -> Result<Option<Heads>> {
             checks: p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"]
                 .as_str()
                 .map(str::to_lowercase),
+            updated_at: p["updatedAt"].as_str().map(str::to_string),
         })
         .collect();
     Ok(Some(Heads { tip, plan, other_wips: (wips, more), pulls }))
@@ -660,7 +670,7 @@ pub fn counter_and_steps(
 /// A repo of the owner that does not have the branch but where the user has open PRs: work that is
 /// ordinary pull requests, not a wip. It has no plan and no compare, only what the repo listing
 /// and its PR list say.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NoWipRow {
     pub repo: String,
     pub default_branch: String,
@@ -773,7 +783,7 @@ pub fn shop_of(
 }
 
 /// Unix seconds as GitHub writes a moment: `YYYY-MM-DDTHH:MM:SSZ`.
-fn iso_second(unix: u64) -> String {
+pub(crate) fn iso_second(unix: u64) -> String {
     format!("{}T{:02}:{:02}:{:02}Z", iso_day(unix), unix % 86400 / 3600, unix % 3600 / 60, unix % 60)
 }
 
