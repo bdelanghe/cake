@@ -80,7 +80,7 @@ fn gzip(data: &[u8]) -> Vec<u8> {
 #[derive(Clone, Default)]
 struct Rates(Arc<Mutex<HashMap<&'static str, (u64, u64)>>>, Arc<Busy>);
 
-/// How many `POST /slow…` requests the fake is answering now, and the most it ever was at once.
+/// How many `/slow…` requests (any method) the fake is answering now, and the most it ever was at once.
 #[derive(Default)]
 struct Busy {
     now: AtomicUsize,
@@ -130,7 +130,7 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                     // long enough for the same query to be asked again while this one is out
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
-                if req.starts_with("POST /slow") {
+                if req.split(' ').nth(1).is_some_and(|p| p.starts_with("/slow")) {
                     let n = left.1.now.fetch_add(1, Ordering::SeqCst) + 1;
                     left.1.most.fetch_max(n, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1612,6 +1612,26 @@ mod passthrough {
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert_eq!(rates.most_at_once(), 1, "the second write waited for the first");
         assert!(started.elapsed() >= Duration::from_secs(1), "a second apart: {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn reads_from_one_token_reach_github_one_at_a_time_and_another_tokens_go_beside_them() {
+        let (addr, seen, rates) = fake_github().await;
+        let svc = passthrough(addr);
+        let one = tokio::spawn(ask(svc.clone(), "GET", "/slow/one", "token caller-a", ""));
+        let two = tokio::spawn(ask(svc.clone(), "GET", "/slow/two", "token caller-a", ""));
+        assert_eq!(one.await.unwrap().0, 200);
+        assert_eq!(two.await.unwrap().0, 200);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(rates.most_at_once(), 1, "the second read waited for the first");
+
+        // one token's queue never holds another's
+        let (addr, _, rates) = fake_github().await;
+        let svc = passthrough(addr);
+        let a = tokio::spawn(ask(svc.clone(), "GET", "/slow/one", "token caller-a", ""));
+        let b = tokio::spawn(ask(svc.clone(), "GET", "/slow/two", "token caller-b", ""));
+        assert_eq!((a.await.unwrap().0, b.await.unwrap().0), (200, 200));
+        assert_eq!(rates.most_at_once(), 2, "two tokens' reads went side by side");
     }
 
     #[tokio::test]
