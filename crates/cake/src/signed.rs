@@ -43,6 +43,11 @@
 //! that every check in `carry_out_stand` holds (docs/signing.md, "Pushing a stood pull request
 //! branch in Empathic").
 //!
+//! A fourth order, `up-to-main <name>...`, starts the machine's deploy pipeline for those cakes
+//! and follows them on the same conversation until what runs is their stood wip (see
+//! `signed_up_to_main.rs`). It needs no signature (it only opens pull requests) and is gated by
+//! `senders` like a serve; the targets file's `[up_to_main]` table says where the pipeline is.
+//!
 //! The inbox is chitin's (`chitin inbox serve --as <title>` keeps it; `chitin inbox --json` reads it).
 
 use std::path::{Path, PathBuf};
@@ -150,7 +155,14 @@ pub struct Targets {
     /// the targets file. `None`: a sender `senders` does not list is acked unread, as before.
     #[serde(skip)]
     pub delegation: Option<Delegated>,
+    /// where `up-to-main <name>...` starts and reads the deploy pipeline (`signed_up_to_main.rs`);
+    /// with no `[up_to_main]` table the order is answered "not configured"
+    #[serde(default)]
+    pub up_to_main: Option<up_to_main::UpToMain>,
 }
+
+#[path = "signed_up_to_main.rs"]
+pub mod up_to_main;
 
 fn default_senders() -> Vec<String> {
     vec!["bobby".to_string()]
@@ -188,6 +200,10 @@ pub enum Order {
         old: String,
         new: String,
     },
+    /// `up-to-main <name>...`: start the deploy pipeline for these cakes and follow them on the
+    /// conversation (`up_to_main`). Not a repository's order: no target is looked up, and the
+    /// `senders` list gates it like a serve.
+    UpToMain { names: Vec<String> },
 }
 
 impl Order {
@@ -196,6 +212,7 @@ impl Order {
             Order::Slice { repo, .. } | Order::Plan { repo, .. } | Order::Stand { repo, .. } => {
                 repo
             }
+            Order::UpToMain { .. } => "",
         }
     }
 
@@ -203,7 +220,7 @@ impl Order {
     pub fn wip(&self) -> Option<&str> {
         match self {
             Order::Slice { wip, .. } | Order::Plan { wip, .. } => wip.as_deref(),
-            Order::Stand { .. } => None,
+            Order::Stand { .. } | Order::UpToMain { .. } => None,
         }
     }
 }
@@ -215,7 +232,7 @@ impl Order {
 pub const STAND_SIGNER: &str = "bobby";
 
 /// What to send back for a text that is not an order.
-const NOT_AN_ORDER: &str = "not an order: send exactly `cake serve <owner/repo> <slice> [wip <commit>] plan <sha256>`, `cake serve <owner/repo> all <N> slices [wip <commit>] plan <sha256>` or `cake stand <owner/repo> <branch> <old commit> <new commit>`; nothing was sent";
+const NOT_AN_ORDER: &str = "not an order: send exactly `cake serve <owner/repo> <slice> [wip <commit>] plan <sha256>`, `cake serve <owner/repo> all <N> slices [wip <commit>] plan <sha256>`, `cake stand <owner/repo> <branch> <old commit> <new commit>` or `up-to-main <name>...`; nothing was sent";
 
 /// 40 lowercase hex digits: a full sha1 commit id, as a stand order names it.
 fn is_commit40(s: &str) -> bool {
@@ -271,6 +288,14 @@ fn count(s: &str) -> Option<usize> {
 /// `cake stand <repo> <branch> <old> <new>`, has no `plan` and is matched first.
 pub fn parse(text: &str) -> Option<Order> {
     let w: Vec<&str> = text.split_whitespace().collect();
+    if let ["up-to-main", names @ ..] = w.as_slice() {
+        return (!names.is_empty()
+            && names.len() <= up_to_main::MAX_NAMES
+            && names.iter().all(|n| up_to_main::is_name(n)))
+        .then(|| Order::UpToMain {
+            names: names.iter().map(|n| n.to_string()).collect(),
+        });
+    }
     if let ["cake", "stand", repo, branch, old, new] = w.as_slice() {
         return (is_repo(repo)
             && is_stand_branch(branch)
@@ -1674,15 +1699,25 @@ fn pack(lines: &[String], max: usize) -> Vec<String> {
     out
 }
 
-/// Carry out a serve order (one slice or a whole plan) for target `t` at the wip the order names
-/// (a wip branch's commit is the order's); the reply lines. Bobby's path, and a delegated order's.
+/// Carry out a serve order (one slice or a whole plan) for its target at the wip the order names
+/// (a wip branch's commit is the order's), or an up-to-main order (no target: it starts the deploy
+/// pipeline and is followed from `state`, `signed_up_to_main.rs`); the reply lines. Bobby's path,
+/// and a delegated order's.
 fn serve_order(
     cake: &str,
-    t: &Target,
+    targets: &Targets,
+    state: &Path,
+    id: &str,
     o: &Order,
     from: &str,
     plans: &crate::signed_plan::Plans,
 ) -> Vec<String> {
+    if let Order::UpToMain { names } = o {
+        return up_to_main::order(targets.up_to_main.as_ref(), state, id, from, names);
+    }
+    let Some(t) = targets.targets.iter().find(|t| t.repo == o.repo()) else {
+        return vec![format!("{}: not a cake-serve target; nothing was sent", o.repo())];
+    };
     match crate::signed_plan::at_order(t, o.wip(), plans) {
         Err(e) => vec![format!("{}: nothing was sent: {e:#}", o.repo())],
         Ok(at) => {
@@ -1707,6 +1742,7 @@ fn serve_order(
                 Order::Stand { repo, branch, .. } => vec![format!(
                     "{repo} {branch}: nothing was sent: a stand order is carried out only on {STAND_SIGNER}'s own signature"
                 )],
+                Order::UpToMain { .. } => unreachable!("answered above"),
             }
         }
     }
@@ -1723,6 +1759,13 @@ pub fn serve_once(
     plans: &crate::signed_plan::Plans,
 ) -> Result<()> {
     std::fs::create_dir_all(state)?;
+    // the up-to-main orders being followed: an answer for each whose pipeline row moved (this pass
+    // may have been woken by the pipeline's rewrite rather than by the inbox)
+    for (to, lines) in up_to_main::follow_up(targets.up_to_main.as_ref(), state) {
+        for r in pack(&lines, 780) {
+            run(state, chitin, &["say", "--as", title, &to, &r])?;
+        }
+    }
     let done_path = state.join("done");
     let done = std::fs::read_to_string(&done_path).unwrap_or_default();
     let raw = run(state, chitin, &["inbox", "--as", title, "--json"])?;
@@ -1763,7 +1806,7 @@ pub fn serve_once(
         } else if !bobbys_stand && !targets.senders.iter().any(|s| s == from) {
             // an unlisted sender's serve order is answered only when a delegation names it
             match (&targets.delegation, &order) {
-                (Some(g), Some(o)) => g.consider(cake, targets, &id, from, text, o, plans),
+                (Some(g), Some(o)) => g.consider(cake, targets, state, &id, from, text, o, plans),
                 _ => vec![],
             }
         } else {
@@ -1771,32 +1814,25 @@ pub fn serve_once(
                 None => vec![NOT_AN_ORDER.to_string()],
                 // a stand order finds its target whatever the case of the name (GitHub's names
                 // are case-insensitive); the clone's URL and GitHub's answer are held to it below
-                Some(o) => match targets.targets.iter().find(|t| match &o {
-                    Order::Stand { repo, .. } => t.repo.eq_ignore_ascii_case(repo),
-                    _ => t.repo == o.repo(),
-                }) {
-                    None => vec![format!(
-                        "{}: not a cake-serve target; nothing was sent",
-                        o.repo()
+                Some(Order::Stand {
+                    repo,
+                    branch,
+                    old,
+                    new,
+                }) => match targets.targets.iter().find(|t| t.repo.eq_ignore_ascii_case(&repo)) {
+                    None => vec![format!("{repo}: not a cake-serve target; nothing was sent")],
+                    // a defence in depth: refused above for anyone but Bobby
+                    Some(_) if from != STAND_SIGNER => vec![format!(
+                        "{repo} {branch}: nothing was sent: only {STAND_SIGNER}'s own signature orders a stand"
                     )],
-                    Some(t) => match &o {
-                        // a defence in depth: refused above for anyone but Bobby
-                        Order::Stand { repo, branch, .. } if from != STAND_SIGNER => vec![format!(
-                            "{repo} {branch}: nothing was sent: only {STAND_SIGNER}'s own signature orders a stand"
-                        )],
-                        Order::Stand {
-                            repo,
-                            branch,
-                            old,
-                            new,
-                        } => vec![
-                            carry_out_stand(t, repo, branch, old, new).unwrap_or_else(|e| {
-                                format!("{repo} {branch}: nothing was sent: {e:#}")
-                            }),
-                        ],
-                        _ => serve_order(cake, t, &o, from, plans),
-                    },
+                    Some(t) => vec![
+                        carry_out_stand(t, &repo, &branch, &old, &new).unwrap_or_else(|e| {
+                            format!("{repo} {branch}: nothing was sent: {e:#}")
+                        }),
+                    ],
                 },
+                // a serve order (one slice or a plan) or an up-to-main order
+                Some(o) => serve_order(cake, targets, state, &id, &o, from, plans),
             }
         };
         // the reply goes on the order's own thread (its conversation, in reply to its msg_id), so a refused or failed
