@@ -649,6 +649,23 @@ fn a_wip_that_stands_itself_needs_him_only_when_its_stand_did_not_finish() {
     }
 }
 
+/// A conflicted stand jj kept on its retouch ref is the "To retouch" item: the ref, the files, who
+/// resolves them, and the next step.
+#[test]
+fn a_stand_left_to_retouch_names_the_ref_the_files_who_and_the_action() {
+    let record = serde_json::json!({
+        "state": "left-to-retouch", "behind": 3, "reason": "predicted conflict in a.txt", "at": NEW,
+        "conflicts": ["a.txt", "b.txt"], "retouch": "refs/cake/retouch/wip/x", "resolver": "bob",
+        "action": "resolve it in its clone",
+    });
+    let s = standing_page(3, T, "wip/x", "stand = true\n", "cake-x/stand.json", Some(record.to_string()));
+    let a = get(&s, "/attention");
+    for want in ["TO RETOUCH!", "2 files conflict: a.txt, b.txt", "refs/cake/retouch/wip/x in its clone", "bob resolves it", "Next: resolve it in its clone."] {
+        assert!(a.contains(want), "{want}: {a}");
+    }
+    assert!(!a.contains("COMMITS BEHIND!"), "{a}");
+}
+
 /// A stand skipped only because another run held the clone, or because the fetch failed, says
 /// nothing about the wip: it raises no item of its own, and the snapshot's rule holds.
 #[test]
