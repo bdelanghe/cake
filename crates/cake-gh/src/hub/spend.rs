@@ -28,7 +28,7 @@ use serde_json::{Map, Value, json};
 use tower_layer::Layer;
 use tower_service::Service;
 
-use super::cache::{REVALIDATED, Revalidating, TTL_HIT};
+use super::cache::{REVALIDATED, Revalidating, TTL_HIT, TokenId};
 use super::who::Caller;
 use super::{Body, BoxFuture, ByHub, full, json_response, now, private_dir, refuse};
 
@@ -100,6 +100,9 @@ pub struct Entry {
     /// it); absent otherwise
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<String>,
+    /// the token the call was made under, in a passthrough stack; never written to the log
+    #[serde(skip)]
+    pub token: Option<TokenId>,
 }
 
 /// [`Entry::from`] of an answer the upstream sent.
@@ -309,6 +312,13 @@ impl Book {
         let recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
         totals(recent.iter(), now)
     }
+
+    /// [`totals`] of only the calls made under `token`, as of `now`: what a caller of a
+    /// passthrough stack is shown.
+    pub fn totals_of(&self, token: TokenId, now: u64) -> Value {
+        let recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        totals(recent.iter().filter(|e| e.token == Some(token)), now)
+    }
 }
 
 /// The Spend layer: logs each call into a [`Book`] and answers [`SPEND_PATH`].
@@ -440,7 +450,12 @@ where
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let book = self.book.clone();
         if req.uri().path() == SPEND_PATH {
-            return Box::pin(async move { Ok::<_, Infallible>(json_response(&book.totals(now()))) });
+            // in a passthrough stack the Budget names the asker's token: it sees its own calls only
+            let totals = match req.extensions().get::<TokenId>() {
+                Some(&token) => book.totals_of(token, now()),
+                None => book.totals(now()),
+            };
+            return Box::pin(async move { Ok::<_, Infallible>(json_response(&totals)) });
         }
         // the service polled ready is the one that is called; a clone stays for the next call
         let ready = self.inner.clone();
@@ -461,6 +476,7 @@ where
             let method = req.method().to_string();
             let path = req.uri().path().to_string();
             let revalidating = req.extensions().get::<Revalidating>().is_some();
+            let token = req.extensions().get::<TokenId>().copied();
             // a body that cannot be read is the hub's 400, logged like any other answer
             let (res, op) = match peek_graphql(req).await {
                 Ok((req, body)) => match send(req).await {
@@ -481,6 +497,7 @@ where
                 ms: started.elapsed().as_millis() as u64,
                 refused: None,
                 cache: (revalidating && res.status() == StatusCode::NOT_MODIFIED).then(|| REVALIDATED.to_string()),
+                token,
             });
             Ok::<_, Infallible>(res)
         })
@@ -564,6 +581,7 @@ mod tests {
             ms: 1,
             refused: None,
             cache: None,
+            token: None,
         }
     }
 

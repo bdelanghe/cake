@@ -528,6 +528,20 @@ struct Tables {
     coalesced: u64,
 }
 
+/// The token a request in a passthrough stack carries, as the hub knows it: the cache's keyed
+/// hash of its `Authorization` (none is one identity too). The Budget layer sets it on each
+/// request as an extension; the Budget keeps each one's pools apart, and `/_cake/spend` shows a
+/// caller only the calls made under its own. A token-holding hub sets none. Its `Debug` hides the
+/// hash, and it is never written to the log.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TokenId(u64);
+
+impl std::fmt::Debug for TokenId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenId(..)")
+    }
+}
+
 /// What the cache keeps, shared by every connection.
 #[derive(Debug)]
 pub struct CacheStore {
@@ -606,6 +620,12 @@ impl CacheStore {
         let mut s = self.hasher.build_hasher();
         ("caller", auth).hash(&mut s);
         s.finish()
+    }
+
+    /// The same identity, as the Budget and Spend layers of a passthrough stack know a caller by
+    /// it ([`super::passthrough_stack`]).
+    pub(super) fn token_id(&self, h: &HeaderMap) -> TokenId {
+        TokenId(self.caller_identity(h))
     }
 
     /// The kept answer for `key`, when the request `asked` matches what it varies on (and, for
@@ -1204,6 +1224,7 @@ where
                             ms: 0,
                             refused: None,
                             cache: Some(TTL_HIT.to_string()),
+                            token: req.extensions().get::<TokenId>().copied(),
                         });
                         let mut res = replay(kept.body.clone(), kept.headers.clone(), TTL_HIT);
                         res.headers_mut().insert(AGE, HeaderValue::from(kept.at.elapsed().as_secs()));
