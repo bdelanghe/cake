@@ -73,6 +73,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   plate <slice> / unplate <slice>   a plated slice is done planning: ice --check fails if its tree or PR body moves until it is unplated (cake.pins); pin and unpin are the same verbs
   delegation [status] --state D | delegation propose --state D --from SEAT... --repo OWNER[/REPO]... --act ACT... [--days 1..30] [--apply] | delegation revoke <id> --state D [--apply]   Bobby's standing delegation for cake serve orders (docs/signing.md, \"Standing delegation\"): one Touch ID signature lets the named chitin seats order the named acts (push-slices, open-prs, edit-prs, mark-ready, labels, stacks) in the named owners or repositories for at most 30 days; asking for review, assigning, pushing a wip, a stand order, merging, closing and deleting are never delegated. propose is a dry run that prints the exact text; with --apply it asks Touch ID once and writes D/delegation.json. revoke adds the id to D/delegation-revoked (no signature: it narrows). status says whether it counts
   signed-serve --targets T --state D [--as cake-serve] [--apply-delegated]   an order from a sender `senders` does not list is acked unread unless the delegation in D names that sender: then it is checked (the delegation counts, covers the repo, the order's hash is the one computed now, every act it does is one the delegation names), a receipt goes to D/delegated.jsonl, and it is carried out on the path below only with --apply-delegated (without it nothing is sent and the sender is told to queue it for bobby); `cake revoke delegation <id>` from any sender revokes. Send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash, the wip's line and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; a target naming its wip `branch` has the pinned wip force-pushed there first when origin holds another commit (leased on the hashed one, kept on backup/wip-origin-*, never a trunk, only on bobby's own order); then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent. `cake stand <repo> <branch> <old> <new>` (full commit ids), from bobby alone whatever senders lists: one leased fast-forward of a pull request's branch that stand --merge stood, only when the branch is no trunk, origin holds exactly old, new is a merge whose first parent is old and its tree is the merge stand of old on its second parent (signing.md)
+  signed-orders --targets T [--repo o/r] --plan-order --out DIR   write each target's plan order, its `#` lines and the time to DIR/<owner>-<name>.json, for readers that make no network read; queues nothing
   signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: the wip, when the target names its branch, and whether it is pushed; each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; mark ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
   signed-orders --targets T [--repo o/r] [--slice ID] [--queue [--as cake-serve]]   with --queue (either form), also queue each order for Bobby's signature with the `#` lines above it as chitin's effect; none is queued if one cannot be served or its effect does not fit; print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero. A target whose `wip` is a branch (wip/*) is read at origin's head now, and its orders, either form, name that commit before `plan` (`... wip <commit> plan <sha256>`): signed-serve bakes from the commit the signed order names, and refuses an order for that target that names none
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*; each cake it starts gets T as $CAKE_TARGETS
@@ -1353,6 +1354,41 @@ fn main() -> Result<()> {
                 bail!(
                     "signed-orders: --plan-order covers every slice of a plan; it does not take --slice"
                 );
+            }
+            // --out DIR (with --plan-order): each target's plan order, its `#` lines and the time it was read, to
+            // DIR/<owner>-<name>.json (written whole, then renamed). A snapshot for readers that make no network read
+            // (cake serve): planning reads origin, GitHub (gets only) and may bake. Nothing is queued or sent.
+            let out = arg(&args, "--out", "");
+            if !out.is_empty() {
+                if !plan_order {
+                    bail!("signed-orders: --out writes plan orders; it needs --plan-order");
+                }
+                if args.iter().any(|a| a == "--queue") {
+                    bail!("signed-orders: --out only records the plan orders; queue them without --out");
+                }
+                std::fs::create_dir_all(&out)?;
+                let mut every = true;
+                for t in &targets.targets {
+                    let (lines, all) = signed::plan_orders(&me.to_string_lossy(), &targets, Some(t.repo.as_str()))?;
+                    let (lines, all) = signed::ready::call_out(&me.to_string_lossy(), &targets, lines, all);
+                    every &= all;
+                    let file = std::path::Path::new(&out).join(format!("{}.json", t.repo.replace('/', "-")));
+                    let snap = json!({
+                        "repo": t.repo,
+                        "at": ts,
+                        "order": lines.iter().find(|l| !l.starts_with('#')),
+                        "comments": lines.iter().filter(|l| l.starts_with('#')).collect::<Vec<_>>(),
+                        "all": all,
+                    });
+                    let tmp = file.with_extension("json.tmp");
+                    std::fs::write(&tmp, format!("{snap}\n"))?;
+                    std::fs::rename(&tmp, &file)?;
+                    println!("{} {}", t.repo, file.display());
+                }
+                if !every {
+                    bail!("a plan cannot be served whole (its snapshot's `#` lines say why)");
+                }
+                return Ok(());
             }
             let (lines, all) = if plan_order {
                 signed::plan_orders(

@@ -2371,3 +2371,26 @@ fn an_order_without_the_wip_commit_of_a_wip_branch_or_naming_another_than_the_pi
     // signed-serve reads no head: nothing was fetched into the clone for it
     assert!(git(&w.work, &["for-each-ref", "refs/cake/wip"]).is_empty());
 }
+
+#[test]
+fn plan_order_out_writes_each_targets_order_for_readers_that_read_no_network() {
+    let w = world();
+    let printed = plan_order_listing(&w);
+    let dir = w.state.parent().unwrap().join("plan-orders");
+    let o = orders(&w, &["--plan-order", "--out", dir.to_str().unwrap(), "--now", "1765600000"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("o-r.json")).unwrap()).unwrap();
+    assert_eq!(v["repo"], "o/r");
+    assert_eq!(v["at"], 1765600000);
+    assert_eq!(v["all"], true);
+    // the same order line `--plan-order` prints, and the same `#` lines of what signing it causes
+    assert_eq!(v["order"].as_str().unwrap(), printed.lines().last().unwrap());
+    let comments: Vec<&str> = printed.lines().filter(|l| l.starts_with('#')).collect();
+    assert_eq!(v["comments"].as_array().unwrap().len(), comments.len(), "{v}");
+    assert!(!dir.join("o-r.json.tmp").exists());
+    for extra in [vec!["--out", dir.to_str().unwrap()], vec!["--plan-order", "--queue", "--out", dir.to_str().unwrap()]] {
+        let o = orders(&w, &extra);
+        assert!(!o.status.success(), "{extra:?} was accepted");
+    }
+}
