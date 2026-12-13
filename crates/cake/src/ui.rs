@@ -61,7 +61,9 @@ use crate::mascots;
 use crate::watch::{Targets, Wip};
 
 pub(crate) mod art;
+pub(crate) mod card;
 use art::{Look, PrState, SliceState};
+use card::{Shape, Stand};
 
 /// Where a page's diff and review links go, and whether `/how` hands off to Changeling. Only
 /// [`Links::Changeling`] (the default) names a tailnet address; the other two are for a crawl that
@@ -475,12 +477,21 @@ pub(crate) struct Need {
     pub(crate) loud: String,
     /// a few words for the first screen
     pub(crate) short: String,
-    /// the whole of it: what is wrong, and the next step; behind the card's "Why" (`/attention`)
+    /// the whole of it: what is wrong, and the next step; for `/api/attention` and the cake of the
+    /// day, never on an `/attention` card
     pub(crate) what: String,
-    /// the card's one line of state (`1 behind main`): the words a screen reader hears for it
-    pub(crate) line: String,
-    /// the card's one action, the words of its one link (`Sign to push`)
-    pub(crate) act: String,
+    /// what it is, as facts: an `/attention` card's line of state and action come from it alone
+    /// ([`card::Card`])
+    pub(crate) shape: Shape,
+}
+
+impl Need {
+    /// The need as one card of typed nodes; `old` is every baker whose reading is old.
+    pub(crate) fn card(&self, old: &[(String, std::time::Duration, bool)]) -> card::Card {
+        let owner = self.repo.split('/').next();
+        let age = old.iter().find(|(o, _, _)| Some(o.as_str()) == owner).map(|(_, age, asked)| (*age, *asked));
+        card::Card::new(&self.repo, &self.name, &self.href, &self.shape, age)
+    }
 }
 
 /// Every cake of one baker, what of it needs him, and how the baker was read.
@@ -683,6 +694,29 @@ const DAY_LOOK: &str = "The cake of the day wears a crown, with sparkles all aro
 /// not right (rule 3) is about the wip of that repository, not about the repository, and the page
 /// says so before the name. Other wip branches beside it (rule 1) are about the repository's
 /// branches, so there the name stands alone: "Too many wips! the wip of" would contradict itself.
+/// One `/attention` card in HTML: a projection of its nodes, each element carrying its node's id
+/// (`data-node`), and no words that are not a node's text. `svg` is the drawing of the cake.
+pub(crate) fn card_html(c: &card::Card, svg: String) -> String {
+    let at = |n: &card::Node| format!("data-node=\"{}\"", esc(&n.id));
+    let badge = c
+        .freshness
+        .as_ref()
+        .map(|n| format!("<p class=\"muted small\" {}>{}</p>", at(n), esc(&n.text)))
+        .unwrap_or_default();
+    format!(
+        "<section class=\"day\" data-node=\"{}\"><div class=\"feature told\"><div aria-hidden=\"true\" {}>{svg}</div><div><h2 class=\"day-name\" {}>{}</h2><p {}>{}</p><p class=\"acts\"><a href=\"{}\" {}>{}</a></p>{badge}</div></div></section>",
+        esc(&c.id),
+        at(&c.art),
+        at(&c.subject),
+        esc(&c.subject.text),
+        at(&c.state),
+        esc(&c.state.text),
+        c.href,
+        at(&c.action),
+        esc(&c.action.text),
+    )
+}
+
 fn day_kind(n: &Need) -> &'static str {
     if n.rule == 2 || n.rule == 3 { "<span class=\"day-kind\">the wip of </span>" } else { "" }
 }
@@ -1762,10 +1796,9 @@ impl Ui {
         r: &Value,
         stood: Option<Value>,
     ) -> Vec<Need> {
-        let need = |rule: u8, line: String, act: &str, loud: String, short: &str, what: String| Need {
+        let need = |rule: u8, shape: Shape, loud: String, short: &str, what: String| Need {
             rule,
-            line,
-            act: act.to_string(),
+            shape,
             repo: c.repo.clone(),
             name: c.name.clone(),
             href: c.href.clone(),
@@ -1782,8 +1815,7 @@ impl Ui {
         if r["other_wips"].as_array().is_some_and(|a| !a.is_empty()) || r["other_wips_more"] == true {
             v.push(need(
                 1,
-                "Other wip branches".to_string(),
-                "Fold the wips",
+                Shape::OtherWips,
                 "Too many wips!".to_string(),
                 "other wip branches",
                 format!(
@@ -1835,21 +1867,20 @@ impl Ui {
                 } else {
                     "BEHIND!".to_string()
                 };
-                let line = if n > 0 { format!("{n} behind {base}") } else { format!("Behind {base}") };
-                let act = if state == st::WAITS_SIGNATURE {
-                    "Sign to push"
+                let stand = if state == st::WAITS_SIGNATURE {
+                    Stand::WaitsSignature
                 } else if state == st::PUSH_REFUSED {
-                    "See why the push failed"
+                    Stand::PushRefused
                 } else {
-                    "Open the cake"
+                    Stand::Stuck
                 };
-                v.push(need(2, line, act, loud, &format!("behind {base}"), what));
+                let shape = Shape::Behind { n, base: base.to_string(), stand };
+                v.push(need(2, shape, loud, &format!("behind {base}"), what));
             }
         } else if behind > 0 {
             v.push(need(
                 2,
-                format!("{behind} behind {base}, standing pending"),
-                "Open the cake",
+                Shape::Behind { n: behind, base: base.to_string(), stand: Stand::Pending },
                 format!("{} behind!", count(behind, "commit")),
                 &format!("behind {base}"),
                 format!(
@@ -1864,8 +1895,7 @@ impl Ui {
         match r.get("plan_slices") {
             Some(Value::Null) if prs > 0 => v.push(need(
                 3,
-                "No plan in the repository".to_string(),
-                "Commit the plan",
+                Shape::NoPlan,
                 "Where is the plan?!".to_string(),
                 "plan not in the repository",
                 format!(
@@ -1875,8 +1905,7 @@ impl Ui {
             )),
             Some(p) if prs > 0 && p.as_u64() == Some(0) => v.push(need(
                 3,
-                "The plan has no slices".to_string(),
-                "Open the cake",
+                Shape::EmptyPlan,
                 "A plan with no slices!".to_string(),
                 "plan has no slices",
                 format!(
@@ -1959,8 +1988,7 @@ impl Ui {
                 slices: c.slices.clone(),
                 loud,
                 short: "waiting only for your key".to_string(),
-                line: format!("{n} on the counter"),
-                act: "Land with your key".to_string(),
+                shape: Shape::Counter(n),
                 what,
             });
         }
@@ -1995,8 +2023,7 @@ impl Ui {
                 slices: c.slices.clone(),
                 loud: "Cut and never served!".to_string(),
                 short: "a slice cut and never served".to_string(),
-                line: format!("{n} cut, never served"),
-                act: "Serve it".to_string(),
+                shape: Shape::Loose(n),
                 what,
             });
         }
@@ -2077,6 +2104,7 @@ impl Ui {
 
     /// `GET /api/attention`: what needs him, in the order every screen shows it.
     fn api_attention(&self) -> Value {
+        let old = self.ask_fresh();
         let needs: Vec<Value> = self
             .needs()
             .iter()
@@ -2090,6 +2118,8 @@ impl Ui {
                     "loud": n.loud,
                     "short": n.short,
                     "what": n.what,
+                    // the card's nodes: the same ids and words as the `/attention` page
+                    "card": n.card(&old).json(),
                 })
             })
             .collect();
@@ -2211,39 +2241,15 @@ impl Ui {
         if page_no > 1 && page_no > needs.len() {
             return None;
         }
-        // what GitHub showed may be behind it already: a small badge beside the words, never over
-        // the drawing, and never a reload of the page
-        let baker = needs.get(page_no - 1).and_then(|n| n.repo.split('/').next());
-        let badge = match old.iter().find(|(o, _, _)| Some(o.as_str()) == baker) {
-            Some((_, age, asked)) => {
-                let mins = age.as_secs() / 60;
-                let (short, long) = if mins < 120 {
-                    (format!("{mins}m"), count(mins, "minute"))
-                } else {
-                    (format!("{}h", mins / 60), count(mins / 60, "hour"))
-                };
-                let (ask, ask_said) = if *asked { (" · refreshing", ", refreshing") } else { ("", "") };
-                format!(
-                    "<p class=\"muted small\"><span aria-hidden=\"true\">{short} old{ask}</span><span class=\"vh\">Read {long} ago{ask_said}.</span></p>"
-                )
-            }
-            None => String::new(),
-        };
-        // one card: a title, one line of state, one action. The why is not on the screen: it is the
-        // action's description (aria-describedby), heard after the action's name.
-        // The drawing is decoration (aria-hidden): the line is what a screen reader hears
+        // one card, a tree of typed nodes (`card::Card`): a title, one line of state, one action,
+        // and how old the reading is as a small badge beside the words, never over the drawing.
+        // Every element is one node and carries its id; the drawing is decoration (aria-hidden)
         let b = match needs.get(page_no - 1) {
             None => day_html(None),
             Some(n) => format!(
-                "<section class=\"day\"><div class=\"feature told\"><div aria-hidden=\"true\">{}</div><div><h2 class=\"day-name\">{kind}{}</h2><p>{}</p><p class=\"acts\"><a href=\"{}\" aria-describedby=\"why\">{}</a></p>{badge}<p id=\"why\" class=\"vh\">{}</p></div></div></section>{}",
-                art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
-                esc(&n.name),
-                esc(&n.line),
-                n.href,
-                esc(&n.act),
-                esc(&n.what),
+                "{}{}",
+                card_html(&n.card(old), art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic")),
                 rotary("/attention", page_no, page_no < needs.len(), "that needs you"),
-                kind = day_kind(n)
             ),
         };
         let dress = Dress { quiet: false, party: !needs.is_empty() };

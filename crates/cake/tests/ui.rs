@@ -126,6 +126,43 @@ fn get(s: &Server, path: &str) -> String {
     body
 }
 
+/// The whole of the `n`th thing that needs him (from 1), as `/api/attention` says it (`what`),
+/// escaped as a page would write it; empty past the end. An `/attention` card says only a line.
+fn said(s: &Server, n: usize) -> String {
+    let (_, r) = request(s, "GET", "/api/attention");
+    let v: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    let what = v["needs"][n - 1]["what"].as_str().unwrap_or("");
+    what.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Every `/attention` card's words with no node: each run of text inside the card's
+/// `<section class="day" ...>` must sit inside an element that carries `data-node`.
+fn text_without_a_node(page: &str) -> Vec<String> {
+    let Some(at) = page.find("<section class=\"day\"") else { return vec![] };
+    let card = &page[at..at + page[at..].find("</section>").unwrap() + "</section>".len()];
+    let (mut stack, mut bad, mut rest) = (Vec::<bool>::new(), vec![], card);
+    while !rest.is_empty() {
+        if let Some(tag) = rest.strip_prefix('<') {
+            let end = tag.find('>').unwrap();
+            let t = &tag[..end];
+            if t.starts_with('/') {
+                stack.pop();
+            } else if !t.ends_with('/') && !t.starts_with('!') {
+                stack.push(t.contains("data-node=\""));
+            }
+            rest = &tag[end + 1..];
+        } else {
+            let end = rest.find('<').unwrap_or(rest.len());
+            let text = rest[..end].trim();
+            if !text.is_empty() && !stack.iter().any(|&b| b) {
+                bad.push(text.to_string());
+            }
+            rest = &rest[end..];
+        }
+    }
+    bad
+}
+
 /// Every internal address (`href` or `src` starting with `/`) reachable from the front page, with
 /// its status and the page that links to it. The one place that says a cake page may not link to
 /// an address the server does not answer.
@@ -530,30 +567,31 @@ fn what_needs_him_is_one_thing_a_screen_with_every_word_and_one_action() {
     let s = start_full();
     let a = get(&s, "/attention");
     assert!(a.contains("<h1>What needs you</h1>"), "{a}");
-    assert!(a.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{a}");
-    // one card: a title, one line of state, one action; the why only as the action's description;
-    // the drawing hidden
-    assert!(a.contains("<p>Other wip branches</p><p class=\"acts\"><a href=\"/c/o/gamma\" aria-describedby=\"why\">Fold the wips</a></p>"), "{a}");
-    assert!(a.contains("<p id=\"why\" class=\"vh\">o/gamma has other wip branches"), "{a}");
-    assert!(a.contains("<div class=\"feature told\"><div aria-hidden=\"true\"><svg"), "{a}");
+    assert!(said(&s, 1).contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."));
+    // one card of nodes: a title, one line of state, one action, each element with its node's id;
+    // the why is not on the card (the API has it); the drawing hidden
+    assert!(a.contains("<h2 class=\"day-name\" data-node=\"need/o/gamma/other-wips/subject\">gamma</h2><p data-node=\"need/o/gamma/other-wips/state\">Other wip branches</p><p class=\"acts\"><a href=\"/c/o/gamma\" data-node=\"need/o/gamma/other-wips/action\">Fold the wips</a></p>"), "{a}");
+    assert!(!a.contains("o/gamma has other wip branches") && !a.contains("<details") && !a.contains("aria-describedby=\"why\""), "{a}");
+    assert!(a.contains("<section class=\"day\" data-node=\"need/o/gamma/other-wips\"><div class=\"feature told\"><div aria-hidden=\"true\" data-node=\"need/o/gamma/other-wips/art\"><svg"), "{a}");
     assert!(!a.contains("Open the gamma cake"), "{a}");
-    // other wip branches: the name alone
-    assert!(a.contains("<h2 class=\"day-name\">gamma</h2>"), "{a}");
     let a = get(&s, "/attention?page=2");
-    assert!(a.contains("The wip of o/alpha is 3 commits behind main, so no slice can be served. Standing it on main is fleet work, not yours, and it is pending."), "{a}");
+    assert!(said(&s, 2).contains("The wip of o/alpha is 3 commits behind main, so no slice can be served. Standing it on main is fleet work, not yours, and it is pending."));
+    assert!(a.contains("<p data-node=\"need/o/alpha/behind/state\">3 behind main, pending</p>"), "{a}");
     // standing is never his: no card tells him to run cake stand
     assert!(!a.contains("run cake stand"), "{a}");
-    // a wip that is behind, or whose plan is missing: what needs him is the wip, and the heading says so
-    assert!(a.contains("<h2 class=\"day-name\"><span class=\"day-kind\">the wip of </span>alpha</h2>"), "{a}");
+    // the title is the name alone, within the budget
+    assert!(a.contains("<h2 class=\"day-name\" data-node=\"need/o/alpha/behind/subject\">alpha</h2>"), "{a}");
     let a = get(&s, "/attention?page=3");
-    assert!(a.contains("o/beta has pull requests open but its plan is not in the repository."), "{a}");
-    assert!(a.contains("<h2 class=\"day-name\"><span class=\"day-kind\">the wip of </span>beta</h2>"), "{a}");
+    assert!(said(&s, 3).contains("o/beta has pull requests open but its plan is not in the repository."));
+    assert!(a.contains("<p data-node=\"need/o/beta/no-plan/state\">No plan in the repository</p>"), "{a}");
     // a plan that is there but has no slices is not called missing, and its next step is true
     let a = get(&s, "/attention?page=4");
-    assert!(
-        a.contains("o/delta has 1 pull request open, but the plan on its wip (cake/live/pr.toml) has no slices: the whole wip is in the fridge, so no open pull request is one of its slices."),
-        "{a}"
-    );
+    assert!(said(&s, 4).contains("o/delta has 1 pull request open, but the plan on its wip (cake/live/pr.toml) has no slices: the whole wip is in the fridge, so no open pull request is one of its slices."));
+    // every card of the page is nodes: no words outside one
+    for p in 1..=4 {
+        let page = get(&s, &format!("/attention?page={p}"));
+        assert_eq!(text_without_a_node(&page), Vec::<String>::new(), "page {p}: {page}");
+    }
     assert!(!a.contains("not in the repository"), "{a}");
     assert!(!a.contains("class=\"arrow next\""), "{a}");
     // nothing needs him: a cake and three words, no link to nowhere
@@ -616,29 +654,29 @@ fn a_wip_that_stands_itself_needs_him_only_when_its_stand_did_not_finish() {
     }
     // it could not: the item, with the reason
     let s = standing_page(3, T, "wip/x", on, at, rec("left-untouched", 3, "predicted conflict with origin/main in a.txt", NEW));
-    let a = get(&s, "/attention");
+    let a = said(&s, 1);
     assert!(
         a.contains("The wip of o/r is 3 commits behind main. cake tried to stand it and would not, so the wip is as it was: predicted conflict with origin/main in a.txt."),
         "{a}"
     );
     // stood in its clone, the push waiting for his signature
     let s = standing_page(3, T, "wip/x", on, at, rec("stood-push-waits-signature", 3, "o/r is an Empathic repository", NEW));
-    let a = get(&s, "/attention");
+    let a = said(&s, 1);
     assert!(a.contains("the push waits for your signed order"), "{a}");
     // a stand that failed after it moved the wip does not say the wip is as it was
     let s = standing_page(3, T, "wip/x", on, at, rec("reice-failed", 3, "re-ice failed: x; the stand was NOT undone: y", NEW));
-    let a = get(&s, "/attention");
+    let a = said(&s, 1);
     assert!(a.contains("could not finish: re-ice failed") && !a.contains("as it was"), "{a}");
     // a stand whose fetch kept failing (skipped passes in a row, no longer transient) counts 0
     // behind: the sentence takes the snapshot's count
     let s = standing_page(3, T, "wip/x", on, at, rec("left-untouched", 0, "fetch failed; the stand was skipped 3 passes in a row", NEW));
-    let a = get(&s, "/attention");
+    let a = said(&s, 1);
     assert!(a.contains("The wip of o/r is 3 commits behind main. cake tried"), "{a}");
     // a stuck stand newer than a snapshot that says 0 behind is still the item, without a count:
     // the fetch that kept failing, and origin without the wip
     for why in ["fetch failed; the stand was skipped 3 passes in a row", "origin has no wip/x, never pushed or deleted there"] {
         let s = standing_page(0, T, "wip/x", on, at, rec("left-untouched", 0, why, NEW));
-        let a = get(&s, "/attention");
+        let a = said(&s, 1);
         assert!(a.contains("The wip of o/r is behind main. cake tried") && a.contains(why), "{why}: {a}");
     }
 }
@@ -656,7 +694,7 @@ fn a_stand_skipped_for_the_lock_or_the_fetch_leaves_the_snapshots_rule() {
         );
         let a = get(&standing_page(0, T, "wip/x", on, at, r.clone()), "/attention");
         assert!(a.contains("Nothing needs you.") && !a.contains("behind main"), "{cause}: {a}");
-        let a = get(&standing_page(3, T, "wip/x", on, at, r), "/attention");
+        let a = said(&standing_page(3, T, "wip/x", on, at, r), 1);
         assert!(a.contains(SNAPSHOT_ITEM) && !a.contains("cake tried"), "{cause}: {a}");
     }
 }
@@ -674,18 +712,18 @@ fn a_missing_unreadable_or_stale_stand_record_falls_back_to_the_snapshot() {
         ("no time", Some(r#"{"state":"not-behind","behind":0,"reason":""}"#.to_string())),
         ("older than the snapshot", rec("not-behind", 0, "", OLD)),
     ] {
-        let a = get(&standing_page(3, T, "wip/x", on, at, record), "/attention");
+        let a = said(&standing_page(3, T, "wip/x", on, at, record), 1);
         assert!(a.contains(SNAPSHOT_ITEM), "{why}: {a}");
     }
     // a snapshot with no time cannot be compared: its own rule
-    let a = get(&standing_page(3, None, "wip/x", on, at, rec("not-behind", 0, "", NEW)), "/attention");
+    let a = said(&standing_page(3, None, "wip/x", on, at, rec("not-behind", 0, "", NEW)), 1);
     assert!(a.contains(SNAPSHOT_ITEM), "{a}");
     // a stale stuck record beside a snapshot that says 0 behind: nothing
     let a = get(&standing_page(0, T, "wip/x", on, at, rec("left-untouched", 3, "conflict", OLD)), "/attention");
     assert!(a.contains("Nothing needs you.") && !a.contains("behind main"), "{a}");
     // a record for another wip branch than the snapshot's is not this row's: the fresh not-behind
     // record would hide the item if it were read, so the snapshot's own item shows the filter
-    let a = get(&standing_page(3, T, "wip/y", on, at, rec("not-behind", 0, "", NEW)), "/attention");
+    let a = said(&standing_page(3, T, "wip/y", on, at, rec("not-behind", 0, "", NEW)), 1);
     assert!(a.contains(SNAPSHOT_ITEM), "{a}");
 }
 
@@ -696,14 +734,17 @@ fn a_missing_unreadable_or_stale_stand_record_falls_back_to_the_snapshot() {
 fn a_stuck_stand_speaks_for_a_newer_snapshot_with_the_same_lag() {
     let at = "cake-x/stand.json";
     let on = "stand = true\n";
-    let a = get(&standing_page(3, T, "wip/x", on, at, rec("stood-push-waits-signature", 3, "o/r is an Empathic repository", OLD)), "/attention");
-    assert!(a.contains("the push waits for your signed order") && !a.contains("is pending"), "{a}");
-    assert!(a.contains("<p>3 behind main</p><p class=\"acts\"><a href=") && a.contains("\">Sign to push</a></p>"), "{a}");
+    let s = standing_page(3, T, "wip/x", on, at, rec("stood-push-waits-signature", 3, "o/r is an Empathic repository", OLD));
+    let w = said(&s, 1);
+    assert!(w.contains("the push waits for your signed order") && !w.contains("is pending"), "{w}");
+    let a = get(&s, "/attention");
+    assert!(a.contains("<p data-node=\"need/o/r/behind/state\">3 behind main</p><p class=\"acts\"><a href=") && a.contains(" data-node=\"need/o/r/behind/action\">Sign to push</a></p>"), "{a}");
+    assert_eq!(text_without_a_node(&a), Vec::<String>::new(), "{a}");
     // main moved on since the stand: 4 behind now, the stand saw 3
-    let a = get(&standing_page(4, T, "wip/x", on, at, rec("stood-push-waits-signature", 3, "o/r is an Empathic repository", OLD)), "/attention");
+    let a = said(&standing_page(4, T, "wip/x", on, at, rec("stood-push-waits-signature", 3, "o/r is an Empathic repository", OLD)), 1);
     assert!(a.contains("is 4 commits behind main, so no slice can be served") && !a.contains("signed order"), "{a}");
     // only a stand that did not finish: an old stood-and-pushed record at the same count hides nothing
-    let a = get(&standing_page(3, T, "wip/x", on, at, rec("stood-and-pushed", 3, "", OLD)), "/attention");
+    let a = said(&standing_page(3, T, "wip/x", on, at, rec("stood-and-pushed", 3, "", OLD)), 1);
     assert!(a.contains(SNAPSHOT_ITEM), "{a}");
 }
 
@@ -729,14 +770,14 @@ fn a_shop_row_with_no_target_reads_its_stand_record_beside_the_snapshots() {
         })
     };
     let pending = "The wip of o/q is 3 commits behind main, so no slice can be served.";
-    let a = get(&page(3, "wip/x", None), "/attention");
+    let a = said(&page(3, "wip/x", None), 1);
     assert!(a.contains(pending), "{a}");
-    let a = get(&page(3, "wip/x", rec("stood-push-waits-signature", 3, "o/q is an Empathic repository", NEW)), "/attention");
+    let a = said(&page(3, "wip/x", rec("stood-push-waits-signature", 3, "o/q is an Empathic repository", NEW)), 1);
     assert!(a.contains("The wip of o/q is 3 commits behind main. cake stood it in its clone, and the push waits for your signed order"), "{a}");
-    let a = get(&page(3, "wip/x", rec("stood-and-pushed", 3, "", NEW)), "/attention");
+    let a = said(&page(3, "wip/x", rec("stood-and-pushed", 3, "", NEW)), 1);
     assert!(!a.contains("o/q is 3 commits behind"), "{a}");
     // a record for another wip branch is not this row's
-    let a = get(&page(3, "wip/y", rec("stood-and-pushed", 3, "", NEW)), "/attention");
+    let a = said(&page(3, "wip/y", rec("stood-and-pushed", 3, "", NEW)), 1);
     assert!(a.contains(pending), "{a}");
 }
 
@@ -745,15 +786,15 @@ fn a_shop_row_with_no_target_reads_its_stand_record_beside_the_snapshots() {
 #[test]
 fn the_page_reads_the_stand_record_where_the_entry_names_it() {
     let extra = "stand_record = 'ROOT/elsewhere/r.json'\n";
-    let a = get(
+    let a = said(
         &standing_page(3, T, "wip/x", extra, "elsewhere/r.json", rec("left-untouched", 3, "a conflict in a.txt", NEW)),
-        "/attention",
+        1,
     );
     assert!(a.contains("cake tried to stand it and would not, so the wip is as it was: a conflict in a.txt."), "{a}");
     let a = get(&standing_page(3, T, "wip/x", extra, "elsewhere/r.json", rec("stood-and-pushed", 3, "", NEW)), "/attention");
     assert!(a.contains("Nothing needs you.") && !a.contains("behind main"), "{a}");
     // the record beside the plan is not read when the entry names another file
-    let a = get(&standing_page(3, T, "wip/x", extra, "cake-x/stand.json", rec("stood-and-pushed", 3, "", NEW)), "/attention");
+    let a = said(&standing_page(3, T, "wip/x", extra, "cake-x/stand.json", rec("stood-and-pushed", 3, "", NEW)), 1);
     assert!(a.contains(SNAPSHOT_ITEM), "{a}");
     // the same snapshot without `stand = true`: today's item
     let s = start_with(|root| {
@@ -764,7 +805,7 @@ fn the_page_reads_the_stand_record_where_the_entry_names_it() {
         }]});
         std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
     });
-    assert!(get(&s, "/attention").contains("The wip of o/r is 3 commits behind main, so no slice can be served."));
+    assert!(said(&s, 1).contains("The wip of o/r is 3 commits behind main, so no slice can be served."));
 }
 
 /// The layout of the screen of what needs him: the shop's name never lands on its drawn heading,
@@ -1577,12 +1618,14 @@ fn a_page_on_an_old_snapshot_asks_for_a_fresh_one_and_says_so() {
     let root = s.dir.parent().unwrap().to_path_buf();
     let want = root.join("shop-o.json.want");
     assert!(!want.exists());
+    assert!(said(&s, 1).contains("The wip of o/r is 3 commits behind main"));
     let a = get(&s, "/attention");
-    assert!(a.contains("The wip of o/r is 3 commits behind main"), "{a}");
     // only what is true: how old the reading is and that an ask was made, never a promise of when
     // a fresh one comes (only the host loop reads GitHub, and it may not be running)
     // a small badge beside the words, never a sentence over the drawing
-    assert!(a.contains("<span aria-hidden=\"true\">2h old · refreshing</span><span class=\"vh\">Read 2 hours ago, refreshing.</span>"), "{a}");
+    // one node, the same words for the eye and the ear
+    assert!(a.contains("<p class=\"muted small\" data-node=\"shop/o/freshness\">2 hours old, refreshing</p>"), "{a}");
+    assert_eq!(text_without_a_node(&a), Vec::<String>::new(), "{a}");
     assert!(!a.contains("so it may be behind"), "{a}");
     assert!(!a.contains("open this page again"), "{a}");
     // never a reload
@@ -1598,7 +1641,7 @@ fn a_page_on_an_old_snapshot_asks_for_a_fresh_one_and_says_so() {
     let root = s.dir.parent().unwrap().to_path_buf();
     let a = get(&s, "/attention?page=2");
     assert!(!a.contains("refreshing"), "{a}");
-    assert!(!a.contains("h old") && !a.contains("m old"), "{a}");
+    assert!(!a.contains("hours old") && !a.contains("minutes old") && !a.contains("freshness"), "{a}");
     get(&s, "/");
     assert!(!root.join("shop-o.json.want").exists());
 
@@ -1750,16 +1793,16 @@ fn a_slice_cut_and_never_served_needs_him() {
     let window = get(&s, "/?baker=o");
     assert!(window.contains("<span class=\"day-loud\">Too many wips!</span>"), "{window}");
     assert!(!window.contains("Cut and never served!"), "{window}");
-    let first = get(&s, "/attention");
+    let first = said(&s, 1);
     assert!(first.contains("o/wippy has other wip branches"), "{first}");
     // then the slices cut and never served, in the order of the shelf
     let a = get(&s, "/attention?page=2");
-    assert!(a.contains("<p id=\"why\" class=\"vh\">2 slices of o/loose were cut and never served: each is a branch that is pushed and ahead with no pull request, such as idea&lt;1&gt;. Next: serve one as a pull request, or delete its branch if it is done with.</p>"), "{a}");
-    assert!(a.contains("<p>2 cut, never served</p><p class=\"acts\"><a href=\"/c/o/loose\" aria-describedby=\"why\">Serve it</a></p>"), "{a}");
-    let one = get(&s, "/attention?page=3");
-    assert!(one.contains("<p id=\"why\" class=\"vh\">1 slice of o/single was cut and never served: only, a branch that is pushed and ahead with no pull request. Next: serve it as a pull request, or delete the branch if it is done with.</p>"), "{one}");
+    assert!(said(&s, 2).contains("2 slices of o/loose were cut and never served: each is a branch that is pushed and ahead with no pull request, such as idea&lt;1&gt;. Next: serve one as a pull request, or delete its branch if it is done with."));
+    assert!(a.contains("<p data-node=\"need/o/loose/loose/state\">2 cut, never served</p><p class=\"acts\"><a href=\"/c/o/loose\" data-node=\"need/o/loose/loose/action\">Serve it</a></p>"), "{a}");
+    let one = said(&s, 3);
+    assert!(one.contains("1 slice of o/single was cut and never served: only, a branch that is pushed and ahead with no pull request. Next: serve it as a pull request, or delete the branch if it is done with."), "{one}");
     // a repository with no wip and no pull request is on the shelf for its branch, after the others
-    assert!(get(&s, "/attention?page=4").contains("<p id=\"why\" class=\"vh\">1 slice of o/idea-only was cut and never served: x, a branch"));
+    assert!(said(&s, 4).contains("1 slice of o/idea-only was cut and never served: x, a branch"));
     // and no more: nothing is raised for `old`
     assert_eq!(request(&s, "GET", "/attention?page=5").0, 404);
 }
@@ -1796,8 +1839,8 @@ fn mine_says_what_needs_him_and_lists_the_bakers() {
     assert_eq!(b.matches("<h1").count(), 1, "{b}");
     // two kinds, most urgent first; the second kind starts on the second screen of /attention
     assert!(b.contains("<h2 id=\"mine-needs\">What needs you</h2><ul role=\"list\" aria-labelledby=\"mine-needs\"><li><a href=\"/attention?page=1\">1 cake with other wip branches to fold in</a></li><li><a href=\"/attention?page=2\">3 cakes with a slice cut and never served</a></li></ul>"), "{b}");
-    assert!(get(&s, "/attention?page=1").contains("o/wippy has other wip branches"));
-    assert!(get(&s, "/attention?page=2").contains("was cut and never served"));
+    assert!(said(&s, 1).contains("o/wippy has other wip branches"));
+    assert!(said(&s, 2).contains("was cut and never served"));
     assert_eq!(request(&s, "GET", "/attention?page=4").0, 200);
     assert_eq!(request(&s, "GET", "/attention?page=5").0, 404);
     // four cakes on the shelf (the configured target too); three of them need him, one of them twice
@@ -1968,9 +2011,9 @@ fn a_repository_with_only_a_slice_never_served_is_a_whole_cake() {
     assert!(b.contains("spike"), "the screen names the branch: {b}");
     assert_eq!(request(&s, "GET", "/c/o/attic").0, 404);
     // both raise the need, the shelf's order
-    let a = get(&s, "/attention");
+    let a = said(&s, 1);
     assert!(a.contains("1 slice of o/both was cut and never served"), "{a}");
-    assert!(get(&s, "/attention?page=2").contains("1 slice of o/idea was cut and never served"));
+    assert!(said(&s, 2).contains("1 slice of o/idea was cut and never served"));
 }
 
 /// A slice on the counter needs him, and only him: a cake whose repository has pull requests that
@@ -2004,11 +2047,11 @@ fn a_slice_on_the_counter_needs_only_him() {
     // on the counter comes before cut and never served, whatever the order of the shelf
     let window = get(&s, "/?baker=o");
     assert!(window.contains("<span class=\"day-loud\">7 slices on the counter!</span>"), "{window}");
-    let a = get(&s, "/attention");
-    assert!(a.contains("<p id=\"why\" class=\"vh\">7 slices of o/plated are on the counter: pull requests 41, 40, 39 and more, which are ready, with every check passed, and wait only for your key. Next: land them with your key.</p>"), "{a}");
-    let a = get(&s, "/attention?page=2");
-    assert!(a.contains("<p id=\"why\" class=\"vh\">1 slice of o/one is on the counter: pull request 7, which is ready, with every check passed, and waits only for your key. Next: land it with your key.</p>"), "{a}");
-    assert!(get(&s, "/attention?page=3").contains("1 slice of o/loose was cut and never served"));
+    let a = said(&s, 1);
+    assert!(a.contains("7 slices of o/plated are on the counter: pull requests 41, 40, 39 and more, which are ready, with every check passed, and wait only for your key. Next: land them with your key."), "{a}");
+    let a = said(&s, 2);
+    assert!(a.contains("1 slice of o/one is on the counter: pull request 7, which is ready, with every check passed, and waits only for your key. Next: land it with your key."), "{a}");
+    assert!(said(&s, 3).contains("1 slice of o/loose was cut and never served"));
     assert_eq!(request(&s, "GET", "/attention?page=4").0, 404);
     // /mine counts the kind
     let mine = get(&s, "/mine");
@@ -2054,6 +2097,36 @@ fn a_slice_on_the_counter_needs_only_him() {
 }
 
 /// The body of a plain reply: what follows the blank line after the head.
+/// The same card on every surface: `/api/attention` gives each need its card of nodes, and the
+/// page shows those ids with those words; each card keeps its budget (a title of 1 to 3 words, a
+/// line of at most 6, exactly one action).
+#[test]
+fn every_card_is_the_same_nodes_on_the_page_and_in_the_api_and_keeps_its_budget() {
+    let s = start_full();
+    let (_, r) = request(&s, "GET", "/api/attention");
+    let v: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    let needs = v["needs"].as_array().unwrap();
+    assert!(needs.len() >= 4, "{r}");
+    for (i, n) in needs.iter().enumerate() {
+        let card = &n["card"];
+        let page = get(&s, &format!("/attention?page={}", i + 1));
+        let words = |k: &str| card[k]["text"].as_str().unwrap().split_whitespace().count();
+        assert!((1..=3).contains(&words("subject")), "{card}");
+        assert!((1..=6).contains(&words("state")), "{card}");
+        assert!(words("action") > 0, "{card}");
+        assert_eq!(card["art"]["role"], "art", "{card}");
+        for k in ["subject", "state", "action"] {
+            assert_eq!(card[k]["role"], k, "{card}");
+            let (id, text) = (card[k]["id"].as_str().unwrap(), card[k]["text"].as_str().unwrap());
+            assert!(id.starts_with(card["id"].as_str().unwrap()), "{card}");
+            assert!(page.contains(&format!("data-node=\"{id}\">{text}</")), "{k} {id}: {page}");
+        }
+        assert!(page.contains(&format!("<a href=\"{}\" data-node=", card["action"]["href"].as_str().unwrap())), "{page}");
+        assert_eq!(page.matches("/action\"").count(), 1, "one action: {page}");
+        assert_eq!(text_without_a_node(&page), Vec::<String>::new(), "{page}");
+    }
+}
+
 fn body_of(reply: &str) -> &str {
     reply.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("")
 }
