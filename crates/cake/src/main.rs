@@ -80,7 +80,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
   shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE] [--repo o/r [--as USER]]   (--repo: that one repo only, no listing of the owner, no /user call and none of the owner-wide reads, for a token that sees only it) every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only. The snapshot also holds the owner's bakehouse (one GraphQL read): every non-archived repo the token sees, ranked by its default branch's last commit, with fork, mirror, push rights (whether cake can serve there), GitHub's language colours and topics, its workspace packages (crates/*, packages/*), its description as GitHub renders it, the take-aways other repos' plans label for it (`take-away:<repo>`), and storefront art seeded from the owner; --no-forks, --no-mirrors and --recent-days N leave repos out of the window and count them; --as LOGIN is whose wip and PRs (default: the token's login)
   shop --targets T [--out-dir DIR]   one shop snapshot per bakehouse: each owner of a [[wip]] target and each [[bakehouse]] table (owner, gh_user, no_forks, no_mirrors, recent_days, branch), written as DIR/shop-<owner>.json (DIR defaults to T's directory); a bakehouse with gh_user is read with that gh login's token, set for its run alone
-  serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]... [--demo | --public]   (--demo: no diff link; --public: diff links to github.com; neither names a tailnet address, for a crawl that is published) read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only, no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
+  serve ui --targets T --listen LOOPBACK:PORT [--allow-host NAME]... [--demo | --public]   (--demo: no diff link; --public: diff links to github.com; neither names a tailnet address, for a crawl that is published) read-mostly HTTP pages (targets, stacks, slices, hunks, derived PR bodies, drift vs the `cake fetch` files github.pulls.json/github.stacks.json beside each plan, fridge, pins); GET only (POST on /mcp alone, its tools read too), no GitHub calls; a non-loopback --listen is refused and a Host header must be localhost, *.localhost, a loopback IP or an --allow-host
+  serve tool --targets T [NAME [KEY=VALUE]...]   run one of the shop's tools (the ones /mcp and each screen's WebMCP serve) and print its text; with no NAME, list them as JSON
   deps    what a slice needs from a later owner (a name it uses, a new field's initializers) and the cake move that fixes it; ice refuses such a plan
   land ... --signatures-ruling <chitin msg id>   the repo the ruling names (bdelanghe/home, bdelanghe/cake): an all-green, pinned landing passes the rules for cake's unsigned slice commits (Bobby's standing ruling); each landing's audit line cites it
   land ... [--sign auto|touch-id|passkey] [--sign-wait SECONDS]   empathic/*: cake merges nothing there without Bobby's own signature over exactly the merge it sends, `cake land: squash-merge <repo>#<n> into <base> at head <sha>`. cake shows that line and asks for the signature itself, by Touch ID on Bobby's Mac; if that is cancelled or there is no signer, nothing is sent. Only a build with the `passkey` feature (the packaged cake has none, and no setting turns it on) also takes `--sign passkey`, and when Touch ID is cancelled or absent prints ONE https link to sign with a passkey (works from iPhone), then waits --sign-wait seconds (default 900; 0 prints the link and stops). The gate is cake's own; GitHub does not enforce it. The signature is verified against Bobby's key compiled into cake, recorded in the audit line and named in the squash commit. No chitin message id is involved
@@ -165,6 +166,19 @@ fn read_plan(plan: impl AsRef<std::path::Path>) -> Result<String> {
             plan.display()
         )
     })
+}
+
+/// The shop as `cake serve ui` and `cake serve tool` read it: the targets file `t`, and the
+/// snapshots `cake shop` writes beside it.
+fn shop_ui(t: &str, allow: Vec<String>) -> Result<ui::Ui> {
+    let targets_path = std::path::Path::new(t);
+    let shop_dir = targets_path.parent().map(std::path::Path::to_path_buf);
+    Ok(ui::Ui::new(
+        std::env::current_exe()?.to_string_lossy().to_string(),
+        ui::load_targets(targets_path)?,
+        allow,
+        shop_dir,
+    ))
 }
 
 fn arg(args: &[String], flag: &str, default: &str) -> String {
@@ -2050,6 +2064,41 @@ fn main() -> Result<()> {
             std::io::stdin().read_to_end(&mut bytes)?;
             println!("{}", cake_sign::testkey::sign(&secret, &bytes));
         }
+        Some("serve") if args.get(1).map(String::as_str) == Some("tool") => {
+            // the shop's tools (ui/mcp.rs) from the command line: the same calls /mcp answers
+            let t = arg(&args, "--targets", "");
+            if t.is_empty() {
+                bail!("usage: cake serve tool --targets <toml> [NAME [KEY=VALUE]...]");
+            }
+            let ui = shop_ui(&t, vec![])?;
+            // the words after `tool` that are not flags or a flag's value: the name, then KEY=VALUE
+            let mut words = vec![];
+            let mut i = 2;
+            while i < args.len() {
+                if args[i].starts_with("--") {
+                    i += 2;
+                    continue;
+                }
+                words.push(args[i].clone());
+                i += 1;
+            }
+            let Some((name, rest)) = words.split_first() else {
+                println!("{}", serde_json::to_string_pretty(&ui::mcp::list())?);
+                return Ok(());
+            };
+            let mut input = serde_json::Map::new();
+            for kv in rest {
+                let Some((k, v)) = kv.split_once('=') else {
+                    bail!("serve tool: `{kv}` is not KEY=VALUE");
+                };
+                let v = v.parse::<u64>().map(serde_json::Value::from).unwrap_or_else(|_| v.into());
+                input.insert(k.to_string(), v);
+            }
+            match ui.call_tool(name, &serde_json::Value::Object(input)) {
+                Ok(text) => println!("{text}"),
+                Err(why) => bail!("{name}: {why}"),
+            }
+        }
         Some("serve") if args.get(1).map(String::as_str) == Some("ui") => {
             // read-mostly HTTP (ui.rs): GET only, no GitHub calls; loopback only, Host-checked
             let t = arg(&args, "--targets", "");
@@ -2066,14 +2115,7 @@ fn main() -> Result<()> {
                 .map(|w| w[1].clone())
                 .collect();
             let l = std::net::TcpListener::bind(&listen)?;
-            let targets_path = std::path::Path::new(&t);
-            let shop_dir = targets_path.parent().map(std::path::Path::to_path_buf);
-            let mut ui = ui::Ui::new(
-                std::env::current_exe()?.to_string_lossy().to_string(),
-                ui::load_targets(targets_path)?,
-                allow,
-                shop_dir,
-            );
+            let mut ui = shop_ui(&t, allow)?;
             // --demo / --public: no link to a tailnet address on any page, so a crawl of them can
             // be published (--public: the diff links go to github.com, for repos public there)
             let has = |f: &str| args.iter().any(|a| a == f);

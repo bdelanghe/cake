@@ -2210,3 +2210,155 @@ fn every_screen_registers_read_only_webmcp_tools() {
         assert!(b.matches("Read-only.").count() >= 3, "{p}");
     }
 }
+
+/// POSTs one JSON-RPC message to `/mcp`, with `Origin: origin` when there is one.
+fn mcp(s: &Server, msg: &serde_json::Value, origin: Option<&str>) -> (u16, String) {
+    let body = msg.to_string();
+    let origin = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
+    raw(
+        s,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\n{origin}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+/// The result of one MCP call that worked.
+fn mcp_ok(s: &Server, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let (st, r) = mcp(s, &serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }), None);
+    assert_eq!(st, 200, "{r}");
+    let v: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    assert!(v["error"].is_null(), "{r}");
+    v["result"].clone()
+}
+
+/// `/mcp` speaks MCP over Streamable HTTP with JSON replies: it answers `initialize`, takes a
+/// notification with 202, lists the same tools every screen registers through WebMCP, and a call
+/// gives what the matching `/api` endpoint or screen gives. GET is 405 (there is no stream), and a
+/// call from a page on another site is refused, as a foreign Host is.
+#[test]
+fn mcp_serves_the_same_read_only_tools_as_every_screen() {
+    let s = start_with(|root| {
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "observed_at": "2026-11-22T03:10:00Z", "repos": [],
+            "next": [{ "repo": "r", "number": 7, "step": "To merge", "head": "abc" }, { "repo": "r", "number": 6, "step": "To fix", "head": null }] });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let init = mcp_ok(&s, "initialize", serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } }));
+    assert_eq!(init["serverInfo"]["name"], "cake");
+    assert_eq!(init["protocolVersion"], "2025-06-18");
+    assert!(init["capabilities"]["tools"].is_object());
+    let (st, r) = mcp(&s, &serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), None);
+    assert_eq!(st, 202, "{r}");
+    assert_eq!(body_of(&r), "");
+
+    let tools = mcp_ok(&s, "tools/list", serde_json::json!({}))["tools"].as_array().unwrap().clone();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for want in ["cake_shop", "cake_attention", "cake_show", "cake_next", "cake_open"] {
+        assert!(names.contains(&want), "{want}: {names:?}");
+    }
+    for t in &tools {
+        assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
+        assert!(t["description"].as_str().unwrap().starts_with("Read-only."), "{t}");
+        assert!(t["description"].as_str().unwrap().contains("Same as `cake "), "{t}");
+    }
+    // each screen registers exactly these, by the same names
+    for p in ["/", "/attention", "/how"] {
+        let b = get(&s, p);
+        for n in &names {
+            assert!(b.contains(&format!("\"name\":\"{n}\"")), "{p} does not register {n}");
+        }
+        assert!(b.contains("fetch('/mcp'"), "{p}: the page's tools call /mcp");
+    }
+
+    // a call gives what the matching endpoint gives
+    let call = |name: &str, args: serde_json::Value| mcp_ok(&s, "tools/call", serde_json::json!({ "name": name, "arguments": args }));
+    let text = |r: &serde_json::Value| r["content"][0]["text"].as_str().unwrap().to_string();
+    let shop = call("cake_shop", serde_json::json!({}));
+    assert_eq!(shop["isError"], false);
+    let api: serde_json::Value = serde_json::from_str(body_of(&request(&s, "GET", "/api/shop").1)).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&text(&shop)).unwrap(), api);
+    let next = call("cake_next", serde_json::json!({ "repo": "r", "number": 7 }));
+    let next: serde_json::Value = serde_json::from_str(&text(&next)).unwrap();
+    assert_eq!(next["bakers"][0]["next"], serde_json::json!([{ "repo": "r", "number": 7, "step": "To merge", "head": "abc" }]), "{next}");
+    assert_eq!(next["bakers"][0]["observed_at"], "2026-11-22T03:10:00Z");
+    let (_, r) = request(&s, "GET", "/api/next?repo=r");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(body_of(&r)).unwrap()["bakers"][0]["next"].as_array().unwrap().len(), 2, "{r}");
+    let how = call("cake_open", serde_json::json!({ "path": "/how" }));
+    assert_eq!(how["isError"], false);
+    assert!(text(&how).contains("How cake works") && !text(&how).contains("</"), "{how}");
+    assert_eq!(call("cake_open", serde_json::json!({ "path": "/nothing" }))["isError"], true);
+    assert_eq!(call("cake_open", serde_json::json!({ "path": "//evil.example/" }))["isError"], true);
+    assert_eq!(call("cake_show", serde_json::json!({ "n": 99 }))["isError"], true);
+
+    // an unknown tool or method is a JSON-RPC error; bad JSON is 400
+    let (_, r) = mcp(&s, &serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "cake_rm" } }), None);
+    assert!(r.contains("-32602"), "{r}");
+    let (_, r) = mcp(&s, &serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }), None);
+    assert!(r.contains("-32601"), "{r}");
+    let (st, _) = raw(&s, "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n{x\n");
+    assert_eq!(st, 400);
+
+    // no stream, and no other site's page
+    assert_eq!(request(&s, "GET", "/mcp").0, 405);
+    let (st, r) = mcp(&s, &serde_json::json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }), Some("https://evil.example"));
+    assert_eq!(st, 403, "{r}");
+    let (st, _) = mcp(&s, &serde_json::json!({ "jsonrpc": "2.0", "id": 5, "method": "ping" }), Some("http://localhost:8080"));
+    assert_eq!(st, 200);
+    // POST is taken at /mcp only
+    assert_eq!(request(&s, "POST", "/api/shop").0, 405);
+}
+
+/// Every link on every screen is one some tool follows (each tool's `_meta` names its screens):
+/// a new kind of link with no tool fails here. Links to another site (GitHub, Changeling) are
+/// that site's own to serve.
+#[test]
+fn every_link_on_every_screen_has_a_tool() {
+    let s = start();
+    let tools = mcp_ok(&s, "tools/list", serde_json::json!({}))["tools"].as_array().unwrap().clone();
+    let routes: Vec<(String, String)> = tools
+        .iter()
+        .flat_map(|t| {
+            let name = t["name"].as_str().unwrap().to_string();
+            t["_meta"]["cake/routes"].as_array().unwrap().iter().map(move |r| (name.clone(), r.as_str().unwrap().to_string()))
+        })
+        .collect();
+    let matches = |pattern: &str, path: &str| {
+        let p: Vec<&str> = pattern.trim_matches('/').split('/').collect();
+        let l: Vec<&str> = path.trim_matches('/').split('/').collect();
+        if p.last() == Some(&"**") {
+            return l.len() >= p.len() && p[..p.len() - 1].iter().zip(&l).all(|(a, b)| *a == "*" || a == b);
+        }
+        p.len() == l.len() && p.iter().zip(&l).all(|(a, b)| *a == "*" || a == b)
+    };
+    let mut screens = 0;
+    let mut untooled: Vec<String> = vec![];
+    for (page, status, _) in crawl(&s) {
+        if status != 200 {
+            continue;
+        }
+        // bytes, as `crawl` reads them: an image is not UTF-8
+        let mut c = TcpStream::connect(&s.addr).unwrap();
+        c.write_all(format!("GET {page} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).unwrap();
+        let mut bytes = vec![];
+        let _ = c.read_to_end(&mut bytes);
+        let r = String::from_utf8_lossy(&bytes).into_owned();
+        if !r.contains("Content-Type: text/html") {
+            continue;
+        }
+        screens += 1;
+        for a in body_of(&r).split("<a ").skip(1) {
+            let Some(href) = a.split("href=\"").nth(1).and_then(|h| h.split('"').next()) else { continue };
+            let href = href.replace("&amp;", "&");
+            if !href.starts_with('/') || href.starts_with("//") {
+                continue; // another site's
+            }
+            let path = href.split(['?', '#']).next().unwrap_or("/");
+            if !routes.iter().any(|(_, r)| matches(r, path)) {
+                untooled.push(format!("{href} (on {page})"));
+            }
+        }
+    }
+    assert!(screens >= 5, "the crawl saw {screens} screens");
+    assert_eq!(untooled, Vec::<String>::new(), "links no tool follows");
+}

@@ -32,14 +32,16 @@
 //! owner with no such file, or one `cake shop` could not fully write, says so in words and still
 //! shows that owner's configured targets.
 //!
-//! The same data is there for agents and scripts, read-only (GET and HEAD, like everything here):
+//! The same data is there for agents and scripts, read-only (GET and HEAD, like everything here
+//! but `/mcp`, which takes a POSTed JSON-RPC call and still only reads):
 //! `GET /api/` lists the endpoints; `/api/t/<n>` is exactly what `cake show --json` prints for
 //! target n; `/api/shop` (`?baker=<owner>` for one) is built from the same shelf the shop window
 //! shows, and `/api/attention` from the same `needs()` the attention page lists. `GET /events` is
 //! server-sent events: the `/api/shop` body on connect, and again only when it changes, from one
-//! watcher shared by all subscribers. Each screen also registers read-only WebMCP tools
-//! (`cake_shop`, `cake_show`, `cake_attention`) through `document.modelContext` (or
-//! `navigator.modelContext`); each description names the CLI command that prints the same thing.
+//! watcher shared by all subscribers. `POST /mcp` serves the shop's tools over MCP (ui/mcp.rs),
+//! and each screen registers the same tools through WebMCP (`document.modelContext`, or
+//! `navigator.modelContext`), each calling `/mcp`; every link on a screen is followed by some tool,
+//! and each description names the CLI command that prints the same thing.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -61,6 +63,7 @@ use crate::mascots;
 use crate::watch::{Targets, Wip};
 
 pub(crate) mod art;
+pub(crate) mod mcp;
 use art::{Look, PrState, SliceState};
 
 /// Where a page's diff and review links go, and whether `/how` hands off to Changeling. Only
@@ -163,6 +166,15 @@ const WATCH_EVERY: Duration = Duration::from_secs(2);
 const PROVENANCE: &str = "<!--provenance-->";
 const MAX_CONNECTIONS: usize = 16;
 const MAX_REQUEST_BYTES: u64 = 8192;
+
+/// What `read_head` takes from a request: its first line, the `Host` and `Origin` it names, and
+/// the body its `Content-Length` says it has (empty without one).
+struct Head {
+    line: String,
+    host: String,
+    origin: Option<String>,
+    body: Vec<u8>,
+}
 
 /// A `--listen` address must be loopback: the pages are a read of the plans, never for the network.
 pub fn check_loopback(addr: &str) -> Result<()> {
@@ -392,8 +404,10 @@ fn shell(title: &str, h1: &str, doors: &str, body: &str, dress: Dress) -> String
         }
         confetti += "</div>";
     }
+    // the shop's tools for an agent in the page, the same ones `/mcp` serves (ui/mcp.rs)
+    let webmcp = mcp::webmcp_script();
     format!(
-        "{}<body>{}{confetti}<div class=\"shop{}\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\">{}{doors}</header><main><h1{}>{}</h1>{body}</main></div>{WEBMCP_SCRIPT}</body></html>",
+        "{}<body>{}{confetti}<div class=\"shop{}\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\">{}{doors}</header><main><h1{}>{}</h1>{body}</main></div>{webmcp}</body></html>",
         head(title),
         art::sprinkles_svg(),
         // only a page whose heading is not drawn lets the shop's name spill down into `<main>`
@@ -543,19 +557,6 @@ fn count(n: u64, what: &str) -> String {
         format!("{n} {what}s")
     }
 }
-
-/// The read-only WebMCP tools every screen offers an agent in the page: one per CLI verb, each
-/// fetching the matching `/api/*` body (the same JSON the command prints). `document.modelContext`
-/// first, `navigator.modelContext` after it; a browser with neither, or a refusal, is ignored.
-/// No tool writes anything: the shop answers GET and HEAD only.
-const WEBMCP_SCRIPT: &str = "<script type=\"text/javascript\">(function(){var c=document.modelContext||(navigator&&navigator.modelContext);if(!c||typeof c.registerTool!=='function')return;\
-var A={readOnlyHint:true,untrustedContentHint:true};\
-function get(u){return fetch(u,{headers:{accept:'application/json'}}).then(function(r){return r.text()}).then(function(t){return{content:[{type:'text',text:t}]}})}\
-function reg(t){try{Promise.resolve(c.registerTool(t)).catch(function(){})}catch(e){}}\
-reg({name:'cake_shop',title:'Cakes in the shop',description:'Read-only. Every cake in the shop, by baker, with its slices. Same data as `cake shop --owner <owner> --json`. Optional baker narrows it to one owner.',inputSchema:{type:'object',properties:{baker:{type:'string'}}},annotations:A,execute:function(a){var b=a&&a.baker;return get('/api/shop'+(b?'?baker='+encodeURIComponent(b):''))}});\
-reg({name:'cake_show',title:'One cake',description:'Read-only. One cake and its slices, n being the target number from cake_shop. Same data as `cake show --json`.',inputSchema:{type:'object',properties:{n:{type:'integer',minimum:0}},required:['n']},annotations:A,execute:function(a){return get('/api/t/'+encodeURIComponent(String(a&&a.n)))}});\
-reg({name:'cake_attention',title:'What needs attention',description:'Read-only. What needs him, most urgent first. Same data as `cake show --foryou --json`.',inputSchema:{type:'object',properties:{}},annotations:A,execute:function(){return get('/api/attention')}});\
-})()</script>";
 
 /// Rewrites each `<time data-local>` as the day it is in the viewer's own time zone (`1 December`).
 const LOCAL_DAY_SCRIPT: &str ="<script>for(const t of document.querySelectorAll('time[data-local]')){const d=new Date(t.dateTime);if(!isNaN(d))t.textContent=d.toLocaleDateString(undefined,{day:'numeric',month:'long'})}</script>";
@@ -2007,6 +2008,7 @@ impl Ui {
                 {"path": "/api/shop", "what": "the cakes of every baker (add ?baker=<owner> for one)", "cli": "cake shop --owner <owner> --json"},
                 {"path": "/api/t/<n>", "what": "one cake's slices, n the target number", "cli": "cake show --json --wip <rev> --repo <clone>"},
                 {"path": "/api/attention", "what": "what needs him, most urgent first", "cli": "cake show --foryou --json"},
+                {"path": "/api/next", "what": "each of his open pull requests' next step, in the repos where one is ready (?baker=, ?repo=, ?number= narrow it)", "cli": "cake serve tool cake_next --targets <toml>"},
                 {"path": "/events", "what": "server-sent events: the /api/shop body on connect, then again only when it changes", "cli": null},
             ],
         })
@@ -2016,6 +2018,38 @@ impl Ui {
     /// (`?baker=<owner>` for one). It is built from the same `shelf` the window uses, so the two
     /// cannot disagree; the snapshot `cake shop --owner <owner> --json` prints is the file behind
     /// it. `None` for an unknown baker.
+    fn api_next(&self, query: &str) -> Value {
+        let want = |k: &str| query_value(query, k).filter(|v| !v.is_empty());
+        let bakers: Vec<Value> = self
+            .shop_owners()
+            .into_iter()
+            .filter(|o| want("baker").is_none_or(|b| *o == b || ref_path(o) == b))
+            .map(|owner| {
+                let snap = self.shop_snapshot(&owner).unwrap_or_default();
+                let mut baker = serde_json::json!({
+                    "owner": owner,
+                    "observed_at": snap.get("observed_at").or_else(|| snap.get("observed")),
+                });
+                if let Some(rows) = snap["next"].as_array() {
+                    let rows: Vec<&Value> = rows
+                        .iter()
+                        .filter(|r| want("repo").is_none_or(|v| r["repo"] == v))
+                        .filter(|r| want("number").is_none_or(|v| r["number"].to_string() == v))
+                        .collect();
+                    baker["next"] = serde_json::json!(rows);
+                }
+                if let Some(e) = snap.get("next_error") {
+                    baker["next_error"] = e.clone();
+                }
+                baker
+            })
+            .collect();
+        serde_json::json!({
+            "covers": "his open pull requests in the repos where one is ready, as his last `cake shop` read them; a baker with no `next` has not been read",
+            "bakers": bakers,
+        })
+    }
+
     fn api_shop(&self, query: &str) -> Option<Value> {
         let want = query_value(query, "baker");
         let mut bakers = Vec::new();
@@ -2922,7 +2956,7 @@ impl Ui {
 
     /// The request line and the Host header, read within MAX_REQUEST_BYTES; `Err(status)` for a
     /// request that is too long or has no end to its head.
-    fn read_head(s: &TcpStream) -> Result<(String, String), &'static str> {
+    fn read_head(s: &TcpStream) -> Result<Head, &'static str> {
         let mut r = BufReader::new(s.take(MAX_REQUEST_BYTES));
         let mut line = String::new();
         let n = r.read_line(&mut line).map_err(|_| "400 Bad Request")?;
@@ -2934,6 +2968,8 @@ impl Ui {
             });
         }
         let mut host = String::new();
+        let mut origin = None;
+        let mut length: u64 = 0;
         loop {
             let mut h = String::new();
             let n = r.read_line(&mut h).map_err(|_| "400 Bad Request")?;
@@ -2944,12 +2980,102 @@ impl Ui {
                 break;
             }
             if let Some((k, v)) = h.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("host") {
+                let k = k.trim();
+                if k.eq_ignore_ascii_case("host") {
                     host = v.trim().to_string();
+                } else if k.eq_ignore_ascii_case("origin") {
+                    origin = Some(v.trim().to_string());
+                } else if k.eq_ignore_ascii_case("content-length") {
+                    length = v.trim().parse().map_err(|_| "400 Bad Request")?;
                 }
             }
         }
-        Ok((line, host))
+        // the body, from the same reader (it may already hold some of it), within the same bound
+        // as the head: only `/mcp` reads one, and a call to it is small
+        let mut body = vec![];
+        if length > 0 {
+            r.take(length).read_to_end(&mut body).map_err(|_| "400 Bad Request")?;
+            if (body.len() as u64) < length {
+                return Err("413 Payload Too Large");
+            }
+        }
+        Ok(Head { line, host, origin, body })
+    }
+
+    /// `/mcp`: the shop's tools (ui/mcp.rs) over MCP's Streamable HTTP, JSON replies only, so a
+    /// GET (a stream) is 405. POST is taken here and nowhere else. A request whose `Origin` is not
+    /// a name the shop answers to is refused, as the Host already is (DNS rebinding).
+    fn mcp(&self, s: &mut TcpStream, method: &str, origin: Option<&str>, body: &[u8]) -> Result<()> {
+        let send = |s: &mut TcpStream, status: &str, body: &str| -> Result<()> {
+            let ct = if body.is_empty() { "" } else { "Content-Type: application/json\r\n" };
+            write!(
+                s,
+                "HTTP/1.1 {status}\r\n{ct}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: POST\r\n\r\n{body}",
+                body.len()
+            )?;
+            drain(s);
+            Ok(())
+        };
+        let origin_host = origin.map(|o| o.split_once("://").map(|(_, h)| h).unwrap_or(o));
+        if origin_host.is_some_and(|h| !host_ok(h, &self.allow_hosts)) {
+            return send(s, "403 Forbidden", &serde_json::json!({ "error": "a page on another site may not call the shop's tools" }).to_string());
+        }
+        if method != "POST" {
+            return send(s, "405 Method Not Allowed", &serde_json::json!({ "error": "POST a JSON-RPC message; this has no stream" }).to_string());
+        }
+        let Ok(msg) = serde_json::from_slice::<Value>(body) else {
+            let e = serde_json::json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "not JSON" } });
+            return send(s, "400 Bad Request", &e.to_string());
+        };
+        match mcp::answer(&msg, &|name, args| self.call_tool(name, args)) {
+            Some(reply) => send(s, "200 OK", &reply.to_string()),
+            None => send(s, "202 Accepted", ""),
+        }
+    }
+
+    /// One tool of ui/mcp.rs, called: the text it gives, or why it cannot, in words.
+    pub(crate) fn call_tool(&self, name: &str, args: &Value) -> Result<String, String> {
+        let text = |k: &str| match &args[k] {
+            Value::String(v) => Some(v.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
+        match name {
+            "cake_shop" => {
+                let q = text("baker").map(|b| format!("baker={b}")).unwrap_or_default();
+                self.api_shop(&q).map(|v| v.to_string()).ok_or_else(|| "no such baker".to_string())
+            }
+            "cake_attention" => Ok(self.api_attention().to_string()),
+            "cake_show" => {
+                let n = text("n").ok_or("n, the target number, is missing")?;
+                let w = self.idx(&n).and_then(|i| self.wip(i)).map_err(|_| "no such target".to_string())?;
+                self.verb(w, &["show"])
+                    .map(|v| v.to_string())
+                    .map_err(|e| format!("this target cannot be shown right now: {}", plain_why("This target", &e)))
+            }
+            "cake_next" => {
+                let mut q = vec![];
+                for k in ["baker", "repo", "number"] {
+                    if let Some(v) = text(k) {
+                        q.push(format!("{k}={v}"));
+                    }
+                }
+                Ok(self.api_next(&q.join("&")).to_string())
+            }
+            "cake_open" => {
+                let target = text("path").ok_or("path, the link to follow, is missing")?;
+                let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                if !path.starts_with('/') || path.starts_with("//") {
+                    return Err("path is a link of the shop, starting with one /".to_string());
+                }
+                match self.route(path, query) {
+                    Ok(Some(html)) => Ok(mcp::page_text(&html)),
+                    Ok(None) => Err("there is no such screen in the cake shop".to_string()),
+                    Err(e) => Err(plain_error("This screen", &e)),
+                }
+            }
+            _ => Err(format!("no such tool: {name}")),
+        }
     }
 
     /// `/api/*` and `/events`: the same data as the screens, as JSON, for agents and scripts.
@@ -2977,6 +3103,7 @@ impl Ui {
                 None => ("404 Not Found", err("no such baker")),
             },
             ["attention"] => ("200 OK", self.api_attention().to_string()),
+            ["next"] => ("200 OK", self.api_next(query).to_string()),
             // exactly what `cake show --json` prints for the target
             ["t", n] => match self.idx(n).and_then(|i| self.wip(i)) {
                 Err(_) => ("404 Not Found", err("no such target")),
@@ -3076,7 +3203,7 @@ impl Ui {
             drain(s);
             Ok(())
         };
-        let (line, host) = match Self::read_head(&s) {
+        let Head { line, host, origin, body } = match Self::read_head(&s) {
             Ok(x) => x,
             Err(status) => return refuse(&mut s, status),
         };
@@ -3103,6 +3230,9 @@ impl Ui {
             }
             drain(&mut s);
             return Ok(());
+        }
+        if path == "/mcp" {
+            return self.mcp(&mut s, method, origin.as_deref(), &body);
         }
         if path == "/api" || path.starts_with("/api/") || path == "/events" {
             return self.api(&mut s, method, path, query);
