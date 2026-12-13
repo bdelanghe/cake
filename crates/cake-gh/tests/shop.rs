@@ -631,3 +631,47 @@ fn a_pull_request_on_the_counter_waits_only_on_his_key() {
     let mut post = |_: &Value| -> anyhow::Result<Value> { Ok(json!({ "repository": { "pullRequests": null } })) };
     assert!(counter(&mut post, "o", &names, "u").is_err());
 }
+
+/// A repo nobody pushed to since the last read is not asked again: its row (or that it had none)
+/// comes from `loose_seen`. A repo pushed to is asked, and a `loose_seen` from a full read over
+/// fifteen minutes ago lends nothing, so whatever changes with no push shows up that late at most.
+#[test]
+fn a_repo_nobody_pushed_to_since_the_last_read_is_not_asked_again() {
+    use cake_gh::shop::{LOOSE_REUSE_SECS, loose_since};
+    let me = json!({ "user": { "login": "bdelanghe" } });
+    let mut asked: Vec<String> = vec![];
+    let mut post = |q: &Value| -> anyhow::Result<Value> {
+        let name = q["variables"]["name"].as_str().unwrap().to_string();
+        asked.push(name.clone());
+        let nodes = if name == "cake" {
+            json!([{ "name": "forgot", "associatedPullRequests": { "totalCount": 0 }, "compare": { "behindBy": 2 },
+                     "target": { "committedDate": "2026-12-08T10:00:00Z", "author": me, "committer": me } }])
+        } else {
+            json!([])
+        };
+        Ok(json!({ "repository": { "refs": { "totalCount": nodes.as_array().unwrap().len(), "nodes": nodes } } }))
+    };
+    let now = 1_796_860_800;
+    let repos = |pie: &str| {
+        vec![
+            json!({ "name": "cake", "default_branch": "main", "pushed_at": "2026-12-09T02:52:36Z" }),
+            json!({ "name": "pie", "default_branch": "main", "pushed_at": pie }),
+        ]
+    };
+    let (first, seen) = loose_since(&mut post, "o", &repos("2026-12-09T00:00:00Z"), "wip/bdelanghe", "bdelanghe", now, None).unwrap();
+    assert_eq!(first.len(), 1);
+    // a repo with nothing loose is kept too, so it is not asked again either
+    assert_eq!(seen.repos.len(), 2);
+    assert_eq!(seen.at, now);
+    // pie was pushed to, cake was not: only pie is asked, cake's row comes back as it was
+    let (again, seen2) =
+        loose_since(&mut post, "o", &repos("2026-12-10T00:00:00Z"), "wip/bdelanghe", "bdelanghe", now + 60, Some(&seen)).unwrap();
+    assert_eq!(again, first);
+    // the full read's time stays, so the next full read is fifteen minutes after it, not after this one
+    assert_eq!(seen2.at, now);
+    // too old to lend anything: both are asked
+    loose_since(&mut post, "o", &repos("2026-12-10T00:00:00Z"), "wip/bdelanghe", "bdelanghe", now + LOOSE_REUSE_SECS, Some(&seen2))
+        .unwrap();
+    drop(post);
+    assert_eq!(asked, vec!["cake", "pie", "pie", "cake", "pie"]);
+}

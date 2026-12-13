@@ -6,7 +6,7 @@
 //! `wip/` branches.
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bakehouse::Post;
@@ -363,7 +363,7 @@ pub const LOOSE_NOT: [&str; 3] = ["wip/", "backup/", "stand/"];
 const LOOSE_QUERY: &str = "query($owner:String!,$name:String!,$default:String!){repository(owner:$owner,name:$name){refs(refPrefix:\"refs/heads/\",first:100,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){totalCount nodes{name associatedPullRequests(first:1){totalCount} compare(headRef:$default){behindBy} target{... on Commit{committedDate author{user{login}} committer{user{login}}}}}}}}";
 
 /// A branch that was cut and never served: commits ahead of the default branch, no pull request.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LooseBranch {
     pub name: String,
     /// commits it has that the default branch does not
@@ -373,7 +373,7 @@ pub struct LooseBranch {
 }
 
 /// The loose branches of one repo.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LooseRow {
     /// the repo's name, without its owner
     pub repo: String,
@@ -395,6 +395,46 @@ pub struct LooseRow {
 /// commit whose email GitHub ties to no account has no login, so it is nobody's; and of a repo
 /// with more than one page of branches only that page is read (`more` says so).
 pub fn loose(post: Post, owner: &str, repos: &[Value], branch: &str, user: &str, now: u64) -> Result<Vec<LooseRow>> {
+    Ok(loose_since(post, owner, repos, branch, user, now, None)?.0)
+}
+
+/// How long a [`LooseSeen`] may stand in for a read: a repo nobody pushed to is not read again
+/// within this long of the last full read. What changes with no push shows up this late at most:
+/// a pull request opened on a loose branch, a branch crossing [`LOOSE_GRACE_SECS`]. Fifteen
+/// minutes is the shop loop's own interval, so a snapshot is never staler than the loop allowed.
+pub const LOOSE_REUSE_SECS: u64 = 900;
+
+/// What a [`loose`] read saw, kept in the snapshot as `loose_seen` so the next read can skip the
+/// repos nobody pushed to since: when the last full read was made, and, for every repo it asked
+/// (one with nothing loose too), that repo's `pushed_at` then and the row it found.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LooseSeen {
+    pub at: u64,
+    pub repos: std::collections::BTreeMap<String, LooseSeenRepo>,
+}
+
+/// One repo of a [`LooseSeen`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LooseSeenRepo {
+    pub pushed_at: String,
+    /// `None`: nothing loose there
+    pub row: Option<LooseRow>,
+}
+
+/// [`loose`], reusing `prior` (the last read's [`LooseSeen`]) for every repo whose `pushed_at` has
+/// not moved, while `prior` is under [`LOOSE_REUSE_SECS`] old; an older one, or none, reads every
+/// repo again. Returns the rows and what this read saw, for the next one.
+pub fn loose_since(
+    post: Post,
+    owner: &str,
+    repos: &[Value],
+    branch: &str,
+    user: &str,
+    now: u64,
+    prior: Option<&LooseSeen>,
+) -> Result<(Vec<LooseRow>, LooseSeen)> {
+    let prior = prior.filter(|p| now.saturating_sub(p.at) < LOOSE_REUSE_SECS);
+    let mut seen = LooseSeen { at: prior.map_or(now, |p| p.at), repos: Default::default() };
     let since = iso_day(now.saturating_sub(LOOSE_DAYS * 86400));
     let settled = iso_second(now.saturating_sub(LOOSE_GRACE_SECS));
     let is = |login: &Value| login.as_str().is_some_and(|l| l.eq_ignore_ascii_case(user));
@@ -403,7 +443,13 @@ pub fn loose(post: Post, owner: &str, repos: &[Value], branch: &str, user: &str,
         let (Some(name), Some(default)) = (r["name"].as_str(), r["default_branch"].as_str()) else {
             continue;
         };
-        if day(r["pushed_at"].as_str().unwrap_or("")) < since.as_str() {
+        let pushed_at = r["pushed_at"].as_str().unwrap_or("");
+        if day(pushed_at) < since.as_str() {
+            continue;
+        }
+        if let Some(s) = prior.and_then(|p| p.repos.get(name)).filter(|s| s.pushed_at == pushed_at) {
+            out.extend(s.row.clone());
+            seen.repos.insert(name.to_string(), s.clone());
             continue;
         }
         let data = post(&json!({"query": LOOSE_QUERY, "variables": {"owner": owner, "name": name, "default": default}}))?;
@@ -435,16 +481,16 @@ pub fn loose(post: Post, owner: &str, repos: &[Value], branch: &str, user: &str,
             }
         }
         named.sort_by(|a, b| b.0.cmp(a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        if !named.is_empty() || older > 0 {
-            out.push(LooseRow {
-                repo: name.to_string(),
-                branches: named.into_iter().map(|(_, b)| b).collect(),
-                older,
-                more: refs["totalCount"].as_u64().unwrap_or(0) > nodes.len() as u64,
-            });
-        }
+        let row = (!named.is_empty() || older > 0).then(|| LooseRow {
+            repo: name.to_string(),
+            branches: named.into_iter().map(|(_, b)| b).collect(),
+            older,
+            more: refs["totalCount"].as_u64().unwrap_or(0) > nodes.len() as u64,
+        });
+        out.extend(row.clone());
+        seen.repos.insert(name.to_string(), LooseSeenRepo { pushed_at: pushed_at.to_string(), row });
     }
-    Ok(out)
+    Ok((out, seen))
 }
 
 /// A repo's default branch with the kinds of rule on it, and one page of its open pull requests,

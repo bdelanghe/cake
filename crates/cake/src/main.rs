@@ -1680,16 +1680,26 @@ fn main() -> Result<()> {
                 }
                 // `loose`: his branches that are ahead and never had a pull request, one GraphQL read for
                 // each repo pushed to lately. When that fails the rest of the snapshot is still written,
-                // with why in `loose_error` and no `loose`.
-                match cake_gh::shop::loose(
+                // with why in `loose_error` and no `loose`. The last snapshot at --out (same owner and
+                // branch) lends its `loose_seen`: a repo nobody pushed to since is not read again.
+                let prior: Option<cake_gh::shop::LooseSeen> = std::fs::read_to_string(arg(&args, "--out", ""))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .filter(|p| p["owner"] == json!(owner) && p["branch"] == json!(branch))
+                    .and_then(|p| serde_json::from_value(p["loose_seen"].clone()).ok());
+                match cake_gh::shop::loose_since(
                     &mut |q: &serde_json::Value| gh_graphql(&client, q),
                     &owner,
                     &listed,
                     &branch,
                     &user,
                     ts,
+                    prior.as_ref(),
                 ) {
-                    Ok(loose) => snapshot["loose"] = json!(loose),
+                    Ok((loose, seen)) => {
+                        snapshot["loose"] = json!(loose);
+                        snapshot["loose_seen"] = json!(seen);
+                    }
                     Err(e) => snapshot["loose_error"] = json!(e.to_string()),
                 }
                 // `counter`: his pull requests that wait only on his key, one GraphQL read for each repo
