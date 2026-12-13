@@ -1176,8 +1176,8 @@ async fn a_request_whose_body_was_not_read_is_never_counted_as_a_loop() {
     for i in 0..5 {
         assert_eq!(on_tcp_chunked(hub.tcp, "POST", "/graphql", &[poller], same).await.0, 200, "send {i}");
     }
-    assert_eq!(hub.sent(), 10);
-    assert!(hub.seen.lock().unwrap()[9].ends_with("0\r\n\r\n"), "the body went on chunked");
+    // the cache (below Budget) reads a small streamed query: the repeats are answered from it
+    assert_eq!(hub.sent(), 6);
 
     // a REST write's small body is read: different comments are different requests
     let comments = "/repos/o/r/issues/7/comments";
@@ -1191,7 +1191,7 @@ async fn a_request_whose_body_was_not_read_is_never_counted_as_a_loop() {
         assert_eq!(on_tcp(hub.tcp, "POST", comments, &[poller], c).await.0, 200);
     }
     assert_eq!(on_tcp(hub.tcp, "POST", comments, &[poller], c).await.0, 429);
-    assert_eq!(hub.sent(), 18);
+    assert_eq!(hub.sent(), 14);
 }
 
 #[tokio::test]
@@ -1314,6 +1314,49 @@ async fn a_background_graphql_query_is_answered_from_the_cache_and_a_key_run_is_
     assert_eq!(t["callers"]["fleet-watch"]["calls"], 3, "{t}");
     assert_eq!(t["callers"]["fleet-watch"]["cached"], 1, "{t}");
     assert_eq!(t["cache"]["graphql"]["hits"], 1, "{t}");
+}
+
+#[tokio::test]
+async fn a_streamed_query_as_gh_input_sends_it_is_read_named_and_kept() {
+    let hub = start().await;
+    // `gh api graphql --input -` streams its body: chunked, no Content-Length
+    let q = r#"{"query":"query Shop { viewer { login } }","variables":{"owner":"o"}}"#;
+    let bg = [("X-Cake-Caller", "cake-shop")];
+    let (status, _, first) = on_tcp_chunked(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert_eq!(status, 200);
+    let seen = hub.seen.lock().unwrap()[0].clone();
+    assert!(seen.ends_with(q), "the query went on whole: {seen}");
+    let lower = seen.to_ascii_lowercase();
+    assert!(lower.contains(&format!("content-length: {}", q.len())), "{seen}");
+    assert!(!lower.contains("transfer-encoding"), "{seen}");
+
+    let (status, head, again) = on_tcp_chunked(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert_eq!((status, again.as_str()), (200, first.as_str()));
+    assert!(head.contains("\r\nx-cake-cache: ttl"), "{head}");
+    assert_eq!(hub.sent(), 1, "GitHub never saw the second");
+
+    let logged = lines(&hub.log);
+    assert_eq!(logged[0]["op"], "Shop", "{logged:?}");
+    assert_eq!(logged[1]["cache"], "ttl", "{logged:?}");
+
+    // a streamed mutation still drops what is kept
+    let m = r#"{"query":"mutation Star { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"}"#;
+    on_tcp_chunked(hub.tcp, "POST", "/graphql", &bg, m).await;
+    let (_, head, _) = on_tcp_chunked(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert!(!head.contains("x-cake-cache"), "{head}");
+    assert_eq!(hub.sent(), 3);
+}
+
+#[tokio::test]
+async fn a_streamed_body_past_the_peek_limit_goes_on_whole() {
+    let hub = start().await;
+    let query = format!(r#"{{"query":"query Big {{ viewer {{ login }} }}","variables":{{"pad":"{}"}}}}"#, "x".repeat(200 << 10));
+    let (status, _, _) = on_tcp_chunked(hub.tcp, "POST", "/graphql", &[("X-Cake-Caller", "cake-shop")], &query).await;
+    assert_eq!(status, 200);
+    let seen = hub.seen.lock().unwrap()[0].clone();
+    let (_, body) = seen.split_once("\r\n\r\n").expect("a head and a body");
+    assert_eq!(dechunk(body), query, "every byte went on, in order");
+    assert_eq!(lines(&hub.log)[0]["op"], Value::Null, "too big to peek at");
 }
 
 #[tokio::test]
