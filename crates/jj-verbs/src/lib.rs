@@ -833,4 +833,49 @@ impl Jj {
             })
         })
     }
+
+    /// The three-way merge of `wip` onto `onto` (from `base`), as jj makes it: the paths it leaves
+    /// conflicted, sorted, and, given a description, the merge written as one commit on `onto`
+    /// whose tree keeps the conflicts (git sees `onto`'s files plus `.jjconflict-*` trees). Like
+    /// all of Jj it moves no git branch; the written commit gets only jj's own `refs/jj/keep/*`.
+    pub fn stand_flat(&self, base: &str, wip: &str, onto: &str, write: Option<&str>) -> Result<StandFlat> {
+        let (b, w, o) = (self.commit_of(base)?, self.commit_of(wip)?, self.commit_of(onto)?);
+        pollster::block_on(async {
+            let merged = MergedTree::merge(Merge::from_vec(vec![
+                (o.tree(), "stand".to_string()),
+                (b.tree(), "base".to_string()),
+                (w.tree(), "wip".to_string()),
+            ]))
+            .await?;
+            let mut conflicts: Vec<String> = merged
+                .conflicts()
+                .map(|(p, _)| p.as_internal_file_string().to_string())
+                .collect();
+            conflicts.sort();
+            let commit = match write {
+                None => None,
+                Some(d) => {
+                    let mut tx = self.repo().start_transaction();
+                    let c = tx
+                        .repo_mut()
+                        .new_commit(vec![o.id().clone()], merged)
+                        .set_description(d)
+                        .write()
+                        .await?;
+                    self.set_repo(tx.commit("cake stand").await?);
+                    Some(c.id().hex())
+                }
+            };
+            Ok(StandFlat { commit, conflicts })
+        })
+    }
+}
+
+/// What [`Jj::stand_flat`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandFlat {
+    /// the merge as one commit on the stand, when asked to write it
+    pub commit: Option<String>,
+    /// the paths the merge leaves conflicted, sorted
+    pub conflicts: Vec<String>,
 }

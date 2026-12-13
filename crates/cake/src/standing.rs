@@ -16,9 +16,13 @@
 //! 3. else the stand of `cake stand --onto origin/<trunk> --flatten --apply` (cake-core
 //!    `stand.rs`): the same proof, the same tree check (the result's tree is the three-way merge
 //!    of the wip and the stand), the same `backup/wip-*` branches for the old tips;
-//! 4. anything that would refuse, a predicted conflict (no side ref is written: cake resolves
-//!    nothing here), a failed tree check, uncommitted changes, a side ref with decisions waiting:
-//!    the wip is left exactly as it was and the reason is reported;
+//! 4. a predicted conflict and nothing else in the way: jj (in-process, in its own repository
+//!    over the clone's git directory, never colocated) stands the wip anyway, and the conflicted
+//!    commit is kept on `refs/cake/retouch/<wip>` with the conflicted files and who resolves them
+//!    (`left-to-retouch`); no branch moves and nothing is pushed, so a conflicted tree never
+//!    reaches origin. Anything else that would refuse, a failed tree check, uncommitted changes,
+//!    a side ref with decisions waiting: the wip is left exactly as it was and the reason is
+//!    reported;
 //! 5. after the stand, the re-ice `cake stand --apply` tells its owner to run: `cake sync --onto
 //!    origin/<trunk> --apply` (when there is a `cake.lock`) and `cake ice`, on the target's own
 //!    plan files. If that fails, the plan files are put back, and the wip too when it is still
@@ -61,10 +65,19 @@ pub const REICE_FAILED: &str = "reice-failed";
 pub const UNTOUCHED: &str = "left-untouched";
 /// the stand failed after it moved the wip, and the wip could not be put back
 pub const STAND_FAILED: &str = "stand-failed";
+/// the stand conflicts, and nothing else refused it: jj's conflicted stand is kept on
+/// [`retouch_ref`] in the clone, and the wip is left as it was (still behind)
+pub const TO_RETOUCH: &str = "left-to-retouch";
 
 /// The states that need the owner on the attention page: cake tried to stand the wip and could
 /// not finish (the push waiting for his signature included).
-pub const STUCK: [&str; 5] = [UNTOUCHED, REICE_FAILED, PUSH_REFUSED, WAITS_SIGNATURE, STAND_FAILED];
+pub const STUCK: [&str; 6] = [UNTOUCHED, TO_RETOUCH, REICE_FAILED, PUSH_REFUSED, WAITS_SIGNATURE, STAND_FAILED];
+
+/// Where a conflicted stand of `wip` is kept in its clone: not a branch, so nothing that bakes,
+/// serves or pushes reads it, and a conflicted tree never reaches a PR head or origin's wip.
+pub fn retouch_ref(wip: &str) -> String {
+    format!("refs/cake/retouch/{wip}")
+}
 
 /// The last stand of a target, beside its plan unless the entry names a `stand_record`: `cake
 /// watch` overwrites it each pass, so there is one record per target, and `cake serve ui` reads
@@ -165,10 +178,35 @@ pub struct Outcome {
     /// and absent, when it was not). At [`SKIPS_BEFORE_ATTENTION`] the skip is no longer transient.
     #[serde(skip_serializing_if = "is_zero")]
     pub skips: u64,
+    /// `left-to-retouch`: the paths jj's stand left conflicted
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+    /// `left-to-retouch`: the ref in the clone that keeps jj's conflicted stand (none on a dry run)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retouch: Option<String>,
+    /// `left-to-retouch`: the commit on that ref
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retouch_commit: Option<String>,
+    /// `left-to-retouch`: who resolves the conflict: the entry's `gh_user`, else the owner the
+    /// wip's name carries (`wip/<owner>`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolver: Option<String>,
+    /// `left-to-retouch`: what the resolver runs next
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+/// Who resolves a conflicted stand of `w`: its declared `gh_user`, else the owner its wip's
+/// name carries.
+fn resolver(w: &Wip) -> String {
+    w.gh_user
+        .clone()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| w.branch.strip_prefix("wip/").unwrap_or(&w.branch).to_string())
 }
 
 /// How many passes in a row `cake watch` may skip a stand (the clone's lock held, origin not
@@ -186,7 +224,8 @@ impl Outcome {
     /// stand only skipped this time ([`Outcome::transient`]) does not.
     pub fn needs_attention(&self) -> bool {
         self.transient.is_none()
-            && [UNTOUCHED, REICE_FAILED, PUSH_REFUSED, STAND_FAILED].contains(&self.state.as_str())
+            && [UNTOUCHED, TO_RETOUCH, REICE_FAILED, PUSH_REFUSED, STAND_FAILED]
+                .contains(&self.state.as_str())
     }
 
     /// One plain line.
@@ -239,6 +278,7 @@ impl Outcome {
             // the reason says whether the stand was undone
             REICE_FAILED => format!("{who}: re-ice failed: {}", self.reason),
             STAND_FAILED => format!("{who}: the stand failed after it moved the wip: {}", self.reason),
+            TO_RETOUCH => format!("{who}: to retouch: {}", self.reason),
             _ => format!("{who}: left untouched: {}", self.reason),
         }
     }
@@ -530,6 +570,11 @@ pub fn stand_target(w: &Wip, o: &Opts) -> Outcome {
         unsigned: false,
         transient: None,
         skips: 0,
+        conflicts: vec![],
+        retouch: None,
+        retouch_commit: None,
+        resolver: None,
+        action: None,
     };
     let done = match Lock::take(&w.clone) {
         Ok(Taken::Mine(_lock)) => attempt(w, o, &mut out),
@@ -564,6 +609,75 @@ fn unpushed(c: &Path, origin_tip: &str, stand_tip: &str, local: &str) -> Result<
         return Ok(vec![]);
     }
     Ok(extra.lines().map(String::from).collect())
+}
+
+/// A stand whose only refusal is its conflicts: jj flattens the wip onto the stand in a jj repo of
+/// its own over the clone's git store (never colocated: no branch, HEAD or checkout of the clone is
+/// read or moved), and the conflicted commit is kept on [`retouch_ref`]. The wip, its checkout and
+/// origin are left exactly as they were, so the wip is still behind and nothing is served or
+/// pushed from the stand. A ref that already holds jj's stand of this same wip on this same stand
+/// is kept as it is. A dry run writes nothing.
+fn retouch(w: &Wip, o: &Opts, out: &mut Outcome, rep: &cake_core::stand::Report) -> Result<()> {
+    let (c, wip) = (&w.clone, w.branch.as_str());
+    let (src, stand_tip) = (rep.rebase.source_tip.as_str(), rep.stand_tip.as_str());
+    let base = git(c, &["merge-base", src, stand_tip])?;
+    let jj = jj_verbs::Jj::open(c)?;
+    let found = jj.stand_flat(&base, src, stand_tip, None)?;
+    if found.conflicts.is_empty() {
+        bail!("git predicts a conflict and jj's merge has none, so cake decides nothing here");
+    }
+    let r = retouch_ref(wip);
+    let who = resolver(w);
+    let files = found.conflicts.join(", ");
+    let action = format!(
+        "`cake stand --wip {wip} --onto {} --fetch --flatten --apply` in {} writes the decisions to a side ref",
+        out.stand,
+        c.display()
+    );
+    let stays = format!(
+        "{wip} and origin are as they were, so the wip is still behind and nothing is served from the stand"
+    );
+    if !o.apply {
+        out.reason = format!(
+            "{} conflicted with {} ({files}); dry run: jj's conflicted stand would be kept on {r}; {stays}; {who} resolves it: {action}",
+            found.conflicts.len(),
+            out.stand
+        );
+    } else {
+        // the same wip on the same stand: the commit an earlier pass kept is kept
+        let kept = commit_of(c, &r).filter(|k| {
+            git(c, &["log", "-1", "--format=%P%n%B", k]).is_ok_and(|m| {
+                m.lines().next() == Some(stand_tip) && m.contains(&format!("{wip} {src} onto"))
+            })
+        });
+        let commit = match kept {
+            Some(k) => k,
+            None => {
+                let desc = format!(
+                    "cake retouch: {wip} {src} onto {} {stand_tip}\n\nconflicted: {files}\n",
+                    out.stand
+                );
+                let made = jj
+                    .stand_flat(&base, src, stand_tip, Some(&desc))?
+                    .commit
+                    .ok_or_else(|| anyhow!("jj wrote no commit"))?;
+                git(c, &["update-ref", "-m", "cake stand: retouch", &r, &made])?;
+                made
+            }
+        };
+        out.reason = format!(
+            "{} conflicted with {} ({files}); jj's conflicted stand is kept on {r} in the clone, never pushed; {stays}; {who} resolves it: {action}",
+            found.conflicts.len(),
+            out.stand
+        );
+        out.retouch = Some(r);
+        out.retouch_commit = Some(commit);
+    }
+    out.state = TO_RETOUCH.into();
+    out.conflicts = found.conflicts;
+    out.resolver = Some(who);
+    out.action = Some(action);
+    Ok(())
 }
 
 fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
@@ -693,9 +807,15 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
             .clone()
             .ok_or_else(|| anyhow!("there is no local {wip} to push"))?;
     } else {
-        // 4. any refusal: the wip stays exactly as it was
+        // 4. any refusal: the wip stays exactly as it was. A stand refused for its conflicts alone
+        // is stood by jj anyway, kept on the retouch ref and never on the wip
         let why = refusals(&rep);
         if !why.is_empty() {
+            if rep.refusals.is_empty() && rep.live_side_ref.is_none() && !rep.rebase.conflicts.is_empty() {
+                return retouch(w, o, out, &rep).map_err(|e| {
+                    anyhow!("{}; jj could not keep the conflicted stand: {e:#}", why.join("; "))
+                });
+            }
             bail!("{}", why.join("; "));
         }
         out.to = rep.rebase.predicted_tip.clone().unwrap_or_default();
