@@ -2036,12 +2036,22 @@ impl Ui {
                     })
                 })
                 .collect();
-            bakers.push(serde_json::json!({
+            let mut baker = serde_json::json!({
                 "owner": owner,
                 "observed": shelf.observed,
                 "readable": shelf.readable,
                 "cakes": cakes,
-            }));
+            });
+            // the next step of each of his open pull requests in the repos where one is ready, as
+            // his last `cake shop` read it, or why that read failed; neither when no snapshot has
+            // one, so a missing read never looks like nothing to do
+            let snap = self.shop_snapshot(&owner).unwrap_or_default();
+            for key in ["next", "next_error"] {
+                if let Some(v) = snap.get(key) {
+                    baker[key] = v.clone();
+                }
+            }
+            bakers.push(baker);
         }
         if want.is_some() && bakers.is_empty() {
             return None;

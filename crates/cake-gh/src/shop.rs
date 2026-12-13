@@ -498,7 +498,77 @@ pub fn loose_since(
 /// review has decided, the signature of every commit (the first 100), and its head commit's
 /// checks. Only rulesets are read; classic branch protection is not, so a repo that asks for
 /// signed commits that way has nothing on the counter.
-const COUNTER_QUERY: &str = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{name rules(first:100){nodes{type}}} pullRequests(states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:DESC}){totalCount nodes{number isDraft baseRefName mergeable reviewDecision author{login} all:commits(first:100){totalCount nodes{commit{signature{isValid}}}} head:commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}";
+const COUNTER_QUERY: &str = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{name rules(first:100){nodes{type}}} pullRequests(states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:DESC}){totalCount nodes{number isDraft baseRefName mergeable reviewDecision author{login} labels(first:20){nodes{name}} all:commits(first:100){totalCount nodes{commit{signature{isValid}}}} head:commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}}}}";
+
+/// What a pull request waits on next, named by the Changeling section that holds it
+/// (bdelanghe/home `programs/changelist-sections.nix`), so its pipeline feed can place a pull
+/// request by cake's record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Step {
+    /// labelled `held` or `no-automerge`: his word decides, whatever else it waits on
+    #[serde(rename = "To sign")]
+    Sign,
+    /// a check failed, it conflicts with its base (where Changeling's rules have no conflict
+    /// query: its To fix is "rebase through cake"), or review asked for changes
+    #[serde(rename = "To fix")]
+    Fix,
+    /// a draft whose checks passed and that merges cleanly
+    #[serde(rename = "To mark ready")]
+    MarkReady,
+    /// a check is still running
+    #[serde(rename = "To wait on CI")]
+    WaitOnCi,
+    /// ready, on the default branch, merges cleanly, review not needed or not blocking, checks
+    /// passed: auto-merge, or the land run when a commit is unsigned
+    #[serde(rename = "To merge")]
+    Merge,
+}
+
+/// One pull request of his and its next step.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StepRow {
+    /// the repo's name, without its owner
+    pub repo: String,
+    pub number: u64,
+    pub step: Step,
+    /// the head commit the step was read at, so whoever acts on it can check the head has not moved
+    pub head: Option<String>,
+}
+
+/// The next step of one pull request node of `COUNTER_QUERY`, from its own fields and the repo's
+/// default branch. None where no step is known: review required (who is asked is not read), a
+/// pull request on another base (a stack), or a state none of the steps covers. A step is given
+/// only where one is known. Labels come first, as Changeling's To sign comes first.
+pub fn next_step(pr: &Value, default: &str) -> Option<Step> {
+    let labels = pr["labels"]["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if labels.iter().any(|l| l["name"] == "held" || l["name"] == "no-automerge") {
+        return Some(Step::Sign);
+    }
+    by_state(pr, default)
+}
+
+/// [`next_step`] from the pull request's state alone, labels aside.
+fn by_state(pr: &Value, default: &str) -> Option<Step> {
+    let checks = &pr["head"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
+    let failed = checks == "FAILURE" || checks == "ERROR";
+    let running = checks == "PENDING" || checks == "EXPECTED";
+    let passed = checks == "SUCCESS";
+    let conflict = pr["mergeable"] == "CONFLICTING";
+    if failed || conflict || pr["reviewDecision"] == "CHANGES_REQUESTED" {
+        return Some(Step::Fix);
+    }
+    if running {
+        return Some(Step::WaitOnCi);
+    }
+    if !passed {
+        return None;
+    }
+    if pr["isDraft"] == true {
+        return Some(Step::MarkReady);
+    }
+    (pr["isDraft"] == false && pr["baseRefName"] == default && pr["reviewDecision"] != "REVIEW_REQUIRED")
+        .then_some(Step::Merge)
+}
 
 /// The pull requests of one repo that are on the counter: plated, and waiting only for his key.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -523,7 +593,21 @@ pub struct CounterRow {
 /// while its parent is still open. A null `repository` is skipped, but `gh` fails the whole read
 /// when a repo has gone, so in practice that is an error for the caller to report.
 pub fn counter(post: Post, owner: &str, names: &[String], user: &str) -> Result<Vec<CounterRow>> {
+    Ok(counter_and_steps(post, owner, names, user)?.0)
+}
+
+/// [`counter`], and from the same reads the next step of each of his open pull requests in those
+/// repos ([`next_step`]), in each repo newest first. The counter is the pull requests whose state
+/// alone is `To merge` (a held one stays on it, as before) in a repo whose default branch requires
+/// signed commits, that have a commit without a valid signature.
+pub fn counter_and_steps(
+    post: Post,
+    owner: &str,
+    names: &[String],
+    user: &str,
+) -> Result<(Vec<CounterRow>, Vec<StepRow>)> {
     let mut out = vec![];
+    let mut steps = vec![];
     for name in names {
         let data = post(&json!({"query": COUNTER_QUERY, "variables": {"owner": owner, "name": name}}))?;
         let repo = &data["repository"];
@@ -537,29 +621,31 @@ pub fn counter(post: Post, owner: &str, names: &[String], user: &str) -> Result<
         let signed_only = repo["defaultBranchRef"]["rules"]["nodes"]
             .as_array()
             .is_some_and(|rules| rules.iter().any(|r| r["type"] == "REQUIRED_SIGNATURES"));
-        if !signed_only {
-            continue;
+        let mut numbers: Vec<u64> = vec![];
+        for p in nodes {
+            let (Some(number), true) =
+                (p["number"].as_u64(), p["author"]["login"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(user)))
+            else {
+                continue;
+            };
+            let all = &p["all"];
+            let commits = all["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let unsigned = commits.is_empty()
+                || all["totalCount"].as_u64().unwrap_or(0) > commits.len() as u64
+                || commits.iter().any(|c| c["commit"]["signature"]["isValid"] != true);
+            if by_state(p, default) == Some(Step::Merge) && signed_only && unsigned {
+                numbers.push(number);
+            }
+            let Some(step) = next_step(p, default) else {
+                continue;
+            };
+            steps.push(StepRow {
+                repo: name.clone(),
+                number,
+                step,
+                head: p["head"]["nodes"][0]["commit"]["oid"].as_str().map(str::to_string),
+            });
         }
-        let numbers: Vec<u64> = nodes
-            .iter()
-            .filter(|p| {
-                let head = &p["head"]["nodes"][0]["commit"];
-                let all = &p["all"];
-                let commits = all["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                let unsigned = commits.is_empty()
-                    || all["totalCount"].as_u64().unwrap_or(0) > commits.len() as u64
-                    || commits.iter().any(|c| c["commit"]["signature"]["isValid"] != true);
-                p["author"]["login"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(user))
-                    && p["isDraft"] == false
-                    && p["baseRefName"] == default
-                    && p["mergeable"] != "CONFLICTING"
-                    && p["reviewDecision"] != "REVIEW_REQUIRED"
-                    && p["reviewDecision"] != "CHANGES_REQUESTED"
-                    && head["statusCheckRollup"]["state"] == "SUCCESS"
-                    && unsigned
-            })
-            .filter_map(|p| p["number"].as_u64())
-            .collect();
         if !numbers.is_empty() {
             out.push(CounterRow {
                 repo: name.clone(),
@@ -568,7 +654,7 @@ pub fn counter(post: Post, owner: &str, names: &[String], user: &str) -> Result<
             });
         }
     }
-    Ok(out)
+    Ok((out, steps))
 }
 
 /// A repo of the owner that does not have the branch but where the user has open PRs: work that is

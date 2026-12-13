@@ -1873,11 +1873,25 @@ fn main() -> Result<()> {
                 }
                 // `counter`: his pull requests that wait only on his key, one GraphQL read for each repo
                 // where a pull request of his is ready. It fails soft, like the two above.
+                // `next`: from the same reads, the next step of each of his open pull requests in
+                // those repos, named by Changeling's section; on failure `next_error`, so a reader
+                // can tell a failed read from nothing to do.
                 let mut plated: Vec<String> = rows.iter().filter(|r| r.prs_ready > 0).map(|r| r.repo.clone()).collect();
                 plated.extend(no_wip.iter().filter(|r| r.pulls.iter().any(|p| !p.draft)).map(|r| r.repo.clone()));
-                match cake_gh::shop::counter(&mut |q: &serde_json::Value| gh_graphql(&client, q), &owner, &plated, &user) {
-                    Ok(counter) => snapshot["counter"] = json!(counter),
-                    Err(e) => snapshot["counter_error"] = json!(e.to_string()),
+                match cake_gh::shop::counter_and_steps(
+                    &mut |q: &serde_json::Value| gh_graphql(&client, q),
+                    &owner,
+                    &plated,
+                    &user,
+                ) {
+                    Ok((counter, next)) => {
+                        snapshot["counter"] = json!(counter);
+                        snapshot["next"] = json!(next);
+                    }
+                    Err(e) => {
+                        snapshot["counter_error"] = json!(e.to_string());
+                        snapshot["next_error"] = json!(e.to_string());
+                    }
                 }
             }
             let html_path = arg(&args, "--html", "");
