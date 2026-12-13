@@ -660,7 +660,7 @@ fn a_stand_left_to_retouch_names_the_ref_the_files_who_and_the_action() {
     });
     let s = standing_page(3, T, "wip/x", "stand = true\n", "cake-x/stand.json", Some(record.to_string()));
     let a = get(&s, "/attention");
-    for want in ["TO RETOUCH!", "2 files conflict: a.txt, b.txt", "refs/cake/retouch/wip/x in its clone", "bob resolves it", "Next: resolve it in its clone."] {
+    for want in ["To retouch: cake stood it with jj", "2 files conflict: a.txt, b.txt", "refs/cake/retouch/wip/x in its clone", "bob resolves it", "Next: resolve it in its clone."] {
         assert!(a.contains(want), "{want}: {a}");
     }
     assert!(!a.contains("COMMITS BEHIND!"), "{a}");
