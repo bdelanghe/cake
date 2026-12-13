@@ -3,6 +3,7 @@ mod account;
 mod approvers;
 mod bakehouses;
 mod budget;
+mod claims;
 mod gh_read;
 mod heads;
 mod hook;
@@ -72,6 +73,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches (a wip that only adds commits touching [fridge] never paths on top of the wip the lock names passes, as `lock iced on <sha>; later commits touch only never paths`)
   plate <slice> / unplate <slice>   a plated slice is done planning: ice --check fails if its tree or PR body moves until it is unplated (cake.pins); pin and unpin are the same verbs
   delegation [status] --state D | delegation propose --state D --from SEAT... --repo OWNER[/REPO]... --act ACT... [--days 1..30] [--apply] | delegation revoke <id> --state D [--apply]   Bobby's standing delegation for cake serve orders (docs/signing.md, \"Standing delegation\"): one Touch ID signature lets the named chitin seats order the named acts (push-slices, open-prs, edit-prs, mark-ready, labels, stacks) in the named owners or repositories for at most 30 days; asking for review, assigning, pushing a wip, a stand order, merging, closing and deleting are never delegated. propose is a dry run that prints the exact text; with --apply it asks Touch ID once and writes D/delegation.json. revoke adds the id to D/delegation-revoked (no signature: it narrows). status says whether it counts
+  claims [list] --state D [--json]   the live claims: which chitin seat is on which pull request, at which head, until when (claims.rs)
+  claims serve --state D [--as cake-claims]   read the cake-claims inbox once and answer each new `claim <owner/repo>#<n> at <head> [for <N>m|<N>h]` or `release <owner/repo>#<n>` on its thread, under the sender chitin verified: a claim holds 2h by default, at most 8h, and lapses unless renewed; a row another seat holds is not taken, and only the holder releases. Writes D/leases.json; reaches no GitHub
   signed-serve --targets T --state D [--as cake-serve] [--apply-delegated]   an order from a sender `senders` does not list is acked unread unless the delegation in D names that sender: then it is checked (the delegation counts, covers the repo, the order's hash is the one computed now, every act it does is one the delegation names), a receipt goes to D/delegated.jsonl, and it is carried out on the path below only with --apply-delegated (without it nothing is sent and the sender is told to queue it for bobby); `cake revoke delegation <id>` from any sender revokes. Send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash, the wip's line and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; a target naming its wip `branch` has the pinned wip force-pushed there first when origin holds another commit (leased on the hashed one, kept on backup/wip-origin-*, never a trunk, only on bobby's own order); then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent. `cake stand <repo> <branch> <old> <new>` (full commit ids), from bobby alone whatever senders lists: one leased fast-forward of a pull request's branch that stand --merge stood, only when the branch is no trunk, origin holds exactly old, new is a merge whose first parent is old and its tree is the merge stand of old on its second parent (signing.md)
   signed-orders --targets T [--repo o/r] --plan-order --out DIR   write each target's plan order, its `#` lines and the time to DIR/<owner>-<name>.json, for readers that make no network read; queues nothing
   signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: the wip, when the target names its branch, and whether it is pushed; each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; mark ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
@@ -123,7 +126,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   undo    put back the last toss
   new --from-pop <dir> [--wip REV] [--out plan.toml] [--github-repo o/r]   a pop's work becomes its own cake: a plan drafted on the pop's stand; refused if it edited a stick file. [meta] repo as `plan` writes it; on an Empathic one Nix stays in the fridge
   (clock: --now <unix seconds> for reproducible output)
-every verb but unpin, signed-serve, delegation and serve ui takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
+every verb but unpin, signed-serve, claims serve, delegation and serve ui takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
 
 /// Other names for verbs, as (alias, verb): the names the verbs had first, beside the words of
 /// the cake flow on `/how`, so both keep working. (`cut` is not here: it is to become today's
@@ -1218,6 +1221,37 @@ fn main() -> Result<()> {
                 println!(
                     "{slice}: plated at tree {tree}; serve marks its PR ready; ice --check holds it still until `cake unplate {slice}`"
                 );
+            }
+        }
+        Some("claims") => {
+            // which seat is on which pull request, said to cake's chitin seat (see claims.rs)
+            let state = PathBuf::from(arg(&args, "--state", ""));
+            if state.as_os_str().is_empty() {
+                bail!("usage: cake claims [list] --state <dir> [--json] | cake claims serve --state <dir> [--as {}]", claims::TITLE);
+            }
+            match args.get(1).map(String::as_str) {
+                Some("serve") => {
+                    let title = arg(&args, "--as", claims::TITLE);
+                    let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
+                    claims::serve_once(&chitin, &title, &state)?;
+                }
+                Some("list") | None => {}
+                Some(w) if w.starts_with("--") => {}
+                Some(w) => bail!("cake claims {w}: not a claims verb (list, serve)"),
+            }
+            if args.get(1).map(String::as_str) != Some("serve") {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+                let live = claims::live(&claims::load(&state)?, now);
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&live)?);
+                } else if live.is_empty() {
+                    println!("no pull request is claimed");
+                } else {
+                    for l in live {
+                        let left = l.expires_at.saturating_sub(now) / 60;
+                        println!("{}#{} {} at {} ({left}m left)", l.repo, l.number, l.holder, &l.head[..l.head.len().min(7)]);
+                    }
+                }
             }
         }
         Some("signed-serve") => {
