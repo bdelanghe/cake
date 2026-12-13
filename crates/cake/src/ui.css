@@ -266,3 +266,23 @@ main .slices>li{text-shadow:none}
 @keyframes land{0%{opacity:0;translate:calc(var(--land-x)*-1) calc(var(--land-y)*-1);rotate:calc(var(--tilt-xxl)*-1)}100%{opacity:1;translate:0 0;rotate:0deg}}
 @keyframes squash{40%{scale:1.12 .75}}
 @keyframes fork{0%{opacity:0;translate:var(--fork-x) 0;rotate:var(--tilt-fork)}100%{opacity:1;translate:0 0;rotate:0deg}}
+/* /ci: one row per concern, one column per repo; a cell is a button that opens its checks below */
+.ci-grid{border-collapse:collapse;font:var(--text-s) var(--round);width:100%}
+.ci-grid th,.ci-grid td{padding:calc(var(--gap)/4);text-align:center;border-bottom:var(--line) solid var(--page-line)}
+.ci-grid th[scope=row]{text-align:start;white-space:nowrap}
+.ci-grid thead th{max-width:calc(var(--tap)*2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ci-band th{text-align:start;color:var(--muted);font-weight:700}
+.ci-cell button{min-width:var(--tap);min-height:var(--tap);border:var(--b) solid var(--ink);border-radius:var(--r);font:700 var(--text-s) var(--round);color:var(--on-layer);cursor:pointer}
+.ci-cell button[aria-current]{outline:var(--b) solid var(--ink);outline-offset:var(--line)}
+.ci-fix button,.ci-unblock button{background:var(--bad-chip)}
+.ci-act button{background:var(--loud)}
+.ci-rerun button{background:var(--m-butter)}
+.ci-pending button{background:var(--wip)}
+.ci-pass button{background:var(--iced)}
+.ci-none{color:var(--muted)}
+.ci-open h2{font-size:var(--text-m)}.ci-open h3{font-size:var(--text-s);color:var(--muted)}
+.ci-rows{list-style:none;padding:0;margin:0;font-size:var(--text-s)}
+.ci-row{display:flex;flex-wrap:wrap;gap:calc(var(--gap)/2);align-items:center}
+.ci-state{font-weight:700}.ci-excerpt{color:var(--muted);font-family:var(--mono)}
+.ci-again{min-height:var(--tap);border:var(--b) solid var(--ink);border-radius:var(--pill);background:var(--m-butter);color:var(--on-layer);font:700 var(--text-s) var(--round)}
+.ci-note,.ci-out{font-size:var(--text-s);color:var(--muted)}
