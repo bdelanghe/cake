@@ -2333,6 +2333,7 @@ fn every_link_on_every_screen_has_a_tool() {
     };
     let mut screens = 0;
     let mut untooled: Vec<String> = vec![];
+    let mut followed: Vec<String> = vec![];
     for (page, status, _) in crawl(&s) {
         if status != 200 {
             continue;
@@ -2356,9 +2357,49 @@ fn every_link_on_every_screen_has_a_tool() {
             let path = href.split(['?', '#']).next().unwrap_or("/");
             if !routes.iter().any(|(_, r)| matches(r, path)) {
                 untooled.push(format!("{href} (on {page})"));
+                continue;
             }
+            // and the tool follows it, query (baker, page) and all
+            let link = href.split('#').next().unwrap_or("/");
+            if followed.iter().any(|f| f == link) {
+                continue;
+            }
+            let r = mcp_ok(&s, "tools/call", serde_json::json!({ "name": "cake_open", "arguments": { "path": link } }));
+            if r["isError"] != false || r["content"][0]["text"].as_str().is_none_or(str::is_empty) {
+                untooled.push(format!("{href} (on {page}): cake_open says {r}"));
+            }
+            followed.push(link.to_string());
         }
     }
     assert!(screens >= 5, "the crawl saw {screens} screens");
+    assert!(followed.iter().any(|f| f.contains('?')), "no link with a query was followed: {followed:?}");
     assert_eq!(untooled, Vec::<String>::new(), "links no tool follows");
+}
+
+/// `cake serve tool` is the same table on the command line: with no name it lists the tools, and
+/// with one it calls it, `key=value` for each argument.
+#[test]
+fn cake_serve_tool_lists_and_calls_the_same_tools() {
+    let s = start();
+    let targets = s.dir.parent().unwrap().join("targets.toml");
+    let run = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .args(["serve", "tool", "--targets"])
+            .arg(&targets)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let list: serde_json::Value = serde_json::from_str(&run(&[])).unwrap();
+    assert!(list.as_array().unwrap().iter().any(|t| t["name"] == "cake_shop"), "{list}");
+    let how = run(&["cake_open", "path=/how"]);
+    assert!(how.contains("How cake works") && !how.contains("</"), "{how}");
+    let out = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .args(["serve", "tool", "cake_open", "path=/nothing", "--targets"])
+        .arg(&targets)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
 }
