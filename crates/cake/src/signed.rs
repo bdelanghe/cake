@@ -1720,8 +1720,19 @@ pub fn serve_once(
                 },
             }
         };
+        // the reply goes on the order's own thread (its conversation, in reply to its msg_id), so a refused or failed
+        // serve shows up where the order was signed, not as an unthreaded line in the sender's inbox
+        let conversation = m["conversation_id"].as_str().unwrap_or("");
+        let thread: Vec<&str> = if conversation.is_empty() {
+            vec![]
+        } else {
+            vec!["--conversation", conversation, "--in-reply-to", id.as_str()]
+        };
         for r in pack(&replies, 780) {
-            run(state, chitin, &["say", "--as", title, from, &r])?;
+            let mut args = vec!["say", "--as", title];
+            args.extend(&thread);
+            args.extend([from, r.as_str()]);
+            run(state, chitin, &args)?;
         }
         let _ = run(state, chitin, &["ack", &id, "done"]);
         std::fs::write(&done_path, format!("{done}{id}\n"))?;
