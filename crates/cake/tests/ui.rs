@@ -1552,7 +1552,7 @@ fn the_sign_wordmark_is_the_readme_wordmark_with_shop_added() {
     }
 }
 
-/// A page opened on a shop snapshot older than a minute asks for a fresh one: it leaves
+/// A page opened on a shop snapshot older than five minutes asks for a fresh one: it leaves
 /// `shop-<owner>.json.want` beside the snapshot for the host loop, and says in words that what it
 /// shows may be behind. It reads nothing from GitHub, and a fresh snapshot asks for nothing.
 #[test]
@@ -1594,6 +1594,16 @@ fn a_page_on_an_old_snapshot_asks_for_a_fresh_one_and_says_so() {
     assert!(!a.contains("What GitHub showed here was read"), "{a}");
     get(&s, "/");
     assert!(!root.join("shop-o.json.want").exists());
+
+    // two minutes old is not old enough: a page fetched every minute must not keep every owner
+    // on a one-minute GitHub read
+    let f = root.join("shop-o.json");
+    let recent = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    std::fs::File::options().write(true).open(&f).unwrap().set_modified(recent).unwrap();
+    for p in ["/", "/attention", "/mine"] {
+        get(&s, p);
+    }
+    assert!(!root.join("shop-o.json.want").exists(), "a two-minute-old snapshot asked for a fresh one");
 }
 
 /// A baker is any owner whose work the shop can read: the owner of a target, and an owner with

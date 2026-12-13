@@ -1225,9 +1225,9 @@ impl Ui {
         })
     }
 
-    /// A page that reads the shop snapshots asks for fresh ones when they are older than a minute
+    /// A page that reads the shop snapshots asks for fresh ones when they are older than five minutes (shop_refresh::FLOOR)
     /// (shop_refresh.rs): it leaves a marker for the host loop, and reads nothing from GitHub
-    /// itself. Every baker whose snapshot is older than a minute: its age, and whether a fresh
+    /// itself. Every baker whose snapshot is older than five minutes (shop_refresh::FLOOR): its age, and whether a fresh
     /// reading has been asked for.
     fn ask_fresh(&self) -> Vec<(String, std::time::Duration, bool)> {
         let Some(dir) = &self.shop_dir else { return vec![] };
@@ -2177,7 +2177,7 @@ impl Ui {
     /// word of it to see (the first screen's cake of the day shows only a name and a few words,
     /// and links here), its one action, and a rotary to the rest. `None` (a 404) past the end.
     ///
-    /// `old`: the bakers whose snapshot is older than a minute (from `ask_fresh`). The card on
+    /// `old`: the bakers whose snapshot is older than five minutes (shop_refresh::FLOOR) (from `ask_fresh`). The card on
     /// screen says how old its own baker's reading is, and that a fresh one was asked for when it
     /// was; it never promises when one comes, since only the host loop reads GitHub.
     fn attention(&self, page_no: usize, old: &[(String, std::time::Duration, bool)]) -> Option<String> {
@@ -2223,7 +2223,7 @@ impl Ui {
     /// read from GitHub yet is said to be so, never counted as nothing. No drawing carries a
     /// fact here: it is the list to hear first.
     ///
-    /// `old`: the bakers whose snapshot is older than a minute (from `ask_fresh`).
+    /// `old`: the bakers whose snapshot is older than five minutes (shop_refresh::FLOOR) (from `ask_fresh`).
     fn mine(&self, old: &[(String, std::time::Duration, bool)]) -> String {
         let shelves = self.shelves();
         // (baker, its cakes, how many of them need him, whether GitHub has been read for it)

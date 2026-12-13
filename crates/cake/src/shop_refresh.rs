@@ -13,8 +13,11 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 /// A page opened on a snapshot younger than this asks for nothing, so reloading a page can never
-/// drive GitHub reads.
-pub const FLOOR: Duration = Duration::from_secs(60);
+/// drive GitHub reads. Five minutes, not one: a page fetched every minute (a tab left open, a
+/// projector reading /attention) kept every owner on a one-minute read, about 40 GraphQL calls
+/// each, which spent most of the shared hourly GraphQL budget on its own. A verb that changes
+/// GitHub still asks at once ([`AskOnExit`]); only a page waits.
+pub const FLOOR: Duration = Duration::from_secs(300);
 
 fn marker(dir: &Path, owner: &str) -> std::path::PathBuf {
     dir.join(format!("shop-{owner}.json.want"))
