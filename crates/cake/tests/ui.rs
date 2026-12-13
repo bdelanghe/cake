@@ -2210,3 +2210,39 @@ fn every_screen_registers_read_only_webmcp_tools() {
         assert!(b.matches("Read-only.").count() >= 3, "{p}");
     }
 }
+
+/// Each baker in `/api/shop` carries the `next` list of their `cake shop` snapshot as it was written
+/// (each open pull request's next step, by Changeling's section name), so the `/events` feed, whose
+/// data is the `/api/shop` body, carries it with its cursor. A failed read passes on as `next_error`,
+/// and with no snapshot there is neither, so a missing read never looks like nothing to do.
+#[test]
+fn the_shop_api_carries_each_pull_requests_next_step() {
+    let next = serde_json::json!([
+        { "repo": "r", "number": 7, "step": "To merge", "head": "abc123" },
+        { "repo": "r", "number": 6, "step": "To fix", "head": null },
+    ]);
+    let s = start_with(|root| {
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": [], "next": next });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let (st, r) = request(&s, "GET", "/api/shop?baker=o");
+    assert_eq!(st, 200, "{r}");
+    let shop: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    assert_eq!(shop["bakers"][0]["owner"], "o", "{r}");
+    assert_eq!(shop["bakers"][0]["next"], next, "{r}");
+
+    let s = start_with(|root| {
+        let snapshot = serde_json::json!({ "owner": "o", "branch": "wip/x", "observed": "2026-11-22", "repos": [], "next_error": "rate limited" });
+        std::fs::write(root.join("shop-o.json"), snapshot.to_string()).unwrap();
+    });
+    let (_, r) = request(&s, "GET", "/api/shop?baker=o");
+    let shop: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    assert_eq!(shop["bakers"][0]["next_error"], "rate limited", "{r}");
+    assert!(shop["bakers"][0].get("next").is_none(), "{r}");
+
+    let s = start();
+    let (_, r) = request(&s, "GET", "/api/shop?baker=o");
+    let shop: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    assert_eq!(shop["bakers"][0]["owner"], "o", "{r}");
+    assert!(shop["bakers"][0].get("next").is_none() && shop["bakers"][0].get("next_error").is_none(), "{r}");
+}

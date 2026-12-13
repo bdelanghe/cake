@@ -6,8 +6,8 @@
 mod common;
 
 use cake_gh::shop::{
-    BATCH, count_pulls, count_slices, counter, heads, heads_data, html, iso_day, loose, render, repos, shop, shop_all,
-    shop_of, shop_one,
+    BATCH, Step, count_pulls, count_slices, counter, counter_and_steps, heads, heads_data, html, iso_day, loose, next_step,
+    render, repos, shop, shop_all, shop_of, shop_one,
 };
 use common::golden;
 use serde_json::{Value, json};
@@ -630,6 +630,81 @@ fn a_pull_request_on_the_counter_waits_only_on_his_key() {
     // a reply with no pull request list is an error, never an empty counter
     let mut post = |_: &Value| -> anyhow::Result<Value> { Ok(json!({ "repository": { "pullRequests": null } })) };
     assert!(counter(&mut post, "o", &names, "u").is_err());
+}
+
+/// Each open pull request of his gets the next step Changeling would file it under, from the same
+/// fields the counter reads, and only where one is known. The counter is the `To merge` ones that
+/// are unsigned in a repo that requires signatures, so the two never disagree.
+#[test]
+fn each_pull_request_of_his_has_the_step_changeling_files_it_under() {
+    let pr = |number: u64, draft: bool, base: &str, state: Value, mergeable: &str, review: Value| {
+        json!({
+            "number": number, "isDraft": draft, "baseRefName": base, "author": { "login": "bdelanghe" },
+            "mergeable": mergeable, "reviewDecision": review,
+            "all": { "totalCount": 1, "nodes": [{ "commit": { "signature": null } }] },
+            "head": { "nodes": [{ "commit": { "oid": format!("h{number}"), "statusCheckRollup": { "state": state } } }] },
+        })
+    };
+    let s = |x: &str| json!(x);
+    let labelled = |mut p: Value, name: &str| {
+        p["labels"] = json!({ "nodes": [{ "name": "wip" }, { "name": name }] });
+        p
+    };
+    let cases = [
+        (pr(1, false, "main", s("SUCCESS"), "MERGEABLE", Value::Null), Some(Step::Merge)),
+        (pr(2, false, "main", s("SUCCESS"), "UNKNOWN", s("APPROVED")), Some(Step::Merge)),
+        (pr(3, false, "main", s("FAILURE"), "MERGEABLE", Value::Null), Some(Step::Fix)),
+        (pr(4, false, "main", s("ERROR"), "MERGEABLE", Value::Null), Some(Step::Fix)),
+        (pr(5, false, "main", s("SUCCESS"), "CONFLICTING", Value::Null), Some(Step::Fix)),
+        (pr(6, true, "main", s("PENDING"), "CONFLICTING", Value::Null), Some(Step::Fix)),
+        (pr(7, false, "main", s("SUCCESS"), "MERGEABLE", s("CHANGES_REQUESTED")), Some(Step::Fix)),
+        (pr(8, true, "main", s("SUCCESS"), "MERGEABLE", Value::Null), Some(Step::MarkReady)),
+        (pr(9, false, "main", s("PENDING"), "MERGEABLE", Value::Null), Some(Step::WaitOnCi)),
+        (pr(10, true, "main", s("EXPECTED"), "MERGEABLE", Value::Null), Some(Step::WaitOnCi)),
+        // not known: who is asked to review is not read, a stack child waits on its parent, no check ran
+        (pr(11, false, "main", s("SUCCESS"), "MERGEABLE", s("REVIEW_REQUIRED")), None),
+        (pr(12, false, "a-stack", s("SUCCESS"), "MERGEABLE", Value::Null), None),
+        (pr(13, false, "main", Value::Null, "MERGEABLE", Value::Null), None),
+        // his word first, whatever else it waits on, as Changeling's To sign comes first
+        (labelled(pr(15, false, "main", s("SUCCESS"), "MERGEABLE", Value::Null), "held"), Some(Step::Sign)),
+        (labelled(pr(16, false, "main", s("FAILURE"), "MERGEABLE", Value::Null), "no-automerge"), Some(Step::Sign)),
+        (labelled(pr(17, false, "main", s("SUCCESS"), "MERGEABLE", Value::Null), "cake"), Some(Step::Merge)),
+    ];
+    for (p, want) in &cases {
+        assert_eq!(next_step(p, "main"), *want, "{p}");
+    }
+    // the names are Changeling's section titles
+    assert_eq!(serde_json::to_value(Step::Sign).unwrap(), "To sign");
+    assert_eq!(serde_json::to_value(Step::Fix).unwrap(), "To fix");
+    assert_eq!(serde_json::to_value(Step::MarkReady).unwrap(), "To mark ready");
+    assert_eq!(serde_json::to_value(Step::WaitOnCi).unwrap(), "To wait on CI");
+    assert_eq!(serde_json::to_value(Step::Merge).unwrap(), "To merge");
+
+    let mut nodes: Vec<Value> = cases.iter().map(|(p, _)| p.clone()).collect();
+    // someone else's pull request has no step of his
+    nodes.push(json!({ "number": 14, "isDraft": false, "baseRefName": "main", "author": { "login": "someone" },
+        "mergeable": "MERGEABLE", "reviewDecision": null, "all": { "totalCount": 0, "nodes": [] },
+        "head": { "nodes": [{ "commit": { "oid": "h14", "statusCheckRollup": { "state": "FAILURE" } } }] } }));
+    let mut post = |_: &Value| -> anyhow::Result<Value> {
+        Ok(json!({ "repository": {
+            "defaultBranchRef": { "name": "main", "rules": { "nodes": [{ "type": "REQUIRED_SIGNATURES" }] } },
+            "pullRequests": { "totalCount": 17, "nodes": nodes },
+        } }))
+    };
+    let (rows, steps) = counter_and_steps(&mut post, "o", &["r".to_string()], "bdelanghe").unwrap();
+    let got: Vec<(u64, Step)> = steps.iter().map(|r| (r.number, r.step)).collect();
+    let want: Vec<(u64, Step)> = cases.iter().filter_map(|(p, w)| w.map(|w| (p["number"].as_u64().unwrap(), w))).collect();
+    assert_eq!(got, want);
+    assert_eq!(steps[0].head.as_deref(), Some("h1"));
+    assert!(steps.iter().all(|r| r.repo == "r"));
+    assert_eq!(
+        serde_json::to_value(&steps[0]).unwrap(),
+        json!({ "repo": "r", "number": 1, "step": "To merge", "head": "h1" })
+    );
+    // the counter: exactly the unsigned ones whose state is `To merge`; a held one stays on it, as before
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].numbers, vec![1, 2, 15, 17]);
+    assert_eq!(counter(&mut post, "o", &["r".to_string()], "bdelanghe").unwrap(), rows);
 }
 
 /// A repo nobody pushed to since the last read is not asked again: its row (or that it had none)
