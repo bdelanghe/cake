@@ -475,8 +475,12 @@ pub(crate) struct Need {
     pub(crate) loud: String,
     /// a few words for the first screen
     pub(crate) short: String,
-    /// the whole of it: what is wrong, and the next step
+    /// the whole of it: what is wrong, and the next step; behind the card's "Why" (`/attention`)
     pub(crate) what: String,
+    /// the card's one line of state (`1 behind main`): the words a screen reader hears for it
+    pub(crate) line: String,
+    /// the card's one action, the words of its one link (`Sign to push`)
+    pub(crate) act: String,
 }
 
 /// Every cake of one baker, what of it needs him, and how the baker was read.
@@ -1758,8 +1762,10 @@ impl Ui {
         r: &Value,
         stood: Option<Value>,
     ) -> Vec<Need> {
-        let need = |rule: u8, loud: String, short: &str, what: String| Need {
+        let need = |rule: u8, line: String, act: &str, loud: String, short: &str, what: String| Need {
             rule,
+            line,
+            act: act.to_string(),
             repo: c.repo.clone(),
             name: c.name.clone(),
             href: c.href.clone(),
@@ -1776,6 +1782,8 @@ impl Ui {
         if r["other_wips"].as_array().is_some_and(|a| !a.is_empty()) || r["other_wips_more"] == true {
             v.push(need(
                 1,
+                "Other wip branches".to_string(),
+                "Fold the wips",
                 "Too many wips!".to_string(),
                 "other wip branches",
                 format!(
@@ -1827,11 +1835,21 @@ impl Ui {
                 } else {
                     "BEHIND!".to_string()
                 };
-                v.push(need(2, loud, &format!("behind {base}"), what));
+                let line = if n > 0 { format!("{n} behind {base}") } else { format!("Behind {base}") };
+                let act = if state == st::WAITS_SIGNATURE {
+                    "Sign to push"
+                } else if state == st::PUSH_REFUSED {
+                    "See why the push failed"
+                } else {
+                    "Open the cake"
+                };
+                v.push(need(2, line, act, loud, &format!("behind {base}"), what));
             }
         } else if behind > 0 {
             v.push(need(
                 2,
+                format!("{behind} behind {base}, standing pending"),
+                "Open the cake",
                 format!("{} behind!", count(behind, "commit")),
                 &format!("behind {base}"),
                 format!(
@@ -1846,6 +1864,8 @@ impl Ui {
         match r.get("plan_slices") {
             Some(Value::Null) if prs > 0 => v.push(need(
                 3,
+                "No plan in the repository".to_string(),
+                "Commit the plan",
                 "Where is the plan?!".to_string(),
                 "plan not in the repository",
                 format!(
@@ -1855,6 +1875,8 @@ impl Ui {
             )),
             Some(p) if prs > 0 && p.as_u64() == Some(0) => v.push(need(
                 3,
+                "The plan has no slices".to_string(),
+                "Open the cake",
                 "A plan with no slices!".to_string(),
                 "plan has no slices",
                 format!(
@@ -1937,6 +1959,8 @@ impl Ui {
                 slices: c.slices.clone(),
                 loud,
                 short: "waiting only for your key".to_string(),
+                line: format!("{n} on the counter"),
+                act: "Land with your key".to_string(),
                 what,
             });
         }
@@ -1971,6 +1995,8 @@ impl Ui {
                 slices: c.slices.clone(),
                 loud: "Cut and never served!".to_string(),
                 short: "a slice cut and never served".to_string(),
+                line: format!("{n} cut, never served"),
+                act: "Serve it".to_string(),
                 what,
             });
         }
@@ -2185,32 +2211,39 @@ impl Ui {
         if page_no > 1 && page_no > needs.len() {
             return None;
         }
+        // what GitHub showed may be behind it already: a small badge beside the words, never over
+        // the drawing, and never a reload of the page
+        let baker = needs.get(page_no - 1).and_then(|n| n.repo.split('/').next());
+        let badge = match old.iter().find(|(o, _, _)| Some(o.as_str()) == baker) {
+            Some((_, age, asked)) => {
+                let mins = age.as_secs() / 60;
+                let (short, long) = if mins < 120 {
+                    (format!("{mins}m"), count(mins, "minute"))
+                } else {
+                    (format!("{}h", mins / 60), count(mins / 60, "hour"))
+                };
+                let (ask, ask_said) = if *asked { (" · refreshing", ", refreshing") } else { ("", "") };
+                format!(
+                    "<p class=\"muted small\"><span aria-hidden=\"true\">{short} old{ask}</span><span class=\"vh\">Read {long} ago{ask_said}.</span></p>"
+                )
+            }
+            None => String::new(),
+        };
+        // one card: a title, one line of state, one action; the why behind "Why". The drawing is
+        // decoration (aria-hidden): the line is what a screen reader hears
         let b = match needs.get(page_no - 1) {
             None => day_html(None),
             Some(n) => format!(
-                "<section class=\"day\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{kind}{}</h2><span class=\"vh\">{}</span><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
+                "<section class=\"day\"><div class=\"feature told\"><div aria-hidden=\"true\">{}</div><div><h2 class=\"day-name\">{kind}{}</h2><p>{}</p><p class=\"acts\"><a href=\"{}\">{}</a></p>{badge}<details><summary>Why</summary><p>{}</p></details></div></div></section>{}",
                 art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
                 esc(&n.name),
-                esc(&art::cake_told(&n.slices, &Look::epic(&n.repo))),
-                esc(&n.what),
+                esc(&n.line),
                 n.href,
-                esc(&n.name),
+                esc(&n.act),
+                esc(&n.what),
                 rotary("/attention", page_no, page_no < needs.len(), "that needs you"),
                 kind = day_kind(n)
             ),
-        };
-        // what GitHub showed may be behind it already: say so in words, and never reload the page
-        let baker = needs.get(page_no - 1).and_then(|n| n.repo.split('/').next());
-        let b = match old.iter().find(|(o, _, _)| Some(o.as_str()) == baker) {
-            Some((_, age, asked)) => {
-                let mins = age.as_secs() / 60;
-                let age = if mins < 120 { count(mins, "minute") } else { count(mins / 60, "hour") };
-                let ask = if *asked { " A fresh reading has been asked for." } else { "" };
-                b + &format!(
-                    "<p class=\"muted small read\">What GitHub showed here was read {age} ago, so it may be behind.{ask}</p>"
-                )
-            }
-            None => b,
         };
         let dress = Dress { quiet: false, party: !needs.is_empty() };
         Some(self.paged(page_no, "cake shop: what needs you", "What needs you", Door::Nowhere, &b, dress))

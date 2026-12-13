@@ -531,7 +531,11 @@ fn what_needs_him_is_one_thing_a_screen_with_every_word_and_one_action() {
     let a = get(&s, "/attention");
     assert!(a.contains("<h1>What needs you</h1>"), "{a}");
     assert!(a.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{a}");
-    assert!(a.contains("<a href=\"/c/o/gamma\">Open the gamma cake</a>"), "{a}");
+    // one card: a title, one line of state, one action; the why behind "Why"; the drawing hidden
+    assert!(a.contains("<p>Other wip branches</p><p class=\"acts\"><a href=\"/c/o/gamma\">Fold the wips</a></p>"), "{a}");
+    assert!(a.contains("<details><summary>Why</summary><p>o/gamma has other wip branches"), "{a}");
+    assert!(a.contains("<div class=\"feature told\"><div aria-hidden=\"true\"><svg"), "{a}");
+    assert!(!a.contains("Open the gamma cake"), "{a}");
     // other wip branches: the name alone
     assert!(a.contains("<h2 class=\"day-name\">gamma</h2>"), "{a}");
     let a = get(&s, "/attention?page=2");
@@ -693,6 +697,7 @@ fn a_stuck_stand_speaks_for_a_newer_snapshot_with_the_same_lag() {
     let on = "stand = true\n";
     let a = get(&standing_page(3, T, "wip/x", on, at, rec("stood-push-waits-signature", 3, "o/r is an Empathic repository", OLD)), "/attention");
     assert!(a.contains("the push waits for your signed order") && !a.contains("is pending"), "{a}");
+    assert!(a.contains("<p>3 behind main</p><p class=\"acts\"><a href=") && a.contains("\">Sign to push</a></p>"), "{a}");
     // main moved on since the stand: 4 behind now, the stand saw 3
     let a = get(&standing_page(4, T, "wip/x", on, at, rec("stood-push-waits-signature", 3, "o/r is an Empathic repository", OLD)), "/attention");
     assert!(a.contains("is 4 commits behind main, so no slice can be served") && !a.contains("signed order"), "{a}");
@@ -1575,8 +1580,9 @@ fn a_page_on_an_old_snapshot_asks_for_a_fresh_one_and_says_so() {
     assert!(a.contains("The wip of o/r is 3 commits behind main"), "{a}");
     // only what is true: how old the reading is and that an ask was made, never a promise of when
     // a fresh one comes (only the host loop reads GitHub, and it may not be running)
-    assert!(a.contains("What GitHub showed here was read 2 hours ago, so it may be behind."), "{a}");
-    assert!(a.contains("A fresh reading has been asked for."), "{a}");
+    // a small badge beside the words, never a sentence over the drawing
+    assert!(a.contains("<span aria-hidden=\"true\">2h old · refreshing</span><span class=\"vh\">Read 2 hours ago, refreshing.</span>"), "{a}");
+    assert!(!a.contains("so it may be behind"), "{a}");
     assert!(!a.contains("open this page again"), "{a}");
     // never a reload
     assert!(!a.contains("http-equiv=\"refresh\"") && !a.contains("location.reload"), "{a}");
@@ -1590,8 +1596,8 @@ fn a_page_on_an_old_snapshot_asks_for_a_fresh_one_and_says_so() {
     let s = start_full();
     let root = s.dir.parent().unwrap().to_path_buf();
     let a = get(&s, "/attention?page=2");
-    assert!(!a.contains("A fresh reading has been asked for"), "{a}");
-    assert!(!a.contains("What GitHub showed here was read"), "{a}");
+    assert!(!a.contains("refreshing"), "{a}");
+    assert!(!a.contains("h old") && !a.contains("m old"), "{a}");
     get(&s, "/");
     assert!(!root.join("shop-o.json.want").exists());
 
@@ -1748,7 +1754,7 @@ fn a_slice_cut_and_never_served_needs_him() {
     // then the slices cut and never served, in the order of the shelf
     let a = get(&s, "/attention?page=2");
     assert!(a.contains("<p>2 slices of o/loose were cut and never served: each is a branch that is pushed and ahead with no pull request, such as idea&lt;1&gt;. Next: serve one as a pull request, or delete its branch if it is done with.</p>"), "{a}");
-    assert!(a.contains("<a href=\"/c/o/loose\">Open the loose cake</a>"), "{a}");
+    assert!(a.contains("<p>2 cut, never served</p><p class=\"acts\"><a href=\"/c/o/loose\">Serve it</a></p>"), "{a}");
     let one = get(&s, "/attention?page=3");
     assert!(one.contains("<p>1 slice of o/single was cut and never served: only, a branch that is pushed and ahead with no pull request. Next: serve it as a pull request, or delete the branch if it is done with.</p>"), "{one}");
     // a repository with no wip and no pull request is on the shelf for its branch, after the others
