@@ -1146,6 +1146,27 @@ async fn a_rate_limit_answer_is_read_when_the_caller_asks_for_gzip() {
 }
 
 #[tokio::test]
+async fn rate_limit_through_the_hub_says_the_emptier_graphql_counter() {
+    let hub = start().await;
+    let who = [("X-Cake-Caller", "fleet-watch")];
+    // GraphQL answers name one counter, empty until its reset
+    let repo = now() + 2400;
+    hub.rates.set("graphql", 0, repo);
+    let q = r#"{"query":"query Pulls { repository(owner: \"o\", name: \"r\") { id } }"}"#;
+    assert_eq!(on_tcp(hub.tcp, "POST", "/graphql", &who, q).await.0, 200);
+    // and GitHub's rate_limit reads another, thousands left
+    let viewer = now() + 600;
+    hub.rates.set("graphql", 3837, viewer);
+    let (status, head, body) = on_tcp(hub.tcp, "GET", "/rate_limit", &who, "").await;
+    assert_eq!(status, 200);
+    assert!(head.to_ascii_lowercase().contains("\r\nx-cake-rate-limit: emptiest-window"), "{head}");
+    let v: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    assert_eq!(v["resources"]["graphql"]["remaining"], 0, "{body}");
+    assert_eq!(v["resources"]["graphql"]["reset"], repo, "{body}");
+    assert_eq!(v["resources"]["core"]["remaining"], 4321, "core is as GitHub said: {body}");
+}
+
+#[tokio::test]
 async fn a_caller_repeating_one_request_is_refused_as_a_loop_and_a_key_run_is_not() {
     let hub = start_with(3, None).await;
     let poller = ("X-Cake-Caller", "poller");

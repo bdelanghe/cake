@@ -12,6 +12,11 @@
 //!   its own reset (measured 2026-12-13: `GET /rate_limit` said thousands of `graphql` points
 //!   left while GraphQL queries were refused at 0 under another reset). A request is held by
 //!   the emptiest window of its pool, as it cannot say beforehand which counter it will spend.
+//! - **What `rate_limit` says.** A `GET /rate_limit` answer that passes is lowered, pool by pool,
+//!   to the emptiest window the hub knows when that has less left (`used` follows), and marked
+//!   [`LOWERED`]: `cake budget`, `gh api rate_limit` and a dashboard that read it through the hub
+//!   see the counter that is running out, not only the one GitHub's answer reads. Nothing is
+//!   ever raised.
 //! - **The reserve.** The rule is [`crate::reserve`]'s, the same one `cake budget` applies. A
 //!   background request whose pool has been seen, whose window is not over and which has the
 //!   reserve or less left gets a 429 and is never sent, unless it may write: a write goes on
@@ -50,7 +55,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderValue, RETRY_AFTER, TRANSFER_ENCODING};
+use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER, TRANSFER_ENCODING};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::Body as _;
@@ -67,6 +72,9 @@ use crate::reserve::{Caller as Kind, Pool, Verdict, reserve_of, verdict};
 
 /// GitHub's own reading of every pool; free, and read only when a caller asks.
 pub const RATE_LIMIT_PATH: &str = "/rate_limit";
+
+/// Set on a `GET /rate_limit` answer the hub lowered to a counter it knows is emptier.
+pub const LOWERED: &str = "x-cake-rate-limit";
 
 /// How many times a minute a background caller may send one request, unless told otherwise.
 pub const LOOP_LIMIT: usize = 20;
@@ -147,6 +155,33 @@ pub fn rate_limit_pools(v: &Value) -> Vec<Pool> {
             })
         })
         .collect()
+}
+
+/// Lower each pool a `GET /rate_limit` answer names under `resources` (and its `rate`, the
+/// `core` pool) to `emptiest(name)` when that has less left: GitHub's answer reads one of a
+/// token's `graphql` counters, and the hub may know another that is emptier. `used` follows
+/// `remaining`. Returns whether anything was lowered.
+pub fn lower_rate_limit(v: &mut Value, emptiest: impl Fn(&str) -> Option<Pool>) -> bool {
+    let mut lowered = false;
+    let mut lower = |name: &str, p: &mut Value| {
+        let Some(e) = emptiest(name) else { return };
+        if p["remaining"].as_u64().is_some_and(|r| e.remaining < r) {
+            p["remaining"] = json!(e.remaining);
+            p["limit"] = json!(e.limit);
+            p["used"] = json!(e.limit.saturating_sub(e.remaining));
+            p["reset"] = json!(e.reset);
+            lowered = true;
+        }
+    };
+    if let Some(resources) = v["resources"].as_object_mut() {
+        for (name, p) in resources.iter_mut() {
+            lower(name, p);
+        }
+    }
+    if v["rate"].is_object() {
+        lower("core", &mut v["rate"]);
+    }
+    lowered
 }
 
 /// `HH:MMZ` of a Unix time.
@@ -337,14 +372,19 @@ impl Limits {
     /// request cannot say beforehand which of a pool's counters it will spend, so the emptiest
     /// one decides.
     pub fn held(&self, whose: Whose, resource: &str, now: u64) -> Option<Pool> {
+        self.emptiest(whose, resource, now)
+            .filter(|p| verdict(p, Kind::Background) != Verdict::Go)
+    }
+
+    /// Of `whose` pool `resource`'s windows not over at `now`, the one with the least left.
+    pub fn emptiest(&self, whose: Whose, resource: &str, now: u64) -> Option<Pool> {
         let st = self.lock();
-        let p = st
-            .pools
+        st.pools
             .get(&(whose, resource.to_string()))?
             .iter()
             .filter(|w| w.reset > now)
-            .min_by_key(|w| w.remaining)?;
-        (verdict(p, Kind::Background) != Verdict::Go).then(|| p.clone())
+            .min_by_key(|w| w.remaining)
+            .cloned()
     }
 
     /// Count one send of `whose` request `key` at `at`. None while it was sent fewer than
@@ -680,7 +720,7 @@ where
                 .into_iter()
                 .collect();
             let res = if method == Method::GET && path == RATE_LIMIT_PATH && res.status().is_success() {
-                let (parts, body) = res.into_parts();
+                let (mut parts, body) = res.into_parts();
                 let bytes = match body.collect().await {
                     Ok(c) => c.to_bytes(),
                     Err(e) => {
@@ -688,8 +728,17 @@ where
                         return Ok(refuse(StatusCode::BAD_GATEWAY, why));
                     }
                 };
-                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                let mut bytes = bytes;
+                if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
                     crossed.extend(rate_limit_pools(&v).into_iter().filter_map(|p| limits.see(whose, p, now())));
+                    // a reader of rate_limit (cake budget, gh api rate_limit, a dashboard) is told
+                    // the emptiest counter the hub knows, not only the one GitHub's answer reads
+                    let at = now();
+                    if lower_rate_limit(&mut v, |name| limits.emptiest(whose, name, at)) {
+                        parts.headers.remove(CONTENT_LENGTH);
+                        parts.headers.insert(LOWERED, HeaderValue::from_static("emptiest-window"));
+                        bytes = Bytes::from(v.to_string());
+                    }
                 }
                 Response::from_parts(parts, full(bytes))
             } else {
@@ -841,6 +890,24 @@ mod tests {
             l.see(None, pool("graphql", 5000, now + 3600 + i * 120), now + i * 120);
         }
         assert_eq!(l.held(None, "graphql", now + 1000), Some(pool("graphql", 0, now + 2000)));
+    }
+
+    #[test]
+    fn a_rate_limit_answer_is_lowered_to_the_emptier_counter_the_hub_knows() {
+        let (repo, viewer) = (1_797_205_076u64, 1_797_202_585u64);
+        let mut v = json!({
+            "resources": {
+                "core": {"limit": 5000, "used": 10, "remaining": 4990, "reset": viewer},
+                "graphql": {"limit": 5000, "used": 1163, "remaining": 3837, "reset": viewer}
+            },
+            "rate": {"limit": 5000, "used": 10, "remaining": 4990, "reset": viewer}
+        });
+        let known = |name: &str| (name == "graphql").then(|| pool("graphql", 0, repo));
+        assert!(lower_rate_limit(&mut v, known));
+        assert_eq!(v["resources"]["graphql"], json!({"limit": 5000, "used": 5000, "remaining": 0, "reset": repo}));
+        assert_eq!(v["resources"]["core"]["remaining"], 4990, "a pool the hub knows no emptier window of stays");
+        assert_eq!(v["rate"]["remaining"], 4990);
+        assert!(!lower_rate_limit(&mut v, known), "never raised, and lowered once");
     }
 
     #[test]
