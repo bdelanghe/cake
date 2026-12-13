@@ -2230,7 +2230,7 @@ impl Ui {
             None => String::new(),
         };
         // one card: a title, one line of state, one action. The why is not on the screen: it is the
-        // action's description (aria-describedby), and in full on the cake page the action opens.
+        // action's description (aria-describedby), heard after the action's name.
         // The drawing is decoration (aria-hidden): the line is what a screen reader hears
         let b = match needs.get(page_no - 1) {
             None => day_html(None),
