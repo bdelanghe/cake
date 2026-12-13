@@ -70,7 +70,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice     the slices plus the fridge make exactly the wip commit: every hunk in one place, tree identical (iced, or not iced); writes --lock (default cake.lock); when a slice selects, prints the pressure against the lock (vanished, empty, first, grew, shrank, overlap, crumbs; only overlap refuses)
   ice --check   read-only, the CI gate: writes nothing, fails unless the cake is iced and cake.lock matches (a wip that only adds commits touching [fridge] never paths on top of the wip the lock names passes, as `lock iced on <sha>; later commits touch only never paths`)
   plate <slice> / unplate <slice>   a plated slice is done planning: ice --check fails if its tree or PR body moves until it is unplated (cake.pins); pin and unpin are the same verbs
-  signed-serve --targets T --state D [--as cake-serve]   send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash, the wip's line and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; a target naming its wip `branch` has the pinned wip force-pushed there first when origin holds another commit (leased on the hashed one, kept on backup/wip-origin-*, never a trunk, only on bobby's own order); then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent. `cake stand <repo> <branch> <old> <new>` (full commit ids), from bobby alone whatever senders lists: one leased fast-forward of a pull request's branch that stand --merge stood, only when the branch is no trunk, origin holds exactly old, new is a merge whose first parent is old and its tree is the merge stand of old on its second parent (signing.md)
+  delegation [status] --state D | delegation propose --state D --from SEAT... --repo OWNER[/REPO]... --act ACT... [--days 1..30] [--apply] | delegation revoke <id> --state D [--apply]   Bobby's standing delegation for cake serve orders (docs/signing.md, \"Standing delegation\"): one Touch ID signature lets the named chitin seats order the named acts (push-slices, open-prs, edit-prs, mark-ready, labels, stacks) in the named owners or repositories for at most 30 days; asking for review, assigning, pushing a wip, a stand order, merging, closing and deleting are never delegated. propose is a dry run that prints the exact text; with --apply it asks Touch ID once and writes D/delegation.json. revoke adds the id to D/delegation-revoked (no signature: it narrows). status says whether it counts
+  signed-serve --targets T --state D [--as cake-serve] [--apply-delegated]   an order from a sender `senders` does not list is acked unread unless the delegation in D names that sender: then it is checked (the delegation counts, covers the repo, the order's hash is the one computed now, every act it does is one the delegation names), a receipt goes to D/delegated.jsonl, and it is carried out on the path below only with --apply-delegated (without it nothing is sent and the sender is told to queue it for bobby); `cake revoke delegation <id>` from any sender revokes. Send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash, the wip's line and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; a target naming its wip `branch` has the pinned wip force-pushed there first when origin holds another commit (leased on the hashed one, kept on backup/wip-origin-*, never a trunk, only on bobby's own order); then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent. `cake stand <repo> <branch> <old> <new>` (full commit ids), from bobby alone whatever senders lists: one leased fast-forward of a pull request's branch that stand --merge stood, only when the branch is no trunk, origin holds exactly old, new is a merge whose first parent is old and its tree is the merge stand of old on its second parent (signing.md)
   signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: the wip, when the target names its branch, and whether it is pushed; each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; mark ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
   signed-orders --targets T [--repo o/r] [--slice ID] [--queue [--as cake-serve]]   with --queue (either form), also queue each order for Bobby's signature with the `#` lines above it as chitin's effect; none is queued if one cannot be served or its effect does not fit; print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero. A target whose `wip` is a branch (wip/*) is read at origin's head now, and its orders, either form, name that commit before `plan` (`... wip <commit> plan <sha256>`): signed-serve bakes from the commit the signed order names, and refuses an order for that target that names none
   watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*; each cake it starts gets T as $CAKE_TARGETS
@@ -119,7 +120,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   undo    put back the last toss
   new --from-pop <dir> [--wip REV] [--out plan.toml] [--github-repo o/r]   a pop's work becomes its own cake: a plan drafted on the pop's stand; refused if it edited a stick file. [meta] repo as `plan` writes it; on an Empathic one Nix stays in the fridge
   (clock: --now <unix seconds> for reproducible output)
-every verb but unpin, signed-serve and serve ui takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
+every verb but unpin, signed-serve, delegation and serve ui takes --json: one JSON value on stdout (the same data the text shows); the exit status is unchanged";
 
 /// Other names for verbs, as (alias, verb): the names the verbs had first, beside the words of
 /// the cake flow on `/how`, so both keep working. (`cut` is not here: it is to become today's
@@ -1227,9 +1228,104 @@ fn main() -> Result<()> {
             if state.as_os_str().is_empty() {
                 bail!("usage: cake signed-serve --targets <toml> --state <dir> [--as cake-serve]");
             }
+            // a standing delegation in the state dir (signed_delegated.rs): checked and receipted
+            // for an unlisted sender's order; carried out only with --apply-delegated
+            targets.delegation = Some(signed::Delegated::under(
+                &state,
+                args.iter().any(|a| a == "--apply-delegated"),
+            ));
             let me = std::env::current_exe()?;
             let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
             signed::serve_once(&me.to_string_lossy(), &chitin, &title, &targets, &state, &plans)?;
+        }
+        Some("delegation") => {
+            // Bobby's standing delegation for cake serve orders (cake-sign `delegation`). Every
+            // word but `propose --apply` (one Touch ID prompt) and `revoke --apply` only reads.
+            use anyhow::Context;
+            use cake_sign::delegation as dl;
+            const USAGE: &str = "usage: cake delegation [status] --state D | cake delegation propose --state D --from SEAT... --repo OWNER[/REPO]... --act ACT... [--days 1..30] [--apply] | cake delegation revoke <id> --state D [--apply]";
+            let state = PathBuf::from(arg(&args, "--state", ""));
+            if state.as_os_str().is_empty() {
+                bail!("{USAGE}");
+            }
+            let (root, floor, now) = (cake_sign::root_spki(), dl::delegation_not_before(), cake_sign::now());
+            let (file, revoked) = (dl::file(&state), dl::revoked_file(&state));
+            let apply = args.iter().any(|a| a == "--apply");
+            let list = |flag: &str| -> Vec<String> {
+                args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].clone()).collect()
+            };
+            match args.get(1).map(String::as_str).filter(|a| !a.starts_with("--")) {
+                None | Some("status") => match dl::read(&file) {
+                    None => println!(
+                        "No delegation in {}: every serve order needs bobby's own signature.",
+                        file.display()
+                    ),
+                    Some(d) => match d.verify(&root, now, floor, &dl::revoked(&revoked)) {
+                        Ok(()) => println!(
+                            "Delegation {} counts until {} UTC ({} days left): {}",
+                            d.id(),
+                            cake_sign::stamp(d.expires),
+                            d.expires.saturating_sub(now) / 86_400,
+                            d.text()
+                        ),
+                        Err(e) => println!("Delegation {} does not count: {e:#}. Its text: {}", d.id(), d.text()),
+                    },
+                },
+                Some("propose") => {
+                    let days: u64 = arg(&args, "--days", "30").parse().context("--days takes a number")?;
+                    let mut acts = vec![];
+                    for a in list("--act") {
+                        let Some(act) = dl::Act::parse(&a) else {
+                            bail!("{a}: not an act; the delegable ones are push-slices, open-prs, edit-prs, mark-ready, labels, stacks");
+                        };
+                        acts.push(act);
+                    }
+                    let d = dl::propose(&list("--from"), &list("--repo"), &acts, now, days)?;
+                    if !apply {
+                        println!(
+                            "Dry run: nothing was asked or written. With --apply, cake asks Touch ID once for exactly this text and writes {}:\n{}",
+                            file.display(),
+                            d.text()
+                        );
+                    } else {
+                        let Some(signer) = cake_sign::Config::load().signer else {
+                            bail!("not delegated: there is no Touch ID signer on this machine; nothing changed");
+                        };
+                        eprintln!(
+                            "cake asks for Touch ID. Read what you sign in the Touch ID prompt itself, not on this line, which any program could have printed. Check that the time after \"From now\" is this minute in UTC ({}). The prompt should say this, whole: {}",
+                            &cake_sign::stamp(d.issued)[..16],
+                            d.text()
+                        );
+                        let d = dl::sign(&signer, &root, d)?;
+                        dl::write(&file, &d)?;
+                        println!(
+                            "Delegated as {} until {} UTC: {} Revoke it with `cake delegation revoke {} --state {} --apply`, or the chitin text `cake revoke delegation {}` to cake-serve.",
+                            d.id(),
+                            cake_sign::stamp(d.expires),
+                            d.text(),
+                            d.id(),
+                            state.display(),
+                            d.id()
+                        );
+                    }
+                }
+                Some("revoke") => {
+                    let id = args.get(2).cloned().unwrap_or_default();
+                    if !cake_sign::valid_id(&id) {
+                        bail!("{USAGE}");
+                    }
+                    if !apply {
+                        println!(
+                            "Dry run: with --apply, {id} is added to {} and no order is carried out under it again.",
+                            revoked.display()
+                        );
+                    } else {
+                        dl::revoke(&revoked, &id)?;
+                        println!("Revoked {id}: no order is carried out under it again.");
+                    }
+                }
+                _ => bail!("{USAGE}"),
+            }
         }
         Some("signed-orders") => {
             // the exact lines to queue for Bobby's signature (signed.rs): --targets <toml> [--repo o/r] [--slice S | --plan-order]

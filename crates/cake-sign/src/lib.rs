@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub mod delegation;
 pub mod serve;
 
 /// Whose signature lands a slice.
