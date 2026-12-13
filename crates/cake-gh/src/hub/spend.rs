@@ -343,30 +343,83 @@ pub struct Spend<S> {
 
 /// A small GraphQL request, read whole and handed on as the same bytes, with those bytes; any
 /// other request as it came, with none. Spend reads the operation's name from them, Budget
-/// tells one query from another by them.
+/// tells one query from another by them, and Cache keeps the answer by them.
+///
+/// Small: a Content-Length of at most [`PEEK_LIMIT`], or no Content-Length (a streamed body, as
+/// `gh api graphql --input -` sends) that ends within [`PEEK_LIMIT`]. A streamed body read whole
+/// goes on with a Content-Length; one that runs past the limit goes on as it came (the part read,
+/// then the rest), with none.
 pub(super) async fn peek_graphql(
     req: Request<Body>,
 ) -> Result<(Request<Body>, Option<Bytes>), Response<Body>> {
-    let small = req.method() == Method::POST
-        && req.uri().path().ends_with("/graphql")
-        && req
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .is_some_and(|n| n <= PEEK_LIMIT);
-    if !small {
+    if req.method() != Method::POST || !req.uri().path().ends_with("/graphql") {
         return Ok((req, None));
     }
-    let (parts, body) = req.into_parts();
-    let bytes = match body.collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(e) => {
-            let why = format!("cake hub: the request body could not be read: {e}\n");
-            return Err(refuse(StatusCode::BAD_REQUEST, why));
+    let declared = req.headers().get(CONTENT_LENGTH).map(|v| {
+        v.to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    });
+    match declared {
+        // a length that says it is too big, or cannot be read: as it came
+        Some(None) => return Ok((req, None)),
+        Some(Some(n)) if n > PEEK_LIMIT => return Ok((req, None)),
+        _ => {}
+    }
+    let (mut parts, mut body) = req.into_parts();
+    let mut read = Vec::new();
+    loop {
+        match body.frame().await {
+            None => break,
+            Some(Err(e)) => {
+                let why = format!("cake hub: the request body could not be read: {e}\n");
+                return Err(refuse(StatusCode::BAD_REQUEST, why));
+            }
+            Some(Ok(frame)) => {
+                // a trailer frame carries no data; a GraphQL body has none worth keeping
+                let Ok(data) = frame.into_data() else { continue };
+                read.extend_from_slice(&data);
+                if read.len() as u64 > PEEK_LIMIT {
+                    // past the limit: the part read, then the rest, as it streams
+                    let head = Bytes::from(read);
+                    let rest = Prefixed { head: Some(head), rest: body }.boxed_unsync();
+                    return Ok((Request::from_parts(parts, rest), None));
+                }
+            }
         }
-    };
+    }
+    let bytes = Bytes::from(read);
+    if declared.is_none() {
+        // read whole: it goes on with its length, not chunked
+        parts.headers.remove(http::header::TRANSFER_ENCODING);
+        parts.headers.insert(CONTENT_LENGTH, http::HeaderValue::from(bytes.len()));
+    }
     Ok((Request::from_parts(parts, full(bytes.clone())), Some(bytes)))
+}
+
+/// A body whose first bytes were already read: those, then the rest as it comes.
+struct Prefixed {
+    head: Option<Bytes>,
+    rest: Body,
+}
+
+impl hyper::body::Body for Prefixed {
+    type Data = Bytes;
+    type Error = super::BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        if let Some(head) = self.head.take() {
+            return Poll::Ready(Some(Ok(hyper::body::Frame::data(head))));
+        }
+        std::pin::Pin::new(&mut self.rest).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.head.is_none() && self.rest.is_end_stream()
+    }
 }
 
 /// The inner service never fails (Forward answers every request, a 502 or 504 included), so
