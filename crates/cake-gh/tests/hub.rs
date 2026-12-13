@@ -6,10 +6,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cake_gh::hub::{CacheOptions, Hub, LOOP_LIMIT, Options, UPSTREAM_TIMEOUT, lease, now};
+use cake_gh::hub::{CacheOptions, Hub, LOOP_LIMIT, Options, PaceOptions, UPSTREAM_TIMEOUT, lease, now};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
@@ -77,9 +78,20 @@ fn gzip(data: &[u8]) -> Vec<u8> {
 /// What the fake GitHub says is left of each pool, as (remaining, reset), out of 5000: 4321
 /// left, resetting at 1797002411, unless a test sets it.
 #[derive(Clone, Default)]
-struct Rates(Arc<Mutex<HashMap<&'static str, (u64, u64)>>>);
+struct Rates(Arc<Mutex<HashMap<&'static str, (u64, u64)>>>, Arc<Busy>);
+
+/// How many `POST /slow…` requests the fake is answering now, and the most it ever was at once.
+#[derive(Default)]
+struct Busy {
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
 
 impl Rates {
+    fn most_at_once(&self) -> usize {
+        self.1.most.load(Ordering::SeqCst)
+    }
+
     fn set(&self, resource: &'static str, remaining: u64, reset: u64) {
         self.0.lock().unwrap().insert(resource, (remaining, reset));
     }
@@ -118,6 +130,14 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                     // long enough for the same query to be asked again while this one is out
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
+                if req.starts_with("POST /slow") {
+                    let n = left.1.now.fetch_add(1, Ordering::SeqCst) + 1;
+                    left.1.most.fetch_max(n, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    left.1.now.fetch_sub(1, Ordering::SeqCst);
+                }
+                // under /secondary, GitHub's secondary rate limit, for two seconds
+                let secondary = req.split(' ').nth(1).is_some_and(|p| p.starts_with("/secondary"));
                 let accepts_gzip = req.to_ascii_lowercase().contains("\r\naccept-encoding: gzip");
                 let (status, resource, body) = if req.starts_with("POST /graphql ") {
                     ("200 OK", Some("graphql"), r#"{"data":{"viewer":{"login":"octocat"}}}"#.to_string())
@@ -126,6 +146,9 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                 } else if req.starts_with("GET /rate_limit ") {
                     let body = format!(r#"{{"resources":{{"core":{},"graphql":{}}}}}"#, pool("core"), pool("graphql"));
                     ("200 OK", None, body)
+                } else if secondary {
+                    let says = r#"{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}"#;
+                    ("403 Forbidden", Some("core"), says.to_string())
                 } else if req.starts_with("GET /missing") {
                     ("404 Not Found", Some("core"), r#"{"message":"Not Found"}"#.to_string())
                 } else if req.starts_with("GET /cached/") && req.to_ascii_lowercase().contains("\r\nif-none-match: \"v1\"\r\n") {
@@ -147,7 +170,10 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                     headers.push_str("Content-Encoding: gzip\r\n");
                 }
                 // under /cached/, every answer has an ETag
-                let etag = if req.starts_with("GET /cached/") { "ETag: \"v1\"\r\n" } else { "" };
+                let mut etag = if req.starts_with("GET /cached/") { "ETag: \"v1\"\r\n" } else { "" };
+                if secondary {
+                    etag = "Retry-After: 2\r\n";
+                }
                 // GraphQL answers vary as GitHub's do, and come gzipped when the request accepts it
                 let graphql = req.starts_with("POST /graphql ");
                 let vary = if graphql { "Vary: Accept, Accept-Encoding, X-Requested-With\r\n" } else { "" };
@@ -223,6 +249,11 @@ fn options(dir: &Path, upstream: String) -> Options {
         loop_limit: LOOP_LIMIT,
         on_reserve: None,
         cache: CacheOptions::default(),
+        // no gap between writes where pacing is not what is tested
+        pace: PaceOptions {
+            write_gap: Duration::ZERO,
+            ..PaceOptions::default()
+        },
     }
 }
 
@@ -904,6 +935,7 @@ async fn the_hub_refuses_a_listener_off_this_machine_and_a_live_socket() {
         loop_limit: LOOP_LIMIT,
         on_reserve: None,
         cache: CacheOptions::default(),
+        pace: PaceOptions::default(),
     };
     let e = Hub::bind(opts(None, "0.0.0.0:0")).await.err().unwrap();
     assert!(format!("{e}").contains("not a loopback address"), "{e}");
@@ -1432,6 +1464,8 @@ mod passthrough {
     use serde_json::Value;
     use tower_service::Service;
 
+    use std::time::{Duration, Instant};
+
     use super::fake_github;
 
     #[tokio::test]
@@ -1537,5 +1571,107 @@ mod passthrough {
         assert_eq!(b["resources"]["core"]["remaining"].as_u64(), Some(4321), "{b}");
         let none = spend(&mut svc, "token caller-c").await;
         assert_eq!((none["calls"].as_u64(), none["refused"].as_u64()), (Some(0), Some(0)), "{none}");
+    }
+
+    /// One request through its own clone of the stack, as `method` with `body` under `token`:
+    /// its status, its `x-cake-cache`, and its body.
+    async fn ask(
+        mut svc: Stack,
+        method: &'static str,
+        path: &'static str,
+        token: &'static str,
+        body: &'static str,
+    ) -> (u16, Option<String>, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "api.github.com")
+            .header("authorization", token)
+            .header("content-length", body.len())
+            .body(full(body))
+            .unwrap();
+        std::future::poll_fn(|cx| svc.poll_ready(cx)).await.unwrap();
+        let res = svc.call(req).await.unwrap();
+        let status = res.status().as_u16();
+        let cache = res.headers().get("x-cake-cache").map(|v| v.to_str().unwrap().to_string());
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        (status, cache, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    const COMMENT: &str = "/repos/o/r/issues/1/comments";
+
+    #[tokio::test]
+    async fn two_writes_from_one_token_reach_github_one_at_a_time() {
+        let (addr, seen, rates) = fake_github().await;
+        let svc = passthrough(addr);
+        let started = Instant::now();
+        let one = tokio::spawn(ask(svc.clone(), "POST", "/slow/one", "token caller-a", "{}"));
+        let two = tokio::spawn(ask(svc.clone(), "POST", "/slow/two", "token caller-a", "{}"));
+        assert_eq!(one.await.unwrap().0, 200);
+        assert_eq!(two.await.unwrap().0, 200);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(rates.most_at_once(), 1, "the second write waited for the first");
+        assert!(started.elapsed() >= Duration::from_secs(1), "a second apart: {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_secondary_limit_holds_that_tokens_next_write_and_no_other_tokens() {
+        let (addr, seen, _) = fake_github().await;
+        let svc = passthrough(addr);
+        let (status, _, body) = ask(svc.clone(), "POST", "/secondary", "token caller-a", "{}").await;
+        assert_eq!(status, 403, "GitHub's answer comes back as it came: {body}");
+        assert!(body.contains("secondary rate limit"), "{body}");
+        let held = Instant::now();
+        assert_eq!(ask(svc.clone(), "POST", COMMENT, "token caller-b", "{}").await.0, 200);
+        assert!(held.elapsed() < Duration::from_millis(500), "b is not held: {:?}", held.elapsed());
+        assert_eq!(ask(svc.clone(), "POST", COMMENT, "token caller-a", "{}").await.0, 200);
+        assert!(held.elapsed() >= Duration::from_millis(1900), "a waited out Retry-After: {:?}", held.elapsed());
+        assert_eq!(seen.lock().unwrap().len(), 3, "nothing was sent again");
+    }
+
+    #[tokio::test]
+    async fn a_cache_hit_does_not_wait_on_a_hold() {
+        let (addr, _, _) = fake_github().await;
+        let svc = passthrough(addr);
+        let q = r#"{"query":"query Viewer { viewer { login } }"}"#;
+        let (status, cache, _) = ask(svc.clone(), "POST", "/graphql", "token caller-a", q).await;
+        assert_eq!((status, cache), (200, None));
+        assert_eq!(ask(svc.clone(), "GET", "/secondary", "token caller-a", "").await.0, 403);
+        let held = Instant::now();
+        let (status, cache, _) = ask(svc.clone(), "POST", "/graphql", "token caller-a", q).await;
+        assert_eq!((status, cache.as_deref()), (200, Some("ttl")));
+        assert!(held.elapsed() < Duration::from_millis(500), "the hit did not wait: {:?}", held.elapsed());
+        assert_eq!(ask(svc.clone(), "GET", "/repos/o/r", "token caller-a", "").await.0, 200);
+        assert!(held.elapsed() >= Duration::from_millis(1500), "a read upstream did: {:?}", held.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_write_with_the_budget_out_waits_for_the_reset_and_shows_as_held() {
+        let (addr, seen, rates) = fake_github().await;
+        let svc = passthrough(addr);
+        let reset = now() + 2;
+        rates.set("core", 0, reset);
+        assert_eq!(ask(svc.clone(), "GET", "/repos/o/r", "token caller-a", "").await.0, 200);
+        assert_eq!(ask(svc.clone(), "GET", "/repos/o/r", "token caller-a", "").await.0, 429, "a read still gets the reserve's 429");
+        let started = Instant::now();
+        let write = tokio::spawn(ask(svc.clone(), "POST", COMMENT, "token caller-a", r#"{"body":"hi"}"#));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (status, _, body) = ask(svc.clone(), "GET", SPEND_PATH, "token caller-a", "").await;
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["held"]["writes"].as_u64(), Some(1), "{v}");
+        assert!(v["held"]["reset"].as_u64().is_some_and(|r| r >= reset), "{v}");
+        assert!(v["held"]["reset_at"].as_str().is_some_and(|s| s.ends_with('Z')), "{v}");
+        let (_, _, other) = ask(svc.clone(), "GET", SPEND_PATH, "token caller-b", "").await;
+        let other: Value = serde_json::from_str(&other).unwrap();
+        assert_eq!(other["held"]["writes"].as_u64(), Some(0), "b sees only its own: {other}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "the write has not gone yet");
+
+        let (status, _, body) = write.await.unwrap();
+        assert_eq!(status, 200, "the write went after the reset, not a 429: {body}");
+        assert!(started.elapsed() >= Duration::from_secs(1), "{:?}", started.elapsed());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].starts_with("POST /repos/o/r/issues/1/comments "), "{}", seen[1]);
     }
 }

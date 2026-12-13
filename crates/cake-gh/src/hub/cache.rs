@@ -837,7 +837,7 @@ impl CacheStore {
 
 /// The body of a `POST …/graphql` when it is one query ([`is_query`]), parsed; none for a
 /// mutation, a subscription, or a body that is not one JSON query.
-fn graphql_query(body: &[u8]) -> Option<Value> {
+pub(super) fn graphql_query(body: &[u8]) -> Option<Value> {
     let v: Value = serde_json::from_slice(body).ok()?;
     is_query(v.get("query")?.as_str()?).then_some(v)
 }

@@ -1716,6 +1716,7 @@ fn main() -> Result<()> {
                 loop_limit,
                 on_reserve: (!on_reserve.is_empty()).then_some(on_reserve),
                 cache,
+                pace: hub::PaceOptions::default(),
             };
             hub::serve(opts, |h| eprintln!("{}", h.describe(&upstream)))?;
         }
