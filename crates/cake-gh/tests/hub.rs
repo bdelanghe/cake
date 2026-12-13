@@ -156,6 +156,14 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                 } else {
                     ("200 OK", Some("core"), r#"{"login":"octocat"}"#.to_string())
                 };
+                // `limited` set (to 429 or 403): GitHub refuses all but /rate_limit for its rate
+                // limit, with Retry-After (one second, so that Pace's hold on the token ends inside a test) and no ETag
+                let limited = left.0.lock().unwrap().get("limited").map(|l| l.0).filter(|_| resource.is_some());
+                let (status, body) = match limited {
+                    Some(403) => ("403 Forbidden", r#"{"message":"API rate limit exceeded"}"#.to_string()),
+                    Some(_) => ("429 Too Many Requests", r#"{"message":"API rate limit exceeded"}"#.to_string()),
+                    None => (status, body),
+                };
                 let mut headers = match resource {
                     Some(r) => {
                         let (remaining, reset) = left.get(r);
@@ -170,10 +178,13 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                     headers.push_str("Content-Encoding: gzip\r\n");
                 }
                 // under /cached/, every answer has an ETag
-                let mut etag = if req.starts_with("GET /cached/") { "ETag: \"v1\"\r\n" } else { "" };
-                if secondary {
-                    etag = "Retry-After: 2\r\n";
-                }
+                // under /secondary, a secondary limit's Retry-After instead
+                let etag = match limited {
+                    Some(_) => "Retry-After: 1\r\n",
+                    None if secondary => "Retry-After: 2\r\n",
+                    None if req.starts_with("GET /cached/") => "ETag: \"v1\"\r\n",
+                    None => "",
+                };
                 // GraphQL answers vary as GitHub's do, and come gzipped when the request accepts it
                 let graphql = req.starts_with("POST /graphql ");
                 let vary = if graphql { "Vary: Accept, Accept-Encoding, X-Requested-With\r\n" } else { "" };
@@ -1765,4 +1776,175 @@ mod passthrough {
         assert_eq!(seen.len(), 2);
         assert!(seen[1].starts_with("POST /repos/o/r/issues/1/comments "), "{}", seen[1]);
     }
+
+    #[tokio::test]
+    async fn a_tokens_stale_copy_is_never_given_to_another_token() {
+        let (addr, seen, rates) = fake_github().await;
+        let mut svc = passthrough(addr);
+        let (status, kept) = call(&mut svc, "/cached/user", "token caller-a").await;
+        assert_eq!(status, 200);
+
+        rates.set("limited", 429, 0);
+        let (status, body) = call(&mut svc, "/cached/user", "token caller-a").await;
+        assert_eq!((status, body.as_str()), (200, kept.as_str()), "a is given its own copy, stale");
+        let (status, body) = call(&mut svc, "/cached/user", "token caller-b").await;
+        assert_eq!(status, 429, "b had no copy of its own: {body}");
+        assert!(body.contains("API rate limit exceeded"), "GitHub's own refusal: {body}");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+}
+
+/// A hub whose GraphQL copies are fresh for one second only, in front of a fresh fake GitHub.
+async fn start_with_short_ttl() -> Running {
+    let (upstream, seen, rates) = fake_github().await;
+    bind_on(format!("http://{upstream}"), seen, rates, |o| {
+        o.cache.graphql_ttl = Duration::from_secs(1);
+    })
+    .await
+}
+
+/// The `X-Cake-Stale` of a (lowercased) head, when it has one.
+fn stale_of(head: &str) -> Option<u64> {
+    head.lines().find_map(|l| l.strip_prefix("x-cake-stale:")).map(|v| v.trim().parse().unwrap())
+}
+
+#[test]
+fn the_graphql_ttl_is_five_minutes_and_a_copy_may_serve_stale_for_a_day() {
+    let o = CacheOptions::default();
+    assert_eq!(o.graphql_ttl, Duration::from_secs(300));
+    assert_eq!(o.stale_max, Duration::from_secs(24 * 3600));
+}
+
+#[tokio::test]
+async fn a_background_get_github_refuses_for_its_rate_limit_is_given_the_kept_copy_stale() {
+    for code in [429, 403] {
+        let hub = start().await;
+        let path = "/cached/repos/o/r/pulls/7";
+        let (status, _, kept) = on_socket(&hub.socket, "GET", path, &[], "").await;
+        assert_eq!(status, 200);
+        let fetched = now();
+
+        hub.rates.set("limited", code, 0);
+        let (status, head, body) = on_socket(&hub.socket, "GET", path, &[], "").await;
+        assert_eq!((status, body.as_str()), (200, kept.as_str()), "{code}: {head}");
+        let at = stale_of(&head).unwrap_or_else(|| panic!("{code}: no x-cake-stale: {head}"));
+        assert!(at <= now() && at + 5 >= fetched, "{code}: {head}");
+        assert!(head.contains("\r\nx-cake-stale-reason: rate-limited\r\n"), "{code}: {head}");
+        assert!(head.contains("\r\netag: \"v1\"\r\n"), "the copy's own ETag: {head}");
+        assert!(head.contains("\r\nwarning: 110 - \"response is stale\"\r\n"), "{code}: {head}");
+        assert_eq!(hub.sent(), 2, "{code}: it was asked, and refused");
+
+        let logged = lines(&hub.log);
+        assert_eq!(logged.last().unwrap()["cache"], "stale:rate-limited", "{code}");
+        let (_, _, body) = on_tcp(hub.tcp, "GET", "/_cake/spend", &[], "").await;
+        let t: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(t["stale"]["rate-limited"], 1, "{code}: {t}");
+    }
+}
+
+#[tokio::test]
+async fn a_background_read_at_the_reserve_is_given_the_kept_copy_and_never_sent() {
+    let hub = start().await;
+    let reset = now() + 600;
+    hub.rates.set("core", 1500, reset);
+    let path = "/cached/repos/o/r/pulls/7";
+    let (status, _, kept) = on_socket(&hub.socket, "GET", path, &[], "").await;
+    assert_eq!(status, 200);
+
+    let (status, head, body) = on_socket(&hub.socket, "GET", path, &[], "").await;
+    assert_eq!((status, body.as_str()), (200, kept.as_str()), "{head}");
+    assert!(stale_of(&head).is_some(), "{head}");
+    assert!(head.contains("\r\nx-cake-stale-reason: reserve\r\n"), "{head}");
+    assert_eq!(hub.sent(), 1, "GitHub never saw it");
+
+    // with no copy, the reserve's 429 as before
+    let (status, _, body) = on_socket(&hub.socket, "GET", "/cached/repos/o/r/pulls/8", &[], "").await;
+    assert_eq!(status, 429);
+    assert!(body.contains(r#""refused":"reserve""#), "{body}");
+    assert_eq!(hub.sent(), 1);
+
+    let (_, _, body) = on_tcp(hub.tcp, "GET", "/_cake/spend", &[], "").await;
+    let t: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(t["stale"]["reserve"], 1, "{t}");
+    assert_eq!(t["refused"], 1, "{t}");
+}
+
+#[tokio::test]
+async fn a_background_graphql_query_is_given_its_kept_copy_at_the_reserve_or_a_rate_limit() {
+    let hub = start_with_short_ttl().await;
+    let q = r#"{"query":"query Viewer { viewer { login } }","variables":{"n":1}}"#;
+    let bg = [("X-Cake-Caller", "fleet-watch")];
+    let (status, _, kept) = on_tcp(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert_eq!(status, 200);
+
+    // past its TTL, GitHub refuses it for its rate limit: the copy, stale
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    hub.rates.set("limited", 429, 0);
+    let (status, head, body) = on_tcp(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert_eq!((status, body.as_str()), (200, kept.as_str()), "{head}");
+    assert!(head.contains("\r\nx-cake-stale-reason: rate-limited\r\n"), "{head}");
+    assert_eq!(hub.sent(), 2);
+
+    // GitHub is back, but another query's answer leaves the graphql pool at the reserve: the
+    // copy, never sent
+    hub.rates.0.lock().unwrap().remove("limited");
+    hub.rates.set("graphql", 1500, now() + 600);
+    let other = r#"{"query":"query Other { viewer { id } }"}"#;
+    assert_eq!(on_tcp(hub.tcp, "POST", "/graphql", &bg, other).await.0, 200);
+    assert_eq!(hub.sent(), 3);
+    let (status, head, body) = on_tcp(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert_eq!((status, body.as_str()), (200, kept.as_str()), "{head}");
+    assert!(head.contains("\r\nx-cake-stale-reason: reserve\r\n"), "{head}");
+    assert_eq!(hub.sent(), 3, "GitHub never saw it");
+
+    let logged = lines(&hub.log);
+    let stale: Vec<&str> = logged.iter().filter_map(|l| l["cache"].as_str()).filter(|c| c.starts_with("stale")).collect();
+    assert_eq!(stale, ["stale:rate-limited", "stale:reserve"]);
+    assert!(logged.iter().any(|l| l["cache"] == "stale:reserve" && l["op"] == "Viewer"), "{logged:?}");
+}
+
+#[tokio::test]
+async fn a_key_run_during_a_rate_limit_gets_githubs_refusal() {
+    let hub = start().await;
+    let land = [("X-Cake-Caller", "cake-land"), KEY_RUN];
+    let path = "/cached/repos/o/r/pulls/7";
+    assert_eq!(on_tcp(hub.tcp, "GET", path, &land, "").await.0, 200);
+    hub.rates.set("limited", 429, 0);
+    let (status, head, _) = on_tcp(hub.tcp, "GET", path, &land, "").await;
+    assert_eq!(status, 429, "{head}");
+    assert!(stale_of(&head).is_none(), "{head}");
+    assert_eq!(hub.sent(), 2);
+}
+
+#[tokio::test]
+async fn a_write_is_never_given_a_stale_copy() {
+    let hub = start().await;
+    let path = "/cached/repos/o/r/pulls/7";
+    assert_eq!(on_socket(&hub.socket, "GET", path, &[], "").await.0, 200);
+    let bg = [("X-Cake-Caller", "fleet-watch")];
+    let m = r#"{"query":"mutation Star { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"}"#;
+    assert_eq!(on_tcp(hub.tcp, "POST", "/graphql", &bg, m).await.0, 200);
+
+    hub.rates.set("limited", 429, 0);
+    for (method, body) in [("PATCH", r#"{"title":"t"}"#), ("POST", r#"{"body":"b"}"#)] {
+        let (status, head, _) = on_socket(&hub.socket, method, path, &[], body).await;
+        assert_eq!(status, 429, "{method}: {head}");
+        assert!(stale_of(&head).is_none(), "{method}: {head}");
+    }
+    let (status, head, _) = on_tcp(hub.tcp, "POST", "/graphql", &bg, m).await;
+    assert_eq!(status, 429, "{head}");
+    assert!(stale_of(&head).is_none(), "{head}");
+    assert_eq!(hub.sent(), 5, "every write went to GitHub");
+}
+
+#[tokio::test]
+async fn with_no_kept_copy_githubs_rate_limit_refusal_comes_through_unchanged() {
+    let hub = start().await;
+    hub.rates.set("limited", 429, 0);
+    let (status, head, body) = on_socket(&hub.socket, "GET", "/cached/repos/o/r/pulls/9", &[], "").await;
+    assert_eq!(status, 429, "{head}");
+    assert!(stale_of(&head).is_none(), "{head}");
+    assert_eq!(retry_after(&head), 1);
+    assert_eq!(body, r#"{"message":"API rate limit exceeded"}"#);
+    assert_eq!(lines(&hub.log).last().unwrap().get("cache"), None);
 }

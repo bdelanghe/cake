@@ -22,7 +22,10 @@
 //!   reserve or less left gets a 429 and is never sent, unless it may write: a write goes on
 //!   marked [`super::pace::Reserved`], and Pace holds it until the pool resets. A pool not yet seen (or whose window is
 //!   over) is no reason to refuse: the request goes, and its answer says. A key run (Who's
-//!   [`Caller::kind`]) is never refused here; GitHub refuses it when the pool is empty.
+//!   [`Caller::kind`]) is never refused here; GitHub refuses it when the pool is empty. A read
+//!   (a `GET`, or a GraphQL query) it would refuse is first marked and passed to the Cache, which
+//!   answers it with its last good copy, stale, or says it has none; only then is it refused
+//!   (cache.rs, "Serve-stale").
 //! - **Loops.** A background caller (its name, user agent and, on the socket, its process's
 //!   session) sending the same method, path with its query, and body more than `loop_limit`
 //!   times in [`LOOP_WINDOW`] gets a 429 that says it is looping and names the request. A body is
@@ -63,7 +66,7 @@ use serde_json::{Value, json};
 use tower_layer::Layer;
 use tower_service::Service;
 
-use super::cache::{CacheStore, TokenId};
+use super::cache::{AtReserve, CacheStore, NoStale, TokenId, is_query};
 use super::pace::{Reserved, may_write};
 use super::spend::{BY_HUB, Book, Entry, Rate, SPEND_PATH, graphql_operation, rate};
 use super::who::Caller;
@@ -521,6 +524,19 @@ fn hub_line(
     }
 }
 
+/// Whether a request only reads, so the Cache may answer it stale at the reserve: a `GET`, or a
+/// `POST …/graphql` whose body, read whole, is one query. A write never is.
+fn reads(method: &Method, path: &str, body: Option<&[u8]>) -> bool {
+    if *method == Method::GET {
+        return true;
+    }
+    *method == Method::POST
+        && path.ends_with("/graphql")
+        && body
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .is_some_and(|v| v.get("query").and_then(Value::as_str).is_some_and(is_query))
+}
+
 /// The spend line of a refused request.
 fn refused(caller: Caller, token: Whose, method: &Method, path: String, op: Option<String>, rate: Rate, why: &str) -> Entry {
     hub_line(caller, token, method, path, op, rate, StatusCode::TOO_MANY_REQUESTS, Some(why))
@@ -681,6 +697,18 @@ where
                         used: None,
                         reset: Some(p.reset),
                     };
+                    if reads(&method, &path, body.as_deref()) {
+                        // the Cache answers a read with its last good copy, stale, or says it has
+                        // none (`NoStale`); it never sends it on (cache.rs, "Serve-stale")
+                        req.extensions_mut().insert(AtReserve);
+                        let res: Response<Body> = match send(req).await {
+                            Ok(r) => r,
+                            Err(never) => match never {},
+                        };
+                        if res.extensions().get::<NoStale>().is_none() {
+                            return Ok(res);
+                        }
+                    }
                     book.record(refused(caller, whose, &method, path, op, seen, "reserve"));
                     return Ok(refusal(as_json, &message, details, p.reset.saturating_sub(now())));
                 }

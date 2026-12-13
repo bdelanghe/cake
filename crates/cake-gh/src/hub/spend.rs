@@ -28,7 +28,7 @@ use serde_json::{Map, Value, json};
 use tower_layer::Layer;
 use tower_service::Service;
 
-use super::cache::{REVALIDATED, Revalidating, TTL_HIT, TokenId};
+use super::cache::{REVALIDATED, Revalidating, STALE, TTL_HIT, TokenId};
 use super::who::Caller;
 use super::{Body, BoxFuture, ByHub, full, json_response, now, private_dir, refuse};
 
@@ -155,12 +155,15 @@ pub fn graphql_operation(body: &[u8]) -> Option<String> {
 /// Calls whose answer had no `x-ratelimit-resource` count under `none`. A call the Budget
 /// refused was never sent, so it is not a call: it counts under its caller's `refused`, by reason, and
 /// in the overall `refused`. A GraphQL query the cache answered was not sent either: it counts
-/// under its caller's `cached` and in the overall `cached`.
+/// under its caller's `cached` and in the overall `cached`. A kept answer the cache gave stale in
+/// place of a refusal (`cache: "stale:<why>"`) is not a call either: it counts in the overall
+/// `stale`, by why (`reserve`, `rate-limited`).
 pub fn totals<'a>(entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Value {
     let since = now.saturating_sub(WINDOW);
     let mut calls = 0u64;
     let mut refused = 0u64;
     let mut cached = 0u64;
+    let mut stale: BTreeMap<String, u64> = BTreeMap::new();
     let mut callers: BTreeMap<String, (u64, BTreeMap<String, u64>, BTreeMap<String, u64>, u64)> = BTreeMap::new();
     let mut resources: BTreeMap<String, (u64, Rate)> = BTreeMap::new();
     for e in entries.into_iter().filter(|e| e.ts >= since && e.ts <= now) {
@@ -173,6 +176,11 @@ pub fn totals<'a>(entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Val
         if e.cache.as_deref() == Some(TTL_HIT) {
             cached += 1;
             c.3 += 1;
+            continue;
+        }
+        // a kept answer given in place of a refusal: the hub's, not a call
+        if let Some(why) = e.cache.as_deref().and_then(|c| c.strip_prefix(STALE)?.strip_prefix(':')) {
+            *stale.entry(why.to_string()).or_default() += 1;
             continue;
         }
         calls += 1;
@@ -208,6 +216,7 @@ pub fn totals<'a>(entries: impl IntoIterator<Item = &'a Entry>, now: u64) -> Val
         "calls": calls,
         "refused": refused,
         "cached": cached,
+        "stale": stale,
         "callers": callers,
         "resources": resources,
     })

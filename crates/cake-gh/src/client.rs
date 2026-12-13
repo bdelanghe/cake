@@ -16,11 +16,39 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
 
 use crate::{Request, substitute, substitute_path};
+
+/// The oldest `X-Cake-Stale` (Unix seconds) an answer to this process carried: `cake hub proxy`
+/// gave a kept copy in place of a refusal (its rate limit, or the reserve). 0 while none has.
+static STALE_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// When the oldest stale answer this process got was fetched from GitHub (Unix seconds), if one
+/// came: what it read is that old, at worst.
+pub fn stale_since() -> Option<u64> {
+    let s = STALE_SINCE.load(Ordering::Relaxed);
+    (s != 0).then_some(s)
+}
+
+/// Note the `X-Cake-Stale` of an answer's `head`, when it has one.
+fn note_stale(head: &str) {
+    let at = head.lines().find_map(|l| {
+        let (name, value) = l.split_once(':')?;
+        if !name.trim().eq_ignore_ascii_case("x-cake-stale") {
+            return None;
+        }
+        value.trim().parse::<u64>().ok().filter(|a| *a != 0)
+    });
+    if let Some(at) = at {
+        let _ = STALE_SINCE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+            Some(if s == 0 { at } else { s.min(at) })
+        });
+    }
+}
 
 /// The `host:port` of a loopback `http://` URL, or the reason it is refused.
 fn loopback_authority(base: &str) -> Result<String> {
@@ -157,6 +185,7 @@ fn send_http(base: &str, req: &Request) -> Result<(u16, Value)> {
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("no HTTP status in the reply"))?;
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    note_stale(head);
     let body = if head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
@@ -354,6 +383,8 @@ fn send_gh_on(gh: &str, req: &Request, token: Option<&Token>, on_github: bool) -
             String::from_utf8_lossy(&o.stderr).trim()
         );
     };
+    // `-i` prints the answer's head first: a stale answer from the hub says so there
+    note_stale(text.split_once("\n\n").map_or(text.as_str(), |(h, _)| h));
     let body = text.split_once("\n\n").map(|(_, b)| b).unwrap_or("");
     Ok((status, serde_json::from_str(body).unwrap_or(Value::Null)))
 }

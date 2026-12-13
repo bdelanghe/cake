@@ -13,7 +13,7 @@
 //! - **GraphQL.** A `POST …/graphql` has no ETag. A background caller's query (Who's
 //!   [`Caller::kind`]) is answered from what the same token got for the same query, variables,
 //!   operation name and request headers (all but who is calling, how the body is framed, and
-//!   `Accept-Encoding`: `graphql_keyed`) less than the TTL ago (30 seconds unless told
+//!   `Accept-Encoding`: `graphql_keyed`) less than the TTL ago (300 seconds unless told
 //!   otherwise), with an `Age` and without the `Date`, `x-ratelimit-*` and request id of the
 //!   moment it was fetched. Only a document that does not say `mutation` or `subscription`
 //!   anywhere is a query here ([`is_query`]), and only an answer with `data` and no `errors` is
@@ -39,7 +39,32 @@
 //!   instead ([`CacheLayer::per_caller`]), so one caller is never given what another's token
 //!   fetched. The token itself is never kept here.
 //! - **Bounds.** At most [`ENTRIES`] REST answers and as many GraphQL answers, each table at
-//!   most [`BYTES_MAX`] in all; the least recently used goes first.
+//!   most [`BYTES_MAX`] in all; the least recently used goes first. A GraphQL answer past its TTL
+//!   is not given as fresh, but stays until it is pushed out, for serve-stale.
+//! - **Serve-stale.** A background read (a REST `GET` the cache keeps, or a GraphQL query it
+//!   keeps; never a write or a mutation, never a key run's) that cannot be answered fresh gets
+//!   the last good copy kept for its key, under the same token, at most `stale_max` old
+//!   ([`STALE_MAX`], 24 hours, unless told otherwise), in place of a refusal:
+//!   - when the Budget would refuse it at the reserve (reason `reserve`); or
+//!   - when GitHub answers it with a rate limit: a 429, or a 403 that says `x-ratelimit-remaining:
+//!     0` (primary) or has a `Retry-After` (secondary). Any other 403 is GitHub's answer and goes
+//!     back as it came. The body is not read to tell (reason `rate-limited`).
+//!
+//!   The copy keeps its own status, body and ETag, with [`STALE_HEADER`] (when it was fetched,
+//!   Unix seconds), [`STALE_REASON_HEADER`], `Warning: 110 - "Response is Stale"`, an `Age`, and
+//!   [`CACHE_HEADER`] `stale`. Its old `x-ratelimit-*` are dropped; on a rate limit, the 429's
+//!   own are laid over it, so the Budget above learns the pool is empty. Each is written into the
+//!   spend [`Book`] with `cache: "stale:reserve"` or `"stale:rate-limited"`. With no copy, the
+//!   caller gets what it got before: the Budget's 429, or GitHub's answer. Every write still
+//!   drops the kept GraphQL answers, so right after one there is no GraphQL copy to give.
+//!
+//!   Where it lives: the Budget refuses before the Cache sees a request, so the Budget cannot
+//!   refuse outright and still let the Cache answer. It marks the read it would refuse
+//!   ([`AtReserve`]) and calls on; the Cache, before anything else, answers such a request from
+//!   its copy or with an empty answer marked [`NoStale`], and never sends it on. On `NoStale`
+//!   the Budget refuses as before, with its own message and spend line. So the refusal stays
+//!   the Budget's, the copies stay the Cache's, no layer gains a constructor argument, and a
+//!   request the Budget would refuse never reaches GitHub whatever the cache is set to.
 //!
 //! Where it sits: below Budget, so a refusal still comes first and loops are counted before the
 //! cache answers; above Spend, so a 304 is logged (with `cache: "revalidated"`) as the call it
@@ -59,8 +84,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::header::{
     ACCEPT, ACCEPT_ENCODING, AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, ETAG, HOST, IF_MATCH,
-    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED, RANGE, SET_COOKIE,
-    VARY,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED, RANGE, RETRY_AFTER,
+    SET_COOKIE, VARY, WARNING,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
@@ -88,7 +113,25 @@ pub const REVALIDATED: &str = "revalidated";
 pub const TTL_HIT: &str = "ttl";
 
 /// How long a background caller's GraphQL answer is given again, unless told otherwise.
-pub const GRAPHQL_TTL: Duration = Duration::from_secs(30);
+pub const GRAPHQL_TTL: Duration = Duration::from_secs(300);
+
+/// A kept answer given in place of a refusal: the `cache` of [`CACHE_HEADER`].
+pub const STALE: &str = "stale";
+
+/// The header on a stale answer: when the copy was fetched, Unix seconds.
+pub const STALE_HEADER: &str = "x-cake-stale";
+
+/// The header on a stale answer: why it was given, [`RESERVE`] or [`RATE_LIMITED`].
+pub const STALE_REASON_HEADER: &str = "x-cake-stale-reason";
+
+/// A stale answer given because the Budget would refuse the read at the reserve.
+pub const RESERVE: &str = "reserve";
+
+/// A stale answer given because GitHub answered the read with a rate limit.
+pub const RATE_LIMITED: &str = "rate-limited";
+
+/// How old a kept answer may be and still be given stale, unless told otherwise.
+pub const STALE_MAX: Duration = Duration::from_secs(24 * 3600);
 
 /// How many answers each table keeps.
 pub const ENTRIES: usize = 200;
@@ -100,7 +143,7 @@ pub const BODY_MAX: usize = 1024 * 1024;
 pub const BYTES_MAX: usize = 32 * 1024 * 1024;
 
 /// How the cache is set: `--no-cache` turns it off, `--graphql-ttl` sets the TTL (0 turns the
-/// GraphQL cache off).
+/// GraphQL cache off), `--stale-max` how old a copy may be given stale (0 turns serve-stale off).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheOptions {
     pub on: bool,
@@ -108,6 +151,7 @@ pub struct CacheOptions {
     pub entries: usize,
     pub body_max: usize,
     pub bytes_max: usize,
+    pub stale_max: Duration,
 }
 
 impl Default for CacheOptions {
@@ -118,6 +162,7 @@ impl Default for CacheOptions {
             entries: ENTRIES,
             body_max: BODY_MAX,
             bytes_max: BYTES_MAX,
+            stale_max: STALE_MAX,
         }
     }
 }
@@ -136,6 +181,28 @@ impl CacheOptions {
 /// Spend can mark the 304 that comes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Revalidating;
+
+/// Put on a background read by the Budget when it would refuse it at the reserve: the Cache
+/// answers it from a kept copy, or with [`NoStale`], and never sends it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtReserve;
+
+/// Put on the Cache's empty answer to an [`AtReserve`] request it has no copy for: the Budget
+/// refuses it then, as it would have. Never sent on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoStale;
+
+/// Whether GitHub's answer is a rate limit, by its head alone: a 429, or a 403 that says no
+/// requests are left (primary) or asks to wait (`Retry-After`: secondary).
+fn rate_limited(res: &Response<Body>) -> bool {
+    let h = res.headers();
+    let none_left = h
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "0");
+    res.status() == StatusCode::TOO_MANY_REQUESTS
+        || (res.status() == StatusCode::FORBIDDEN && (none_left || h.contains_key(RETRY_AFTER)))
+}
 
 /// Whether a GraphQL document is only queries: none of its top-level definitions (outside every
 /// `{ … }`, string and comment) begins with `mutation` or `subscription`. A field or argument
@@ -407,6 +474,78 @@ fn replay(body: Bytes, headers: HeaderMap, mark: &'static str) -> Response<Body>
     r
 }
 
+/// What a stale answer's spend line says of the request it answered.
+struct Asker {
+    caller: Caller,
+    method: Method,
+    path: String,
+    token: Option<TokenId>,
+}
+
+impl Asker {
+    fn of(req: &Request<Body>) -> Asker {
+        Asker {
+            caller: req.extensions().get::<Caller>().cloned().unwrap_or_else(|| Caller {
+                label: "unknown".into(),
+                ..Caller::default()
+            }),
+            method: req.method().clone(),
+            path: req.uri().path().to_string(),
+            token: req.extensions().get::<TokenId>().copied(),
+        }
+    }
+}
+
+/// `kept` given in place of a refusal, for `reason` ([`RESERVE`] or [`RATE_LIMITED`]), and
+/// written into `book` as `asker`'s (`op`: the GraphQL operation). Its own status, body and
+/// ETag; its old stamps dropped and, from `over` (GitHub's rate-limit answer), the fresh
+/// `x-ratelimit-*` laid on; marked stale ([`STALE_HEADER`], [`STALE_REASON_HEADER`], `Warning`,
+/// `Age`).
+fn stale_answer(
+    book: &Book,
+    asker: Asker,
+    op: Option<String>,
+    kept: &Kept,
+    reason: &'static str,
+    over: Option<&HeaderMap>,
+) -> Response<Body> {
+    book.record(Entry {
+        ts: now(),
+        caller: asker.caller,
+        method: asker.method.to_string(),
+        path: asker.path,
+        op,
+        status: StatusCode::OK.as_u16(),
+        from: BY_HUB,
+        rate: Rate::default(),
+        ms: 0,
+        refused: None,
+        cache: Some(format!("{STALE}:{reason}")),
+        token: asker.token,
+    });
+    let mut headers = unstamped(kept.headers.clone());
+    for (n, v) in over.into_iter().flat_map(|h| h.iter()) {
+        if n.as_str().starts_with("x-ratelimit-") {
+            headers.append(n.clone(), v.clone());
+        }
+    }
+    let age = kept.at.elapsed().as_secs();
+    let mut r = replay(kept.body.clone(), headers, STALE);
+    let h = r.headers_mut();
+    h.insert(HeaderName::from_static(STALE_HEADER), HeaderValue::from(now().saturating_sub(age)));
+    h.insert(HeaderName::from_static(STALE_REASON_HEADER), HeaderValue::from_static(reason));
+    h.insert(WARNING, HeaderValue::from_static("110 - \"Response is Stale\""));
+    h.insert(AGE, HeaderValue::from(age));
+    r
+}
+
+/// The Cache's answer to an [`AtReserve`] request it has no copy for: empty, marked [`NoStale`].
+fn no_stale() -> Response<Body> {
+    let mut r = Response::new(full(Bytes::new()));
+    r.extensions_mut().insert(NoStale);
+    r
+}
+
 /// What an answer is kept by.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -635,8 +774,8 @@ impl CacheStore {
         let t = &mut *guard;
         let table = if graphql { &mut t.graphql } else { &mut t.rest };
         let kept = table.get(key)?;
+        // past its TTL it is not given fresh, but is kept for serve-stale until it is pushed out
         if graphql && at.saturating_duration_since(kept.at) >= self.o.graphql_ttl {
-            table.remove(key);
             return None;
         }
         if kept.varies_from(asked) {
@@ -646,6 +785,18 @@ impl CacheStore {
             t.ttl_hits += 1;
         }
         Some(kept)
+    }
+
+    /// The kept answer for `key` that may be given stale: one that matches what the request
+    /// `asked` varies on, and is at most `stale_max` old at `at`, whatever the GraphQL TTL.
+    fn stale(&self, graphql: bool, key: &Key, asked: &HeaderMap, at: Instant) -> Option<Arc<Kept>> {
+        if self.o.stale_max.is_zero() {
+            return None;
+        }
+        let t = self.lock();
+        let table = if graphql { &t.graphql } else { &t.rest };
+        let kept = table.peek(key)?.clone();
+        (at.saturating_duration_since(kept.at) <= self.o.stale_max && !kept.varies_from(asked)).then_some(kept)
     }
 
     fn put(&self, graphql: bool, key: Key, kept: Kept) {
@@ -1094,6 +1245,49 @@ impl<S> Cache<S> {
         }
         Plan::Write
     }
+
+    /// A read the Budget would refuse at the reserve ([`AtReserve`]): a background caller's kept
+    /// copy, given stale; else [`NoStale`]. Never sent on, whatever the plan.
+    fn at_reserve(&self, req: Request<Body>) -> BoxFuture<Result<Response<Body>, Infallible>> {
+        let store = self.store.clone();
+        let book = self.book.clone();
+        let background = req
+            .extensions()
+            .get::<Caller>()
+            .is_some_and(|c| c.kind == Kind::Background);
+        match self.plan(&req) {
+            Plan::Rest(key) if background => {
+                let res = match store.stale(false, &key, req.headers(), Instant::now()) {
+                    Some(kept) => stale_answer(&book, Asker::of(&req), None, &kept, RESERVE, None),
+                    None => no_stale(),
+                };
+                Box::pin(async move { Ok::<Response<Body>, Infallible>(res) })
+            }
+            Plan::Graphql { keep: true } => {
+                let token = self.token_of(&req);
+                Box::pin(async move {
+                    let (mut req, body) = match peek_graphql(req).await {
+                        Ok(peeked) => peeked,
+                        Err(_) => return Ok(no_stale()),
+                    };
+                    let Some(query) = body.as_deref().and_then(graphql_query) else {
+                        return Ok(no_stale());
+                    };
+                    // as the query was kept: asked plain
+                    req.headers_mut().remove(ACCEPT_ENCODING);
+                    let key = store.graphql_key(token, &req, &query);
+                    Ok::<Response<Body>, Infallible>(match store.stale(true, &key, req.headers(), Instant::now()) {
+                        Some(kept) => {
+                            let op = body.as_deref().and_then(graphql_operation);
+                            stale_answer(&book, Asker::of(&req), op, &kept, RESERVE, None)
+                        }
+                        None => no_stale(),
+                    })
+                })
+            }
+            _ => Box::pin(async { Ok::<Response<Body>, Infallible>(no_stale()) }),
+        }
+    }
 }
 
 /// The inner service's call, boxed: what the Cache's futures hold in place of `S::Future`.
@@ -1132,11 +1326,22 @@ where
                 }
             });
         }
+        // first, whatever the plan: a read the Budget would refuse is never sent on
+        if req.extensions().get::<AtReserve>().is_some() {
+            return self.at_reserve(req);
+        }
         match self.plan(&req) {
             Plan::Pass => send(req),
             Plan::Rest(key) => {
                 let held = store.lookup(false, &key, req.headers(), Instant::now());
                 let asked = req.headers().clone();
+                // a background read GitHub refuses with a rate limit may be given its copy stale
+                let asker = req
+                    .extensions()
+                    .get::<Caller>()
+                    .is_some_and(|c| c.kind == Kind::Background)
+                    .then(|| Asker::of(&req));
+                let book = self.book.clone();
                 if let Some(held) = &held {
                     if let Some((name, value)) = &held.validator {
                         req.headers_mut().insert(name.clone(), value.clone());
@@ -1146,7 +1351,15 @@ where
                 let sent = send(req);
                 Box::pin(async move {
                     match sent.await {
-                        Ok(res) => Ok(store.answered_rest(key, held, &asked, res)),
+                        Ok(res) => {
+                            if let Some(asker) = asker.filter(|_| rate_limited(&res)) {
+                                if let Some(kept) = store.stale(false, &key, &asked, Instant::now()) {
+                                    let over = Some(res.headers());
+                                    return Ok(stale_answer(&book, asker, None, &kept, RATE_LIMITED, over));
+                                }
+                            }
+                            Ok(store.answered_rest(key, held, &asked, res))
+                        }
                         Err(e) => Err(e),
                     }
                 })
@@ -1231,11 +1444,22 @@ where
                         return Ok(res);
                     }
                     let asked = req.headers().clone();
+                    let asker = Asker::of(&req);
                     // read before it is sent: a write that starts or ends after this keeps the
                     // answer out
                     let since = store.generation();
                     let sent = send(req);
                     match sent.await {
+                        // GitHub's rate limit: the last good answer, stale, when there is one
+                        Ok(res) if rate_limited(&res) => match store.stale(true, &key, &asked, Instant::now()) {
+                            Some(kept) => {
+                                drop(gate);
+                                let op = body.as_deref().and_then(graphql_operation);
+                                let over = Some(res.headers());
+                                Ok(stale_answer(&book, asker, op, &kept, RATE_LIMITED, over))
+                            }
+                            None => Ok(store.answered_graphql(key, since, &asked, res, gate)),
+                        },
                         Ok(res) => Ok(store.answered_graphql(key, since, &asked, res, gate)),
                         Err(e) => Err(e),
                     }
@@ -1815,7 +2039,8 @@ mod tests {
         let none = HeaderMap::new();
         assert!(s.lookup(true, &key, &none, at + GRAPHQL_TTL - Duration::from_millis(1)).is_some());
         assert!(s.lookup(true, &key, &none, at + GRAPHQL_TTL).is_none());
-        assert!(s.lookup(true, &key, &none, at).is_none(), "an expired answer is dropped");
+        let stale = s.stale(true, &key, &none, at + GRAPHQL_TTL);
+        assert!(stale.is_some(), "past its TTL it is kept for serve-stale");
     }
 
     #[tokio::test]

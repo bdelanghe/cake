@@ -2172,6 +2172,15 @@ impl Ui {
                 "<p class=\"muted small read\"><span class=\"vh\">No reading of {who} from GitHub yet: these are the cakes set up here.</span><span aria-hidden=\"true\">not read yet</span></p>"
             ),
         };
+        // the hub answered part of the last read with a kept copy in place of a rate-limit
+        // refusal (`stale_since`, Unix seconds): say how old it may be rather than pass it as fresh
+        if let Some(s) = self.shop_snapshot(&owner).and_then(|v| v["stale_since"].as_u64()) {
+            b += &format!(
+                "<p class=\"muted small read\">stale since {:02}:{:02}Z (rate-limited)</p>",
+                s % 86400 / 3600,
+                s % 3600 / 60
+            );
+        }
         b += "</div></div>";
         Some(self.paged(
             page_no,
