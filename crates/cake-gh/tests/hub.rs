@@ -1426,9 +1426,10 @@ async fn a_gh_query_that_accepts_gzip_is_kept_and_given_again_uncompressed() {
 mod passthrough {
     use std::sync::Arc;
 
-    use cake_gh::hub::{Book, CacheOptions, CacheStore, Limits, full, passthrough_stack};
+    use cake_gh::hub::{Book, CacheOptions, CacheStore, Limits, SPEND_PATH, Stack, full, now, passthrough_stack};
     use http::Request;
     use http_body_util::BodyExt;
+    use serde_json::Value;
     use tower_service::Service;
 
     use super::fake_github;
@@ -1468,5 +1469,73 @@ mod passthrough {
         assert!(!seen[1].contains("if-none-match"), "b had nothing of its own to revalidate: {}", seen[1]);
         assert_eq!(auth(&seen[2]), ["authorization: token caller-a"], "{}", seen[2]);
         assert!(seen[2].contains("\r\nif-none-match: \"v1\"\r\n"), "a revalidates its own: {}", seen[2]);
+    }
+
+    /// One call through the stack under `token`: its status and body.
+    async fn call(svc: &mut Stack, path: &str, token: &str) -> (u16, String) {
+        let req = Request::get(path)
+            .header("host", "api.github.com")
+            .header("authorization", token)
+            .body(full(""))
+            .unwrap();
+        std::future::poll_fn(|cx| svc.poll_ready(cx)).await.unwrap();
+        let res = svc.call(req).await.unwrap();
+        let status = res.status().as_u16();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn passthrough(addr: std::net::SocketAddr) -> Stack {
+        let store = Arc::new(CacheStore::new(CacheOptions::default()));
+        let limits = Arc::new(Limits::new(0, None));
+        passthrough_stack(&format!("http://{addr}"), Arc::new(Book::default()), limits, None, store).unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_token_at_its_reserve_never_refuses_another_tokens_request() {
+        let (addr, seen, rates) = fake_github().await;
+        let mut svc = passthrough(addr);
+        let reset = now() + 3600;
+        rates.set("core", 0, reset);
+        assert_eq!(call(&mut svc, "/repos/o/r", "token caller-a").await.0, 200);
+        let (status, body) = call(&mut svc, "/repos/o/r", "token caller-a").await;
+        assert_eq!(status, 429, "a's pool is empty: {body}");
+        assert!(body.contains(r#""refused":"reserve""#), "{body}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "a's refused request was never sent");
+
+        rates.set("core", 4321, reset);
+        assert_eq!(call(&mut svc, "/repos/o/r", "token caller-b").await.0, 200, "b has its own pool");
+        assert_eq!(call(&mut svc, "/repos/o/r", "token caller-b").await.0, 200);
+        assert_eq!(seen.lock().unwrap().len(), 3, "both of b's requests were sent");
+        assert_eq!(call(&mut svc, "/repos/o/r", "token caller-a").await.0, 429, "a is still at its reserve");
+        assert_eq!(call(&mut svc, "/repos/o/r", "").await.0, 200, "no token is an identity of its own");
+    }
+
+    #[tokio::test]
+    async fn each_token_sees_only_its_own_calls_in_spend() {
+        let (addr, _, rates) = fake_github().await;
+        let mut svc = passthrough(addr);
+        let reset = now() + 3600;
+        rates.set("core", 0, reset);
+        assert_eq!(call(&mut svc, "/repos/o/a", "token caller-a").await.0, 200);
+        assert_eq!(call(&mut svc, "/repos/o/a", "token caller-a").await.0, 429);
+        rates.set("core", 4321, reset);
+        for _ in 0..3 {
+            assert_eq!(call(&mut svc, "/repos/o/b", "token caller-b").await.0, 200);
+        }
+        let spend = async |svc: &mut Stack, token: &str| -> Value {
+            let (status, body) = call(svc, SPEND_PATH, token).await;
+            assert_eq!(status, 200, "{body}");
+            assert!(!body.contains("caller-"), "no token in the view: {body}");
+            serde_json::from_str(&body).unwrap()
+        };
+        let a = spend(&mut svc, "token caller-a").await;
+        assert_eq!((a["calls"].as_u64(), a["refused"].as_u64()), (Some(1), Some(1)), "{a}");
+        assert_eq!(a["resources"]["core"]["remaining"].as_u64(), Some(0), "{a}");
+        let b = spend(&mut svc, "token caller-b").await;
+        assert_eq!((b["calls"].as_u64(), b["refused"].as_u64()), (Some(3), Some(0)), "{b}");
+        assert_eq!(b["resources"]["core"]["remaining"].as_u64(), Some(4321), "{b}");
+        let none = spend(&mut svc, "token caller-c").await;
+        assert_eq!((none["calls"].as_u64(), none["refused"].as_u64()), (Some(0), Some(0)), "{none}");
     }
 }

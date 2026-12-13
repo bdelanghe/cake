@@ -63,7 +63,7 @@ pub use budget::{
 };
 pub use cache::{
     CACHE_HEADER, Cache, CacheLayer, CacheOptions, CacheStore, GRAPHQL_TTL, REVALIDATED, Revalidating, TTL_HIT,
-    is_query,
+    TokenId, is_query,
 };
 pub use forward::{Forward, UPLOADS, is_local, strip_hop_by_hop};
 pub use lease::default_leases;
@@ -138,15 +138,24 @@ pub type Stack = Who<Budget<Cache<Spend<Forward>>>>;
 /// Build the stack over `forward`, logging calls and refusals into `book`, keeping the reserve
 /// with `limits`, finding key-run leases in `leases`, and keeping answers with `cache`.
 pub fn stack(forward: Forward, book: Arc<Book>, limits: Arc<Limits>, leases: Option<PathBuf>, cache: CacheLayer) -> Stack {
-    let spend = SpendLayer::new(book.clone()).layer(forward);
-    WhoLayer::new(leases).layer(BudgetLayer::new(limits, book).layer(cache.layer(spend)))
+    let budget = BudgetLayer::new(limits, book.clone());
+    layered(forward, book, budget, leases, cache)
+}
+
+/// Who, `budget`, `cache`, then Spend into `book`, over `forward`.
+fn layered(forward: Forward, book: Arc<Book>, budget: BudgetLayer, leases: Option<PathBuf>, cache: CacheLayer) -> Stack {
+    let spend = SpendLayer::new(book).layer(forward);
+    WhoLayer::new(leases).layer(budget.layer(cache.layer(spend)))
 }
 
 /// The same stack for a proxy that fronts many callers, each with a token of its own (galaxy's
 /// http-proxy mounts it): Forward passes each request's own `Authorization` to `upstream` and
 /// the hub holds no token ([`Forward::passthrough`]), and the cache in `store` keeps every answer
 /// under a keyed hash of the token that fetched it ([`CacheLayer::per_caller`]). The two come
-/// only together, so no caller is ever given an answer another caller's token fetched.
+/// only together, so no caller is ever given an answer another caller's token fetched. The
+/// Budget keeps each token's pools and loop counts apart under the same hash
+/// ([`BudgetLayer::per_caller`]), so one token at its reserve never refuses another's request,
+/// and `/_cake/spend` shows each caller only the calls made under its own token.
 pub fn passthrough_stack(
     upstream: &str,
     book: Arc<Book>,
@@ -155,8 +164,9 @@ pub fn passthrough_stack(
     store: Arc<CacheStore>,
 ) -> Result<Stack> {
     let forward = Forward::passthrough(upstream)?;
+    let budget = BudgetLayer::per_caller(limits, book.clone(), store.clone());
     let cache = CacheLayer::per_caller(store, book.clone());
-    Ok(stack(forward, book, limits, leases, cache))
+    Ok(layered(forward, book, budget, leases, cache))
 }
 
 /// The default socket: `$XDG_STATE_HOME/cake-hub/github.sock`, else
@@ -612,6 +622,7 @@ impl Service<Request<Incoming>> for Conn {
                 ms: 0,
                 refused: None,
                 cache: None,
+                token: None,
             };
             if tcp {
                 self.book.refused(entry);

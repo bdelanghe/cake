@@ -29,6 +29,11 @@
 //!   `code_search`: a minute) is said at most once per [`ANNOUNCE_GAP`].
 //!
 //! Each refusal is written into the spend [`Book`] with `refused: "reserve"` or `"loop"`.
+//!
+//! A hub that holds one token keeps one set of pools and loop counts for every caller. A
+//! passthrough stack ([`BudgetLayer::per_caller`]), where each request goes under its own
+//! `Authorization`, keeps them per token, by the cache's keyed hash of it ([`TokenId`]): one
+//! token at its reserve, or looping, never refuses another token's request.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -48,6 +53,7 @@ use serde_json::{Value, json};
 use tower_layer::Layer;
 use tower_service::Service;
 
+use super::cache::{CacheStore, TokenId};
 use super::spend::{BY_HUB, Book, Entry, Rate, SPEND_PATH, graphql_operation, rate};
 use super::who::Caller;
 use super::{Body, BoxFuture, ByHub, full, now, plain, refuse};
@@ -67,6 +73,9 @@ const SAME_WINDOW: u64 = 60;
 
 /// Past this many requests being counted for loops, the ones idle for a window are forgotten.
 const LOOP_KEYS: usize = 10_000;
+
+/// Past this many pools kept (a few per token), the ones whose window is over are forgotten.
+const POOL_KEYS: usize = 10_000;
 
 /// The loop counts are swept at most this often, so a busy minute does not scan them all on
 /// every request.
@@ -197,20 +206,25 @@ fn same_window(a: u64, b: u64) -> bool {
     a.abs_diff(b) < SAME_WINDOW
 }
 
+/// Whose pools: the token a request was made under in a passthrough stack, or none for a hub
+/// that sends every request under its one token.
+type Whose = Option<TokenId>;
+
 #[derive(Debug, Default)]
 struct State {
-    /// the last reading of each pool, by GitHub's name
-    pools: HashMap<String, Pool>,
+    /// the last reading of each pool, by whose it is and GitHub's name
+    pools: HashMap<(Whose, String), Pool>,
     /// the reset of the window each pool's reserve was last announced in, and when (Unix seconds)
-    announced: HashMap<String, (u64, u64)>,
-    /// when each request (by [`loop_key`]) was sent, within the last window
-    recent: HashMap<u64, VecDeque<Instant>>,
+    announced: HashMap<(Whose, String), (u64, u64)>,
+    /// when each request (by whose and [`loop_key`]) was sent, within the last window
+    recent: HashMap<(Whose, u64), VecDeque<Instant>>,
     /// when `recent` was last swept
     pruned: Option<Instant>,
 }
 
 /// What the Budget layer knows, shared by every connection: the pools as last seen, and the
-/// requests sent in the last minute.
+/// requests sent in the last minute, each kept apart by the token they were made under (a
+/// token-holding hub has one: `None`).
 #[derive(Debug)]
 pub struct Limits {
     state: Mutex<State>,
@@ -234,15 +248,21 @@ impl Limits {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Take in one reading of a pool at `now` (Unix seconds). Returns the pool when this is the
-    /// first reading in its window that puts it at or under the reserve (the one to announce),
-    /// unless it is a per-minute pool that was announced less than [`ANNOUNCE_GAP`] ago.
-    pub fn see(&self, p: Pool, now: u64) -> Option<Pool> {
+    /// Take in one reading of `whose` pool at `now` (Unix seconds). Returns the pool when this is
+    /// the first reading in its window that puts it at or under the reserve (the one to
+    /// announce), unless it is a per-minute pool that was announced less than [`ANNOUNCE_GAP`]
+    /// ago.
+    pub fn see(&self, whose: Whose, p: Pool, now: u64) -> Option<Pool> {
         if p.limit == 0 {
             return None;
         }
         let mut st = self.lock();
-        let kept = match st.pools.get(&p.name) {
+        if st.pools.len() > POOL_KEYS {
+            // many tokens: forget the pools whose window is over, as an unseen pool is no refusal
+            st.pools.retain(|_, p| p.reset > now);
+        }
+        let name = (whose, p.name.clone());
+        let kept = match st.pools.get(&name) {
             Some(old) if same_window(old.reset, p.reset) => {
                 if p.remaining >= old.remaining {
                     return None;
@@ -255,11 +275,11 @@ impl Limits {
             Some(old) if p.reset < old.reset => return None,
             _ => p,
         };
-        st.pools.insert(kept.name.clone(), kept.clone());
+        st.pools.insert(name.clone(), kept.clone());
         if verdict(&kept, Kind::Background) == Verdict::Go {
             return None;
         }
-        if let Some(&(reset, at)) = st.announced.get(&kept.name) {
+        if let Some(&(reset, at)) = st.announced.get(&name) {
             if same_window(reset, kept.reset) {
                 return None;
             }
@@ -268,22 +288,25 @@ impl Limits {
                 return None;
             }
         }
-        st.announced.insert(kept.name.clone(), (kept.reset, now));
+        if st.announced.len() > POOL_KEYS {
+            st.announced.retain(|_, (reset, _)| *reset > now);
+        }
+        st.announced.insert(name, (kept.reset, now));
         Some(kept)
     }
 
-    /// The pool `resource` as last seen, when it is kept for key runs at `now`: seen, its window
-    /// not over, and the reserve or less left.
-    pub fn held(&self, resource: &str, now: u64) -> Option<Pool> {
+    /// `whose` pool `resource` as last seen, when it is kept for key runs at `now`: seen, its
+    /// window not over, and the reserve or less left.
+    pub fn held(&self, whose: Whose, resource: &str, now: u64) -> Option<Pool> {
         let st = self.lock();
-        let p = st.pools.get(resource)?;
+        let p = st.pools.get(&(whose, resource.to_string()))?;
         (p.reset > now && verdict(p, Kind::Background) != Verdict::Go).then(|| p.clone())
     }
 
-    /// Count one send of request `key` at `at`. None while it was sent fewer than `loop_limit`
-    /// times in the last [`LOOP_WINDOW`] (and this send is counted); else how long until the
-    /// oldest of those leaves the window (and this send is not counted).
-    pub fn looping(&self, key: u64, at: Instant) -> Option<Duration> {
+    /// Count one send of `whose` request `key` at `at`. None while it was sent fewer than
+    /// `loop_limit` times in the last [`LOOP_WINDOW`] (and this send is counted); else how long
+    /// until the oldest of those leaves the window (and this send is not counted).
+    pub fn looping(&self, whose: Whose, key: u64, at: Instant) -> Option<Duration> {
         if self.loop_limit == 0 {
             return None;
         }
@@ -293,7 +316,7 @@ impl Limits {
             st.recent
                 .retain(|_, q| q.back().is_some_and(|t| at.duration_since(*t) < LOOP_WINDOW));
         }
-        let q = st.recent.entry(key).or_default();
+        let q = st.recent.entry((whose, key)).or_default();
         while q.front().is_some_and(|t| at.duration_since(*t) >= LOOP_WINDOW) {
             q.pop_front();
         }
@@ -387,8 +410,10 @@ fn refusal(as_json: bool, message: &str, mut details: Value, retry_after: u64) -
 
 /// The spend line of an answer the Budget made itself and Spend never saw: `status`, from the
 /// hub, and `refused` when it is a refusal of the Budget's.
+#[allow(clippy::too_many_arguments)]
 fn hub_line(
     caller: Caller,
+    token: Whose,
     method: &Method,
     path: String,
     op: Option<String>,
@@ -408,12 +433,13 @@ fn hub_line(
         ms: 0,
         refused: refused.map(str::to_string),
         cache: None,
+        token,
     }
 }
 
 /// The spend line of a refused request.
-fn refused(caller: Caller, method: &Method, path: String, op: Option<String>, rate: Rate, why: &str) -> Entry {
-    hub_line(caller, method, path, op, rate, StatusCode::TOO_MANY_REQUESTS, Some(why))
+fn refused(caller: Caller, token: Whose, method: &Method, path: String, op: Option<String>, rate: Rate, why: &str) -> Entry {
+    hub_line(caller, token, method, path, op, rate, StatusCode::TOO_MANY_REQUESTS, Some(why))
 }
 
 /// The Budget layer: see the module. Sits between Who (it reads Who's [`Caller`]) and Spend.
@@ -421,11 +447,30 @@ fn refused(caller: Caller, method: &Method, path: String, op: Option<String>, ra
 pub struct BudgetLayer {
     limits: Arc<Limits>,
     book: Arc<Book>,
+    /// in a passthrough stack, what knows each request's token ([`TokenId`]); none in a hub that
+    /// holds one token
+    tokens: Option<Arc<CacheStore>>,
 }
 
 impl BudgetLayer {
+    /// For a hub that sends every request under its one token: one set of pools for all.
     pub fn new(limits: Arc<Limits>, book: Arc<Book>) -> Self {
-        BudgetLayer { limits, book }
+        BudgetLayer {
+            limits,
+            book,
+            tokens: None,
+        }
+    }
+
+    /// For a passthrough stack, where each request goes under its own `Authorization`: each
+    /// token's pools and loop counts are kept apart, under the [`TokenId`] `store` knows it by,
+    /// and each request (`/_cake/spend` too) carries its [`TokenId`] on to the layers below.
+    pub fn per_caller(limits: Arc<Limits>, book: Arc<Book>, store: Arc<CacheStore>) -> Self {
+        BudgetLayer {
+            limits,
+            book,
+            tokens: Some(store),
+        }
     }
 }
 
@@ -437,6 +482,7 @@ impl<S> Layer<S> for BudgetLayer {
             inner,
             limits: self.limits.clone(),
             book: self.book.clone(),
+            tokens: self.tokens.clone(),
         }
     }
 }
@@ -447,6 +493,7 @@ pub struct Budget<S> {
     inner: S,
     limits: Arc<Limits>,
     book: Arc<Book>,
+    tokens: Option<Arc<CacheStore>>,
 }
 
 /// The inner service's call, boxed: what the Budget's future holds in place of `S::Future`.
@@ -465,10 +512,15 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<Body>) -> Self::Future {
+    fn call(&mut self, mut req: Request<Body>) -> Self::Future {
         // the service polled ready is the one that is called; a clone stays for the next call
         let ready = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, ready);
+        // whose pools: set before `/_cake/spend` passes, so Spend shows the asker its own calls
+        let whose: Whose = self.tokens.as_ref().map(|store| store.token_id(req.headers()));
+        if let Some(token) = whose {
+            req.extensions_mut().insert(token);
+        }
         if req.uri().path() == SPEND_PATH {
             return Box::pin(inner.call(req));
         }
@@ -502,7 +554,7 @@ where
                 Ok(peeked) => peeked,
                 Err(bad) => {
                     // the hub's 400, logged like any other answer: Spend never sees this request
-                    book.record(hub_line(caller, &method, path, None, Rate::default(), bad.status(), None));
+                    book.record(hub_line(caller, whose, &method, path, None, Rate::default(), bad.status(), None));
                     return Ok(bad);
                 }
             };
@@ -518,7 +570,7 @@ where
             // that reaches the loopback port; it is still not a lock against this user's own
             // processes.
             if caller.kind == Kind::Background {
-                if let Some(p) = resource_of(&method, &path).and_then(|r| limits.held(r, now())) {
+                if let Some(p) = resource_of(&method, &path).and_then(|r| limits.held(whose, r, now())) {
                     let message = reserve_message(&p);
                     let details = json!({
                         "refused": "reserve",
@@ -535,14 +587,14 @@ where
                         used: None,
                         reset: Some(p.reset),
                     };
-                    book.record(refused(caller, &method, path, op, seen, "reserve"));
+                    book.record(refused(caller, whose, &method, path, op, seen, "reserve"));
                     return Ok(refusal(as_json, &message, details, p.reset.saturating_sub(now())));
                 }
                 // a body not read cannot be told from another to the same path: never refuse
                 // what could not be told apart, so such a request is not counted at all
                 let looping = body.as_deref().and_then(|bytes| {
                     let session = caller.pid.map(session_of);
-                    limits.looping(loop_key(&caller, session, &method, &target, bytes), Instant::now())
+                    limits.looping(whose, loop_key(&caller, session, &method, &target, bytes), Instant::now())
                 });
                 if let Some(wait) = looping {
                     let named = match &op {
@@ -561,7 +613,7 @@ where
                         "limit": limits.loop_limit,
                         "window": LOOP_WINDOW.as_secs(),
                     });
-                    book.record(refused(caller, &method, path, op, Rate::default(), "loop"));
+                    book.record(refused(caller, whose, &method, path, op, Rate::default(), "loop"));
                     return Ok(refusal(as_json, &message, details, wait.as_secs_f64().ceil() as u64));
                 }
             }
@@ -570,7 +622,7 @@ where
                 Err(never) => match never {},
             };
             let mut crossed: Vec<Pool> = pool_of(&rate(res.headers()))
-                .and_then(|p| limits.see(p, now()))
+                .and_then(|p| limits.see(whose, p, now()))
                 .into_iter()
                 .collect();
             let res = if method == Method::GET && path == RATE_LIMIT_PATH && res.status().is_success() {
@@ -583,7 +635,7 @@ where
                     }
                 };
                 if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                    crossed.extend(rate_limit_pools(&v).into_iter().filter_map(|p| limits.see(p, now())));
+                    crossed.extend(rate_limit_pools(&v).into_iter().filter_map(|p| limits.see(whose, p, now())));
                 }
                 Response::from_parts(parts, full(bytes))
             } else {
@@ -670,13 +722,13 @@ mod tests {
         let l = Limits::new(LOOP_LIMIT, None);
         let reset = 1_797_002_411;
         let now = reset - 1000;
-        assert_eq!(l.held("core", reset - 100), None, "not seen");
-        assert_eq!(l.see(pool("core", 1501, reset), now), None);
-        assert_eq!(l.held("core", reset - 100), None, "over the reserve");
-        assert_eq!(l.see(pool("core", 1500, reset), now), Some(pool("core", 1500, reset)), "announced");
-        assert_eq!(l.held("core", reset - 100), Some(pool("core", 1500, reset)));
-        assert_eq!(l.held("core", reset), None, "the window is over");
-        assert_eq!(l.held("graphql", reset - 100), None);
+        assert_eq!(l.held(None,"core", reset - 100), None, "not seen");
+        assert_eq!(l.see(None,pool("core", 1501, reset), now), None);
+        assert_eq!(l.held(None,"core", reset - 100), None, "over the reserve");
+        assert_eq!(l.see(None,pool("core", 1500, reset), now), Some(pool("core", 1500, reset)), "announced");
+        assert_eq!(l.held(None,"core", reset - 100), Some(pool("core", 1500, reset)));
+        assert_eq!(l.held(None,"core", reset), None, "the window is over");
+        assert_eq!(l.held(None,"graphql", reset - 100), None);
     }
 
     #[test]
@@ -684,13 +736,13 @@ mod tests {
         let l = Limits::new(LOOP_LIMIT, None);
         let reset = 1_797_002_411;
         let now = reset - 1000;
-        l.see(pool("core", 1400, reset), now);
-        assert_eq!(l.see(pool("core", 1450, reset + 1), now), None, "same window, a slower answer");
-        assert_eq!(l.held("core", reset - 100).unwrap().remaining, 1400);
-        assert_eq!(l.see(pool("core", 4999, reset - 3600), now), None, "a window already over");
-        assert_eq!(l.held("core", reset - 100).unwrap().remaining, 1400);
-        assert_eq!(l.see(pool("core", 4999, reset + 3600), now), None, "a new window, well over the reserve");
-        assert_eq!(l.held("core", reset + 100), None);
+        l.see(None,pool("core", 1400, reset), now);
+        assert_eq!(l.see(None,pool("core", 1450, reset + 1), now), None, "same window, a slower answer");
+        assert_eq!(l.held(None,"core", reset - 100).unwrap().remaining, 1400);
+        assert_eq!(l.see(None,pool("core", 4999, reset - 3600), now), None, "a window already over");
+        assert_eq!(l.held(None,"core", reset - 100).unwrap().remaining, 1400);
+        assert_eq!(l.see(None,pool("core", 4999, reset + 3600), now), None, "a new window, well over the reserve");
+        assert_eq!(l.held(None,"core", reset + 100), None);
     }
 
     #[test]
@@ -698,17 +750,17 @@ mod tests {
         let l = Limits::new(LOOP_LIMIT, None);
         let reset = 1_797_002_411;
         let now = reset - 1000;
-        assert!(l.see(pool("core", 1500, reset), now).is_some());
-        assert!(l.see(pool("core", 1499, reset), now).is_none());
-        assert!(l.see(pool("core", 10, reset), now).is_none());
-        assert!(l.see(pool("graphql", 3, reset), now).is_some(), "each pool its own");
-        assert!(l.see(pool("core", 1200, reset + 3600), now + 1200).is_some(), "the next window");
-        assert!(l.see(pool("core", 0, 0), now).is_none(), "an old window");
+        assert!(l.see(None,pool("core", 1500, reset), now).is_some());
+        assert!(l.see(None,pool("core", 1499, reset), now).is_none());
+        assert!(l.see(None,pool("core", 10, reset), now).is_none());
+        assert!(l.see(None,pool("graphql", 3, reset), now).is_some(), "each pool its own");
+        assert!(l.see(None,pool("core", 1200, reset + 3600), now + 1200).is_some(), "the next window");
+        assert!(l.see(None,pool("core", 0, 0), now).is_none(), "an old window");
         let empty = Pool {
             limit: 0,
             ..pool("odd", 0, reset)
         };
-        assert!(l.see(empty, now).is_none(), "a pool with no limit is no reading");
+        assert!(l.see(None,empty, now).is_none(), "a pool with no limit is no reading");
     }
 
     #[test]
@@ -722,11 +774,11 @@ mod tests {
             reset,
         };
         let t = 1_797_000_000;
-        assert!(l.see(search(15, t + 60), t).is_some());
-        assert!(l.see(search(14, t + 60), t + 10).is_none(), "the same window");
-        assert!(l.see(search(15, t + 120), t + 61).is_none(), "the next minute's window");
-        assert!(l.see(search(15, t + 180), t + 121).is_none(), "and the one after");
-        assert!(l.see(search(15, t + 60 + ANNOUNCE_GAP), t + ANNOUNCE_GAP).is_some(), "a quarter hour on");
+        assert!(l.see(None,search(15, t + 60), t).is_some());
+        assert!(l.see(None,search(14, t + 60), t + 10).is_none(), "the same window");
+        assert!(l.see(None,search(15, t + 120), t + 61).is_none(), "the next minute's window");
+        assert!(l.see(None,search(15, t + 180), t + 121).is_none(), "and the one after");
+        assert!(l.see(None,search(15, t + 60 + ANNOUNCE_GAP), t + ANNOUNCE_GAP).is_some(), "a quarter hour on");
     }
 
     #[test]
@@ -734,13 +786,13 @@ mod tests {
         let l = Limits::new(3, None);
         let t = Instant::now();
         for i in 0..3 {
-            assert_eq!(l.looping(1, t + Duration::from_secs(i)), None);
+            assert_eq!(l.looping(None, 1,t + Duration::from_secs(i)), None);
         }
-        let wait = l.looping(1, t + Duration::from_secs(10)).unwrap();
+        let wait = l.looping(None, 1,t + Duration::from_secs(10)).unwrap();
         assert_eq!(wait, Duration::from_secs(50));
-        assert_eq!(l.looping(2, t + Duration::from_secs(10)), None, "another request");
-        assert_eq!(l.looping(1, t + Duration::from_secs(60)), None, "the first send left the window");
-        assert!(Limits::new(0, None).looping(1, t).is_none(), "0 turns it off");
+        assert_eq!(l.looping(None, 2,t + Duration::from_secs(10)), None, "another request");
+        assert_eq!(l.looping(None, 1,t + Duration::from_secs(60)), None, "the first send left the window");
+        assert!(Limits::new(0, None).looping(None, 1,t).is_none(), "0 turns it off");
     }
 
     #[test]
