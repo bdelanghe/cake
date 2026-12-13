@@ -64,6 +64,16 @@ fn extract(repo: &Path, tree: &str, d: &Path) -> Result<std::path::PathBuf> {
     Ok(src)
 }
 
+/// Whether an offline `cargo metadata` failed only because this machine's cache lacks something
+/// the lock names: an index never fetched ("--offline was specified"), or a crate the cached index
+/// does not list yet, which cargo reports as a failed version selection with its offline-mode
+/// reminder. Either is read from the network next, the lock still pinning every version.
+fn offline_miss(e: &str) -> bool {
+    e.contains("--offline was specified")
+        || e.contains("you're using offline mode")
+        || (e.contains("failed to select a version") || e.contains("no matching package named"))
+}
+
 fn run_gate(src: &Path, g: &str) -> Result<()> {
     run(
         src,
@@ -167,7 +177,7 @@ pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<
             "cargo metadata --offline (the slice's workspace does not load)",
         );
         if let Err(e) = offline {
-            if !format!("{e:#}").contains("--offline was specified") {
+            if !offline_miss(&format!("{e:#}")) {
                 return Err(e);
             }
             run(
@@ -218,4 +228,20 @@ pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<
         dropped,
         lock_pruned,
     }))
+}
+
+#[cfg(test)]
+mod offline_tests {
+    use super::offline_miss;
+
+    #[test]
+    fn a_crate_the_cached_index_lacks_is_read_online_and_a_broken_workspace_is_not() {
+        // empathic/planar's order, 2026-12-13: russh's universal-hash needs a crate this cache never saw
+        assert!(offline_miss(
+            "cargo metadata --offline (the slice's workspace does not load): error: failed to select a version for `ctutils`.\n    ... required by package `universal-hash v0.6.1`\n    ... which satisfies dependency `universal-hash = \"^0.6\"` of package `russh v0.65.2`\nAs a reminder, you're using offline mode (--offline) which can sometimes cause surprising resolution failures"
+        ));
+        assert!(offline_miss("error: no matching package named `ctutils` found"));
+        assert!(offline_miss("attempting to make an HTTP request, but --offline was specified"));
+        assert!(!offline_miss("error: failed to parse manifest at `/x/Cargo.toml`"));
+    }
 }
