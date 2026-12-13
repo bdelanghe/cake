@@ -817,7 +817,7 @@ fn what_needs_him_keeps_the_sign_off_its_heading_and_its_arrow_at_the_foot() {
     let a = get(&s, "/attention");
     // its heading is drawn, so the sign is not the quiet one that may spill down into <main>
     assert!(a.contains("<div class=\"shop\">"), "{a}");
-    assert!(a.contains("<h2 class=\"day-name\">"), "{a}");
+    assert!(a.contains("<h2 class=\"day-name\" data-node="), "{a}");
     // the front page draws no heading, so its sign may spill down
     let home = get(&s, "/");
     assert!(home.contains("<div class=\"shop quiet\">"), "{home}");
