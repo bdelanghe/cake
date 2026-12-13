@@ -2229,12 +2229,13 @@ impl Ui {
             }
             None => String::new(),
         };
-        // one card: a title, one line of state, one action; the why behind "Why". The drawing is
-        // decoration (aria-hidden): the line is what a screen reader hears
+        // one card: a title, one line of state, one action. The why is not on the screen: it is the
+        // action's description (aria-describedby), and in full on the cake page the action opens.
+        // The drawing is decoration (aria-hidden): the line is what a screen reader hears
         let b = match needs.get(page_no - 1) {
             None => day_html(None),
             Some(n) => format!(
-                "<section class=\"day\"><div class=\"feature told\"><div aria-hidden=\"true\">{}</div><div><h2 class=\"day-name\">{kind}{}</h2><p>{}</p><p class=\"acts\"><a href=\"{}\">{}</a></p>{badge}<details><summary>Why</summary><p>{}</p></details></div></div></section>{}",
+                "<section class=\"day\"><div class=\"feature told\"><div aria-hidden=\"true\">{}</div><div><h2 class=\"day-name\">{kind}{}</h2><p>{}</p><p class=\"acts\"><a href=\"{}\" aria-describedby=\"why\">{}</a></p>{badge}<p id=\"why\" class=\"vh\">{}</p></div></div></section>{}",
                 art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
                 esc(&n.name),
                 esc(&n.line),

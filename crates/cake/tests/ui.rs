@@ -531,9 +531,10 @@ fn what_needs_him_is_one_thing_a_screen_with_every_word_and_one_action() {
     let a = get(&s, "/attention");
     assert!(a.contains("<h1>What needs you</h1>"), "{a}");
     assert!(a.contains("o/gamma has other wip branches where one belongs. Next: fold them into wip/x."), "{a}");
-    // one card: a title, one line of state, one action; the why behind "Why"; the drawing hidden
-    assert!(a.contains("<p>Other wip branches</p><p class=\"acts\"><a href=\"/c/o/gamma\">Fold the wips</a></p>"), "{a}");
-    assert!(a.contains("<details><summary>Why</summary><p>o/gamma has other wip branches"), "{a}");
+    // one card: a title, one line of state, one action; the why only as the action's description;
+    // the drawing hidden
+    assert!(a.contains("<p>Other wip branches</p><p class=\"acts\"><a href=\"/c/o/gamma\" aria-describedby=\"why\">Fold the wips</a></p>"), "{a}");
+    assert!(a.contains("<p id=\"why\" class=\"vh\">o/gamma has other wip branches"), "{a}");
     assert!(a.contains("<div class=\"feature told\"><div aria-hidden=\"true\"><svg"), "{a}");
     assert!(!a.contains("Open the gamma cake"), "{a}");
     // other wip branches: the name alone
@@ -1753,12 +1754,12 @@ fn a_slice_cut_and_never_served_needs_him() {
     assert!(first.contains("o/wippy has other wip branches"), "{first}");
     // then the slices cut and never served, in the order of the shelf
     let a = get(&s, "/attention?page=2");
-    assert!(a.contains("<p>2 slices of o/loose were cut and never served: each is a branch that is pushed and ahead with no pull request, such as idea&lt;1&gt;. Next: serve one as a pull request, or delete its branch if it is done with.</p>"), "{a}");
-    assert!(a.contains("<p>2 cut, never served</p><p class=\"acts\"><a href=\"/c/o/loose\">Serve it</a></p>"), "{a}");
+    assert!(a.contains("<p id=\"why\" class=\"vh\">2 slices of o/loose were cut and never served: each is a branch that is pushed and ahead with no pull request, such as idea&lt;1&gt;. Next: serve one as a pull request, or delete its branch if it is done with.</p>"), "{a}");
+    assert!(a.contains("<p>2 cut, never served</p><p class=\"acts\"><a href=\"/c/o/loose\" aria-describedby=\"why\">Serve it</a></p>"), "{a}");
     let one = get(&s, "/attention?page=3");
-    assert!(one.contains("<p>1 slice of o/single was cut and never served: only, a branch that is pushed and ahead with no pull request. Next: serve it as a pull request, or delete the branch if it is done with.</p>"), "{one}");
+    assert!(one.contains("<p id=\"why\" class=\"vh\">1 slice of o/single was cut and never served: only, a branch that is pushed and ahead with no pull request. Next: serve it as a pull request, or delete the branch if it is done with.</p>"), "{one}");
     // a repository with no wip and no pull request is on the shelf for its branch, after the others
-    assert!(get(&s, "/attention?page=4").contains("<p>1 slice of o/idea-only was cut and never served: x, a branch"));
+    assert!(get(&s, "/attention?page=4").contains("<p id=\"why\" class=\"vh\">1 slice of o/idea-only was cut and never served: x, a branch"));
     // and no more: nothing is raised for `old`
     assert_eq!(request(&s, "GET", "/attention?page=5").0, 404);
 }
@@ -2004,9 +2005,9 @@ fn a_slice_on_the_counter_needs_only_him() {
     let window = get(&s, "/?baker=o");
     assert!(window.contains("<span class=\"day-loud\">7 slices on the counter!</span>"), "{window}");
     let a = get(&s, "/attention");
-    assert!(a.contains("<p>7 slices of o/plated are on the counter: pull requests 41, 40, 39 and more, which are ready, with every check passed, and wait only for your key. Next: land them with your key.</p>"), "{a}");
+    assert!(a.contains("<p id=\"why\" class=\"vh\">7 slices of o/plated are on the counter: pull requests 41, 40, 39 and more, which are ready, with every check passed, and wait only for your key. Next: land them with your key.</p>"), "{a}");
     let a = get(&s, "/attention?page=2");
-    assert!(a.contains("<p>1 slice of o/one is on the counter: pull request 7, which is ready, with every check passed, and waits only for your key. Next: land it with your key.</p>"), "{a}");
+    assert!(a.contains("<p id=\"why\" class=\"vh\">1 slice of o/one is on the counter: pull request 7, which is ready, with every check passed, and waits only for your key. Next: land it with your key.</p>"), "{a}");
     assert!(get(&s, "/attention?page=3").contains("1 slice of o/loose was cut and never served"));
     assert_eq!(request(&s, "GET", "/attention?page=4").0, 404);
     // /mine counts the kind
