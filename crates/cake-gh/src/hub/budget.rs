@@ -7,7 +7,11 @@
 //!   updates every pool its body names. That request goes on without the caller's
 //!   `Accept-Encoding`, so its answer comes back uncompressed and readable (gh asks for gzip).
 //!   A reading from a window already over is dropped, and in one window the lowest `remaining`
-//!   stands, so a slow answer cannot raise it.
+//!   stands, so a slow answer cannot raise it. Each reset window is kept on its own, since
+//!   GitHub's answers for one token can name more than one counter under one pool, each with
+//!   its own reset (measured 2026-12-13: `GET /rate_limit` said thousands of `graphql` points
+//!   left while GraphQL queries were refused at 0 under another reset). A request is held by
+//!   the emptiest window of its pool, as it cannot say beforehand which counter it will spend.
 //! - **The reserve.** The rule is [`crate::reserve`]'s, the same one `cake budget` applies. A
 //!   background request whose pool has been seen, whose window is not over and which has the
 //!   reserve or less left gets a 429 and is never sent, unless it may write: a write goes on
@@ -78,6 +82,9 @@ const LOOP_KEYS: usize = 10_000;
 
 /// Past this many pools kept (a few per token), the ones whose window is over are forgotten.
 const POOL_KEYS: usize = 10_000;
+
+/// The most reset windows kept for one token's pool (GitHub keeps two for `graphql`).
+const WINDOWS: usize = 4;
 
 /// The loop counts are swept at most this often, so a busy minute does not scan them all on
 /// every request.
@@ -214,10 +221,12 @@ type Whose = Option<TokenId>;
 
 #[derive(Debug, Default)]
 struct State {
-    /// the last reading of each pool, by whose it is and GitHub's name
-    pools: HashMap<(Whose, String), Pool>,
-    /// the reset of the window each pool's reserve was last announced in, and when (Unix seconds)
-    announced: HashMap<(Whose, String), (u64, u64)>,
+    /// the last reading of each pool, by whose it is and GitHub's name: one per reset window not
+    /// yet over, since GitHub's answers for one token can name more than one counter under one
+    /// pool, each with its own reset
+    pools: HashMap<(Whose, String), Vec<Pool>>,
+    /// the reset of each window a pool's reserve was announced in, and when (Unix seconds)
+    announced: HashMap<(Whose, String), Vec<(u64, u64)>>,
     /// when each request (by whose and [`loop_key`]) was sent, within the last window
     recent: HashMap<(Whose, u64), VecDeque<Instant>>,
     /// when `recent` was last swept
@@ -254,55 +263,88 @@ impl Limits {
     /// the first reading in its window that puts it at or under the reserve (the one to
     /// announce), unless it is a per-minute pool that was announced less than [`ANNOUNCE_GAP`]
     /// ago.
+    ///
+    /// Each reset window is kept on its own: GitHub's answers for one token can name more than one
+    /// `graphql` counter, each with its own reset, so a reading of one window never stands in for
+    /// another. A reading whose window is already over is dropped.
     pub fn see(&self, whose: Whose, p: Pool, now: u64) -> Option<Pool> {
-        if p.limit == 0 {
+        if p.limit == 0 || p.reset <= now {
             return None;
         }
         let mut st = self.lock();
         if st.pools.len() > POOL_KEYS {
-            // many tokens: forget the pools whose window is over, as an unseen pool is no refusal
-            st.pools.retain(|_, p| p.reset > now);
+            // many tokens: forget the pools whose windows are over, as an unseen pool is no refusal
+            st.pools.retain(|_, ws| {
+                ws.retain(|w| w.reset > now);
+                !ws.is_empty()
+            });
         }
         let name = (whose, p.name.clone());
-        let kept = match st.pools.get(&name) {
-            Some(old) if same_window(old.reset, p.reset) => {
+        let windows = st.pools.entry(name.clone()).or_default();
+        windows.retain(|w| w.reset > now);
+        let kept = match windows.iter_mut().find(|w| same_window(w.reset, p.reset)) {
+            Some(old) => {
                 if p.remaining >= old.remaining {
                     return None;
                 }
-                Pool {
+                *old = Pool {
                     reset: old.reset.max(p.reset),
                     ..p
-                }
+                };
+                old.clone()
             }
-            Some(old) if p.reset < old.reset => return None,
-            _ => p,
+            None => {
+                windows.push(p.clone());
+                if windows.len() > WINDOWS {
+                    // too many windows: the one with the most left goes, as it holds nothing back (an idle
+                    // counter's reset slides with the clock, and must never push out an empty one)
+                    let fullest = (0..windows.len()).max_by_key(|&i| windows[i].remaining)?;
+                    windows.swap_remove(fullest);
+                }
+                p
+            }
         };
-        st.pools.insert(name.clone(), kept.clone());
         if verdict(&kept, Kind::Background) == Verdict::Go {
             return None;
         }
-        if let Some(&(reset, at)) = st.announced.get(&name) {
+        if st.announced.len() > POOL_KEYS {
+            st.announced.retain(|_, ws| {
+                ws.retain(|&(reset, at)| reset > now || now.saturating_sub(at) < ANNOUNCE_GAP);
+                !ws.is_empty()
+            });
+        }
+        let said = st.announced.entry(name).or_default();
+        said.retain(|&(reset, at)| reset > now || now.saturating_sub(at) < ANNOUNCE_GAP);
+        for &(reset, at) in said.iter() {
             if same_window(reset, kept.reset) {
                 return None;
             }
-            // windows less than an hour apart: a per-minute pool, said at most once per gap
-            if kept.reset.abs_diff(reset) < HOUR && now.saturating_sub(at) < ANNOUNCE_GAP {
+            // a window over less than an hour before this one: a per-minute pool, said at most
+            // once per gap (a second counter's window that is not over is no reason to stay quiet)
+            if reset <= now && kept.reset.abs_diff(reset) < HOUR && now.saturating_sub(at) < ANNOUNCE_GAP {
                 return None;
             }
         }
-        if st.announced.len() > POOL_KEYS {
-            st.announced.retain(|_, (reset, _)| *reset > now);
+        if said.len() >= WINDOWS * 2 {
+            said.remove(0);
         }
-        st.announced.insert(name, (kept.reset, now));
+        said.push((kept.reset, now));
         Some(kept)
     }
 
-    /// `whose` pool `resource` as last seen, when it is kept for key runs at `now`: seen, its
-    /// window not over, and the reserve or less left.
+    /// `whose` pool `resource` as last seen, when it is kept for key runs at `now`: of its
+    /// windows not over, the one with the least left, when that is the reserve or less. A
+    /// request cannot say beforehand which of a pool's counters it will spend, so the emptiest
+    /// one decides.
     pub fn held(&self, whose: Whose, resource: &str, now: u64) -> Option<Pool> {
         let st = self.lock();
-        let p = st.pools.get(&(whose, resource.to_string()))?;
-        (p.reset > now && verdict(p, Kind::Background) != Verdict::Go).then(|| p.clone())
+        let p = st
+            .pools
+            .get(&(whose, resource.to_string()))?
+            .iter()
+            .filter(|w| w.reset > now)
+            .min_by_key(|w| w.remaining)?;
+        (verdict(p, Kind::Background) != Verdict::Go).then(|| p.clone())
     }
 
     /// Count one send of `whose` request `key` at `at`. None while it was sent fewer than
@@ -773,6 +815,32 @@ mod tests {
             ..pool("odd", 0, reset)
         };
         assert!(l.see(None,empty, now).is_none(), "a pool with no limit is no reading");
+    }
+
+    #[test]
+    fn one_tokens_two_graphql_counters_are_kept_apart_and_the_emptier_one_holds() {
+        // 23:37:56Z and 22:56:25Z: the counter queries were refused under, and the one rate_limit read
+        let (repo, viewer) = (1_797_205_076, 1_797_202_585);
+        let now = 1_797_201_774;
+        let l = Limits::new(LOOP_LIMIT, None);
+        assert_eq!(l.see(None, pool("graphql", 0, repo), now), Some(pool("graphql", 0, repo)));
+        assert_eq!(l.see(None, pool("graphql", 3837, viewer), now), None, "the other counter, well off its reserve");
+        assert_eq!(l.held(None, "graphql", now), Some(pool("graphql", 0, repo)), "a reading of one counter never stands in for the other");
+        assert_eq!(l.see(None, pool("graphql", 1200, viewer), now + 60), Some(pool("graphql", 1200, viewer)), "each counter is announced");
+        assert_eq!(l.held(None, "graphql", viewer + 1), Some(pool("graphql", 0, repo)), "the second counter's window is over");
+        assert_eq!(l.held(None, "graphql", repo), None, "and then both are");
+    }
+
+    #[test]
+    fn an_idle_counters_sliding_reset_never_pushes_out_an_empty_window() {
+        let l = Limits::new(LOOP_LIMIT, None);
+        let now = 1_797_201_774;
+        l.see(None, pool("graphql", 0, now + 2000), now);
+        // an idle counter says 5000 left, its reset an hour from whenever it is read
+        for i in 0..8 {
+            l.see(None, pool("graphql", 5000, now + 3600 + i * 120), now + i * 120);
+        }
+        assert_eq!(l.held(None, "graphql", now + 1000), Some(pool("graphql", 0, now + 2000)));
     }
 
     #[test]
