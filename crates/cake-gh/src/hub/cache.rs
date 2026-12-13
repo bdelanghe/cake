@@ -34,7 +34,10 @@
 //!   ETag than the one sent still gives its caller the kept 200, but drops it; and a 304 that
 //!   arrives after another request kept a newer 200 does not put the older one back.
 //! - **The token.** Answers are kept by a keyed hash of the token Forward sends under (not the
-//!   caller's, which Forward drops). The token itself is never kept here.
+//!   caller's, which Forward drops). A stack that passes each caller's own token on
+//!   ([`super::passthrough_stack`]) keeps them by a keyed hash of the request's `Authorization`
+//!   instead ([`CacheLayer::per_caller`]), so one caller is never given what another's token
+//!   fetched. The token itself is never kept here.
 //! - **Bounds.** At most [`ENTRIES`] REST answers and as many GraphQL answers, each table at
 //!   most [`BYTES_MAX`] in all; the least recently used goes first.
 //!
@@ -468,6 +471,15 @@ impl CacheStore {
         h.finish()
     }
 
+    /// What the token a request carries is known by here: a hash, keyed for this process only,
+    /// of every `Authorization` it sends (none is one identity too, the anonymous one).
+    fn caller_identity(&self, h: &HeaderMap) -> u64 {
+        let auth: Vec<&[u8]> = h.get_all(AUTHORIZATION).iter().map(HeaderValue::as_bytes).collect();
+        let mut s = self.hasher.build_hasher();
+        ("caller", auth).hash(&mut s);
+        s.finish()
+    }
+
     /// The kept answer for `key`, when the request `asked` matches what it varies on (and, for
     /// GraphQL, it is younger than the TTL at `at`).
     fn lookup(&self, graphql: bool, key: &Key, asked: &HeaderMap, at: Instant) -> Option<Arc<Kept>> {
@@ -808,15 +820,36 @@ enum Plan {
 pub struct CacheLayer {
     store: Arc<CacheStore>,
     book: Arc<Book>,
-    token: u64,
+    token: Token,
+}
+
+/// Whose token an answer is kept under.
+#[derive(Debug, Clone, Copy)]
+enum Token {
+    /// the one token Forward sends every request under: its keyed hash
+    Hub(u64),
+    /// each request's own `Authorization`, which Forward passes on
+    /// ([`super::Forward::passthrough`]): hashed per request
+    Caller,
 }
 
 impl CacheLayer {
     /// Keep answers in `store`, write GraphQL answers given from it into `book`. `token` is the
     /// one Forward sends under; only a keyed hash of it is kept.
     pub fn new(store: Arc<CacheStore>, book: Arc<Book>, token: Option<&str>) -> Self {
-        let token = store.identity(token);
+        let token = Token::Hub(store.identity(token));
         CacheLayer { store, book, token }
+    }
+
+    /// The same, for a Forward that passes each caller's own token on: every answer is kept
+    /// under a keyed hash of the `Authorization` of the request that fetched it, and given back
+    /// only to a request that sends the same.
+    pub fn per_caller(store: Arc<CacheStore>, book: Arc<Book>) -> Self {
+        CacheLayer {
+            store,
+            book,
+            token: Token::Caller,
+        }
     }
 }
 
@@ -839,10 +872,18 @@ pub struct Cache<S> {
     inner: S,
     store: Arc<CacheStore>,
     book: Arc<Book>,
-    token: u64,
+    token: Token,
 }
 
 impl<S> Cache<S> {
+    /// The token `req` is answered under, as the cache knows it.
+    fn token_of(&self, req: &Request<Body>) -> u64 {
+        match self.token {
+            Token::Hub(t) => t,
+            Token::Caller => self.store.caller_identity(req.headers()),
+        }
+    }
+
     fn plan(&self, req: &Request<Body>) -> Plan {
         let o = self.store.o;
         if !o.on {
@@ -875,7 +916,7 @@ impl<S> Cache<S> {
                 .path_and_query()
                 .map_or_else(|| path.to_string(), |p| p.as_str().to_string());
             return Plan::Rest(Key {
-                token: self.token,
+                token: self.token_of(req),
                 target,
                 headers: keyed(h),
                 document: None,
@@ -964,7 +1005,7 @@ where
             }
             Plan::Graphql { keep } => {
                 let book = self.book.clone();
-                let token = self.token;
+                let token = self.token_of(&req);
                 Box::pin(async move {
                     let (mut req, body) = match peek_graphql(req).await {
                         Ok(peeked) => peeked,
@@ -1759,5 +1800,52 @@ mod tests {
         send(&mut svc, Method::GET, "/user", &[], "", BG).await;
         send(&mut svc, Method::GET, "/user", &[], "", BG).await;
         assert_eq!(up.if_none_match(1), None);
+    }
+
+    fn per_caller(store: &Arc<CacheStore>) -> CacheLayer {
+        CacheLayer::per_caller(store.clone(), Arc::new(Book::default()))
+    }
+
+    #[tokio::test]
+    async fn per_caller_a_rest_answer_is_kept_under_the_callers_own_token() {
+        let shared = store(CacheOptions::default());
+        let up = github();
+        let mut svc = per_caller(&shared).layer(up.clone());
+        let a = [("authorization", "token caller-a")];
+        let b = [("authorization", "Bearer caller-b")];
+        assert_eq!(send(&mut svc, Method::GET, "/user", &a, "", BG).await.2, "answer 1");
+        let (_, h, body) = send(&mut svc, Method::GET, "/user", &b, "", BG).await;
+        assert_eq!(up.if_none_match(1), None, "b has nothing kept, so nothing to revalidate");
+        assert_eq!(body, "answer 2");
+        assert!(h.get(CACHE_HEADER).is_none());
+        // no token is a caller of its own: it is not given a's answer either
+        assert_eq!(send(&mut svc, Method::GET, "/user", &[], "", BG).await.2, "answer 3");
+        assert_eq!(up.if_none_match(2), None);
+        // each revalidates its own
+        let (_, h, body) = send(&mut svc, Method::GET, "/user", &a, "", BG).await;
+        assert_eq!(body, "answer 1");
+        assert_eq!(h[CACHE_HEADER], REVALIDATED);
+        assert_eq!(send(&mut svc, Method::GET, "/user", &b, "", BG).await.2, "answer 2");
+        assert_eq!(shared.counts()["rest"]["kept"], 3);
+        let shown = format!("{shared:?} {:?}", per_caller(&shared));
+        assert!(!shown.contains("caller-a") && !shown.contains("caller-b"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn per_caller_a_graphql_answer_is_never_given_to_another_token() {
+        let up = graphql();
+        let mut svc = per_caller(&store(CacheOptions::default())).layer(up.clone());
+        let a = [("authorization", "token caller-a")];
+        let b = [("authorization", "token caller-b")];
+        let (_, _, first) = send(&mut svc, Method::POST, "/graphql", &a, QUERY, BG).await;
+        // within the TTL, b's same query still goes to GitHub, under b's token
+        let (_, h, other) = send(&mut svc, Method::POST, "/graphql", &b, QUERY, BG).await;
+        assert_eq!(up.sent(), 2);
+        assert!(h.get(CACHE_HEADER).is_none(), "{h:?}");
+        assert_ne!(first, other);
+        // and a's repeat is a's own hit
+        let (_, h, again) = send(&mut svc, Method::POST, "/graphql", &a, QUERY, BG).await;
+        assert_eq!(up.sent(), 2);
+        assert_eq!((h[CACHE_HEADER].to_str().unwrap(), again.as_str()), (TTL_HIT, first.as_str()));
     }
 }
