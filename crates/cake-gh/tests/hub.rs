@@ -114,6 +114,10 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                     let (remaining, reset) = left.get(name);
                     format!(r#"{{"limit":5000,"used":{},"remaining":{remaining},"reset":{reset}}}"#, 5000 - remaining)
                 };
+                if req.contains("query Slow ") {
+                    // long enough for the same query to be asked again while this one is out
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
                 let accepts_gzip = req.to_ascii_lowercase().contains("\r\naccept-encoding: gzip");
                 let (status, resource, body) = if req.starts_with("POST /graphql ") {
                     ("200 OK", Some("graphql"), r#"{"data":{"viewer":{"login":"octocat"}}}"#.to_string())
@@ -1314,6 +1318,38 @@ async fn a_background_graphql_query_is_answered_from_the_cache_and_a_key_run_is_
     assert_eq!(t["callers"]["fleet-watch"]["calls"], 3, "{t}");
     assert_eq!(t["callers"]["fleet-watch"]["cached"], 1, "{t}");
     assert_eq!(t["cache"]["graphql"]["hits"], 1, "{t}");
+}
+
+#[tokio::test]
+async fn the_same_query_asked_while_it_is_out_waits_for_that_answer() {
+    let hub = start().await;
+    let bg = [("X-Cake-Caller", "fleet-watch")];
+    // spaced and commented differently: the same query
+    let a = r#"{"query":"query Slow { viewer { login } }"}"#;
+    let b = r#"{"query":"query Slow {\n  viewer { # who\n    login\n  }\n}"}"#;
+    let (r1, r2, r3, r4) = tokio::join!(
+        on_tcp(hub.tcp, "POST", "/graphql", &bg, a),
+        on_tcp(hub.tcp, "POST", "/graphql", &bg, a),
+        on_tcp(hub.tcp, "POST", "/graphql", &bg, b),
+        on_tcp(hub.tcp, "POST", "/graphql", &bg, b),
+    );
+    for (status, head, body) in [&r1, &r2, &r3, &r4] {
+        assert_eq!((*status, body.as_str()), (200, r#"{"data":{"viewer":{"login":"octocat"}}}"#), "{head}");
+    }
+    assert_eq!(hub.sent(), 1, "GitHub saw the query once");
+    let (_, _, body) = on_tcp(hub.tcp, "GET", "/_cake/spend", &[], "").await;
+    let t: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(t["cache"]["graphql"]["hits"], 3, "{t}");
+    assert_eq!(t["cache"]["graphql"]["coalesced"], 3, "{t}");
+
+    // a key run's query is never held back
+    let land = [("X-Cake-Caller", "cake-land"), KEY_RUN];
+    let (k1, k2) = tokio::join!(
+        on_tcp(hub.tcp, "POST", "/graphql", &land, a),
+        on_tcp(hub.tcp, "POST", "/graphql", &land, a),
+    );
+    assert_eq!((k1.0, k2.0), (200, 200));
+    assert_eq!(hub.sent(), 3);
 }
 
 #[tokio::test]
