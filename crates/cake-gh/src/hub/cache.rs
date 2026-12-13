@@ -52,7 +52,7 @@ use std::collections::hash_map::RandomState;
 use std::convert::Infallible;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,7 @@ use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use serde_json::{Value, json};
 use tower_layer::Layer;
+use tokio::sync::OwnedMutexGuard;
 use tower_service::Service;
 
 use super::budget::RATE_LIMIT_PATH;
@@ -136,10 +137,99 @@ impl CacheOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Revalidating;
 
-/// Whether a GraphQL document is only queries. Conservative: a document that says `mutation` or
-/// `subscription` anywhere (as an operation, or only in a name or a comment) is not.
+/// Whether a GraphQL document is only queries: none of its top-level definitions (outside every
+/// `{ … }`, string and comment) begins with `mutation` or `subscription`. A field or argument
+/// named so (`viewerSubscription`, `mutationType`) is inside a selection, so it is still a query.
+/// A document that cannot be read through (an unclosed string or brace) is not.
 pub fn is_query(document: &str) -> bool {
-    !document.contains("mutation") && !document.contains("subscription")
+    let Some(text) = normalize(document) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut word = String::new();
+    let mut at_definition = true;
+    for c in text.chars() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        if depth == 0 && (c.is_alphanumeric() || c == '_') {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() {
+            if at_definition && (word == "mutation" || word == "subscription") {
+                return false;
+            }
+            at_definition = false;
+            word.clear();
+        }
+        match c {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    at_definition = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    !(at_definition && (word == "mutation" || word == "subscription"))
+}
+
+/// A GraphQL document as the cache keys it: comments dropped, and every run of whitespace and
+/// commas (both insignificant in GraphQL) outside a string made one space, none at either end
+/// or next to punctuation. Two documents that differ only so ask the same. None when a string
+/// does not end (a block string `"""…"""` is read as strings too: its text is kept as it came).
+pub fn normalize(document: &str) -> Option<String> {
+    let mut out = String::with_capacity(document.len());
+    let mut chars = document.chars().peekable();
+    let mut gap = false;
+    let punct = |c: char| "{}()[]:=@$!|&.".contains(c);
+    while let Some(c) = chars.next() {
+        match c {
+            '#' => {
+                while chars.next_if(|&n| n != '\n' && n != '\r').is_some() {}
+                gap = true;
+            }
+            c if c.is_whitespace() || c == ',' || c == '\u{feff}' => gap = true,
+            '"' => {
+                if gap && !out.is_empty() && !out.ends_with(punct) {
+                    out.push(' ');
+                }
+                gap = false;
+                out.push('"');
+                let mut escaped = false;
+                loop {
+                    let s = chars.next()?;
+                    out.push(s);
+                    match s {
+                        _ if escaped => escaped = false,
+                        '\\' => escaped = true,
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            c => {
+                if gap && !out.is_empty() && !punct(c) && !out.ends_with(punct) {
+                    out.push(' ');
+                }
+                gap = false;
+                out.push(c);
+            }
+        }
+    }
+    Some(out)
 }
 
 fn version_header() -> HeaderName {
@@ -434,6 +524,8 @@ struct Tables {
     revalidated: u64,
     /// GraphQL queries answered from the cache
     ttl_hits: u64,
+    /// of those, the ones that waited for the same query in flight rather than send it again
+    coalesced: u64,
 }
 
 /// What the cache keeps, shared by every connection.
@@ -443,7 +535,21 @@ pub struct CacheStore {
     /// keys the token and GraphQL document hashes; new for each process
     hasher: RandomState,
     tables: Mutex<Tables>,
+    /// the background GraphQL queries on their way to GitHub now, by key: a gate the one that
+    /// sent it holds until its answer has been kept (or not), so the same query asked meanwhile
+    /// waits for that answer instead of being sent again
+    flights: Mutex<HashMap<Key, Weak<tokio::sync::Mutex<()>>>>,
 }
+
+/// What [`CacheStore::board`] gives: lead (send it, holding the gate until the answer is kept),
+/// or follow (wait for the gate, then look again).
+enum Flight {
+    Lead(OwnedMutexGuard<()>),
+    Follow(Arc<tokio::sync::Mutex<()>>),
+}
+
+/// Past this many flights recorded, the finished ones are dropped at the next new one.
+const FLIGHTS_PRUNE: usize = 64;
 
 impl CacheStore {
     pub fn new(o: CacheOptions) -> Self {
@@ -456,12 +562,34 @@ impl CacheStore {
                 generation: 0,
                 revalidated: 0,
                 ttl_hits: 0,
+                coalesced: 0,
             }),
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Tables> {
         self.tables.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Join the flight of `key`: follow one in the air, else lead a new one.
+    fn board(&self, key: &Key) -> Flight {
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(gate) = flights.get(key).and_then(Weak::upgrade) {
+            return Flight::Follow(gate);
+        }
+        if flights.len() >= FLIGHTS_PRUNE {
+            flights.retain(|_, w| w.strong_count() > 0);
+        }
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        flights.insert(key.clone(), Arc::downgrade(&gate));
+        // new, so no one else holds it
+        Flight::Lead(gate.try_lock_owned().expect("a new gate is free"))
+    }
+
+    /// A query that waited for another's answer and was given it.
+    fn followed(&self) {
+        self.lock().coalesced += 1;
     }
 
     /// What a token is known by here: a hash keyed for this process only.
@@ -555,6 +683,7 @@ impl CacheStore {
                 "kept": t.graphql.len(),
                 "bytes": t.graphql.bytes,
                 "hits": t.ttl_hits,
+                "coalesced": t.coalesced,
                 "ttl": self.o.graphql_ttl.as_secs(),
             },
         })
@@ -563,6 +692,10 @@ impl CacheStore {
     /// The key of a background GraphQL query, `v` its body ([`graphql_query`]).
     fn graphql_key(&self, token: u64, req: &Request<Body>, v: &Value) -> Key {
         let query = v.get("query").and_then(Value::as_str).unwrap_or("");
+        // the same query however it is spaced or commented; variables as serde_json writes a Map
+        // (its keys sorted), so their order does not matter either
+        let normal = normalize(query);
+        let query = normal.as_deref().unwrap_or(query);
         let variables = v
             .get("variables")
             .filter(|x| !x.is_null())
@@ -645,6 +778,8 @@ impl CacheStore {
         since: u64,
         asked: &HeaderMap,
         res: Response<Body>,
+        // the flight's gate: held until the answer has been kept, or found not to be
+        gate: Option<OwnedMutexGuard<()>>,
     ) -> Response<Body> {
         if !keepable(&res, self.o.body_max) {
             return res;
@@ -674,6 +809,8 @@ impl CacheStore {
                 };
                 store.keep_graphql(since, key, kept);
             }
+            // whoever waited for this answer may look now
+            drop(gate);
         })
     }
 }
@@ -1027,7 +1164,30 @@ where
                     // Go transport asks for gzip by itself) takes it uncompressed
                     req.headers_mut().remove(ACCEPT_ENCODING);
                     let key = store.graphql_key(token, &req, &query);
-                    if let Some(kept) = store.lookup(true, &key, req.headers(), Instant::now()) {
+                    // look; on a miss lead the flight, or follow the one in the air and look again
+                    // once its answer is in (a miss then is sent, with no gate)
+                    let mut gate = None;
+                    let mut waited = false;
+                    loop {
+                        let Some(kept) = store.lookup(true, &key, req.headers(), Instant::now()) else {
+                            if waited {
+                                break;
+                            }
+                            match store.board(&key) {
+                                Flight::Lead(g) => {
+                                    gate = Some(g);
+                                    break;
+                                }
+                                Flight::Follow(g) => {
+                                    drop(g.lock().await);
+                                    waited = true;
+                                    continue;
+                                }
+                            }
+                        };
+                        if waited {
+                            store.followed();
+                        }
                         let caller = req.extensions().get::<Caller>().cloned().unwrap_or_else(|| Caller {
                             label: "unknown".into(),
                             ..Caller::default()
@@ -1055,7 +1215,7 @@ where
                     let since = store.generation();
                     let sent = send(req);
                     match sent.await {
-                        Ok(res) => Ok(store.answered_graphql(key, since, &asked, res)),
+                        Ok(res) => Ok(store.answered_graphql(key, since, &asked, res, gate)),
                         Err(e) => Err(e),
                     }
                 })
@@ -1644,6 +1804,15 @@ mod tests {
         assert!(!is_query("mutation M { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"));
         assert!(!is_query("query Q { a }\nmutation M { b }"));
         assert!(!is_query("subscription S { a }"));
+        // a field, a type or a comment that only says the word is still a query
+        assert!(is_query("query R { repository(owner: \"o\", name: \"r\") { viewerSubscription } }"));
+        assert!(is_query("{ __schema { mutationType { name } subscriptionType { name } } }"));
+        assert!(is_query("# no mutation here\nquery Q { a(s: \"mutation M { b }\") }"));
+        assert!(is_query("fragment F on PullRequest { id }\nquery Q { node(id: \"x\") { ...F } }"));
+        assert!(!is_query("  mutation{ b }"));
+        assert!(!is_query("query Q { a }\n\nsubscription S { b }"));
+        // what cannot be read through is not a query
+        assert!(!is_query("query Q { a(s: \"open) }"));
         let up = graphql();
         let mut svc = layer(&store(CacheOptions::default()), "t").layer(up.clone());
         let m = r#"{"query":"mutation M { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"}"#;
@@ -1653,6 +1822,19 @@ mod tests {
         }
         assert_eq!(up.sent(), 2);
         assert_eq!(svc.store.counts()["graphql"]["kept"], 0);
+    }
+
+    #[test]
+    fn a_query_is_keyed_without_its_spacing_commas_or_comments() {
+        let one = normalize("query Q($n: Int = 1, $o: String) {\n  a(n: $n) {  b # why\n c }\n}").unwrap();
+        let two = normalize("query Q($n:Int=1 $o:String){a(n:$n){b c}}").unwrap();
+        assert_eq!(one, two);
+        assert_eq!(two, "query Q($n:Int=1$o:String){a(n:$n){b c}}");
+        // inside a string every byte stays
+        let s = normalize("{ a(s: \"x,  # y\") }").unwrap();
+        assert_eq!(s, "{a(s:\"x,  # y\")}");
+        assert_ne!(normalize("{ a(s: \"x y\") }"), normalize("{ a(s: \"x  y\") }"));
+        assert_eq!(normalize("{ a(s: \"open) }"), None);
     }
 
     const MUTATION: &str = r#"{"query":"mutation M { addComment(input: {subjectId: \"x\", body: \"y\"}) { clientMutationId } }"}"#;
