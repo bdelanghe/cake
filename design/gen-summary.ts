@@ -10,7 +10,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadTokens } from "./gen-tokens.ts";
-import { colorIn, contrastRatio, flatten, TEXT_PAIRS, tokenEntries, type Tokens } from "./tokens-lib.ts";
+import { COLOR_GROUPS, colorIn, contrastRatio, flatten, TEXT_PAIRS, tokenEntries, type Tokens } from "./tokens-lib.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const SUMMARY = join(here, "SUMMARY.md");
@@ -34,6 +34,7 @@ export function sources(): Sources {
 }
 
 const code = (names: string[]) => names.map((n) => `\`${n}\``).join(", ");
+const firstSentence = (description: unknown) => String(description ?? "").split(/(?<=\.)\s/)[0];
 
 export function summary({ tokens, parts, guide, generator }: Sources): string {
   const flat = flatten(tokens);
@@ -50,19 +51,13 @@ export function summary({ tokens, parts, guide, generator }: Sources): string {
     `${flat.length} tokens, ${colors.length} of them colours. The least contrast of any text pair, in either theme, is ${least.toFixed(2)}.`,
     "",
   ];
-  // the themed colours have a light and a dark value; each fixed group has its own description
-  const groups: [string, string, Record<string, unknown>][] = [
-    ["themed", "A light and a dark value each.", tokens.color.light],
-    ...(["layer", "mascot", "cake", "shop", "mark", "art"] as const).map((g): [string, string, Record<string, unknown>] => [
-      g,
-      String(tokens.color[g].$description ?? "").split(/(?<=\.)\s/)[0],
-      tokens.color[g],
-    ]),
-  ];
-  for (const [group, says, members] of groups) {
+  // the palette is no token: its paints are what the colours below name, never written out
+  out.push(`- palette (${tokenEntries(tokens.color.palette).length} paints): ${firstSentence(tokens.color.palette.$description)} Never written to tokens.css.`);
+  // each colour group has its own description
+  for (const group of COLOR_GROUPS) {
     // the art colours are no custom properties (the drawn files read them from tokens.json): named bare
-    const names = tokenEntries(members).map(([n]) => (group === "art" ? n : `--${n}`));
-    out.push(`- ${group} (${names.length}): ${says} ${code(names)}`);
+    const names = tokenEntries(tokens.color[group]).map(([n]) => (group === "art" ? n : `--${n}`));
+    out.push(`- ${group} (${names.length}): ${firstSentence(tokens.color[group].$description)} ${code(names)}`);
   }
   for (const type of ["dimension", "duration", "cubicBezier", "angle", "number", "shadow", "fontFamily"]) {
     const of = flat.filter((t) => t.type === type);
