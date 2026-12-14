@@ -2,7 +2,11 @@
 //! - `--github gh`: real GitHub through the GitHub CLI (`gh api`). gh reads its own token from its
 //!   keyring at run time (or the caller's `GH_TOKEN`), unless the [`Client`] was given one.
 //! - `--github http://127.0.0.1:PORT`: plain HTTP/1.1 to a LOOPBACK fakehub; any other URL is
-//!   refused before a socket is opened.
+//!   refused before a socket is opened. When the loopback URL is a cake hub's TCP listener, which
+//!   refuses a request without its key, name the key: `CAKE_HUB_KEY_FILE` (the hub's `hub.key`,
+//!   read again for each request, since the hub writes a new one at each start) or `CAKE_HUB_KEY`
+//!   (the key itself). It is sent as `X-Cake-Hub-Key`, to loopback alone; with neither set no
+//!   such header is sent.
 //!
 //! A token belongs to one [`Client`], never to the process: two clients may act as two accounts.
 //! It is sent to github.com alone ([`TOKEN_HOST`]): gh gets it as its `GH_TOKEN`, in its
@@ -159,20 +163,56 @@ pub fn send(base: &str, req: &Request) -> Result<(u16, Value)> {
     Client::ambient(base).send(req)
 }
 
-/// One request to a loopback fakehub.
+/// The environment variable naming a cake hub's key file (`hub.key`), read for each request.
+pub const HUB_KEY_FILE_ENV: &str = "CAKE_HUB_KEY_FILE";
+/// The environment variable holding a cake hub's key itself; the key file wins when both are set.
+pub const HUB_KEY_ENV: &str = "CAKE_HUB_KEY";
+
+/// The hub key to send, from the key file's path and the key in the environment, as given. The
+/// file is read now (the hub writes a new key at each start) and wins over the environment's
+/// key. `None` when neither is set, or the one used is empty. An error when a named file cannot
+/// be read, or the key could not be one header value (a control character, a space inside it).
+fn hub_key_from(file: Option<&str>, env: Option<&str>) -> Result<Option<String>> {
+    let raw = match (file.filter(|p| !p.is_empty()), env) {
+        (Some(p), _) => std::fs::read_to_string(p)
+            .map_err(|e| anyhow::anyhow!("the cake hub key file {p} ({HUB_KEY_FILE_ENV}) could not be read: {e}"))?,
+        (None, Some(k)) => k.to_string(),
+        (None, None) => return Ok(None),
+    };
+    let key = raw.trim();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    if !key.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("the cake hub key is not one header value (it has a space or a control character); nothing was sent");
+    }
+    Ok(Some(key.to_string()))
+}
+
+/// The head of one HTTP/1.1 request to the loopback `addr`; `key` adds `X-Cake-Hub-Key`.
+fn http_head(addr: &str, req: &Request, len: usize, key: Option<&str>) -> String {
+    let key = key.map(|k| format!("X-Cake-Hub-Key: {k}\r\n")).unwrap_or_default();
+    format!(
+        "{} {} HTTP/1.1\r\nHost: {addr}\r\n{key}Connection: close\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n",
+        req.method, req.path
+    )
+}
+
+/// One request to a loopback fakehub, or to a cake hub's loopback listener with its key
+/// ([`HUB_KEY_FILE_ENV`], [`HUB_KEY_ENV`]). The key goes to loopback alone: `loopback_authority`
+/// refuses every other address before the key is read.
 fn send_http(base: &str, req: &Request) -> Result<(u16, Value)> {
     let addr = loopback_authority(base)?;
+    let key = hub_key_from(
+        std::env::var(HUB_KEY_FILE_ENV).ok().as_deref(),
+        std::env::var(HUB_KEY_ENV).ok().as_deref(),
+    )?;
     let payload = if req.body.is_null() {
         String::new()
     } else {
         req.body.to_string()
     };
-    let head = format!(
-        "{} {} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-        req.method,
-        req.path,
-        payload.len()
-    );
+    let head = http_head(&addr, req, payload.len(), key.as_deref());
     let mut s = TcpStream::connect(&addr)?;
     s.write_all(head.as_bytes())?;
     s.write_all(payload.as_bytes())?;
@@ -387,4 +427,56 @@ fn send_gh_on(gh: &str, req: &Request, token: Option<&Token>, on_github: bool) -
     note_stale(text.split_once("\n\n").map_or(text.as_str(), |(h, _)| h));
     let body = text.split_once("\n\n").map(|(_, b)| b).unwrap_or("");
     Ok((status, serde_json::from_str(body).unwrap_or(Value::Null)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get() -> Request {
+        Request {
+            method: "GET".into(),
+            path: "/user".into(),
+            body: Value::Null,
+            slice: None,
+        }
+    }
+
+    #[test]
+    fn the_hub_key_is_one_header_sent_only_when_a_key_is_set() {
+        let with = http_head("127.0.0.1:8443", &get(), 0, Some("k3y"));
+        assert!(with.starts_with("GET /user HTTP/1.1\r\nHost: 127.0.0.1:8443\r\nX-Cake-Hub-Key: k3y\r\n"), "{with}");
+        assert!(with.ends_with("Content-Length: 0\r\n\r\n"), "{with}");
+        let without = http_head("127.0.0.1:8443", &get(), 0, None);
+        assert!(!without.to_ascii_lowercase().contains("x-cake-hub-key"), "{without}");
+    }
+
+    #[test]
+    fn the_key_file_is_read_each_time_and_wins_over_the_environments_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("hub.key");
+        let path = p.to_str().unwrap();
+        std::fs::write(&p, "first\n").unwrap();
+        assert_eq!(hub_key_from(Some(path), Some("env")).unwrap().as_deref(), Some("first"));
+        // the hub started again and wrote a new key: the next request sends the new one
+        std::fs::write(&p, "second\n").unwrap();
+        assert_eq!(hub_key_from(Some(path), None).unwrap().as_deref(), Some("second"));
+        assert_eq!(hub_key_from(None, Some(" env ")).unwrap().as_deref(), Some("env"));
+        // no key set, or an empty one: no header
+        assert_eq!(hub_key_from(None, None).unwrap(), None);
+        assert_eq!(hub_key_from(Some(""), Some("")).unwrap(), None);
+        // a named file that is not there is an error, not a keyless request
+        let gone = dir.path().join("gone");
+        assert!(hub_key_from(Some(gone.to_str().unwrap()), Some("env")).is_err());
+        // a key that could add a header of its own is refused
+        assert!(hub_key_from(None, Some("a\r\nX-Other: b")).is_err());
+        assert!(hub_key_from(None, Some("a b")).is_err());
+    }
+
+    #[test]
+    fn the_key_is_never_read_for_an_address_that_is_not_loopback() {
+        assert!(loopback_authority("http://example.com:80").is_err());
+        assert!(loopback_authority("https://127.0.0.1:8443").is_err());
+        assert_eq!(loopback_authority("http://localhost:8443").unwrap(), "127.0.0.1:8443");
+    }
 }
