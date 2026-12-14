@@ -266,8 +266,8 @@ pub struct Fields {
     pub inputs: String,
 }
 
-/// Claim kinds that put a label on the PR while open, and come first in the body, in this order:
-/// what stops the merge first.
+/// Claim kinds that come first in the body and among the PR's `qual:` labels, in this order: what
+/// stops the merge first. Every open claim's kind is a label ([`labels`]).
 const LABELLED: [&str; 3] = ["blocker", "fail", "concern"];
 
 /// The most words a body has: readable in a minute.
@@ -468,18 +468,37 @@ pub fn render(
         inputs["since"] = serde_json::json!(since);
     }
     let inputs = crate::pins::sha256(&inputs.to_string());
-    let mut labels = vec!["cake".to_string()];
-    for k in LABELLED {
-        if claims.iter().any(|r| r.kind == k) {
-            labels.push(format!("qual:{k}"));
-        }
-    }
+    let labels = labels(&claims);
     Some(Fields {
         title: first.summary.clone(),
         body: body(&intents, &claims),
         labels,
         inputs,
     })
+}
+
+/// `cake`, then `qual:<kind>` for each kind of open claim the slice carries (Bobby 2026-12-12: "I
+/// like the tags we can flag it. flag the pressnece not the absence"): what stops the merge first
+/// ([`LABELLED`]), then the rest by name. A claim resolved or superseded is gone from `claims`, so
+/// its label comes off; no label ever stands for a record that is missing. A kind is a label only
+/// as lowercase letters, digits and `-`.
+pub fn labels(claims: &[&Record]) -> Vec<String> {
+    let mut kinds: Vec<&str> = claims
+        .iter()
+        .map(|r| r.kind.as_str())
+        .filter(|k| {
+            !k.is_empty()
+                && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
+        .collect();
+    kinds.sort_by_key(|k| {
+        let first = LABELLED.iter().position(|l| l == k).unwrap_or(LABELLED.len());
+        (first, *k)
+    });
+    kinds.dedup();
+    let mut labels = vec!["cake".to_string()];
+    labels.extend(kinds.into_iter().map(|k| format!("qual:{k}")));
+    labels
 }
 
 #[cfg(test)]
@@ -616,7 +635,8 @@ mod tests {
         );
         for_people(&f);
         assert!(!f.body.contains("pass22") && !f.body.contains("con333"));
-        assert_eq!(f.labels, ["cake", "qual:concern"]);
+        // each open claim's kind is a tag, what stops the merge first
+        assert_eq!(f.labels, ["cake", "qual:concern", "qual:pass"]);
     }
 
     #[test]
