@@ -25,6 +25,9 @@
           inherit deps;
           default = craneLib.buildPackage (common // {
             cargoArtifacts = deps;
+            # The commit `GET /healthz` reports (crates/cake/src/ui.rs `build_commit`): the sandbox has no git. Only here, not on
+            # `deps`, so a new commit does not rebuild the dependencies. A dirty tree has no rev: empty, reported as null.
+            CAKE_BUILD_COMMIT = self.rev or "";
             # crane's dummy manifests drop `required-features`, so the deps carry an empty stand-in `fakehub`. Cargo
             # does not rebuild it here (feature `fake` is off), and tests/cake.rs would run it instead of skipping.
             preBuild = "rm -f target/release/fakehub";

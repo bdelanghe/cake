@@ -3123,6 +3123,9 @@ impl Ui {
             drain(&mut s);
             return Ok(());
         }
+        if path == "/healthz" && (method == "GET" || method == "HEAD") {
+            return json_reply(&mut s, method, "200 OK", &healthz());
+        }
         if path == "/api" || path.starts_with("/api/") || path == "/events" {
             return self.api(&mut s, method, path, query);
         }
@@ -3231,6 +3234,23 @@ impl Ui {
 /// The pages with a fixed address (`route`'s one- and two-segment screens; the per-target and
 /// per-repo pages hang off these). `/sitemap.xml` lists them, and a test asks each to answer 200.
 const TOP_PAGES: &[&str] = &["/", "/attention", "/mine", "/how", "/bakers"];
+
+/// `GET /healthz`: what runs here, for the fleet's Sites page (bdelanghe/home sites.ts): the crate version and the
+/// commit the build was stamped with (`CAKE_BUILD_COMMIT`, which flake.nix sets from `self.rev`), `null` when it was not.
+fn healthz() -> String {
+    serde_json::json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": build_commit(option_env!("CAKE_BUILD_COMMIT")),
+    })
+    .to_string()
+}
+
+/// `raw` when it is a full commit (40 lowercase hex digits), else `None`: never other text a build environment held.
+fn build_commit(raw: Option<&str>) -> Option<&str> {
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    raw.filter(|c| c.len() == 40 && c.bytes().all(hex))
+}
 
 /// `/sitemap.xml`: a sitemaps.org urlset of the top-level pages, absolute https on the Host the
 /// request came in on (the host check has already passed, so it is localhost or an --allow-host name).
@@ -3344,6 +3364,20 @@ mod tests {
 
     fn runs(t: &tempfile::TempDir) -> usize {
         std::fs::read_to_string(t.path().join("runs")).unwrap_or_default().lines().count()
+    }
+
+    #[test]
+    fn healthz_says_the_version_and_only_a_full_commit() {
+        let h: serde_json::Value = serde_json::from_str(&healthz()).unwrap();
+        assert_eq!(h["ok"], true);
+        assert_eq!(h["version"], env!("CARGO_PKG_VERSION"));
+        assert!(h["commit"].is_null() || h["commit"].as_str().is_some_and(|c| c.len() == 40));
+        let full = "f020cb6a1b2c3d4e5f60718293a4b5c6d7e8f901";
+        assert_eq!(build_commit(Some(full)), Some(full));
+        assert_eq!(build_commit(Some("")), None);
+        assert_eq!(build_commit(Some("f020cb6")), None);
+        assert_eq!(build_commit(Some("unknown")), None);
+        assert_eq!(build_commit(None), None);
     }
 
     #[test]
