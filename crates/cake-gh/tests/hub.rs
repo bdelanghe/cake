@@ -161,6 +161,11 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                 let limited = left.0.lock().unwrap().get("limited").map(|l| l.0).filter(|_| resource.is_some());
                 let (status, body) = match limited {
                     Some(403) => ("403 Forbidden", r#"{"message":"API rate limit exceeded"}"#.to_string()),
+                    // GraphQL's own way: a 200 whose errors say RATE_LIMITED
+                    Some(200) => (
+                        "200 OK",
+                        r#"{"data":null,"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceeded for user ID 1."}]}"#.to_string(),
+                    ),
                     Some(_) => ("429 Too Many Requests", r#"{"message":"API rate limit exceeded"}"#.to_string()),
                     None => (status, body),
                 };
@@ -1901,6 +1906,45 @@ async fn a_background_graphql_query_is_given_its_kept_copy_at_the_reserve_or_a_r
     let stale: Vec<&str> = logged.iter().filter_map(|l| l["cache"].as_str()).filter(|c| c.starts_with("stale")).collect();
     assert_eq!(stale, ["stale:rate-limited", "stale:reserve"]);
     assert!(logged.iter().any(|l| l["cache"] == "stale:reserve" && l["op"] == "Viewer"), "{logged:?}");
+}
+
+#[tokio::test]
+async fn a_graphql_rate_limit_inside_a_200_is_given_the_kept_copy_and_never_kept() {
+    let hub = start_with_short_ttl().await;
+    let q = r#"{"query":"query Viewer { viewer { login } }"}"#;
+    let bg = [("X-Cake-Caller", "fleet-watch")];
+    let (status, _, kept) = on_tcp(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert_eq!(status, 200);
+
+    // past its TTL, GitHub answers 200 with errors[].type RATE_LIMITED: the copy, stale
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    hub.rates.set("limited", 200, 0);
+    let (status, head, body) = on_tcp(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert_eq!((status, body.as_str()), (200, kept.as_str()), "{head}");
+    assert!(head.contains("\r\nx-cake-stale-reason: rate-limited\r\n"), "{head}");
+    assert_eq!(hub.sent(), 2);
+    // and again: the refusal was not kept over the good copy
+    let (status, head, body) = on_tcp(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert_eq!((status, body.as_str()), (200, kept.as_str()), "{head}");
+    assert_eq!(hub.sent(), 3);
+
+    // with no copy, GitHub's 200 comes through unchanged
+    let other = r#"{"query":"query Other { viewer { id } }"}"#;
+    let (status, head, body) = on_tcp(hub.tcp, "POST", "/graphql", &bg, other).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("RATE_LIMITED") && stale_of(&head).is_none(), "{head}{body}");
+
+    // GitHub is back: an answer without errors passes through read-ahead whole, and is kept
+    hub.rates.0.lock().unwrap().remove("limited");
+    let (status, head, fresh) = on_tcp(hub.tcp, "POST", "/graphql", &bg, q).await;
+    assert_eq!((status, fresh.as_str()), (200, kept.as_str()), "{head}");
+    assert!(stale_of(&head).is_none(), "{head}");
+    assert_eq!(on_tcp(hub.tcp, "POST", "/graphql", &bg, q).await.2, kept);
+    assert_eq!(hub.sent(), 5, "the last was a hit");
+
+    let logged = lines(&hub.log);
+    let stale: Vec<&str> = logged.iter().filter_map(|l| l["cache"].as_str()).filter(|c| c.starts_with("stale")).collect();
+    assert_eq!(stale, ["stale:rate-limited", "stale:rate-limited"]);
 }
 
 #[tokio::test]

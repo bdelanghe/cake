@@ -204,6 +204,86 @@ fn rate_limited(res: &Response<Body>) -> bool {
         || (res.status() == StatusCode::FORBIDDEN && (none_left || h.contains_key(RETRY_AFTER)))
 }
 
+/// Whether a GraphQL answer's body is GitHub's rate limit said inside a 200: an error of type
+/// `RATE_LIMITED`, or one whose message says the rate limit is already exceeded.
+fn graphql_rate_limited(body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let said = |e: &Value| {
+        e.get("type").and_then(Value::as_str) == Some("RATE_LIMITED")
+            || e.get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.to_ascii_lowercase().contains("rate limit already exceeded"))
+    };
+    v.get("errors").and_then(Value::as_array).is_some_and(|es| es.iter().any(said))
+}
+
+/// A 200's body read ahead, up to `max` bytes, to look in it before it is passed on: the
+/// answer as it was (what was read, then the rest still to come) and the body, when it was all
+/// read within `max`.
+async fn read_ahead(res: Response<Body>, max: usize) -> (Response<Body>, Option<Bytes>) {
+    let (parts, mut body) = res.into_parts();
+    let mut frames = std::collections::VecDeque::new();
+    let mut seen = Vec::new();
+    let mut whole = false;
+    loop {
+        match body.frame().await {
+            Some(Ok(frame)) => {
+                let over = frame.data_ref().is_some_and(|d| {
+                    seen.extend_from_slice(d);
+                    seen.len() > max
+                });
+                frames.push_back(Ok(frame));
+                if over {
+                    break;
+                }
+            }
+            Some(Err(e)) => {
+                frames.push_back(Err(e));
+                break;
+            }
+            None => {
+                whole = true;
+                break;
+            }
+        }
+    }
+    let rest = (!whole).then_some(body);
+    let failed = frames.back().is_some_and(|f| f.is_err());
+    let read = (whole && !failed).then(|| Bytes::from(seen));
+    (Response::from_parts(parts, ReadAhead { frames, rest }.boxed_unsync()), read)
+}
+
+/// A body some of which was read ahead: those frames first, then the rest.
+struct ReadAhead {
+    frames: std::collections::VecDeque<Result<Frame<Bytes>, BoxError>>,
+    rest: Option<Body>,
+}
+
+impl HttpBody for ReadAhead {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        if let Some(f) = this.frames.pop_front() {
+            if f.is_err() {
+                this.rest = None;
+            }
+            return Poll::Ready(Some(f));
+        }
+        match this.rest.as_mut() {
+            Some(rest) => Pin::new(rest).poll_frame(cx),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.frames.is_empty() && self.rest.as_ref().is_none_or(|r| r.is_end_stream())
+    }
+}
+
 /// Whether a GraphQL document is only queries: none of its top-level definitions (outside every
 /// `{ … }`, string and comment) begins with `mutation` or `subscription`. A field or argument
 /// named so (`viewerSubscription`, `mutationType`) is inside a selection, so it is still a query.
@@ -1460,6 +1540,21 @@ where
                             }
                             None => Ok(store.answered_graphql(key, since, &asked, res, gate)),
                         },
+                        // GitHub's rate limit said inside a 200 (`errors[].type` RATE_LIMITED): read
+                        // ahead only when there is a copy to give in its place
+                        Ok(res) if res.status() == StatusCode::OK => {
+                            let Some(kept) = store.stale(true, &key, &asked, Instant::now()) else {
+                                return Ok(store.answered_graphql(key, since, &asked, res, gate));
+                            };
+                            let (res, read) = read_ahead(res, store.o.body_max).await;
+                            if read.as_deref().is_some_and(graphql_rate_limited) {
+                                drop(gate);
+                                let op = body.as_deref().and_then(graphql_operation);
+                                let over = Some(res.headers());
+                                return Ok(stale_answer(&book, asker, op, &kept, RATE_LIMITED, over));
+                            }
+                            Ok(store.answered_graphql(key, since, &asked, res, gate))
+                        }
                         Ok(res) => Ok(store.answered_graphql(key, since, &asked, res, gate)),
                         Err(e) => Err(e),
                     }
@@ -1473,6 +1568,16 @@ where
 mod tests {
     use super::*;
     use std::convert::Infallible;
+
+    #[test]
+    fn a_graphql_rate_limit_is_read_by_type_or_by_message() {
+        assert!(graphql_rate_limited(br#"{"data":null,"errors":[{"type":"RATE_LIMITED"}]}"#));
+        let said = br#"{"errors":[{"message":"API rate limit already exceeded for user ID 1."}]}"#;
+        assert!(graphql_rate_limited(said));
+        assert!(!graphql_rate_limited(br#"{"data":null,"errors":[{"type":"NOT_FOUND","message":"no"}]}"#));
+        assert!(!graphql_rate_limited(br#"{"data":{"viewer":{"login":"rate limit already exceeded"}}}"#));
+        assert!(!graphql_rate_limited(b"not json"));
+    }
 
     type Seen = Arc<Mutex<Vec<(Method, String, HeaderMap)>>>;
     type Answer = Arc<dyn Fn(&Method, &HeaderMap, usize) -> Response<Body> + Send + Sync>;
