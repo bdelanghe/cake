@@ -19,9 +19,10 @@
 //! out other users only: any process of this user's uid, sandboxed or not, can read the key file
 //! and open the socket, and so acts on GitHub as the owner.
 //!
-//! The handling is a Tower stack, `caller → Who → Budget → Cache → Pace → Spend → Forward →
-//! upstream` (Pace keeps each token under GitHub's secondary limits and holds writes while the
-//! primary budget is out), over
+//! The handling is a Tower stack, `caller → Who → Pool → Budget → Cache → Pace → Spend → Forward
+//! → upstream` (Pool sends a background read of a configured owner under that owner's GitHub
+//! App installation token, a budget apart from the user's; Pace keeps each token under GitHub's
+//! secondary limits and holds writes while the primary budget is out), over
 //! `http::Request` and `http::Response` with an [`http_body_util`] boxed body, and no cake type
 //! in the layer signatures, so the same layers can mount in another Tower proxy.
 
@@ -31,6 +32,7 @@ mod forward;
 pub mod gh_config;
 pub mod lease;
 mod pace;
+mod pool;
 mod spend;
 mod who;
 
@@ -74,6 +76,7 @@ pub use pace::{
     GRAPHQL_POINTS, Lanes, Limited, Pace, PaceLayer, PaceOptions, READ_WAIT_MAX, READS, REST_POINTS, Reserved,
     SECONDARY_HOLD, limited, may_write,
 };
+pub use pool::{MINT_EVERY, POOL_HEADER, PoolCommands, PoolLayer, Pooled, is_token, path_owner};
 pub use spend::{Book, Entry, Rate, SPEND_PATH, Spend, SpendLayer, graphql_operation, named_operation, rate, totals};
 pub use who::{CALLER_HEADER, Caller, KEY_HEADER, KIND_HEADER, Peer, Who, WhoLayer, admit, kind, process_name};
 
@@ -139,12 +142,12 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The hub's stack: Who, then Budget, then Cache, then Pace, then Spend, then Forward.
-pub type Stack = Who<Budget<Cache<Pace<Spend<Forward>>>>>;
+/// The hub's stack: Who, then Pool, then Budget, then Cache, then Pace, then Spend, then Forward.
+pub type Stack = Who<Pooled<Budget<Cache<Pace<Spend<Forward>>>>>>;
 
 /// Build the stack over `forward`, logging calls and refusals into `book`, keeping the reserve
 /// with `limits`, finding key-run leases in `leases`, keeping answers with `cache`, and pacing
-/// writes as `pace` says.
+/// writes as `pace` says. No App read pool.
 pub fn stack(
     forward: Forward,
     book: Arc<Book>,
@@ -153,14 +156,29 @@ pub fn stack(
     cache: CacheLayer,
     pace: PaceOptions,
 ) -> Stack {
-    let budget = BudgetLayer::new(limits, book.clone());
-    layered(forward, book, budget, leases, cache, pace)
+    stack_with_pools(forward, book, limits, leases, cache, pace, PoolCommands::new())
 }
 
-/// Who, `budget`, `cache`, Pace, then Spend into `book`, over `forward`.
+/// [`stack`], with a GitHub App read pool for each owner in `pools` (none when it is empty).
+pub fn stack_with_pools(
+    forward: Forward,
+    book: Arc<Book>,
+    limits: Arc<Limits>,
+    leases: Option<PathBuf>,
+    cache: CacheLayer,
+    pace: PaceOptions,
+    pools: PoolCommands,
+) -> Stack {
+    let pools = PoolLayer::new(pools, &book);
+    let budget = BudgetLayer::new(limits, book.clone());
+    layered(forward, book, pools, budget, leases, cache, pace)
+}
+
+/// Who, `pools`, `budget`, `cache`, Pace, then Spend into `book`, over `forward`.
 fn layered(
     forward: Forward,
     book: Arc<Book>,
+    pools: PoolLayer,
     budget: BudgetLayer,
     leases: Option<PathBuf>,
     cache: CacheLayer,
@@ -168,7 +186,7 @@ fn layered(
 ) -> Stack {
     let spend = SpendLayer::new(book).layer(forward);
     let paced = PaceLayer::new(pace).layer(spend);
-    WhoLayer::new(leases).layer(budget.layer(cache.layer(paced)))
+    WhoLayer::new(leases).layer(pools.layer(budget.layer(cache.layer(paced))))
 }
 
 /// The same stack for a proxy that fronts many callers, each with a token of its own (galaxy's
@@ -187,12 +205,27 @@ pub fn passthrough_stack(
     leases: Option<PathBuf>,
     store: Arc<CacheStore>,
 ) -> Result<Stack> {
-    let forward = Forward::passthrough(upstream)?;
-    Ok(passthrough_over(forward, book, limits, leases, store, PaceOptions::default()))
+    passthrough_stack_with_pools(upstream, book, limits, leases, store, PoolCommands::new())
 }
 
-/// [`passthrough_stack`] over a [`Forward::passthrough`] already made (`cake hub proxy
-/// --passthrough` gives it the upstream timeout first), paced by `pace`.
+/// [`passthrough_stack`], with a GitHub App read pool for each owner in `pools`. A pool's reads
+/// are kept under the pool's own identity, apart from every caller's token; but any background
+/// caller's read of a pool's owner goes under that pool, so mount pools only where every caller
+/// may read what the App installation can.
+pub fn passthrough_stack_with_pools(
+    upstream: &str,
+    book: Arc<Book>,
+    limits: Arc<Limits>,
+    leases: Option<PathBuf>,
+    store: Arc<CacheStore>,
+    pools: PoolCommands,
+) -> Result<Stack> {
+    let forward = Forward::passthrough(upstream)?;
+    Ok(passthrough_over(forward, book, limits, leases, store, PaceOptions::default(), pools))
+}
+
+/// [`passthrough_stack_with_pools`] over a [`Forward::passthrough`] already made (`cake hub
+/// proxy --passthrough` gives it the upstream timeout first), paced by `pace`.
 fn passthrough_over(
     forward: Forward,
     book: Arc<Book>,
@@ -200,11 +233,13 @@ fn passthrough_over(
     leases: Option<PathBuf>,
     store: Arc<CacheStore>,
     pace: PaceOptions,
+    pools: PoolCommands,
 ) -> Stack {
     debug_assert!(forward.passes_caller_token());
+    let pools = PoolLayer::new(pools, &book);
     let budget = BudgetLayer::per_caller(limits, book.clone(), store.clone());
     let cache = CacheLayer::per_caller(store, book.clone());
-    layered(forward, book, budget, leases, cache, pace)
+    layered(forward, book, pools, budget, leases, cache, pace)
 }
 
 /// The default socket: `$XDG_STATE_HOME/cake-hub/github.sock`, else
@@ -414,6 +449,9 @@ pub struct Options {
     /// serve [`passthrough_stack`]: each caller's own `Authorization` goes on, the hub holds no
     /// token (`token` must be none), and answers, pools and spend are kept per caller token
     pub passthrough: bool,
+    /// GitHub App read pools: an owner, and the program (with its first arguments) that prints a
+    /// read-only installation token for it when run with the owner. Empty: no pool, no change.
+    pub pools: PoolCommands,
 }
 
 /// A hub with its listeners bound, not yet serving.
@@ -432,6 +470,8 @@ pub struct Hub {
     cache: CacheOptions,
     /// each caller's own token goes on ([`Options::passthrough`])
     passthrough: bool,
+    /// the owners with a GitHub App read pool
+    pools: Vec<String>,
     stack: Stack,
 }
 
@@ -518,13 +558,14 @@ impl Hub {
         };
         let book = Arc::new(book);
         let store = Arc::new(CacheStore::new(o.cache));
+        let pools: Vec<String> = o.pools.iter().map(|(owner, _)| owner.clone()).collect();
         let stack = if o.passthrough {
             // answers, pools and spend kept per caller token
-            passthrough_over(forward, book.clone(), limits, o.leases.clone(), store, o.pace)
+            passthrough_over(forward, book.clone(), limits, o.leases.clone(), store, o.pace, o.pools)
         } else {
             // kept per the token Forward sends under, by a keyed hash of it
             let cache = CacheLayer::new(store, book.clone(), o.token.as_deref());
-            stack(forward, book.clone(), limits, o.leases.clone(), cache, o.pace)
+            stack_with_pools(forward, book.clone(), limits, o.leases.clone(), cache, o.pace, o.pools)
         };
         Ok(Hub {
             unix,
@@ -538,6 +579,7 @@ impl Hub {
             on_reserve: o.on_reserve,
             cache: o.cache,
             passthrough: o.passthrough,
+            pools,
             stack,
         })
     }
@@ -599,8 +641,16 @@ impl Hub {
         } else {
             format!("forwarding to {upstream}")
         };
+        let pools = if self.pools.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Background reads of {} go under their GitHub App pools.",
+                self.pools.join(", ")
+            )
+        };
         format!(
-            "cake hub proxy: serving {}; {forwarding}; logging to {log}; {SPEND_PATH} has the last hour's totals. Beyond its guards (the key, the Host, no browsers), background callers are refused at each pool's reserve (key runs: {key_runs}), and {loops}{event}. {cache}",
+            "cake hub proxy: serving {}; {forwarding}; logging to {log}; {SPEND_PATH} has the last hour's totals. Beyond its guards (the key, the Host, no browsers), background callers are refused at each pool's reserve (key runs: {key_runs}), and {loops}{event}. {cache}{pools}",
             on.join(" and ")
         )
     }

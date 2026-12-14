@@ -139,7 +139,14 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                 // under /secondary, GitHub's secondary rate limit, for two seconds
                 let secondary = req.split(' ').nth(1).is_some_and(|p| p.starts_with("/secondary"));
                 let accepts_gzip = req.to_ascii_lowercase().contains("\r\naccept-encoding: gzip");
-                let (status, resource, body) = if req.starts_with("POST /graphql ") {
+                // an App pool's token (`ghs_…`) has its own rates, under `pool:core` and
+                // `pool:graphql`; one starting `ghs_stale` is no longer taken
+                let lower = req.to_ascii_lowercase();
+                let pooled = lower.contains("\r\nauthorization: token ghs_");
+                let stale = lower.contains("\r\nauthorization: token ghs_stale");
+                let (status, resource, body) = if stale {
+                    ("401 Unauthorized", None, r#"{"message":"Bad credentials"}"#.to_string())
+                } else if req.starts_with("POST /graphql ") {
                     ("200 OK", Some("graphql"), r#"{"data":{"viewer":{"login":"octocat"}}}"#.to_string())
                 } else if req.starts_with("GET /rate_limit ") && accepts_gzip {
                     ("200 OK", None, "gzipped bytes, not JSON".to_string())
@@ -171,7 +178,12 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
                 };
                 let mut headers = match resource {
                     Some(r) => {
-                        let (remaining, reset) = left.get(r);
+                        let key = match (pooled, r) {
+                            (true, "graphql") => "pool:graphql",
+                            (true, _) => "pool:core",
+                            (false, r) => r,
+                        };
+                        let (remaining, reset) = left.get(key);
                         format!(
                             "X-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Used: {}\r\nX-RateLimit-Reset: {reset}\r\nX-RateLimit-Resource: {r}\r\n",
                             5000 - remaining
@@ -212,6 +224,165 @@ async fn fake_github() -> (SocketAddr, Arc<Mutex<Vec<String>>>, Rates) {
         }
     });
     (addr, seen, rates)
+}
+
+/// The owner the GitHub App read pools in these tests are for.
+const POOL_OWNER: &str = "pool-owner";
+
+/// A mint command (`sh -c`, so no file is executed) that prints `first` the first time it runs
+/// and `then` after, and writes the owner it was given to `owners` in `dir`.
+fn mint_command(dir: &Path, first: &str, then: &str) -> Vec<String> {
+    let d = dir.display();
+    let script = format!(
+        r#"printf '%s\n' "$1" >> '{d}/owners'; if [ -e '{d}/minted' ]; then echo {then}; else : > '{d}/minted'; echo {first}; fi"#
+    );
+    vec!["sh".into(), "-c".into(), script, "mint".into()]
+}
+
+/// A hub in front of a fresh fake GitHub, with a read pool for [`POOL_OWNER`] minted by `mint`.
+async fn start_pooled(mint: Vec<String>) -> Running {
+    let (upstream, seen, rates) = fake_github().await;
+    bind_on(format!("http://{upstream}"), seen, rates, move |o| {
+        o.pools = vec![(POOL_OWNER.to_string(), mint)];
+    })
+    .await
+}
+
+/// The last request the fake GitHub saw, lowercased.
+fn last_up(hub: &Running) -> String {
+    hub.seen.lock().unwrap().last().unwrap().to_ascii_lowercase()
+}
+
+const BACKGROUND: (&str, &str) = ("X-Cake-Caller", "fleet-watch");
+const FRESH: &str = "ghs_fresh0123456789abcdef";
+const STALE: &str = "ghs_stale0123456789abcdef";
+
+#[tokio::test]
+async fn a_background_read_of_a_pool_owner_goes_under_the_pool_and_others_under_the_user() {
+    let mint_dir = tempfile::tempdir().unwrap();
+    let hub = start_pooled(mint_command(mint_dir.path(), FRESH, FRESH)).await;
+
+    let (status, _, _) = on_tcp(hub.tcp, "GET", "/repos/Pool-Owner/x", &[BACKGROUND], "").await;
+    assert_eq!(status, 200);
+    let up = last_up(&hub);
+    assert!(up.contains(&format!("\r\nauthorization: token {FRESH}\r\n")), "{up}");
+    assert!(!up.contains(HUB_TOKEN), "{up}");
+    // the owner was the mint's last argument
+    let owners = std::fs::read_to_string(mint_dir.path().join("owners")).unwrap();
+    assert_eq!(owners, format!("{POOL_OWNER}\n"));
+
+    // another owner, and a path with no owner: the user's token
+    for path in ["/repos/someone-else/x", "/user"] {
+        let (status, _, _) = on_tcp(hub.tcp, "GET", path, &[BACKGROUND], "").await;
+        assert_eq!(status, 200);
+        let up = last_up(&hub);
+        assert!(up.contains(HUB_TOKEN) && !up.contains("ghs_"), "{path}: {up}");
+    }
+
+    // a key run never reads under a pool
+    let (status, _, _) = on_tcp(hub.tcp, "GET", "/repos/pool-owner/y", &[BACKGROUND, KEY_RUN], "").await;
+    assert_eq!(status, 200);
+    let up = last_up(&hub);
+    assert!(up.contains(HUB_TOKEN) && !up.contains("ghs_"), "{up}");
+    assert_eq!(hub.sent(), 4);
+
+    // the pool's calls are shown under its own name, apart from the user's, with no token
+    let (status, _, body) = on_tcp(hub.tcp, "GET", "/_cake/spend", &[], "").await;
+    assert_eq!(status, 200);
+    assert!(!body.contains("ghs_"), "{body}");
+    let t: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(t["calls"], 3, "{t}");
+    assert_eq!(t["pools"][POOL_OWNER]["calls"], 1, "{t}");
+    assert!(!std::fs::read_to_string(&hub.log).unwrap().contains("ghs_"));
+}
+
+#[tokio::test]
+async fn a_graphql_read_naming_a_pool_goes_under_it_and_a_mutation_never_does() {
+    let mint_dir = tempfile::tempdir().unwrap();
+    let hub = start_pooled(mint_command(mint_dir.path(), FRESH, FRESH)).await;
+    let named = ("X-Cake-Pool", POOL_OWNER);
+
+    let q = r#"{"query":"query PoolRead { repository(owner: \"pool-owner\", name: \"x\") { id } }"}"#;
+    let (status, _, _) = on_tcp(hub.tcp, "POST", "/graphql", &[BACKGROUND, named], q).await;
+    assert_eq!(status, 200);
+    let up = last_up(&hub);
+    assert!(up.contains(&format!("\r\nauthorization: token {FRESH}\r\n")), "{up}");
+    assert!(!up.contains("x-cake-pool"), "{up}");
+
+    // without the header, a GraphQL read is the user's
+    let q = r#"{"query":"query UserRead { repository(owner: \"pool-owner\", name: \"y\") { id } }"}"#;
+    on_tcp(hub.tcp, "POST", "/graphql", &[BACKGROUND], q).await;
+    let up = last_up(&hub);
+    assert!(up.contains(HUB_TOKEN) && !up.contains("ghs_"), "{up}");
+
+    // a mutation carrying the header goes under the user's token, and the header goes nowhere
+    let m = r#"{"query":"mutation Star { addStar(input: {starrableId: \"x\"}) { clientMutationId } }"}"#;
+    let (status, _, _) = on_tcp(hub.tcp, "POST", "/graphql", &[BACKGROUND, named], m).await;
+    assert_eq!(status, 200);
+    let up = last_up(&hub);
+    assert!(up.contains(HUB_TOKEN) && !up.contains("ghs_"), "{up}");
+    assert!(!up.contains("x-cake-pool"), "{up}");
+    assert_eq!(hub.sent(), 3);
+}
+
+#[tokio::test]
+async fn a_pool_out_of_budget_never_holds_the_users_writes() {
+    let mint_dir = tempfile::tempdir().unwrap();
+    let hub = start_pooled(mint_command(mint_dir.path(), FRESH, FRESH)).await;
+    hub.rates.set("pool:core", 0, now() + 3600);
+
+    // the pool's budget is seen to be out...
+    let (status, _, _) = on_tcp(hub.tcp, "GET", "/repos/pool-owner/a", &[BACKGROUND], "").await;
+    assert_eq!(status, 200);
+    assert_eq!(hub.sent(), 1);
+    // ...so the pool's next background read is refused at its reserve, and never sent
+    let (status, _, _) = on_tcp(hub.tcp, "GET", "/repos/pool-owner/b", &[BACKGROUND], "").await;
+    assert_ne!(status, 200);
+    assert_eq!(hub.sent(), 1);
+
+    // the user's write to the same owner goes at once, under the user's token
+    let started = std::time::Instant::now();
+    let (status, _, _) = on_tcp(hub.tcp, "POST", "/repos/pool-owner/a/issues", &[BACKGROUND], r#"{"title":"t"}"#).await;
+    assert_eq!(status, 200);
+    assert!(started.elapsed() < Duration::from_secs(5), "held {:?}", started.elapsed());
+    let up = last_up(&hub);
+    assert!(up.starts_with("post /repos/pool-owner/a/issues "), "{up}");
+    assert!(up.contains(HUB_TOKEN) && !up.contains("ghs_"), "{up}");
+    // and a read of another owner is the user's, untouched by the pool's budget
+    let (status, _, _) = on_tcp(hub.tcp, "GET", "/repos/someone-else/b", &[BACKGROUND], "").await;
+    assert_eq!(status, 200);
+    assert_eq!(hub.sent(), 3);
+}
+
+#[tokio::test]
+async fn a_401_on_a_pool_read_mints_again_once_and_sends_the_get_again() {
+    let mint_dir = tempfile::tempdir().unwrap();
+    let hub = start_pooled(mint_command(mint_dir.path(), STALE, FRESH)).await;
+
+    let (status, _, body) = on_tcp(hub.tcp, "GET", "/repos/pool-owner/x", &[BACKGROUND], "").await;
+    assert_eq!(status, 200, "{body}");
+    let seen = hub.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].to_ascii_lowercase().contains(&format!("authorization: token {STALE}")));
+    assert!(seen[1].to_ascii_lowercase().contains(&format!("authorization: token {FRESH}")));
+    assert!(seen[1].starts_with("GET /repos/pool-owner/x "), "{}", seen[1]);
+    let owners = std::fs::read_to_string(mint_dir.path().join("owners")).unwrap();
+    assert_eq!(owners.lines().count(), 2, "minted twice: {owners}");
+}
+
+#[tokio::test]
+async fn a_failing_mint_falls_back_to_the_users_token() {
+    let hub = start_pooled(vec!["sh".into(), "-c".into(), "echo not-a-token; exit 0".into(), "mint".into()]).await;
+    let (status, _, _) = on_tcp(hub.tcp, "GET", "/repos/pool-owner/x", &[BACKGROUND], "").await;
+    assert_eq!(status, 200);
+    let up = last_up(&hub);
+    assert!(up.contains(HUB_TOKEN) && !up.contains("ghs_"), "{up}");
+
+    let hub = start_pooled(vec!["sh".into(), "-c".into(), "exit 3".into(), "mint".into()]).await;
+    let (status, _, _) = on_tcp(hub.tcp, "GET", "/repos/pool-owner/x", &[BACKGROUND], "").await;
+    assert_eq!(status, 200);
+    let up = last_up(&hub);
+    assert!(up.contains(HUB_TOKEN) && !up.contains("ghs_"), "{up}");
 }
 
 /// A hub's TCP listener and the key it wants (leaked, so the pair is `Copy`: tests only).
@@ -271,6 +442,7 @@ fn options(dir: &Path, upstream: String) -> Options {
             ..PaceOptions::default()
         },
         passthrough: false,
+        pools: Vec::new(),
     }
 }
 
@@ -954,6 +1126,7 @@ async fn the_hub_refuses_a_listener_off_this_machine_and_a_live_socket() {
         cache: CacheOptions::default(),
         pace: PaceOptions::default(),
         passthrough: false,
+        pools: Vec::new(),
     };
     let e = Hub::bind(opts(None, "0.0.0.0:0")).await.err().unwrap();
     assert!(format!("{e}").contains("not a loopback address"), "{e}");
@@ -1537,6 +1710,39 @@ async fn a_passthrough_hub_sends_each_callers_own_token_and_never_one_of_its_own
         assert!(!r.contains(&HUB_TOKEN.to_ascii_lowercase()), "{r}");
         assert!(!r.contains("x-cake-hub-key") && !r.contains(hub.tcp.key), "the key stays with the hub: {r}");
     }
+}
+
+#[tokio::test]
+async fn on_a_passthrough_hub_a_pool_owners_background_read_goes_under_the_pool_and_the_rest_under_the_callers_token() {
+    let mint_dir = tempfile::tempdir().unwrap();
+    let mint = mint_command(mint_dir.path(), FRESH, FRESH);
+    let (upstream, seen, rates) = fake_github().await;
+    let hub = bind_on(format!("http://{upstream}"), seen, rates, move |o| {
+        o.passthrough = true;
+        o.token = None;
+        o.leases = None;
+        o.pools = vec![(POOL_OWNER.to_string(), mint)];
+    })
+    .await;
+    let get = |path: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: gh-passthrough.localhost:8180\r\nX-Cake-Hub-Key: {}\r\nAuthorization: token caller-a\r\nUser-Agent: {AGENT}\r\nAccept: application/vnd.github+json\r\nConnection: close\r\n\r\n",
+            hub.tcp.key
+        )
+    };
+    let auth = |r: &str| -> Vec<String> {
+        r.split("\r\n").filter(|l| l.starts_with("authorization:")).map(String::from).collect()
+    };
+    for (path, want) in [
+        ("/repos/Pool-Owner/x", format!("authorization: token {}", FRESH.to_ascii_lowercase())),
+        ("/repos/someone-else/x", "authorization: token caller-a".to_string()),
+    ] {
+        let (status, _, body) = raw(TcpStream::connect(hub.tcp.addr).await.unwrap(), get(path).as_bytes()).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let up = last_up(&hub);
+        assert_eq!(auth(&up), [want], "{path}: one Authorization, the right one: {up}");
+    }
+    assert_eq!(hub.sent(), 2);
 }
 
 /// The stack another proxy mounts (galaxy's http-proxy), called as a Tower service: each

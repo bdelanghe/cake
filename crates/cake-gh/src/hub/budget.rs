@@ -68,6 +68,7 @@ use tower_service::Service;
 
 use super::cache::{AtReserve, CacheStore, NoStale, TokenId, is_query};
 use super::pace::{Reserved, may_write};
+use super::pool::PoolAuth;
 use super::spend::{BY_HUB, Book, Entry, Rate, SPEND_PATH, graphql_operation, rate};
 use super::who::Caller;
 use super::{Body, BoxFuture, ByHub, full, now, plain, refuse};
@@ -616,8 +617,14 @@ where
         // the service polled ready is the one that is called; a clone stays for the next call
         let ready = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, ready);
-        // whose pools: set before `/_cake/spend` passes, so Spend shows the asker its own calls
-        let whose: Whose = self.tokens.as_ref().map(|store| store.token_id(req.headers()));
+        // whose pools: set before `/_cake/spend` passes, so Spend shows the asker its own calls. A
+        // read the Pool layer sends under an App pool comes with the pool's own identity.
+        let pooled = req.extensions().get::<PoolAuth>().is_some();
+        let whose: Whose = req
+            .extensions()
+            .get::<TokenId>()
+            .copied()
+            .or_else(|| self.tokens.as_ref().map(|store| store.token_id(req.headers())));
         if let Some(token) = whose {
             req.extensions_mut().insert(token);
         }
@@ -772,8 +779,11 @@ where
             } else {
                 res
             };
-            for p in &crossed {
-                limits.announce(p);
+            // an App pool at its reserve is not the user's budget: `--on-reserve` is for that alone
+            if !pooled {
+                for p in &crossed {
+                    limits.announce(p);
+                }
             }
             Ok::<Response<Body>, Infallible>(res)
         })

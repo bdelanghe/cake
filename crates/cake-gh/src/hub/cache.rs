@@ -75,7 +75,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::convert::Infallible;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
@@ -97,6 +97,7 @@ use tower_service::Service;
 
 use super::budget::RATE_LIMIT_PATH;
 use super::forward::strip_hop_by_hop;
+use super::pool::PoolAuth;
 use super::spend::{BY_HUB, Book, Entry, Rate, SPEND_PATH, graphql_operation, peek_graphql};
 use super::who::{CALLER_HEADER, Caller, KIND_HEADER};
 use super::{Body, BoxError, BoxFuture, full, json_response, now};
@@ -755,6 +756,16 @@ struct Tables {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TokenId(u64);
 
+impl TokenId {
+    /// The identity of the hub's App pool for `owner` ([`super::pool`]), the same in any case:
+    /// its own, apart from every token's.
+    pub(super) fn pool(owner: &str) -> TokenId {
+        let mut h = DefaultHasher::new();
+        ("pool", owner.to_ascii_lowercase()).hash(&mut h);
+        TokenId(h.finish())
+    }
+}
+
 impl std::fmt::Debug for TokenId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TokenId(..)")
@@ -1266,6 +1277,10 @@ pub struct Cache<S> {
 impl<S> Cache<S> {
     /// The token `req` is answered under, as the cache knows it.
     fn token_of(&self, req: &Request<Body>) -> u64 {
+        // a pool's read is kept under the pool's own identity, apart from every token's
+        if let Some(pool) = req.extensions().get::<PoolAuth>() {
+            return pool.id.0;
+        }
         match self.token {
             Token::Hub(t) => t,
             Token::Caller => self.store.caller_identity(req.headers()),

@@ -245,6 +245,8 @@ pub struct Book {
     log: Option<Mutex<File>>,
     recent: Mutex<VecDeque<Entry>>,
     refused: Mutex<Refused>,
+    /// the GitHub App read pools by owner, and the [`TokenId`] each one's calls are made under
+    pools: Mutex<BTreeMap<String, TokenId>>,
 }
 
 impl Book {
@@ -273,7 +275,36 @@ impl Book {
             log,
             recent: Mutex::default(),
             refused: Mutex::default(),
+            pools: Mutex::default(),
         })
+    }
+
+    /// Name a GitHub App read pool: its calls (made under `id`) are kept out of the user's
+    /// totals and shown under `pools.<owner>` instead, to every caller, without any token.
+    pub(super) fn name_pool(&self, owner: &str, id: TokenId) {
+        let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
+        pools.insert(owner.to_owned(), id);
+    }
+
+    /// The named pools, as (owner, id).
+    fn pools(&self) -> Vec<(String, TokenId)> {
+        let pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
+        pools.iter().map(|(o, id)| (o.clone(), *id)).collect()
+    }
+
+    /// `v` with `pools`: each named pool's [`totals`], when there is any pool.
+    fn with_pools(v: Value, pools: &[(String, TokenId)], recent: &VecDeque<Entry>, now: u64) -> Value {
+        if pools.is_empty() {
+            return v;
+        }
+        let mut v = v;
+        let mut by_owner = Map::new();
+        for (owner, id) in pools {
+            let id = *id;
+            by_owner.insert(owner.clone(), totals(recent.iter().filter(|e| e.token == Some(id)), now));
+        }
+        v["pools"] = Value::Object(by_owner);
+        v
     }
 
     /// Note a call refused to a caller that was not let in (a TCP caller without the key, or
@@ -317,16 +348,24 @@ impl Book {
     }
 
     /// [`totals`] of the calls kept, as of `now`.
+    /// A pool's calls are not the user's: they are left out, and shown under `pools`.
     pub fn totals(&self, now: u64) -> Value {
+        let pools = self.pools();
         let recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        totals(recent.iter(), now)
+        let user = recent
+            .iter()
+            .filter(|e| !e.token.is_some_and(|t| pools.iter().any(|(_, id)| *id == t)));
+        let v = totals(user, now);
+        Book::with_pools(v, &pools, &recent, now)
     }
 
     /// [`totals`] of only the calls made under `token`, as of `now`: what a caller of a
-    /// passthrough stack is shown.
+    /// passthrough stack is shown (and `pools`, as [`Book::totals`] shows them).
     pub fn totals_of(&self, token: TokenId, now: u64) -> Value {
+        let pools = self.pools();
         let recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        totals(recent.iter().filter(|e| e.token == Some(token)), now)
+        let v = totals(recent.iter().filter(|e| e.token == Some(token)), now);
+        Book::with_pools(v, &pools, &recent, now)
     }
 }
 
