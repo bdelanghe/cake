@@ -274,7 +274,7 @@ fn cut_first(prs: &[Pr], first: &str) -> Cut {
 #[test]
 fn the_plan_owns_reviewers_assignees_and_labels_and_github_is_made_to_match() {
     let prs = toolpath_open_stack_ready();
-    // #359 is ready with akesling requested (recorded); the plan says no reviewers, one label, and
+    // #359 is ready with reviewer requested (recorded); the plan says no reviewers, one label, and
     // names an assignee. The PR's checks are passing (people are no longer held back), so the
     // assignee is asked at once
     let c = cut_first(
@@ -307,7 +307,7 @@ fn the_plan_owns_reviewers_assignees_and_labels_and_github_is_made_to_match() {
         ]
     );
     assert_eq!(mine[0].body, json!({"assignees": ["bdelanghe"]}));
-    assert_eq!(mine[1].body, json!({"reviewers": ["akesling"]}));
+    assert_eq!(mine[1].body, json!({"reviewers": ["reviewer"]}));
     let fields: Vec<&str> = u
         .differences
         .iter()

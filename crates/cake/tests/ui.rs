@@ -1095,7 +1095,7 @@ fn serve_one(s: &Server, extra: serde_json::Value) {
     pr["number"] = 151.into();
     pr["title"] = "1/2 Browser agents read threads as tools".into();
     pr["draft"] = false.into();
-    pr["requested_reviewers"] = serde_json::json!([{ "login": "akesling" }]);
+    pr["requested_reviewers"] = serde_json::json!([{ "login": "reviewer" }]);
     for (k, v) in extra.as_object().unwrap() {
         pr[k] = v.clone();
     }
@@ -1121,8 +1121,8 @@ fn a_served_slice_reads_as_a_pull_request_card_and_its_page_leads_with_the_pr() 
     // the slice's own page: title and number lead, then the stack, state, checks, who it waits on
     let b = get(&s, "/t/0/s/one");
     assert!(b.contains("<h1>Browser agents read threads as tools #151</h1>"), "{b}");
-    assert!(b.contains("Stack 1/2") && b.contains("Open") && b.contains("Checks not fetched") && b.contains("waiting on akesling"), "{b}");
-    let (stack, open, checks, waits) = (b.find("Stack 1/2"), b.find("Open"), b.find("Checks not fetched"), b.find("waiting on akesling"));
+    assert!(b.contains("Stack 1/2") && b.contains("Open") && b.contains("Checks not fetched") && b.contains("waiting on reviewer"), "{b}");
+    let (stack, open, checks, waits) = (b.find("Stack 1/2"), b.find("Open"), b.find("Checks not fetched"), b.find("waiting on reviewer"));
     assert!(stack < open && open < checks && checks < waits, "{b}");
     assert!(b.contains("<a class=\"review\" href=\"https://changeling.example/gh/o/r/pull/151\">"), "{b}");
     assert!(b.contains("Commit subject: Adds A") || b.contains("Commit subject: feat: one"), "{b}");
