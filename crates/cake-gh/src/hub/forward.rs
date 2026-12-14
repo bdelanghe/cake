@@ -38,6 +38,7 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use tokio::time::{Instant, Sleep};
 use tower_service::Service;
 
+use super::pool::{POOL_HEADER, PoolAuth};
 use super::who::{CALLER_HEADER, KIND_HEADER};
 use super::{Body, BoxError, BoxFuture, GITHUB, UPSTREAM_TIMEOUT, refuse};
 
@@ -350,7 +351,12 @@ impl Service<Request<Body>> for Forward {
         parts.headers.remove(HOST);
         parts.headers.remove(CALLER_HEADER);
         parts.headers.remove(KIND_HEADER);
-        if !self.caller_token {
+        parts.headers.remove(POOL_HEADER);
+        // a read the Pool layer chose goes under its App installation token, whatever the stack
+        if let Some(pool) = parts.extensions.get::<PoolAuth>() {
+            parts.headers.remove(AUTHORIZATION);
+            parts.headers.insert(AUTHORIZATION, pool.header().clone());
+        } else if !self.caller_token {
             parts.headers.remove(AUTHORIZATION);
             if let Some(t) = &self.token {
                 parts.headers.insert(AUTHORIZATION, t.clone());
