@@ -97,6 +97,14 @@ rule for ordering slices in the plan.
 - **Concepts, later.** Normalized concepts will let quals that share a concept
   collapse into one slice. For now, cake only records each qual's concept key: its
   tokens, normalized and sorted.
+- **Cake's own quals.** Cake qualifies itself the same way: the goal "a user's
+  cut is a derivation of pinned quals" and one quality per facet are in `.qual`,
+  about the `cut.*` names in `.qualifier-names.json`. Each names its checks, and
+  a facet with no test yet says `gap`.
+- **What qualifier does not have yet.** qualifier has no selectors and no
+  `.qualifier-names.json`; those live in cake. Its records anchor to spans with
+  content hashes, so a quality record is written with a name as its subject and
+  no span.
 
 ## Invariants
 
