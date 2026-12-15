@@ -1,0 +1,86 @@
+{
+  "cut": {
+    "$description": "a user's cut: the slices cake derives from a wip, each a derivation of the pinned quals that select its code",
+    "pinned": {
+      "$description": "cut.pinned is how a cut's inputs are locked: each commit it is cut from is kept by a refs/cake/pins/<sha> ref, and an input that is not locked to a commit is refused",
+      "$value": [
+        {
+          "type": "tree-sitter",
+          "language": "rust",
+          "grammar": "tree-sitter-rust@0.24.2",
+          "path": "crates/cake-core/src/pinref.rs",
+          "query": "((function_item name: (identifier) @n (#eq? @n \"keep\")) @target)"
+        },
+        {
+          "type": "tree-sitter",
+          "language": "rust",
+          "grammar": "tree-sitter-rust@0.24.2",
+          "path": "crates/cake-core/src/pinref.rs",
+          "query": "((function_item name: (identifier) @n (#eq? @n \"on_remote\")) @target)"
+        },
+        {
+          "type": "tree-sitter",
+          "language": "rust",
+          "grammar": "tree-sitter-rust@0.24.2",
+          "path": "crates/cake-core/src/pinref.rs",
+          "query": "((function_item name: (identifier) @n (#eq? @n \"full\")) @target)"
+        }
+      ]
+    },
+    "exclusive": {
+      "$description": "cut.exclusive is the check that every selector a cut reads finds a place and no two overlap",
+      "$value": [
+        {
+          "type": "tree-sitter",
+          "language": "rust",
+          "grammar": "tree-sitter-rust@0.24.2",
+          "path": "crates/cake-core/src/names.rs",
+          "query": "((function_item name: (identifier) @n (#eq? @n \"check\")) @target)"
+        }
+      ]
+    },
+    "reproducible": {
+      "$description": "cut.reproducible is what makes a rebuild of a cut bit-identical to the first build",
+      "$value": []
+    },
+    "content-keyed": {
+      "$description": "cut.content-keyed is the cut's key: the content it is cut from, so an amend that changes only metadata reuses the cut",
+      "$value": []
+    },
+    "branch-from-qual": {
+      "$description": "cut.branch-from-qual is the rule that names a derived slice and its branch from its qual: quality:<slug> is the slice and quality/<slug> its branch",
+      "$value": [
+        {
+          "type": "tree-sitter",
+          "language": "rust",
+          "grammar": "tree-sitter-rust@0.24.2",
+          "path": "crates/cake-core/src/plan.rs",
+          "query": "((function_item name: (identifier) @n (#eq? @n \"quality_slug\")) @target)"
+        }
+      ]
+    },
+    "selector-not-selection": {
+      "$description": "cut.selector-not-selection is the refusal of a qual record that holds a selection (a span or path:line) instead of naming a selector",
+      "$value": []
+    },
+    "keeping-unsigned-serving-signed": {
+      "$description": "cut.keeping-unsigned-serving-signed is the rule that only the declared wip is pushed without a signature, and everything served to a protected repository is signed",
+      "$value": [
+        {
+          "type": "tree-sitter",
+          "language": "rust",
+          "grammar": "tree-sitter-rust@0.24.2",
+          "path": "crates/cake/src/wip_push.rs",
+          "query": "((function_item name: (identifier) @n (#eq? @n \"declared_allows\")) @target)"
+        },
+        {
+          "type": "tree-sitter",
+          "language": "rust",
+          "grammar": "tree-sitter-rust@0.24.2",
+          "path": "crates/cake/src/wip_push.rs",
+          "query": "((function_item name: (identifier) @n (#eq? @n \"pushes_to_declared\")) @target)"
+        }
+      ]
+    }
+  }
+}
