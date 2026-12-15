@@ -414,23 +414,31 @@ pub fn untoss(plan: &str, taken: &Tossed) -> Result<String> {
 pub struct IntentReport {
     /// Each slice: its id and the intent records it was derived from, oldest first.
     pub slices: Vec<(String, Vec<String>)>,
-    /// A purpose (its slug and intents) left with no hunk: a later intent on the same lines holds
-    /// every hunk it sits on.
+    /// A quality (its slug and intents) whose names' places meet no hunk of the diff.
     pub no_hunks: Vec<(String, Vec<String>)>,
-    /// An intent whose summary has no purpose word to name a slice by.
+    /// An intent on a registry name whose summary has no purpose word to name a slice by.
     pub unnamed: Vec<String>,
-    /// (slice, name) for a `selector:<name>` tag with no `cake/selectors/<name>.toml` in the wip.
+    /// (slice, name) for a `selector:<name>` tag that is neither a registry name nor a
+    /// `cake/selectors/<name>.toml` in the wip.
     pub undefined_selectors: Vec<(String, String)>,
-    /// The hunks no intent claims, as the fridge takes them.
+    /// The hunks no quality's places reach, as the fridge takes them.
     pub fridge: Vec<String>,
+    /// The same hunks by file and wip lines (`path:12-18`; `path` for a whole-file change).
+    pub fridge_lines: Vec<String>,
+    /// Every record the cut read, cited as (record id, the wip commit it was read at).
+    pub pins: Vec<(String, String)>,
+    /// (slice, name, file, first line, last line): each name's places at that commit, which
+    /// decided the slice's hunks.
+    pub regions: Vec<(String, String, String, usize, usize)>,
 }
 
-/// One purpose: the intents that share a [`crate::qual::purpose_slug`], and where they and the
-/// records tagged `intent:<id>` for them sit (file, wip lines, when recorded).
+/// One quality: the intents that share a [`crate::qual::purpose_slug`], the records tagged
+/// `intent:<id>` for them, and the registry names they cite.
 struct Purpose<'a> {
     id: String,
     intents: Vec<&'a crate::qual::Record>,
-    sits: Vec<(&'a str, Option<(usize, usize)>, &'a str)>,
+    records: Vec<&'a crate::qual::Record>,
+    names: Vec<String>,
     selectors: Vec<String>,
 }
 
@@ -451,19 +459,205 @@ fn wip_lines(u: &Unit) -> Option<(usize, usize)> {
     Some((start, start))
 }
 
-/// A plan derived from the wip's intent records, for a wip with no plan file (`cake plan
-/// --from-intents`, and every verb that reads the plan when none is there).
+/// What one hunk goes to: all of it to one owner (`None`: the fridge), or each of its changed
+/// lines ([`crate::diff::lines`], by index) to its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HunkOwner {
+    Whole(Option<usize>),
+    Lines(Vec<Option<usize>>),
+}
+
+/// A line git may attach to the neighbouring item when it aligns a diff: blank, or only closing
+/// brackets and separators (`}`, `});`, `},`, `)`, `];`). It goes with the lines around it.
+fn neutral(text: &str) -> bool {
+    text.trim().chars().all(|c| "{}()[];,".contains(c))
+}
+
+/// Whether `path` is a records file: its hunks route by each record's subject, never by places.
+fn is_qual(path: &str) -> bool {
+    path == ".qual" || path.ends_with("/.qual") || path.ends_with(".qual")
+}
+
+/// Who owns one changed line of `u`: the qualities (indices) whose places hold it. A record line
+/// of a `.qual` goes with the quality whose records hold its id or whose names hold its subject.
+fn line_owners(u: &Unit, l: &crate::diff::Line, purposes: &[Purpose], names: &crate::names::Names) -> Vec<usize> {
+    if is_qual(&u.path) {
+        let v: serde_json::Value = serde_json::from_str(&l.text).unwrap_or_default();
+        let (id, subject) = (v["id"].as_str().unwrap_or(""), v["subject"].as_str().unwrap_or(""));
+        return (0..purposes.len())
+            .filter(|i| {
+                let p = &purposes[*i];
+                (!id.is_empty() && p.records.iter().any(|r| r.id == id))
+                    || (!subject.is_empty() && p.names.iter().any(|n| n == subject))
+            })
+            .collect();
+    }
+    if !l.added {
+        return vec![];
+    }
+    (0..purposes.len())
+        .filter(|i| {
+            purposes[*i].names.iter().any(|n| {
+                names[n]
+                    .places
+                    .iter()
+                    .any(|(f, a, b)| *f == u.path && *a <= l.n && l.n <= *b)
+            })
+        })
+        .collect()
+}
+
+/// One hunk's owners, by selectors alone (`git diff -U0`, each hunk judged by its wip lines):
+/// - each added line belongs to every quality one of whose places holds it; a line two
+///   qualities reach is refused;
+/// - blank and bracket-only lines ([`neutral`]) go with the lines around them;
+/// - a hunk that only removes belongs to a quality one of whose places holds both of its
+///   neighbouring wip lines, else to the fridge;
+/// - all its other lines one quality's: the hunk is that quality's; none reached: the fridge's;
+/// - else the hunk is split at place boundaries, the lines no place reaches to the fridge; a
+///   hunk that removes lines is not split, and refuses the cut;
+/// - a `.qual` hunk's records go each with its quality ([`line_owners`]), the rest to the fridge.
+fn assign(u: &Unit, purposes: &[Purpose], names: &crate::names::Names) -> std::result::Result<HunkOwner, String> {
+    let ls = crate::diff::lines(u);
+    let label = |i: usize| -> String {
+        let p = &purposes[i];
+        let n = p
+            .names
+            .iter()
+            .find(|n| names[*n].places.iter().any(|(f, _, _)| *f == u.path))
+            .or(p.names.first())
+            .cloned()
+            .unwrap_or_default();
+        format!("{} ({n})", p.id)
+    };
+    if ls.is_empty() {
+        // one atom (a whole-file change): the qualities with a place in the file
+        let reach: Vec<usize> = (0..purposes.len())
+            .filter(|i| {
+                purposes[*i]
+                    .names
+                    .iter()
+                    .any(|n| names[n].places.iter().any(|(f, _, _)| *f == u.path))
+            })
+            .collect();
+        return match reach.as_slice() {
+            [] => Ok(HunkOwner::Whole(None)),
+            [i] => Ok(HunkOwner::Whole(Some(*i))),
+            [i, j, ..] => Err(format!(
+                "{}#{} (whole file): reached by {} and {}",
+                u.path,
+                u.id,
+                label(*i),
+                label(*j)
+            )),
+        };
+    }
+    let mut each: Vec<Option<usize>> = Vec::with_capacity(ls.len());
+    for l in &ls {
+        match line_owners(u, l, purposes, names).as_slice() {
+            [] => each.push(None),
+            [i] => each.push(Some(*i)),
+            [i, j, ..] => {
+                return Err(format!(
+                    "{}#{} ({}:{}{}): reached by {} and {}",
+                    u.path,
+                    u.id,
+                    u.path,
+                    if l.added { "+" } else { "-" },
+                    l.n,
+                    label(*i),
+                    label(*j)
+                ));
+            }
+        }
+    }
+    if is_qual(&u.path) {
+        return Ok(match each.first() {
+            Some(first) if each.iter().all(|o| o == first) => HunkOwner::Whole(*first),
+            _ => HunkOwner::Lines(each),
+        });
+    }
+    if !ls.iter().any(|l| l.added) {
+        // only removes: the quality whose one place holds both neighbouring wip lines
+        let head = u.body.lines().next().and_then(crate::diff::hunk_range);
+        let Some((_, _, c, _)) = head else {
+            return Ok(HunkOwner::Whole(None));
+        };
+        let reach: Vec<usize> = (0..purposes.len())
+            .filter(|i| {
+                purposes[*i].names.iter().any(|n| {
+                    names[n]
+                        .places
+                        .iter()
+                        .any(|(f, a, b)| *f == u.path && *a <= c.max(1) && c + 1 <= *b)
+                })
+            })
+            .collect();
+        return match reach.as_slice() {
+            [] => Ok(HunkOwner::Whole(None)),
+            [i] => Ok(HunkOwner::Whole(Some(*i))),
+            [i, j, ..] => Err(format!(
+                "{}#{} (removes after line {c}): reached by {} and {}",
+                u.path,
+                u.id,
+                label(*i),
+                label(*j)
+            )),
+        };
+    }
+    let telling: Vec<usize> = (0..ls.len())
+        .filter(|j| ls[*j].added && !neutral(&ls[*j].text))
+        .collect();
+    let mut owners: Vec<Option<usize>> = telling.iter().map(|j| each[*j]).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    match owners.as_slice() {
+        [] => return Ok(HunkOwner::Whole(None)),
+        [one] => return Ok(HunkOwner::Whole(*one)),
+        _ => {}
+    }
+    if ls.iter().any(|l| !l.added) {
+        let who: Vec<String> = owners
+            .iter()
+            .map(|o| o.map_or("the fridge".to_string(), label))
+            .collect();
+        return Err(format!(
+            "{}#{}: its lines are {}'s, and it removes lines too, so it is not split",
+            u.path,
+            u.id,
+            who.join(" and ")
+        ));
+    }
+    // split: a neutral line goes with the telling line before it, else the one after
+    let out: Vec<Option<usize>> = (0..ls.len())
+        .map(|j| match telling.iter().rev().find(|t| **t <= j) {
+            Some(t) => each[*t],
+            None => each[telling[0]],
+        })
+        .collect();
+    Ok(HunkOwner::Lines(out))
+}
+
+/// A plan derived from the wip's intent records and its names registry, both read at one wip
+/// commit `wip` (`cake plan --from-intents`, and every verb that reads the plan when none is
+/// there). Selectors alone decide which hunks a slice takes: what a record says about lines or
+/// files does not.
 ///
-/// - One slice per purpose: the open `intent` records on files the diff changes, grouped by their
-///   [`crate::qual::purpose_slug`], which is the slice's id (no ordinal, no number). Its title is
-///   the earliest intent's summary; `cake serve` renders the PR's from the intents as for any
-///   slice ([`crate::qual::for_slice`] finds them by the same slug).
-/// - Its `take`: the hunks its intents sit on, and those the records tagged `intent:<id>` for one
-///   of them sit on: a record with a span (`span`, or `path:42:58`) sits on the hunks whose wip
-///   lines it meets, one without on its whole file. A hunk two purposes sit on is the latest
-///   recorded one's. A file whose every hunk one purpose holds is taken by path. Its `selects`: the `selector:<name>`
-///   tags on those records whose name is one of `selectors` (`cake/selectors/<name>.toml`).
-/// - The fridge takes every hunk no intent claims.
+/// - One slice per quality: the `intent` records that cite a registry name (as their subject, or
+///   a `selector:<name>` tag on them or on a record tagged `intent:<id>` for them, or as the
+///   subject of such a record), grouped by their [`crate::qual::purpose_slug`], which is the
+///   slice's id (no ordinal, no number). An intent citing no name drives nothing.
+/// - Its `take`: the hunks of base..wip that meet a place of one of its names
+///   ([`crate::names::resolve`] at `wip`). A file whose every hunk it holds is taken by path. Its
+///   `selects`: the `selector:<name>` tags that name a `cake/selectors/<name>.toml` of `selectors`.
+/// - The fridge takes every hunk no quality's places meet; the report lists them by file and lines.
+/// - Each hunk goes by its lines ([`assign`]): wholly to one quality, split at place boundaries
+///   when it only adds, its unreached lines to the fridge; a `.qual` hunk by each record's subject.
+/// - Refused, naming them: a selector of a cited name that finds nothing at `wip`, two selectors
+///   whose places overlap ([`crate::names::check`]), a line two qualities reach, and a hunk that
+///   removes lines and would have to be split.
+/// - The report pins every record read as (id, `wip`) and lists each name's places, so the same
+///   inputs give the same cut; the plan carries them as comments.
 /// - Every slice stands on the base; the caller chains them where `cake deps` finds one needs
 ///   another ([`chain_by_deps`]), as for a drafted plan.
 /// - `[meta]` as [`draft_in`] writes it: `base` when not `main`, `repo` when known (the Nix class
@@ -474,17 +668,39 @@ pub fn from_intents(
     base: &str,
     repo: Option<&str>,
     selectors: &[String],
-) -> (String, IntentReport) {
+    names: &crate::names::Names,
+    wip: &str,
+) -> Result<(String, IntentReport)> {
     let nix_out = repo.is_some_and(crate::cut::is_empathic);
     let served = |p: &str| !(nix_out && crate::cut::is_empathic_nix(p));
-    let changed = |p: &str| units.iter().any(|u| u.path == p);
     let mut rep = IntentReport::default();
     let mut purposes: Vec<Purpose> = vec![];
-    for r in records
-        .iter()
-        .filter(|r| r.kind == "intent" && changed(&r.file) && served(&r.file))
-    {
-        let id = crate::qual::purpose_slug(&r.summary);
+    let named = |r: &crate::qual::Record| -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        if names.contains_key(&r.subject) {
+            out.push(r.subject.clone());
+        }
+        for n in r.tags.iter().filter_map(|t| t.strip_prefix("selector:")) {
+            if names.contains_key(n) && !out.iter().any(|o| o == n) {
+                out.push(n.to_string());
+            }
+        }
+        out
+    };
+    for r in records.iter().filter(|r| r.kind == "intent") {
+        let tag = format!("intent:{}", r.id);
+        let cites = !named(r).is_empty()
+            || records
+                .iter()
+                .any(|c| c.tags.contains(&tag) && !named(c).is_empty());
+        if !cites {
+            continue;
+        }
+        // a `quality:<slug>` tag names the quality; else the summary's purpose words do
+        let id = match r.tags.iter().find_map(|t| t.strip_prefix("quality:")) {
+            Some(slug) => crate::qual::purpose_slug(slug),
+            None => crate::qual::purpose_slug(&r.summary),
+        };
         if id.is_empty() {
             rep.unnamed.push(r.id.clone());
             continue;
@@ -500,7 +716,8 @@ pub fn from_intents(
                 purposes.push(Purpose {
                     id,
                     intents: vec![],
-                    sits: vec![],
+                    records: vec![],
+                    names: vec![],
                     selectors: vec![],
                 });
                 purposes.len() - 1
@@ -511,16 +728,20 @@ pub fn from_intents(
     for p in &mut purposes {
         let ids: Vec<String> = p.intents.iter().map(|r| r.id.clone()).collect();
         let tags: Vec<String> = ids.iter().map(|id| format!("intent:{id}")).collect();
-        let mine: Vec<&crate::qual::Record> = records
+        p.records = records
             .iter()
             .filter(|r| ids.contains(&r.id) || r.tags.iter().any(|t| tags.contains(t)))
             .collect();
-        for r in mine {
-            if changed(&r.file) && served(&r.file) {
-                p.sits
-                    .push((r.file.as_str(), r.span, r.created_at.as_str()));
+        for r in p.records.clone() {
+            for n in named(r) {
+                if !p.names.contains(&n) {
+                    p.names.push(n);
+                }
             }
             for name in r.tags.iter().filter_map(|t| t.strip_prefix("selector:")) {
+                if names.contains_key(name) {
+                    continue;
+                }
                 if selectors.iter().any(|s| s == name) {
                     if !p.selectors.iter().any(|s| s == name) {
                         p.selectors.push(name.to_string());
@@ -536,54 +757,88 @@ pub fn from_intents(
             }
         }
     }
-    // each hunk's purpose: of the records on its file whose span meets its lines (a record with no
-    // span is about the whole file), the latest recorded one's; none, and the hunk is the fridge's
-    let owner: Vec<Option<usize>> = units
+    // the selectors must cut cleanly before any hunk is given: every selector finds a place, no
+    // two places overlap (one name cited by two qualities is such an overlap)
+    let mut refused: Vec<String> = vec![];
+    let cited: Vec<&str> = purposes
         .iter()
-        .map(|u| {
-            if !served(&u.path) {
-                return None;
-            }
-            let lines = wip_lines(u);
-            let meets = |s: &Option<(usize, usize)>| match (s, lines) {
-                (None, _) | (_, None) => true,
-                (Some((a, b)), Some((lo, hi))) => *a <= hi && lo <= *b,
-            };
-            purposes
-                .iter()
-                .enumerate()
-                .flat_map(|(i, p)| p.sits.iter().map(move |s| (i, s)))
-                .filter(|(_, (f, s, _))| *f == u.path && meets(s))
-                .max_by(|(i, (_, _, a)), (j, (_, _, b))| (a, i).cmp(&(b, j)))
-                .map(|(i, _)| i)
-        })
+        .flat_map(|p| p.names.iter().map(String::as_str))
         .collect();
-    // what an owner takes: a file whose every served hunk it holds by path, else hunk by hunk
+    if let Err(e) = crate::names::check(names, &cited) {
+        refused.push(format!("{e:#}"));
+    }
+    for (i, p) in purposes.iter().enumerate() {
+        for n in &p.names {
+            if let Some(q) = purposes[..i].iter().find(|q| q.names.contains(n)) {
+                refused.push(format!("{n}: cited by {} and {}", q.id, p.id));
+            }
+            for (f, a, b) in &names[n].places {
+                rep.regions
+                    .push((p.id.clone(), n.clone(), f.clone(), *a, *b));
+            }
+        }
+    }
+    // each hunk's owners, line by line ([`assign`]); a line two qualities reach refuses the cut
+    let mut owner: Vec<HunkOwner> = vec![HunkOwner::Whole(None); units.len()];
+    for (k, u) in units.iter().enumerate() {
+        if !served(&u.path) {
+            continue;
+        }
+        match assign(u, &purposes, names) {
+            Ok(o) => owner[k] = o,
+            Err(e) => refused.push(e),
+        }
+    }
+    if !refused.is_empty() {
+        bail!(
+            "base..{wip} is not cut, nothing derived:\n  {}",
+            refused.join("\n  ")
+        );
+    }
+    // what an owner takes: a file whose every served hunk it holds whole by path, a hunk it holds
+    // whole by `path#id`, and the lines it holds of a split hunk as `path:+N-M`
     let take_of = |o: Option<usize>| -> Vec<String> {
         let mut take: Vec<String> = vec![];
-        for (i, u) in units.iter().enumerate() {
-            if owner[i] != o || !served(&u.path) {
-                continue;
-            }
-            let whole = units
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v.path == u.path)
-                .all(|(j, _)| owner[j] == o);
-            let sel = if whole {
-                u.path.clone()
-            } else {
-                format!("{}#{}", u.path, u.id)
-            };
+        let mut put = |sel: String| {
             if !take.contains(&sel) {
                 take.push(sel);
+            }
+        };
+        for (i, u) in units.iter().enumerate() {
+            if !served(&u.path) {
+                continue;
+            }
+            match &owner[i] {
+                HunkOwner::Whole(x) if *x == o => {
+                    let whole = units
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| v.path == u.path)
+                        .all(|(j, _)| owner[j] == HunkOwner::Whole(o));
+                    put(if whole {
+                        u.path.clone()
+                    } else {
+                        format!("{}#{}", u.path, u.id)
+                    });
+                }
+                HunkOwner::Whole(_) => {}
+                HunkOwner::Lines(v) => {
+                    let js: Vec<usize> = (0..v.len()).filter(|j| v[*j] == o).collect();
+                    if !js.is_empty() {
+                        let ls = crate::diff::lines(u);
+                        for s in crate::resolve::line_selectors(u, &ls, &js) {
+                            put(s);
+                        }
+                    }
+                }
             }
         }
         take
     };
     let list = |xs: &[String]| xs.iter().map(|x| q(x)).collect::<Vec<_>>().join(", ");
-    let mut out = String::from(
-        "# derived by `cake plan --from-intents` from the wip's intent records: one slice per purpose,\n# its hunks those its records sit on; a plan file, when there is one, is read instead\n",
+    let mut out = format!(
+        "# derived by `cake plan --from-intents` at {wip} from the wip's intent records and {}:\n# one slice per quality, its hunks those its names' selectors reach; a plan file, when there\n# is one, is read instead\n",
+        crate::names::FILE
     );
     let meta = meta_of(base, repo, base != "main");
     if !meta.is_empty() {
@@ -591,15 +846,35 @@ pub fn from_intents(
     }
     for (i, p) in purposes.iter().enumerate() {
         let ids: Vec<String> = p.intents.iter().map(|r| r.id.clone()).collect();
+        for r in &p.records {
+            if !rep.pins.iter().any(|(id, _)| *id == r.id) {
+                rep.pins.push((r.id.clone(), wip.to_string()));
+            }
+        }
         let take = take_of(Some(i));
         if take.is_empty() {
             rep.no_hunks.push((p.id.clone(), ids));
             continue;
         }
         out += &format!(
-            "\n[[slice]]\nid = {}\ntitle = {}\nbase = {}\ntake = [{}]\n",
+            "\n# from {}\n",
+            p.records
+                .iter()
+                .map(|r| format!("{}@{wip}", r.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for n in &p.names {
+            let at: Vec<String> = names[n]
+                .places
+                .iter()
+                .map(|(f, a, b)| format!("{f}:{a}-{b}"))
+                .collect();
+            out += &format!("# {n}: {}\n", at.join(", "));
+        }
+        out += &format!(
+            "[[slice]]\nid = {}\nbase = {}\ntake = [{}]\n",
             q(&p.id),
-            q(&p.intents[0].summary),
             q(base),
             list(&take)
         );
@@ -609,8 +884,25 @@ pub fn from_intents(
         rep.slices.push((p.id.clone(), ids));
     }
     rep.fridge = take_of(None);
+    for (k, u) in units.iter().enumerate().filter(|(_, u)| served(&u.path)) {
+        match &owner[k] {
+            HunkOwner::Whole(None) => rep.fridge_lines.push(match wip_lines(u) {
+                Some((a, b)) => format!("{}:{a}-{b}", u.path),
+                None => u.path.clone(),
+            }),
+            HunkOwner::Whole(Some(_)) => {}
+            HunkOwner::Lines(v) => {
+                let js: Vec<usize> = (0..v.len()).filter(|j| v[*j].is_none()).collect();
+                if !js.is_empty() {
+                    let ls = crate::diff::lines(u);
+                    rep.fridge_lines
+                        .extend(crate::resolve::line_selectors(u, &ls, &js));
+                }
+            }
+        }
+    }
     out += &format!("\n[fridge]\ntake = [{}]\n", list(&rep.fridge));
-    (out, rep)
+    Ok((out, rep))
 }
 
 #[cfg(test)]
@@ -636,37 +928,76 @@ mod intent_tests {
         .to_string()
     }
 
+    /// A registry of quote selectors, `(name, path, text)`, resolved over `files`.
+    fn names(sels: &[(&str, &str, &str)], files: &[(&str, &str)]) -> crate::names::Names {
+        let mut reg = serde_json::Map::new();
+        for (n, path, exact) in sels {
+            let (group, token) = n.split_once('.').unwrap();
+            let g = reg
+                .entry(group.to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            g[token] = serde_json::json!({"$description": format!("the {token}"),
+                "$value": [{"type": "quote", "path": path, "exact": exact}]});
+        }
+        let text = serde_json::Value::Object(reg).to_string();
+        crate::names::resolve_with(&text, |p| {
+            files
+                .iter()
+                .find(|(f, _)| *f == p)
+                .map(|(_, t)| t.to_string())
+        })
+        .unwrap()
+    }
+
+    /// migrations.rs: lines 10-12 the orders table, 80-81 something else.
+    fn migrations() -> String {
+        (1..=90)
+            .map(|i| match i {
+                10..=12 => format!("orders {i}\n"),
+                _ => format!("line {i}\n"),
+            })
+            .collect()
+    }
+
     #[test]
-    fn each_purpose_is_a_slice_named_by_its_intent_and_unclaimed_hunks_go_to_the_fridge() {
+    fn a_hunk_inside_a_names_places_is_its_qualitys_and_one_outside_every_place_is_the_fridges() {
         let units = [
             unit("crates/store/src/migrations.rs", "m1", 10, 3),
             unit("crates/store/src/migrations.rs", "m2", 80, 2),
             unit("web/BuyPage.svelte", "b1", 1, 4),
             unit("web/Other.svelte", "o1", 1, 1),
-            unit("docs/usage.md", "d1", 5, 1),
             unit(".qual", "q1", 1, 1),
         ];
+        let m = migrations();
+        let n = names(
+            &[
+                ("pay.orders-table", "crates/store/src/migrations.rs", "orders 10\norders 11\norders 12"),
+                ("pay.buy-page", "web/BuyPage.svelte", "<h1>\nBuy credits\n</h1>\n<p>"),
+            ],
+            &[
+                ("crates/store/src/migrations.rs", &m),
+                ("web/BuyPage.svelte", "<h1>\nBuy credits\n</h1>\n<p>\n"),
+            ],
+        );
         let text = [
+            // its subject is a file and its span says 80: neither decides anything
             rec(
                 "int-schema",
-                "crates/store/src/migrations.rs:10:12",
+                "crates/store/src/migrations.rs:80:81",
                 "intent",
                 "ClaxBot purchases and orders have a place to be recorded: migration 74",
                 "2026-12-01T00:00:00Z",
-                &[
-                    "slice:00:clax-store-schema-72-80",
-                    "selector:table:credit_orders",
-                ],
+                &["selector:pay.orders-table", "selector:table:credit_orders"],
             ),
             rec(
                 "int-buy",
-                "web/BuyPage.svelte",
+                "pay.buy-page",
                 "intent",
                 "feat(shell): a buy page for ClaxBot credits",
                 "2026-12-02T00:00:00Z",
                 &[],
             ),
-            // a claim tagged for the buy page's intent brings its file along
+            // a record on a file, tagged for the buy page's intent, takes nothing by itself
             rec(
                 "claim-1",
                 "web/Other.svelte",
@@ -674,6 +1005,15 @@ mod intent_tests {
                 "the banner links to it",
                 "2026-12-03T00:00:00Z",
                 &["intent:int-buy"],
+            ),
+            // an intent citing no name drives nothing
+            rec(
+                "int-loose",
+                "web/Other.svelte",
+                "intent",
+                "a loose idea",
+                "2026-12-04T00:00:00Z",
+                &[],
             ),
         ]
         .join("\n");
@@ -684,8 +1024,12 @@ mod intent_tests {
             "main",
             None,
             &["table:credit_orders".into()],
-        );
+            &n,
+            "wipsha",
+        )
+        .unwrap();
         let cut = Cut::parse(&plan).unwrap();
+        assert!(!plan.contains("title ="), "{plan}");
         let ids: Vec<&str> = cut.slices.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -694,75 +1038,149 @@ mod intent_tests {
                 "buy-page-claxbot-credits"
             ]
         );
-        assert!(
-            ids.iter().all(|i| !i.chars().any(|c| c.is_ascii_digit())),
-            "{plan}"
-        );
-        // the schema intent spans lines 10-12: the hunk there is its, the hunk at 80 is not
+        // the orders table is lines 10-12: the hunk there is its, the hunk at 80 is not
         assert_eq!(cut.slices[0].take, ["crates/store/src/migrations.rs#m1"]);
         assert_eq!(cut.slices[0].selects, ["table:credit_orders"]);
-        assert_eq!(
-            cut.slices[1].take,
-            ["web/BuyPage.svelte", "web/Other.svelte"]
-        );
+        assert_eq!(cut.slices[1].take, ["web/BuyPage.svelte"]);
         assert_eq!(
             cut.fridge.take,
+            ["crates/store/src/migrations.rs#m2", "web/Other.svelte", ".qual"]
+        );
+        assert_eq!(
+            rep.fridge_lines,
             [
-                "crates/store/src/migrations.rs#m2",
-                "docs/usage.md",
-                ".qual"
+                "crates/store/src/migrations.rs:80-81",
+                "web/Other.svelte:1-1",
+                ".qual:1-1"
             ]
         );
-        assert_eq!(rep.fridge, cut.fridge.take);
-        assert!(cut.slices.iter().all(|s| s.base.as_deref() == Some("main")));
-        // every hunk has exactly one owner (the selector, not resolved here, aside)
-        let mut plain = cut.clone();
-        plain.slices[0].selects.clear();
-        assert!(crate::resolve::resolve(&units, &plain).is_ok(), "{plan}");
+        // what and where, pinned: the records at the wip commit, each name's places
+        assert!(rep.pins.contains(&("claim-1".into(), "wipsha".into())));
+        assert!(!rep.pins.iter().any(|(id, _)| id == "int-loose"));
+        assert!(rep.regions.contains(&(
+            ids[0].to_string(),
+            "pay.orders-table".into(),
+            "crates/store/src/migrations.rs".into(),
+            10,
+            12
+        )));
+        assert!(plan.contains("# pay.orders-table: crates/store/src/migrations.rs:10-12"), "{plan}");
+        assert!(plan.contains("int-buy@wipsha"), "{plan}");
         // the derived id finds its intent again: the PR's title comes from it
         let (intents, _) = crate::qual::for_slice(ids[1], &[], &records);
-        assert_eq!(intents.len(), 1);
         assert_eq!(intents[0].id, "int-buy");
     }
 
-    #[test]
-    fn a_later_intent_on_the_same_lines_holds_them_and_a_missing_selector_is_named() {
-        let units = [unit("a.rs", "h1", 1, 2)];
+    fn raw(path: &str, id: &str, body: &str) -> Unit {
+        Unit {
+            path: path.into(),
+            id: id.into(),
+            header: format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"),
+            body: body.into(),
+            whole_file: false,
+        }
+    }
+
+    /// one.first on a.rs's `x1`, two.second on its `x3`; an intent on each.
+    fn two(units: &[Unit], file: &str) -> Result<(Cut, IntentReport)> {
+        let n = names(
+            &[("one.first", "a.rs", "x1"), ("two.second", "a.rs", "x3")],
+            &[("a.rs", file)],
+        );
         let text = [
-            rec(
-                "old",
-                "a.rs",
-                "intent",
-                "An older purpose",
-                "2026-12-01T00:00:00Z",
-                &[],
-            ),
-            rec(
-                "new",
-                "a.rs",
-                "intent",
-                "The current purpose",
-                "2026-12-05T00:00:00Z",
-                &["selector:nope"],
-            ),
+            rec("i1", "one.first", "intent", "The first quality", "2026-12-01T00:00:00Z", &[]),
+            rec("i2", "two.second", "intent", "The second quality", "2026-12-02T00:00:00Z", &[]),
         ]
         .join("\n");
         let records = crate::qual::parse(&text);
-        let (plan, rep) = from_intents(&units, &records, "origin/main", Some("o/r"), &[]);
+        let (plan, rep) = from_intents(units, &records, "main", None, &[], &n, "w")?;
+        Ok((Cut::parse(&plan)?, rep))
+    }
+
+    #[test]
+    fn a_pure_addition_two_qualities_reach_is_split_at_their_places_and_the_rest_is_the_fridges() {
+        let (cut, rep) = two(&[unit("a.rs", "h1", 1, 3)], "x1\nx2\nx3\n").unwrap();
+        let ids: Vec<&str> = cut.slices.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["first-quality", "second-quality"]);
+        assert_eq!(cut.slices[0].take, ["a.rs:+1"]);
+        assert_eq!(cut.slices[1].take, ["a.rs:+3"]);
+        assert_eq!(cut.fridge.take, ["a.rs:+2"]);
+        assert_eq!(rep.fridge_lines, ["a.rs:+2"]);
+    }
+
+    #[test]
+    fn a_hunk_two_qualities_reach_that_also_removes_lines_is_refused_naming_both() {
+        let u = raw("a.rs", "h1", "@@ -1,1 +1,3 @@\n-old\n+x1\n+x2\n+x3\n");
+        let err = two(&[u], "x1\nx2\nx3\n").unwrap_err().to_string();
+        assert!(err.contains("a.rs#h1"), "{err}");
+        assert!(err.contains("first-quality (one.first)") && err.contains("second-quality (two.second)"), "{err}");
+        assert!(err.contains("removes lines too"), "{err}");
+    }
+
+    #[test]
+    fn blank_and_bracket_lines_go_with_their_neighbours_and_a_removal_with_the_place_around_it() {
+        let file = "x1\n}\n\nx3\nx3b\n";
+        // x1 and its closing lines; a removal between lines 4 and 5, inside two.second's place
+        // only if that place is 4-5: it is 4-4, so the removal is the fridge's
+        let units = [
+            raw("a.rs", "h1", "@@ -0,0 +1,3 @@\n+x1\n+}\n+\n"),
+            raw("a.rs", "h2", "@@ -9,1 +4,0 @@\n-gone\n"),
+        ];
+        let (cut, _) = two(&units, file).unwrap();
+        assert_eq!(cut.slices[0].take, ["a.rs#h1"]);
+        assert_eq!(cut.fridge.take, ["a.rs#h2"]);
+        let n = names(&[("one.first", "a.rs", "x1"), ("two.second", "a.rs", "x3\nx3b")], &[("a.rs", file)]);
+        let text = [
+            rec("i1", "one.first", "intent", "The first quality", "2026-12-01T00:00:00Z", &[]),
+            rec("i2", "two.second", "intent", "The second quality", "2026-12-02T00:00:00Z", &[]),
+        ]
+        .join("\n");
+        let (plan, _) = from_intents(&units, &crate::qual::parse(&text), "main", None, &[], &n, "w").unwrap();
         let cut = Cut::parse(&plan).unwrap();
-        assert_eq!(cut.meta.base.as_deref(), Some("origin/main"));
-        assert_eq!(cut.meta.repo.as_deref(), Some("o/r"));
-        assert_eq!(cut.slices.len(), 1);
-        assert_eq!(cut.slices[0].id, "current-purpose");
-        assert_eq!(
-            rep.no_hunks,
-            [("older-purpose".to_string(), vec!["old".to_string()])]
+        assert_eq!(cut.slices[1].take, ["a.rs#h2"]);
+    }
+
+    #[test]
+    fn a_quality_tag_names_the_slice() {
+        let n = names(&[("one.first", "a.rs", "x1")], &[("a.rs", "x1\n")]);
+        let text = rec("i1", "one.first", "intent", "The first quality", "2026-12-01T00:00:00Z", &["quality:orders-listed"]);
+        let (plan, _) = from_intents(&[unit("a.rs", "h1", 1, 1)], &crate::qual::parse(&text), "main", None, &[], &n, "w").unwrap();
+        assert_eq!(Cut::parse(&plan).unwrap().slices[0].id, "orders-listed");
+    }
+
+    #[test]
+    fn a_qual_hunks_records_go_each_with_the_quality_their_subject_names() {
+        let mine = rec("c1", "one.first", "pass", "it holds", "2026-12-03T00:00:00Z", &[]);
+        let other = rec("c2", "web/x.ts", "pass", "elsewhere", "2026-12-03T00:00:00Z", &[]);
+        let units = [
+            unit("a.rs", "h1", 1, 1),
+            raw(".qual", "q1", &format!("@@ -0,0 +1,2 @@\n+{mine}\n+{other}\n")),
+        ];
+        let (cut, _) = two(&units, "x1\nx2\nx3\n").unwrap();
+        assert_eq!(cut.slices[0].take, ["a.rs", ".qual:+1"]);
+        assert_eq!(cut.fridge.take, [".qual:+2"]);
+    }
+
+    #[test]
+    fn a_name_that_resolves_to_nothing_at_the_wip_is_refused_naming_it() {
+        let units = [unit("a.rs", "h1", 1, 1)];
+        let n = names(
+            &[("pay.gone", "a.rs", "not there"), ("pay.here", "a.rs", "x1")],
+            &[("a.rs", "x1\n")],
         );
-        assert_eq!(
-            rep.undefined_selectors,
-            [("current-purpose".to_string(), "nope".to_string())]
+        let text = [
+            rec("i1", "pay.here", "intent", "Here it is", "2026-12-01T00:00:00Z", &["selector:pay.gone"]),
+        ]
+        .join("\n");
+        let records = crate::qual::parse(&text);
+        let err = from_intents(&units, &records, "origin/main", Some("o/r"), &[], &n, "w")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("pay.gone selector 0 (quote) on a.rs: resolves to nothing (0 matches)"),
+            "{err}"
         );
-        assert!(cut.slices[0].selects.is_empty());
+        assert!(!err.contains("pay.here"), "{err}");
     }
 
     #[test]

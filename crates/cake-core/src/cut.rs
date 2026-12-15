@@ -84,6 +84,8 @@ pub fn is_empathic_nix(path: &str) -> bool {
 #[derive(Debug, Deserialize, Clone)]
 pub struct Slice {
     pub id: String,
+    /// A derived plan writes none: its PR's title is its intent record's.
+    #[serde(default)]
     pub title: String,
     /// The earlier slice this one stacks on; absent = the previous slice (or the base).
     pub base: Option<String>,

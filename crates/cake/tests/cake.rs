@@ -3017,15 +3017,32 @@ fn a_live_wip_cuts_with_no_plan_or_lock_flags() {
     assert!(p.join("cake.lock").is_file());
 }
 
-/// With no plan file, the plan is derived from the wip's intent records: `cake plan
-/// --from-intents` writes one slice per purpose, named by the intent's purpose slug with no
-/// number, taking the files its intent sits on, with the unclaimed `.qual` in the fridge; and a
-/// verb that reads the plan (`show`, `ice`) runs on that derived plan when no `--plan` is given and
-/// no plan file is there.
+/// With no plan file, the plan is derived from the wip's intent records and its names registry:
+/// `cake plan --from-intents` writes one slice per quality, named by the intent's purpose slug with
+/// no number, taking the hunks its names' selectors reach at the wip, with the unreached `.qual`
+/// and registry in the fridge; and a verb that reads the plan (`show`, `ice`) runs on that derived
+/// plan when no `--plan` is given and no plan file is there.
 #[test]
 fn with_no_plan_file_the_plan_is_derived_from_the_intent_records() {
-    let d = intended();
+    let d = repo();
     let p = d.path();
+    let quote = |path: &str, exact: &str| serde_json::json!({"type": "quote", "path": path, "exact": exact});
+    let reg = serde_json::json!({"q": {
+        "a": {"$description": "the a change", "$value": [quote("a.txt", "A5")]},
+        "shared": {"$description": "the shared changes",
+            "$value": [quote("shared.txt", "S2"), quote("shared.txt", "S18")]},
+        "new": {"$description": "the new file", "$value": [quote("new.txt", "n")]}
+    }});
+    std::fs::write(p.join(".qualifier-names.json"), reg.to_string()).unwrap();
+    let q = [
+        intent("i1", "q.a", "A changes"),
+        intent("i2", "q.shared", "Shared changes"),
+        intent("i3", "q.new", "New file"),
+    ]
+    .join("\n");
+    std::fs::write(p.join(".qual"), q + "\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "intents"]);
     let run = |verb: &[&str]| {
         cake_bin()
             .current_dir(p)
@@ -3046,13 +3063,21 @@ fn with_no_plan_file_the_plan_is_derived_from_the_intent_records() {
     assert_eq!(
         slices,
         [
-            ("changes", vec!["a.txt".to_string()]),
-            ("shared-changes", vec!["shared.txt".to_string()]),
-            ("new-file", vec!["new.txt".to_string()]),
+            ("changes", vec![".qual:+1".to_string(), "a.txt".to_string()]),
+            ("shared-changes", vec![".qual:+2".to_string(), "shared.txt".to_string()]),
+            ("new-file", vec![".qual:+3".to_string(), "new.txt".to_string()]),
         ]
     );
-    assert_eq!(cut.fridge.take, [".qual"]);
+    // each intent record goes with the quality its subject names; the registry is the fridge's
+    assert_eq!(cut.fridge.take, [".qualifier-names.json"]);
     assert_eq!(v["report"]["slices"][1][1][0], "i2");
+    assert!(
+        v["report"]["regions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(["shared-changes", "q.shared", "shared.txt", 18, 18])),
+        "{v}"
+    );
     // no plan file anywhere: show and ice read the derived plan, and say so
     assert!(!p.join("cake/live/pr.toml").exists() && !p.join("cake/slice/cut.toml").exists());
     let o = run(&["show"]);
