@@ -201,6 +201,31 @@ pub fn token_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Res
         .collect())
 }
 
+/// The arguments git runs with to create `refs/cake/pins/<sha>` on `remote`, naming `sha`: a pin
+/// ref, never a branch, so never a trunk. Create only: the empty lease makes git refuse the push
+/// when the ref is already there, so a pin ref is never moved, and nothing here deletes one.
+pub fn pin_push_args(what: &str, remote: &str, sha: &str) -> Result<Vec<String>> {
+    if remote.is_empty() || remote.starts_with('-') || remote.contains(char::is_whitespace) {
+        bail!("{what}: `{remote}` is not a remote's name; nothing was sent");
+    }
+    if !is_commit_id(sha) || sha.bytes().any(|b| b.is_ascii_uppercase()) {
+        bail!("{what}: `{sha}` is not a full lowercase commit id; nothing was sent");
+    }
+    let r = format!("refs/cake/pins/{sha}");
+    Ok(vec![
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
+        "push".to_string(),
+        "-q".to_string(),
+        format!("--force-with-lease={r}:"),
+        "--no-recurse-submodules".to_string(),
+        "--no-follow-tags".to_string(),
+        "--".to_string(),
+        remote.to_string(),
+        format!("{sha}:{r}"),
+    ])
+}
+
 /// A full commit id: 40 hex digits (sha1) or 64 (sha256).
 pub fn is_commit_id(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -266,6 +291,19 @@ pub fn stood_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pin_push_creates_one_pin_ref_and_never_moves_one() {
+        let s = "f4894fd7c95072518aa8a44d5a489a4d33b81536";
+        let a = pin_push_args("pin", "origin", s).unwrap();
+        let r = format!("refs/cake/pins/{s}");
+        assert!(a.contains(&format!("--force-with-lease={r}:")));
+        assert_eq!(a.last().unwrap(), &format!("{s}:{r}"));
+        assert!(!a.iter().any(|x| x.starts_with('+') || x == "--force" || x == "--delete"));
+        assert!(pin_push_args("pin", "origin", "f4894fd7c").is_err());
+        assert!(pin_push_args("pin", "origin", &s.to_uppercase()).is_err());
+        assert!(pin_push_args("pin", "--mirror", s).is_err());
+    }
 
     fn p<'a>(branch: &'a str) -> Push<'a> {
         Push {
