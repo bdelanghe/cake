@@ -24,3 +24,4 @@ pub mod sync;
 pub mod tree;
 pub mod trunk;
 pub mod unclaimed;
+pub mod wip_on_base;

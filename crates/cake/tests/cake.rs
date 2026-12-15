@@ -3017,6 +3017,31 @@ fn a_live_wip_cuts_with_no_plan_or_lock_flags() {
     assert!(p.join("cake.lock").is_file());
 }
 
+/// `cake wip-on-base`: the one-commit rule for a check outside cake (the cut flake's
+/// `checks.wip-on-base`): exit 0 for one commit on the base, exit 1 naming both commits otherwise.
+#[test]
+fn wip_on_base_passes_one_commit_and_refuses_two_naming_both() {
+    let d = repo();
+    let p = d.path();
+    let run = |a: &[&str]| {
+        let o = cake_bin().arg("wip-on-base").arg("--repo").arg(p).args(a).output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    let (ok, out) = run(&["--wip", "wip", "--base", "main", "--exact"]);
+    assert!(ok, "{out}");
+    git(p, &["commit", "-q", "--allow-empty", "-m", "a second wip commit"]);
+    let (ok, out) = run(&["--wip", "wip", "--base", "main"]);
+    assert!(!ok, "{out}");
+    let rev = |r: &str| {
+        let o = Command::new("git").arg("-C").arg(p).args(["rev-parse", r]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    assert!(out.contains(&rev("wip")) && out.contains(&rev("main")), "{out}");
+    assert!(out.contains("cake stand --flatten"), "{out}");
+    let (ok, out) = run(&["--wip", "wip"]);
+    assert!(!ok && out.contains("usage: cake wip-on-base"), "{out}");
+}
+
 /// With no plan file, the plan is derived from the wip's intent records and its names registry:
 /// `cake plan --from-intents` writes one slice per quality, named by the intent's purpose slug with
 /// no number, taking the hunks its names' selectors reach at the wip, with the unreached `.qual`

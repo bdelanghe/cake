@@ -7,7 +7,9 @@
 //!    plan's `[meta] trunk`, else origin's default branch) and origin's wip, whose commit is the
 //!    lease of the push in step 6. A dry run fetches too, so it writes objects and those two
 //!    remote-tracking refs, and the push's dry run reads GitHub;
-//! 2. origin's wip already has the stand: nothing to do, and it says so. A local wip with commits
+//! 2. origin's wip already has the stand and is one commit on it (`cake_core::wip_on_base`):
+//!    nothing to do, and it says so; a wip with the stand but more than one commit is flattened
+//!    as in step 3, so a wip stays one commit on main. A local wip with commits
 //!    origin's wip lacks is never stood here (the flatten would carry them and the push would
 //!    publish them unasked), unless its tip is cake's own recorded flatten of what origin holds
 //!    (`refs/cake/flat/*`, a stand of an earlier run whose push did not happen);
@@ -617,14 +619,26 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
         bail!("origin has no {wip}: the first push of a wip is its owner's own");
     };
     out.from = origin_tip.clone();
-    // 2. origin's wip already has the stand: nothing to do
+    // 2. origin's wip already has the stand and is one commit on it: nothing to do. A wip that has
+    // the stand but carries more than one commit is flattened like a wip that is behind
+    // (bobby, 2026-12-15: "make sure that wip is only one commit")
     out.behind = git(c, &["rev-list", "--count", &format!("{origin_tip}..{stand_tip}")])?
         .parse()
         .unwrap_or(0);
     if out.behind == 0 {
-        out.state = NOT_BEHIND.into();
-        out.to = origin_tip;
-        return Ok(());
+        match cake_core::wip_on_base::check(
+            c,
+            &origin_tip,
+            &stand_tip,
+            cake_core::wip_on_base::Base::OnOrBelow,
+        ) {
+            Ok(_) => {
+                out.state = NOT_BEHIND.into();
+                out.to = origin_tip;
+                return Ok(());
+            }
+            Err(e) => out.reason = format!("{e:#}"),
+        }
     }
     // local commits origin never had are not this verb's to publish
     if let Some(local) = commit_of(c, &format!("refs/heads/{wip}")) {
