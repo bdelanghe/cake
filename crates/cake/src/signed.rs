@@ -71,6 +71,10 @@ pub struct Target {
     pub repo: String,
     /// a clone of it, with the wip commit present
     pub clone: PathBuf,
+    /// quick checks (one shell command each, e.g. `cargo fmt --all --check`) run on every slice's
+    /// tree before its branch is written or pushed; the first to fail stops the slice. Empty: none
+    #[serde(default)]
+    pub checks: Vec<String>,
     /// the plan (a cut file): its path in the wip; `signed_plan::pin` puts its copy of it here
     #[serde(default = "crate::signed_plan::live")]
     pub plan: PathBuf,
@@ -1619,8 +1623,13 @@ fn send_slice(
     let mut serve = t.serve_args(repo);
     serve.extend(["--only", slice, "--json"].map(String::from));
     // 1. the slice's branch, baked from the pinned wip, pushed (pr/*, stack/*, cake/* only)
-    let baked: Value =
-        serde_json::from_str(&run(&t.clone, cake, &args(&common(&["bake", "--apply"])))?)?;
+    // a target's `checks` run on the slice's tree first (bake's gate); a failure bails before
+    // --apply writes the branch, so nothing of the slice is pushed
+    let mut bake = common(&["bake", "--apply"]);
+    if !t.checks.is_empty() {
+        bake.extend(["--gate-cmd".to_string(), t.checks.join("\n")]);
+    }
+    let baked: Value = serde_json::from_str(&run(&t.clone, cake, &args(&bake))?)?;
     let b = baked["branches"]
         .as_array()
         .and_then(|l| l.iter().find(|b| b["slice"] == slice))

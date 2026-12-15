@@ -5,7 +5,7 @@
 //! - `Cargo.lock` is the wip's, pruned by cargo (`cargo metadata --offline`) to what those members
 //!   use, so no version moves and the result is a function of the tree and the wip;
 //! - the workspace must then load (`cargo metadata --offline --locked`), or the slice is refused;
-//! - optionally the plan's gate (`[meta] gate`, a shell command) runs in the slice's tree, with or
+//! - optionally the plan's gate (`[meta] gate`, a shell command per line) runs in the slice's tree, with or
 //!   without a Cargo workspace (a tree with none is only gated).
 
 use std::path::Path;
@@ -64,13 +64,56 @@ fn extract(repo: &Path, tree: &str, d: &Path) -> Result<std::path::PathBuf> {
     Ok(src)
 }
 
+/// How long one gate command may run (seconds) unless `CAKE_GATE_TIMEOUT` says otherwise: a gate is a
+/// quick check (a formatter, a linter), never a build.
+const GATE_TIMEOUT_SECS: u64 = 120;
+
+/// The gate: one command per line, run in order in the slice's tree. The first to fail stops the
+/// rest and is the one named, with its last stderr lines; one past its timeout is killed and named.
 fn run_gate(src: &Path, g: &str) -> Result<()> {
-    run(
-        src,
-        Command::new("sh").args(["-c", g]),
-        &format!("gate `{g}`"),
-    )
-    .map(|_| ())
+    let secs = std::env::var("CAKE_GATE_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(GATE_TIMEOUT_SECS);
+    for cmd in g.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let what = format!("gate `{cmd}`");
+        let child = Command::new("sh")
+            .args(["-c", cmd])
+            .current_dir(src)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .with_context(|| format!("run {what}"))?;
+        let pid = child.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        let o = match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Ok(o) => o.with_context(|| format!("run {what}"))?,
+            Err(_) => {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                bail!("{what}: timed out after {secs}s (killed)");
+            }
+        };
+        if !o.status.success() {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let out = String::from_utf8_lossy(&o.stdout);
+            // a formatter's diff goes to stdout, so it counts when stderr is empty
+            let text = if err.trim().is_empty() { out } else { err };
+            let lines: Vec<&str> = text.trim().lines().collect();
+            let n = lines.len();
+            let shown = &lines[n.saturating_sub(GATE_STDERR_LINES)..];
+            let cut = if n > shown.len() {
+                format!("… ({} earlier lines not shown)\n", n - shown.len())
+            } else {
+                String::new()
+            };
+            bail!("{what}: {cut}{}", shown.join("\n"));
+        }
+    }
+    Ok(())
 }
 
 /// `toml` with the `members = [ ... ]` entries whose `<dir>/Cargo.toml` is missing under `root`

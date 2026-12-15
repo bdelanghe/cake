@@ -80,7 +80,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   signed-orders --targets T [--repo o/r] --plan-order --out DIR   write each target's plan order, its `#` lines and the time to DIR/<owner>-<name>.json, for readers that make no network read; queues nothing
   signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: the wip, when the target names its branch, and whether it is pushed; each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; mark ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
   signed-orders --targets T [--repo o/r] [--slice ID] [--queue [--as cake-serve]]   with --queue (either form), also queue each order for Bobby's signature with the `#` lines above it as chitin's effect; none is queued if one cannot be served or its effect does not fit; print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero. A target whose `wip` is a branch (wip/*) is read at origin's head now, and its orders, either form, name that commit before `plan` (`... wip <commit> plan <sha256>`): signed-serve bakes from the commit the signed order names, and refuses an order for that target that names none
-  watch --targets T --state D [--land]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated), push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*; each cake it starts gets T as $CAKE_TARGETS
+  watch --targets T --state D [--land] [--no-gate]   serve every wip that moved: sync what landed, ice, unpin slices whose content moved, bake (gated by the plan's [meta] gate and the target's `checks`, one command per line; a failing slice names the command and nothing is pushed; --no-gate skips them and says so),push the slice branches with a lease, serve --update; --land then lands the ready run. One pass; never empathic/*; each cake it starts gets T as $CAKE_TARGETS
   fetch --github-repo o/r [--out pulls.json] [--stacks stacks.json]   the one GitHub reader: the plan's slices' open PRs (and their stacks) as exactly what ice --check --open and serve pr --update --open read; stdout without --out
   status --github-repo o/r   per slice: PR, state, draft, mergeable and merge state, every check (required or not) with its conclusion, review decision
   shop [--owner empathic] [--branch wip/<gh user>] [--html FILE] [--out FILE] [--repo o/r [--as USER]]   (--repo: that one repo only, no listing of the owner, no /user call and none of the owner-wide reads, for a token that sees only it) every non-archived repo of the owner that has the branch: visibility, description, language, last pushed, ahead/behind and status against its default branch, the branch's last commit date, your open PRs there (ready, draft), how many slices the plan committed on the branch holds (cake/live/pr.toml; none when it has no such file) and the repo's other wip/ branches; --html writes one self-contained page (a table with a caption; no script, no external asset); --out writes the same data as JSON, the snapshot `cake serve ui`'s shop window reads (as `<targets dir>/shop-<owner>.json`); read-only. The snapshot also holds the owner's bakehouse (one GraphQL read): every non-archived repo the token sees, ranked by its default branch's last commit, with fork, mirror, push rights (whether cake can serve there), GitHub's language colours and topics, its workspace packages (crates/*, packages/*), its description as GitHub renders it, the take-aways other repos' plans label for it (`take-away:<repo>`), and storefront art seeded from the owner; --no-forks, --no-mirrors and --recent-days N leave repos out of the window and count them; --as LOGIN is whose wip and PRs (default: the token's login)
@@ -102,8 +102,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   stand --all --targets T [--github gh] [--apply] [--json]   stand every wip of the targets file, each on its own: fetch origin in its clone; skip it, saying so, when origin's wip already has its stand (origin/<the plan's trunk>, else origin's default branch); else stand --flatten onto it (same proof, tree check and backups); a refusal, predicted conflict (no side ref written), failed tree check or uncommitted change leaves that wip exactly as it was; after a stand, cake sync --apply (with a cake.lock) and cake ice on its plan files, and a failed re-ice puts the plan files and the wip back; then stand --push's steps, leased on the commit just fetched; an Empathic repository is stood and re-iced in the clone and never pushed (the push waits for the owner's signed order). One line per wip; exit 1 when any wip was left untouched, its re-ice failed or its push was refused. A dry run unless --apply
   pr-slice --wip COMMIT --pr-base REF --head REF [--plan PATH] [--base REF]   is a pull request exactly one planned slice, with its intent recorded? the plan (PATH, default cake/live/pr.toml) and the records are read from the pinned wip commit, never from the pull request: an extra or missing hunk, a need of a later slice, no intent record or a wrong one fails; reads only
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
-  bake [--apply] [--only SLICE]   the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author at the base's date (same wip + plan = same commits, and a slice the wip leaves alone keeps its commit); --apply points the local branches, nothing is pushed
-  fix [--apply] [--cache-dir D] [--no-cache] [--max-rounds N] [--only SLICE]... [--check-timeout SECS] [--gate | --gate-cmd CMD]   each slice's own check ([meta] check / a slice's own), in plan order, cached (PASS only) by its tree in D (default <git-common-dir>/cake/checks): the first failure gets a verified `cake move`, repeated up to N times; prints the move(s) a dry run, or applies them and re-ices with --apply (only when fixed: a stuck or partial run writes nothing). --only (repeatable) narrows which slice fix searches a fix for; a move's destination always gets its own check regardless. --check-timeout (default 600s) kills a check's whole process group past the deadline. Exits non-zero unless fixed. Never moves a hunk into or out of the fridge.
+  bake [--apply] [--only SLICE] [--gate | --gate-cmd CMD] [--no-gate]   (a gate is one command per line, each run in the slice's tree with a 120s timeout, CAKE_GATE_TIMEOUT overrides; the first failure names the slice and the command and bake writes nothing) the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author at the base's date (same wip + plan = same commits, and a slice the wip leaves alone keeps its commit); --apply points the local branches, nothing is pushed
+  fix [--apply] [--cache-dir D] [--no-cache] [--max-rounds N] [--only SLICE]... [--check-timeout SECS] [--gate | --gate-cmd CMD] [--no-gate]   each slice's own check ([meta] check / a slice's own), in plan order, cached (PASS only) by its tree in D (default <git-common-dir>/cake/checks): the first failure gets a verified `cake move`, repeated up to N times; prints the move(s) a dry run, or applies them and re-ices with --apply (only when fixed: a stuck or partial run writes nothing). --only (repeatable) narrows which slice fix searches a fix for; a move's destination always gets its own check regardless. --check-timeout (default 600s) kills a check's whole process group past the deadline. Exits non-zero unless fixed. Never moves a hunk into or out of the fridge.
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   crumbs --propose   the draft slices those hunks would be, one per intent record (its slice:<id> tag), as text to add to the plan's end; writes and sends nothing
@@ -1896,7 +1896,10 @@ fn main() -> Result<()> {
         Some("watch") => {
             // serve every wip that moved (watch.rs): --targets <toml> --state <dir> [--land]
             let file = arg(&args, "--targets", "");
-            let targets: watch::Targets = toml::from_str(&std::fs::read_to_string(&file)?)?;
+            let mut targets: watch::Targets = toml::from_str(&std::fs::read_to_string(&file)?)?;
+            for w in &mut targets.wips {
+                w.no_gate = args.iter().any(|a| a == "--no-gate");
+            }
             let state = PathBuf::from(arg(&args, "--state", ""));
             if state.as_os_str().is_empty() {
                 bail!("usage: cake watch --targets <toml> --state <dir> [--land]");
@@ -3423,7 +3426,13 @@ fn main() -> Result<()> {
             // --gate: run the plan's gate ([meta] gate) in every slice; --gate-cmd CMD: this one
             valued(&args, "--gate-cmd")?;
             let gate_cmd = arg(&args, "--gate-cmd", "");
-            let gate: Option<String> = if !gate_cmd.is_empty() {
+            let no_gate = args.iter().any(|a| a == "--no-gate");
+            if no_gate && (!gate_cmd.is_empty() || args.iter().any(|a| a == "--gate")) {
+                eprintln!("--no-gate: the gate is skipped; no slice's tree is checked");
+            }
+            let gate: Option<String> = if no_gate {
+                None
+            } else if !gate_cmd.is_empty() {
                 Some(gate_cmd)
             } else if args.iter().any(|a| a == "--gate") {
                 Some(
@@ -3493,7 +3502,13 @@ fn main() -> Result<()> {
             valued(&args, "--gate-cmd")?;
             valued(&args, "--only")?;
             let gate_cmd = arg(&args, "--gate-cmd", "");
-            let gate: Option<String> = if !gate_cmd.is_empty() {
+            let no_gate = args.iter().any(|a| a == "--no-gate");
+            if no_gate && (!gate_cmd.is_empty() || args.iter().any(|a| a == "--gate")) {
+                eprintln!("--no-gate: the gate is skipped; no slice's tree is checked");
+            }
+            let gate: Option<String> = if no_gate {
+                None
+            } else if !gate_cmd.is_empty() {
                 Some(gate_cmd)
             } else if args.iter().any(|a| a == "--gate") {
                 Some(

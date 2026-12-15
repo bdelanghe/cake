@@ -485,6 +485,59 @@ fn the_gate_runs_in_a_tree_with_no_cargo_workspace() {
     assert!(gated("test -f a.rs").is_ok());
 }
 
+/// The quick-check gate: one command per line, run in order in each slice's tree. A slice whose
+/// tree fails a check (a format diff, here a command that exits non-zero) is refused, the message
+/// names the slice and the exact command, and the slice after it is not reached.
+#[test]
+fn a_multi_command_gate_names_the_failing_slice_and_command() {
+    let d = repo();
+    let p = d.path();
+    let cut = Cut::parse(PLAN).unwrap();
+    let lock = ice(p, "main", "wip", PLAN, &cut).unwrap();
+    let gated = |g: &str| {
+        bake(p, "main", "wip", &cut, &lock, |id| id.to_string(), Some(g), None)
+    };
+    // clean: every command passes in every slice
+    assert!(gated("test -f a.rs\ntrue\n").is_ok());
+    // a "fmt diff" only slice 02-b carries: the check is the second command, and it is the one named
+    let e = gated("test -f a.rs\n\ntest ! -f b.rs\n").unwrap_err();
+    let m = format!("{e:#}");
+    assert!(m.contains("1 of 2") || m.contains("02-b"), "{m}");
+    assert!(m.contains("02-b"), "{m}");
+    assert!(m.contains("gate `test ! -f b.rs`"), "{m}");
+    assert!(!m.contains("01-a"), "{m}");
+}
+
+/// A check that hangs is killed at the deadline and named, not waited on.
+#[test]
+fn a_gate_command_that_hangs_is_killed_and_named() {
+    let d = repo();
+    let p = d.path();
+    let cut = Cut::parse(PLAN).unwrap();
+    let lock = ice(p, "main", "wip", PLAN, &cut).unwrap();
+    // SAFETY: only this test touches the variable, and the other gate tests finish in milliseconds
+    unsafe { std::env::set_var("CAKE_GATE_TIMEOUT", "2") };
+    let t = std::time::Instant::now();
+    let e = bake(
+        p,
+        "main",
+        "wip",
+        &cut,
+        &lock,
+        |id| id.to_string(),
+        Some("sleep 60"),
+        None,
+    )
+    .unwrap_err();
+    unsafe { std::env::remove_var("CAKE_GATE_TIMEOUT") };
+    let m = format!("{e:#}");
+    assert!(
+        m.contains("gate `sleep 60`") && m.contains("timed out after 2s"),
+        "{m}"
+    );
+    assert!(t.elapsed().as_secs() < 30);
+}
+
 /// A slice can be a whole commit: ordered commits that edit the same lines again cannot be cut
 /// from the final diff by hunk, but each commit's tree is already its slice.
 #[test]

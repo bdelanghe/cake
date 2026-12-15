@@ -5,7 +5,7 @@
 //! 2. `cake ice` on the new head: a plan that no longer cuts the wip is reported, nothing is sent;
 //! 3. a pinned slice whose tree moved is unpinned: changed content goes back to planning (on
 //!    Empathic its people are unrequested; the PR stays ready) until it is pinned again;
-//! 4. `cake bake --apply`, gated by the plan's `[meta] gate` when it has one: a slice that does
+//! 4. `cake bake --apply`, gated by the plan's `[meta] gate` and the wip's `checks` when it has one: a slice that does
 //!    not build is reported, nothing is sent;
 //! 5. each slice branch (stack/*, pr/*, cake/* only) is pushed with a lease on what was there
 //!    when the pass began (read before the bake, so a push made while it builds is not overwritten);
@@ -75,6 +75,14 @@ pub struct Wip {
     /// default: watch serves what origin holds and pushes no wip.
     #[serde(default)]
     pub push_wip: bool,
+    /// quick checks (formatters, linters; never a build), one shell command each, run in every
+    /// slice's own tree before anything is pushed, after the plan's `[meta] gate`. The first to
+    /// fail stops the cut, names the slice and the command, and pushes nothing. None when absent.
+    #[serde(default)]
+    pub checks: Vec<String>,
+    /// `cake watch --no-gate`: this pass runs no gate and no checks (it says so in each outcome)
+    #[serde(skip)]
+    pub no_gate: bool,
 }
 
 fn on() -> bool {
@@ -519,10 +527,21 @@ fn serve_pass(
         p.unpin(m);
     }
     p.save(&pins)?;
-    // 4. bake, gated by the plan's gate
+    // 4. bake, gated by the plan's gate and this wip's checks (one command per line), each run in
+    // the slice's own tree; one that fails stops the bake before anything is written or pushed
+    let mut gate_cmds: Vec<String> = vec![];
+    if let Some(g) = &cut.meta.gate {
+        gate_cmds.push(g.clone());
+    }
+    gate_cmds.extend(w.checks.iter().cloned());
+    let gate_cmds = gate_cmds.join("\n");
     let mut bake = vec!["bake", "--apply", "--json"];
-    if cut.meta.gate.is_some() {
-        bake.push("--gate");
+    if w.no_gate {
+        if !gate_cmds.is_empty() {
+            eprintln!("{}: --no-gate: the gate and checks are skipped", w.branch);
+        }
+    } else if !gate_cmds.is_empty() {
+        bake.extend(["--gate-cmd", &gate_cmds]);
     }
     let baked: Value = match call(with(&bake)) {
         Ok(j) => serde_json::from_str(&j)?,
