@@ -3027,8 +3027,7 @@ fn wip_on_base_passes_one_commit_and_refuses_two_naming_both() {
 }
 
 /// With no plan file, the plan is derived from the wip's intent records and its names registry:
-/// `cake plan --from-intents` writes one slice per quality, named by the intent's purpose slug with
-/// no number, taking the hunks its names' selectors reach at the wip, with the unreached `.qual`
+/// `cake plan --from-intents` writes one slice per quality, named by the intent's `quality:` tag, taking the hunks its names' selectors reach at the wip, with the unreached `.qual`
 /// and registry in the fridge; and a verb that reads the plan (`show`, `ice`) runs on that derived
 /// plan when no `--plan` is given and no plan file is there.
 #[test]
@@ -3043,10 +3042,13 @@ fn with_no_plan_file_the_plan_is_derived_from_the_intent_records() {
         "new": {"$description": "the new file", "$value": [quote("new.txt", "n")]}
     }});
     std::fs::write(p.join(".qualifier-names.json"), reg.to_string()).unwrap();
+    let tag = |rec: String, slug: &str| {
+        rec.replace(r#""kind":"intent""#, &format!(r#""kind":"intent","tags":["quality:{slug}"]"#))
+    };
     let q = [
-        intent("i1", "q.a", "A changes"),
-        intent("i2", "q.shared", "Shared changes"),
-        intent("i3", "q.new", "New file"),
+        tag(intent("i1", "q.a", "A changes"), "changes"),
+        tag(intent("i2", "q.shared", "Shared changes"), "shared-changes"),
+        tag(intent("i3", "q.new", "New file"), "new-file"),
     ]
     .join("\n");
     std::fs::write(p.join(".qual"), q + "\n").unwrap();
