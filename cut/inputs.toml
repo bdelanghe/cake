@@ -1,0 +1,38 @@
+# The cut's inputs, unpinned (docs/flake-cut.md).
+#
+# Each input names a repository and a ref, never a commit. Cake locks them: it
+# resolves each ref to a commit, pins that commit with refs/cake/pins/<sha>, and
+# writes the generated flake's inputs with ref plus rev, so flake.lock holds the
+# rev and narHash. Nothing here is ever a pinned input itself. Re-cutting means
+# relocking, which picks up wherever the refs point now.
+#
+# Shape follows flake inputs: `url` is a flake URL, and `flake = false` because
+# the cut reads these as plain source trees.
+
+[target.empathic-clax]
+repo = "empathic/clax"
+
+[target.empathic-clax.inputs.base]
+url = "git+https://github.com/empathic/clax?ref=refs/heads/main"
+flake = false
+
+[target.empathic-clax.inputs.wip]
+url = "git+https://github.com/empathic/clax?ref=refs/heads/wip/bdelanghe"
+flake = false
+
+# The CI that judges the base: the workflow file and its runs, named by branch,
+# never by commit. When cake locks, it is to resolve the branch, record the run
+# that judged the pinned base commit, and refuse a base whose run did not pass.
+[target.empathic-clax.ci]
+workflow = ".github/workflows/ci.yml"
+branch = "main"
+workflow_url = "https://github.com/empathic/clax/blob/main/.github/workflows/ci.yml"
+runs_url = "https://github.com/empathic/clax/actions/workflows/ci.yml?query=branch%3Amain"
+runs_api = "https://api.github.com/repos/empathic/clax/actions/workflows/ci.yml/runs?branch=main&event=push"
+
+# Who the wip belongs to: the GitHub account cake pushes the wip and pins as.
+# GitHub's numeric id is the stable key; the login can be renamed.
+[target.empathic-clax.owner]
+login = "bdelanghe"
+github_id = 1240090
+url = "https://github.com/bdelanghe"
