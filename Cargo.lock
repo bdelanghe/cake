@@ -273,11 +273,13 @@ dependencies = [
  "cake-core",
  "cake-gh",
  "cake-sign",
+ "gix",
  "jj-verbs",
  "libc",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "toml",
 ]
 

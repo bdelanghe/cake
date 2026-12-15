@@ -159,6 +159,12 @@ pub struct Targets {
     /// the targets file. `None`: a sender `senders` does not list is acked unread, as before.
     #[serde(skip)]
     pub delegation: Option<Delegated>,
+    /// the cake hub a stand-push goes through: its loopback address (`--hub
+    /// http://127.0.0.1:PORT`, with `CAKE_HUB_KEY_FILE` naming its key), set by `cake
+    /// signed-serve`, never read from the targets file. `None`: a stand-push is refused, since it
+    /// is made over GitHub's API in this process (`cake_gh::git_data`), never by git or gh.
+    #[serde(skip)]
+    pub hub: Option<String>,
     /// where `up-to-main <name>...` starts and reads the deploy pipeline (`signed_up_to_main.rs`);
     /// with no `[up_to_main]` table the order is answered "not configured"
     #[serde(default)]
@@ -204,6 +210,16 @@ pub enum Order {
         old: String,
         new: String,
     },
+    /// `cake stand-push <repo> <wip branch> <lease> <tip>`: one leased move, over GitHub's API, of a
+    /// wip that was flattened, from `lease` (what origin holds) to `tip`: one unsigned commit whose parent is
+    /// origin's default branch and whose tree is `lease`'s, so the push changes no content. Bobby's
+    /// own signature only (`STAND_SIGNER`), like a stand order.
+    StandPush {
+        repo: String,
+        branch: String,
+        lease: String,
+        tip: String,
+    },
     /// `up-to-main <name>...`: start the deploy pipeline for these cakes and follow them on the
     /// conversation (`up_to_main`). Not a repository's order: no target is looked up, and the
     /// `senders` list gates it like a serve.
@@ -213,9 +229,10 @@ pub enum Order {
 impl Order {
     pub fn repo(&self) -> &str {
         match self {
-            Order::Slice { repo, .. } | Order::Plan { repo, .. } | Order::Stand { repo, .. } => {
-                repo
-            }
+            Order::Slice { repo, .. }
+            | Order::Plan { repo, .. }
+            | Order::Stand { repo, .. }
+            | Order::StandPush { repo, .. } => repo,
             Order::UpToMain { .. } => "",
         }
     }
@@ -224,7 +241,16 @@ impl Order {
     pub fn wip(&self) -> Option<&str> {
         match self {
             Order::Slice { wip, .. } | Order::Plan { wip, .. } => wip.as_deref(),
-            Order::Stand { .. } | Order::UpToMain { .. } => None,
+            Order::Stand { .. } | Order::StandPush { .. } | Order::UpToMain { .. } => None,
+        }
+    }
+
+    /// An order that moves a branch by Bobby's own signature alone (`STAND_SIGNER`), and the
+    /// branch it moves: a stand or a stand-push.
+    pub fn bobbys_own(&self) -> Option<&str> {
+        match self {
+            Order::Stand { branch, .. } | Order::StandPush { branch, .. } => Some(branch),
+            _ => None,
         }
     }
 }
@@ -236,7 +262,7 @@ impl Order {
 pub const STAND_SIGNER: &str = "bobby";
 
 /// What to send back for a text that is not an order.
-const NOT_AN_ORDER: &str = "not an order: send exactly `cake serve <owner/repo> <slice> [wip <commit>] plan <sha256>`, `cake serve <owner/repo> all <N> slices [wip <commit>] plan <sha256>`, `cake stand <owner/repo> <branch> <old commit> <new commit>` or `up-to-main <name>...`; nothing was sent";
+const NOT_AN_ORDER: &str = "not an order: send exactly `cake serve <owner/repo> <slice> [wip <commit>] plan <sha256>`, `cake serve <owner/repo> all <N> slices [wip <commit>] plan <sha256>`, `cake stand <owner/repo> <branch> <old commit> <new commit>`, `cake stand-push <owner/repo> <wip branch> <lease commit> <tip commit>` or `up-to-main <name>...`; nothing was sent";
 
 /// 40 lowercase hex digits: a full sha1 commit id, as a stand order names it.
 fn is_commit40(s: &str) -> bool {
@@ -311,6 +337,21 @@ pub fn parse(text: &str) -> Option<Order> {
                 branch: branch.to_string(),
                 old: old.to_string(),
                 new: new.to_string(),
+            });
+    }
+    if let ["cake", "stand-push", repo, branch, lease, tip] = w.as_slice() {
+        return (is_repo(repo)
+            && branch
+                .strip_prefix("wip/")
+                .is_some_and(|b| is_stand_branch(b) && !b.starts_with("wip/"))
+            && is_commit40(lease)
+            && is_commit40(tip)
+            && lease != tip)
+            .then(|| Order::StandPush {
+                repo: repo.to_string(),
+                branch: branch.to_string(),
+                lease: lease.to_string(),
+                tip: tip.to_string(),
             });
     }
     let (head, wip) = match w.as_slice() {
@@ -809,22 +850,7 @@ fn push_wip(t: &Target, w: &WipPush, default: &str, from: &str) -> Result<String
         },
         &trunks,
     )?;
-    let backup = wip_backup(was);
-    let kept = format!("refs/heads/{backup}");
-    match run(&t.clone, "git", &["rev-parse", "-q", "--verify", &kept]) {
-        Ok(c) if c.trim() == was => {}
-        Ok(c) => bail!(
-            "{backup} already holds {}, not {was}; nothing was sent",
-            c.trim()
-        ),
-        Err(_) => {
-            run(
-                &t.clone,
-                "git",
-                &["update-ref", "-m", "cake signed-serve", &kept, was, &"0".repeat(was.len())],
-            )?;
-        }
-    }
+    let backup = keep_backup(&t.clone, was)?;
     run(
         &t.clone,
         "git",
@@ -1495,32 +1521,7 @@ fn carry_out_stand(t: &Target, repo: &str, branch: &str, old: &str, new: &str) -
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     let plan_trunk = cut.trunk().to_string();
     cake_core::trunk::refuse("signed-serve stand", branch, &[plan_trunk.as_str()])?;
-    let url = crate::wip_push::one_url(clone, "origin")?;
-    match crate::wip_push::github_name(&url) {
-        Some(n) if !n.eq_ignore_ascii_case(repo) => bail!(
-            "origin of {} pushes to {n} on GitHub, not to {repo}; nothing was sent",
-            clone.display()
-        ),
-        None if url.to_ascii_lowercase().contains("github") => bail!(
-            "origin of {} is {url:?}, which mentions GitHub but names no repository cake can read, so it cannot be checked against {repo}; nothing was sent",
-            clone.display()
-        ),
-        _ => {}
-    }
-    // the repository as GitHub names it now (through gh, as every order), and its trunk: unread,
-    // or another repository, and nothing is sent (asked by the target's own spelling of the name,
-    // which the order's matched case aside)
-    let github = cake_gh::client::repository("gh", &t.repo)?;
-    match github.full_name.as_deref() {
-        Some(full) if full.eq_ignore_ascii_case(repo) => {}
-        Some(full) => bail!(
-            "GitHub answers {repo} with {full}: the repository was renamed or transferred, and the order names {repo}; nothing was sent"
-        ),
-        None => bail!(
-            "GitHub did not say which repository {repo} is (no full_name), so a rename or transfer cannot be ruled out; nothing was sent"
-        ),
-    }
-    let default = github.default_branch;
+    let default = origin_is(t, repo)?;
     // every trunk (main, master, trunk, GitHub's default, the plan's, the clone's record of
     // origin's), refused here, before origin is read, and held again by the push's arguments
     let trunks = cake_core::trunk::trunks(clone, "origin", &plan_trunk, &default)?;
@@ -1535,27 +1536,8 @@ fn carry_out_stand(t: &Target, repo: &str, branch: &str, old: &str, new: &str) -
     }
     // 3. both commits here (fetched from origin by the signed id when they are not, and held to
     // exactly it), and new descends from old
-    let commit = |c: &str| {
-        run(clone, "git", &["rev-parse", "-q", "--verify", &format!("{c}^{{commit}}")])
-            .map(|s| s.trim().to_string())
-            .ok()
-            .filter(|s| s == c)
-    };
     for c in [new, old] {
-        if commit(c).is_none() {
-            // a fetch only reads; whatever it brings, the commit is then held to exactly `c`
-            let _ = run(
-                clone,
-                "git",
-                &["fetch", "-q", "--no-tags", "--no-recurse-submodules", "origin", c],
-            );
-            if commit(c).is_none() {
-                bail!(
-                    "{c} is not a commit in {}, and origin did not give it by that id: make the stand in this clone (or fetch it here) first; nothing was sent",
-                    clone.display()
-                );
-            }
-        }
+        have_commit(clone, c)?;
     }
     if !cake_core::tree::is_ancestor(clone, old, new) {
         bail!("{old} is not an ancestor of {new}: the push would not be a fast-forward; nothing was sent");
@@ -1585,6 +1567,161 @@ fn carry_out_stand(t: &Target, repo: &str, branch: &str, old: &str, new: &str) -
             reason_first(&e).chars().take(200).collect::<String>()
         ),
     })
+}
+
+/// That the target's clone pushes to `repo` and GitHub still calls it `repo`; its default branch.
+/// Refused, nothing sent, when origin's URL names another repository (or one cake cannot read),
+/// or GitHub answers with another name (renamed or transferred) or none.
+fn origin_is(t: &Target, repo: &str) -> Result<String> {
+    let clone = &t.clone;
+    let url = crate::wip_push::one_url(clone, "origin")?;
+    match crate::wip_push::github_name(&url) {
+        Some(n) if !n.eq_ignore_ascii_case(repo) => bail!(
+            "origin of {} pushes to {n} on GitHub, not to {repo}; nothing was sent",
+            clone.display()
+        ),
+        None if url.to_ascii_lowercase().contains("github") => bail!(
+            "origin of {} is {url:?}, which mentions GitHub but names no repository cake can read, so it cannot be checked against {repo}; nothing was sent",
+            clone.display()
+        ),
+        _ => {}
+    }
+    // the repository as GitHub names it now (through gh, as every order), and its trunk: unread,
+    // or another repository, and nothing is sent (asked by the target's own spelling of the name,
+    // which the order's matched case aside)
+    let github = cake_gh::client::repository("gh", &t.repo)?;
+    match github.full_name.as_deref() {
+        Some(full) if full.eq_ignore_ascii_case(repo) => {}
+        Some(full) => bail!(
+            "GitHub answers {repo} with {full}: the repository was renamed or transferred, and the order names {repo}; nothing was sent"
+        ),
+        None => bail!(
+            "GitHub did not say which repository {repo} is (no full_name), so a rename or transfer cannot be ruled out; nothing was sent"
+        ),
+    }
+    Ok(github.default_branch)
+}
+
+/// That `c` is a commit in `clone`, fetched from origin by that id when it is not, and held to
+/// exactly it.
+fn have_commit(clone: &Path, c: &str) -> Result<()> {
+    let commit = |c: &str| {
+        run(clone, "git", &["rev-parse", "-q", "--verify", &format!("{c}^{{commit}}")])
+            .map(|s| s.trim().to_string())
+            .ok()
+            .filter(|s| s == c)
+    };
+    if commit(c).is_none() {
+        // a fetch only reads; whatever it brings, the commit is then held to exactly `c`
+        let _ = run(
+            clone,
+            "git",
+            &["fetch", "-q", "--no-tags", "--no-recurse-submodules", "origin", c],
+        );
+        if commit(c).is_none() {
+            bail!(
+                "{c} is not a commit in {}, and origin did not give it by that id: make the stand in this clone (or fetch it here) first; nothing was sent",
+                clone.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Keeps `was` on its backup branch ([`wip_backup`]) in `clone` before a push replaces it on
+/// origin; the branch's name. Refused when that branch already holds another commit.
+fn keep_backup(clone: &Path, was: &str) -> Result<String> {
+    let backup = wip_backup(was);
+    let kept = format!("refs/heads/{backup}");
+    match run(clone, "git", &["rev-parse", "-q", "--verify", &kept]) {
+        Ok(c) if c.trim() == was => {}
+        Ok(c) => bail!(
+            "{backup} already holds {}, not {was}; nothing was sent",
+            c.trim()
+        ),
+        Err(_) => {
+            run(
+                clone,
+                "git",
+                &["update-ref", "-m", "cake signed-serve", &kept, was, &"0".repeat(was.len())],
+            )?;
+        }
+    }
+    Ok(backup)
+}
+
+/// Carry out bobby's `cake stand-push <repo> <wip branch> <lease> <tip>` (Bobby's one-commit
+/// wip) over GitHub's API, in this process: no git and no gh runs (Bobby, 2026-12-15: "cake sure
+/// should push the branch, not with git or gh"). The tip's commit object is read from the serving
+/// clone in-process (gix), and [`cake_gh::git_data::push_commit`] checks, before it sends
+/// anything, that
+/// 1. the branch is a wip and not the default branch, and GitHub still calls the repository `repo`;
+/// 2. origin holds exactly `lease` for it;
+/// 3. `tip` is one commit whose only parent is the default branch's head, read now;
+/// 4. `tip`'s tree is `lease`'s: the flatten changed no content;
+/// 5. `tip` carries no signature (no `gpgsig` header): the one wip commit is unsigned.
+///
+/// Then `lease` is kept on `refs/cake/pins/<lease>` on GitHub, the commit is made there (its id
+/// must come back as `tip`, unsigned), the branch is moved by `updateRefs` leased on `lease`, and
+/// read back. Every request goes through the cake hub (`hub`), which counts it.
+fn carry_out_stand_push(
+    t: &Target,
+    hub: Option<&str>,
+    repo: &str,
+    branch: &str,
+    lease: &str,
+    tip: &str,
+) -> Result<String> {
+    if !branch.starts_with("wip/") {
+        bail!("{branch} is not a wip: a stand-push order pushes only a wip/* branch; nothing was sent");
+    }
+    cake_core::trunk::refuse("signed-serve stand-push", branch, &[] as &[&str])?;
+    let hub = match hub {
+        Some(h) if h.starts_with("http://127.0.0.1:") || h.starts_with("http://localhost:") => h,
+        Some(h) => bail!(
+            "the hub {h} is not a loopback address: a stand-push is made through the cake hub (http://127.0.0.1:PORT), never through gh; nothing was sent"
+        ),
+        None => bail!(
+            "cake signed-serve was started without --hub: a stand-push is made over GitHub's API through the cake hub, never by git or gh; nothing was sent"
+        ),
+    };
+    let raw = commit_object(&t.clone, tip)?;
+    let parts = cake_gh::git_data::parse_commit(&raw)
+        .with_context(|| format!("{tip} in {} could not be read as a commit; nothing was sent", t.clone.display()))?;
+    let client = cake_gh::client::Client::ambient(hub);
+    let pushed = cake_gh::git_data::push_commit(&client, repo, branch, lease, tip, &parts)?;
+    Ok(format!(
+        "{repo} {branch}: pushed {lease} -> {tip} over GitHub's API, one commit on the default branch with the same tree ({lease} is kept on {})",
+        pushed.kept
+    ))
+}
+
+/// The raw commit object `c` (a full SHA-1) in `clone`, read in this process (gix): no git runs.
+/// Refused when `clone` holds no such commit: the stand is made in the serving clone.
+fn commit_object(clone: &Path, c: &str) -> Result<String> {
+    let bytes = (c.len() == 40)
+        .then(|| {
+            (0..20)
+                .map(|i| u8::from_str_radix(&c[2 * i..2 * i + 2], 16).ok())
+                .collect::<Option<Vec<u8>>>()
+        })
+        .flatten()
+        .filter(|_| c.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .ok_or_else(|| anyhow::anyhow!("{c} is not a full commit id (40 lowercase hex); nothing was sent"))?;
+    let repo = gix::open(clone)
+        .map_err(|e| anyhow::anyhow!("{} could not be opened as a git repository: {e}; nothing was sent", clone.display()))?;
+    let id = gix::ObjectId::from_bytes_or_panic(&bytes);
+    let obj = repo.find_object(id).map_err(|e| {
+        anyhow::anyhow!(
+            "{c} is not an object in {} ({e}): make the stand in this clone first; nothing was sent",
+            clone.display()
+        )
+    })?;
+    if obj.kind != gix::object::Kind::Commit {
+        bail!("{c} in {} is a {}, not a commit; nothing was sent", clone.display(), obj.kind);
+    }
+    String::from_utf8(obj.data.clone())
+        .map_err(|_| anyhow::anyhow!("{c} in {} is not UTF-8; nothing was sent", clone.display()))
 }
 
 /// The one-slice steps: bake the slice's branch from the pinned wip, push it (slice branches
@@ -1748,7 +1885,7 @@ fn serve_order(
                     ..
                 } => carry_out_plan(cake, t, repo, *slices, plan_sha256, from)
                     .unwrap_or_else(|e| vec![format!("{repo}: nothing was sent: {e:#}")]),
-                Order::Stand { repo, branch, .. } => vec![format!(
+                Order::Stand { repo, branch, .. } | Order::StandPush { repo, branch, .. } => vec![format!(
                     "{repo} {branch}: nothing was sent: a stand order is carried out only on {STAND_SIGNER}'s own signature"
                 )],
                 Order::UpToMain { .. } => unreachable!("answered above"),
@@ -1799,13 +1936,13 @@ pub fn serve_once(
         // "nothing was sent" for anyone else, listed or not, before the senders gate, and
         // carried out for him past it, whether or not the list names him
         let order = parse(text);
-        let not_bobbys_stand = match &order {
-            Some(Order::Stand { repo, branch, .. }) if from != STAND_SIGNER => Some(format!(
+        let not_bobbys_stand = match order.as_ref().and_then(|o| o.bobbys_own().map(|b| (o.repo(), b))) {
+            Some((repo, branch)) if from != STAND_SIGNER => Some(format!(
                 "{repo} {branch}: nothing was sent: a stand order pushes a branch, and only {STAND_SIGNER}'s own signature orders that; {from} is not {STAND_SIGNER}"
             )),
             _ => None,
         };
-        let bobbys_stand = matches!(order, Some(Order::Stand { .. })) && from == STAND_SIGNER;
+        let bobbys_stand = order.as_ref().is_some_and(|o| o.bobbys_own().is_some()) && from == STAND_SIGNER;
         // revoking a delegation narrows, so any verified sender's word does it
         let revoked = targets.delegation.as_ref().and_then(|g| g.revoke_reply(text));
         let replies: Vec<String> = if let Some(r) = revoked {
@@ -1836,6 +1973,22 @@ pub fn serve_once(
                     )],
                     Some(t) => vec![
                         carry_out_stand(t, &repo, &branch, &old, &new).unwrap_or_else(|e| {
+                            format!("{repo} {branch}: nothing was sent: {e:#}")
+                        }),
+                    ],
+                },
+                Some(Order::StandPush {
+                    repo,
+                    branch,
+                    lease,
+                    tip,
+                }) => match targets.targets.iter().find(|t| t.repo.eq_ignore_ascii_case(&repo)) {
+                    None => vec![format!("{repo}: not a cake-serve target; nothing was sent")],
+                    Some(_) if from != STAND_SIGNER => vec![format!(
+                        "{repo} {branch}: nothing was sent: only {STAND_SIGNER}'s own signature orders a stand"
+                    )],
+                    Some(t) => vec![
+                        carry_out_stand_push(t, targets.hub.as_deref(), &repo, &branch, &lease, &tip).unwrap_or_else(|e| {
                             format!("{repo} {branch}: nothing was sent: {e:#}")
                         }),
                     ],

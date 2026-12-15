@@ -77,6 +77,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   claims [list] --state D [--json]   the live claims: which chitin seat is on which pull request, at which head, until when (claims.rs)
   claims serve --state D [--as cake-claims]   read the cake-claims inbox once and answer each new `claim <owner/repo>#<n> at <head> [for <N>m|<N>h]` or `release <owner/repo>#<n>` on its thread, under the sender chitin verified: a claim holds 2h by default, at most 8h, and lapses unless renewed; a row another seat holds is not taken, and only the holder releases. Writes D/leases.json; reaches no GitHub
   signed-serve --targets T --state D [--as cake-serve] [--apply-delegated]   an order from a sender `senders` does not list is acked unread unless the delegation in D names that sender: then it is checked (the delegation counts, covers the repo, the order's hash is the one computed now, every act it does is one the delegation names), a receipt goes to D/delegated.jsonl, and it is carried out on the path below only with --apply-delegated (without it nothing is sent and the sender is told to queue it for bobby); `cake revoke delegation <id>` from any sender revokes. Send on Bobby's signature: act only on a chitin `cake serve <repo> <slice> plan <sha256>` from a sender the targets file's `senders` lists (default bobby); bake, push and serve that one slice; reply with the link. One order may cover a whole plan: `cake serve <repo> all <N> slices plan <sha256>` (N = the plan's slice count, the sha256 = the plan order's hash: over the whole-plan request hash, the wip's line and, per slice, its branch, the commit origin has, the baked commit and the slice's request hash; signing.md); refused, nothing sent, unless both match and every slice can be served; a target naming its wip `branch` has the pinned wip force-pushed there first when origin holds another commit (leased on the hashed one, kept on backup/wip-origin-*, never a trunk, only on bobby's own order); then each slice in plan order by the same steps, held to the hashed values (the kept request hash, the kept commit, a lease on the kept origin commit), stopping at the first that fails; the reply lists the links, why a slice failed, whether its branch was pushed, and what was not sent. `cake stand <repo> <branch> <old> <new>` (full commit ids), from bobby alone whatever senders lists: one leased fast-forward of a pull request's branch that stand --merge stood, only when the branch is no trunk, origin holds exactly old, new is a merge whose first parent is old and its tree is the merge stand of old on its second parent (signing.md)
+  signed-orders --stand-push --repo o/r --wip B --lease OLD --tip NEW   print the one `cake stand-push` order that force-pushes a flattened wip B from OLD (what origin holds) to NEW (one unsigned commit on origin's default branch with OLD's tree), after `#` lines saying what it does
   signed-orders --targets T [--repo o/r] --plan-order --out DIR   write each target's plan order, its `#` lines and the time to DIR/<owner>-<name>.json, for readers that make no network read; queues nothing
   signed-orders --targets T [--repo o/r] --plan-order   print the one `cake serve <repo> all <N> slices plan <sha256>` line per target that orders its whole plan, after `#` lines listing what that signature causes: the wip, when the target names its branch, and whether it is pushed; each slice's branch, the commit origin has for it now (read with git ls-remote, or none) and the commit it is pushed as, then what the signature can do (force-push N branches; create pull requests; change title, body and base; mark ready; add or remove reviewers, assignees and labels), that it cannot close, merge or delete, and what voids it; a plan with a slice that cannot be served, or an origin that cannot be read, gets a `#` line and no order, and the exit is nonzero
   signed-orders --targets T [--repo o/r] [--slice ID] [--queue [--as cake-serve]]   with --queue (either form), also queue each order for Bobby's signature with the `#` lines above it as chitin's effect; none is queued if one cannot be served or its effect does not fit; print exactly the `cake serve <repo> <slice> plan <sha256>` lines to queue for Bobby's signature, with the hash signed-serve will check (per slice, not the whole-plan dry-run hash); a slice that cannot be served (plan base missing in the serving clone, no changes) is a `#` line and the exit is nonzero. A target whose `wip` is a branch (wip/*) is read at origin's head now, and its orders, either form, name that commit before `plan` (`... wip <commit> plan <sha256>`): signed-serve bakes from the commit the signed order names, and refuses an order for that target that names none
@@ -1377,7 +1378,7 @@ fn main() -> Result<()> {
             let title = arg(&args, "--as", "cake-serve");
             let state = PathBuf::from(arg(&args, "--state", ""));
             if state.as_os_str().is_empty() {
-                bail!("usage: cake signed-serve --targets <toml> --state <dir> [--as cake-serve]");
+                bail!("usage: cake signed-serve --targets <toml> --state <dir> [--as cake-serve] [--hub http://127.0.0.1:PORT]");
             }
             // a standing delegation in the state dir (signed_delegated.rs): checked and receipted
             // for an unlisted sender's order; carried out only with --apply-delegated
@@ -1385,6 +1386,8 @@ fn main() -> Result<()> {
                 &state,
                 args.iter().any(|a| a == "--apply-delegated"),
             ));
+            // the cake hub a stand-push goes through (loopback; CAKE_HUB_KEY_FILE names its key)
+            targets.hub = Some(arg(&args, "--hub", "")).filter(|h| !h.is_empty());
             let me = std::env::current_exe()?;
             let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
             signed::serve_once(&me.to_string_lossy(), &chitin, &title, &targets, &state, &plans)?;
@@ -1479,6 +1482,25 @@ fn main() -> Result<()> {
             }
         }
         Some("signed-orders") => {
+            // --stand-push: the one order that force-pushes a flattened wip (signed.rs, StandPush)
+            if args.iter().any(|a| a == "--stand-push") {
+                let (repo, wip) = (arg(&args, "--repo", ""), arg(&args, "--wip", ""));
+                let (lease, tip) = (arg(&args, "--lease", ""), arg(&args, "--tip", ""));
+                let line = format!("cake stand-push {repo} {wip} {lease} {tip}");
+                if !matches!(signed::parse(&line), Some(signed::Order::StandPush { .. })) {
+                    bail!(
+                        "usage: cake signed-orders --stand-push --repo owner/name --wip wip/<name> --lease <full commit origin holds> --tip <full flattened commit>"
+                    );
+                }
+                println!(
+                    "# force-pushes {wip} on {repo} from {lease} to {tip}, leased on {lease}, which the serving clone keeps on a backup branch"
+                );
+                println!(
+                    "# signed-serve refuses it, nothing sent, unless origin holds {lease}, {tip} is one unsigned commit whose parent is origin's default branch, and its tree is {lease}'s"
+                );
+                println!("{line}");
+                return Ok(());
+            }
             // the exact lines to queue for Bobby's signature (signed.rs): --targets <toml> [--repo o/r] [--slice S | --plan-order]
             let t = arg(&args, "--targets", "");
             if t.is_empty() {

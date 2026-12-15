@@ -2394,3 +2394,183 @@ fn plan_order_out_writes_each_targets_order_for_readers_that_read_no_network() {
         assert!(!o.status.success(), "{extra:?} was accepted");
     }
 }
+
+/// origin's wip/bob: main + two commits. Returns (that commit, the flattened one: one commit on
+/// main with its tree, unsigned).
+fn two_commit_wip_and_its_flatten(w: &World) -> (String, String) {
+    // detached: the work repo's own `wip` branch leaves no room for a local `wip/bob`
+    git(&w.work, &["checkout", "-q", "--detach", "wip"]);
+    std::fs::write(w.work.join("c.txt"), "c\n").unwrap();
+    git(&w.work, &["add", "c.txt"]);
+    git(&w.work, &["commit", "-qm", "wip: c"]);
+    git(&w.work, &["push", "-q", "origin", "HEAD:refs/heads/wip/bob"]);
+    let lease = git(&w.work, &["rev-parse", "HEAD"]);
+    let tip = git(
+        &w.work,
+        &["commit-tree", &format!("{lease}^{{tree}}"), "-p", "main", "-m", "wip: bob"],
+    );
+    git(&w.work, &["checkout", "-q", "wip"]);
+    (lease, tip)
+}
+
+/// A fakehub on loopback for a stand-push, holding what GitHub holds of o/r: main, and wip/bob at
+/// `lease`. Its runtime lives as long as the returned handle.
+struct Hub {
+    url: String,
+    fake: std::sync::Arc<std::sync::Mutex<cake_gh::Fake>>,
+    _rt: tokio::runtime::Runtime,
+}
+
+fn hub(w: &World, lease: &str) -> Hub {
+    let mut f = cake_gh::Fake::default();
+    let main = git(&w.work, &["rev-parse", "main"]);
+    let tree = |c: &str| git(&w.work, &["rev-parse", &format!("{c}^{{tree}}")]);
+    f.put_commit("o/r", &main, &tree(&main), &[]);
+    let below = git(&w.work, &["rev-parse", &format!("{lease}^")]);
+    f.put_commit("o/r", &below, &tree(&below), &[main.as_str()]);
+    f.put_commit("o/r", lease, &tree(lease), &[below.as_str()]);
+    f.set_ref("o/r", "refs/heads/main", &main);
+    f.set_ref("o/r", "refs/heads/wip/bob", lease);
+    let fake = std::sync::Arc::new(std::sync::Mutex::new(f));
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    rt.spawn(cake_gh::fakehub::serve(l, fake.clone()));
+    Hub { url, fake, _rt: rt }
+}
+
+impl Hub {
+    fn wip(&self) -> Option<String> {
+        self.fake.lock().unwrap().ref_of("o/r", "refs/heads/wip/bob")
+    }
+    fn pin(&self, lease: &str) -> Option<String> {
+        self.fake.lock().unwrap().ref_of("o/r", &format!("refs/cake/pins/{lease}"))
+    }
+}
+
+/// One `cake signed-serve` pass with `--hub` (none: `None`), and a stand-in `git` first on PATH that
+/// logs each call (`git ...` lines in `w.log`) and runs the real one. What the pass added to the
+/// log.
+fn serve_through(w: &World, hub: Option<&str>) -> String {
+    let root = w.state.parent().unwrap();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap();
+    script(
+        &bin.join("git"),
+        &format!("#!/bin/sh\necho \"git $*\" >> '{}'\nexec '{}' \"$@\"\n", w.log.display(), real.trim()),
+    );
+    pin_the_plan(w);
+    let seen = std::fs::read_to_string(&w.log).map(|s| s.len()).unwrap_or(0);
+    let mut a = vec!["signed-serve", "--targets", w.targets.to_str().unwrap(), "--state", w.state.to_str().unwrap()];
+    if let Some(h) = hub {
+        a.extend(["--hub", h]);
+    }
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.work)
+        .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
+        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+        .env("CAKE_GH", &w.gh)
+        .env("CAKE_CHITIN", &w.chitin)
+        .env_remove("CAKE_HUB_KEY_FILE")
+        .env_remove("CAKE_HUB_KEY")
+        .args(&a)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    std::fs::read_to_string(&w.log).unwrap()[seen..].to_string()
+}
+
+fn lines_of<'a>(log: &'a str, word: &str) -> std::collections::BTreeSet<&'a str> {
+    log.lines().filter(|l| l.starts_with(word)).collect()
+}
+
+/// `cake stand-push <repo> <wip> <lease> <tip>` from bobby: GitHub's wip/bob moves to the one
+/// flattened commit over its API, through the hub, the lease kept on refs/cake/pins/<lease>. No
+/// gh runs, and no git runs for it: the pass runs the git calls a pass with no order runs, and no
+/// other. The same order from any other sender sends nothing.
+#[test]
+fn bobbys_stand_push_order_moves_the_wip_over_the_api_with_no_git_or_gh() {
+    let w = world();
+    let (lease, tip) = two_commit_wip_and_its_flatten(&w);
+    let h = hub(&w, &lease);
+    let order = format!("cake stand-push o/r wip/bob {lease} {tip}");
+    inbox(&w, &[serde_json::json!({"msg_id": "m1", "from": "claude-break-glass", "text": order})]);
+    let refused = serve_through(&w, Some(&h.url));
+    assert!(refused.contains("only bobby's own signature"), "{refused}");
+    assert_eq!(h.wip().as_deref(), Some(lease.as_str()), "nothing was sent");
+
+    inbox(&w, &[serde_json::json!({"msg_id": "m2", "from": "bobby", "text": order})]);
+    let out = serve_through(&w, Some(&h.url));
+    assert_eq!(h.wip().as_deref(), Some(tip.as_str()), "{out}");
+    assert_eq!(h.pin(&lease).as_deref(), Some(lease.as_str()), "{out}");
+    assert!(out.contains(&format!("o/r wip/bob: pushed {lease} -> {tip} over GitHub's API")), "{out}");
+    assert!(out.contains("chitin ack m2 done"), "{out}");
+    // no gh at all, and only the git calls of a pass with no order (the plan read)
+    assert!(lines_of(&out, "gh ").is_empty(), "{out}");
+    assert!(lines_of(&out, "git ").is_subset(&lines_of(&refused, "git ")), "{out}\n---\n{refused}");
+    assert!(!out.contains("git push"), "{out}");
+    // git's origin was not pushed to: the push was GitHub's API
+    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/wip/bob"]), lease);
+}
+
+/// Each check refuses with nothing sent: a tip whose tree is not the lease's, a tip whose parent is
+/// not main, a tip of two commits, a signed tip, a lease GitHub no longer holds, a tip the serving
+/// clone does not have, and a signed-serve started without --hub.
+#[test]
+fn a_stand_push_order_that_fails_a_check_sends_nothing() {
+    let w = world();
+    let (lease, tip) = two_commit_wip_and_its_flatten(&w);
+    let h = hub(&w, &lease);
+    let main = git(&w.work, &["rev-parse", "main"]);
+    let other_tree = git(&w.work, &["rev-parse", "main^{tree}"]);
+    let changed = git(&w.work, &["commit-tree", &other_tree, "-p", &main, "-m", "wip: other"]);
+    let off_main = git(&w.work, &["commit-tree", &format!("{lease}^{{tree}}"), "-p", &format!("{lease}^"), "-m", "wip: off"]);
+    let one = git(&w.work, &["commit-tree", &format!("{lease}^{{tree}}"), "-p", &main, "-m", "wip: one"]);
+    let two = git(&w.work, &["commit-tree", &format!("{lease}^{{tree}}"), "-p", &one, "-m", "wip: two"]);
+    let signed_text = format!(
+        "tree {}\nparent {main}\nauthor t <t@t> 1765000000 +0000\ncommitter t <t@t> 1765000000 +0000\ngpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n\nwip: signed\n",
+        git(&w.work, &["rev-parse", &format!("{lease}^{{tree}}")])
+    );
+    let f = w.state.parent().unwrap().join("signed-commit");
+    std::fs::write(&f, signed_text).unwrap();
+    let signed = git(&w.work, &["hash-object", "-t", "commit", "-w", f.to_str().unwrap()]);
+    let absent = "0123456789abcdef0123456789abcdef01234567".to_string();
+    let moved = format!("origin's wip/bob is {lease}, not the lease {main}");
+    let cases = [
+        (lease.as_str(), changed.as_str(), "it changes no file", true),
+        (lease.as_str(), off_main.as_str(), "is not one commit on main", true),
+        (lease.as_str(), two.as_str(), "is not one commit on main", true),
+        (lease.as_str(), signed.as_str(), "is signed (a gpgsig header)", true),
+        (main.as_str(), one.as_str(), moved.as_str(), true),
+        (lease.as_str(), absent.as_str(), "make the stand in this clone first", true),
+        (lease.as_str(), tip.as_str(), "started without --hub", false),
+    ];
+    for (k, (lease_of, tip, why, with_hub)) in cases.iter().enumerate() {
+        let id = format!("m{k}");
+        inbox(&w, &[serde_json::json!({"msg_id": id, "from": "bobby", "text": format!("cake stand-push o/r wip/bob {lease_of} {tip}")})]);
+        let out = serve_through(&w, with_hub.then_some(h.url.as_str()));
+        assert!(out.contains("nothing was sent") && out.contains(why), "{why}: {out}");
+        assert!(lines_of(&out, "gh ").is_empty(), "{out}");
+        assert_eq!(h.wip().as_deref(), Some(lease.as_str()), "{why}");
+        assert_eq!(h.pin(&lease), None, "{why}: the lease is kept only once every check holds");
+    }
+}
+
+/// `cake signed-orders --stand-push` prints the order line signed-serve reads, after `#` lines;
+/// a branch that is not a wip, or a short id, gets no line.
+#[test]
+fn signed_orders_stand_push_prints_the_one_order_line() {
+    let w = world();
+    let (lease, tip) = two_commit_wip_and_its_flatten(&w);
+    let o = cake(&w, &["signed-orders", "--stand-push", "--repo", "o/r", "--wip", "wip/bob", "--lease", &lease, "--tip", &tip]);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(lines, [format!("cake stand-push o/r wip/bob {lease} {tip}")]);
+    for bad in [["pr/x", lease.as_str(), tip.as_str()], ["wip/bob", &lease[..12], tip.as_str()]] {
+        let o = cake(&w, &["signed-orders", "--stand-push", "--repo", "o/r", "--wip", bad[0], "--lease", bad[1], "--tip", bad[2]]);
+        assert!(!o.status.success());
+        assert!(!String::from_utf8_lossy(&o.stdout).contains("cake stand-push"));
+    }
+}
