@@ -30,7 +30,7 @@ use crate::derive::{Facts, Place};
 use crate::tree::git;
 
 /// Bump when the rendering changes, so every body renders anew.
-pub const RENDERER: &str = "cake-pr/2";
+pub const RENDERER: &str = "cake-pr/3";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Record {
@@ -330,6 +330,10 @@ pub struct Fields {
 /// what stops the merge first.
 const LABELLED: [&str; 3] = ["blocker", "fail", "concern"];
 
+/// Claim kinds that report a check's result (`pass`, `fail`): they label the PR but are proof,
+/// not a quality, so the body never prints them.
+const PROOF: [&str; 2] = ["pass", "fail"];
+
 /// The most words a body has: readable in a minute.
 pub const WORDS: usize = 150;
 
@@ -409,7 +413,11 @@ fn body(intents: &[&Record], claims: &[&Record]) -> String {
             why.push(l.to_string());
         }
     }
-    let mut ranked: Vec<&Record> = claims.to_vec();
+    let mut ranked: Vec<&Record> = claims
+        .iter()
+        .copied()
+        .filter(|r| !PROOF.contains(&r.kind.as_str()))
+        .collect();
     ranked.sort_by_key(|r| {
         LABELLED
             .iter()
@@ -627,7 +635,7 @@ mod tests {
     /// `git:` refs, a stack counter, a file table or a test list.
     fn for_people(f: &Fields) {
         let b = &f.body;
-        for no in ["##", "<!--", "sha256", "git:", " of 2", "1/2", "| File", "it_works", "slice:"] {
+        for no in ["##", "<!--", "sha256", "git:", " of 2", "1/2", "| File", "it_works", "slice:", ".rs", "Proves", "Verified", "Pass:", "Fail:"] {
             assert!(!b.contains(no), "{no:?} in:\n{b}");
         }
         assert!(
@@ -636,6 +644,28 @@ mod tests {
         );
         assert!(!b.contains(&f.inputs), "the inputs hash is in:\n{b}");
         assert!(words(b) <= WORDS, "{} words:\n{b}", words(b));
+    }
+
+    #[test]
+    fn a_body_never_names_a_path_a_test_or_a_check_result() {
+        let tag = r#","tags":["slice:s"]"#;
+        let rs = parse(
+            &[
+                line("int111", "a.rs", "intent", "Parse faster", r#","detail":"Large files open at once.""#),
+                line("p1", "a.rs", "pass", "cargo test parse_fast ok", tag),
+                line("f1", "a.rs", "fail", "tests/parse.rs red in CI", tag),
+                line("c1", "a.rs", "concern", "no fuzzing", tag),
+            ]
+            .join("\n"),
+        );
+        let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).unwrap();
+        for_people(&f);
+        for no in ["cargo", "parse_fast", "tests/", "CI", "red"] {
+            assert!(!f.body.contains(no), "{no:?} in:\n{}", f.body);
+        }
+        assert!(f.body.contains("Concern: no fuzzing"), "{}", f.body);
+        // a failing check still labels the PR; it is just not in the words
+        assert!(f.labels.contains(&"qual:fail".to_string()), "{:?}", f.labels);
     }
 
     #[test]
@@ -672,7 +702,7 @@ mod tests {
         // the why first, then the claims, what stops the merge first; a web ref is a link
         assert_eq!(
             f.body,
-            "Bobby asked.\n\n- Concern: no fuzzing (https://x/1)\n- Pass: bench 2x\n"
+            "Bobby asked.\n\n- Concern: no fuzzing (https://x/1)\n"
         );
         for_people(&f);
         assert!(!f.body.contains("pass22") && !f.body.contains("con333"));
@@ -742,7 +772,7 @@ mod tests {
             lines.push(line(
                 &format!("c{i:03}"),
                 "a.rs",
-                if i == 19 { "blocker" } else { "pass" },
+                if i == 19 { "blocker" } else { "concern" },
                 &format!("claim {i} holds for every input we tried"),
                 r#","tags":["slice:s"]"#,
             ));

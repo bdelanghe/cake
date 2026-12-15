@@ -536,3 +536,37 @@ fn a_second_open_pr_from_a_plan_branch_is_outside_the_plan_though_its_branch_is_
     assert_eq!(u.unstacked.len(), 1, "{:#?}", u.unstacked);
     assert!(u.unstacked[0].outside.is_empty(), "{:#?}", u.unstacked);
 }
+
+#[test]
+fn a_ready_pr_whose_derived_title_and_body_changed_is_patched_in_the_same_order() {
+    // #359 is ready for review (not a draft). The cut now derives another title and body (the
+    // commit says 74-81 where the PR says 72-80): the PATCH is in the plan, so it is inside the
+    // one signed order, and the ready PR does not keep text the cut no longer derives
+    let prs = toolpath_open_stack_ready();
+    assert!(!prs[0].draft);
+    let mut moved = prs.clone();
+    moved[0].title = "feat: schema migrations 74-81".into();
+    moved[0].body = "Migrations 74-81.".into();
+    let u = plan_update(&cut_of(&moved, ""), "empathic/toolpath", &prs, &[]).unwrap();
+    let patch: Vec<_> = u
+        .requests
+        .iter()
+        .filter(|r| r.method == "PATCH" && r.path.ends_with("/pulls/359"))
+        .collect();
+    assert_eq!(patch.len(), 1, "{:#?}", u.requests);
+    assert_eq!(patch[0].body["title"], json!("feat: schema migrations 74-81"));
+    // the app footer GitHub holds is kept under the new text
+    assert!(
+        patch[0].body["body"].as_str().unwrap().starts_with("Migrations 74-81."),
+        "{:#?}",
+        patch[0].body
+    );
+    let fields: Vec<&str> = u
+        .differences
+        .iter()
+        .filter(|d| d.pr == Some(359))
+        .map(|d| d.field.as_str())
+        .collect();
+    assert!(fields.contains(&"title") && fields.contains(&"body"), "{fields:?}");
+    assert!(!fields.contains(&"draft"), "{fields:?}");
+}

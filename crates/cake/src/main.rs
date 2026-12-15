@@ -383,7 +383,7 @@ fn derived_wants(
     wip: &str,
     cut: &Cut,
     iced: &lock::Lock,
-    pins: &cake_core::pins::Pins,
+    _pins: &cake_core::pins::Pins,
     args: &[String],
 ) -> Result<(cake_gh::Wants, Vec<String>)> {
     use cake_core::derive;
@@ -477,40 +477,18 @@ fn derived_wants(
         }
         held.push(w.slice.clone());
         let subject = derive::title(f, &s.title);
-        // with an outcome, people read `<n>/<m> <outcome>`; the conventional subject goes first
-        // in the body
-        let lead = match &s.outcome {
-            Some(o) => {
-                w.title = cake_gh::reader_title(w.n, w.m, o);
-                format!("`{subject}`\n\n")
-            }
-            None => {
-                w.title = subject.clone();
-                String::new()
-            }
+        // with an outcome, people read `<n>/<m> <outcome>`
+        w.title = match &s.outcome {
+            Some(o) => cake_gh::reader_title(w.n, w.m, o),
+            None => subject,
         };
-        // every PR is ready for review; the people its plan names are asked only while its checks
-        // pass (`clear_defer_where_green`), whether or not the slice is plated
-        let phase = if pins.get(&w.slice).is_some() { "pinned" } else { "planning" };
-        // the glance: place, what it does, its phase; then why, in one sentence
-        let what = s.outcome.clone().unwrap_or(subject);
-        let mut glance = format!("> **{}/{} · {what} · {phase}**\n", w.n, w.m);
-        if let Some(why) = s.prose.as_deref().and_then(why_sentence) {
-            glance += &format!("> {why}\n");
-        }
-        w.body = glance
-            + "\n"
-            + &lead
-            + &derive::body(
-                f,
-                &derive::Place {
-                    n: w.n,
-                    m: w.m,
-                    into: w.base.clone(),
-                    above: w.above.clone(),
-                },
-                &s.proves,
-            );
+        // the body states only what the slice makes true: the plan's why, else the commits' own
+        // prose; never how it is built or what proves it
+        let prose = s.prose.as_deref().and_then(why_sentence);
+        w.body = match prose {
+            Some(why) => derive::sign(format!("{why}\n")),
+            None => derive::body(f),
+        };
     }
     Ok((ws, held))
 }

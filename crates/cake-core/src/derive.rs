@@ -1,11 +1,10 @@
 //! A slice's PR body, derived from the repo: nothing is copied from a hand-kept record.
 //!
 //! Sources: the commits in `base..wip` that change only this slice's files (their messages are the
-//! prose: the lead commit's subject is the title, the commit bodies the text), the cut (the stack
-//! position, the base, the files and their sizes, from the slice trees `cake ice` makes), the Rust
-//! tests the slice adds (`#[test]` and `#[tokio::test]` functions in its added lines), and the
-//! claims the plan owns (`proves`). A squashed wip (one commit across every slice) gives no prose:
-//! the body says so instead of inventing it.
+//! prose: the lead commit's subject is the title, the commit bodies the text). The body says only
+//! what the slice makes true: never the files, tests or mechanics (implementation) nor check results
+//! (proof). The facts keep those for the cut and the gate. A squashed wip (one commit across every
+//! slice) gives no prose, so the body is empty rather than invented.
 
 use std::path::Path;
 
@@ -198,40 +197,28 @@ pub fn title(f: &Facts, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// More files than this are summed by directory instead of listed.
-const FILE_ROWS: usize = 40;
-
-fn n(v: Option<u64>) -> String {
-    v.map_or("bin".to_string(), |x| x.to_string())
-}
-
-/// The PR body: prose from the commits, then the stack, files, tests and claims.
-pub fn body(f: &Facts, place: &Place, proves: &[String]) -> String {
-    let mut b = String::new();
-    match f.commits.as_slice() {
-        [] => {
-            b += "_No commit in the wip changes only this slice's files, so there is no prose: split the wip into one commit per slice and describe each._\n"
-        }
-        [c] if c.body.is_empty() => {}
-        [c] => {
-            b += &c.body;
-            b += "\n";
-        }
-        cs => {
-            for c in cs {
-                b += &format!("### {}\n\n", c.subject);
-                if !c.body.is_empty() {
-                    b += &format!("{}\n\n", c.body);
-                }
-            }
-        }
-    }
-    b += &sections(f, place);
-    if !proves.is_empty() {
-        b += "\n## Proves\n\n";
-        for p in proves {
-            b += &format!("- {p}\n");
-        }
+/// The PR body when no qualifier record renders it: the commits' prose and nothing else. It states
+/// what the slice makes true, never how it is built or how it was checked, so no stack counter, file
+/// table, test list, claim list or per-commit header: those are implementation and proof. A squashed
+/// wip gives no prose and so an empty body, which is better than an invented one.
+pub fn body(f: &Facts) -> String {
+    let paras: Vec<String> = f
+        .commits
+        .iter()
+        .map(|c| {
+            c.body
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string()
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut b = paras.join("\n\n");
+    if !b.is_empty() {
+        b.push('\n');
     }
     sign(b)
 }
@@ -259,57 +246,4 @@ pub fn unsign(body: &str) -> &str {
         .and_then(|b| b.strip_suffix(MARKER))
         .and_then(|b| b.strip_suffix('\n'))
         .unwrap_or(body)
-}
-
-/// The body's stack, files and tests: what the slice's selectors resolve to.
-pub fn sections(f: &Facts, place: &Place) -> String {
-    let mut b = String::new();
-    b += &format!(
-        "\n## Stack\n\n{} of {} · into `{}`",
-        place.n, place.m, place.into
-    );
-    if let Some(a) = &place.above {
-        b += &format!(" · under `{a}`");
-    }
-    b += "\n";
-    let (adds, dels) = f.files.iter().fold((0, 0), |(a, d), s| {
-        (a + s.added.unwrap_or(0), d + s.deleted.unwrap_or(0))
-    });
-    b += &format!(
-        "\n## Files\n\n{} file(s), +{adds} −{dels}\n\n",
-        f.files.len()
-    );
-    if f.files.len() <= FILE_ROWS {
-        b += "| File | + | − |\n|---|--:|--:|\n";
-        for s in &f.files {
-            b += &format!("| `{}` | {} | {} |\n", s.path, n(s.added), n(s.deleted));
-        }
-    } else {
-        // by top two path components
-        let mut dirs: Vec<(String, usize, u64, u64)> = vec![];
-        for s in &f.files {
-            let d: String = s.path.split('/').take(2).collect::<Vec<_>>().join("/");
-            match dirs.iter_mut().find(|x| x.0 == d) {
-                Some(x) => {
-                    x.1 += 1;
-                    x.2 += s.added.unwrap_or(0);
-                    x.3 += s.deleted.unwrap_or(0);
-                }
-                None => dirs.push((d, 1, s.added.unwrap_or(0), s.deleted.unwrap_or(0))),
-            }
-        }
-        b += "| Path | Files | + | − |\n|---|--:|--:|--:|\n";
-        for (d, k, a, x) in dirs {
-            b += &format!("| `{d}` | {k} | {a} | {x} |\n");
-        }
-    }
-    b += "\n## Tests\n\n";
-    if f.tests.is_empty() {
-        b += "No test functions added.\n";
-    } else {
-        for t in &f.tests {
-            b += &format!("- `{}` (`{}`)\n", t.name, t.file);
-        }
-    }
-    b
 }

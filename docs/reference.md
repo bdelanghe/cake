@@ -74,7 +74,7 @@ Every key:
 | | `selects` | named selectors (`cake/selectors/<name>.toml`): it owns the changed lines inside what they find; beside `take` or instead of it (see "Named selectors") |
 | | `base` | the earlier slice it stands on, or the trunk; absent = the previous slice |
 | | `commit` | the slice is a whole commit of the wip's history (its tree is that commit's tree) |
-| | `outcome`, `prose`, `proves` | PR title, baked commit body, the claims it proves |
+| | `outcome`, `prose`, `proves` | PR title, baked commit body, the claims it proves (plan data; never in a PR body) |
 | | `assignees`, `reviewers`, `labels` | PR state (a `draft` key in an old plan is read and ignored: every PR opens ready); absent = cake leaves it alone (except the `cake` label, which every PR cake serves carries) |
 | | `head` | pin the branch name of an already-open PR |
 | | `body` | a body for the PR before derivation; `serve pr` replaces it with the derived one |
@@ -222,7 +222,7 @@ Every verb but `unpin`, `signed-serve`, `passkeys`, `serve ui` and `hub proxy` t
 One account (`derived_wants` in `crates/cake/src/main.rs`, over `cake_gh::wants`, which only holds the plan's defaults): `serve pr` **derives** both and ignores the plan's `body`.
 - **Prose.** If the slice has `prose`, that is the prose (it is also the body of the commit `bake` makes). Otherwise: the commits in `base..wip` that change only the slice's files (outside the fridge; `wip:` and `HOLD` commits are private and never prose). A squashed wip has no per-slice commit, and the body says so.
 - **Title.** The lead commit's subject, else the plan's `title`. With an `outcome` the title is `<n>/<m> <outcome>` and the subject moves to the first line of the body.
-- **Body.** It opens with a glance, `> **n/m · outcome · phase**` and the first sentence of `## Why` (phase: planning, pinned), then the stack position and base, the files with their sizes, the `#[test]` functions the slice adds, and the slice's `proves`. See naming.md.
+- **Body.** Only qualities: what is now true for a user or the system, in about 150 words, from the slice's intent records (else the plan's `## Why` sentence, else the commits' prose). Never implementation (files, tables, mechanics) or proof (test names, check results, `proves`); `pass` and `fail` claims label the PR but are not printed. A test fails a body that names a path, a test or a check result. See naming.md.
 
 **Gap (not yet true: "the plan is the only owner").** The plan owns title and prose only where it sets `outcome` and `prose`. Without them, `serve pr` reads commit messages from `base..wip` (`crates/cake-core/src/derive.rs`, `rev-list base..wip` then `git log -1` per commit), which assumes a multi-commit wip; with a one-commit wip that touches several slices no commit "changes only this slice's files", so the body says there is no prose. Making the plan the sole owner (no commit reads) is a code change for its own PR.
 
