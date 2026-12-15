@@ -36,6 +36,17 @@ pub fn draft_in(units: &[Unit], base: &str, repo: Option<&str>) -> String {
 /// slices, the Nix class left out on an Empathic `repo`.
 fn drafted(units: &[Unit], base: &str, repo: Option<&str>, name_base: bool) -> String {
     let nix_out = repo.is_some_and(crate::cut::is_empathic);
+    let meta = meta_of(base, repo, name_base);
+    let body = draft_on(units, base, nix_out);
+    if meta.is_empty() {
+        body
+    } else {
+        format!("[meta]\n{meta}\n{body}")
+    }
+}
+
+/// `[meta]`'s lines: `base` when `name_base`, `repo` when known.
+fn meta_of(base: &str, repo: Option<&str>, name_base: bool) -> String {
     let mut meta = String::new();
     if name_base {
         meta += &format!("base = {}\n", q(base));
@@ -43,12 +54,7 @@ fn drafted(units: &[Unit], base: &str, repo: Option<&str>, name_base: bool) -> S
     if let Some(r) = repo {
         meta += &format!("repo = {}\n", q(r));
     }
-    let body = draft_on(units, base, nix_out);
-    if meta.is_empty() {
-        body
-    } else {
-        format!("[meta]\n{meta}\n{body}")
-    }
+    meta
 }
 
 fn draft_on(units: &[Unit], trunk: &str, nix_out: bool) -> String {
@@ -401,6 +407,378 @@ pub fn untoss(plan: &str, taken: &Tossed) -> Result<String> {
         slices.insert(at, toml::Value::Table(table));
     }
     Ok(toml::to_string(&t)?)
+}
+
+/// What [`from_intents`] decided, beside the plan it wrote: what a dry run prints.
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub struct IntentReport {
+    /// Each slice: its id and the intent records it was derived from, oldest first.
+    pub slices: Vec<(String, Vec<String>)>,
+    /// A purpose (its slug and intents) left with no hunk: a later intent on the same lines holds
+    /// every hunk it sits on.
+    pub no_hunks: Vec<(String, Vec<String>)>,
+    /// An intent whose summary has no purpose word to name a slice by.
+    pub unnamed: Vec<String>,
+    /// (slice, name) for a `selector:<name>` tag with no `cake/selectors/<name>.toml` in the wip.
+    pub undefined_selectors: Vec<(String, String)>,
+    /// The hunks no intent claims, as the fridge takes them.
+    pub fridge: Vec<String>,
+}
+
+/// One purpose: the intents that share a [`crate::qual::purpose_slug`], and where they and the
+/// records tagged `intent:<id>` for them sit (file, wip lines, when recorded).
+struct Purpose<'a> {
+    id: String,
+    intents: Vec<&'a crate::qual::Record>,
+    sits: Vec<(&'a str, Option<(usize, usize)>, &'a str)>,
+    selectors: Vec<String>,
+}
+
+/// The wip lines a hunk spans: its added lines, else (a hunk that only removes) the line its
+/// `+c,d` header starts at. `None` for a whole-file unit.
+fn wip_lines(u: &Unit) -> Option<(usize, usize)> {
+    let added: Vec<usize> = crate::diff::lines(u)
+        .iter()
+        .filter(|l| l.added)
+        .map(|l| l.n)
+        .collect();
+    if let (Some(lo), Some(hi)) = (added.iter().min(), added.iter().max()) {
+        return Some((*lo, *hi));
+    }
+    let head = u.body.lines().next()?;
+    let plus = head.split_whitespace().find(|w| w.starts_with('+'))?;
+    let start: usize = plus[1..].split(',').next()?.parse().ok()?;
+    Some((start, start))
+}
+
+/// A plan derived from the wip's intent records, for a wip with no plan file (`cake plan
+/// --from-intents`, and every verb that reads the plan when none is there).
+///
+/// - One slice per purpose: the open `intent` records on files the diff changes, grouped by their
+///   [`crate::qual::purpose_slug`], which is the slice's id (no ordinal, no number). Its title is
+///   the earliest intent's summary; `cake serve` renders the PR's from the intents as for any
+///   slice ([`crate::qual::for_slice`] finds them by the same slug).
+/// - Its `take`: the hunks its intents sit on, and those the records tagged `intent:<id>` for one
+///   of them sit on: a record with a span (`span`, or `path:42:58`) sits on the hunks whose wip
+///   lines it meets, one without on its whole file. A hunk two purposes sit on is the latest
+///   recorded one's. A file whose every hunk one purpose holds is taken by path. Its `selects`: the `selector:<name>`
+///   tags on those records whose name is one of `selectors` (`cake/selectors/<name>.toml`).
+/// - The fridge takes every hunk no intent claims.
+/// - Every slice stands on the base; the caller chains them where `cake deps` finds one needs
+///   another ([`chain_by_deps`]), as for a drafted plan.
+/// - `[meta]` as [`draft_in`] writes it: `base` when not `main`, `repo` when known (the Nix class
+///   of an Empathic repository left to the fridge's `never`).
+pub fn from_intents(
+    units: &[Unit],
+    records: &[crate::qual::Record],
+    base: &str,
+    repo: Option<&str>,
+    selectors: &[String],
+) -> (String, IntentReport) {
+    let nix_out = repo.is_some_and(crate::cut::is_empathic);
+    let served = |p: &str| !(nix_out && crate::cut::is_empathic_nix(p));
+    let changed = |p: &str| units.iter().any(|u| u.path == p);
+    let mut rep = IntentReport::default();
+    let mut purposes: Vec<Purpose> = vec![];
+    for r in records
+        .iter()
+        .filter(|r| r.kind == "intent" && changed(&r.file) && served(&r.file))
+    {
+        let id = crate::qual::purpose_slug(&r.summary);
+        if id.is_empty() {
+            rep.unnamed.push(r.id.clone());
+            continue;
+        }
+        let id = if RESERVED.contains(&id.as_str()) || id == "fridge" {
+            format!("{id}-slice")
+        } else {
+            id
+        };
+        let at = match purposes.iter().position(|p| p.id == id) {
+            Some(i) => i,
+            None => {
+                purposes.push(Purpose {
+                    id,
+                    intents: vec![],
+                    sits: vec![],
+                    selectors: vec![],
+                });
+                purposes.len() - 1
+            }
+        };
+        purposes[at].intents.push(r);
+    }
+    for p in &mut purposes {
+        let ids: Vec<String> = p.intents.iter().map(|r| r.id.clone()).collect();
+        let tags: Vec<String> = ids.iter().map(|id| format!("intent:{id}")).collect();
+        let mine: Vec<&crate::qual::Record> = records
+            .iter()
+            .filter(|r| ids.contains(&r.id) || r.tags.iter().any(|t| tags.contains(t)))
+            .collect();
+        for r in mine {
+            if changed(&r.file) && served(&r.file) {
+                p.sits
+                    .push((r.file.as_str(), r.span, r.created_at.as_str()));
+            }
+            for name in r.tags.iter().filter_map(|t| t.strip_prefix("selector:")) {
+                if selectors.iter().any(|s| s == name) {
+                    if !p.selectors.iter().any(|s| s == name) {
+                        p.selectors.push(name.to_string());
+                    }
+                } else if !rep
+                    .undefined_selectors
+                    .iter()
+                    .any(|(s, n)| *s == p.id && n == name)
+                {
+                    rep.undefined_selectors
+                        .push((p.id.clone(), name.to_string()));
+                }
+            }
+        }
+    }
+    // each hunk's purpose: of the records on its file whose span meets its lines (a record with no
+    // span is about the whole file), the latest recorded one's; none, and the hunk is the fridge's
+    let owner: Vec<Option<usize>> = units
+        .iter()
+        .map(|u| {
+            if !served(&u.path) {
+                return None;
+            }
+            let lines = wip_lines(u);
+            let meets = |s: &Option<(usize, usize)>| match (s, lines) {
+                (None, _) | (_, None) => true,
+                (Some((a, b)), Some((lo, hi))) => *a <= hi && lo <= *b,
+            };
+            purposes
+                .iter()
+                .enumerate()
+                .flat_map(|(i, p)| p.sits.iter().map(move |s| (i, s)))
+                .filter(|(_, (f, s, _))| *f == u.path && meets(s))
+                .max_by(|(i, (_, _, a)), (j, (_, _, b))| (a, i).cmp(&(b, j)))
+                .map(|(i, _)| i)
+        })
+        .collect();
+    // what an owner takes: a file whose every served hunk it holds by path, else hunk by hunk
+    let take_of = |o: Option<usize>| -> Vec<String> {
+        let mut take: Vec<String> = vec![];
+        for (i, u) in units.iter().enumerate() {
+            if owner[i] != o || !served(&u.path) {
+                continue;
+            }
+            let whole = units
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.path == u.path)
+                .all(|(j, _)| owner[j] == o);
+            let sel = if whole {
+                u.path.clone()
+            } else {
+                format!("{}#{}", u.path, u.id)
+            };
+            if !take.contains(&sel) {
+                take.push(sel);
+            }
+        }
+        take
+    };
+    let list = |xs: &[String]| xs.iter().map(|x| q(x)).collect::<Vec<_>>().join(", ");
+    let mut out = String::from(
+        "# derived by `cake plan --from-intents` from the wip's intent records: one slice per purpose,\n# its hunks those its records sit on; a plan file, when there is one, is read instead\n",
+    );
+    let meta = meta_of(base, repo, base != "main");
+    if !meta.is_empty() {
+        out += &format!("\n[meta]\n{meta}");
+    }
+    for (i, p) in purposes.iter().enumerate() {
+        let ids: Vec<String> = p.intents.iter().map(|r| r.id.clone()).collect();
+        let take = take_of(Some(i));
+        if take.is_empty() {
+            rep.no_hunks.push((p.id.clone(), ids));
+            continue;
+        }
+        out += &format!(
+            "\n[[slice]]\nid = {}\ntitle = {}\nbase = {}\ntake = [{}]\n",
+            q(&p.id),
+            q(&p.intents[0].summary),
+            q(base),
+            list(&take)
+        );
+        if !p.selectors.is_empty() {
+            out += &format!("selects = [{}]\n", list(&p.selectors));
+        }
+        rep.slices.push((p.id.clone(), ids));
+    }
+    rep.fridge = take_of(None);
+    out += &format!("\n[fridge]\ntake = [{}]\n", list(&rep.fridge));
+    (out, rep)
+}
+
+#[cfg(test)]
+mod intent_tests {
+    use super::*;
+    use crate::cut::Cut;
+
+    fn unit(path: &str, id: &str, plus: usize, added: usize) -> Unit {
+        let body: String = format!("@@ -{plus},0 +{plus},{added} @@\n")
+            + &(0..added).map(|k| format!("+l{k}\n")).collect::<String>();
+        Unit {
+            path: path.into(),
+            id: id.into(),
+            header: format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"),
+            body,
+            whole_file: false,
+        }
+    }
+
+    fn rec(id: &str, subject: &str, kind: &str, summary: &str, at: &str, tags: &[&str]) -> String {
+        serde_json::json!({"type": "annotation", "id": id, "subject": subject, "created_at": at,
+            "body": {"kind": kind, "summary": summary, "tags": tags}})
+        .to_string()
+    }
+
+    #[test]
+    fn each_purpose_is_a_slice_named_by_its_intent_and_unclaimed_hunks_go_to_the_fridge() {
+        let units = [
+            unit("crates/store/src/migrations.rs", "m1", 10, 3),
+            unit("crates/store/src/migrations.rs", "m2", 80, 2),
+            unit("web/BuyPage.svelte", "b1", 1, 4),
+            unit("web/Other.svelte", "o1", 1, 1),
+            unit("docs/usage.md", "d1", 5, 1),
+            unit(".qual", "q1", 1, 1),
+        ];
+        let text = [
+            rec(
+                "int-schema",
+                "crates/store/src/migrations.rs:10:12",
+                "intent",
+                "ClaxBot purchases and orders have a place to be recorded: migration 74",
+                "2026-12-01T00:00:00Z",
+                &[
+                    "slice:00:clax-store-schema-72-80",
+                    "selector:table:credit_orders",
+                ],
+            ),
+            rec(
+                "int-buy",
+                "web/BuyPage.svelte",
+                "intent",
+                "feat(shell): a buy page for ClaxBot credits",
+                "2026-12-02T00:00:00Z",
+                &[],
+            ),
+            // a claim tagged for the buy page's intent brings its file along
+            rec(
+                "claim-1",
+                "web/Other.svelte",
+                "pass",
+                "the banner links to it",
+                "2026-12-03T00:00:00Z",
+                &["intent:int-buy"],
+            ),
+        ]
+        .join("\n");
+        let records = crate::qual::parse(&text);
+        let (plan, rep) = from_intents(
+            &units,
+            &records,
+            "main",
+            None,
+            &["table:credit_orders".into()],
+        );
+        let cut = Cut::parse(&plan).unwrap();
+        let ids: Vec<&str> = cut.slices.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "claxbot-purchases-orders-place-recorded",
+                "buy-page-claxbot-credits"
+            ]
+        );
+        assert!(
+            ids.iter().all(|i| !i.chars().any(|c| c.is_ascii_digit())),
+            "{plan}"
+        );
+        // the schema intent spans lines 10-12: the hunk there is its, the hunk at 80 is not
+        assert_eq!(cut.slices[0].take, ["crates/store/src/migrations.rs#m1"]);
+        assert_eq!(cut.slices[0].selects, ["table:credit_orders"]);
+        assert_eq!(
+            cut.slices[1].take,
+            ["web/BuyPage.svelte", "web/Other.svelte"]
+        );
+        assert_eq!(
+            cut.fridge.take,
+            [
+                "crates/store/src/migrations.rs#m2",
+                "docs/usage.md",
+                ".qual"
+            ]
+        );
+        assert_eq!(rep.fridge, cut.fridge.take);
+        assert!(cut.slices.iter().all(|s| s.base.as_deref() == Some("main")));
+        // every hunk has exactly one owner (the selector, not resolved here, aside)
+        let mut plain = cut.clone();
+        plain.slices[0].selects.clear();
+        assert!(crate::resolve::resolve(&units, &plain).is_ok(), "{plan}");
+        // the derived id finds its intent again: the PR's title comes from it
+        let (intents, _) = crate::qual::for_slice(ids[1], &[], &records);
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].id, "int-buy");
+    }
+
+    #[test]
+    fn a_later_intent_on_the_same_lines_holds_them_and_a_missing_selector_is_named() {
+        let units = [unit("a.rs", "h1", 1, 2)];
+        let text = [
+            rec(
+                "old",
+                "a.rs",
+                "intent",
+                "An older purpose",
+                "2026-12-01T00:00:00Z",
+                &[],
+            ),
+            rec(
+                "new",
+                "a.rs",
+                "intent",
+                "The current purpose",
+                "2026-12-05T00:00:00Z",
+                &["selector:nope"],
+            ),
+        ]
+        .join("\n");
+        let records = crate::qual::parse(&text);
+        let (plan, rep) = from_intents(&units, &records, "origin/main", Some("o/r"), &[]);
+        let cut = Cut::parse(&plan).unwrap();
+        assert_eq!(cut.meta.base.as_deref(), Some("origin/main"));
+        assert_eq!(cut.meta.repo.as_deref(), Some("o/r"));
+        assert_eq!(cut.slices.len(), 1);
+        assert_eq!(cut.slices[0].id, "current-purpose");
+        assert_eq!(
+            rep.no_hunks,
+            [("older-purpose".to_string(), vec!["old".to_string()])]
+        );
+        assert_eq!(
+            rep.undefined_selectors,
+            [("current-purpose".to_string(), "nope".to_string())]
+        );
+        assert!(cut.slices[0].selects.is_empty());
+    }
+
+    #[test]
+    fn a_purpose_slug_leaves_out_the_commit_kind_the_small_words_and_the_numbers() {
+        use crate::qual::purpose_slug;
+        assert_eq!(
+            purpose_slug("feat(shell): buy ClaxBot credits from the banner"),
+            "buy-claxbot-credits-banner"
+        );
+        assert_eq!(
+            purpose_slug("Slice 00: schema 72-80 for pay"),
+            "slice-schema-pay"
+        );
+        assert_eq!(purpose_slug("OAuth2 sign-in"), "oauth2-sign");
+        assert_eq!(purpose_slug("1 2 3"), "");
+    }
 }
 
 #[cfg(test)]
