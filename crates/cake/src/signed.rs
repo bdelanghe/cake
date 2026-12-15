@@ -424,7 +424,8 @@ fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
 
 /// The plan's base must resolve to a commit in the serving clone: a base such as `gh/main` that
 /// exists only in the clone the plan was cut in makes every `serve pr` here fail late, after
-/// someone has signed. Checked when orders are listed and again before anything is carried out.
+/// someone has signed. Checked when orders are listed and again before anything is carried out,
+/// with the wip: it must be one commit on that base (`cake_core::wip_on_base`), or nothing is served.
 pub fn check_base(t: &Target) -> Result<()> {
     if let Some(why) = &t.unread {
         bail!("{why}");
@@ -439,6 +440,9 @@ pub fn check_base(t: &Target) -> Result<()> {
             t.clone.display()
         )
     })?;
+    // a wip is one commit on its base (bobby, 2026-12-15): any other wip is not served
+    cake_core::wip_on_base::check(&t.clone, &t.wip, base, cake_core::wip_on_base::Base::OnOrBelow)
+        .context("the wip is not served")?;
     Ok(())
 }
 

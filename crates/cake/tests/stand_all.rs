@@ -153,8 +153,10 @@ fn world(specs: &[(&str, Main)]) -> W {
         commit(&seed, "b.txt", "b\n", "base b");
         git(&seed, &["push", "-q", "origin", "main"]);
         git(&seed, &["checkout", "-q", "-b", "wip/bob"]);
-        commit(&seed, "a.txt", "a\nwip a\n", "wip: a");
-        commit(&seed, "b.txt", "b\nwip b\n", "wip: b");
+        // one commit on main: a wip is only ever one commit (cake_core::wip_on_base)
+        std::fs::write(seed.join("a.txt"), "a\nwip a\n").unwrap();
+        git(&seed, &["add", "a.txt"]);
+        commit(&seed, "b.txt", "b\nwip b\n", "wip: a and b");
         git(&seed, &["push", "-q", "origin", "wip/bob"]);
         git(
             root,
@@ -290,6 +292,34 @@ fn a_wip_that_is_not_behind_is_skipped_and_nothing_is_pushed() {
     let o = w.cake(&["--apply"]);
     assert!(o.status.success(), "{}", text(&o));
     assert!(text(&o).contains("o/r wip/bob: not behind origin/main"), "{}", text(&o));
+}
+
+/// A wip that has its stand but carries two commits is flattened all the same: the stand plus one
+/// commit with the wip's tree (bobby, 2026-12-15: "make sure that wip is only one commit").
+#[test]
+fn a_wip_of_two_commits_on_an_unmoved_main_is_flattened_to_one() {
+    let w = world(&[("o/r", Main::Still)]);
+    let x = &w.targets[0];
+    git(&x.seed, &["checkout", "-q", "wip/bob"]);
+    // a file the plan takes, so the re-ice after the flatten assigns every change
+    commit(&x.seed, "a.txt", "a, again\n", "wip: a again");
+    git(&x.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&x.work, &["fetch", "-q", "origin", "wip/bob"]);
+    git(&x.work, &["merge", "-q", "--ff-only", "FETCH_HEAD"]);
+    let two = x.origin_wip();
+    let tree = git(&x.origin, &["rev-parse", &format!("{two}^{{tree}}")]);
+    let main = git(&x.origin, &["rev-parse", "refs/heads/main"]);
+    let (ok, v) = w.json(&[]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "would-stand", "{v}");
+    assert_eq!(x.origin_wip(), two, "a dry run sends nothing");
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "stood-and-pushed", "{v}");
+    let one = x.origin_wip();
+    assert_ne!(one, two);
+    assert_eq!(git(&x.origin, &["rev-parse", &format!("{one}^")]), main, "one commit on main");
+    assert_eq!(git(&x.origin, &["rev-parse", &format!("{one}^{{tree}}")]), tree, "the same tree");
 }
 
 /// A dry run fetches (objects and the two remote-tracking refs), and changes no branch of the

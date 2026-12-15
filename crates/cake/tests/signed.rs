@@ -643,6 +643,33 @@ fn an_order_signed_before_a_person_was_added_asks_no_one_and_one_signed_before_t
     refused(&w, "m2");
 }
 
+/// A wip is one commit on the plan's base (bobby, 2026-12-15): a pinned wip of two commits gets
+/// no order line, and a signed order for it sends nothing, naming the wip, the base and the fix.
+#[test]
+fn a_wip_of_two_commits_is_not_served() {
+    let w = world();
+    let wip = git(&w.work, &["rev-parse", "wip"]);
+    let main = git(&w.work, &["rev-parse", "main"]);
+    let two = git(&w.work, &["commit-tree", &format!("{wip}^{{tree}}"), "-p", &wip, "-m", "wip: a second commit"]);
+    let t = std::fs::read_to_string(&w.targets).unwrap();
+    assert!(t.contains(&wip), "{t}");
+    std::fs::write(&w.targets, t.replace(&wip, &two)).unwrap();
+    let o = orders(&w, &[]);
+    assert!(!o.status.success());
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(out.contains(&format!("the wip {two} is not one commit on the base {main}")), "{out}");
+    assert!(out.contains("cake stand --flatten"), "{out}");
+    assert!(!out.contains("cake serve o/r"), "no line to queue: {out}");
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {}", "1".repeat(64))})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!calls.contains("-X POST"), "{calls}");
+    assert!(calls.contains("is not one commit on the base"), "{calls}");
+}
+
 #[test]
 fn a_plan_base_that_is_not_in_the_serving_clone_is_refused_before_anyone_signs() {
     let w = world();
@@ -2272,7 +2299,8 @@ fn clax_wip(w: &World) {
     )
     .unwrap();
     git(p, &["add", "-A"]);
-    git(p, &["commit", "-qm", "wip: the clax workspace"]);
+    // amended into the one wip commit: a wip is one commit on main, or it is not served
+    git(p, &["commit", "-q", "--amend", "-m", "wip: the clax workspace"]);
 }
 
 /// The targets file's `wip` set to `to` (a commit or a branch).
