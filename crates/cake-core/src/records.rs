@@ -341,13 +341,10 @@ pub fn plan(
         out += "# linear: each slice stacks on the one before (pr/cut.sh order); the Base: lines are in the bodies\n";
     }
     for (i, r) in cut.iter().enumerate() {
-        out += &format!("\n[[slice]]\nid = {}\ntitle = {}\n", q(&r.id), q(&r.title));
+        // no title or prose: a PR's are its intent record's, never copied from the PR record
+        out += &format!("\n[[slice]]\nid = {}\n", q(&r.id));
         if let Some(b) = &bases[i] {
             out += &format!("base = {}\n", q(b));
-        }
-        // the body is derived by `cake serve pr`, never copied from the record; the PR opens ready
-        if !r.prose.is_empty() {
-            out += &format!("prose = {}\n", q(&r.prose));
         }
         if !r.proves.is_empty() {
             out += &format!(

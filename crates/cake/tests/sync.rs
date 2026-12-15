@@ -45,17 +45,14 @@ branch = 'stack/{n}-{id}'
 
 [[slice]]
 id = 'one'
-title = 'one'
 take = ['a.txt']
 
 [[slice]]
 id = 'two'
-title = 'two'
 take = ['b.txt']
 
 [[slice]]
 id = 'three'
-title = 'three'
 take = ['c.txt']
 
 [fridge]
@@ -135,7 +132,7 @@ fn landed_slices_are_marked_by_content_and_the_plan_shrinks_after_the_wip_is_reb
 
 #[test]
 fn a_slice_based_on_a_landed_one_stands_on_what_that_one_stood_on() {
-    let plan = "[meta]\nbase = 'main'\n\n[[slice]]\nid = 'a'\ntitle = 'a'\ntake = ['a']\n\n[[slice]]\nid = 'b'\ntitle = 'b'\ntake = ['b']\n\n[[slice]]\nid = 'c'\ntitle = 'c'\nbase = 'a'\ntake = ['c']\n\n[[slice]]\nid = 'd'\ntitle = 'd'\nbase = 'b'\ntake = ['d']\n\n[fridge]\ntake = []\n";
+    let plan = "[meta]\nbase = 'main'\n\n[[slice]]\nid = 'a'\ntake = ['a']\n\n[[slice]]\nid = 'b'\ntake = ['b']\n\n[[slice]]\nid = 'c'\nbase = 'a'\ntake = ['c']\n\n[[slice]]\nid = 'd'\nbase = 'b'\ntake = ['d']\n\n[fridge]\ntake = []\n";
     let out = cake_core::sync::shrink(
         plan,
         &["a".into(), "b".into()],
@@ -193,7 +190,7 @@ fn a_slice_is_landed_when_main_has_its_hunks_and_changed_the_same_file_elsewhere
     write(
         p,
         "plan.toml",
-        "[meta]\nbase = 'main'\n[[slice]]\nid = 'one'\ntitle = 'one'\ntake = ['a.txt']\n[[slice]]\nid = 'two'\ntitle = 'two'\ntake = ['b.txt']\n[fridge]\ntake = []\n",
+        "[meta]\nbase = 'main'\n[[slice]]\nid = 'one'\ntake = ['a.txt']\n[[slice]]\nid = 'two'\ntake = ['b.txt']\n[fridge]\ntake = []\n",
     );
     ok(cake(p, &["ice"]));
     // main lands one, and someone else edits a.txt far from its hunk

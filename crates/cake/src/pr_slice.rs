@@ -62,7 +62,7 @@ pub fn check(a: &Ask) -> Result<(String, Vec<String>)> {
     }
     let slice = named(a.repo, a.head)?;
     let text = git(a.repo, &["show", &format!("{}:{}", a.wip, a.plan)])? + "\n";
-    let cut = Cut::parse(&text)?;
+    let cut = Cut::load(&text)?;
     if !cut.slices.iter().any(|s| s.id == slice) {
         return Ok((slice.clone(), vec![format!("not a slice: the plan has no slice `{slice}`")]));
     }

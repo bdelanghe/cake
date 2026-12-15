@@ -72,7 +72,6 @@ check = \"false\"
 
 [[slice]]
 id = \"only\"
-title = \"only\"
 take = [\"a.txt\"]
 
 [fridge]
@@ -110,7 +109,6 @@ fn nothing_to_check_exits_nonzero_and_says_so() {
 
 [[slice]]
 id = \"only\"
-title = \"only\"
 take = [\"a.txt\"]
 
 [fridge]
@@ -143,7 +141,6 @@ check = \"true\"
 
 [[slice]]
 id = \"only\"
-title = \"only\"
 take = [\"a.txt\"]
 
 [fridge]
@@ -172,12 +169,10 @@ check_reads = [\".fakeleaks.toml\"]
 
 [[slice]]
 id = \"core\"
-title = \"core\"
 take = [\"secret.txt\"]
 
 [[slice]]
 id = \"harness\"
-title = \"harness\"
 take = [\".fakeleaks.toml\"]
 
 [fridge]

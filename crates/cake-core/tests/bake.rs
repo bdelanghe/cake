@@ -42,8 +42,8 @@ fn repo() -> tempfile::TempDir {
 }
 
 const PLAN: &str = "[meta]\nbase = 'main'\nhead_prefix = 'pr/'\n\
-    [[slice]]\nid = '01-a'\ntitle = 'feat(a): a'\nprose = \"## Why\\nbecause a.\"\ntake = ['a.rs']\n\
-    [[slice]]\nid = '02-b'\ntitle = 'feat(b): b'\ntake = ['b.rs']\n\
+    [[slice]]\nid = '01-a'\ntake = ['a.rs']\n\
+    [[slice]]\nid = '02-b'\ntake = ['b.rs']\n\
     [fridge]\ntake = ['notes.md']\n";
 
 fn baked(p: &Path, plan: &str) -> Vec<cake_core::bake::Baked> {
@@ -73,11 +73,12 @@ fn each_slice_is_one_described_commit_stacked_from_main_and_the_wip_is_untouched
     assert_eq!(b[1].parent, b[0].commit);
     assert_eq!(
         out(p, &["log", "-1", "--format=%B", &b[0].commit]),
-        "feat(a): a\n\n## Why\nbecause a.\n\nCake-Slice: 01-a"
+        "01-a\n\nCake-Slice: 01-a",
+        "no intent record: the subject is the slice id (held, never served)"
     );
     assert_eq!(
         out(p, &["log", "-1", "--format=%B", &b[1].commit]),
-        "feat(b): b\n\nCake-Slice: 02-b"
+        "02-b\n\nCake-Slice: 02-b"
     );
     // the wip's author and committer, at the base's date
     let log = |format: &str, c: &str| out(p, &["log", "-1", format, c]);
@@ -105,6 +106,29 @@ fn each_slice_is_one_described_commit_stacked_from_main_and_the_wip_is_untouched
 }
 
 #[test]
+fn a_slice_commit_message_is_its_intent_records_summary_and_detail() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(
+        p.join(".qual"),
+        r#"{"metabox":"1","type":"annotation","subject":"a.rs","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"i1","body":{"kind":"intent","summary":"feat(a): a","detail":"because a."}}"#.to_string() + "\n",
+    )
+    .unwrap();
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-q", "--amend", "--no-edit"]);
+    let plan = PLAN.replace("take = ['notes.md']", "take = ['notes.md']\nnever = ['.qual']");
+    let b = baked(p, &plan);
+    assert_eq!(
+        out(p, &["log", "-1", "--format=%B", &b[0].commit]),
+        "feat(a): a\n\nbecause a.\n\nCake-Slice: 01-a"
+    );
+    assert_eq!(
+        out(p, &["log", "-1", "--format=%B", &b[1].commit]),
+        "02-b\n\nCake-Slice: 02-b"
+    );
+}
+
+#[test]
 fn baking_again_is_the_same_commits_and_a_branch_moves_only_when_its_slice_or_one_below_changed() {
     let d = repo();
     let p = d.path();
@@ -116,13 +140,12 @@ fn baking_again_is_the_same_commits_and_a_branch_moves_only_when_its_slice_or_on
         first.iter().map(|b| &b.commit).collect::<Vec<_>>()
     );
     assert!(again.iter().all(|b| b.state() == "same"));
-    // only the top slice's prose changes: only its branch moves
+    // only the top slice changes (it takes the fridge's file too): only its branch moves
     let changed = baked(
         p,
-        &PLAN.replace(
-            "title = 'feat(b): b'",
-            "title = 'feat(b): b'\nprose = 'now with prose'",
-        ),
+        &PLAN
+            .replace("take = ['b.rs']", "take = ['b.rs', 'notes.md']")
+            .replace("take = ['notes.md']", "take = []"),
     );
     let states: Vec<&str> = changed.iter().map(|b| b.state()).collect();
     assert_eq!(states, ["same", "moves"]);

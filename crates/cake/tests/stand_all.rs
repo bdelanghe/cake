@@ -22,7 +22,7 @@ const ENV: [(&str, &str); 7] = [
     ("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state")),
 ];
 
-const PLAN: &str = "[meta]\nbase='origin/main'\ntrunk='main'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\n";
+const PLAN: &str = "[meta]\nbase='origin/main'\ntrunk='main'\n[[slice]]\nid='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntake=['b.txt']\n[fridge]\ntake=[]\n";
 
 /// The fake gh: the repository read answers with main as the default branch and the asked name
 /// as GitHub's own; anything else is a 404. Every call is logged.

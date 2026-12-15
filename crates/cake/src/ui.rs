@@ -2573,8 +2573,10 @@ impl Ui {
         } else {
             // the stack's order, the bottom of the stack first: the plan's own, as Changeling shows it
             b += "<ul class=\"slices\" role=\"list\">";
+            // a planned slice's title is derived from the wip's intent records, as its PR's will be
+            let records = self.rev(w).and_then(|r| cake_core::qual::read(&w.clone, &r)).unwrap_or_default();
             for (n, sl) in cut.slices.iter().enumerate().skip(start).take(per) {
-                b += &self.card(i, w, sl, prs[n].as_ref(), pins.get(&sl.id).is_some());
+                b += &self.card(i, w, sl, prs[n].as_ref(), pins.get(&sl.id).is_some(), &records);
             }
             b += "</ul>";
         }
@@ -2616,7 +2618,15 @@ impl Ui {
     /// number and the title, badges for state, checks and who it waits on, and a link to review it
     /// in Changeling. A screen reader reads the link as "PR 151, open, checks passing, <title>":
     /// the words are in the page in that order, and the picture is skipped.
-    fn card(&self, i: usize, w: &Wip, sl: &cake_core::cut::Slice, pr: Option<&Pr>, pinned: bool) -> String {
+    fn card(
+        &self,
+        i: usize,
+        w: &Wip,
+        sl: &cake_core::cut::Slice,
+        pr: Option<&Pr>,
+        pinned: bool,
+        records: &[cake_core::qual::Record],
+    ) -> String {
         let review = pr
             .and_then(|p| self.review_link(&w.repo, p.number))
             .unwrap_or_default();
@@ -2624,7 +2634,7 @@ impl Ui {
             &format!("/t/{i}/s/{}", esc(&sl.id)),
             pr.map_or(PrState::Planned, Pr::state),
             pr.map(|p| (p.number, p.checks())),
-            pr.map_or_else(|| sl.outcome.as_deref().unwrap_or(&sl.title), |p| p.title.as_str()),
+            &pr.map_or_else(|| planned_title(sl, records), |p| p.title.clone()),
             pinned,
             &review,
         )
@@ -2676,9 +2686,10 @@ impl Ui {
         let pinned = pins.get(id).is_some();
         let (owner, name) = w.repo.split_once('/').unwrap_or(("", w.repo.as_str()));
         let pr = self.pr(w, &cut, id);
-        let title = pr
-            .as_ref()
-            .map_or_else(|| sl.outcome.as_deref().unwrap_or(&sl.title), |p| p.title.as_str());
+        let records = self.rev(w).and_then(|r| cake_core::qual::read(&w.clone, &r)).unwrap_or_default();
+        // the commit subject and a planned slice's title: its intent's summary, as cake derives them
+        let subject = planned_title(sl, &records);
+        let title = pr.as_ref().map_or(subject.as_str(), |p| p.title.as_str());
         let h1 = match &pr {
             Some(p) => format!("{title} #{}", p.number),
             None => title.to_string(),
@@ -2707,8 +2718,8 @@ impl Ui {
             "<p class=\"pr-state\">{}</p>",
             stands.iter().map(|x| esc(x)).collect::<Vec<_>>().join(dot)
         );
-        if title != sl.title {
-            b += &format!("<p class=\"muted small\">Commit subject: {}</p>", esc(&sl.title));
+        if title != subject {
+            b += &format!("<p class=\"muted small\">Commit subject: {}</p>", esc(&subject));
         }
         b += "<p class=\"acts\">";
         if let Some(p) = &pr {
@@ -2831,7 +2842,7 @@ impl Ui {
         }
         b += "</div>";
         Ok(Some(self.page(
-            &format!("cake shop: {id}: {}", sl.title),
+            &format!("cake shop: {id}: {subject}"),
             &h1,
             Door::Baker(owner),
             &b,
@@ -3331,6 +3342,22 @@ pub fn load_targets(path: &Path) -> Result<Targets> {
         bail!("{}: changeling is an https:// address", path.display());
     }
     Ok(t)
+}
+
+/// A slice with no PR yet goes by the title cake derives for it: its first intent record's summary
+/// ([`cake_core::qual::for_slice`]), never typed in the plan; with no intent, its id.
+fn planned_title(sl: &cake_core::cut::Slice, records: &[cake_core::qual::Record]) -> String {
+    let files: Vec<String> = sl
+        .take
+        .iter()
+        .map(|t| t.split('#').next().unwrap_or(t).to_string())
+        .collect();
+    let (intents, _) = cake_core::qual::for_slice(&sl.id, &files, records);
+    intents
+        .first()
+        .map(|r| r.summary.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sl.id.clone())
 }
 
 #[cfg(test)]

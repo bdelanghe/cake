@@ -9,27 +9,22 @@ base = "64f5898"
 
 [[slice]]
 id = "self/jj-verbs"
-title = "jj-verbs: the one crate that links jj-lib, and the hunk query"
 take = ["crates/jj-verbs/**"]
 
 [[slice]]
 id = "self/cake-core"
-title = "cake-core: cut file, hunks, resolve, ice and lock, plan, records, shelf"
 take = ["crates/cake-core/**"]
 
 [[slice]]
 id = "self/cake-gh"
-title = "cake-gh: PR and Stack requests, fakehub"
 take = ["crates/cake-gh/**"]
 
 [[slice]]
 id = "self/cli"
-title = "the cake CLI moves into crates/cake"
 take = ["crates/cake/**", "src/**", "tests/**"]
 
 [[slice]]
 id = "self/workspace"
-title = "the workspace, its lockfile and README"
 take = ["Cargo.toml", "Cargo.lock", "README.md"]
 
 [fridge]

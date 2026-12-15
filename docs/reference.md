@@ -33,15 +33,11 @@ qualifier = "pr/cli"            # a tool only pr/cli's own hunk installs; hidden
 
 [[slice]]                       # slices apply in order
 id = "pr/core"                  # stable name (Cake-Slice trailer); never renamed
-title = "feat(core): hunk ids"  # conventional subject
-outcome = "Hunks get stable ids"  # PR title becomes "<n>/<m> <outcome>" (at most title_words words)
 take = ["crates/core/**"]       # what this slice owns: path globs, or path#id for one hunk
 proves = ["ids survive a rebase → tests/ids.rs"]
-prose = "## Why\nIds must not move.\n"   # the baked commit's body, and the PR's prose
 
 [[slice]]
 id = "pr/cli"
-title = "feat(cli): list verb"
 base = "pr/core"                # stands on that slice; omitted = on the one before it
 take = ["crates/cli/**"]
 # PR state lives here: assignees, reviewers, labels
@@ -74,7 +70,7 @@ Every key:
 | | `selects` | named selectors (`cake/selectors/<name>.toml`): it owns the changed lines inside what they find; beside `take` or instead of it (see "Named selectors") |
 | | `base` | the earlier slice it stands on, or the trunk; absent = the previous slice |
 | | `commit` | the slice is a whole commit of the wip's history (its tree is that commit's tree) |
-| | `outcome`, `prose`, `proves` | PR title, baked commit body, the claims it proves (plan data; never in a PR body) |
+| | `proves` | the claims the slice proves (a PR's title and body are never in the plan: `title`, `body`, `prose`, `outcome` and `draft` are refused, see derived-prs.md) |
 | | `assignees`, `reviewers`, `labels` | PR state (a `draft` key in an old plan is read and ignored: every PR opens ready); absent = cake leaves it alone (except the `cake` label, which every PR cake serves carries) |
 | | `head` | pin the branch name of an already-open PR |
 | | `body` | a body for the PR before derivation; `serve pr` replaces it with the derived one |
@@ -219,12 +215,7 @@ Every verb but `unpin`, `signed-serve`, `passkeys`, `serve ui` and `hub proxy` t
 
 ## Where a PR's title and body come from
 
-One account (`derived_wants` in `crates/cake/src/main.rs`, over `cake_gh::wants`, which only holds the plan's defaults): `serve pr` **derives** both and ignores the plan's `body`.
-- **Prose.** If the slice has `prose`, that is the prose (it is also the body of the commit `bake` makes). Otherwise: the commits in `base..wip` that change only the slice's files (outside the fridge; `wip:` and `HOLD` commits are private and never prose). A squashed wip has no per-slice commit, and the body says so.
-- **Title.** The lead commit's subject, else the plan's `title`. With an `outcome` the title is `<n>/<m> <outcome>` and the subject moves to the first line of the body.
-- **Body.** Only qualities: what is now true for a user or the system, in about 150 words, from the slice's intent records (else the plan's `## Why` sentence, else the commits' prose). Never implementation (files, tables, mechanics) or proof (test names, check results, `proves`); `pass` and `fail` claims label the PR but are not printed. A test fails a body that names a path, a test or a check result. See naming.md.
-
-**Gap (not yet true: "the plan is the only owner").** The plan owns title and prose only where it sets `outcome` and `prose`. Without them, `serve pr` reads commit messages from `base..wip` (`crates/cake-core/src/derive.rs`, `rev-list base..wip` then `git log -1` per commit), which assumes a multi-commit wip; with a one-commit wip that touches several slices no commit "changes only this slice's files", so the body says there is no prose. Making the plan the sole owner (no commit reads) is a code change for its own PR.
+One account (`derived_wants` in `crates/cake/src/main.rs`): `serve pr` **derives** a PR's title, body and labels from the slice's intent and claim records (`cake_core::qual::render`), and `bake` derives the slice commit's message from the same intent record. The plan carries no PR text: a plan with `title`, `body`, `prose`, `outcome` or `draft` on a slice is refused when it is loaded (`Cut::load`; `ice`, `ice --check`, `serve pr`, `signed-serve`), naming each slice and key. A slice whose files carry no intent record is held, named, and never sent; no commit message or plan text stands in. See derived-prs.md.
 
 ## Chains
 

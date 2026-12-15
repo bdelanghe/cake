@@ -66,7 +66,7 @@ fn world() -> World {
     std::fs::create_dir_all(work.join("cake/live")).unwrap();
     std::fs::write(
         work.join(PLAN),
-        "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\nnever=['.qual','cake/live/**']\n",
+        "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['b.txt']\n[fridge]\ntake=[]\nnever=['.qual','cake/live/**']\n",
     )
     .unwrap();
     git(&work, &["add", "-A"]);
@@ -517,12 +517,12 @@ fn signed_orders_prints_the_lines_to_queue_with_the_hash_signed_serve_checks() {
 fn pr_1_also(w: &World, fields: &str) {
     let plan = target_field(w, "plan");
     let text = std::fs::read_to_string(&plan).unwrap();
-    assert!(text.contains("title='one'\n"), "{text}");
-    std::fs::write(&plan, text.replace("title='one'\n", &format!("title='one'\n{fields}"))).unwrap();
+    assert!(text.contains("id='pr/1'\n"), "{text}");
+    std::fs::write(&plan, text.replace("id='pr/1'\n", &format!("id='pr/1'\n{fields}"))).unwrap();
 }
 
 #[test]
-fn an_order_names_nobody_while_the_checks_are_not_known_to_pass_and_a_plan_draft_flag_changes_nothing() {
+fn an_order_names_nobody_while_the_checks_are_not_known_to_pass_and_a_plan_draft_flag_is_refused() {
     let people = "reviewers=['ann','bo']\nassignees=['cy']\nlabels=['l1']\n";
     // a new pull request has no passing checks yet: nobody is named above the order, in either
     // form, and the label is still shown
@@ -536,32 +536,23 @@ fn an_order_names_nobody_while_the_checks_are_not_known_to_pass_and_a_plan_draft
         assert!(!out.contains("l1\n"), "{out}");
         assert!(!out.contains("asks for review") && !out.contains("assigns:"), "{out}");
     }
-    // an old plan's `draft = true` is read and ignored: the pull request opens ready, and nobody is
-    // asked; what is sent is what was shown
+    // an old plan's `draft = true` is a static PR value: the order is refused, naming the slice
+    // and the key, and nothing is served
     let w = world();
     pr_1_also(&w, &format!("draft=true\n{people}"));
-    let out = String::from_utf8(orders(&w, &["--slice", "pr/1"]).stdout).unwrap();
-    assert!(out.contains("opens a new pull request ready for review"), "{out}");
-    assert!(!out.contains("draft"), "{out}");
-    assert!(!out.contains("asks for review") && !out.contains("assigns:"), "{out}");
-    let line = out.lines().last().unwrap();
-    inbox(
-        &w,
-        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": line})],
+    let o = orders(&w, &["--slice", "pr/1"]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
     );
-    serve(&w);
-    let calls = std::fs::read_to_string(&w.log).unwrap();
-    assert!(calls.contains("pr/1: served "), "{calls}");
-    for path in ["requested_reviewers", "/assignees"] {
-        assert!(!calls.contains(path), "{path}: {calls}");
-    }
-    assert!(!calls.contains("\"draft\""), "{calls}");
+    assert!(said.contains("static PR values (pr/1: draft)"), "{said}");
+    assert!(!said.contains("opens a new pull request"), "{said}");
 }
 
 #[test]
 fn a_slice_plated_in_the_wip_is_ordered_ready_as_before_and_a_pins_file_in_the_clone_changes_nothing() {
     let w = world();
-    pr_1_also(&w, "draft=true\n");
     pin_the_plan(&w);
     let unplated = String::from_utf8(orders(&w, &["--slice", "pr/1"]).stdout).unwrap();
     assert!(unplated.contains("opens a new pull request ready for review"), "{unplated}");
@@ -1331,7 +1322,7 @@ fn the_plan_is_the_one_committed_in_the_pinned_wip_and_no_file_on_disk_changes_i
     assert!(before.contains("all 2 slices of cake/live/pr.toml from wip "), "{before}");
     std::fs::write(w.state.parent().unwrap().join("unpinned"), "").unwrap();
     let text = std::fs::read_to_string(&plan).unwrap();
-    let people = text.replace("title='one'\n", "title='one'\nreviewers=['ann']\n");
+    let people = text.replace("id='pr/1'\n", "id='pr/1'\nreviewers=['ann']\n");
     assert_ne!(people, text);
     // a plan edited on disk and not committed: the order is the same to the byte, nobody is asked
     std::fs::write(&plan, &people).unwrap();
@@ -2293,8 +2284,8 @@ fn clax_wip(w: &World) {
     std::fs::write(
         p.join(PLAN),
         "[meta]\nbase='main'\n\
-         [[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','Cargo.toml','Cargo.lock','crates/clax-bot/**']\n\
-         [[slice]]\nid='pr/2'\ntitle='two'\ntake=['b.txt','crates/clax-fleet/**']\n\
+         [[slice]]\nid='pr/1'\ntake=['a.txt','Cargo.toml','Cargo.lock','crates/clax-bot/**']\n\
+         [[slice]]\nid='pr/2'\ntake=['b.txt','crates/clax-fleet/**']\n\
          [fridge]\ntake=[]\nnever=['.qual','cake/live/**']\n",
     )
     .unwrap();

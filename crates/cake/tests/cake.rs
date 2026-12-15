@@ -191,11 +191,9 @@ fn every_unit_in_exactly_one_owner_and_a_hunk_selector_splits_a_shared_file() {
         r#"
 [[slice]]
 id = "pr/1"
-title = "one"
 take = ["a.txt", "shared.txt#{first}"]
 [[slice]]
 id = "pr/2"
-title = "two"
 take = ["shared.txt", "new.txt"]
 [hold]
 take = []
@@ -215,7 +213,7 @@ take = []
 fn an_unclaimed_unit_is_unassigned_and_fails() {
     let d = repo();
     let us = units(d.path(), "main", "wip").unwrap();
-    let c = cut("[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt']\n[hold]\ntake=['new.txt']\n");
+    let c = cut("[[slice]]\nid='pr/1'\ntake=['a.txt']\n[hold]\ntake=['new.txt']\n");
     let p = resolve(&us, &c).unwrap_err();
     assert_eq!(
         p.iter()
@@ -230,7 +228,7 @@ fn equal_strength_claims_are_contested_not_tie_broken() {
     let d = repo();
     let us = units(d.path(), "main", "wip").unwrap();
     let c = cut(
-        "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt','shared.txt','new.txt']\n[[slice]]\nid='pr/2'\ntitle='t'\ntake=['a.txt']\n[hold]\ntake=[]\n",
+        "[[slice]]\nid='pr/1'\ntake=['a.txt','shared.txt','new.txt']\n[[slice]]\nid='pr/2'\ntake=['a.txt']\n[hold]\ntake=[]\n",
     );
     let p = resolve(&us, &c).unwrap_err();
     assert!(
@@ -244,7 +242,7 @@ fn a_vanished_hunk_selector_and_a_bad_base_are_named() {
     let d = repo();
     let us = units(d.path(), "main", "wip").unwrap();
     let c = cut(
-        "[[slice]]\nid='pr/1'\ntitle='t'\nbase='pr/9'\ntake=['a.txt','shared.txt','new.txt','a.txt#deadbeef0000']\n[hold]\ntake=[]\n",
+        "[[slice]]\nid='pr/1'\nbase='pr/9'\ntake=['a.txt','shared.txt','new.txt','a.txt#deadbeef0000']\n[hold]\ntake=[]\n",
     );
     let p = resolve(&us, &c).unwrap_err();
     assert!(p.iter().any(|x| matches!(x, Problem::BadBase { .. })));
@@ -256,7 +254,7 @@ fn a_glob_loses_to_an_exact_path() {
     let d = repo();
     let us = units(d.path(), "main", "wip").unwrap();
     let c = cut(
-        "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['*.txt']\n[[slice]]\nid='pr/2'\ntitle='t'\ntake=['new.txt']\n[hold]\ntake=[]\n",
+        "[[slice]]\nid='pr/1'\ntake=['*.txt']\n[[slice]]\nid='pr/2'\ntake=['new.txt']\n[hold]\ntake=[]\n",
     );
     let owned = resolve(&us, &c).unwrap();
     assert_eq!(owned["pr/2"].len(), 1);
@@ -269,7 +267,7 @@ fn slice_writes_a_patch_and_tree_per_slice_and_the_stack_ends_at_wips_tree() {
     use cake_core::tree::slice;
     let d = repo();
     let c = cut(
-        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt']\n[box]\ntake=['new.txt']\nwhy='held'\n",
+        "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt']\n[box]\ntake=['new.txt']\nwhy='held'\n",
     );
     let out = tempfile::tempdir().unwrap();
     let made = slice(d.path(), "main", "wip", &c, out.path()).unwrap();
@@ -301,7 +299,7 @@ fn crlf_lines_survive_the_cut() {
     git(p, &["add", "-A"]);
     git(p, &["commit", "-qm", "crlf"]);
     let c = cut(
-        "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['crlf.txt']\n[box]\ntake=['a.txt','shared.txt','new.txt']\n",
+        "[[slice]]\nid='pr/1'\ntake=['crlf.txt']\n[box]\ntake=['a.txt','shared.txt','new.txt']\n",
     );
     tree_check(p, "main", "wip", &c).unwrap();
 }
@@ -366,13 +364,13 @@ fn jj_lib_ices_files_by_fileset_on_tree_ids() {
     );
 }
 
-const PLAN: &str = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt','shared.txt']\n[fridge]\ntake=['new.txt']\nwhy='held'\n";
+const PLAN: &str = "[[slice]]\nid='pr/1'\ntake=['a.txt','shared.txt']\n[fridge]\ntake=['new.txt']\nwhy='held'\n";
 
 #[test]
 fn the_fridge_table_is_named_fridge_and_the_old_box_and_hold_names_still_parse() {
     for name in ["fridge", "box", "hold"] {
         let c = cut(&format!(
-            "[[slice]]\nid='a'\ntitle='t'\ntake=['x']\n[{name}]\ntake=['y']\n"
+            "[[slice]]\nid='a'\ntake=['x']\n[{name}]\ntake=['y']\n"
         ));
         assert_eq!(c.fridge.take, ["y"], "[{name}]");
     }
@@ -403,7 +401,7 @@ fn ice_computes_a_lock_that_pins_plan_commits_and_every_step_tree() {
 fn a_cake_with_an_unclaimed_hunk_is_not_iced_and_names_the_crumbs() {
     use cake_core::lock::ice;
     let d = repo();
-    let p = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt']\n[box]\ntake=['new.txt']\n";
+    let p = "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[box]\ntake=['new.txt']\n";
     let why = ice(d.path(), "main", "wip", p, &cut(p)).unwrap_err();
     assert!(!why.is_empty());
     assert!(why.iter().any(|w| w.contains("shared.txt")), "{why:?}");
@@ -453,7 +451,7 @@ fn ice_check_is_read_only_and_fails_without_a_matching_lock() {
 
 /// A wip keeps its lock in its tree under `[fridge] never = ['cake/live/**']`: `cake ice` on the
 /// wip, then the lock committed on top. The plan sits untracked beside the tree.
-const LIVE_PLAN: &str = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt','shared.txt']\n[fridge]\ntake=['new.txt']\nwhy='held'\nnever=['cake/live/**']\n";
+const LIVE_PLAN: &str = "[[slice]]\nid='pr/1'\ntake=['a.txt','shared.txt']\n[fridge]\ntake=['new.txt']\nwhy='held'\nnever=['cake/live/**']\n";
 
 fn iced_with_lock_on_top() -> tempfile::TempDir {
     let d = repo();
@@ -619,7 +617,7 @@ fn every_verb_speaks_json_with_the_same_structs() {
 #[test]
 fn a_cake_that_is_not_iced_says_so_in_json_and_exits_nonzero() {
     let d = repo();
-    let p = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt']\n[fridge]\ntake=['new.txt']\n";
+    let p = "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[fridge]\ntake=['new.txt']\n";
     std::fs::write(d.path().join("plan.toml"), p).unwrap();
     let (ok, v) = cake_json(d.path(), &["ice"]);
     assert!(!ok);
@@ -648,7 +646,7 @@ fn crumbs_propose_prints_draft_slices_and_leaves_the_plan_alone() {
     std::fs::write(p.join(".qual"), tagged + "\n").unwrap();
     git(p, &["add", "-A"]);
     git(p, &["commit", "-qm", "records"]);
-    let before = "[[slice]]\nid='pr/1'\ntitle='t'\ntake=['a.txt']\n[fridge]\ntake=['new.txt']\nnever=['.qual']\n";
+    let before = "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[fridge]\ntake=['new.txt']\nnever=['.qual']\n";
     std::fs::write(p.join("plan.toml"), before).unwrap();
     let (ok, v) = cake_json(p, &["crumbs", "--propose"]);
     assert!(ok, "{v}");
@@ -709,7 +707,7 @@ fn serve_pr_to_an_empathic_repository_refuses_a_plan_that_is_not_empathic() {
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let plan = |meta: &str| {
         let text =
-            format!("{meta}[[slice]]\nid='pr/1'\ntitle='all'\ntake=['**']\n[fridge]\ntake=[]\n");
+            format!("{meta}[[slice]]\nid='pr/1'\ntake=['**']\n[fridge]\ntake=[]\n");
         std::fs::write(p.join("plan.toml"), &text).unwrap();
         text
     };
@@ -792,7 +790,7 @@ fn move_sends_one_hunk_to_another_owner_and_the_cake_stays_iced() {
     let us = units(d.path(), "main", "wip").unwrap();
     let hunk = us.iter().find(|u| u.path == "shared.txt").unwrap();
     let sel = format!("shared.txt#{}", hunk.id);
-    let plan = "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['new.txt']\n[fridge]\ntake=[]\n";
+    let plan = "[[slice]]\nid='pr/1'\ntake=['a.txt','shared.txt']\n[[slice]]\nid='pr/2'\ntake=['new.txt']\n[fridge]\ntake=[]\n";
     let moved = move_hunk(plan, &sel, "pr/2").unwrap();
     let c = cut(&moved);
     assert!(c.slices[1].take.contains(&sel), "{moved}");
@@ -952,15 +950,14 @@ fn only_jj_verbs_links_jj_lib() {
 }
 
 #[test]
-fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() {
-    let d = repo();
+fn a_pinned_slice_holds_its_derived_pr_body_still_until_it_is_unpinned() {
+    let d = intended();
     let p = d.path();
-    let plan = |title: &str| {
-        format!(
-            "[[slice]]\nid='pr/1'\ntitle='{title}'\noutcome='A5 is kept'\ndraft=true\nprose=\"## Why\\nA5 was lost on export, which mattered: {title}.\\n\\n## What changes\\n- a.txt\"\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ndraft=true\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n"
-        )
-    };
-    std::fs::write(p.join("plan.toml"), plan("fix(a): a5 survives")).unwrap();
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
+    )
+    .unwrap();
     let cake = |a: &[&str]| {
         cake_bin()
             .current_dir(p)
@@ -974,45 +971,28 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
     };
-    // planning: the glance says planning, and the PR is opened ready all the same
     let v = serve();
-    let body = v["requests"][0]["body"]["body"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(body.starts_with("A5 was lost on export,"), "{body}");
-    assert!(
-        !body.contains("planning") && !body.contains("a.txt"),
-        "a body states qualities, not status or files: {body}"
-    );
     assert!(
         v["requests"][0]["body"].get("draft").is_none(),
-        "a plan draft flag changes nothing: every PR is opened ready"
+        "every PR is opened ready"
     );
-    // pin: the glance says pinned
+    // pin: ice --check holds pr/1's PR body still
     assert!(cake(&["ice"]).status.success());
     let o = cake(&["plate", "pr/1"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(String::from_utf8_lossy(&o.stdout).contains("pr/1: plated at tree"));
-    let v = serve();
-    assert!(
-        !v["requests"][0]["body"]["body"]
-            .as_str()
-            .unwrap()
-            .contains("pinned"),
-        "a pin is the stack's business, not the body's"
-    );
-    assert!(
-        v["requests"][0]["body"].get("draft").is_none(),
-        "pinned is ready for review"
-    );
-    assert!(
-        but_labels(&v)[1]["body"].get("draft").is_none(),
-        "pr/2 is still planning, and ready all the same"
-    );
+    assert!(serve()["requests"][0]["body"].get("draft").is_none(), "pinned is ready for review");
     assert!(cake(&["ice", "--check"]).status.success());
-    // a pinned slice's PR body may not move: the plan's subject changes, ice --check fails
-    std::fs::write(p.join("plan.toml"), plan("fix(a): a5 is kept on export")).unwrap();
+    // pr/1's intent record gains a why: its derived PR body moves, ice --check fails
+    let q = [
+        r#"{"metabox":"1","type":"annotation","subject":"a.txt","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"i1","body":{"kind":"intent","summary":"A changes","detail":"A5 was lost on export."}}"#.to_string(),
+        intent("i2", "shared.txt", "Shared changes"),
+        intent("i3", "new.txt", "New file"),
+    ]
+    .join("\n");
+    std::fs::write(p.join(".qual"), q + "\n").unwrap();
+    git(p, &["add", ".qual"]);
+    git(p, &["commit", "-qm", "intent moves"]);
     assert!(cake(&["ice"]).status.success());
     let o = cake(&["ice", "--check"]);
     assert!(!o.status.success());
@@ -1025,9 +1005,9 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
 
 #[test]
 fn expect_plan_refuses_unless_the_requests_are_the_approved_ones() {
-    let d = repo();
+    let d = intended();
     let p = d.path();
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
     let run = |extra: &[&str]| {
         cake_bin()
             .current_dir(p)
@@ -1054,8 +1034,8 @@ fn expect_plan_refuses_unless_the_requests_are_the_approved_ones() {
     let sha = v["plan_sha256"].as_str().unwrap().to_string();
     assert_eq!(sha.len(), 64);
     assert!(run(&["--expect-plan", &sha]).status.success());
-    // the plan moves (a new outcome): the approved hash no longer matches, nothing is served
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing, renamed'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    // the plan moves (pr/1 takes shared.txt too): the approved hash no longer matches, nothing is served
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntake=['a.txt','shared.txt']\n[[slice]]\nid='pr/2'\ntake=['new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
     let o = run(&["--expect-plan", &sha]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("the plan changed since it was approved"));
@@ -1067,7 +1047,7 @@ fn expect_plan_refuses_unless_the_requests_are_the_approved_ones() {
 fn a_gate_flag_given_without_a_value_refuses_instead_of_opening_the_gate() {
     let d = repo();
     let p = d.path();
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
     let run = |verb: &[&str], extra: &[&str]| {
         cake_bin()
             .current_dir(p)
@@ -1114,8 +1094,8 @@ fn a_gate_flag_given_without_a_value_refuses_instead_of_opening_the_gate() {
 
 #[test]
 fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
-    let d = repo();
-    std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\nreviewers=['octo']\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\noutcome='Second thing'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    let d = intended();
+    std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\nreviewers=['octo']\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
     let run = |extra: &[&str]| {
         let o = cake_bin()
             .current_dir(d.path())
@@ -1150,51 +1130,39 @@ fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
     let paths: Vec<&str> = reqs.iter().map(|r| r["path"].as_str().unwrap()).collect();
     assert_eq!(paths, ["/repos/o/r/pulls"]);
     assert_eq!(
-        reqs[0]["body"]["title"], "1/2 First thing",
+        reqs[0]["body"]["title"], "A changes",
         "its place in the whole plan"
     );
 }
 
 #[test]
-fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_the_body() {
-    let d = repo();
-    std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='fix(a): a5 survives'\noutcome='A5 is kept'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
-    let o = cake_bin()
-        .current_dir(d.path())
-        .args([
-            "serve",
-            "pr",
-            "--wip",
-            "wip",
-            "--plan",
-            "plan.toml",
-            "--github-repo",
-            "o/r",
-            "--dry-run",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["requests"][0]["body"]["title"], "1/2 A5 is kept");
-    assert!(
-        !v["requests"][0]["body"]["body"]
-            .as_str()
-            .unwrap()
-            .contains("fix(a)"),
-        "the subject is neither title nor body"
-    );
-    assert_eq!(
-        but_labels(&v)[1]["body"]["title"], "two",
-        "no outcome: the subject stays the title"
-    );
+fn a_plan_with_static_pr_values_is_refused_naming_the_slice_and_the_key() {
+    let d = intended();
+    std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\noutcome='A5 is kept'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\nprose='by hand'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
+    for verb in [
+        &["serve", "pr", "--github-repo", "o/r", "--dry-run", "--json"][..],
+        &["ice", "--check"][..],
+    ] {
+        let o = cake_bin()
+            .current_dir(d.path())
+            .args(verb)
+            .args(["--wip", "wip", "--plan", "plan.toml"])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{verb:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("static PR values (pr/1: outcome, pr/2: title, pr/2: prose)"),
+            "{verb:?}: {err}"
+        );
+        assert!(err.contains("intent record"), "{verb:?}: {err}");
+    }
 }
 
 #[test]
 fn serve_pr_dry_run_prints_the_requests_and_sends_nothing() {
     let d = repo();
-    std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
     let run = |extra: &[&str]| {
         cake_bin()
             .current_dir(d.path())
@@ -1232,7 +1200,7 @@ fn serve_pr_dry_run_prints_the_requests_and_sends_nothing() {
     // a cake that is not iced is not served
     std::fs::write(
         d.path().join("plan.toml"),
-        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[fridge]\ntake=[]\n",
+        "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[fridge]\ntake=[]\n",
     )
     .unwrap();
     let o = run(&["--github-repo", "o/r", "--dry-run"]);
@@ -1246,15 +1214,15 @@ fn serve_pr_dry_run_prints_the_requests_and_sends_nothing() {
 
 #[test]
 fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() {
-    let d = repo();
+    let d = intended();
     let p = d.path();
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
     // what is open: pr/1's PR, on a fakehub (its replies follow the published shapes)
     let mut f = cake_gh::Fake::default();
     f.handle(
         "POST",
         "/repos/o/r/pulls",
-        serde_json::json!({"head": "cake/pr/1", "base": "main", "title": "one", "body": ""}),
+        serde_json::json!({"head": "cake/pr/1", "base": "main", "title": "A changes", "body": ""}),
     )
     .unwrap();
     let (_, open) = f
@@ -1319,11 +1287,8 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         "{v}"
     );
     assert!(
-        !reqs[0]["body"]["body"]
-            .as_str()
-            .unwrap()
-            .contains("cake/pr/2"),
-        "a body never names the stack's mechanics"
+        !reqs[0]["body"]["body"].as_str().unwrap().is_empty(),
+        "the body derived from pr/1's intent record"
     );
     assert_eq!(reqs[1]["body"]["base"], "cake/pr/1");
     assert_eq!(
@@ -1373,7 +1338,7 @@ fn a_branch_github_rewrote_with_the_same_tree_is_reconciled_and_a_different_tree
     let p = d.path();
     std::fs::write(
         p.join("plan.toml"),
-        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
+        "[[slice]]\nid='pr/1'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
     )
     .unwrap();
     let cake = |a: &[&str], gh: &Path| {
@@ -1420,7 +1385,7 @@ fn serve_pr_json_is_one_json_document_when_it_posts_the_cake_slice_proof() {
     let p = d.path();
     std::fs::write(
         p.join("plan.toml"),
-        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
+        "[[slice]]\nid='pr/1'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
     )
     .unwrap();
     let o = cake_bin()
@@ -1466,7 +1431,7 @@ fn serve_pr_json_is_one_json_document_when_it_posts_the_cake_slice_proof() {
 fn serve_pr_stops_when_a_slice_branch_requires_signed_commits() {
     let d = intended();
     let p = d.path();
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
     // the rules reply is recorded: a bdelanghe/cake branch whose ruleset requires signatures
     let rules = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
         "../cake-gh/tests/golden/github/rules/bdelanghe-cake-golden-required-signatures.json",
@@ -1524,7 +1489,7 @@ fn serve_pr_stops_when_a_slice_branch_requires_signed_commits() {
 fn serve_pr_to_github_sends_nothing_until_every_slice_branch_is_pushed() {
     let d = intended();
     let p = d.path();
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
     // a stand-in gh: every GET answers 404 (no PRs, no branches) and every call is logged
     let log = p.join("gh.log");
     let gh = p.join("gh");
@@ -1573,8 +1538,7 @@ fn serve_pr_to_github_sends_nothing_until_every_slice_branch_is_pushed() {
 fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_intent() {
     let d = repo();
     let p = d.path();
-    // pr/2's files carry an intent (and a claim); pr/1's (a.txt) carry none, so its plan text
-    // (outcome, prose) is not enough: it is held
+    // pr/2's files carry an intent (and a claim); pr/1's (a.txt) carry none: it is held
     let q = [
         intent("int2", "new.txt", "Add the new file"),
         r#"{"metabox":"1","type":"annotation","subject":"shared.txt:2","issuer":"seat:t","created_at":"2026-12-02T00:00:01Z","id":"pass9","body":{"kind":"pass","summary":"S2 checked","ref":"git:abc","tags":["slice:pr/2"]}}"#.to_string(),
@@ -1585,7 +1549,7 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
     std::fs::write(p.join(".qual"), q + "\n").unwrap();
     git(p, &["add", "-A"]);
     git(p, &["commit", "-qm", "intents"]);
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\noutcome='First thing'\nprose=\"## Why\\nBecause.\"\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
     let log = p.join("gh.log");
     let gh = p.join("gh");
     std::fs::write(
@@ -1654,7 +1618,7 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
 fn ice_check_fails_when_github_drifted_from_what_the_cake_derives() {
     let d = repo();
     let p = d.path();
-    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntitle='one'\nreviewers=[]\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\nreviewers=[]\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
     let cake = |a: &[&str]| {
         cake_bin()
             .current_dir(p)
@@ -1735,7 +1699,7 @@ fn ice_check_fails_when_github_drifted_from_what_the_cake_derives() {
 fn a_slice_based_on_the_trunk_is_valid_and_independent() {
     use cake_core::lock::ice;
     let d = repo();
-    let p = "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='solo'\nbase='main'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n";
+    let p = "[meta]\nbase='main'\n[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\nbase='main'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n";
     assert!(ice(d.path(), "main", "wip", p, &cut(p)).is_ok());
 }
 
@@ -1789,7 +1753,7 @@ fn serve_pr_against_a_spawned_fakehub() {
         Err(_) => {
             fixture = intended();
             let plan = fixture.path().join("plan.toml");
-            std::fs::write(&plan, "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
+            std::fs::write(&plan, "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
             (
                 fixture.path().display().to_string(),
                 "main".into(),
@@ -1858,7 +1822,7 @@ fn shelf_cake(extra: &str) -> tempfile::TempDir {
     let d = repo();
     std::fs::write(
         d.path().join("plan.toml"),
-        format!("[meta]\nbase='main'\n{extra}\n[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt']\n[fridge]\ntake=['new.txt']\nwhy='waiting on review'\nsince='2026-08-01'\n"),
+        format!("[meta]\nbase='main'\n{extra}\n[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt']\n[fridge]\ntake=['new.txt']\nwhy='waiting on review'\nsince='2026-08-01'\n"),
     )
     .unwrap();
     d
@@ -1967,7 +1931,7 @@ fn parse_day(s: &str) -> u64 {
 
 // ---- toss, undo, new --from-pop --------------------------------------------------------------
 
-const TOSS_PLAN: &str = "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n";
+const TOSS_PLAN: &str = "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n";
 
 fn tree_of(d: &Path, rev: &str) -> String {
     let o = Command::new("git")
@@ -2033,7 +1997,7 @@ fn toss_is_a_dry_run_that_says_what_would_go_and_apply_removes_the_slice_and_und
 #[test]
 fn toss_refuses_an_unknown_slice_and_a_slice_others_are_based_on_and_never_the_fridge_unnamed() {
     let d = repo();
-    let plan = "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\nbase='pr/1'\ntake=['shared.txt']\n[fridge]\ntake=['new.txt']\n";
+    let plan = "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\nbase='pr/1'\ntake=['shared.txt']\n[fridge]\ntake=['new.txt']\n";
     std::fs::write(d.path().join("plan.toml"), plan).unwrap();
     let (ok, err, _) = cake_at(d.path(), &["toss", "pr/9", "--apply"], 1);
     assert!(!ok && err.contains("pr/9"), "{err}");
@@ -2239,7 +2203,7 @@ fn a_later_insert_hunk_taken_alone_lands_at_its_base_line() {
     let us = units(p, "main", "wip").unwrap();
     assert_eq!(us.len(), 2);
     let c = cut(&format!(
-        "[[slice]]\nid = \"pr/b\"\ntitle = \"b\"\ntake = [\"f#{}\"]\n[fridge]\ntake = [\"f\"]\n",
+        "[[slice]]\nid = \"pr/b\"\ntake = [\"f#{}\"]\n[fridge]\ntake = [\"f\"]\n",
         us[1].id
     ));
     let out = tempfile::tempdir().unwrap();
@@ -2275,7 +2239,7 @@ fn hunk_ids_survive_edits_elsewhere_and_a_rewritten_hunk_is_named() {
     };
     let (s2, s18) = (id_of(&us, "S2"), id_of(&us, "S18"));
     let c = cut(&format!(
-        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt#{s2}']\n[[slice]]\nid='pr/2'\ntitle='two'\ntake=['shared.txt#{s18}','new.txt']\n[fridge]\ntake=[]\n"
+        "[[slice]]\nid='pr/1'\ntake=['a.txt','shared.txt#{s2}']\n[[slice]]\nid='pr/2'\ntake=['shared.txt#{s18}','new.txt']\n[fridge]\ntake=[]\n"
     ));
     tree_check(p, "main", "wip", &c).unwrap();
     // the author edits the wip again: three lines inserted above S18 (which moves down), and a
@@ -2471,7 +2435,7 @@ fn serve_sends_a_branch_as_the_base_and_refuses_an_empty_slice() {
 
     // a slice that claims nothing has no PR: refused by name, nothing printed as a request
     let empty = format!(
-        "{text}\n[[slice]]\nid = \"pr/nothing\"\ntitle = \"nothing\"\nbase = \"origin/main\"\ntake = [\"nothing/**\"]\n"
+        "{text}\n[[slice]]\nid = \"pr/nothing\"\nbase = \"origin/main\"\ntake = [\"nothing/**\"]\n"
     )
     .replace("[fridge]\ntake = []\n", "")
     + "\n[fridge]\ntake = []\n";
@@ -2490,7 +2454,7 @@ fn fetch_and_status_read_through_gh_with_gets_for_the_plans_branches_only() {
     let p = d.path();
     std::fs::write(
         p.join("plan.toml"),
-        "[[slice]]\nid='pr/1'\ntitle='one'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\n",
+        "[[slice]]\nid='pr/1'\ntake=['a.txt','shared.txt','new.txt']\n[fridge]\ntake=[]\n",
     )
     .unwrap();
     // a stand-in gh: nothing is open (every list is empty); each call is logged
@@ -2587,7 +2551,7 @@ fn cake_select_prints_a_selection_and_ice_records_and_reuses_it() {
     .unwrap();
     std::fs::write(
         p.join("plan.toml"),
-        "[[slice]]\nid = \"s1\"\ntitle = \"retry\"\nselects = [\"retry\", \"later\"]\n\n[[slice]]\nid = \"s2\"\ntitle = \"rest\"\ntake = [\"src/**\"]\n\n[fridge]\ntake = []\n",
+        "[[slice]]\nid = \"s1\"\nselects = [\"retry\", \"later\"]\n\n[[slice]]\nid = \"s2\"\ntake = [\"src/**\"]\n\n[fridge]\ntake = []\n",
     )
     .unwrap();
     let cake = |a: &[&str]| {
@@ -2721,7 +2685,7 @@ fn cake_ice_and_show_print_the_pressure() {
     let plan = |s2_take: &str| {
         std::fs::write(
             p.join("plan.toml"),
-            format!("[[slice]]\nid = \"s1\"\ntitle = \"retry\"\nselects = [\"retry\", \"later\"]\n\n[[slice]]\nid = \"s2\"\ntitle = \"rest\"\ntake = [{s2_take}]\n\n[fridge]\ntake = []\nnever = [\".qual\"]\n"),
+            format!("[[slice]]\nid = \"s1\"\nselects = [\"retry\", \"later\"]\n\n[[slice]]\nid = \"s2\"\ntake = [{s2_take}]\n\n[fridge]\ntake = []\nnever = [\".qual\"]\n"),
         )
         .unwrap()
     };
@@ -2825,7 +2789,7 @@ fn cake_ice_and_show_print_the_pressure() {
     // a plan that selects nothing has no pressure
     std::fs::write(
         p.join("plan.toml"),
-        "[[slice]]\nid = \"s1\"\ntitle = \"all\"\ntake = [\"src/**\"]\n\n[fridge]\ntake = []\nnever = [\".qual\"]\n",
+        "[[slice]]\nid = \"s1\"\ntake = [\"src/**\"]\n\n[fridge]\ntake = []\nnever = [\".qual\"]\n",
     )
     .unwrap();
     let (ok, out, err) = cake(&["ice"]);

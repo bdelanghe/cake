@@ -84,7 +84,7 @@ pub fn is_empathic_nix(path: &str) -> bool {
 #[derive(Debug, Deserialize, Clone)]
 pub struct Slice {
     pub id: String,
-    /// A derived plan writes none: its PR's title is its intent record's.
+    /// Read only to refuse it ([`Cut::static_values`]): a PR's title is its intent record's.
     #[serde(default)]
     pub title: String,
     /// The earlier slice this one stacks on; absent = the previous slice (or the base).
@@ -143,9 +143,55 @@ pub struct Hold {
     pub never: Vec<String>,
 }
 
+/// What a plan holder does instead of a static PR value: the migration every refusal names.
+pub const DERIVED_HOW: &str = "a PR's title, body and branch are derived from the slice's intent and claim records: move the text into an intent record (`qualifier record intent <file> \"<summary>\" --detail \"<why>\" --tag slice:<id>`) and drop the key from the plan (docs/derived-prs.md)";
+
 impl Cut {
+    /// The plan as written, whatever it carries: for cake's own rewrites of a plan (`move`,
+    /// `toss`, `chain_by_deps`) and for tests. A plan a verb acts on is read with [`Cut::load`].
     pub fn parse(text: &str) -> anyhow::Result<Cut> {
         Ok(toml::from_str(text)?)
+    }
+
+    /// The plan a verb acts on: [`Cut::parse`], refused when it carries a static PR value
+    /// ([`Cut::static_values`]). Every PR field is derived (Bobby, 2026-12-15: "force the pr to
+    /// be fully derived by cake. no static values in a toml").
+    pub fn load(text: &str) -> anyhow::Result<Cut> {
+        let cut = Cut::parse(text)?;
+        cut.refuse_static()?;
+        Ok(cut)
+    }
+
+    /// Every static PR value the plan carries, as `<slice>: <key>`: a slice's `title`, `body`,
+    /// `prose`, `outcome` or `draft`, each a field of its PR typed by hand instead of derived from
+    /// its records. (The branch, `head` and `[meta] branch`'s `{n}`, is derived next.)
+    pub fn static_values(&self) -> Vec<String> {
+        let mut out = vec![];
+        for s in &self.slices {
+            let keys = [
+                ("title", !s.title.is_empty()),
+                ("body", s.body.is_some()),
+                ("prose", s.prose.is_some()),
+                ("outcome", s.outcome.is_some()),
+                ("draft", s.draft.is_some()),
+            ];
+            for (k, _) in keys.iter().filter(|(_, there)| *there) {
+                out.push(format!("{}: {k}", s.id));
+            }
+        }
+        out
+    }
+
+    /// An error naming every static PR value ([`Cut::static_values`]) and what to do instead.
+    pub fn refuse_static(&self) -> anyhow::Result<()> {
+        let found = self.static_values();
+        if found.is_empty() {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "the plan carries static PR values ({}); {DERIVED_HOW}",
+            found.join(", ")
+        )
     }
 
     /// The branch a PR on the base goes into: `[meta] trunk`, else `[meta] base`, else `main`. The
@@ -311,5 +357,22 @@ mod tests {
         assert_eq!(plan("repo = \"empathic/clax\"").refuses_target("empathic/clax"), None);
         assert_eq!(plan("").refuses_target("bdelanghe/clax"), None);
         assert_eq!(plan("repo = \"bdelanghe/x\"").refuses_target("bdelanghe/clax"), None);
+    }
+
+    #[test]
+    fn a_plan_with_static_pr_values_is_refused_at_load_naming_each_slice_and_key() {
+        let text = "[[slice]]\nid='a'\ntitle='feat: a'\ndraft=true\ntake=['a']\n[[slice]]\nid='b'\nprose='why'\noutcome='B'\ntake=['b']\n[[slice]]\nid='c'\ntake=['c']\n[fridge]\ntake=[]\n";
+        let cut = Cut::parse(text).unwrap();
+        assert_eq!(
+            cut.static_values(),
+            ["a: title", "a: draft", "b: prose", "b: outcome"]
+        );
+        let err = Cut::load(text).unwrap_err().to_string();
+        assert!(
+            err.contains("static PR values (a: title, a: draft, b: prose, b: outcome)"),
+            "{err}"
+        );
+        assert!(err.contains("intent record"), "{err}");
+        assert!(Cut::load("[[slice]]\nid='c'\ntake=['c']\n[fridge]\ntake=[]\n").is_ok());
     }
 }

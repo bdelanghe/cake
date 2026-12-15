@@ -27,10 +27,9 @@ fn the_readme_example_plan_parses_with_every_key_it_shows() {
     assert_eq!(c.slices.len(), 2);
     let core = &c.slices[0];
     assert_eq!(core.id, "pr/core");
-    assert_eq!(core.outcome.as_deref(), Some("Hunks get stable ids"));
+    assert!(c.static_values().is_empty(), "the example carries no PR text");
     assert_eq!(core.take, vec!["crates/core/**"]);
     assert_eq!(core.proves.len(), 1);
-    assert!(core.prose.is_some());
     let cli = &c.slices[1];
     assert_eq!(cli.base.as_deref(), Some("pr/core"));
     // every PR opens ready, so the example names no draft

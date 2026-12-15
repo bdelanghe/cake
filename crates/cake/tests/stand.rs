@@ -1338,7 +1338,7 @@ fn a_plan_that_cuts_by_commit_refuses_flatten() {
     write(
         &w.work,
         "cake/slice/pr.toml",
-        "[meta]\nbase = 'main'\n\n[[slice]]\nid = 'one'\ntitle = 'one'\ncommit = 'abc'\ntake = []\n",
+        "[meta]\nbase = 'main'\n\n[[slice]]\nid = 'one'\ncommit = 'abc'\ntake = []\n",
     );
     git(&w.work, &["add", "-A"]);
     git(&w.work, &["commit", "-q", "-m", "plan"]);
@@ -1347,7 +1347,7 @@ fn a_plan_that_cuts_by_commit_refuses_flatten() {
     assert!(!o.status.success());
     let text = String::from_utf8_lossy(&o.stdout).to_string();
     assert!(
-        text.contains("cuts slices by commit") && text.contains("cake/slice/pr.toml:7"),
+        text.contains("cuts slices by commit") && text.contains("cake/slice/pr.toml:6"),
         "{text}"
     );
     assert_eq!(w.refs(), before);
@@ -1976,8 +1976,8 @@ fn world_with_a_live_plan() -> W {
         LIVE,
         "[meta]\nbase = \"origin/main\"\ntrunk = \"main\"\n\n\
          # the first slice was \"f.txt:+7\" when it was cut\n\
-         [[slice]]\nid = \"one\"\ntitle = \"one\"\ntake = [\"a.txt\", \"b.txt\", \"f.txt:+7\"]\n\n\
-         [[slice]]\nid = \"two\"\ntitle = \"two\"\ntake = [\"f.txt:-15\", \"f.txt:+16\"]\n\n\
+         [[slice]]\nid = \"one\"\ntake = [\"a.txt\", \"b.txt\", \"f.txt:+7\"]\n\n\
+         [[slice]]\nid = \"two\"\ntake = [\"f.txt:-15\", \"f.txt:+16\"]\n\n\
          [fridge]\ntake = []\nnever = [\"cake/live/**\"]\n",
     );
     // the lock names a commit of the wip that already holds the plan
