@@ -131,6 +131,16 @@ impl Lang {
         }
     }
 
+    /// `<grammar crate>@<version>`, as a qualifier names registry's selector pins its grammar
+    /// (`tree-sitter-rust@0.24.2`).
+    pub fn grammar_at(self) -> String {
+        let v = VERSIONS
+            .iter()
+            .find(|(c, _)| *c == self.grammar())
+            .map_or("", |(_, v)| v);
+        format!("{}@{v}", self.grammar())
+    }
+
     /// Its grammar crate, as [`VERSIONS`] names it.
     fn grammar(self) -> &'static str {
         match self {
@@ -447,11 +457,16 @@ struct Compiled {
 }
 
 fn compile(lang: Lang, query: &str) -> Result<Compiled> {
+    compile_for(lang, query, "item")
+}
+
+/// [`compile`], its spans the nodes captured as `@<capture>`.
+fn compile_for(lang: Lang, query: &str, capture: &str) -> Result<Compiled> {
     let q = tree_sitter::Query::new(&lang.get_ts_language(), query)
         .map_err(|e| anyhow!("the query does not compile for {}: {e}", lang.name()))?;
-    let item = q
-        .capture_index_for_name("item")
-        .ok_or_else(|| anyhow!("the query captures no @item (the spans are its @item nodes)"))?;
+    let item = q.capture_index_for_name(capture).ok_or_else(|| {
+        anyhow!("the query captures no @{capture} (the spans are its @{capture} nodes)")
+    })?;
     for i in 0..q.pattern_count() {
         if let Some(p) = q.general_predicates(i).first() {
             bail!(
@@ -506,8 +521,55 @@ fn merge(mut rs: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 
 /// The spans (1-based inclusive line ranges, merged) a tree-sitter query in `lang` finds in `src`.
 pub fn find_spans(lang: Lang, query: &str, src: &str) -> Result<Vec<(usize, usize)>> {
-    let c = compile(lang, query)?;
+    find_captured(lang, query, "item", src)
+}
+
+/// [`find_spans`] of the nodes captured as `@<capture>`.
+pub fn find_captured(lang: Lang, query: &str, capture: &str, src: &str) -> Result<Vec<(usize, usize)>> {
+    let c = compile_for(lang, query, capture)?;
     Ok(merge(items(&c, &parse(lang, src)?)))
+}
+
+/// The node kinds that, directly above a node, belong to its place: comments, Rust attributes
+/// and TypeScript decorators.
+const LEADING: [&str; 6] = ["line_comment", "block_comment", "attribute_item", "comment", "decorator", "inner_attribute_item"];
+
+/// The places of the nodes captured as `@<capture>`, as a names registry reads them: each node
+/// widened out to an enclosing `export_statement`, then upward over the comments, attributes and
+/// decorators directly above it (no blank line between). A file that does not parse cleanly is
+/// refused: its places cannot be told.
+pub fn find_places(lang: Lang, query: &str, capture: &str, src: &str) -> Result<Vec<(usize, usize)>> {
+    let c = compile_for(lang, query, capture)?;
+    let doc = parse(lang, src)?;
+    if doc.tree.root_node().has_error() {
+        bail!("{} does not parse cleanly, so its places cannot be told", lang.name());
+    }
+    let mut cursor = tree_sitter::QueryCursor::new();
+    let mut ms = cursor.matches(&c.query, doc.tree.root_node(), src.as_bytes());
+    let mut out = vec![];
+    while let Some(m) = ms.next() {
+        for n in m.nodes_for_capture_index(c.item) {
+            let mut n = n;
+            while let Some(p) = n.parent().filter(|p| p.kind() == "export_statement") {
+                n = p;
+            }
+            let (s, e) = (n.start_position(), n.end_position());
+            let to = if e.column == 0 && e.row > s.row { e.row } else { e.row + 1 };
+            let mut from = s.row;
+            let mut above = n.prev_sibling();
+            while let Some(a) = above.filter(|a| LEADING.contains(&a.kind())) {
+                let end = a.end_position();
+                let end_row = if end.column == 0 && end.row > a.start_position().row { end.row - 1 } else { end.row };
+                if end_row + 1 < from {
+                    break;
+                }
+                from = a.start_position().row;
+                above = a.prev_sibling();
+            }
+            out.push((from + 1, to));
+        }
+    }
+    Ok(merge(out))
 }
 
 /// What cake.lock records of one selector's resolution.

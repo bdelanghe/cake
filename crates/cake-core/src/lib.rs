@@ -8,6 +8,7 @@ pub mod diff;
 pub mod fix;
 pub mod fridge;
 pub mod lock;
+pub mod names;
 pub mod pinref;
 pub mod pins;
 pub mod plan;
