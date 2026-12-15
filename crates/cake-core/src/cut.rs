@@ -96,7 +96,7 @@ pub struct Slice {
     /// Requested reviewers (logins).
     pub reviewers: Option<Vec<String>>,
     pub labels: Option<Vec<String>>,
-    /// The claims this slice proves, one per line ("claim → test"); the body's `## Proves`.
+    /// The claims this slice proves, one per line ("claim → test"). Plan data only: a PR body states qualities, never proof.
     #[serde(default)]
     pub proves: Vec<String>,
     /// The slice's prose (markdown): the body of the commit `cake bake` makes for it, and so the

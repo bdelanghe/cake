@@ -957,7 +957,7 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
     let p = d.path();
     let plan = |title: &str| {
         format!(
-            "[[slice]]\nid='pr/1'\ntitle='{title}'\noutcome='A5 is kept'\ndraft=true\nprose=\"## Why\\nA5 was lost on export. It mattered.\\n\\n## What changes\\n- a.txt\"\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ndraft=true\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n"
+            "[[slice]]\nid='pr/1'\ntitle='{title}'\noutcome='A5 is kept'\ndraft=true\nprose=\"## Why\\nA5 was lost on export, which mattered: {title}.\\n\\n## What changes\\n- a.txt\"\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntitle='two'\ndraft=true\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n"
         )
     };
     std::fs::write(p.join("plan.toml"), plan("fix(a): a5 survives")).unwrap();
@@ -980,11 +980,10 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
         .as_str()
         .unwrap()
         .to_string();
+    assert!(body.starts_with("A5 was lost on export,"), "{body}");
     assert!(
-        body.starts_with(
-            "> **1/2 · A5 is kept · planning**\n> A5 was lost on export.\n\n`fix(a): a5 survives`"
-        ),
-        "{body}"
+        !body.contains("planning") && !body.contains("a.txt"),
+        "a body states qualities, not status or files: {body}"
     );
     assert!(
         v["requests"][0]["body"].get("draft").is_none(),
@@ -997,10 +996,11 @@ fn draft_then_pin_the_body_opens_with_a_glance_and_a_pinned_slice_holds_still() 
     assert!(String::from_utf8_lossy(&o.stdout).contains("pr/1: plated at tree"));
     let v = serve();
     assert!(
-        v["requests"][0]["body"]["body"]
+        !v["requests"][0]["body"]["body"]
             .as_str()
             .unwrap()
-            .starts_with("> **1/2 · A5 is kept · pinned**")
+            .contains("pinned"),
+        "a pin is the stack's business, not the body's"
     );
     assert!(
         v["requests"][0]["body"].get("draft").is_none(),
@@ -1179,10 +1179,11 @@ fn with_an_outcome_the_pr_title_is_n_of_m_plain_words_and_the_subject_moves_to_t
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["requests"][0]["body"]["title"], "1/2 A5 is kept");
     assert!(
-        v["requests"][0]["body"]["body"]
+        !v["requests"][0]["body"]["body"]
             .as_str()
             .unwrap()
-            .starts_with("> **1/2 · A5 is kept · planning**\n\n`fix(a): a5 survives`\n\n")
+            .contains("fix(a)"),
+        "the subject is neither title nor body"
     );
     assert_eq!(
         but_labels(&v)[1]["body"]["title"], "two",
@@ -1318,10 +1319,11 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         "{v}"
     );
     assert!(
-        reqs[0]["body"]["body"]
+        !reqs[0]["body"]["body"]
             .as_str()
             .unwrap()
-            .contains("1 of 2 · into `main` · under `cake/pr/2`")
+            .contains("cake/pr/2"),
+        "a body never names the stack's mechanics"
     );
     assert_eq!(reqs[1]["body"]["base"], "cake/pr/1");
     assert_eq!(
@@ -1643,10 +1645,8 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
     let body = two["body"].as_str().unwrap();
     // then, last, the line every body cake serves ends with, a comment the page never shows: with
     // the `cake` label and the `pr/*` branch, it is how a reader tells cake's pull requests apart
-    assert_eq!(
-        body,
-        format!("- Pass: S2 checked\n\n{}\n", cake_core::derive::MARKER)
-    );
+    // a passing check is proof, which a body never states: only the marker remains
+    assert_eq!(body, format!("\n\n{}\n", cake_core::derive::MARKER));
     assert!(!body.contains("First thing") && !body.contains("Because."), "{body}");
 }
 

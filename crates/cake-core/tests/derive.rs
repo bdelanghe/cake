@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use cake_core::cut::Cut;
-use cake_core::derive::{Place, body, facts, title};
+use cake_core::derive::{body, facts, title, unsign};
 use cake_core::lock::ice;
 
 fn git(d: &Path, a: &[&str]) {
@@ -69,56 +69,31 @@ fn derived(d: &Path) -> Vec<(String, String)> {
         .collect();
     let fs = facts(d, "main", "wip", &steps).unwrap();
     assert_eq!(fs.len(), 2, "the fridge has no PR");
-    let places = [
-        Place {
-            n: 1,
-            m: 2,
-            into: "main".into(),
-            above: Some("cake/pr/b".into()),
-        },
-        Place {
-            n: 2,
-            m: 2,
-            into: "cake/pr/a".into(),
-            above: None,
-        },
-    ];
     fs.iter()
-        .zip(&places)
         .zip(&cut.slices)
-        .map(|((f, pl), s)| (title(f, &s.title), body(f, pl, &s.proves)))
+        .map(|(f, s)| (title(f, &s.title), body(f)))
         .collect()
 }
 
 #[test]
-fn a_split_wip_gives_each_slice_its_commits_prose_stack_files_tests_and_claims() {
+fn a_split_wip_gives_each_slice_its_commits_prose_and_nothing_about_how_or_proof() {
     let d = repo(true);
     let got = derived(d.path());
     let (ta, ba) = &got[0];
     assert_eq!(ta, "feat(a): a is one", "the lead commit's subject");
     assert!(ba.starts_with("Why: callers need a one.\n"), "{ba}");
-    assert!(
-        ba.contains("## Stack\n\n1 of 2 · into `main` · under `cake/pr/b`\n"),
-        "{ba}"
-    );
-    assert!(ba.contains("1 file(s), +6 −0"), "{ba}");
-    assert!(ba.contains("| `a.rs` | 6 | 0 |"), "{ba}");
-    assert!(ba.contains("- `a_is_one` (`a.rs`)"), "{ba}");
-    assert!(ba.contains("## Proves\n\n- a is one → a_is_one\n"), "{ba}");
     let (tb, bb) = &got[1];
     assert_eq!(tb, "fix(b): add b");
-    // two commits: each under its subject
-    assert!(
-        bb.starts_with("### fix(b): add b\n\nb was missing.\n\n### fix(b): a second line\n"),
-        "{bb}"
-    );
-    assert!(bb.contains("2 of 2 · into `cake/pr/a`\n"), "{bb}");
-    assert!(bb.contains("No test functions added."));
-    assert!(!bb.contains("## Proves"));
+    assert!(bb.starts_with("b was missing."), "{bb}");
+    for b in [ba, bb] {
+        for no in ["## ", "###", "a.rs", "b.rs", "a_is_one", "| File", "Stack", "Proves", "Verified", "test"] {
+            assert!(!b.contains(no), "{no:?} in:\n{b}");
+        }
+    }
 }
 
 #[test]
-fn a_squashed_wip_has_no_prose_and_says_so_instead_of_inventing_it() {
+fn a_squashed_wip_has_an_empty_body_instead_of_invented_prose() {
     let d = repo(false);
     let got = derived(d.path());
     let (ta, ba) = &got[0];
@@ -126,13 +101,7 @@ fn a_squashed_wip_has_no_prose_and_says_so_instead_of_inventing_it() {
         ta, "plan title a",
         "no commit is only this slice's: the plan's title"
     );
-    assert!(
-        ba.starts_with("_No commit in the wip changes only this slice's files"),
-        "{ba}"
-    );
-    // the rest is derived all the same
-    assert!(ba.contains("- `a_is_one` (`a.rs`)"));
-    assert!(ba.contains("| `a.rs` | 6 | 0 |"));
+    assert_eq!(unsign(ba).trim(), "", "{ba}");
 }
 
 #[test]
