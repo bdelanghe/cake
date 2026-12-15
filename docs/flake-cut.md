@@ -17,6 +17,10 @@ unpinned, and each slice stands on its own.
 
 ## Shape
 
+- Nix is only for cutting: tidy, the cut, the coverage check and the refusals.
+  The repository's own build and tests run outside Nix, as the repository runs
+  them (clax: Bazel, through `scripts/affected-tests.sh`). No output of the
+  generated flake builds or tests the repository's code.
 - Cake, in Rust, generates the flake. Hand-written Nix is limited to cake's own
   packaging flake.
 - Cake drives Nix in-process, through the Nix C API, behind one trait:
@@ -38,8 +42,9 @@ unpinned, and each slice stands on its own.
     the only engine touching the repo. It applies the built patches as slice commits
     and branches, and decides nothing.
   - **`checks.slice-<quality>`**: one `flake = false` input per slice commit, by
-    `ref` plus `rev`. `nix flake check` builds each slice tree on its own; in a
-    stack a slice's tree already contains the slices below it.
+    `ref` plus `rev`. `nix flake check` checks the cut's own invariants on each
+    slice tree (it is what the cut says, it stands on the slices below it); it
+    does not build or test the repository's code, which runs outside Nix.
 - Cake opens or updates PRs only for slices that pass.
 - The generated flake lives outside the cut repository's tree, so it never shows up
   as a change in a slice.
@@ -63,6 +68,35 @@ Nix does not enforce the pin ref. A flake input naming `ref=refs/cake/pins/<sha>
 locks even when no such ref exists: Nix finds the rev through another ref and writes
 the missing ref into `flake.lock` (POC step 3, Nix 2.35.2). Cake is the enforcer: it
 checks each pin ref exists on origin before it writes the flake and again after locking.
+
+## Qual as derivation
+
+A slice is a derivation of one pinned qual. The qual is its input, `id@sha`: a
+quality record read from the pinned wip commit. The slice's branch, title,
+hunks, check and permalink are all derived from that qual and nothing else.
+Pay, for example, has four quals: stripe-only, grant-once, usage-visible and
+admin-read-only. Each one is a slice. Migrations-first is not a qual: it is a
+rule for ordering slices in the plan.
+
+- **facto indexes, the commit decides.** facto may index the quals as the graph
+  `quals`: `Quality -hasToken-> Token -normalizesTo-> Concept` and
+  `Quality -about-> Name`, where each Name is a selector name, carried as
+  `ref = <owner>/<repo>@<sha>:.qualifier-names.json#<name>`. facto points at the
+  code, and the code never points at facto. The slice build never reads facto:
+  it reads the quals from the pinned wip commit. The same inputs then give the
+  same slices.
+- **A selector, never the selection.** A qual refers to its selector by name
+  (`.qualifier-names.json#<name>`), never to what the selector matched. The
+  selection (the matched hunks, spans and `path:line`s) exists only as an output
+  of the cut, in `packages.cut` and the slice patches. It never goes into a qual,
+  or into facto as part of one.
+- **No URLs.** A qual or a slice never holds an `https://idem.is` or
+  `https://facto.ipso.is` URL.
+- **Branch name.** A slice's branch is its quality tag with each `:` turned into
+  `/`, and nothing else changed.
+- **Concepts, later.** Normalized concepts will let quals that share a concept
+  collapse into one slice. For now, cake only records each qual's concept key: its
+  tokens, normalized and sorted.
 
 ## Invariants
 
