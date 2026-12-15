@@ -152,6 +152,8 @@ pub fn bake_report(
     };
     // every slice is checked; the ones that do not build are reported together
     let mut broken: Vec<String> = vec![];
+    // each baked slice's own tree, by id, for the slice above it
+    let mut owns: std::collections::HashMap<String, String> = Default::default();
     for (i, s) in cut.slices.iter().enumerate() {
         if !wanted.contains(&i) {
             continue;
@@ -188,8 +190,26 @@ pub fn bake_report(
                 .ok_or_else(|| anyhow::anyhow!("{}: its parent was not baked", s.id))?,
             None => base_commit.clone(),
         };
+        // what the slice changes from the slice below it (its own tree, before any derivation),
+        // or from the base: what the gate's scoped checks read
+        let below = match parents[i] {
+            Some(p) => owns
+                .get(&cut.slices[p].id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("{}: its parent was not baked", s.id))?,
+            None => base_commit.clone(),
+        };
+        let scoped = match gate {
+            Some(_) => Some(crate::cargo::Scoped {
+                slice: s.id.clone(),
+                changes: crate::gate::Changes::between(repo, &below, &own)?,
+            }),
+            None => None,
+        };
+        owns.insert(s.id.clone(), own.clone());
         // a Cargo workspace is derived for the slice and must load (and pass the gate, if given)
-        let (tree, dropped) = match crate::cargo::derive(repo, &own, wip, gate) {
+        let (tree, dropped) =
+            match crate::cargo::derive_scoped(repo, &own, wip, gate, scoped.as_ref()) {
             Ok(Some(d)) => (d.tree, d.dropped),
             Ok(None) => (own.clone(), vec![]),
             Err(e) => {
