@@ -460,7 +460,7 @@ fn serve_pass(
         ));
     }
     let text = std::fs::read_to_string(&plan)?;
-    let cut = cake_core::cut::Cut::parse(&text)?;
+    let cut = cake_core::cut::Cut::load(&text)?;
     let trunk = cut.trunk().to_string();
     run(c, "git", &["fetch", "-q", "origin", &trunk])?;
     let s = |p: &Path| p.to_string_lossy().to_string();

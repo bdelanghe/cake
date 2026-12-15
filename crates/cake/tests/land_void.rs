@@ -44,7 +44,7 @@ fn world() -> World {
     let dir = d.path().to_path_buf();
     std::fs::write(
         dir.join("plan.toml"),
-        "[meta]\nbase='main'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[fridge]\ntake=[]\n",
+        "[meta]\nbase='main'\n[[slice]]\nid='one'\ntake=['a.txt']\n[fridge]\ntake=[]\n",
     )
     .unwrap();
     std::fs::write(

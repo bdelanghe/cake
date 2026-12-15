@@ -38,7 +38,7 @@ struct World {
     log: PathBuf,
 }
 
-const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\nbranch='stack/{n}-{id}'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntitle='two'\ntake=['b.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n";
+const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\nbranch='stack/{n}-{id}'\n[[slice]]\nid='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntake=['b.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n";
 
 /// The wip's `.qual`: an intent record on each slice's file, so both slices' PR fields render.
 const QUAL: &str = r#"{"metabox":"1","type":"annotation","subject":"a.txt","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"i1","body":{"kind":"intent","summary":"A grows"}}

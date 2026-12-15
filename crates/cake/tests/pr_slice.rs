@@ -43,7 +43,7 @@ fn world(a: &str, b: &str, qual: &str) -> World {
     std::fs::create_dir_all(p.join("cake/live")).unwrap();
     std::fs::write(
         p.join("cake/live/pr.toml"),
-        "[meta]\nbase='main'\n[[slice]]\nid='one'\ntitle='one'\nbase='main'\ntake=['src/a.rs']\n[[slice]]\nid='two'\ntitle='two'\nbase='main'\ntake=['src/b.rs']\n[fridge]\ntake=[]\nnever=['.qual','cake/live/**']\n",
+        "[meta]\nbase='main'\n[[slice]]\nid='one'\nbase='main'\ntake=['src/a.rs']\n[[slice]]\nid='two'\nbase='main'\ntake=['src/b.rs']\n[fridge]\ntake=[]\nnever=['.qual','cake/live/**']\n",
     )
     .unwrap();
     git(p, &["add", "-A"]);
@@ -153,7 +153,7 @@ fn a_pull_request_cake_did_not_cut_is_refused() {
 #[test]
 fn the_pull_requests_own_plan_and_records_are_not_read() {
     let w = world("pub fn one() {}\n", "pub fn two() {}\n", &both());
-    let own = "[meta]\nbase='main'\n[[slice]]\nid='one'\ntitle='one'\ntake=['**']\n[fridge]\ntake=[]\n";
+    let own = "[meta]\nbase='main'\n[[slice]]\nid='one'\ntake=['**']\n[fridge]\ntake=[]\n";
     let head = pull(&w, "// a\npub fn one() {}\npub fn more() {}\n", &[("cake/live/pr.toml", own), (".qual", &both())], ONE);
     refused(&w, &head, "extra hunk: src/a.rs#");
     refused(&w, &head, "extra hunk: cake/live/pr.toml#");

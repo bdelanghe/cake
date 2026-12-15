@@ -388,15 +388,14 @@ fn empty_slices(repo: &std::path::Path, base: &str, iced: &lock::Lock) -> Result
 }
 
 /// Every slice's PR, and the slices held (no intent record). A slice with an intent record on its
-/// files is rendered from its qualifier records and selectors (`cake_core::qual`); a held one keeps
-/// the older derivation (the commits, the cut, the plan), which `serve pr` never sends.
+/// files is rendered from its qualifier records and selectors (`cake_core::qual`); a held one has
+/// no title or body, and `serve pr` never sends it.
 fn derived_wants(
     repo: &std::path::Path,
     base: &str,
     wip: &str,
     cut: &Cut,
     iced: &lock::Lock,
-    _pins: &cake_core::pins::Pins,
     args: &[String],
 ) -> Result<(cake_gh::Wants, Vec<String>)> {
     use cake_core::derive;
@@ -437,7 +436,7 @@ fn derived_wants(
     };
     let cut: &Cut = &cut;
     for w in &mut ws.list {
-        let mut f = facts
+        let f = facts
             .iter()
             .find(|f| f.slice == w.slice)
             .cloned()
@@ -447,15 +446,6 @@ fn derived_wants(
             .iter()
             .find(|s| s.id == w.slice)
             .expect("wants come from the cut");
-        // a slice with prose in the plan is served from the commit `cake bake` makes for it: its
-        // title and prose are that commit's message
-        if let Some(p) = &s.prose {
-            f.commits = vec![derive::Commit {
-                id: String::new(),
-                subject: s.title.clone(),
-                body: p.trim().to_string(),
-            }];
-        }
         let f = &f;
         // a slice with an intent record is rendered from its qualifier records and selectors
         // alone: no plan text, no commit message
@@ -488,69 +478,13 @@ fn derived_wants(
             w.labels = Some(r.labels);
             continue;
         }
+        // no intent record: nothing to derive its fields from, so it has none and is never sent
+        // (no plan text, no commit message stands in)
         held.push(w.slice.clone());
-        let subject = derive::title(f, &s.title);
-        // with an outcome, people read `<n>/<m> <outcome>`
-        w.title = match &s.outcome {
-            Some(o) => cake_gh::reader_title(w.n, w.m, o),
-            None => subject,
-        };
-        // the body states only what the slice makes true: the plan's why, else the commits' own
-        // prose; never how it is built or what proves it
-        let prose = s.prose.as_deref().and_then(why_sentence);
-        w.body = match prose {
-            Some(why) => derive::sign(format!("{why}\n")),
-            None => derive::body(f),
-        };
+        w.title = String::new();
+        w.body = String::new();
     }
     Ok((ws, held))
-}
-
-/// The first sentence of the prose's `## Why` section (else of its first paragraph).
-fn why_sentence(prose: &str) -> Option<String> {
-    let mut lines = prose.lines();
-    let after_why: Vec<&str> = prose
-        .lines()
-        .skip_while(|l| l.trim() != "## Why")
-        .skip(1)
-        .take_while(|l| !l.starts_with("## "))
-        .collect();
-    let para: String = if after_why.is_empty() {
-        lines
-            .by_ref()
-            .skip_while(|l| l.trim().is_empty() || l.starts_with('#'))
-            .take_while(|l| !l.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        after_why
-            .iter()
-            .skip_while(|l| l.trim().is_empty())
-            .take_while(|l| !l.trim().is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    // a list item reads as a sentence without its marker
-    let para = para.trim().trim_start_matches("- ").trim();
-    if para.is_empty() {
-        return None;
-    }
-    // up to the first sentence end: ". " before a capital, not after an abbreviation (e.g., i.e.)
-    // and not inside quotes or backticks; else the whole paragraph
-    let b = para.as_bytes();
-    for (i, _) in para.match_indices(". ") {
-        let before = &para[..i];
-        let word = before.rsplit(' ').next().unwrap_or("");
-        let abbrev = matches!(word, "e.g" | "i.e" | "vs" | "etc" | "cf");
-        let next_upper = b.get(i + 2).is_some_and(|c| c.is_ascii_uppercase());
-        let balanced = before.matches('"').count().is_multiple_of(2)
-            && before.matches('`').count().is_multiple_of(2);
-        if !abbrev && next_upper && balanced {
-            return Some(para[..=i].to_string());
-        }
-    }
-    Some(para.to_string())
 }
 
 /// The approval `id`, refused when it is in the void list (`CAKE_VOID_APPROVALS`, default
@@ -874,7 +808,10 @@ fn main() -> Result<()> {
             Ok(text)
         }
     };
-    let load = || -> Result<Cut> { Cut::parse(&plan_text()?) };
+    // a plan file is refused when it carries a static PR value (Cut::load); a derived plan's
+    // fields come from the intent records, so it is only parsed
+    let cut_of = move |text: &str| -> Result<Cut> { if derive { Cut::parse(text) } else { Cut::load(text) } };
+    let load = || -> Result<Cut> { cut_of(&plan_text()?) };
     let base_of = |c: &Cut| arg(&args, "--base", c.meta.base.as_deref().unwrap_or("main"));
     let show = |v: serde_json::Value| println!("{v}");
     // the clock: --now <unix seconds> (tests, reproducible output) or the system time
@@ -917,7 +854,7 @@ fn main() -> Result<()> {
         }
         Some("ice") => {
             let text = plan_text()?;
-            let cut = Cut::parse(&text)?;
+            let cut = cut_of(&text)?;
             let base = base_of(&cut);
             let check = args.iter().any(|a| a == "--check");
             let lock_path = arg(&args, "--lock", default_lock(&args));
@@ -992,7 +929,7 @@ fn main() -> Result<()> {
                 // pinned slices hold still: same tree, same PR body, until unpinned
                 let pins = pins_now(&args)?;
                 if !pins.pins.is_empty() {
-                    let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &now, &pins, &args)?;
+                    let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &now, &args)?;
                     let held: Vec<(String, String, String)> = ws
                         .list
                         .iter()
@@ -1028,7 +965,7 @@ fn main() -> Result<()> {
                         github_state(&args, client.as_ref(), &gh_repo, &heads_of(&cut))?
                 {
                     let (mut ws, _) =
-                        derived_wants(&repo, &base, &wip, &cut, &now, &pins_now(&args)?, &args)?;
+                        derived_wants(&repo, &base, &wip, &cut, &now, &args)?;
                     clear_defer_where_green(&mut ws, &open, client.as_ref(), &gh_repo, cut.trunk())?;
                     let drift =
                         cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?.differences;
@@ -1298,7 +1235,7 @@ fn main() -> Result<()> {
                 bail!("usage: cake {verb} <slice>");
             };
             let text = plan_text()?;
-            let cut = Cut::parse(&text)?;
+            let cut = cut_of(&text)?;
             if !cut.slices.iter().any(|s| s.id == slice) {
                 bail!("{slice} is not a slice of {plan}");
             }
@@ -1332,7 +1269,7 @@ fn main() -> Result<()> {
                 .unwrap_or_default();
             // the body is derived as pinned (its glance says so), then recorded
             pins.pin(&slice, &tree, "");
-            let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &iced, &pins, &args)?;
+            let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &iced, &args)?;
             let body = ws
                 .list
                 .iter()
@@ -3320,7 +3257,7 @@ fn main() -> Result<()> {
             // after a landing (cake-core sync.rs): which slices the trunk has, by content; the plan
             // shrinks only once the author has rebased the wip onto it. Dry run unless --apply.
             let text = read_plan(&plan)?;
-            let cut = Cut::parse(&text)?;
+            let cut = Cut::load(&text)?;
             let onto = arg(&args, "--onto", &base_of(&cut));
             let Some(was) = prev_lock() else {
                 bail!("cake sync reads {lock_file}: the cake as iced before the landing");
@@ -3441,7 +3378,7 @@ fn main() -> Result<()> {
         Some("bake") => {
             valued(&args, "--only")?;
             let text = plan_text()?;
-            let cut = Cut::parse(&text)?;
+            let cut = cut_of(&text)?;
             let base = base_of(&cut);
             let iced = match lock::ice(&repo, &base, &wip, &text, &cut) {
                 Ok(l) => l,
@@ -3526,7 +3463,7 @@ fn main() -> Result<()> {
         }
         Some("fix") => {
             let text = read_plan(&plan)?;
-            let cut = Cut::parse(&text)?;
+            let cut = Cut::load(&text)?;
             let base = base_of(&cut);
             valued(&args, "--gate-cmd")?;
             valued(&args, "--only")?;
@@ -3693,7 +3630,7 @@ fn main() -> Result<()> {
         }
         Some("serve") if args.get(1).map(String::as_str) == Some("pr") => {
             let text = plan_text()?;
-            let cut = Cut::parse(&text)?;
+            let cut = cut_of(&text)?;
             let gh_repo = arg(&args, "--github-repo", "");
             if gh_repo.is_empty() {
                 bail!("usage: cake serve pr --github-repo owner/name --dry-run");
@@ -3722,7 +3659,7 @@ fn main() -> Result<()> {
             }
             // titles and bodies are derived from the repo, never taken from the plan
             let (mut ws, unrendered) =
-                derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &pins_now(&args)?, &args)?;
+                derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &args)?;
             // a PR needs a diff and a base branch GitHub has: refuse before anything is printed or sent
             let empty = empty_slices(&repo, &base_of(&cut), &iced)?;
             if !empty.is_empty() {
@@ -4102,7 +4039,7 @@ fn main() -> Result<()> {
         }
         Some("show") => {
             let text = plan_text()?;
-            let cut = Cut::parse(&text)?;
+            let cut = cut_of(&text)?;
             let shelf = cake_core::shelf::report(&cut, prev_lock().as_ref(), ts)?;
             // --foryou / --fridge need only the plan and the lock: no diff
             if args.iter().any(|a| a == "--foryou") {
@@ -4222,7 +4159,7 @@ fn main() -> Result<()> {
             };
             let text = read_plan(&plan)?;
             let moved = cake_core::plan::move_hunk(&text, sel, owner)?;
-            let cut = Cut::parse(&moved)?;
+            let cut = Cut::load(&moved)?;
             let now = lock::ice(&repo, &base_of(&cut), &wip, &moved, &cut).map_err(|why| {
                 anyhow::anyhow!(
                     "not iced after the move, plan left unchanged: {}",
@@ -4246,7 +4183,7 @@ fn main() -> Result<()> {
             };
             let apply = args.iter().any(|a| a == "--apply");
             let text = read_plan(&plan)?;
-            let cut = Cut::parse(&text)?;
+            let cut = Cut::load(&text)?;
             // refuses an unknown slice and one another slice is based on, before any work
             let (new_plan, taken) = cake_core::plan::toss_slice(&text, &id)?;
             let base = base_of(&cut);

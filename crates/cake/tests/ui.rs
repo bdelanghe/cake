@@ -12,7 +12,7 @@ fn git(d: &Path, a: &[&str]) {
     assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr));
 }
 
-const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\nbranch='stack/{n}-{id}'\n[[slice]]\nid='one'\ntitle='feat: one'\noutcome='Adds A'\ntake=['a.txt']\n[[slice]]\nid='two'\ntitle='feat: two'\ntake=['b.txt']\n[fridge]\nwhy='not ready'\ntake=['c.txt']\n";
+const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\nbranch='stack/{n}-{id}'\n[[slice]]\nid='one'\ntake=['a.txt']\n[[slice]]\nid='two'\ntake=['b.txt']\n[fridge]\nwhy='not ready'\ntake=['c.txt']\nnever=['.qual']\n";
 
 struct Server {
     child: Child,
@@ -52,6 +52,17 @@ fn start_with_args(before: impl FnOnce(&Path), extra: &[&str]) -> Server {
     std::fs::write(work.join("a.txt"), "a\nA\n").unwrap();
     std::fs::write(work.join("b.txt"), "b\n").unwrap();
     std::fs::write(work.join("c.txt"), "c\n").unwrap();
+    // each slice's intent record: its PR's title is derived from it, never typed in the plan
+    let intent = |id: &str, file: &str, summary: &str| {
+        format!(
+            r#"{{"metabox":"1","type":"annotation","subject":"{file}","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"{id}","body":{{"kind":"intent","summary":"{summary}"}}}}"#
+        )
+    };
+    std::fs::write(
+        work.join(".qual"),
+        [intent("i1", "a.txt", "feat: one"), intent("i2", "b.txt", "feat: two")].join("\n") + "\n",
+    )
+    .unwrap();
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-qm", "wip: all"]);
     let dir = root.join("cake-x");
@@ -338,7 +349,7 @@ fn start_full() -> Server {
         let mut plan = head.to_string();
         let mut pins = String::from("[[pin]]\nslice = 'one'\ntree = 'abc123'\nbody_sha256 = 'def456'\n[[pin]]\nslice = 'two'\ntree = 'abc123'\nbody_sha256 = 'def456'\n");
         for n in 3..=9 {
-            plan += &format!("[[slice]]\nid='s{n}'\ntitle='feat: s{n}'\n");
+            plan += &format!("[[slice]]\nid='s{n}'\n");
             pins += &format!("[[pin]]\nslice = 's{n}'\ntree = 'abc123'\nbody_sha256 = 'def456'\n");
         }
         plan += "[fridge]";
@@ -808,7 +819,7 @@ fn a_cake_screen_lists_as_many_slices_as_the_budget_leaves_each_drawn_and_a_link
     assert_eq!(b.matches("<a class=\"slice pr ").count(), 1, "{b}");
     assert!(b.contains("<a class=\"slice pr st-planned\" href=\"/t/0/s/one\"><svg class=\"sticker st-planned\""), "{b}");
     // a planned slice: its state, then what it does, as the link's name
-    assert!(b.contains("<span class=\"badge state\">planned<span class=\"vh\">,</span></span><span class=\"badge\">pinned<span class=\"vh\">,</span></span></span><span class=\"slice-name\">Adds A</span>"), "{b}");
+    assert!(b.contains("<span class=\"badge state\">planned<span class=\"vh\">,</span></span><span class=\"badge\">pinned<span class=\"vh\">,</span></span></span><span class=\"slice-name\">feat: one</span>"), "{b}");
     // the whole cake is drawn scored for every slice, not only this screen's, and nothing is cut yet
     assert_eq!(b.matches("class=\"score\"").count(), 9, "{b}");
     assert!(b.contains("<span class=\"vh\">More slices of r</span>"), "{b}");
@@ -1022,7 +1033,7 @@ fn the_cake_screen_shows_the_slices_in_order_and_whether_it_is_iced() {
     let s = start();
     let b = get(&s, "/t/0");
     assert!(b.contains("Iced<span class=\"vh\">: every hunk has a home.</span>"), "{b}");
-    let one = b.find("<span class=\"slice-name\">Adds A</span>").expect("slice one");
+    let one = b.find("<span class=\"slice-name\">feat: one</span>").expect("slice one");
     let two = b.find("<span class=\"slice-name\">feat: two</span>").expect("slice two");
     assert!(one < two);
     assert!(b.contains("href=\"/t/0/s/one\""));
@@ -1034,16 +1045,17 @@ fn a_slice_page_is_a_chain_of_qualifier_selector_and_diff_and_never_hunk_ids() {
     let s = start();
     let b = get(&s, "/t/0/s/one");
     // the heading is the title as the pull request has it; a planned slice has no number yet
-    assert!(b.contains("<h1>Adds A</h1>"), "{b}");
+    assert!(b.contains("<h1>feat: one</h1>"), "{b}");
     assert!(b.contains("Stack 1/2") && b.contains("Planned, not yet a pull request") && b.contains("Pinned"), "{b}");
-    assert!(b.contains("Commit subject: feat: one"), "the commit subject stays, smaller: {b}");
+    assert!(!b.contains("Commit subject"), "a planned slice's title is its commit subject: {b}");
     // in order: qualifier, selector, diff
     let q = b.find("<h2>Qualifier</h2>").expect("qualifier");
     let sel = b.find("<h2>Selector</h2>").expect("selector");
     let d = b.find("<h2>Diff</h2>").expect("diff");
     assert!(q < sel && sel < d, "{b}");
-    // no intent record in the fixture: the qualifier says so, and nothing is rendered or sent
-    assert!(b.contains("No claim yet: no intent record"), "{b}");
+    // the fixture's intent record is the claim: the qualifier shows the title and body rendered from it
+    assert!(!b.contains("No claim yet"), "{b}");
+    assert!(b.contains("The title and body are rendered from this claim"), "{b}");
     // the selector is a rule in words
     assert!(b.contains("Takes <code>a.txt</code>."), "{b}");
     // the diff is files with + and the real minus sign, never file#hash
@@ -1067,7 +1079,7 @@ fn start_with_intent() -> Server {
         git(&w, &["add", "-A"]);
         git(&w, &["commit", "-qm", "intent"]);
     });
-    std::fs::write(s.dir.join("plan.toml"), PLAN.replace("take=['c.txt']", "take=['c.txt']\nnever=['.qual']")).unwrap();
+    std::fs::write(s.dir.join("plan.toml"), PLAN).unwrap();
     s
 }
 
@@ -1246,7 +1258,7 @@ fn the_fridge_page_says_why_each_entry_is_held_and_how_long_oldest_first() {
         std::fs::write(work.join(".qual"), text).unwrap();
         git(&work, &["add", "-A"]);
         git(&work, &["commit", "-qm", "wip: records"]);
-        let plan = PLAN.replace("take=['c.txt']\n", "take=['c.txt','d.txt','e.txt','.qual']\n");
+        let plan = PLAN.replace("take=['c.txt']\nnever=['.qual']\n", "take=['c.txt','d.txt','e.txt','.qual']\n");
         assert_ne!(plan, PLAN);
         std::fs::write(root.join("cake-x").join("plan.toml"), plan).unwrap();
     });
@@ -1405,13 +1417,14 @@ fn a_page_is_cached_until_its_plan_changes() {
     let _ = get(&s, "/t/0/s/two");
     let fresh = t.elapsed();
     assert!(cached < fresh, "cached {cached:?}, fresh {fresh:?}");
-    // the plan changes: the title of slice one is now different, and the page follows
+    // the plan changes: slice one now takes c.txt too, and the page follows
     std::fs::write(
         s.dir.join("plan.toml"),
-        PLAN.replace("outcome='Adds A'", "outcome='Adds Alpha'"),
+        PLAN.replace("take=['a.txt']", "take=['a.txt','c.txt']")
+            .replace("take=['c.txt']", "take=[]"),
     )
     .unwrap();
-    assert!(get(&s, "/t/0/s/one").contains("<h1>Adds Alpha</h1>"));
+    assert!(get(&s, "/t/0/s/one").contains("c.txt</code>"));
 }
 
 #[test]

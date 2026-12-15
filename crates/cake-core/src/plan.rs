@@ -86,9 +86,8 @@ fn draft_on(units: &[Unit], trunk: &str, nix_out: bool) -> String {
             format!("pr/{d}")
         };
         out += &format!(
-            "\n[[slice]]\nid = {}\ntitle = {}\nbase = {}\ntake = [{}]\n",
+            "\n[[slice]]\nid = {}\nbase = {}\ntake = [{}]\n",
             q(&id),
-            q(d),
             q(trunk),
             q(&format!("{d}/**"))
         );
@@ -96,7 +95,7 @@ fn draft_on(units: &[Unit], trunk: &str, nix_out: bool) -> String {
     if !root.is_empty() {
         let take: Vec<String> = root.iter().map(|p| q(p)).collect();
         out += &format!(
-            "\n[[slice]]\nid = \"pr/root\"\ntitle = \"root files\"\nbase = {}\ntake = [{}]\n",
+            "\n[[slice]]\nid = \"pr/root\"\nbase = {}\ntake = [{}]\n",
             q(trunk),
             take.join(", ")
         );

@@ -1,0 +1,41 @@
+# A PR is derived, never typed in the plan
+
+cake derives every pull request it serves. The plan says which hunks go together. The records say what the change is for.
+
+- **Title, body and labels** come from the slice's intent and claim records (`qualifier record`, read from the wip's `.qual`; `cake_core::qual::render`).
+- **The baked commit's message** is the first intent record's summary and detail (`cake_core::bake`).
+- **A slice with no intent record** on its files is held and named. `serve pr` never sends it, and no commit message or plan text stands in for the record.
+
+## What the plan may not carry
+
+`Cut::load` refuses a plan with any of these keys on a slice, naming each slice and key:
+
+| key | instead |
+|-|-|
+| `title` | the intent record's `summary` |
+| `body`, `prose` | the intent record's `--detail` and the claims on the slice's files |
+| `outcome` | the intent record's `summary` |
+| `draft` | nothing: every PR opens ready |
+
+The refusal covers every verb that resolves a plan: `ice`, `ice --check`, `list`, `show`, `bake`, `fix`, `move`, `toss`, `sync`, `serve pr`, `cake pr`, `cake watch` and `cake signed-serve`'s orders. Display-only readers (the UI, `standing`, `locate`) still read an old plan, so a page can show what to move.
+
+These keys come next, in their own changes, once cake derives them:
+
+- `[meta] branch` with `{n}`, and a slice's `head`, which the branch derived from the intent's purpose slug replaces.
+- A hand-written slice `id` and `base`, which the purpose slug and the deps graph replace.
+
+## Moving an existing plan
+
+clax, changeling and home must make this move before they take a cake with the refusal. Until then their plans fail to load.
+
+1. For each slice, record its text as an intent on one of its files:
+
+   ```sh
+   qualifier record intent <file> "<the outcome or title>" --detail "<the prose>" --tag slice:<id>
+   ```
+
+   The `slice:<id>` tag ties the record to the slice even when the file is shared.
+2. Delete `title`, `body`, `prose`, `outcome` and `draft` from every `[[slice]]`.
+3. Run `cake ice --check`, then `cake serve pr --dry-run`. A slice named as held still has no intent record on its files.
+
+A plan that is still pinned (`cake plate`) sees its PR bodies change once, because the body now comes from the records. Unpin, serve, and pin again.

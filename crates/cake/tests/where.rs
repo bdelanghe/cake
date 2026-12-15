@@ -19,7 +19,7 @@ fn git(d: &Path, a: &[&str]) -> String {
     String::from_utf8(o.stdout).unwrap().trim().to_string()
 }
 
-const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\n[[slice]]\nid='one'\ntitle='one'\ntake=['a.txt']\n[fridge]\ntake=[]\n";
+const PLAN: &str = "[meta]\nbase='main'\ntrunk='main'\n[[slice]]\nid='one'\ntake=['a.txt']\n[fridge]\ntake=[]\n";
 
 struct World {
     _d: tempfile::TempDir,

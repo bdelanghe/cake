@@ -430,7 +430,7 @@ pub fn check_base(t: &Target) -> Result<()> {
     if let Some(why) = &t.unread {
         bail!("{why}");
     }
-    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+    let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     let base = cut.meta.base.as_deref().unwrap_or("main");
     let spec = format!("{base}^{{commit}}");
@@ -728,7 +728,7 @@ fn wip_of(t: &Target, repo: &str) -> Result<WipPush> {
     }
     // a wip that is a trunk gets no order, not an order every carry-out refuses
     let default = cake_gh::client::default_branch("gh", repo)?;
-    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+    let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     let trunks = cake_core::trunk::trunks(&t.clone, "origin", cut.trunk(), &default)?;
     cake_core::trunk::refuse("the wip an order pushes", branch, &trunks)
@@ -841,7 +841,7 @@ fn push_wip(t: &Target, w: &WipPush, default: &str, from: &str) -> Result<String
         );
     }
     // the push, made (and refused, for a trunk) before the backup is written
-    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+    let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     let trunks = cake_core::trunk::trunks(&t.clone, "origin", cut.trunk(), default)?;
     let args = cake_core::trunk::wip_push_args(
@@ -958,7 +958,7 @@ fn slice_scope(cake: &str, t: &Target, repo: &str, slice: &str) -> Result<Branch
 /// the clone lacked the pinned wip.
 pub fn plan_scope(cake: &str, t: &Target, repo: &str) -> Result<PlanScope> {
     check_base(t)?;
-    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+    let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     if cut.slices.is_empty() {
         bail!("the plan has no slices, so there is no plan order");
@@ -1295,7 +1295,7 @@ pub fn orders(
             all = false;
             continue;
         }
-        let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+        let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
             .with_context(|| format!("read plan {}", t.plan.display()))?;
         for s in cut
             .slices
@@ -1521,7 +1521,7 @@ fn carry_out_stand(t: &Target, repo: &str, branch: &str, old: &str, new: &str) -
             "the target's plan cannot be read ({why}), so its trunk cannot be ruled out; nothing was sent"
         );
     }
-    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+    let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     let plan_trunk = cut.trunk().to_string();
     cake_core::trunk::refuse("signed-serve stand", branch, &[plan_trunk.as_str()])?;
@@ -1789,7 +1789,7 @@ fn send_slice(
     }
     // what the push expects origin to hold, and what it pushes
     let (lease, source) = (k.was.as_deref().unwrap_or(""), &k.commit);
-    let cut = cake_core::cut::Cut::parse(&std::fs::read_to_string(&t.plan)?)
+    let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     let push = cake_core::trunk::push_args(
         "signed-serve",

@@ -3,7 +3,7 @@
 //! Each slice becomes one commit whose tree is the base plus its chain's hunks (the slices it stands
 //! on, then its own), on the commit of the slice it stands on, or on the base when it stands on the
 //! trunk. For a plan that is one chain that is the slice tree `cake ice` proves, so the top slice
-//! plus the fridge is the wip's tree. The message is the slice's title and its `prose`. Author and committer are the wip commit's, the
+//! plus the fridge is the wip's tree. The message is the slice's intent record: its summary, then its detail. Author and committer are the wip commit's, the
 //! dates are the base commit's: the same wip and plan give the same commits, and a wip commit that
 //! leaves a slice alone leaves its commit alone. A branch moves only when its slice, or a slice
 //! below it, or the base changed.
@@ -48,6 +48,27 @@ pub fn message(title: &str, prose: Option<&str>, slice: &str) -> String {
         Some(p) => format!("{title}\n\n{p}\n\nCake-Slice: {slice}\n"),
         None => format!("{title}\n\nCake-Slice: {slice}\n"),
     }
+}
+
+/// A slice commit's message, derived from its intent records ([`crate::qual::for_slice`] over the
+/// files `parent..tree` changes): the first intent's summary, then its detail. A slice with no
+/// intent record has no derived text, so its subject is its id: it is held, never served.
+fn derived_message(
+    repo: &Path,
+    parent: &str,
+    tree: &str,
+    slice: &str,
+    records: &[crate::qual::Record],
+) -> Result<String> {
+    let files: Vec<String> = git(repo, &["diff", "--name-only", parent, tree], &[], None)?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let (intents, _) = crate::qual::for_slice(slice, &files, records);
+    Ok(match intents.first() {
+        Some(r) => message(&r.summary, Some(&r.detail), slice),
+        None => message(slice, None, slice),
+    })
 }
 
 /// [`bake_report`], then a hard error naming every slice whose tree does not build.
@@ -114,6 +135,8 @@ pub fn bake_report(
         ("GIT_COMMITTER_DATE", when),
     ];
     let parents = cut.parents();
+    // the commit messages are the slices' intent records, read from the wip as `serve pr` does
+    let records = crate::qual::read(repo, wip)?;
     let mut out: Vec<Baked> = vec![];
     // a slice's own tree: the base plus its chain's hunks (one chain: ice's cumulative step tree);
     // a slice that is a commit: that commit's tree (the lock's step)
@@ -182,7 +205,7 @@ pub fn bake_report(
                 markers.join("; ")
             ));
         }
-        let msg = message(&s.title, s.prose.as_deref(), &s.id);
+        let msg = derived_message(repo, &parent, &tree, &s.id, &records)?;
         let commit = git(
             repo,
             &[

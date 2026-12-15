@@ -210,7 +210,7 @@ fn what_is_never_served_stays_in_the_fridge_even_when_a_record_names_it() {
 }
 
 #[test]
-fn a_records_why_and_what_seed_the_plans_prose_once() {
+fn a_records_why_and_what_never_become_the_plans_prose() {
     let units = [unit("a.rs")];
     let r = parse_record(
         "01-a",
@@ -218,10 +218,9 @@ fn a_records_why_and_what_seed_the_plans_prose_once() {
     );
     assert_eq!(r.prose, "## Why\nbecause.\n\n## What changes\n- a.rs");
     let (text, _) = plan(&[r], &[], &units, "main", true, &[], None);
-    assert_eq!(
-        Cut::parse(&text).unwrap().slices[0].prose.as_deref(),
-        Some("## Why\nbecause.\n\n## What changes\n- a.rs")
-    );
+    let cut = Cut::load(&text).unwrap();
+    assert_eq!(cut.slices[0].prose, None);
+    assert!(cut.static_values().is_empty());
 }
 
 #[test]
