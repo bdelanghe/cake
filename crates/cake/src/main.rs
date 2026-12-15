@@ -153,6 +153,13 @@ fn default_cut() -> &'static str {
         .unwrap_or(CUT)
 }
 
+/// Why a plan file found in the tree is refused: the plan is derived, never typed.
+fn plan_file_refused(path: &str) -> String {
+    format!(
+        "{path}: plan files are gone, so cake does not read it: delete it, and write the plan as quality quals (an intent record on a name: `qualifier record intent <capability.facet> \"<why>\"`) and their selectors in .qualifier-names.json instead; cake derives every slice from them"
+    )
+}
+
 /// The lock `--lock` defaults to: `cake.lock`, or `cake/live/cake.lock` beside the live plan when
 /// that plan is the one `--plan` defaulted to.
 fn default_lock(args: &[String]) -> &'static str {
@@ -785,12 +792,16 @@ fn main() -> Result<()> {
     let plan = arg(&args, "--plan", default_cut());
     // no `--plan` and no plan file: the plan is derived from the wip's intent records, for the
     // verbs that read it; the ones that edit it (sync, fix, move, toss, undo) still need the file
-    let derive = !args.iter().any(|a| a == "--plan") && !std::path::Path::new(&plan).is_file();
+    let derive = !args.iter().any(|a| a == "--plan");
     let plan_text = {
         let (args, repo, wip, plan) = (args.clone(), repo.clone(), wip.clone(), plan.clone());
         move || -> Result<String> {
             if !derive {
                 return read_plan(&plan);
+            }
+            // a plan file in the tree is a plan typed by hand: refused, never read
+            if std::path::Path::new(&plan).is_file() {
+                bail!("{}", plan_file_refused(&plan));
             }
             let base = arg(&args, "--base", "main");
             let (text, rep, _) =
