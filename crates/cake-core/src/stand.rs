@@ -13,7 +13,8 @@
 //! - The rebase happens in a temporary detached worktree. The checkout is not touched by a dry
 //!   run, and `--apply` moves the branch only after the result is verified.
 //! - The wip stays a series of commits (a rebase, not a squash). `cake bake` and `cake ice` read
-//!   the wip's tree, so they are unaffected by the new commit ids; the plan is re-iced afterwards.
+//!   the wip's tree, so they are unaffected by the new commit ids; the plan is re-iced afterwards
+//!   (one the wip keeps in its own tree, by the stand itself: `stand/replan.rs`).
 //! - Nothing is pushed and nothing is deleted: the old tip is kept on `backup/wip-<UTC>`. The
 //!   push is a separate step, `cake stand --push` (the cake crate's `wip_push.rs`): leased on the
 //!   remote commit this kept on a backup, never to a trunk, never where its push policy (`policy/push.toml`) requires a signature.
@@ -28,6 +29,7 @@ use serde::Serialize;
 /// `cake stand --merge`: stand a pull request's branch by merging the stand into it, so its
 /// commits (and their signatures) are kept as they are.
 pub mod merge;
+pub mod replan;
 
 pub struct Opts {
     pub repo: PathBuf,
@@ -194,6 +196,9 @@ pub struct Applied {
     pub new_tip: String,
     pub tree: String,
     pub checkout: String,
+    /// the plan the wip keeps in its own tree, when it keeps one with a lock (see [`replan`])
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<replan::Replanned>,
     pub not_done: Vec<String>,
 }
 
@@ -2223,14 +2228,27 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
         r.side_ref = Some(name);
         return Ok(());
     }
-    let new = r
+    let mut new = r
         .rebase
         .predicted_tip
         .clone()
         .ok_or_else(|| anyhow!("no predicted result"))?;
-    let tree = r.rebase.predicted_tree.clone().unwrap_or_default();
+    let mut tree = r.rebase.predicted_tree.clone().unwrap_or_default();
     if r.rebase.tree_matches != Some(true) {
         bail!("refused, nothing changed: the result is not verified against the three-way merge");
+    }
+    // the wip's own plan, iced on that verified result, is one commit more: the wip moves once, to
+    // both, and an undo of "the commit the stand made" undoes both
+    let mut plan = None;
+    if new != r.stand_tip
+        && let Some((done, carried)) = replan::carry(o, r, &new)
+    {
+        if let Some(c) = carried {
+            (new, tree) = (c.commit, c.tree);
+            r.rebase.predicted_tip = Some(new.clone());
+            r.rebase.predicted_tree = Some(tree.clone());
+        }
+        plan = Some(done);
     }
     let wip = r.wip.clone();
     let old_local = r.local_tip.clone();
@@ -2366,12 +2384,14 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
         }
         None => not_done.push(format!("git push -u {} {wip}", r.remote)),
     }
-    not_done.push(format!(
-        "cake sync --onto {} --apply   (the plan: drop what landed, re-base on the stand, re-ice)",
-        r.stand
-    ));
-    not_done
-        .push("cake ice   (re-ice the cake on the new wip if the plan's base did not move)".into());
+    if !plan.as_ref().is_some_and(|p| p.iced) {
+        not_done.push(format!(
+            "cake sync --onto {} --apply   (the plan: drop what landed, re-base on the stand, re-ice)",
+            r.stand
+        ));
+        not_done
+            .push("cake ice   (re-ice the cake on the new wip if the plan's base did not move)".into());
+    }
     r.applied = Some(Applied {
         backup,
         backup_remote,
@@ -2379,6 +2399,7 @@ pub fn apply(o: &Opts, r: &mut Report) -> Result<()> {
         new_tip: new,
         tree,
         checkout,
+        plan,
         not_done,
     });
     Ok(())
@@ -2650,6 +2671,20 @@ impl Report {
                 a.backup,
                 a.checkout
             );
+            if let Some(p) = &a.plan {
+                let _ = match &p.why {
+                    None => writeln!(
+                        s,
+                        "plan: {} is iced on the stood wip and committed with its lock; {} line selector(s) re-anchored",
+                        p.plan,
+                        p.moved.len()
+                    ),
+                    Some(why) => writeln!(s, "plan: {} was left as it was: {why}", p.plan),
+                };
+                for m in &p.moved {
+                    let _ = writeln!(s, "  {m}");
+                }
+            }
             let _ = writeln!(s, "not done (yours to run):");
             for x in &a.not_done {
                 let _ = writeln!(s, "  {x}");

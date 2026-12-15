@@ -1924,3 +1924,143 @@ fn a_pull_request_branch_behind_its_remote_copy_is_refused() {
     assert!(j["refusals"].to_string().contains("origin/pr/x"), "{j}");
     assert_eq!(w.refs(), before);
 }
+
+// ---------------------------------------------------------------- the plan in the wip's own tree
+
+/// `f.txt`: twenty lines, with `edit` made to them.
+fn twenty(edit: impl Fn(&mut Vec<String>)) -> String {
+    let mut l: Vec<String> = (1..=20).map(|n| format!("line {n}")).collect();
+    edit(&mut l);
+    l.join("\n") + "\n"
+}
+
+/// `cake ice` on the wip's own plan (`cake/live/pr.toml`) and lock, as CI runs it.
+fn ice(work: &Path, check: bool) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
+    c.current_dir(work)
+        .args(["ice", "--repo", ".", "--wip", "HEAD", "--now", "1795953600"])
+        .envs(ENV);
+    if check {
+        c.arg("--check");
+    }
+    c.output().unwrap()
+}
+
+fn said(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+const LIVE: &str = "cake/live/pr.toml";
+
+/// `world()`, whose wip also adds a line to `f.txt` after line 6 and rewrites line 15, cut by line
+/// number into two slices by a plan that lives, iced, in the wip's own tree.
+fn world_with_a_live_plan() -> W {
+    let w = world();
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, "f.txt", &twenty(|_| ()), "base f");
+    git(&w.seed, &["push", "-q", "origin", "main"]);
+    w.fetch();
+    git(&w.work, &["rebase", "-q", "origin/main"]);
+    let f = twenty(|l| {
+        l[14] = "wip 15".into();
+        l.insert(6, "wip 7".into());
+    });
+    commit(&w.work, "f.txt", &f, "wip: f");
+    std::fs::create_dir_all(w.work.join("cake/live")).unwrap();
+    write(
+        &w.work,
+        LIVE,
+        "[meta]\nbase = \"origin/main\"\ntrunk = \"main\"\n\n\
+         # the first slice was \"f.txt:+7\" when it was cut\n\
+         [[slice]]\nid = \"one\"\ntitle = \"one\"\ntake = [\"a.txt\", \"b.txt\", \"f.txt:+7\"]\n\n\
+         [[slice]]\nid = \"two\"\ntitle = \"two\"\ntake = [\"f.txt:-15\", \"f.txt:+16\"]\n\n\
+         [fridge]\ntake = []\nnever = [\"cake/live/**\"]\n",
+    );
+    // the lock names a commit of the wip that already holds the plan
+    git(&w.work, &["add", LIVE]);
+    git(&w.work, &["commit", "-q", "-m", "wip: the plan"]);
+    let o = ice(&w.work, false);
+    assert!(o.status.success(), "{}", said(&o));
+    git(&w.work, &["add", "cake/live/cake.lock"]);
+    git(&w.work, &["commit", "-q", "-m", "wip: the lock"]);
+    git(&w.work, &["push", "-q", "--force", "origin", "wip/bob"]);
+    let o = ice(&w.work, true);
+    assert!(o.status.success(), "{}", said(&o));
+    w
+}
+
+impl W {
+    fn main_writes_f(&self, text: &str) {
+        git(&self.seed, &["checkout", "-q", "main"]);
+        commit(&self.seed, "f.txt", text, "main: f");
+        git(&self.seed, &["push", "-q", "origin", "main"]);
+        self.fetch();
+    }
+}
+
+#[test]
+fn a_stand_over_a_main_that_moved_a_selectors_lines_still_passes_ice_check() {
+    let w = world_with_a_live_plan();
+    w.main_writes_f(&twenty(|l| {
+        l.splice(0..0, ["main 1".to_string(), "main 2".to_string()]);
+    }));
+    let (ok, j) = json(&w.work, &["--wip", "wip/bob", "--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    let plan = &j["applied"]["plan"];
+    assert_eq!(plan["iced"], true, "{j}");
+    assert_eq!(
+        plan["moved"],
+        serde_json::json!([
+            "f.txt:+7 -> f.txt:+9",
+            "f.txt:-15 -> f.txt:-17",
+            "f.txt:+16 -> f.txt:+18"
+        ])
+    );
+    // the plan and its lock are one commit on the stood wip, and nothing else is in it
+    assert_eq!(
+        j["applied"]["new_tip"].as_str().unwrap(),
+        git(&w.work, &["rev-parse", "wip/bob"])
+    );
+    assert_eq!(
+        git(&w.work, &["diff", "--name-only", "HEAD~1", "HEAD"]),
+        "cake/live/cake.lock\ncake/live/pr.toml"
+    );
+    assert_eq!(git(&w.work, &["status", "--porcelain"]), "");
+    let text = std::fs::read_to_string(w.work.join(LIVE)).unwrap();
+    assert!(text.contains("# the first slice was \"f.txt:+7\""), "{text}");
+    let o = ice(&w.work, true);
+    assert!(o.status.success(), "{}", said(&o));
+    // and a second move of main is followed from the lock this stand wrote
+    git(&w.work, &["push", "-q", "--force", "origin", "wip/bob"]);
+    git(&w.seed, &["fetch", "-q", "origin"]);
+    w.main_writes_f(&twenty(|l| {
+        l.splice(0..0, (1..=5).map(|n| format!("main {n}")));
+    }));
+    let (ok, j) = json(&w.work, &["--wip", "wip/bob", "--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    assert_eq!(j["applied"]["plan"]["iced"], true, "{j}");
+    let o = ice(&w.work, true);
+    assert!(o.status.success(), "{}", said(&o));
+}
+
+#[test]
+fn a_selector_whose_own_line_the_stand_changed_leaves_the_plan_and_says_so() {
+    let w = world_with_a_live_plan();
+    let before = std::fs::read_to_string(w.work.join(LIVE)).unwrap();
+    // main makes the same change to line 15: it merges cleanly, and base line 15 is gone
+    w.main_writes_f(&twenty(|l| l[14] = "wip 15".into()));
+    let (ok, j) = json(&w.work, &["--wip", "wip/bob", "--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    let plan = &j["applied"]["plan"];
+    assert_eq!(plan["iced"], false, "{j}");
+    assert!(plan["why"].as_str().unwrap().contains("f.txt:-15"), "{j}");
+    assert_eq!(std::fs::read_to_string(w.work.join(LIVE)).unwrap(), before);
+    assert!(
+        j["applied"]["not_done"].to_string().contains("cake sync"),
+        "{j}"
+    );
+}
