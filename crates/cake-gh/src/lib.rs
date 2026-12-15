@@ -15,6 +15,7 @@
 
 pub mod bakehouse;
 pub mod client;
+pub mod git_data;
 #[cfg(feature = "fake")]
 pub mod fakehub;
 #[cfg(feature = "hub")]
@@ -812,6 +813,15 @@ pub struct Fake {
     reviews: std::collections::BTreeMap<u64, Vec<(String, String)>>,
     /// branch -> the status checks its rules require
     required: std::collections::BTreeMap<String, Vec<String>>,
+    /// repository -> its git data: refs (full name -> commit) and commits (id -> tree, parents)
+    git: std::collections::BTreeMap<String, FakeGit>,
+}
+
+/// One repository's git data in [`Fake`]: what the git-data routes and `updateRefs` read and move.
+#[derive(Debug, Default)]
+struct FakeGit {
+    refs: std::collections::BTreeMap<String, String>,
+    commits: std::collections::BTreeMap<String, (String, Vec<String>)>,
 }
 
 /// Percent-decode a path segment or query value.
@@ -853,6 +863,24 @@ fn not_found(message: impl Into<String>) -> (u16, Value) {
 }
 
 impl Fake {
+    /// A commit `repo` has (as a push would have put it there): its id, tree and parents.
+    pub fn put_commit(&mut self, repo: &str, sha: &str, tree: &str, parents: &[&str]) {
+        self.git.entry(repo.to_string()).or_default().commits.insert(
+            sha.to_string(),
+            (tree.to_string(), parents.iter().map(|p| p.to_string()).collect()),
+        );
+    }
+
+    /// Point `name` (a full ref name) of `repo` at `sha`.
+    pub fn set_ref(&mut self, repo: &str, name: &str, sha: &str) {
+        self.git.entry(repo.to_string()).or_default().refs.insert(name.to_string(), sha.to_string());
+    }
+
+    /// The commit `name` of `repo` names, if any.
+    pub fn ref_of(&self, repo: &str, name: &str) -> Option<String> {
+        self.git.get(repo)?.refs.get(name).cloned()
+    }
+
     /// The check runs GitHub reports for a head commit: (name, status, conclusion).
     pub fn set_checks(&mut self, sha: &str, runs: &[(&str, &str, Option<&str>)]) {
         self.checks.insert(
@@ -1206,6 +1234,37 @@ impl Fake {
             // GitHub's GraphQL answers 200 with `data` or `errors`. Two mutations are modelled (their
             // input is `pullRequestId`, golden graphql/pull-request-draft.graphql); any other
             // operation is an error that names it.
+            ("POST", []) if route == "/graphql" && body["query"].as_str().unwrap_or("").contains("updateRefs") => {
+                // updateRefs (input repositoryId, refUpdates [{name, beforeOid, afterOid, force}]):
+                // all or nothing; a ref that is not at its beforeOid refuses the whole mutation
+                let v = &body["variables"];
+                let id = v["repositoryId"].as_str().unwrap_or("");
+                let Some(repo) = self.git.keys().find(|r| format!("R_fakehub_{r}") == id).cloned() else {
+                    return Ok((200, json!({ "errors": [{ "message": format!("Could not resolve to a node with the global id of '{id}'") }] })));
+                };
+                let ups = v["refUpdates"].as_array().cloned().unwrap_or_default();
+                let g = self.git.entry(repo).or_default();
+                for u in &ups {
+                    let (name, before, after) = (
+                        u["name"].as_str().unwrap_or(""),
+                        u["beforeOid"].as_str().unwrap_or(""),
+                        u["afterOid"].as_str().unwrap_or(""),
+                    );
+                    if g.refs.get(name).map(String::as_str) != Some(before) {
+                        return Ok((200, json!({ "data": { "updateRefs": null }, "errors": [{ "message": format!("{name} is not at {before}") }] })));
+                    }
+                    if !g.commits.contains_key(after) {
+                        return Ok((200, json!({ "data": { "updateRefs": null }, "errors": [{ "message": format!("no commit {after}") }] })));
+                    }
+                }
+                for u in &ups {
+                    g.refs.insert(
+                        u["name"].as_str().unwrap_or("").to_string(),
+                        u["afterOid"].as_str().unwrap_or("").to_string(),
+                    );
+                }
+                Ok((200, json!({ "data": { "updateRefs": { "clientMutationId": null } } })))
+            }
             ("POST", []) if route == "/graphql" => {
                 let q = body["query"].as_str().unwrap_or("");
                 let id = body["variables"]["id"].as_str().unwrap_or("");
@@ -1409,6 +1468,74 @@ impl Fake {
                         json!({ "status": "merged", "details": { "message": "Pull request was merged.", "sha": sha } }),
                     ),
                 })
+            }
+            // git data (a repository with no git data here is not found)
+            ("GET", []) if !repo.is_empty() && self.git.contains_key(&repo) => Ok((
+                200,
+                json!({ "full_name": repo, "default_branch": "main", "node_id": format!("R_fakehub_{repo}") }),
+            )),
+            ("GET", ["git", "ref", r @ ..]) if self.git.contains_key(&repo) => {
+                let name = format!("refs/{}", r.join("/"));
+                Ok(match self.git[&repo].refs.get(&name) {
+                    Some(sha) => (200, json!({ "ref": name, "object": { "sha": sha, "type": "commit" } })),
+                    None => not_found("Not Found"),
+                })
+            }
+            ("GET", ["git", "commits", sha]) if self.git.contains_key(&repo) => {
+                Ok(match self.git[&repo].commits.get(*sha) {
+                    Some((tree, parents)) => (
+                        200,
+                        json!({ "sha": sha, "tree": { "sha": tree }, "parents": parents.iter().map(|p| json!({ "sha": p })).collect::<Vec<_>>() }),
+                    ),
+                    None => not_found("Not Found"),
+                })
+            }
+            ("POST", ["git", "commits"]) if self.git.contains_key(&repo) => {
+                let person = |k: &str| git_data::Person {
+                    name: body[k]["name"].as_str().unwrap_or("").into(),
+                    email: body[k]["email"].as_str().unwrap_or("").into(),
+                    date: body[k]["date"].as_str().unwrap_or("").into(),
+                };
+                let parents: Vec<String> = body["parents"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let parts = git_data::CommitParts {
+                    tree: str_of("tree").unwrap_or_default(),
+                    parents: parents.clone(),
+                    author: person("author"),
+                    committer: person("committer"),
+                    message: str_of("message").unwrap_or_default(),
+                    signed: false,
+                    other_headers: vec![],
+                };
+                let sha = match git_data::commit_id(&parts) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(invalid(format!("{e:#}"))),
+                };
+                let g = self.git.get_mut(&repo).expect("checked");
+                if let Some(p) = parents.iter().find(|p| !g.commits.contains_key(*p)) {
+                    return Ok(invalid(format!("Parent SHA {p} does not exist")));
+                }
+                g.commits.insert(sha.clone(), (parts.tree.clone(), parents));
+                Ok((
+                    201,
+                    json!({ "sha": sha, "tree": { "sha": parts.tree }, "verification": { "verified": false, "reason": "unsigned" } }),
+                ))
+            }
+            ("POST", ["git", "refs"]) if self.git.contains_key(&repo) => {
+                let (Some(name), Some(sha)) = (str_of("ref"), str_of("sha")) else {
+                    return Ok(invalid("ref and sha are required"));
+                };
+                let g = self.git.get_mut(&repo).expect("checked");
+                if g.refs.contains_key(&name) {
+                    return Ok(invalid("Reference already exists"));
+                }
+                if !g.commits.contains_key(&sha) {
+                    return Ok(invalid("Object does not exist"));
+                }
+                g.refs.insert(name.clone(), sha.clone());
+                Ok((201, json!({ "ref": name, "object": { "sha": sha, "type": "commit" } })))
             }
             // GET /user: changelist's dev-token login reads `login`
             ("GET", []) if route == "/user" => Ok((200, json!({ "login": "fakehub", "id": 1 }))),
