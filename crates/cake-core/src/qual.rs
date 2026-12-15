@@ -47,6 +47,10 @@ pub struct Record {
     pub issuer: String,
     pub created_at: String,
     pub tags: Vec<String>,
+    /// The full 40-hex id of the commit the record was read at ([`read`]): with `id`, the pinned
+    /// pair a derivation cites, so a later edit or supersession never re-resolves it. `None` for a
+    /// record that is not a qual (a cycle map's intent).
+    pub at: Option<String>,
     /// the wip lines the record is about (first, last), from its `span`, else its subject's
     /// `:42` / `:42:58`; `None` when it is about the whole file
     pub span: Option<(usize, usize)>,
@@ -157,6 +161,7 @@ pub fn parse(text: &str) -> Vec<Record> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            at: None,
         };
         if r.id.is_empty() || r.kind.is_empty() {
             continue;
@@ -178,14 +183,121 @@ pub fn parse(text: &str) -> Vec<Record> {
     out
 }
 
-/// Every `.qual` file's records in `tree` (a commit or tree id of `repo`).
+/// Every `.qual` file's records in `tree` (a commit or tree id of `repo`), each pinned (`at`) to
+/// the commit that wrote its line (`git blame`): that commit holds the record, and a later wip
+/// commit that leaves the line alone leaves the pin alone. `tree` naming no commit pins nothing
+/// (`at` empty), which [`verify_pins`] refuses.
 pub fn read(repo: &Path, tree: &str) -> Result<Vec<Record>> {
-    let names = git(repo, &["ls-tree", "-r", "--name-only", tree], &[], None)?;
-    let mut text = String::new();
-    for name in names
+    let commit = git(
+        repo,
+        &["rev-parse", "--verify", "-q", &format!("{tree}^{{commit}}")],
+        &[],
+        None,
+    )
+    .map(|s| s.trim().to_string())
+    .unwrap_or_default();
+    let mut wrote: std::collections::HashMap<String, String> = Default::default();
+    if !commit.is_empty() {
+        for name in qual_files(repo, tree)? {
+            let blame = git(
+                repo,
+                &["blame", "--line-porcelain", &commit, "--", &name],
+                &[],
+                None,
+            )?;
+            let mut sha = String::new();
+            for l in blame.lines() {
+                if let Some(content) = l.strip_prefix('\t') {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(content) {
+                        let id = str_of(&v, "id");
+                        if !id.is_empty() {
+                            wrote.insert(id, sha.clone());
+                        }
+                    }
+                } else if let Some(first) = l.split(' ').next()
+                    && first.len() == 40
+                    && first.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    sha = first.to_string();
+                }
+            }
+        }
+    }
+    let mut out = read_unpinned(repo, tree)?;
+    for r in &mut out {
+        r.at = Some(wrote.get(&r.id).cloned().unwrap_or_default());
+    }
+    Ok(out)
+}
+
+fn qual_files(repo: &Path, tree: &str) -> Result<Vec<String>> {
+    Ok(git(repo, &["ls-tree", "-r", "--name-only", tree], &[], None)?
         .lines()
         .filter(|n| *n == ".qual" || n.ends_with("/.qual"))
-    {
+        .map(str::to_string)
+        .collect())
+}
+
+/// A pinned qual reference: the record's id and the full id of the commit it was read at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Pin {
+    pub id: String,
+    pub sha: String,
+}
+
+/// The pinned pairs of the quals among `records` (a cycle map's intents are not quals).
+pub fn pins(records: &[&Record]) -> Vec<Pin> {
+    records
+        .iter()
+        .filter_map(|r| {
+            r.at.as_ref().map(|sha| Pin {
+                id: r.id.clone(),
+                sha: sha.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Every pin cites a full 40-hex commit id of `repo` whose `.qual` files hold a record with that
+/// id; otherwise the derivation is refused, naming the pin. A pin is never re-resolved: a record
+/// superseded later is a new derivation with a new pin.
+pub fn verify_pins(repo: &Path, pins: &[Pin]) -> Result<()> {
+    let mut bad = vec![];
+    for p in pins {
+        let hex = p.sha.len() == 40 && p.sha.bytes().all(|b| b.is_ascii_hexdigit());
+        if !hex {
+            bad.push(format!(
+                "{}: no commit id (\"{}\"); a qual is cited as (record id, full commit id)",
+                p.id, p.sha
+            ));
+            continue;
+        }
+        let held = read_unpinned(repo, &p.sha)
+            .map(|rs| rs.iter().any(|r| r.id == p.id))
+            .unwrap_or(false);
+        if !held {
+            bad.push(format!("{}@{}: that commit holds no record {}", p.id, p.sha, p.id));
+        }
+    }
+    if !bad.is_empty() {
+        anyhow::bail!("unpinned qual reference(s), nothing derived:\n{}", bad.join("\n"));
+    }
+    Ok(())
+}
+
+/// Changeling's permalink for a pinned qual: `{base}/gh/{owner}/{repo}/qual/{id}@{sha}`.
+pub fn permalink(base: &str, repo: &str, pin: &Pin) -> String {
+    format!(
+        "{}/gh/{repo}/qual/{}@{}",
+        base.trim_end_matches('/'),
+        pin.id,
+        pin.sha
+    )
+}
+
+fn read_unpinned(repo: &Path, tree: &str) -> Result<Vec<Record>> {
+    let mut text = String::new();
+    for name in qual_files(repo, tree)? {
         text += &git(
             repo,
             &["cat-file", "-p", &format!("{tree}:{name}")],
@@ -274,6 +386,7 @@ pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
             issuer: "cycle-skill-tree".into(),
             created_at: generated.clone(),
             tags: vec![format!("slice:{slice}")],
+            at: None,
             span: None,
         });
     }
@@ -324,6 +437,8 @@ pub struct Fields {
     pub labels: Vec<String>,
     /// sha256 of every input read; never in the title or body
     pub inputs: String,
+    /// the pinned (record id, commit id) pairs of the quals it was derived from
+    pub pins: Vec<Pin>,
 }
 
 /// Claim kinds that put a label on the PR while open, and come first in the body, in this order:
@@ -542,11 +657,13 @@ pub fn render(
             labels.push(format!("qual:{k}"));
         }
     }
+    let used: Vec<&Record> = intents.iter().chain(claims.iter()).copied().collect();
     Some(Fields {
         title: first.summary.clone(),
         body: body(&intents, &claims),
         labels,
         inputs,
+        pins: pins(&used),
     })
 }
 

@@ -39,3 +39,11 @@ clax, changeling and home must make this move before they take a cake with the r
 3. Run `cake ice --check`, then `cake serve pr --dry-run`. A slice named as held still has no intent record on its files.
 
 A plan that is still pinned (`cake plate`) sees its PR bodies change once, because the body now comes from the records. Unpin, serve, and pin again.
+
+## Every qual is cited pinned
+
+A derivation cites each qual it reads as a pair: the record's id and the full 40-hex id of the commit that wrote the record's line (`git blame` over the wip's `.qual` files; `cake_core::qual::read`). The pair is part of the render inputs (`Fields::inputs` hashes each record with its commit), and `serve pr --dry-run --json` lists each slice's pins beside its body; the body itself carries no record id or hash. The same pins give the same title and body. A wip commit that leaves the record's line alone leaves its pin alone.
+
+`serve pr` and `bake` refuse a derivation when a pin has no full commit id, or when that commit's `.qual` files hold no record with that id. The refusal names the pin. A pin is never re-resolved: if the record is edited or superseded later, the next derivation has a new pin, so new inputs.
+
+Changeling's permalink for a pin is `/gh/{owner}/{repo}/qual/{id}@{sha}` (`qual::permalink`). Pages beside a PR link it; the body does not, since a body carries no record ids.

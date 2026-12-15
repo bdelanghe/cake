@@ -478,10 +478,15 @@ fn derived_wants(
             }
         }
         if let Some(r) = cake_core::qual::render(&w.slice, &s.take, &sel, f, &place, &records) {
+            // every qual it is derived from is cited as (record id, full commit id), checked
+            // against that commit: a derivation is never re-resolved against a moved record
+            cake_core::qual::verify_pins(repo, &r.pins)
+                .map_err(|e| anyhow::anyhow!("{}: {e:#}", w.slice))?;
             w.title = r.title;
-            // the records' body is for people; the marker that says cake served it goes on last,
-            // as on a body derived from the commits
+            // the body is for people (no record ids, no hashes); the pinned quals are the
+            // derivation's inputs (in `r.inputs` too), shown beside it, never in it
             w.body = derive::sign(r.body);
+            w.pins = r.pins.iter().map(|p| format!("{}@{}", p.id, p.sha)).collect();
             w.labels = Some(r.labels);
             continue;
         }
@@ -3792,7 +3797,7 @@ fn main() -> Result<()> {
             let bodies: Vec<serde_json::Value> = ws
                 .list
                 .iter()
-                .map(|w| json!({"slice": w.slice, "title": w.title, "body": w.body}))
+                .map(|w| json!({"slice": w.slice, "title": w.title, "body": w.body, "pins": w.pins}))
                 .collect();
             // --remote R: is each slice's branch (R/<head>) already the slice's tree?
             let remote = arg(&args, "--remote", "");

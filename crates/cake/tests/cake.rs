@@ -1160,6 +1160,36 @@ fn a_plan_with_static_pr_values_is_refused_naming_the_slice_and_the_key() {
 }
 
 #[test]
+fn a_derived_pr_cites_each_qual_as_its_record_id_at_the_commit_that_wrote_it() {
+    let d = intended();
+    let p = d.path();
+    let wrote = String::from_utf8(
+        Command::new("git").current_dir(p).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    std::fs::write(p.join("plan.toml"), "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n").unwrap();
+    let o = cake_bin()
+        .current_dir(p)
+        .args(["serve", "pr", "--wip", "wip", "--plan", "plan.toml", "--github-repo", "o/r", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let one = v["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["slice"] == "pr/1")
+        .expect("pr/1's fields");
+    assert_eq!(one["pins"], serde_json::json!([format!("i1@{wrote}")]), "{v}");
+    // the pin is the derivation's input, not text for people: no record id or hash in the body
+    let body = one["body"].as_str().unwrap();
+    assert!(!body.contains(&wrote) && !body.contains("i1"), "{body}");
+}
+
+#[test]
 fn serve_pr_dry_run_prints_the_requests_and_sends_nothing() {
     let d = repo();
     std::fs::write(d.path().join("plan.toml"), "[[slice]]\nid='pr/1'\ntake=['a.txt']\n[[slice]]\nid='pr/2'\ntake=['shared.txt','new.txt']\n[fridge]\ntake=[]\n").unwrap();
