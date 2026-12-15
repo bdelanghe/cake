@@ -10,6 +10,17 @@ use crate::resolve::resolve;
 
 const RESERVED: [&str; 2] = ["pr", "root"];
 
+/// A quality tag's slug is a slice's id and the last segment of its branch (`quality/<slug>`):
+/// lowercase letters, digits and `-`, not at either end, and not `fridge` or a reserved id.
+fn quality_slug(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && s != "fridge"
+        && !RESERVED.contains(&s)
+}
+
 fn q(s: &str) -> String {
     toml::Value::String(s.to_string()).to_string()
 }
@@ -415,8 +426,6 @@ pub struct IntentReport {
     pub slices: Vec<(String, Vec<String>)>,
     /// A quality (its slug and intents) whose names' places meet no hunk of the diff.
     pub no_hunks: Vec<(String, Vec<String>)>,
-    /// An intent on a registry name whose summary has no purpose word to name a slice by.
-    pub unnamed: Vec<String>,
     /// (slice, name) for a `selector:<name>` tag that is neither a registry name nor a
     /// `cake/selectors/<name>.toml` in the wip.
     pub undefined_selectors: Vec<(String, String)>,
@@ -431,7 +440,7 @@ pub struct IntentReport {
     pub regions: Vec<(String, String, String, usize, usize)>,
 }
 
-/// One quality: the intents that share a [`crate::qual::purpose_slug`], the records tagged
+/// One quality: the intents that share a `quality:<slug>` tag, the records tagged
 /// `intent:<id>` for them, and the registry names they cite.
 struct Purpose<'a> {
     id: String,
@@ -644,8 +653,10 @@ fn assign(u: &Unit, purposes: &[Purpose], names: &crate::names::Names) -> std::r
 ///
 /// - One slice per quality: the `intent` records that cite a registry name (as their subject, or
 ///   a `selector:<name>` tag on them or on a record tagged `intent:<id>` for them, or as the
-///   subject of such a record), grouped by their [`crate::qual::purpose_slug`], which is the
-///   slice's id (no ordinal, no number). An intent citing no name drives nothing.
+///   subject of such a record), grouped by their `quality:<slug>` tag. The slug is the slice's id
+///   (no ordinal, no number) and its branch is the tag with `:` turned into `/`, `quality/<slug>`,
+///   with no prefix. An intent citing no name drives nothing; one that cites a name but has no
+///   `quality:` tag, or one whose slug is not a slice name, refuses the cut, naming it.
 /// - Its `take`: the hunks of base..wip that meet a place of one of its names
 ///   ([`crate::names::resolve`] at `wip`). A file whose every hunk it holds is taken by path. Its
 ///   `selects`: the `selector:<name>` tags that name a `cake/selectors/<name>.toml` of `selectors`.
@@ -674,6 +685,7 @@ pub fn from_intents(
     let served = |p: &str| !(nix_out && crate::cut::is_empathic_nix(p));
     let mut rep = IntentReport::default();
     let mut purposes: Vec<Purpose> = vec![];
+    let mut untagged: Vec<String> = vec![];
     let named = |r: &crate::qual::Record| -> Vec<String> {
         let mut out: Vec<String> = vec![];
         if names.contains_key(&r.subject) {
@@ -695,19 +707,27 @@ pub fn from_intents(
         if !cites {
             continue;
         }
-        // a `quality:<slug>` tag names the quality; else the summary's purpose words do
+        // a slice is derived only from a qual: its `quality:<slug>` tag is the slice's id, and its
+        // branch is the tag with `:` turned into `/`. An intent with no such tag drives nothing and
+        // refuses the cut, naming it
         let id = match r.tags.iter().find_map(|t| t.strip_prefix("quality:")) {
-            Some(slug) => crate::qual::purpose_slug(slug),
-            None => crate::qual::purpose_slug(&r.summary),
-        };
-        if id.is_empty() {
-            rep.unnamed.push(r.id.clone());
-            continue;
-        }
-        let id = if RESERVED.contains(&id.as_str()) || id == "fridge" {
-            format!("{id}-slice")
-        } else {
-            id
+            Some(slug) if quality_slug(slug) => slug.to_string(),
+            Some(slug) => {
+                untagged.push(format!(
+                    "intent {}: quality:{slug} is not a slice name (lowercase letters, digits and \
+                     `-`; no `:` or `/`; not fridge, {})",
+                    r.id,
+                    RESERVED.join(", ")
+                ));
+                continue;
+            }
+            None => {
+                untagged.push(format!(
+                    "intent {}: no quality:<slug> tag, and a slice is derived only from a qual",
+                    r.id
+                ));
+                continue;
+            }
         };
         let at = match purposes.iter().position(|p| p.id == id) {
             Some(i) => i,
@@ -758,7 +778,7 @@ pub fn from_intents(
     }
     // the selectors must cut cleanly before any hunk is given: every selector finds a place, no
     // two places overlap (one name cited by two qualities is such an overlap)
-    let mut refused: Vec<String> = vec![];
+    let mut refused: Vec<String> = untagged;
     let cited: Vec<&str> = purposes
         .iter()
         .flat_map(|p| p.names.iter().map(String::as_str))
@@ -872,8 +892,9 @@ pub fn from_intents(
             out += &format!("# {n}: {}\n", at.join(", "));
         }
         out += &format!(
-            "[[slice]]\nid = {}\nbase = {}\ntake = [{}]\n",
+            "[[slice]]\nid = {}\nhead = {}\nbase = {}\ntake = [{}]\n",
             q(&p.id),
+            q(&format!("quality/{}", p.id)),
             q(base),
             list(&take)
         );
@@ -986,7 +1007,11 @@ mod intent_tests {
                 "intent",
                 "ClaxBot purchases and orders have a place to be recorded: migration 74",
                 "2026-12-01T00:00:00Z",
-                &["selector:pay.orders-table", "selector:table:credit_orders"],
+                &[
+                    "selector:pay.orders-table",
+                    "selector:table:credit_orders",
+                    "quality:orders-recorded",
+                ],
             ),
             rec(
                 "int-buy",
@@ -994,7 +1019,7 @@ mod intent_tests {
                 "intent",
                 "feat(shell): a buy page for ClaxBot credits",
                 "2026-12-02T00:00:00Z",
-                &[],
+                &["quality:buy-page"],
             ),
             // a record on a file, tagged for the buy page's intent, takes nothing by itself
             rec(
@@ -1032,11 +1057,11 @@ mod intent_tests {
         let ids: Vec<&str> = cut.slices.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
-            [
-                "claxbot-purchases-orders-place-recorded",
-                "buy-page-claxbot-credits"
-            ]
+            ["orders-recorded", "buy-page"],
+            "a slice's id is its quality tag's slug"
         );
+        // its branch is the tag with `:` turned into `/`, with no prefix
+        assert_eq!(cut.slices[1].head.as_deref(), Some("quality/buy-page"));
         // the orders table is lines 10-12: the hunk there is its, the hunk at 80 is not
         assert_eq!(cut.slices[0].take, ["crates/store/src/migrations.rs#m1"]);
         assert_eq!(cut.slices[0].selects, ["table:credit_orders"]);
@@ -1087,8 +1112,8 @@ mod intent_tests {
             &[("a.rs", file)],
         );
         let text = [
-            rec("i1", "one.first", "intent", "The first quality", "2026-12-01T00:00:00Z", &[]),
-            rec("i2", "two.second", "intent", "The second quality", "2026-12-02T00:00:00Z", &[]),
+            rec("i1", "one.first", "intent", "The first quality", "2026-12-01T00:00:00Z", &["quality:first-quality"]),
+            rec("i2", "two.second", "intent", "The second quality", "2026-12-02T00:00:00Z", &["quality:second-quality"]),
         ]
         .join("\n");
         let records = crate::qual::parse(&text);
@@ -1130,8 +1155,8 @@ mod intent_tests {
         assert_eq!(cut.fridge.take, ["a.rs#h2"]);
         let n = names(&[("one.first", "a.rs", "x1"), ("two.second", "a.rs", "x3\nx3b")], &[("a.rs", file)]);
         let text = [
-            rec("i1", "one.first", "intent", "The first quality", "2026-12-01T00:00:00Z", &[]),
-            rec("i2", "two.second", "intent", "The second quality", "2026-12-02T00:00:00Z", &[]),
+            rec("i1", "one.first", "intent", "The first quality", "2026-12-01T00:00:00Z", &["quality:first-quality"]),
+            rec("i2", "two.second", "intent", "The second quality", "2026-12-02T00:00:00Z", &["quality:second-quality"]),
         ]
         .join("\n");
         let (plan, _) = from_intents(&units, &crate::qual::parse(&text), "main", None, &[], &n, "w").unwrap();
@@ -1144,7 +1169,29 @@ mod intent_tests {
         let n = names(&[("one.first", "a.rs", "x1")], &[("a.rs", "x1\n")]);
         let text = rec("i1", "one.first", "intent", "The first quality", "2026-12-01T00:00:00Z", &["quality:orders-listed"]);
         let (plan, _) = from_intents(&[unit("a.rs", "h1", 1, 1)], &crate::qual::parse(&text), "main", None, &[], &n, "w").unwrap();
-        assert_eq!(Cut::parse(&plan).unwrap().slices[0].id, "orders-listed");
+        let cut = Cut::parse(&plan).unwrap();
+        assert_eq!(cut.slices[0].id, "orders-listed");
+        assert_eq!(cut.slices[0].head.as_deref(), Some("quality/orders-listed"));
+    }
+
+    /// A slice is derived only from a qual: an intent that cites a name with no `quality:` tag, or
+    /// whose tag is not a slice name, refuses the cut, naming the intent.
+    #[test]
+    fn an_intent_with_no_quality_tag_or_a_bad_one_refuses_the_cut_naming_it() {
+        let n = names(&[("one.first", "a.rs", "x1")], &[("a.rs", "x1\n")]);
+        let cut_with = |tags: &[&str]| {
+            let text = rec("i1", "one.first", "intent", "The first quality", "2026-12-01T00:00:00Z", tags);
+            from_intents(&[unit("a.rs", "h1", 1, 1)], &crate::qual::parse(&text), "main", None, &[], &n, "w")
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+        };
+        let e = cut_with(&[]).unwrap_err();
+        assert!(e.contains("intent i1: no quality:<slug> tag"), "{e}");
+        for bad in ["quality:pay/one", "quality:Pay", "quality:fridge", "quality:-x", "quality:a:b"] {
+            let e = cut_with(&[bad]).unwrap_err();
+            assert!(e.contains("intent i1:") && e.contains("is not a slice name"), "{bad}: {e}");
+        }
+        assert!(cut_with(&["quality:one-2"]).is_ok());
     }
 
     #[test]
@@ -1168,7 +1215,7 @@ mod intent_tests {
             &[("a.rs", "x1\n")],
         );
         let text = [
-            rec("i1", "pay.here", "intent", "Here it is", "2026-12-01T00:00:00Z", &["selector:pay.gone"]),
+            rec("i1", "pay.here", "intent", "Here it is", "2026-12-01T00:00:00Z", &["selector:pay.gone", "quality:here"]),
         ]
         .join("\n");
         let records = crate::qual::parse(&text);

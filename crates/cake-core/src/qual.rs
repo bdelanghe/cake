@@ -397,19 +397,23 @@ pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
 ///
 /// A claim is the slice's only when it is tagged `slice:<id>`, whatever file it is about: a record
 /// on a file the slice happens to change is about that file's history, not this slice (on a big
-/// file that is dozens of old, unrelated claims). The intents are the ones tagged `slice:<id>` and
-/// the ones whose [`purpose_slug`] is the slice's id (a slice [`crate::plan::from_intents`]
-/// derived); when none is, the untagged intents on the files the slice changes.
+/// file that is dozens of old, unrelated claims). The intents are the ones tagged `slice:<id>`, the
+/// ones tagged `quality:<id>` (a slice [`crate::plan::from_intents`] derived) and the ones whose
+/// [`purpose_slug`] is the slice's id; when none is, the untagged intents on the files the slice changes.
 pub fn for_slice<'a>(
     slice: &str,
     files: &[String],
     records: &'a [Record],
 ) -> (Vec<&'a Record>, Vec<&'a Record>) {
     let tag = format!("slice:{slice}");
+    let quality = format!("quality:{slice}");
     let tagged = |r: &Record| r.tags.contains(&tag);
     let mut intents: Vec<&Record> = records
         .iter()
-        .filter(|r| r.kind == "intent" && (tagged(r) || purpose_slug(&r.summary) == slice))
+        .filter(|r| {
+            r.kind == "intent"
+                && (tagged(r) || r.tags.contains(&quality) || purpose_slug(&r.summary) == slice)
+        })
         .collect();
     if intents.is_empty() {
         intents = records
