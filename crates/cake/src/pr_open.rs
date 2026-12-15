@@ -63,16 +63,6 @@ fn git(repo: &Path, a: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// The commit `refs/heads/<b>` names on `remote` now (`git ls-remote`), `None` without one.
-fn on_remote(repo: &Path, remote: &str, b: &str) -> Result<Option<String>> {
-    let out = git(repo, &["ls-remote", "--", remote, &format!("refs/heads/{b}")])?;
-    Ok(out
-        .lines()
-        .find_map(|l| l.split_once('\t'))
-        .filter(|(_, r)| *r == format!("refs/heads/{b}"))
-        .map(|(sha, _)| sha.to_string()))
-}
-
 fn send(github: &str, method: &str, path: String, body: Value) -> Result<(u16, Value)> {
     cake_gh::client::send(
         github,
@@ -136,7 +126,8 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     }
     let trunks = cake_core::trunk::trunks(o.repo, o.remote, o.base, &r.default_branch)?;
     cake_core::trunk::refuse("pr open", o.head, &trunks)?;
-    if on_remote(o.repo, o.remote, o.base)?.is_none() {
+    let refs = crate::remote_refs::RemoteRefs::new(o.remote, o.github, |args| git(o.repo, args));
+    if refs.branch(o.base)?.is_none() {
         bail!("{} has no branch {}; nothing was sent", o.remote, o.base);
     }
     let local = git(
@@ -144,7 +135,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         &["rev-parse", "--verify", &format!("refs/heads/{}^{{commit}}", o.head)],
     )
     .map_err(|_| anyhow::anyhow!("pr open: no local branch {}; nothing was sent", o.head))?;
-    let lease = on_remote(o.repo, o.remote, o.head)?;
+    let lease = refs.branch(o.head)?;
     let push = match lease.as_deref() {
         Some(there) if there == local => None,
         lease => {
@@ -205,7 +196,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     if let Some(a) = &push {
         let args: Vec<&str> = a.iter().map(String::as_str).collect();
         git(o.repo, &args)?;
-        if on_remote(o.repo, o.remote, o.head)?.as_deref() != Some(local.as_str()) {
+        if refs.branch(o.head)?.as_deref() != Some(local.as_str()) {
             bail!(
                 "{} does not hold {local} on {} after the push; no pull request was opened",
                 o.remote,
@@ -224,4 +215,35 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         pr,
         opened: Some((n, link)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Opts, run};
+    use crate::remote_refs::tests::{Fixture, REPO};
+
+    #[test]
+    fn pr_open_reads_base_and_head_with_rest() {
+        let test = Fixture::new(|fake, sha| {
+            fake.set_ref(REPO, "refs/heads/main", sha);
+            fake.set_ref(REPO, "refs/heads/topic/child", sha);
+        });
+        let head = "topic/child";
+        test.git(&["branch", head]);
+        let out = run(&Opts {
+            repo: test.path(),
+            remote: "origin",
+            github_repo: REPO,
+            github: &test.github,
+            head,
+            base: "main",
+            title: "Read refs",
+            body: "",
+            apply: false,
+            push_policy: None,
+        })
+        .unwrap();
+        assert!(out.push.is_none());
+        assert_eq!(out.pr["head"], head);
+    }
 }

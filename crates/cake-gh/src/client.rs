@@ -38,8 +38,8 @@ pub fn stale_since() -> Option<u64> {
     (s != 0).then_some(s)
 }
 
-/// Note the `X-Cake-Stale` of an answer's `head`, when it has one.
-fn note_stale(head: &str) {
+/// Record the hub's stale timestamp and report whether the answer was stale.
+fn note_stale(head: &str) -> bool {
     let at = head.lines().find_map(|l| {
         let (name, value) = l.split_once(':')?;
         if !name.trim().eq_ignore_ascii_case("x-cake-stale") {
@@ -52,6 +52,7 @@ fn note_stale(head: &str) {
             Some(if s == 0 { at } else { s.min(at) })
         });
     }
+    at.is_some()
 }
 
 /// The `host:port` of a loopback `http://` URL, or the reason it is refused.
@@ -100,6 +101,7 @@ impl std::fmt::Debug for Token {
 pub struct Client {
     base: String,
     token: Option<Token>,
+    require_fresh: bool,
 }
 
 impl Client {
@@ -108,6 +110,7 @@ impl Client {
         Client {
             base: base.to_string(),
             token: None,
+            require_fresh: false,
         }
     }
 
@@ -120,7 +123,14 @@ impl Client {
         Ok(Client {
             base: base.to_string(),
             token: Some(token),
+            require_fresh: false,
         })
+    }
+
+    /// Reject stale fallback replies while still accepting replies revalidated by the hub.
+    pub fn require_fresh(mut self) -> Self {
+        self.require_fresh = true;
+        self
     }
 
     /// Send one request; returns (status, JSON body, `Null` when the body is empty or not JSON).
@@ -130,7 +140,7 @@ impl Client {
 
     /// [`Client::send`]; with `on_github`, gh is asked about github.com whatever the caller's
     /// `GH_HOST` says, token or not.
-    fn send_to(&self, req: &Request, on_github: bool) -> Result<(u16, Value)> {
+    pub(crate) fn send_to(&self, req: &Request, on_github: bool) -> Result<(u16, Value)> {
         if self.base == "gh" {
             // `CAKE_GH` (a stand-in gh) is honoured only without a token: a token goes to the gh
             // on PATH, never to whatever program an environment variable names
@@ -138,12 +148,12 @@ impl Client {
                 Some(_) => "gh".to_string(),
                 None => std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
             };
-            return send_gh_on(&gh, req, self.token.as_ref(), on_github);
+            return send_gh_on(&gh, req, self.token.as_ref(), on_github, self.require_fresh);
         }
         if self.token.is_some() {
             bail!("{}: a token is sent to {TOKEN_HOST} only", self.base);
         }
-        send_http(&self.base, req)
+        send_http(&self.base, req, self.require_fresh)
     }
 
     /// [`default_branch`], asked by this client.
@@ -201,7 +211,7 @@ fn http_head(addr: &str, req: &Request, len: usize, key: Option<&str>) -> String
 /// One request to a loopback fakehub, or to a cake hub's loopback listener with its key
 /// ([`HUB_KEY_FILE_ENV`], [`HUB_KEY_ENV`]). The key goes to loopback alone: `loopback_authority`
 /// refuses every other address before the key is read.
-fn send_http(base: &str, req: &Request) -> Result<(u16, Value)> {
+fn send_http(base: &str, req: &Request, require_fresh: bool) -> Result<(u16, Value)> {
     let addr = loopback_authority(base)?;
     let key = hub_key_from(
         std::env::var(HUB_KEY_FILE_ENV).ok().as_deref(),
@@ -225,7 +235,13 @@ fn send_http(base: &str, req: &Request) -> Result<(u16, Value)> {
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("no HTTP status in the reply"))?;
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    note_stale(head);
+    if note_stale(head) && require_fresh {
+        bail!(
+            "{} {}: the hub could only give a stale answer",
+            req.method,
+            req.path
+        );
+    }
     let body = if head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
@@ -345,13 +361,19 @@ pub fn send_gh(gh: &str, req: &Request) -> Result<(u16, Value)> {
 /// `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`, and a path that is not a plain API path
 /// (a URL, `//host/…`) is refused before gh is started. With `None` it is [`send_gh`] unchanged.
 pub fn send_gh_as(gh: &str, req: &Request, token: Option<&Token>) -> Result<(u16, Value)> {
-    send_gh_on(gh, req, token, false)
+    send_gh_on(gh, req, token, false, false)
 }
 
 /// [`send_gh_as`]; with `on_github` gh is pointed at github.com (`--hostname github.com` and
 /// `GH_HOST=github.com`) even without a token, for a read about a repository on github.com that a
 /// caller's `GH_HOST` must not send to another host. A token always points it there.
-fn send_gh_on(gh: &str, req: &Request, token: Option<&Token>, on_github: bool) -> Result<(u16, Value)> {
+fn send_gh_on(
+    gh: &str,
+    req: &Request,
+    token: Option<&Token>,
+    on_github: bool,
+    require_fresh: bool,
+) -> Result<(u16, Value)> {
     use std::process::{Command, Stdio};
     let on_github = on_github || token.is_some();
     if token.is_some()
@@ -424,7 +446,14 @@ fn send_gh_on(gh: &str, req: &Request, token: Option<&Token>, on_github: bool) -
         );
     };
     // `-i` prints the answer's head first: a stale answer from the hub says so there
-    note_stale(text.split_once("\n\n").map_or(text.as_str(), |(h, _)| h));
+    let header = text.split_once("\n\n").map_or(text.as_str(), |(h, _)| h);
+    if note_stale(header) && require_fresh {
+        bail!(
+            "{} {}: the hub could only give a stale answer",
+            req.method,
+            req.path
+        );
+    }
     let body = text.split_once("\n\n").map(|(_, b)| b).unwrap_or("");
     Ok((status, serde_json::from_str(body).unwrap_or(Value::Null)))
 }
@@ -440,6 +469,32 @@ mod tests {
             body: Value::Null,
             slice: None,
         }
+    }
+
+    #[test]
+    fn fresh_client_refuses_a_stale_hub_reply() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let respond = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nX-Cake-Stale: 1\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+        });
+        let result = Client::ambient(&base).require_fresh().send(&get());
+        assert!(result.unwrap_err().to_string().contains("stale answer"));
+        respond.join().unwrap();
     }
 
     #[test]

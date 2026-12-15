@@ -265,7 +265,11 @@ fn commit_of(dir: &Path, r: &str) -> Option<String> {
 /// The stand's branch name at origin: the plan's `[meta] trunk`, else origin's default branch
 /// (the clone's `origin/HEAD`, else what origin itself says its HEAD is). Refused unless it is a
 /// valid branch name.
-fn stand_branch(clone: &Path, plan: &Path) -> Result<String> {
+fn stand_branch(
+    clone: &Path,
+    plan: &Path,
+    refs: &crate::remote_refs::RemoteRefs<'_, impl Fn(&[&str]) -> Result<String>>,
+) -> Result<String> {
     let mut trunk = None;
     if let Ok(t) = std::fs::read_to_string(plan) {
         let cut = cake_core::cut::Cut::parse(&t)
@@ -285,13 +289,7 @@ fn stand_branch(clone: &Path, plan: &Path) -> Result<String> {
                 .filter(|b| !b.is_empty());
             match head {
                 Some(h) => h,
-                None => git(clone, &["ls-remote", "--symref", "--", "origin", "HEAD"])?
-                    .lines()
-                    .find_map(|l| {
-                        l.strip_prefix("ref: refs/heads/")?
-                            .split_once('\t')
-                            .map(|(b, _)| b.to_string())
-                    })
+                None => refs.default_branch()?
                     .ok_or_else(|| {
                         anyhow!("the plan names no trunk and origin names no default branch, so there is no stand")
                     })?,
@@ -574,24 +572,24 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
         bail!("`{wip}` is not a wip branch (wip/*): only a wip is stood");
     }
     let plan = w.dir.join("plan.toml");
-    let trunk = stand_branch(c, &plan)?;
+    let refs = crate::remote_refs::RemoteRefs::new("origin", o.github, |args| git(c, args));
+    let trunk = stand_branch(c, &plan, &refs)?;
     out.stand = format!("origin/{trunk}");
     // 0. origin is asked which of the two it has. Not reaching it at all (the network, or a
     // credential or repository that is gone: the watch counts the passes) is a skip; a branch it
     // does not have is a real failure, said as such
     let (wip_ref, trunk_ref) = (format!("refs/heads/{wip}"), format!("refs/heads/{trunk}"));
-    let heads = match git(c, &["ls-remote", "--", "origin", &wip_ref, &trunk_ref]) {
+    let [wip_tip, trunk_tip] = match refs.read([&wip_ref, &trunk_ref]) {
         Ok(h) => h,
         Err(e) => {
             out.transient = Some(TRANSIENT_FETCH.into());
             return Err(e.context("origin could not be read (git ls-remote), so the wip and the stand are unknown this time"));
         }
     };
-    let has = |r: &str| heads.lines().any(|l| l.split('\t').nth(1) == Some(r));
-    if !has(&trunk_ref) {
+    if trunk_tip.is_none() {
         bail!("origin has no {trunk}, the stand");
     }
-    if !has(&wip_ref) {
+    if wip_tip.is_none() {
         bail!("origin has no {wip}: the first push of a wip is its owner's own (or it was deleted on origin)");
     }
     // 1. one fetch, of the stand and origin's wip only, by explicit refspecs: origin's wip is the
@@ -861,6 +859,74 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{Lock, Taken};
+
+    #[test]
+    fn standing_default_branch_uses_rest() {
+        use crate::remote_refs::tests::{Fixture, REPO};
+
+        let test = Fixture::new(|fake, sha| {
+            fake.set_ref(REPO, "refs/heads/main", sha);
+        });
+        let refs = crate::remote_refs::RemoteRefs::new("origin", &test.github, |args| {
+            super::git(test.path(), args)
+        });
+        assert_eq!(
+            super::stand_branch(test.path(), &test.path().join("no-plan"), &refs).unwrap(),
+            "main"
+        );
+    }
+
+    #[test]
+    fn standing_checks_both_refs_with_rest() {
+        use crate::remote_refs::tests::{Fixture, REPO};
+
+        let test = Fixture::new(|fake, sha| {
+            fake.set_ref(REPO, "refs/heads/main", sha);
+            fake.set_ref(REPO, "refs/heads/wip/topic-extra", sha);
+        });
+        let wip: super::Wip = serde_json::from_value(serde_json::json!({
+            "repo": REPO,
+            "clone": test.path(),
+            "branch": "wip/topic",
+            "dir": test.path(),
+        }))
+        .unwrap();
+        let opts = super::Opts {
+            cake: "cake",
+            github: &test.github,
+            apply: false,
+            now: 0,
+            unattended: false,
+            audit: None,
+        };
+        let result = super::stand_target(&wip, &opts);
+        assert_eq!(result.stand, "origin/main");
+        assert!(
+            result.reason.starts_with("origin has no wip/topic:"),
+            "{}",
+            result.reason
+        );
+        assert!(result.transient.is_none());
+
+        test.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        test.git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:example/unreadable.git",
+        ]);
+        let result = super::stand_target(&wip, &opts);
+        assert_eq!(result.transient.as_deref(), Some(super::TRANSIENT_FETCH));
+        assert!(
+            result.reason.starts_with("origin could not be read"),
+            "{}",
+            result.reason
+        );
+    }
 
     fn repo() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();

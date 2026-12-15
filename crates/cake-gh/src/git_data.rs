@@ -246,9 +246,41 @@ pub fn ref_commit(c: &Client, repo: &str, name: &str) -> Result<Option<String>> 
     let short = name
         .strip_prefix("refs/")
         .ok_or_else(|| anyhow!("{name} is not a full ref name"))?;
-    let (s, v) = send(c, "GET", format!("/repos/{repo}/git/ref/{short}"), Value::Null)?;
+    let encoded = short
+        .split('/')
+        .map(crate::read::enc)
+        .collect::<Vec<_>>()
+        .join("/");
+    let get = |endpoint| {
+        c.send_to(
+            &Request {
+                method: "GET".into(),
+                path: format!("/repos/{repo}/git/{endpoint}/{encoded}"),
+                body: Value::Null,
+                slice: None,
+            },
+            true,
+        )
+    };
+    let (s, v) = get("ref")?;
     match s {
-        404 => Ok(None),
+        // GitHub also answers 404 for repositories the caller cannot read. A matching-refs
+        // query uses the same Contents permission and answers 200 even with zero matches.
+        404 => match get("matching-refs")? {
+            (200, Value::Array(refs))
+                if refs
+                    .iter()
+                    .all(|r| r["ref"].as_str().is_some_and(|r| r != name)) =>
+            {
+                Ok(None)
+            }
+            (200, _) => bail!(
+                "GET git/matching-refs/{short} on {repo} could not confirm that {name} is absent"
+            ),
+            (status, _) => {
+                bail!("GET git/ref/{short} on {repo} -> 404, and git/matching-refs -> {status}")
+            }
+        },
         200 => match (v["ref"].as_str(), sha_of(&v, "/object/sha")) {
             // `git/ref` names the ref exactly (`git/refs` would match a prefix)
             (Some(r), Some(sha)) if r == name => Ok(Some(sha)),

@@ -1102,6 +1102,12 @@ const TRUNK_REF: &str = "refs/cake-land/trunk";
 struct Git(PathBuf);
 
 impl Git {
+    fn branch_moved(&self, github: &str, branch: &str, head: &str) -> bool {
+        let refs = crate::remote_refs::RemoteRefs::new("origin", github, |args| self.ok(args));
+        refs.branch(branch)
+            .is_ok_and(|at| at.as_deref() != Some(head))
+    }
+
     /// `<state>/clone`: made once (`git init --bare`, one remote), reused after. Only what a
     /// landing needs is ever fetched into it.
     fn open(state: &Path, url: &str) -> Result<Git> {
@@ -1802,17 +1808,7 @@ impl Land {
             let err = String::from_utf8_lossy(&o.stderr);
             // why it was refused is read from the remote, not from git's words: the lease was on
             // `head`, so a branch that is anywhere else by now (or gone) has moved
-            let full = format!("refs/heads/{}", view.branch);
-            let moved = self
-                .git
-                .ok(&["ls-remote", "origin", &full])
-                .is_ok_and(|out| {
-                    let at = out.lines().find_map(|l| {
-                        let (sha, r) = l.split_once('\t')?;
-                        (r == full).then_some(sha)
-                    });
-                    at != Some(head)
-                });
+            let moved = self.git.branch_moved(&self.hub.base, &view.branch, head);
             return Err(acting(if moved {
                 "the branch moved since it was read; nothing was overwritten".to_string()
             } else {
@@ -2690,6 +2686,26 @@ mod tests {
     const A: &str = "1111111111111111111111111111111111111111";
     const B: &str = "2222222222222222222222222222222222222222";
     const C: &str = "3333333333333333333333333333333333333333";
+
+    #[test]
+    fn land_push_diagnosis_uses_rest() {
+        use crate::remote_refs::tests::{Fixture, REPO};
+
+        let test = Fixture::new(|fake, sha| {
+            fake.set_ref(REPO, "refs/heads/topic", sha);
+        });
+        let git = Git(test.path().to_path_buf());
+        assert!(git.branch_moved(&test.github, "topic", A));
+        assert!(!git.branch_moved(&test.github, "topic", &test.sha));
+        assert!(git.branch_moved(&test.github, "removed", &test.sha));
+        test.git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:example/unreadable.git",
+        ]);
+        assert!(!git.branch_moved(&test.github, "topic", A));
+    }
 
     fn run_of(name: &str, status: &str, conclusion: &str) -> Run {
         Run {

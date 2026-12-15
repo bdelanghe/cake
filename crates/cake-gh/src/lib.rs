@@ -1485,6 +1485,16 @@ impl Fake {
                     None => not_found("Not Found"),
                 })
             }
+            ("GET", ["git", "matching-refs", r @ ..]) if self.git.contains_key(&repo) => {
+                let prefix = format!("refs/{}", r.join("/"));
+                let refs: Vec<_> = self.git[&repo]
+                    .refs
+                    .iter()
+                    .filter(|(name, _)| name.starts_with(&prefix))
+                    .map(|(name, sha)| json!({ "ref": name, "object": { "sha": sha, "type": "commit" } }))
+                    .collect();
+                Ok((200, json!(refs)))
+            }
             ("GET", ["git", "commits", sha]) if self.git.contains_key(&repo) => {
                 Ok(match self.git[&repo].commits.get(*sha) {
                     Some((tree, parents)) => (
