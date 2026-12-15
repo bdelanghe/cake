@@ -107,6 +107,11 @@ pub struct Want {
     /// every repository; `cake serve pr --update` and `ice --check` clear it for a slice whose open
     /// PR has green checks.
     pub defer_people: bool,
+    /// The PR's checks are failing (Bobby 2026-12-12: "make sure nothing in failing is in alex
+    /// review"): while people are held back, the ones the slice names come off the PR, and they are
+    /// asked again once its checks pass. Anyone else asked stays. `cake serve pr --update` and
+    /// `ice --check` set it for a slice whose open PR has a failed check.
+    pub withdraw_people: bool,
     /// `None`: not managed (left as GitHub has it)
     pub assignees: Option<Vec<String>>,
     pub reviewers: Option<Vec<String>>,
@@ -174,6 +179,7 @@ pub fn wants(cut: &Cut) -> Result<Wants> {
             title: s.title.clone(),
             body: s.body.clone().unwrap_or_default(),
             defer_people: true,
+            withdraw_people: false,
             assignees: s.assignees.clone(),
             reviewers: s.reviewers.clone(),
             labels: s.labels.clone(),
@@ -310,11 +316,20 @@ fn state_requests(
     }
     // a slice held back (`defer_people`) needs nobody yet: the people it names are asked once its
     // checks pass, and the people already asked stay. Only an empty list, which says remove them, acts.
-    fn named(people: &Option<Vec<String>>, defer: bool) -> Option<&Vec<String>> {
-        people.as_ref().filter(|l| !defer || l.is_empty())
+    // A held slice whose checks fail (`withdraw_people`) takes the people it names off the PR, and
+    // leaves anyone else GitHub has: nobody the cake asked stays asked on a red PR.
+    fn named(people: &Option<Vec<String>>, w: &Want, got: &[String]) -> Option<Vec<String>> {
+        let l = people.as_ref()?;
+        if !w.defer_people || l.is_empty() {
+            Some(l.clone())
+        } else if w.withdraw_people {
+            Some(got.iter().filter(|g| !l.contains(g)).cloned().collect())
+        } else {
+            None
+        }
     }
-    if let Some(want) = named(&w.assignees, w.defer_people) {
-        let (want, got) = (sorted(want), sorted(&p.assignees));
+    if let Some(want) = named(&w.assignees, w, &p.assignees) {
+        let (want, got) = (sorted(&want), sorted(&p.assignees));
         if want != got {
             differ("assignees", json!(got), json!(want));
             let add: Vec<&String> = want.iter().filter(|a| !got.contains(a)).collect();
@@ -335,8 +350,8 @@ fn state_requests(
             }
         }
     }
-    if let Some(want) = named(&w.reviewers, w.defer_people) {
-        let (want, got) = (sorted(want), sorted(&p.reviewers));
+    if let Some(want) = named(&w.reviewers, w, &p.reviewers) {
+        let (want, got) = (sorted(&want), sorted(&p.reviewers));
         if want != got {
             differ("reviewers", json!(got), json!(want));
             let add: Vec<&String> = want.iter().filter(|a| !got.contains(a)).collect();

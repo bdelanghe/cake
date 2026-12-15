@@ -10,7 +10,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { TOKENS_CSS, flatten, loadTokens, render } from "./gen-tokens.ts";
 import { ASSETS_OUT, ASSETS_SRC, renderAll } from "./gen-assets.ts";
-import { ASSETS, ASSETS_NOT_RENDERED, TEXT_PAIRS, renderAsset, chipBackgrounds, colorIn, contrastPairs, contrastRatio, tokenControls, tokenEntries } from "./tokens-lib.ts";
+import { ASSETS, ASSETS_NOT_RENDERED, COLOR_GROUPS, TEXT_PAIRS, renderAsset, chipBackgrounds, colorIn, colorValue, contrastPairs, contrastRatio, tokenControls, tokenEntries } from "./tokens-lib.ts";
 
 test("tokens.css on disk is exactly what tokens.json renders", () => {
   const disk = readFileSync(TOKENS_CSS, "utf8");
@@ -18,12 +18,50 @@ test("tokens.css on disk is exactly what tokens.json renders", () => {
   expect(disk).toBe(fresh);
 });
 
-test("every light color token has a dark override", () => {
+const HEX = /^#[0-9a-f]{6}$/;
+const colors = flatten(loadTokens()).filter((x) => x.type === "color");
+
+test("every colour has a light and a dark value, and each is a paint in the palette", () => {
   const t = loadTokens();
-  for (const name of Object.keys(t.color.light)) {
-    if (name.startsWith("$")) continue;
-    expect(t.color.dark).toHaveProperty(name);
+  const paints = new Set(tokenEntries(t.color.palette).map(([, p]) => p.$value));
+  for (const group of COLOR_GROUPS) {
+    for (const [name, tok] of tokenEntries(t.color[group])) {
+      for (const value of [tok.$value, tok.$extensions.cake.dark]) expect(value, name).toMatch(/^\{color\.[\w.-]+\}$/);
+      expect(tok.$description, name).toBeTruthy();
+    }
   }
+  for (const x of colors) {
+    for (const theme of ["light", "dark"] as const) {
+      expect(x[theme], x.name).toMatch(HEX);
+      expect(paints.has(x[theme]), x.name).toBe(true);
+    }
+  }
+});
+
+test("the palette holds each colour once, every paint is used, and none is written to tokens.css", () => {
+  const t = loadTokens();
+  const paints = tokenEntries(t.color.palette);
+  for (const [name, p] of paints) {
+    expect(name).toMatch(/^[a-z]+(-[a-z]+)*$/);
+    expect(p.$value, name).toMatch(HEX);
+  }
+  expect(new Set(paints.map(([, p]) => p.$value)).size).toBe(paints.length);
+  const used = new Set(colors.flatMap((x) => [x.light, x.dark]));
+  for (const [name, p] of paints) expect(used.has(p.$value), name).toBe(true);
+  const written = new Set([...readFileSync(TOKENS_CSS, "utf8").matchAll(/--([\w-]+):/g)].map((m) => m[1]));
+  for (const [name] of paints) if (!colors.some((x) => x.cssVar === name)) expect(written.has(name), name).toBe(false);
+  // and a paint is no token: a template or a lookup cannot name one
+  expect(() => colorIn(t, "light", "plum")).toThrow();
+});
+
+test("an alias that names nothing, or goes round in a circle, fails", () => {
+  const t = loadTokens();
+  expect(() => colorValue(t, "{color.palette.no-such-paint}", "light")).toThrow();
+  expect(() => colorValue(t, "{color.palette.constructor}", "light")).toThrow();
+  expect(() => colorValue(t, "#ff0000", "light")).toThrow();
+  t.color.text.ink.$value = "{color.text.muted}";
+  t.color.text.muted.$value = "{color.text.ink}";
+  expect(() => colorValue(t, "{color.text.ink}", "light")).toThrow("circle");
 });
 
 test("the shadow's color is an alias, not a literal hex, so it tracks ink in dark mode", () => {
@@ -50,11 +88,10 @@ test("motion tokens are well formed: durations in seconds, easings four numbers,
   for (const [k, v] of Object.entries(t.angle)) if (!k.startsWith("$")) expect(v.$value).toMatch(/^\d*\.?\d+deg$/);
 });
 
-test("the mascot palette is only colours, every one a six-digit hex", () => {
-  const t = loadTokens();
-  for (const [k, v] of Object.entries(t.color.mascot)) if (!k.startsWith("$")) {
-    expect(k.startsWith("m-")).toBe(true);
-    expect(v.$value).toMatch(/^#[0-9a-f]{6}$/);
+test("every mascot colour is an m- name, the same in both themes", () => {
+  for (const x of colors.filter((c) => c.group === "mascot")) {
+    expect(x.name.startsWith("m-")).toBe(true);
+    expect(x.dark, x.name).toBe(x.light);
   }
 });
 
@@ -183,10 +220,14 @@ test("no control can break WCAG AA: every colour it offers carries on-layer text
 
 // The drawn cakes and the shop front (color.cake, color.shop): carried from #180 onto this layout.
 
-const fixedColours = (t: ReturnType<typeof loadTokens>, group: "cake" | "shop" | "layer") =>
-  tokenEntries(t.color[group]).map(([name, tok]) => ({ name, hex: tok.$value }));
-/** The colours that mean a state of a slice: color.layer, less the ink drawn on them and the mark's own sponge and cream. */
-const states = (t: ReturnType<typeof loadTokens>) => fixedColours(t, "layer").filter((c) => !["on-layer", "sponge", "cream"].includes(c.name));
+const fixedColours = (t: ReturnType<typeof loadTokens>, group: "cake" | "shop" | "state") =>
+  flatten(t).filter((x) => x.group === group).map((x) => ({ name: x.name, hex: x.light }));
+/** The colours that mean a state of a slice: color.state. */
+const states = (t: ReturnType<typeof loadTokens>) => fixedColours(t, "state");
+
+test("the drawn groups are the same in both themes: only words, surfaces and rings change", () => {
+  for (const x of colors.filter((c) => c.group !== "text" && c.group !== "surface")) expect(x.dark, x.name).toBe(x.light);
+});
 
 test("every cake part and shop colour carries its on-layer outline and face at AA, and a page line shows on the page, both themes", () => {
   const t = loadTokens();
@@ -326,15 +367,13 @@ test("every art colour is used by a template", () => {
   for (const name of Object.keys(loadTokens().color.art)) if (!name.startsWith("$")) expect(all).toContain(`{{${name}}}`);
 });
 
-test("the art palette is only colours, every one a six-digit hex no other token already holds", () => {
-  const t = loadTokens();
-  const { art, ...others } = t.color;
-  const taken = new Set(Object.values(others).flatMap((g) => Object.entries(g).filter(([k]) => !k.startsWith("$")).map(([, v]) => v.$value)));
-  for (const [k, v] of Object.entries(art)) if (!k.startsWith("$")) {
-    expect(k.startsWith("art-")).toBe(true);
-    expect(v.$value).toMatch(/^#[0-9a-f]{6}$/);
+test("every art colour is an art- name, on a paint no other token already holds", () => {
+  const taken = new Set(colors.filter((c) => c.group !== "art").flatMap((c) => [c.light, c.dark]));
+  for (const x of colors.filter((c) => c.group === "art")) {
+    expect(x.name.startsWith("art-")).toBe(true);
+    expect(x.dark, x.name).toBe(x.light);
     // an art shade that equals an existing token is that token: the template names it instead
-    expect(taken.has(v.$value)).toBe(false);
+    expect(taken.has(x.light), x.name).toBe(false);
   }
 });
 

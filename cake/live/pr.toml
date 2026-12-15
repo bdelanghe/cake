@@ -1,0 +1,310 @@
+# cake's own live plan: what is on wip/bdelanghe and not yet on main, cut into slices that cake
+# bakes, serves and lands. Lives on the wip only (cake/live/** is in the fridge's `never`).
+# Edit it with each change: one slice per PR, `outcome` the PR title. CI ices it on every wip push.
+# Landings: contract paths (.github, crates/cake/src/accept.rs, crates/cake-gh/src/land.rs) on
+# Bobby's per-plan signature; everything else under his bdelanghe/cake ruling (chitin 774b3a0e).
+#
+# Cake eats cake (Bobby 2026-12-12): this repository develops through cake, as changeling does.
+# 2026-12-12 the other wip branch was folded in with `cake stand --flatten`: wip/cake-design-rebased
+# (its old tip on backup/wip-20261212-182103) is the first commit on top of main, and this wip
+# (old tip 29db0bd on backup/wip-20261212-182121) the second. The design wip held nothing main and
+# this wip lacked, so every file it conflicted on took main's side. day-kind landed as #254 and is gone from here.
+# The plan before the 12-11 re-stand (12-02) is on backup/wip-bdelanghe-23df88e.
+[meta]
+base = "origin/main"
+trunk = "main"
+branch = "stack/{n}-{slug}"
+repo = "bdelanghe/cake"
+
+# The baker's door on what needs you (Bobby 2026-12-12: with another baker chosen, the cake of the
+# day still opened onto this cake's card; it should show only that baker's, and "for cake is should
+# say baked by bdelanghe"). The cake of the day leads to /attention?baker=<owner>, which lists that
+# baker's cakes alone, and every card names its baker. The shop window's reading budget rises by
+# the two words of "baked by" (design/page-budget.json).
+# The shop fixes ride here (Bobby 2026-12-12: "a lot of the website is broken… the UI moves what
+# needs you to the right spot but shouldn't say it"): /attention lists only what waits on his hand
+# (a signature, a word, a key), every card on one screen with a button for its next action and one
+# to open its cake; fleet work (a wip behind, other wip branches, a slice never served) is said on
+# its cake's own screen; the heading is for a screen reader; the cake of the day is never fleet
+# work; how old the reading is sits in the page's foot. They rewrite the same lines this slice
+# writes in ui.rs and tests/ui.rs, so they cannot be a slice of their own on main.
+[[slice]]
+id = "baker-door"
+# its own pull request on main: no file of it is in the other slice
+base = "main"
+title = "cake shop: what needs you is only what waits on his hand, on one screen, behind each baker's door"
+draft = false
+take = [
+  "crates/cake/src/parts.rs",
+  "crates/cake/src/ui.css",
+  "crates/cake/src/ui.rs",
+  "crates/cake/tests/ui.rs",
+  "design/page-budget.json",
+]
+
+# The two-tier palette (7ed91da, ported onto main's token set): color.palette holds the only
+# literal colours and is never written out; text, surface, state, cake, shop, mark, mascot and art
+# name its paints for light and dark. tokens.css keeps every variable and value main renders.
+[[slice]]
+id = "two-tier-palette"
+# its own pull request on main: no file of it is in the other slice
+base = "main"
+title = "design: two-tier colour, a palette of paints and the groups that give them a meaning"
+draft = false
+take = [
+  "assets/make-wordmark-shop.ts",
+  "design/README.md",
+  "design/SUMMARY.md",
+  "design/gen-summary.ts",
+  "design/gen-tokens.test.ts",
+  "design/gen-tokens.ts",
+  "design/storybook/stories/docs/mark.stories.js",
+  "design/storybook/stories/docs/tokens.stories.js",
+  "design/tokens-lib.ts",
+  "design/tokens.css",
+  "design/tokens.json",
+]
+
+# The awning (Bobby 2026-12-12: "we the barkieries are the awning", the name "smaller like a
+# sticker that is in ther upper left", and "the cake could just be waving in the window"). It
+# stands on baker-door: the same three files, so its own lines are claimed by line selector, which
+# beats baker-door's exact paths. Line numbers are the wip's (+) and origin/main's (-).
+[[slice]]
+id = "awning"
+base = "baker-door"
+title = "cake shop: the bakers are the awning, the name a sticker, and the cake waves in the window"
+draft = false
+take = [
+  "crates/cake/src/ui/art.rs",
+  "design/literals-allowed.txt",
+  "crates/cake/src/ui.css:+31-48",
+  "crates/cake/src/ui.css:+51-55",
+  "crates/cake/src/ui.css:+57-58",
+  "crates/cake/src/ui.css:+62",
+  "crates/cake/src/ui.css:+64",
+  "crates/cake/src/ui.css:+127-131",
+  "crates/cake/src/ui.css:+252",
+  "crates/cake/src/ui.css:+270-271",
+  "crates/cake/src/ui.css:+284",
+  "crates/cake/src/ui.css:-31-32",
+  "crates/cake/src/ui.css:-35-39",
+  "crates/cake/src/ui.css:-41-42",
+  "crates/cake/src/ui.css:-47",
+  "crates/cake/src/ui.css:-50",
+  "crates/cake/src/ui.css:-215",
+  "crates/cake/src/ui.css:-221",
+  "crates/cake/src/ui.css:-224-225",
+  "crates/cake/src/ui.css:-241",
+  "crates/cake/src/ui.css:-254",
+  "crates/cake/src/ui.css:-259",
+  "crates/cake/src/ui.rs:+428-432",
+  "crates/cake/src/ui.rs:+445-447",
+  "crates/cake/src/ui.rs:+458",
+  "crates/cake/src/ui.rs:+463",
+  "crates/cake/src/ui.rs:+1398-1399",
+  "crates/cake/src/ui.rs:+1402-1408",
+  "crates/cake/src/ui.rs:+1410-1411",
+  "crates/cake/src/ui.rs:+1434",
+  "crates/cake/src/ui.rs:-368-371",
+  "crates/cake/src/ui.rs:-384-385",
+  "crates/cake/src/ui.rs:-396",
+  "crates/cake/src/ui.rs:-399",
+  "crates/cake/src/ui.rs:-1307",
+  "crates/cake/src/ui.rs:-1310-1314",
+  "crates/cake/src/ui.rs:-1316-1326",
+  "crates/cake/src/ui.rs:-1349-1351",
+  "crates/cake/tests/ui.rs:+240-241",
+  "crates/cake/tests/ui.rs:+244-245",
+  "crates/cake/tests/ui.rs:+503-505",
+  "crates/cake/tests/ui.rs:+507",
+  "crates/cake/tests/ui.rs:+509-510",
+  "crates/cake/tests/ui.rs:+513",
+  "crates/cake/tests/ui.rs:+625-626",
+  "crates/cake/tests/ui.rs:+865-870",
+  "crates/cake/tests/ui.rs:+1758-1760",
+  "crates/cake/tests/ui.rs:+2360-2394",
+  "crates/cake/tests/ui.rs:-238",
+  "crates/cake/tests/ui.rs:-241",
+  "crates/cake/tests/ui.rs:-497-498",
+  "crates/cake/tests/ui.rs:-500",
+  "crates/cake/tests/ui.rs:-502-503",
+  "crates/cake/tests/ui.rs:-506",
+  "crates/cake/tests/ui.rs:-783-786",
+  "crates/cake/tests/ui.rs:-1626",
+]
+
+# People only while green (Bobby 2026-12-12: "make sure nothing in failing is in alex review"):
+# a red PR gives back the assignees and reviewers its slice names, and gets them again once green.
+[[slice]]
+id = "people-while-green"
+# its own pull request on main: no file of it is in another slice
+base = "main"
+title = "cake serve pr: a red PR gives back the people cake asked, and asks them again once green"
+draft = false
+take = [
+  "crates/cake-gh/src/lib.rs",
+  "crates/cake-gh/tests/serve_update.rs",
+  "crates/cake/src/main.rs",
+  "docs/naming.md",
+]
+
+# Qual tags (Bobby 2026-12-12: "I like the tags we can flag it. flag the pressnece not the
+# absence"): each kind of open claim on a slice is a qual:<kind> label on its PR and a tag on its
+# shop page. Its lines in the shop's two files are claimed by line selector.
+[[slice]]
+id = "qual-tags"
+# its own pull request on main
+base = "main"
+title = "cake serve pr: a qual:<kind> tag for each kind of open claim on a slice, on its PR and its shop page"
+draft = false
+take = [
+  "crates/cake-core/src/qual.rs",
+  "docs/reference.md",
+  "crates/cake/src/ui.rs:+2900-2912",
+  "crates/cake/tests/ui.rs:+1171-1197",
+]
+
+# Selector kinds (Bobby 2026-12-12: "similarly we should see if the cake was built from semantic
+# selectors. it shold be"): each slice's shop page names the kinds of rule it is cut by, and a
+# slice cut by named selectors alone is tagged sel:semantic. It stands on qual-tags: the same files.
+[[slice]]
+id = "sel-tags"
+base = "qual-tags"
+title = "cake: each slice names its selector kinds; one cut by named selectors alone is tagged sel:semantic"
+draft = false
+take = [
+  "crates/cake-core/src/resolve.rs",
+  "crates/cake-core/src/qual.rs:+472",
+  "crates/cake-core/src/qual.rs:+504-515",
+  "crates/cake-core/src/qual.rs:+653-686",
+  "crates/cake/src/ui.rs:+2926-2936",
+  "crates/cake/tests/ui.rs:+1198-1209",
+  "docs/reference.md:+248",
+  # "Selector kind: path." is three more words on a slice page
+  "design/page-budget.json:+21",
+  "design/page-budget.json:+33",
+  "design/page-budget.json:-21",
+  "design/page-budget.json:-33",
+]
+
+
+# The tree check (Bobby 2026-12-12, via the consolidator: our checks verify, not stamp). A
+# Cake-Slice trailer alone is a stamp: cake/slice now bakes the plan at the wip it runs in and
+# fails a head whose tree is not that slice's, naming the paths that differ. Its main.rs and
+# reference.md lines are claimed by line selector; the rest of main.rs is people-while-green's.
+[[slice]]
+id = "tree-check"
+base = "main"
+title = "cake/slice: a pull request passes only when its head's tree is the slice the plan bakes"
+draft = false
+take = [
+  "crates/cake-gh/src/proof.rs",
+  "crates/cake-gh/tests/proof.rs",
+  "crates/cake/tests/cake.rs",
+  "crates/cake/src/main.rs:+70",
+  "crates/cake/src/main.rs:+201-264",
+  "crates/cake/src/main.rs:+270",
+  "crates/cake/src/main.rs:+275-280",
+  "crates/cake/src/main.rs:+1718-1720",
+  "crates/cake/src/main.rs:+1736-1739",
+  "crates/cake/src/main.rs:+3874-3876",
+  "crates/cake/src/main.rs:-67",
+  "crates/cake/src/main.rs:-195-196",
+  "crates/cake/src/main.rs:-206-207",
+  "crates/cake/src/main.rs:-1619-1620",
+  "crates/cake/src/main.rs:-1636",
+  "crates/cake/src/main.rs:-3771",
+  "docs/reference.md:+199",
+  "docs/reference.md:-199",
+]
+
+# One table of operations (Bobby 2026-12-12: "lets make sure we build cli, mcp, amd web-mcp for
+# cake"): the CLI, serve ui's /api, its WebMCP tools and a new `cake mcp` all come from ops.rs,
+# and a test fails when a verb is in one surface and not another. Writes are dry runs that return
+# the apply line. verb-runs, which it stood on, landed as #322: /api/t/<n> answers from the shared run.
+[[slice]]
+id = "ops-surfaces"
+base = "main"
+title = "cake: one table of operations; the CLI, /api, WebMCP and a new cake mcp come from it"
+draft = false
+take = [
+  "crates/cake/src/ops.rs",
+  "crates/cake/src/mcp.rs",
+  "crates/cake/tests/surfaces.rs",
+  "crates/cake/src/main.rs:+13",
+  "crates/cake/src/main.rs:+18",
+  "crates/cake/src/main.rs:+73-74",
+  "crates/cake/src/main.rs:+135",
+  "crates/cake/src/main.rs:+1579-1600",
+  "crates/cake/src/main.rs:-129",
+  "crates/cake/src/ui.rs:+615-617",
+  "crates/cake/src/ui.rs:+3174-3181",
+  "crates/cake/src/ui.rs:+3185",
+  "crates/cake/src/ui.rs:+3196-3198",
+  "crates/cake/src/ui.rs:+3200-3210",
+  "crates/cake/src/ui.rs:+3219",
+  "crates/cake/src/ui.rs:+3512",
+  "crates/cake/src/ui.rs:+3522-3533",
+  "crates/cake/src/ui.rs:+3536",
+  "crates/cake/src/ui.rs:-547-558",
+  "crates/cake/src/ui.rs:-2002-2014",
+  "crates/cake/src/ui.rs:-2990-2994",
+  "crates/cake/src/ui.rs:-2998-3000",
+  "crates/cake/src/ui.rs:-3002-3003",
+  "crates/cake/src/ui.rs:-3012",
+  "crates/cake/src/ui.rs:-3278",
+  "crates/cake/src/ui.rs:-3290",
+]
+
+# The pipeline feed (Bobby 2026-12-12: cake and Changeling "are two projections of one workflow
+# pipeline make sure there is parity"; "all prs are cake slices and all cake slices are prs
+# (basically)"). The schema both agreed is in the consolidator's notes, PIPELINE-schema-2026-12-12.
+# Its ui.rs, main.rs and ops.rs lines are claimed by line selector. Its Events change moves where
+# cake's diff puts Events' closing brace: verb-runs (landed as #322) took the lines around it.
+[[slice]]
+id = "pipeline-feed"
+base = "ops-surfaces"
+title = "cake: each slice and its pull request as one pipeline record, fed to Changeling"
+draft = false
+take = [
+  "crates/cake/src/pipeline.rs",
+  "crates/cake/src/main.rs:+20",
+  "crates/cake/src/main.rs:+130",
+  "crates/cake/src/main.rs:+4107-4176",
+  "crates/cake/src/ops.rs:+141-166",
+  "crates/cake/src/ui.rs:+45-49",
+  "crates/cake/src/ui.rs:+107-159",
+  "crates/cake/src/ui.rs:+167",
+  "crates/cake/src/ui.rs:+2172-2223",
+  "crates/cake/src/ui.rs:+3125",
+  "crates/cake/src/ui.rs:+3137",
+  "crates/cake/src/ui.rs:+3150-3151",
+  "crates/cake/src/ui.rs:+3155",
+  "crates/cake/src/ui.rs:+3186-3195",
+  "crates/cake/src/ui.rs:+3244-3248",
+  "crates/cake/src/ui.rs:+3253",
+  "crates/cake/src/ui.rs:+3256-3262",
+  "crates/cake/src/ui.rs:+3265",
+  "crates/cake/src/ui.rs:+3267-3273",
+  "crates/cake/src/ui.rs:+3302",
+  "crates/cake/src/ui.rs:+3305",
+  "crates/cake/src/ui.rs:+3322",
+  "crates/cake/src/ui.rs:+3354-3362",
+  "crates/cake/src/ui.rs:+3463",
+  "crates/cake/src/ui.rs:+3548-3549",
+  "crates/cake/src/ui.rs:-107",
+  "crates/cake/src/ui.rs:-2944",
+  "crates/cake/src/ui.rs:-2971",
+  "crates/cake/src/ui.rs:-3037-3038",
+  "crates/cake/src/ui.rs:-3043",
+  "crates/cake/src/ui.rs:-3048",
+  "crates/cake/src/ui.rs:-3050",
+  "crates/cake/src/ui.rs:-3079",
+  "crates/cake/src/ui.rs:-3098",
+  "crates/cake/src/ui.rs:-3302-3303",
+]
+
+[fridge]
+take = []
+why = "the live plan itself: never served"
+never = ["cake/live/**", ".qual", "**/.qual"]

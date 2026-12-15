@@ -182,6 +182,34 @@ pub(crate) fn line_selector(s: &str) -> Option<(&str, bool, usize, usize)> {
     (!path.is_empty() && from <= to).then_some((path, added, from, to))
 }
 
+/// The kinds of selector a slice is cut by (Bobby 2026-12-12: "we should see if the cake was built
+/// from semantic selectors. it shold be"), in this order: `semantic` (a named selector, `selects`),
+/// `text` (`path~text`), `hunk` (`path#id`), `lines` (`path:+N-M`), `path`, `glob`. Each `take`
+/// entry is read as [`claim`] reads it. A slice is fully semantic when `semantic` is its only kind.
+pub fn selector_kinds(take: &[String], selects: &[String]) -> Vec<&'static str> {
+    const ORDER: [&str; 6] = ["semantic", "text", "hunk", "lines", "path", "glob"];
+    let kind = |s: &str| {
+        if s.contains('~') {
+            "text"
+        } else if s.contains('#') {
+            "hunk"
+        } else if line_selector(s).is_some() {
+            "lines"
+        } else if s.contains('*') {
+            "glob"
+        } else {
+            "path"
+        }
+    };
+    let mut kinds: Vec<&'static str> = take.iter().map(|s| kind(s)).collect();
+    if !selects.is_empty() {
+        kinds.push("semantic");
+    }
+    kinds.sort_by_key(|k| ORDER.iter().position(|o| o == k));
+    kinds.dedup();
+    kinds
+}
+
 /// Whether `selector` claims `line` of `u` (`None`: `u` is one atom), and how strongly. `path#id`
 /// is every line of one hunk; `path~text` every line of each hunk of `path` whose changed lines
 /// contain `text`; `path:+N[-M]` the added lines with those wip line numbers and `path:-N[-M]` the

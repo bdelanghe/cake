@@ -14,7 +14,8 @@
 //! Pages: `/` (`?baker=<owner>`, `&page=<n>`) the shop window: the cake of the day (the first
 //! thing that needs him, drawn at its grandest, almost no words) and the baker's cakes, each
 //! drawn (`ui/art.rs`: a cake is built from a hash of its name) and each one link to its own
-//! screen; `/attention` what needs him, one thing a screen, every word to see; `/how` how cake
+//! screen; `/attention` (`?baker=<owner>` for one baker's) what waits on his hand, all on one
+//! screen, every word to see, each card naming who baked it; `/how` how cake
 //! works; `/bakers` every baker; `/c/<owner>/<name>` a cake that is not a configured target,
 //! from the shop snapshot; `/t/N` a configured cake: iced or not, its slices (each a pull
 //! request card) and its drift from GitHub; `/t/N/s/ID` one slice, as a pull request (its title and
@@ -35,11 +36,17 @@
 //! The same data is there for agents and scripts, read-only (GET and HEAD, like everything here):
 //! `GET /api/` lists the endpoints; `/api/t/<n>` is exactly what `cake show --json` prints for
 //! target n; `/api/shop` (`?baker=<owner>` for one) is built from the same shelf the shop window
-//! shows, and `/api/attention` from the same `needs()` the attention page lists. `GET /events` is
+//! shows, and `/api/attention` from the same `needs()`, each marked `hand` when it waits on his
+//! hand and so is one the attention page lists. `GET /events` is
 //! server-sent events: the `/api/shop` body on connect, and again only when it changes, from one
 //! watcher shared by all subscribers. Each screen also registers read-only WebMCP tools
 //! (`cake_shop`, `cake_show`, `cake_attention`) through `document.modelContext` (or
 //! `navigator.modelContext`); each description names the CLI command that prints the same thing.
+//!
+//! `/api/pipeline` is every target's `cake show --pipeline` records, the schema Changeling reads,
+//! each numbered by the revision that last changed it: `?since=<seq>` gives only the later ones.
+//! `/events` also sends each record revised after `?since=<seq>` (or `Last-Event-ID`) as a
+//! `pipeline` event whose id is its seq; its WebMCP tool is `cake_pipeline`.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -97,6 +104,59 @@ pub struct Ui {
     events: Mutex<Events>,
     /// Whether the one watcher has been started (it starts with the first subscriber).
     watching: AtomicBool,
+    /// The pipeline records, numbered (see [`Pipeline`]).
+    pipeline: Mutex<Pipeline>,
+}
+
+/// One event for an `/events` subscriber: the `/api/shop` body (its digest the id), or one
+/// pipeline record (its seq the id).
+#[derive(Clone)]
+enum Ev {
+    Shop(String, String),
+    Pipeline(u64, String),
+}
+
+/// Every target's `cake show --pipeline` records, each numbered by the revision that last changed
+/// it. The numbers start at the time this shop started, in milliseconds, so a seq an earlier run
+/// handed out is below all of this run's and gets the whole snapshot.
+struct Pipeline {
+    start: u64,
+    seq: u64,
+    /// by key: the target it came from, its seq, the record
+    by_key: HashMap<String, (usize, u64, Value)>,
+}
+
+impl Pipeline {
+    fn new() -> Pipeline {
+        let start = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Pipeline { start, seq: start, by_key: HashMap::new() }
+    }
+
+    /// The seq a reader's `since` stands for in this run: 0 (everything) when it is none, or one
+    /// this run never handed out.
+    fn since(&self, since: Option<&str>) -> u64 {
+        since
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|s| *s >= self.start && *s <= self.seq)
+            .unwrap_or(0)
+    }
+
+    /// The records revised after `since`, oldest revision first; `repo` narrows to one repository.
+    fn after(&self, since: u64, repo: Option<&str>) -> Vec<(u64, Value)> {
+        let mut v: Vec<(u64, Value)> = self
+            .by_key
+            .values()
+            .filter(|(_, s, r)| {
+                *s > since && repo.is_none_or(|w| r["key"].as_str().is_some_and(|k| k.starts_with(&format!("{w}:"))))
+            })
+            .map(|(_, s, r)| (*s, r.clone()))
+            .collect();
+        v.sort_by_key(|(s, _)| *s);
+        v
+    }
 }
 
 /// What the one `/events` watcher last saw, and who is listening.
@@ -104,7 +164,7 @@ pub struct Ui {
 struct Events {
     /// The `/api/shop` body last seen and its digest, once the watcher has read one.
     last: Option<(String, String)>,
-    subscribers: Vec<mpsc::Sender<(String, String)>>,
+    subscribers: Vec<mpsc::Sender<Ev>>,
 }
 
 /// The slow verb runs, by (the wip's directory, the verb): a verb such as `show` on a big wip
@@ -365,10 +425,11 @@ struct Dress {
 }
 
 /// The shop's name on the sign: the README's wordmark with "shop" set in the same lettering
-/// (assets/make-wordmark-shop.ts makes both inks from assets/wordmark.svg), bursting out of the
-/// sign with a pop of sprinkles. The ink follows the page's theme (the system's, or a
-/// `data-theme` that overrides it), so it is two images and CSS shows one; a screen reader hears
-/// "cake shop" once. Nothing in the burst takes a click: the doors beside it stay reachable.
+/// (assets/make-wordmark-shop.ts makes both inks from assets/wordmark.svg), a sticker slapped on
+/// the upper left corner over the awning, with a pop of sprinkles (Bobby 2026-12-12: "this can be
+/// smaller like a sticker that is in ther upper left"). The sticker is cream in either theme, so
+/// CSS shows the light ink on it; a screen reader hears "cake shop" once. Nothing in the sticker
+/// takes a click: the doors on the awning beside it stay reachable.
 fn sign_name() -> String {
     let mut burst = String::from("<span class=\"burst\" aria-hidden=\"true\">");
     for i in 0..12 {
@@ -381,8 +442,9 @@ fn sign_name() -> String {
 }
 
 /// The one layout every page is rendered under, an error included: sprinkles behind everything,
-/// the awning, the sign (the shop's name and `doors`, the navigation), then `<main>` with the
-/// page's own `<h1>` and `body`. `title` names the browser tab.
+/// the sign (the shop's name as a sticker, and `doors`, the navigation, which is the awning),
+/// then `<main>` with the page's own `<h1>` and `body`. A page with no doors still has its
+/// awning, drawn and silent. `title` names the browser tab.
 fn shell(title: &str, h1: &str, doors: &str, body: &str, dress: Dress) -> String {
     let mut confetti = String::new();
     if dress.party {
@@ -393,12 +455,12 @@ fn shell(title: &str, h1: &str, doors: &str, body: &str, dress: Dress) -> String
         confetti += "</div>";
     }
     format!(
-        "{}<body>{}{confetti}<div class=\"shop{}\"><div class=\"awning\" aria-hidden=\"true\"></div><header class=\"sign\">{}{doors}</header><main><h1{}>{}</h1>{body}</main></div>{WEBMCP_SCRIPT}</body></html>",
+        "{}<body>{}{confetti}<div class=\"shop{}\"><header class=\"sign\">{}{}</header><main><h1{}>{}</h1>{body}</main></div>{WEBMCP_SCRIPT}</body></html>",
         head(title),
         art::sprinkles_svg(),
-        // only a page whose heading is not drawn lets the shop's name spill down into `<main>`
         if dress.quiet { " quiet" } else { "" },
         sign_name(),
+        if doors.is_empty() { "<div class=\"awning\" aria-hidden=\"true\"></div>" } else { doors },
         if dress.quiet { " class=\"vh\"" } else { "" },
         esc(h1)
     )
@@ -477,6 +539,12 @@ pub(crate) struct Need {
     pub(crate) short: String,
     /// the whole of it: what is wrong, and the next step
     pub(crate) what: String,
+    /// whether it waits on his own hand (a signature, a word, a review). Everything else is
+    /// fleet work: it shows on its cake's own screen, never under what needs him (Bobby
+    /// 2026-12-12: "the UI moves what needs you to the right spot but shouldn't say it")
+    pub(crate) hand: bool,
+    /// the card's next action, when it has a place of its own to go: (its words, where it goes)
+    pub(crate) act: Option<(String, String)>,
 }
 
 /// Every cake of one baker, what of it needs him, and how the baker was read.
@@ -544,18 +612,9 @@ fn count(n: u64, what: &str) -> String {
     }
 }
 
-/// The read-only WebMCP tools every screen offers an agent in the page: one per CLI verb, each
-/// fetching the matching `/api/*` body (the same JSON the command prints). `document.modelContext`
-/// first, `navigator.modelContext` after it; a browser with neither, or a refusal, is ignored.
-/// No tool writes anything: the shop answers GET and HEAD only.
-const WEBMCP_SCRIPT: &str = "<script type=\"text/javascript\">(function(){var c=document.modelContext||(navigator&&navigator.modelContext);if(!c||typeof c.registerTool!=='function')return;\
-var A={readOnlyHint:true,untrustedContentHint:true};\
-function get(u){return fetch(u,{headers:{accept:'application/json'}}).then(function(r){return r.text()}).then(function(t){return{content:[{type:'text',text:t}]}})}\
-function reg(t){try{Promise.resolve(c.registerTool(t)).catch(function(){})}catch(e){}}\
-reg({name:'cake_shop',title:'Cakes in the shop',description:'Read-only. Every cake in the shop, by baker, with its slices. Same data as `cake shop --owner <owner> --json`. Optional baker narrows it to one owner.',inputSchema:{type:'object',properties:{baker:{type:'string'}}},annotations:A,execute:function(a){var b=a&&a.baker;return get('/api/shop'+(b?'?baker='+encodeURIComponent(b):''))}});\
-reg({name:'cake_show',title:'One cake',description:'Read-only. One cake and its slices, n being the target number from cake_shop. Same data as `cake show --json`.',inputSchema:{type:'object',properties:{n:{type:'integer',minimum:0}},required:['n']},annotations:A,execute:function(a){return get('/api/t/'+encodeURIComponent(String(a&&a.n)))}});\
-reg({name:'cake_attention',title:'What needs attention',description:'Read-only. What needs him, most urgent first. Same data as `cake show --foryou --json`.',inputSchema:{type:'object',properties:{}},annotations:A,execute:function(){return get('/api/attention')}});\
-})()</script>";
+/// The read-only WebMCP tools every screen offers an agent in the page, rendered from cake's one
+/// table of operations (ops.rs): one per op with an `/api` route, each fetching it.
+const WEBMCP_SCRIPT: crate::ops::WebMcpScript = crate::ops::WebMcpScript;
 
 /// Rewrites each `<time data-local>` as the day it is in the viewer's own time zone (`1 December`).
 const LOCAL_DAY_SCRIPT: &str ="<script>for(const t of document.querySelectorAll('time[data-local]')){const d=new Date(t.dateTime);if(!isNaN(d))t.textContent=d.toLocaleDateString(undefined,{day:'numeric',month:'long'})}</script>";
@@ -683,6 +742,12 @@ fn day_kind(n: &Need) -> &'static str {
     if n.rule == 2 || n.rule == 3 { "<span class=\"day-kind\">the wip of </span>" } else { "" }
 }
 
+/// Who baked a cake: the owner of its repository (`bdelanghe` for `bdelanghe/cake`). Every card
+/// of something that needs him names it, since the cards of every baker meet on `/attention`.
+fn baker_of(repo: &str) -> &str {
+    repo.split('/').next().unwrap_or(repo)
+}
+
 /// The cake of the day: the first thing that needs him, its own cake with a crown on and
 /// sparkles around it, under why it needs him, shouted, as big as the screen allows, with almost no
 /// other words to see: the cake's name and a few words. The whole of it is one link to the screen
@@ -690,16 +755,20 @@ fn day_kind(n: &Need) -> &'static str {
 /// name, the few words and where it leads. The full sentence, with the drawing told in words, is
 /// a paragraph after the link that describes it (`aria-describedby`), so a list of links stays
 /// short and nothing is lost. With nothing that needs him, a cake and three words, and no link.
+/// Under the name it says who baked it, and it leads to what needs him from that baker only, so
+/// the window of one baker never opens onto another baker's cake.
 pub(crate) fn day_html(need: Option<&Need>) -> String {
     let mut s = String::from(
         "<section class=\"day\" aria-labelledby=\"day\"><h2 id=\"day\" class=\"vh\">Cake of the day</h2>",
     );
     s += &match need {
         Some(n) => format!(
-            "<a class=\"feature\" href=\"/attention\" aria-describedby=\"day-more\">{}<span class=\"words\"><span class=\"day-loud\">{}</span>{kind}<span class=\"day-name\">{}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. Open what needs you.</span></span></a><p id=\"day-more\" class=\"vh\">{} {} {}</p>",
+            "<a class=\"feature\" href=\"/attention?baker={}\" aria-describedby=\"day-more\">{}<span class=\"words\"><span class=\"day-loud\">{}</span>{kind}<span class=\"day-name\">{}</span><span class=\"day-by\">baked by {}</span><span class=\"vh\">: </span><span class=\"day-short\">{}</span><span class=\"vh\">. Open what needs you.</span></span></a><p id=\"day-more\" class=\"vh\">{} {} {}</p>",
+            ref_path(baker_of(&n.repo)),
             art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
             esc(&n.loud),
             esc(&n.name),
+            esc(baker_of(&n.repo)),
             esc(&n.short),
             esc(&n.what),
             DAY_LOOK,
@@ -715,6 +784,28 @@ pub(crate) fn day_html(need: Option<&Need>) -> String {
         ),
     };
     s + "</section>"
+}
+
+/// The foot of a page read from GitHub snapshots, when one of them is old: how old the oldest is,
+/// and that a fresh reading has been asked for when one was. Small and muted, in the page's own
+/// footer under everything else, so it never lies over a drawing; a polite status for a screen
+/// reader. Nothing when no snapshot behind the page is old. `old`: (baker, its snapshot's age,
+/// whether a fresh one was asked for), from `ask_fresh`.
+fn read_note<'a>(old: impl Iterator<Item = &'a (String, std::time::Duration, bool)>) -> String {
+    let (mut oldest, mut asked, mut any) = (0u64, false, false);
+    for (_, age, ask) in old {
+        oldest = oldest.max(age.as_secs() / 60);
+        asked |= *ask;
+        any = true;
+    }
+    if !any {
+        return String::new();
+    }
+    let age = if oldest < 120 { count(oldest, "minute") } else { count(oldest / 60, "hour") };
+    let ask = if asked { " A fresh reading has been asked for." } else { "" };
+    format!(
+        "<footer class=\"read-note\"><p class=\"muted small\" role=\"status\">What GitHub showed here was read {age} ago, so it may be behind.{ask}</p></footer>"
+    )
 }
 
 /// An age in whole words (`45 seconds`, `15 days`): a screen reader says `15d` as "fifteen d".
@@ -1199,7 +1290,7 @@ impl Ui {
             }
             ["attention"] => {
                 let old = self.ask_fresh();
-                self.attention(page_no, &old)
+                self.attention(query, page_no, &old)
             }
             ["mine"] if page_no == 1 => {
                 let old = self.ask_fresh();
@@ -1304,26 +1395,20 @@ impl Ui {
         ))
     }
 
-    /// The doors on the sign, the one navigation every page carries: a door per baker (an owner
+    /// The doors on the sign, the one navigation every page carries, drawn as the shop's awning
+    /// (Bobby 2026-12-12: "the barkieries are the awning"): a striped panel per baker (an owner
     /// of a configured target, drawn as a face under a chef's hat beside the name, and named
     /// `Cakes by <baker>` for a screen reader, so the link says where it leads on its own) up to
-    /// [`BAKER_DOORS`], one door to all the bakers when there are more, and how cake works (a
-    /// question mark, named in full for a screen reader). `here` marks the door the page stands
-    /// behind: `aria-current="page"` when the page is the one the door leads to, `"true"` when
-    /// it is a screen further in behind that door. The navigation is named for the shop, since
-    /// it holds how cake works as well as the bakers.
+    /// [`BAKER_DOORS`], one door to all the bakers when there are more, and at the awning's ends
+    /// all his work (a star) and how cake works (a question mark), each named in full for a
+    /// screen reader. Every baker is on the awning on every screen; `here` marks the panel the
+    /// page stands behind: `aria-current="page"` when the page is the one the door leads to,
+    /// `"true"` when it is a screen further in behind that door. Behind a door the page shows
+    /// that baker's cakes alone; the other panels are the way to the others. The navigation is
+    /// named for the shop, since it holds how cake works as well as the bakers.
     fn doors(&self, here: Door) -> String {
-        let mut bakers = self.shop_owners();
-        // behind one baker's door the sign shows that baker only, and a way back to all of them:
-        // another baker's cakes are one step back, never beside these
-        let inside = match here {
-            Door::Baker(b) | Door::Window(b) => Some(b),
-            _ => None,
-        };
-        if let Some(b) = inside {
-            bakers.retain(|x| x.as_str() == b);
-        }
-        let mut s = String::from("<nav aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">");
+        let bakers = self.shop_owners();
+        let mut s = String::from("<nav class=\"awning\" aria-label=\"Shop\"><ul class=\"doors\" role=\"list\">");
         // first on the sign, so it is the first link a screen reader reaches on every screen
         let at = if here == Door::Mine { " aria-current=\"page\"" } else { "" };
         s += &format!("<li><a class=\"how\" href=\"/mine\"{at}><span aria-hidden=\"true\">★</span><span class=\"vh\">All my work</span></a></li>");
@@ -1346,9 +1431,7 @@ impl Ui {
                 art::baker_svg(baker)
             );
         }
-        if inside.is_some() {
-            s += "<li><a class=\"how back\" href=\"/bakers\"><span aria-hidden=\"true\">←</span><span class=\"vh\">Back to all bakers</span></a></li>";
-        } else if bakers.len() > BAKER_DOORS {
+        if bakers.len() > BAKER_DOORS {
             let beyond = matches!(here, Door::Baker(b) | Door::Window(b) if !bakers.iter().take(BAKER_DOORS).any(|x| x.as_str() == b));
             let at = if here == Door::Bakers {
                 " aria-current=\"page\""
@@ -1767,6 +1850,8 @@ impl Ui {
             loud,
             short: short.to_string(),
             what,
+            hand: false,
+            act: None,
         };
         let mut v = vec![];
         let base = r["default_branch"]
@@ -1827,7 +1912,10 @@ impl Ui {
                 } else {
                     "BEHIND!".to_string()
                 };
-                v.push(need(2, loud, &format!("behind {base}"), what));
+                let mut n = need(2, loud, &format!("behind {base}"), what);
+                // only a push that waits for his signed order needs his hand; the rest is fleet work
+                n.hand = state == st::WAITS_SIGNATURE;
+                v.push(n);
             }
         } else if behind > 0 {
             v.push(need(
@@ -1938,6 +2026,11 @@ impl Ui {
                 loud,
                 short: "waiting only for your key".to_string(),
                 what,
+                hand: true,
+                // landing is done on GitHub, so the action goes there; a shop with no links (the demo) has none
+                act: (!matches!(self.links, Links::None)).then(|| {
+                    (format!("Land pull request {}", numbers[0]), format!("https://github.com/{}/pull/{}", ref_path(&c.repo), numbers[0]))
+                }),
             });
         }
         // rule 5, after everything a wip itself needs: a slice that was cut and never served (the
@@ -1972,6 +2065,8 @@ impl Ui {
                 loud: "Cut and never served!".to_string(),
                 short: "a slice cut and never served".to_string(),
                 what,
+                hand: false,
+                act: None,
             });
         }
         Shelf {
@@ -1988,6 +2083,12 @@ impl Ui {
         Self::ordered(self.shelves().into_iter().flat_map(|(_, s)| s.needs))
     }
 
+    /// What waits on his own hand (`Need::hand`), most urgent first: what `/attention`, `/mine`
+    /// and the cake of the day show. Fleet work stays on its cake's own screen.
+    fn hand_needs(&self) -> Vec<Need> {
+        self.needs().into_iter().filter(|n| n.hand).collect()
+    }
+
     /// Every baker with its shelf, in the order of the bakers.
     fn shelves(&self) -> Vec<(String, Shelf)> {
         self.shop_owners()
@@ -1997,19 +2098,6 @@ impl Ui {
                 (owner, shelf)
             })
             .collect()
-    }
-
-    /// `GET /api/`: the endpoints, each with the command that prints the same thing.
-    fn api_index() -> Value {
-        serde_json::json!({
-            "endpoints": [
-                {"path": "/api/", "what": "this list", "cli": null},
-                {"path": "/api/shop", "what": "the cakes of every baker (add ?baker=<owner> for one)", "cli": "cake shop --owner <owner> --json"},
-                {"path": "/api/t/<n>", "what": "one cake's slices, n the target number", "cli": "cake show --json --wip <rev> --repo <clone>"},
-                {"path": "/api/attention", "what": "what needs him, most urgent first", "cli": "cake show --foryou --json"},
-                {"path": "/events", "what": "server-sent events: the /api/shop body on connect, then again only when it changes", "cli": null},
-            ],
-        })
     }
 
     /// `GET /api/shop`: the cakes the shop window draws, by baker, as the screens read them
@@ -2074,14 +2162,67 @@ impl Ui {
                     "loud": n.loud,
                     "short": n.short,
                     "what": n.what,
+                    "hand": n.hand,
                 })
             })
             .collect();
         serde_json::json!({ "needs": needs })
     }
 
+    /// Read every target's `cake show --pipeline` (a shared run, so never longer than the wait),
+    /// number each record that changed and send it to the `/events` subscribers. A target whose
+    /// run is still going, or failed, keeps its last records and is named in what this returns; a
+    /// slice gone from its plan leaves the pipeline. Each record's `plan` is `<repo>@<wip branch>`,
+    /// never a path on this machine.
+    fn pipeline_refresh(&self) -> Vec<String> {
+        let mut unsettled = Vec::new();
+        let mut changed = Vec::new();
+        for (i, w) in self.targets.wips.iter().enumerate() {
+            let open = self.snapshot(w).map(|(p, _)| p.to_string_lossy().to_string());
+            let mut verb = vec!["show", "--pipeline", "--github-repo", w.repo.as_str()];
+            if let Some(o) = &open {
+                verb.extend(["--open", o.as_str()]);
+            }
+            let got = match self.shared(w, &verb) {
+                Ok((v, fresh)) => {
+                    if !fresh {
+                        unsettled.push(w.repo.clone());
+                    }
+                    v
+                }
+                Err(e) => {
+                    if !e.is::<Pending>() {
+                        eprintln!("cake serve ui: {}: show --pipeline: {e:#}", w.repo);
+                    }
+                    unsettled.push(w.repo.clone());
+                    continue;
+                }
+            };
+            let mut p = self.pipeline.lock().unwrap_or_else(|p| p.into_inner());
+            let mut seen = std::collections::HashSet::new();
+            for mut r in got["records"].as_array().cloned().unwrap_or_default() {
+                r["plan"] = Value::String(format!("{}@{}", w.repo, w.branch));
+                let Some(k) = r["key"].as_str().map(str::to_string) else { continue };
+                seen.insert(k.clone());
+                if p.by_key.get(&k).is_some_and(|(_, _, old)| *old == r) {
+                    continue;
+                }
+                p.seq += 1;
+                let q = p.seq;
+                changed.push(Ev::Pipeline(q, r.to_string()));
+                p.by_key.insert(k, (i, q, r));
+            }
+            p.by_key.retain(|k, (t, _, _)| *t != i || seen.contains(k));
+        }
+        if !changed.is_empty() {
+            let mut ev = self.events.lock().unwrap_or_else(|p| p.into_inner());
+            ev.subscribers.retain(|t| changed.iter().all(|c| t.send(c.clone()).is_ok()));
+        }
+        unsettled
+    }
+
     /// Needs in the one order every screen shows them: most urgent rule first, and within a rule
-    /// as they came. `/attention` pages through this order, and `/mine` links into it by number.
+    /// as they came. `/attention` lists this order, and `/mine` links into it by card.
     fn ordered(needs: impl Iterator<Item = Need>) -> Vec<Need> {
         let mut found: Vec<Need> = needs.collect();
         found.sort_by_key(|n| n.rule);
@@ -2098,7 +2239,8 @@ impl Ui {
             Some(v) => Some(bakers.iter().find(|b| b.as_str() == v || ref_path(b.as_str()) == v)?.clone()),
             None => bakers.first().cloned(),
         };
-        let mut needs = self.needs();
+        // the cake of the day is what waits on his hand, never fleet work such as a wip behind
+        let mut needs = self.hand_needs();
         let Some(owner) = owner else {
             let day = day_html(needs.first());
             if page_no > 1 {
@@ -2192,52 +2334,69 @@ impl Ui {
         ))
     }
 
-    /// `/attention` and `/attention?page=<n>`: one thing that needs him per screen, with every
-    /// word of it to see (the first screen's cake of the day shows only a name and a few words,
-    /// and links here), its one action, and a rotary to the rest. `None` (a 404) past the end.
+    /// `/attention` and `/attention?baker=<owner>`: everything that waits on his hand, on one
+    /// screen (Bobby 2026-12-12: one a screen through six screens was too slow). Each is a card:
+    /// its cake, its name, who baked it, every word of it, its next action when that has a place
+    /// to go, and a button to open its cake. Where it sits says what it is, so no heading is drawn:
+    /// the `<h1>` is for a screen reader. Fleet work (a wip behind, other wip branches, a plan to
+    /// put right, a slice never served) is not here: it is on its cake's own screen. With nothing,
+    /// one line says so. With a baker, only that baker's cakes, behind its door on the sign.
+    /// `None` (a 404) for an unknown baker or any screen after the first.
     ///
-    /// `old`: the bakers whose snapshot is older than five minutes (shop_refresh::FLOOR) (from `ask_fresh`). The card on
-    /// screen says how old its own baker's reading is, and that a fresh one was asked for when it
+    /// `old`: the bakers whose snapshot is older than five minutes (shop_refresh::FLOOR) (from `ask_fresh`). The page's
+    /// foot says how old the oldest reading behind it is, and that a fresh one was asked for when it
     /// was; it never promises when one comes, since only the host loop reads GitHub.
-    fn attention(&self, page_no: usize, old: &[(String, std::time::Duration, bool)]) -> Option<String> {
-        let needs = self.needs();
-        if page_no > 1 && page_no > needs.len() {
+    fn attention(&self, query: &str, page_no: usize, old: &[(String, std::time::Duration, bool)]) -> Option<String> {
+        let owner = match query_value(query, "baker") {
+            // GitHub logins are not case-sensitive, and a cake of the day names its baker as its repository does
+            Some(v) => Some(self.shop_owners().into_iter().find(|b| b.eq_ignore_ascii_case(v) || ref_path(b.as_str()) == v)?),
+            None => None,
+        };
+        if page_no > 1 {
             return None;
         }
-        let b = match needs.get(page_no - 1) {
-            None => day_html(None),
-            Some(n) => format!(
-                "<section class=\"day\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{kind}{}</h2><span class=\"vh\">{}</span><p>{}</p><p class=\"acts\"><a href=\"{}\">Open the {} cake</a></p></div></div></section>{}",
-                art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art epic"),
-                esc(&n.name),
-                esc(&art::cake_told(&n.slices, &Look::epic(&n.repo))),
-                esc(&n.what),
-                n.href,
-                esc(&n.name),
-                rotary("/attention", page_no, page_no < needs.len(), "that needs you"),
-                kind = day_kind(n)
-            ),
-        };
-        // what GitHub showed may be behind it already: say so in words, and never reload the page
-        let baker = needs.get(page_no - 1).and_then(|n| n.repo.split('/').next());
-        let b = match old.iter().find(|(o, _, _)| Some(o.as_str()) == baker) {
-            Some((_, age, asked)) => {
-                let mins = age.as_secs() / 60;
-                let age = if mins < 120 { count(mins, "minute") } else { count(mins / 60, "hour") };
-                let ask = if *asked { " A fresh reading has been asked for." } else { "" };
-                b + &format!(
-                    "<p class=\"muted small read\">What GitHub showed here was read {age} ago, so it may be behind.{ask}</p>"
-                )
+        let mut needs = self.hand_needs();
+        if let Some(o) = &owner {
+            // another baker's cake never shows behind this baker's door
+            needs.retain(|n| baker_of(&n.repo).eq_ignore_ascii_case(o));
+        }
+        let mut b = String::new();
+        if needs.is_empty() {
+            b += "<p>Nothing needs you.</p>";
+        } else {
+            b += "<ul class=\"needs\" role=\"list\">";
+            for (i, n) in needs.iter().enumerate() {
+                let act = n.act.as_ref().map_or(String::new(), |(words, href)| {
+                    format!("<a class=\"button\" href=\"{}\">{}</a>", esc(href), esc(words))
+                });
+                b += &format!(
+                    "<li id=\"need-{}\"><div class=\"feature told\">{}<div><h2 class=\"day-name\">{kind}{}</h2><p class=\"day-by\">baked by {}</p><span class=\"vh\">{}</span><p>{}</p><p class=\"acts\">{act}<a class=\"button\" href=\"{}\">Open {}</a></p></div></div></li>",
+                    i + 1,
+                    art::cake_svg(&n.slices, &Look::epic(&n.repo), "cake-art"),
+                    esc(&n.name),
+                    esc(baker_of(&n.repo)),
+                    esc(&art::cake_told(&n.slices, &Look::epic(&n.repo))),
+                    esc(&n.what),
+                    n.href,
+                    esc(&n.name),
+                    kind = day_kind(n)
+                );
             }
-            None => b,
+            b += "</ul>";
+        }
+        // what GitHub showed may be behind it already: say so in the foot, and never reload the page
+        b += &read_note(old.iter().filter(|(o, _, _)| owner.as_ref().is_none_or(|w| w.eq_ignore_ascii_case(o))));
+        let dress = Dress { quiet: true, party: !needs.is_empty() };
+        let here = match &owner {
+            Some(o) => Door::Baker(o.as_str()),
+            None => Door::Nowhere,
         };
-        let dress = Dress { quiet: false, party: !needs.is_empty() };
-        Some(self.paged(page_no, "cake shop: what needs you", "What needs you", Door::Nowhere, &b, dress))
+        Some(self.dressed("cake shop: what needs you", "What needs you", here, &b, dress))
     }
 
     /// `/mine`: all of his work on one screen, in words. The heading says how many things need
-    /// him; under it one link per kind of need, most urgent first, each to the first screen of
-    /// that kind in `/attention` (whose rotary carries on to the rest); then the bakers, each a
+    /// his hand; under it one link per kind of need, most urgent first, each to the first card of
+    /// that kind in `/attention`; then the bakers, each a
     /// link to its window with how many cakes it has and how many of them need him. A baker not
     /// read from GitHub yet is said to be so, never counted as nothing. No drawing carries a
     /// fact here: it is the list to hear first.
@@ -2249,14 +2408,14 @@ impl Ui {
         let bakers: Vec<(String, usize, usize, bool)> = shelves
             .iter()
             .map(|(owner, shelf)| {
-                let mut waiting: Vec<&str> = shelf.needs.iter().map(|n| n.repo.as_str()).collect();
+                let mut waiting: Vec<&str> = shelf.needs.iter().filter(|n| n.hand).map(|n| n.repo.as_str()).collect();
                 waiting.sort_unstable();
                 waiting.dedup();
                 (owner.clone(), shelf.cakes.len(), waiting.len(), shelf.readable)
             })
             .collect();
-        let needs = Self::ordered(shelves.into_iter().flat_map(|(_, s)| s.needs));
-        // (rule, its first screen in `/attention`, how many)
+        let needs = Self::ordered(shelves.into_iter().flat_map(|(_, s)| s.needs).filter(|n| n.hand));
+        // (rule, its first card in `/attention`, how many)
         let mut kinds: Vec<(u8, usize, u64)> = vec![];
         for (i, n) in needs.iter().enumerate() {
             match kinds.last_mut() {
@@ -2275,10 +2434,11 @@ impl Ui {
         if kinds.is_empty() {
             b += if unread { "<p>Nothing is known to need you so far.</p>" } else { "<p>All caught up.</p>" };
         } else {
-            b += "<h2 id=\"mine-needs\">What needs you</h2><ul role=\"list\" aria-labelledby=\"mine-needs\">";
+            // where the list sits says what it is: its heading is for a screen reader only
+            b += "<h2 id=\"mine-needs\" class=\"vh\">What needs you</h2><ul role=\"list\" aria-labelledby=\"mine-needs\">";
             for (rule, first, n) in &kinds {
                 b += &format!(
-                    "<li><a href=\"/attention?page={first}\">{} with {}</a></li>",
+                    "<li><a href=\"/attention#need-{first}\">{} with {}</a></li>",
                     count(*n, "cake"),
                     need_kind(*rule)
                 );
@@ -2311,11 +2471,8 @@ impl Ui {
                 b += "<p>And more.</p>";
             }
         }
-        // what GitHub showed may be behind it already: say so in words, as `/attention` does
-        if let Some(mins) = old.iter().map(|(_, age, _)| age.as_secs() / 60).max() {
-            let age = if mins < 120 { count(mins, "minute") } else { count(mins / 60, "hour") };
-            b += &format!("<p class=\"muted small read\">The oldest reading from GitHub here is {age} old, so this may be behind.</p>");
-        }
+        // what GitHub showed may be behind it already: say so in the foot, as `/attention` does
+        b += &read_note(old.iter());
         self.page("cake shop: all my work", &h1, Door::Mine, &b)
     }
 
@@ -2740,6 +2897,19 @@ impl Ui {
             },
             Err(e) => b += &plain_error("This slice's pull request text", e),
         }
+        // the tags its pull request carries, one for each kind of open claim on the slice: what is
+        // there is flagged, never what is not (Bobby 2026-12-12)
+        if let Ok(records) = cake_core::qual::read(&w.clone, &self.rev(w)?) {
+            let (_, claims) = cake_core::qual::for_slice(id, &[], &records);
+            let tags: Vec<String> = cake_core::qual::labels(&claims)
+                .into_iter()
+                .filter(|l| l.starts_with("qual:"))
+                .map(|l| format!("<span class=\"badge\">{}<span class=\"vh\">,</span></span>", esc(&l)))
+                .collect();
+            if !tags.is_empty() {
+                b += &format!("<p class=\"small\">Tags: {}</p>", tags.join(" "));
+            }
+        }
         b += "</div>";
         // 2. the selector: the rules, not the hunks
         b += "<h2>Selector</h2><div class=\"card\">";
@@ -2752,6 +2922,17 @@ impl Ui {
         }
         if !sl.selects.is_empty() {
             b += &format!("<p>Named selectors: {}.</p>", codes(&sl.selects));
+        }
+        // the kinds of rule it is cut by; one cut by named selectors alone carries the tag its pull
+        // request does (sel:semantic), and any other kind is just named, never marked as lacking
+        let kinds = cake_core::resolve::selector_kinds(&sl.take, &sl.selects);
+        if !kinds.is_empty() {
+            let flag = if kinds == ["semantic"] {
+                " <span class=\"badge\">sel:semantic</span>"
+            } else {
+                ""
+            };
+            b += &format!("<p class=\"small\">Selector kind: {}.{flag}</p>", kinds.join(", "));
         }
         if !cut.fridge.never.is_empty() {
             b += &format!("<p class=\"muted\">No slice takes {}.</p>", codes(&cut.fridge.never));
@@ -2941,7 +3122,7 @@ impl Ui {
 
     /// The request line and the Host header, read within MAX_REQUEST_BYTES; `Err(status)` for a
     /// request that is too long or has no end to its head.
-    fn read_head(s: &TcpStream) -> Result<(String, String), &'static str> {
+    fn read_head(s: &TcpStream) -> Result<(String, String, Option<String>), &'static str> {
         let mut r = BufReader::new(s.take(MAX_REQUEST_BYTES));
         let mut line = String::new();
         let n = r.read_line(&mut line).map_err(|_| "400 Bad Request")?;
@@ -2953,6 +3134,7 @@ impl Ui {
             });
         }
         let mut host = String::new();
+        let mut last_event = None;
         loop {
             let mut h = String::new();
             let n = r.read_line(&mut h).map_err(|_| "400 Bad Request")?;
@@ -2965,10 +3147,12 @@ impl Ui {
             if let Some((k, v)) = h.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("host") {
                     host = v.trim().to_string();
+                } else if k.trim().eq_ignore_ascii_case("last-event-id") {
+                    last_event = Some(v.trim().to_string());
                 }
             }
         }
-        Ok((line, host))
+        Ok((line, host, last_event))
     }
 
     /// `/api/*` and `/events`: the same data as the screens, as JSON, for agents and scripts.
@@ -2987,20 +3171,43 @@ impl Ui {
         if path == "/events" {
             return self.events_stream(s, method, query);
         }
-        let rest = path.strip_prefix("/api/").unwrap_or("");
-        let seg: Vec<&str> = if rest.is_empty() { vec![] } else { rest.split('/').collect() };
-        let (status, body) = match seg.as_slice() {
-            [] => ("200 OK", Self::api_index().to_string()),
-            ["shop"] => match self.api_shop(query) {
+        // a route is answered only when cake's table of operations (ops.rs) declares it, so /api/
+        // lists exactly what answers; a declared route with no arm here is a 404 its test catches
+        let found = if path == "/api" || path == "/api/" { None } else { crate::ops::route(path) };
+        let cap = |k: &str| found.as_ref().and_then(|(_, c)| c.iter().find(|(n, _)| *n == k)).map(|(_, v)| v.as_str());
+        let mut headers = "";
+        let (status, body) = match found.as_ref().map(|(op, _)| op.name) {
+            None if path == "/api" || path == "/api/" => ("200 OK", crate::ops::api_index().to_string()),
+            Some("cake_shop") => match self.api_shop(query) {
                 Some(v) => ("200 OK", v.to_string()),
                 None => ("404 Not Found", err("no such baker")),
             },
-            ["attention"] => ("200 OK", self.api_attention().to_string()),
-            // exactly what `cake show --json` prints for the target
-            ["t", n] => match self.idx(n).and_then(|i| self.wip(i)) {
+            Some("cake_attention") => ("200 OK", self.api_attention().to_string()),
+            // never waits past VERB_WAIT for a target: one still being worked out keeps its last
+            // records and is named in `unsettled`
+            Some("cake_pipeline") => {
+                let unsettled = self.pipeline_refresh();
+                let repo = query_value(query, "github_repo").map(|v| v.replace("%2F", "/").replace("%2f", "/").to_ascii_lowercase());
+                let p = self.pipeline.lock().unwrap_or_else(|p| p.into_inner());
+                let records: Vec<Value> =
+                    p.after(p.since(query_value(query, "since")), repo.as_deref()).into_iter().map(|(_, r)| r).collect();
+                ("200 OK", serde_json::json!({ "seq": p.seq, "records": records, "unsettled": unsettled }).to_string())
+            }
+            // exactly what `cake show --json` prints for the target: this wip's, or within VERB_WAIT
+            // an earlier run's (and a header says so), or a 503 to ask again; never a hung request
+            Some("cake_show") => match self.idx(cap("n").unwrap_or("")).and_then(|i| self.wip(i)) {
                 Err(_) => ("404 Not Found", err("no such target")),
-                Ok(w) => match self.verb(w, &["show"]) {
-                    Ok(v) => ("200 OK", v.to_string()),
+                Ok(w) => match self.shared(w, &["show"]) {
+                    Ok((v, fresh)) => {
+                        if !fresh {
+                            headers = "X-Cake-Earlier: an earlier run's answer; this wip's is still being worked out\r\n";
+                        }
+                        ("200 OK", v.to_string())
+                    }
+                    Err(e) if e.is::<Pending>() => {
+                        headers = "Retry-After: 5\r\n";
+                        ("503 Service Unavailable", err(&format!("this target is {e}")))
+                    }
                     Err(e) => (
                         "500 Internal Server Error",
                         err(&format!("this target cannot be shown right now: {}", plain_why("This target", &e))),
@@ -3009,7 +3216,7 @@ impl Ui {
             },
             _ => ("404 Not Found", err("no such endpoint: GET /api/ lists them")),
         };
-        json_reply(s, method, status, &body)
+        reply_with(s, method, status, "application/json", headers, &body)
     }
 
     /// `GET /events`: server-sent events. One `shop` event with the `/api/shop` body when the
@@ -3034,20 +3241,36 @@ impl Ui {
             ev.last.clone()
         };
         self.start_watcher();
-        // the id the subscriber already holds: the first event with that id is not sent again
-        let mut held = query_value(query, "since").map(str::to_string);
+        // the id the subscriber already holds: a pipeline seq of this run, else a shop digest,
+        // whose event is not sent again
+        let since = query_value(query, "since");
+        let mut sent = self.pipeline.lock().unwrap_or_else(|p| p.into_inner()).since(since);
+        let mut held = since.filter(|_| sent == 0).map(str::to_string);
         if let Some((d, b)) = &first {
             if held.as_deref() == Some(d.as_str()) {
                 held = None;
             } else {
-                send_event(s, d, b)?;
+                send_event(s, "shop", d, b)?;
             }
+        }
+        // the records revised since then; one revised meanwhile comes again on the channel, and
+        // a seq already sent is never sent twice
+        let behind = self.pipeline.lock().unwrap_or_else(|p| p.into_inner()).after(sent, None);
+        for (q, r) in behind {
+            send_event(s, "pipeline", &q.to_string(), &r.to_string())?;
+            sent = q;
         }
         loop {
             match rx.recv_timeout(Duration::from_secs(15)) {
-                Ok((d, b)) => {
+                Ok(Ev::Shop(d, b)) => {
                     if held.take().as_deref() != Some(d.as_str()) {
-                        send_event(s, &d, &b)?;
+                        send_event(s, "shop", &d, &b)?;
+                    }
+                }
+                Ok(Ev::Pipeline(q, b)) => {
+                    if q > sent {
+                        send_event(s, "pipeline", &q.to_string(), &b)?;
+                        sent = q;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => s.write_all(b": ping\n\n")?,
@@ -3076,9 +3299,10 @@ impl Ui {
                     if ev.last.as_ref().is_none_or(|(l, _)| *l != d) {
                         ev.last = Some((d.clone(), body.clone()));
                         // a subscriber that went away has dropped its end: forget it
-                        ev.subscribers.retain(|t| t.send((d.clone(), body.clone())).is_ok());
+                        ev.subscribers.retain(|t| t.send(Ev::Shop(d.clone(), body.clone())).is_ok());
                     }
                 }
+                me.pipeline_refresh();
                 std::thread::sleep(WATCH_EVERY);
             }
         });
@@ -3095,7 +3319,7 @@ impl Ui {
             drain(s);
             Ok(())
         };
-        let (line, host) = match Self::read_head(&s) {
+        let (line, host, last_event) = match Self::read_head(&s) {
             Ok(x) => x,
             Err(status) => return refuse(&mut s, status),
         };
@@ -3127,6 +3351,15 @@ impl Ui {
             return json_reply(&mut s, method, "200 OK", &healthz());
         }
         if path == "/api" || path.starts_with("/api/") || path == "/events" {
+            // an EventSource that reconnects says where it was in Last-Event-ID, not the query
+            let resumed;
+            let query = match last_event.filter(|_| path == "/events" && query_value(query, "since").is_none()) {
+                Some(id) if id.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+                    resumed = format!("since={id}");
+                    resumed.as_str()
+                }
+                _ => query,
+            };
             return self.api(&mut s, method, path, query);
         }
         if path == "/sitemap.xml" && (method == "GET" || method == "HEAD") {
@@ -3227,6 +3460,7 @@ impl Ui {
             active: AtomicUsize::new(0),
             events: Mutex::new(Events::default()),
             watching: AtomicBool::new(false),
+            pipeline: Mutex::new(Pipeline::new()),
         }
     }
 }
@@ -3275,7 +3509,7 @@ fn run_json(cake: &str, args: &[String]) -> std::result::Result<Value, String> {
 
 /// A JSON reply: no caching (it is live state), GET and HEAD only; HEAD gets the head alone.
 fn json_reply(s: &mut TcpStream, method: &str, status: &str, body: &str) -> Result<()> {
-    reply(s, method, status, "application/json", body)
+    reply_with(s, method, status, "application/json", "", body)
 }
 
 /// A no-cache reply of `content_type`, GET and HEAD only; HEAD gets the head alone.
@@ -3286,8 +3520,20 @@ fn reply(
     content_type: &str,
     body: &str,
 ) -> Result<()> {
+    reply_with(s, method, status, content_type, "", body)
+}
+
+/// As [`reply`], with `headers`: further header lines, each ending in CRLF.
+fn reply_with(
+    s: &mut TcpStream,
+    method: &str,
+    status: &str,
+    content_type: &str,
+    headers: &str,
+    body: &str,
+) -> Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: GET, HEAD\r\n{headers}\r\n",
         body.len()
     );
     s.write_all(head.as_bytes())?;
@@ -3299,8 +3545,8 @@ fn reply(
 }
 
 /// One server-sent event: the body is one line of JSON, the id its digest.
-fn send_event(s: &mut TcpStream, id: &str, body: &str) -> Result<()> {
-    s.write_all(format!("event: shop\nid: {id}\ndata: {body}\n\n").as_bytes())?;
+fn send_event(s: &mut TcpStream, event: &str, id: &str, body: &str) -> Result<()> {
+    s.write_all(format!("event: {event}\nid: {id}\ndata: {body}\n\n").as_bytes())?;
     s.flush()?;
     Ok(())
 }
