@@ -23,6 +23,15 @@
           deps = craneLib.buildDepsOnly common;
         in {
           inherit deps;
+          # What a consumer runs: the `cake` binary alone, with no test run. Flakes that only call cake (the per-wip
+          # flakes `cut` generates) take this one; `default` stays the whole workspace with its tests, built by CI.
+          # It shares `deps`, so only the `cake` crate compiles on a new commit, and CI pushes it to the binary cache.
+          cli = craneLib.buildPackage (common // {
+            cargoArtifacts = deps;
+            cargoExtraArgs = "-p cake --bin cake";
+            doCheck = false;
+            CAKE_BUILD_COMMIT = self.rev or "";
+          });
           default = craneLib.buildPackage (common // {
             cargoArtifacts = deps;
             # The commit `GET /healthz` reports (crates/cake/src/ui.rs `build_commit`): the sandbox has no git. Only here, not on
@@ -84,7 +93,7 @@
     in {
       packages = forAll (pkgs:
         let b = build pkgs; in {
-          inherit (b) default;
+          inherit (b) default cli;
           # The dependencies alone: what CI pushes to the binary cache so a machine build skips compiling them.
           deps = b.deps;
           # The Storybook, built: `nix build .#design` (design/README.md).
