@@ -1938,7 +1938,9 @@ fn twenty(edit: impl Fn(&mut Vec<String>)) -> String {
 fn ice(work: &Path, check: bool) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
     c.current_dir(work)
+        // the wip's own plan, named: a plan file found in the tree is refused unless --plan names it
         .args(["ice", "--repo", ".", "--wip", "HEAD", "--now", "1795953600"])
+        .args(["--plan", LIVE, "--lock", "cake/live/cake.lock"])
         .envs(ENV);
     if check {
         c.arg("--check");
