@@ -68,17 +68,27 @@ fn extract(repo: &Path, tree: &str, d: &Path) -> Result<std::path::PathBuf> {
 /// quick check (a formatter, a linter), never a build.
 const GATE_TIMEOUT_SECS: u64 = 120;
 
-/// The gate: one command per line, run in order in the slice's tree. The first to fail stops the
-/// rest and is the one named, with its last stderr lines; one past its timeout is killed and named.
-fn run_gate(src: &Path, g: &str) -> Result<()> {
+/// The gate (`crate::gate`): one check per line, run in order in the slice's tree. The first to
+/// fail stops the rest and is the one named, with its last output lines; one past its deadline is
+/// killed and named as too slow for a quick check; one that writes to a file of the tree fails,
+/// naming the files. A scoped check with nothing of the slice in its scope is skipped and said so.
+fn run_gate(src: &Path, g: &str, scoped: Option<&Scoped>, tracked: &[String]) -> Result<()> {
     let secs = std::env::var("CAKE_GATE_TIMEOUT")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(GATE_TIMEOUT_SECS);
-    for cmd in g.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let what = format!("gate `{cmd}`");
+    for c in crate::gate::parse(g)? {
+        let what = format!("gate `{}`", c.run);
+        let Some(cmd) = crate::gate::command(&c, scoped.map(|s| &s.changes))? else {
+            eprintln!(
+                "{}: {what} skipped: none of the slice's changed files is in its scope",
+                scoped.map(|s| s.slice.as_str()).unwrap_or("the slice")
+            );
+            continue;
+        };
+        let before = crate::gate::fingerprint(src, tracked);
         let child = Command::new("sh")
-            .args(["-c", cmd])
+            .args(["-c", &cmd])
             .current_dir(src)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -94,12 +104,28 @@ fn run_gate(src: &Path, g: &str) -> Result<()> {
             Ok(o) => o.with_context(|| format!("run {what}"))?,
             Err(_) => {
                 let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
-                bail!("{what}: timed out after {secs}s (killed)");
+                bail!("{what}: timed out after {secs}s (killed): too slow for a quick check");
             }
         };
+        let wrote = crate::gate::written(&before, &crate::gate::fingerprint(src, tracked));
+        if !wrote.is_empty() {
+            bail!(
+                "{what}: a check verifies and never writes, and this one changed the slice's {}",
+                wrote.join(", ")
+            );
+        }
+        let out = String::from_utf8_lossy(&o.stdout);
+        if c.scope == crate::gate::Scope::Lines {
+            let ch = &scoped
+                .expect("command() refuses a lines check with no changes")
+                .changes;
+            if let Err(why) = crate::gate::lines_verdict(&c, ch, o.status.success(), &out, src) {
+                bail!("{what}: {why}");
+            }
+            continue;
+        }
         if !o.status.success() {
             let err = String::from_utf8_lossy(&o.stderr);
-            let out = String::from_utf8_lossy(&o.stdout);
             // a formatter's diff goes to stdout, so it counts when stderr is empty
             let text = if err.trim().is_empty() { out } else { err };
             let lines: Vec<&str> = text.trim().lines().collect();
@@ -114,6 +140,28 @@ fn run_gate(src: &Path, g: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What a scoped check of a slice reads: the slice's name, for what is said, and what it changes
+/// from the slice below it (or the base).
+#[derive(Debug, Clone)]
+pub struct Scoped {
+    pub slice: String,
+    pub changes: crate::gate::Changes,
+}
+
+/// The files of `tree`, as a check's fingerprint reads them.
+fn tracked(repo: &Path, tree: &str) -> Result<Vec<String>> {
+    Ok(git(
+        repo,
+        &["ls-tree", "-r", "-z", "--name-only", tree],
+        &[],
+        None,
+    )?
+    .split('\0')
+    .filter(|s| !s.is_empty())
+    .map(str::to_string)
+    .collect())
 }
 
 /// `toml` with the `members = [ ... ]` entries whose `<dir>/Cargo.toml` is missing under `root`
@@ -162,6 +210,17 @@ fn tree_is_wip_tree(repo: &Path, tree: &str, wip: &str) -> bool {
 /// `[workspace]`. `gate`: a shell command run in the derived tree; its failure refuses the slice.
 /// A tree with no root `[workspace]` derives nothing, but the gate still runs in it.
 pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<Option<Derived>> {
+    derive_scoped(repo, tree, wip, gate, None)
+}
+
+/// [`derive`], with what the slice changes, for the gate's scoped checks (`crate::gate`).
+pub fn derive_scoped(
+    repo: &Path,
+    tree: &str,
+    wip: &str,
+    gate: Option<&str>,
+    scoped: Option<&Scoped>,
+) -> Result<Option<Derived>> {
     let root_toml = match git(repo, &["show", &format!("{tree}:Cargo.toml")], &[], None) {
         Ok(t) if t.lines().any(|l| l.trim() == "[workspace]") => Some(t),
         _ => None,
@@ -174,7 +233,7 @@ pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<
     let src = extract(repo, tree, d)?;
     let Some(root_toml) = root_toml else {
         if let Some(g) = gate {
-            run_gate(&src, g)?;
+            run_gate(&src, g, scoped, &tracked(repo, tree)?)?;
         }
         return Ok(None);
     };
@@ -226,7 +285,7 @@ pub fn derive(repo: &Path, tree: &str, wip: &str, gate: Option<&str>) -> Result<
         )?;
     }
     if let Some(g) = gate {
-        run_gate(&src, g)?;
+        run_gate(&src, g, scoped, &tracked(repo, tree)?)?;
     }
     // the slice tree with the derived Cargo.toml and Cargo.lock
     let index = d.join(".cake-index");

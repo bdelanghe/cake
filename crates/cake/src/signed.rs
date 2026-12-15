@@ -71,10 +71,10 @@ pub struct Target {
     pub repo: String,
     /// a clone of it, with the wip commit present
     pub clone: PathBuf,
-    /// quick checks (one shell command each, e.g. `cargo fmt --all --check`) run on every slice's
+    /// quick checks (a shell command, e.g. `cargo fmt --all --check`, or a scoped check, `cake_core::gate`) run on every slice's
     /// tree before its branch is written or pushed; the first to fail stops the slice. Empty: none
     #[serde(default)]
-    pub checks: Vec<String>,
+    pub checks: Vec<cake_core::gate::Declared>,
     /// the plan (a cut file): its path in the wip; `signed_plan::pin` puts its copy of it here
     #[serde(default = "crate::signed_plan::live")]
     pub plan: PathBuf,
@@ -1768,7 +1768,7 @@ fn send_slice(
     // --apply writes the branch, so nothing of the slice is pushed
     let mut bake = common(&["bake", "--apply"]);
     if !t.checks.is_empty() {
-        bake.extend(["--gate-cmd".to_string(), t.checks.join("\n")]);
+        bake.extend(["--gate-cmd".to_string(), cake_core::gate::lines(&t.checks)]);
     }
     let baked: Value = serde_json::from_str(&run(&t.clone, cake, &args(&bake))?)?;
     let b = baked["branches"]

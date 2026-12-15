@@ -75,11 +75,12 @@ pub struct Wip {
     /// default: watch serves what origin holds and pushes no wip.
     #[serde(default)]
     pub push_wip: bool,
-    /// quick checks (formatters, linters; never a build), one shell command each, run in every
-    /// slice's own tree before anything is pushed, after the plan's `[meta] gate`. The first to
+    /// quick checks (formatters, linters; never a build), run in every slice's own tree before
+    /// anything is pushed, after the plan's `[meta] gate`: a shell command, or a check scoped to
+    /// the slice's files or lines (`cake_core::gate`). Checks verify and never write. The first to
     /// fail stops the cut, names the slice and the command, and pushes nothing. None when absent.
     #[serde(default)]
-    pub checks: Vec<String>,
+    pub checks: Vec<cake_core::gate::Declared>,
     /// `cake watch --no-gate`: this pass runs no gate and no checks (it says so in each outcome)
     #[serde(skip)]
     pub no_gate: bool,
@@ -533,7 +534,7 @@ fn serve_pass(
     if let Some(g) = &cut.meta.gate {
         gate_cmds.push(g.clone());
     }
-    gate_cmds.extend(w.checks.iter().cloned());
+    gate_cmds.extend(w.checks.iter().map(cake_core::gate::Declared::line));
     let gate_cmds = gate_cmds.join("\n");
     let mut bake = vec!["bake", "--apply", "--json"];
     if w.no_gate {

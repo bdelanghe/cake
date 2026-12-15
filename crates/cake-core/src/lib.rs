@@ -7,6 +7,7 @@ pub mod derive;
 pub mod diff;
 pub mod fix;
 pub mod fridge;
+pub mod gate;
 pub mod lock;
 pub mod names;
 pub mod pinref;

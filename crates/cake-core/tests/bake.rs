@@ -786,3 +786,114 @@ fn blank_lines_and_glob_members_are_kept() {
         "[workspace]\nmembers = [\n    \"crates/*\",\n\n    # note\n]\n"
     );
 }
+
+/// main: a.rs (five lines) and README; wip: ONE commit that rewrites a.rs's fifth line and adds
+/// notes.md and b.rs. The plan cuts it into a Rust slice, a docs slice and another Rust slice.
+fn scoped_repo() -> (tempfile::TempDir, Cut, cake_core::lock::Lock) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    out(p, &["init", "-q", "-b", "main"]);
+    out(p, &["config", "user.email", "me@x"]);
+    out(p, &["config", "user.name", "me"]);
+    std::fs::write(p.join("README"), "r\n").unwrap();
+    std::fs::write(p.join("a.rs"), "1\n2\n3\n4\n5\n").unwrap();
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-qm", "base"]);
+    out(p, &["checkout", "-qb", "wip"]);
+    std::fs::write(p.join("a.rs"), "1\n2\n3\n4\nfive\n").unwrap();
+    std::fs::write(p.join("notes.md"), "n\n").unwrap();
+    std::fs::write(p.join("b.rs"), "b\n").unwrap();
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-qm", "wip: everything"]);
+    let plan = "[meta]\nbase = 'main'\n\
+        [[slice]]\nid = '01-a'\ntake = ['a.rs']\n\
+        [[slice]]\nid = '02-docs'\ntake = ['notes.md']\n\
+        [[slice]]\nid = '03-b'\ntake = ['b.rs']\n\
+        [fridge]\ntake = []\n";
+    let cut = Cut::parse(plan).unwrap();
+    let lock = ice(p, "main", "wip", plan, &cut).unwrap();
+    (d, cut, lock)
+}
+
+fn scoped_bake(
+    d: &tempfile::TempDir,
+    cut: &Cut,
+    lock: &cake_core::lock::Lock,
+    gate: &str,
+) -> anyhow::Result<Vec<cake_core::bake::Baked>> {
+    bake(
+        d.path(),
+        "main",
+        "wip",
+        cut,
+        lock,
+        |id| id.to_string(),
+        Some(gate),
+        None,
+    )
+}
+
+/// A `files` check gets only the slice's own changed files its glob matches; a docs-only slice runs
+/// no Rust check at all.
+#[test]
+fn a_files_check_gets_only_the_slices_own_files_and_a_docs_slice_runs_no_rust_check() {
+    let (d, cut, lock) = scoped_repo();
+    let seen = d.path().join("seen");
+    let gate = format!(
+        "{{\"run\":\"echo {{files}} >> {}\",\"glob\":\"*.rs\",\"scope\":\"files\"}}",
+        seen.display()
+    );
+    scoped_bake(&d, &cut, &lock, &gate).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "a.rs\nb.rs\n",
+        "01-a gets a.rs, 03-b gets only b.rs (not 01-a's a.rs below it), 02-docs runs nothing"
+    );
+}
+
+/// A `lines` check counts only the diagnostics on lines the slice adds: a warning on a line of
+/// a.rs the slice leaves alone passes it, one on the line it rewrites fails it.
+#[test]
+fn a_lines_check_fails_a_slice_only_for_a_diagnostic_inside_its_hunks() {
+    let (d, cut, lock) = scoped_repo();
+    let diag = d.path().join("diag.json");
+    let at = |line: usize| {
+        std::fs::write(
+            &diag,
+            format!(
+                "{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"warning\",\"message\":\"needless thing\",\"spans\":[{{\"file_name\":\"a.rs\",\"line_start\":{line},\"line_end\":{line},\"is_primary\":true}}]}}}}\n"
+            ),
+        )
+        .unwrap();
+        // the tool exits non-zero on any warning, as `clippy -D warnings` does
+        let gate = format!(
+            "{{\"run\":\"cat {} && exit 1\",\"glob\":\"*.rs\",\"scope\":\"lines\",\"format\":\"cargo-json\"}}",
+            diag.display()
+        );
+        scoped_bake(&d, &cut, &lock, &gate)
+    };
+    assert!(at(2).is_ok(), "{:#}", at(2).unwrap_err());
+    let e = format!("{:#}", at(5).unwrap_err());
+    assert!(
+        e.contains("01-a") && e.contains("a.rs:5: needless thing"),
+        "{e}"
+    );
+    assert!(!e.contains("03-b"), "03-b does not add a.rs:5: {e}");
+}
+
+/// A check verifies and never writes: one that changes a file of the slice's tree fails, naming
+/// the file, scoped or not.
+#[test]
+fn a_check_that_writes_to_the_slice_fails_naming_the_file() {
+    let (d, cut, lock) = scoped_repo();
+    for gate in [
+        "{\"run\":\"for f in {files}; do echo x >> $f; done\",\"glob\":\"*.rs\",\"scope\":\"files\"}",
+        "echo x >> a.rs",
+    ] {
+        let e = format!("{:#}", scoped_bake(&d, &cut, &lock, gate).unwrap_err());
+        assert!(
+            e.contains("never writes") && e.contains("a.rs"),
+            "{gate}: {e}"
+        );
+    }
+}
