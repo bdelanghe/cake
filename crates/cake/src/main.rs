@@ -113,6 +113,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
   plan [--github-repo o/r]   draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written. [meta] repo is --github-repo, else origin's on github.com; on an Empathic one Nix stays in the fridge
+  plan --from-intents [--github-repo o/r]   derive it from the wip's intent records: one slice per purpose, its id the intent summary's purpose slug (no numbers), its take the hunks its records sit on (a span picks hunks where two purposes share a file, the latest recorded winning; records tagged intent:<id> bring their files), selector:<name> tags its selects; unclaimed hunks in the fridge; chained by `cake deps`. With no plan file and no --plan, the verbs that read the plan (ice, show, list, bake, serve pr, deps, status ...) use this derived plan; the ones that edit it (sync, fix, move, toss, undo) need the file
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (gh's own login, or the account a targets file declares for o/r: see where); push the slice branches first
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
@@ -259,6 +260,100 @@ fn plan_repo(args: &[String], repo: &std::path::Path) -> Option<String> {
         return None;
     }
     wip_push::github_name(String::from_utf8_lossy(&o.stdout).trim())
+}
+
+/// `text` with its slices chained where `cake deps` finds that one needs another
+/// ([`cake_core::plan::chain_by_deps`]), until no new edge is found; with the edges made.
+fn chain(
+    repo: &std::path::Path,
+    base: &str,
+    wip: &str,
+    us: &[cake_core::diff::Unit],
+    mut text: String,
+) -> Result<(String, Vec<(String, String)>)> {
+    let mut chained: Vec<(String, String)> = vec![];
+    loop {
+        let c = Cut::parse(&text)?;
+        let owned = match resolve(us, &c) {
+            Ok(o) => o,
+            Err(_) => break,
+        };
+        let ds = lock::dependencies(repo, base, wip, &c, us, &owned)?;
+        let (next, made) = cake_core::plan::chain_by_deps(&text, &ds)?;
+        if made.is_empty() {
+            break;
+        }
+        text = next;
+        chained.extend(made);
+    }
+    Ok((text, chained))
+}
+
+/// The plan of a wip with no plan file: [`cake_core::plan::from_intents`] over base..wip and the
+/// wip's intent records (its `cake/selectors/*.toml` the selectors a `selector:` tag may name),
+/// with `[meta] trunk` on a remote-tracking base, chained by `cake deps`.
+fn derived_plan(
+    repo: &std::path::Path,
+    base: &str,
+    wip: &str,
+    gh_repo: Option<&str>,
+) -> Result<(String, cake_core::plan::IntentReport, Vec<(String, String)>)> {
+    let us = tree::units(repo, base, wip)?;
+    let records = cake_core::qual::read(repo, wip)?;
+    let names = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["ls-tree", "--name-only"])
+        .arg(format!("{wip}:{}", cake_core::selector::DIR))
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let selectors: Vec<String> = names
+        .lines()
+        .filter_map(|n| n.strip_suffix(".toml"))
+        .map(str::to_string)
+        .collect();
+    let (t, rep) = cake_core::plan::from_intents(&us, &records, base, gh_repo, &selectors);
+    let trunk = if base == "main" {
+        None
+    } else {
+        remote_branch(repo, base)
+    };
+    let text = match trunk {
+        Some(branch) => cake_core::plan::set_trunk(&t, base, &branch),
+        None => t,
+    };
+    let (text, chained) = chain(repo, base, wip, &us, text)?;
+    Ok((text, rep, chained))
+}
+
+/// What a dry run of a derived plan says beside it, one line each, to stderr.
+fn say_derived(rep: &cake_core::plan::IntentReport, chained: &[(String, String)]) {
+    for (id, intents) in &rep.slices {
+        eprintln!("slice {id}: from intent {}", intents.join(", "));
+    }
+    for (s, on) in chained {
+        eprintln!("chained: {s} stands on {on} (cake deps: it needs it)");
+    }
+    for (id, intents) in &rep.no_hunks {
+        eprintln!(
+            "no hunks: {id} (intent {}): a later intent holds every hunk it sits on",
+            intents.join(", ")
+        );
+    }
+    for id in &rep.unnamed {
+        eprintln!("no purpose words: intent {id} names no slice");
+    }
+    for (s, n) in &rep.undefined_selectors {
+        eprintln!(
+            "selector not defined: {s}: {n} (no {}/{n}.toml)",
+            cake_core::selector::DIR
+        );
+    }
+    eprintln!(
+        "fridge: {} hunk selector(s) no intent claims",
+        rep.fridge.len()
+    );
 }
 
 /// The slices whose step tree in the lock is the one before it (the base's, for the first): they
@@ -762,7 +857,31 @@ fn main() -> Result<()> {
     let wip = arg(&args, "--wip", "HEAD");
     // the cut file: cake/live/pr.toml, cake/slice/cut.toml or its first name cake/slice/pr.toml, the first there
     let plan = arg(&args, "--plan", default_cut());
-    let load = || -> Result<Cut> { Cut::parse(&read_plan(&plan)?) };
+    // no `--plan` and no plan file: the plan is derived from the wip's intent records, for the
+    // verbs that read it; the ones that edit it (sync, fix, move, toss, undo) still need the file
+    let derive = !args.iter().any(|a| a == "--plan") && !std::path::Path::new(&plan).is_file();
+    let plan_text = {
+        let (args, repo, wip, plan) = (args.clone(), repo.clone(), wip.clone(), plan.clone());
+        move || -> Result<String> {
+            if !derive {
+                return read_plan(&plan);
+            }
+            let base = arg(&args, "--base", "main");
+            let (text, rep, _) =
+                derived_plan(&repo, &base, &wip, plan_repo(&args, &repo).as_deref())?;
+            if rep.slices.is_empty() {
+                bail!(
+                    "no cut file at {plan} and no intent record on the wip's changes to derive one from (give one with --plan, record an intent with `qualifier record intent <file> \"<why>\"`, or run cake where from the wip's checkout)"
+                );
+            }
+            eprintln!(
+                "no plan file: {} slice(s) derived from the wip's intent records (cake plan --from-intents shows how)",
+                rep.slices.len()
+            );
+            Ok(text)
+        }
+    };
+    let load = || -> Result<Cut> { Cut::parse(&plan_text()?) };
     let base_of = |c: &Cut| arg(&args, "--base", c.meta.base.as_deref().unwrap_or("main"));
     let show = |v: serde_json::Value| println!("{v}");
     // the clock: --now <unix seconds> (tests, reproducible output) or the system time
@@ -788,7 +907,7 @@ fn main() -> Result<()> {
     let _ask_shop = shop_refresh::AskOnExit::for_verb(verb, &args);
     match verb {
         Some("ice") => {
-            let text = read_plan(&plan)?;
+            let text = plan_text()?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
             let check = args.iter().any(|a| a == "--check");
@@ -1169,7 +1288,7 @@ fn main() -> Result<()> {
             let Some(slice) = args.get(1).filter(|s| !s.starts_with("--")).cloned() else {
                 bail!("usage: cake {verb} <slice>");
             };
-            let text = read_plan(&plan)?;
+            let text = plan_text()?;
             let cut = Cut::parse(&text)?;
             if !cut.slices.iter().any(|s| s.id == slice) {
                 bail!("{slice} is not a slice of {plan}");
@@ -3272,7 +3391,7 @@ fn main() -> Result<()> {
         }
         Some("bake") => {
             valued(&args, "--only")?;
-            let text = read_plan(&plan)?;
+            let text = plan_text()?;
             let cut = Cut::parse(&text)?;
             let base = base_of(&cut);
             let iced = match lock::ice(&repo, &base, &wip, &text, &cut) {
@@ -3512,7 +3631,7 @@ fn main() -> Result<()> {
             }
         }
         Some("serve") if args.get(1).map(String::as_str) == Some("pr") => {
-            let text = read_plan(&plan)?;
+            let text = plan_text()?;
             let cut = Cut::parse(&text)?;
             let gh_repo = arg(&args, "--github-repo", "");
             if gh_repo.is_empty() {
@@ -3888,9 +4007,19 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
+            if args.iter().any(|a| a == "--from-intents") {
+                let (text, rep, chained) = derived_plan(&repo, &base, &wip, gh_repo.as_deref())?;
+                if as_json {
+                    show(json!({ "plan": text, "report": rep, "chained": chained }));
+                } else {
+                    print!("{text}");
+                    say_derived(&rep, &chained);
+                }
+                return Ok(());
+            }
             // every slice on the base, then chained where `cake deps` finds one needs another
             let t = cake_core::plan::draft_in(&us, &base, gh_repo.as_deref());
-            let mut text = if base == "main" {
+            let text = if base == "main" {
                 t
             } else {
                 // a remote-tracking base (`origin/main`) is a ref git has, not a branch GitHub
@@ -3900,21 +4029,7 @@ fn main() -> Result<()> {
                     None => t,
                 }
             };
-            let mut chained: Vec<(String, String)> = vec![];
-            loop {
-                let c = Cut::parse(&text)?;
-                let owned = match resolve(&us, &c) {
-                    Ok(o) => o,
-                    Err(_) => break,
-                };
-                let ds = lock::dependencies(&repo, &base, &wip, &c, &us, &owned)?;
-                let (next, made) = cake_core::plan::chain_by_deps(&text, &ds)?;
-                if made.is_empty() {
-                    break;
-                }
-                text = next;
-                chained.extend(made);
-            }
+            let (text, chained) = chain(&repo, &base, &wip, &us, text)?;
             if as_json {
                 show(json!({ "plan": text, "chained": chained }));
             } else {
@@ -3925,7 +4040,7 @@ fn main() -> Result<()> {
             }
         }
         Some("show") => {
-            let text = read_plan(&plan)?;
+            let text = plan_text()?;
             let cut = Cut::parse(&text)?;
             let shelf = cake_core::shelf::report(&cut, prev_lock().as_ref(), ts)?;
             // --foryou / --fridge need only the plan and the lock: no diff

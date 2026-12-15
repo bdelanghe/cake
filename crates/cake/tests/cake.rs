@@ -3016,3 +3016,59 @@ fn a_live_wip_cuts_with_no_plan_or_lock_flags() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(p.join("cake.lock").is_file());
 }
+
+/// With no plan file, the plan is derived from the wip's intent records: `cake plan
+/// --from-intents` writes one slice per purpose, named by the intent's purpose slug with no
+/// number, taking the files its intent sits on, with the unclaimed `.qual` in the fridge; and a
+/// verb that reads the plan (`show`, `ice`) runs on that derived plan when no `--plan` is given and
+/// no plan file is there.
+#[test]
+fn with_no_plan_file_the_plan_is_derived_from_the_intent_records() {
+    let d = intended();
+    let p = d.path();
+    let run = |verb: &[&str]| {
+        cake_bin()
+            .current_dir(p)
+            .args(verb)
+            .args(["--repo", ".", "--wip", "wip"])
+            .output()
+            .unwrap()
+    };
+    let o = run(&["plan", "--from-intents", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let cut = cake_core::cut::Cut::parse(v["plan"].as_str().unwrap()).unwrap();
+    let slices: Vec<(&str, Vec<String>)> = cut
+        .slices
+        .iter()
+        .map(|s| (s.id.as_str(), s.take.clone()))
+        .collect();
+    assert_eq!(
+        slices,
+        [
+            ("changes", vec!["a.txt".to_string()]),
+            ("shared-changes", vec!["shared.txt".to_string()]),
+            ("new-file", vec!["new.txt".to_string()]),
+        ]
+    );
+    assert_eq!(cut.fridge.take, [".qual"]);
+    assert_eq!(v["report"]["slices"][1][1][0], "i2");
+    // no plan file anywhere: show and ice read the derived plan, and say so
+    assert!(!p.join("cake/live/pr.toml").exists() && !p.join("cake/slice/cut.toml").exists());
+    let o = run(&["show"]);
+    let (out, err) = (
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr),
+    );
+    assert!(o.status.success(), "{err}");
+    assert!(err.contains("no plan file: 3 slice(s) derived"), "{err}");
+    assert!(
+        out.contains("shared-changes") && out.contains("new-file"),
+        "{out}"
+    );
+    let o = run(&["ice"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // a verb that edits the plan still needs the file
+    let o = run(&["toss", "changes"]);
+    assert!(!o.status.success());
+}

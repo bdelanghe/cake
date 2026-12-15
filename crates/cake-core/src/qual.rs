@@ -47,6 +47,63 @@ pub struct Record {
     pub issuer: String,
     pub created_at: String,
     pub tags: Vec<String>,
+    /// the wip lines the record is about (first, last), from its `span`, else its subject's
+    /// `:42` / `:42:58`; `None` when it is about the whole file
+    pub span: Option<(usize, usize)>,
+}
+
+/// `path:42` -> (42, 42), `path:42:58` -> (42, 58), anything else -> `None`.
+fn span_of_subject(subject: &str) -> Option<(usize, usize)> {
+    let (head, last) = subject.rsplit_once(':')?;
+    let last: usize = last.parse().ok()?;
+    match head.rsplit_once(':').map(|(_, f)| f.parse::<usize>()) {
+        Some(Ok(first)) => Some((first, last)),
+        _ => Some((last, last)),
+    }
+}
+
+/// A body's `span` (`{"start": {"line": 39}, "end": {"line": 55}}`) -> (39, 55).
+fn span_of_body(body: &serde_json::Value) -> Option<(usize, usize)> {
+    let line = |k: &str| {
+        body.get("span")?
+            .get(k)?
+            .get("line")?
+            .as_u64()
+            .map(|n| n as usize)
+    };
+    let start = line("start")?;
+    Some((start, line("end").unwrap_or(start)))
+}
+
+/// Words a purpose slug leaves out: they join the words that name the purpose.
+const SMALL: [&str; 24] = [
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "for", "from", "has", "have", "in",
+    "is", "it", "its", "of", "on", "or", "the", "their", "to", "with",
+];
+
+/// An intent's purpose slug, the id a slice derived from it has: the summary's first five
+/// purpose words, lowercase, joined by `-`. A conventional-commit prefix (`feat(shell): `) is a
+/// kind of change, not a purpose, and is left out; so are bare numbers (an ordinal, a migration
+/// number), which say where, not why.
+pub fn purpose_slug(summary: &str) -> String {
+    let s = summary.trim();
+    let s = match s.split_once(": ") {
+        Some((head, rest))
+            if head.len() <= 30
+                && head.starts_with(|c: char| c.is_ascii_lowercase())
+                && !head.contains(' ') =>
+        {
+            rest
+        }
+        _ => s,
+    };
+    s.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()))
+        .filter(|w| !SMALL.contains(&w.as_str()))
+        .take(5)
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// `path:42` or `path:42:58` -> `path`.
@@ -83,6 +140,7 @@ pub fn parse(text: &str) -> Vec<Record> {
         let r = Record {
             id: str_of(&v, "id"),
             file: file_of(&subject),
+            span: span_of_body(&body).or_else(|| span_of_subject(&subject)),
             subject,
             kind: str_of(&body, "kind"),
             summary: str_of(&body, "summary").trim().to_string(),
@@ -216,6 +274,7 @@ pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
             issuer: "cycle-skill-tree".into(),
             created_at: generated.clone(),
             tags: vec![format!("slice:{slice}")],
+            span: None,
         });
     }
     Ok(out)
@@ -225,8 +284,9 @@ pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
 ///
 /// A claim is the slice's only when it is tagged `slice:<id>`, whatever file it is about: a record
 /// on a file the slice happens to change is about that file's history, not this slice (on a big
-/// file that is dozens of old, unrelated claims). The intents are the ones tagged `slice:<id>`;
-/// when none is, the untagged intents on the files the slice changes.
+/// file that is dozens of old, unrelated claims). The intents are the ones tagged `slice:<id>` and
+/// the ones whose [`purpose_slug`] is the slice's id (a slice [`crate::plan::from_intents`]
+/// derived); when none is, the untagged intents on the files the slice changes.
 pub fn for_slice<'a>(
     slice: &str,
     files: &[String],
@@ -236,7 +296,7 @@ pub fn for_slice<'a>(
     let tagged = |r: &Record| r.tags.contains(&tag);
     let mut intents: Vec<&Record> = records
         .iter()
-        .filter(|r| r.kind == "intent" && tagged(r))
+        .filter(|r| r.kind == "intent" && (tagged(r) || purpose_slug(&r.summary) == slice))
         .collect();
     if intents.is_empty() {
         intents = records
