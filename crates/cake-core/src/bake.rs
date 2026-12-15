@@ -65,6 +65,7 @@ fn derived_message(
         .map(str::to_string)
         .collect();
     let (intents, _) = crate::qual::for_slice(slice, &files, records);
+    crate::qual::verify_pins(repo, &crate::qual::pins(&intents[..intents.len().min(1)]))?;
     Ok(match intents.first() {
         Some(r) => message(&r.summary, Some(&r.detail), slice),
         None => message(slice, None, slice),

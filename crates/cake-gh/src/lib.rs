@@ -116,6 +116,9 @@ pub struct Want {
     pub n: usize,
     pub m: usize,
     pub above: Option<String>,
+    /// The quals its title and body were derived from, each `id@<full commit id>`: the derivation's
+    /// inputs, never printed in the body.
+    pub pins: Vec<String>,
 }
 
 /// Every slice's PR in order, and the chains (indexes into `list`, bottom to top).
@@ -181,6 +184,7 @@ pub fn wants(cut: &Cut) -> Result<Wants> {
             n: 1,
             m: 1,
             above: None,
+            pins: vec![],
         });
     }
     for c in &chains {
