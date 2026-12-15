@@ -361,6 +361,38 @@ Tests: `bobbys_stand_order_pushes_the_stood_branch_and_no_other_sender_can`,
 `a_stand_order_for_a_trunk_a_wip_or_another_repository_sends_nothing` (the plan's own trunk among its cases) and
 `bobbys_stand_order_is_carried_out_when_senders_does_not_list_him` in `crates/cake/tests/signed.rs`.
 
+## Pushing a flattened wip (`cake stand-push <owner/repo> <wip branch> <lease> <tip>`)
+
+A wip is one commit whose parent is main. When a wip with several commits is flattened into one,
+the force-push that replaces it on origin is Bobby's to sign. `cake signed-orders --stand-push
+--repo o/r --wip wip/<name> --lease <what origin holds> --tip <the flattened commit>` prints the
+order line, after `#` lines that say what it does. `cake signed-serve` carries it out only on
+Bobby's own signature (as a stand order: `senders` and delegations never cover it).
+
+The push is made over GitHub's API in signed-serve's own process: no git and no gh runs for it
+(Bobby, 2026-12-15: "cake sure should push the branch, not with git or gh"). signed-serve must be
+started with `--hub http://127.0.0.1:PORT`, the cake hub's loopback listener (with
+`CAKE_HUB_KEY_FILE` naming its key), so every request goes through the hub and counts against the
+shared budget; without `--hub` a stand-push is refused. The tip's commit object is read from the
+serving clone in-process (gix): the stand is made there. Then `cake_gh::git_data::push_commit`
+checks, before it sends anything, that:
+
+1. the branch is a `wip/*` branch and not the default branch, and GitHub still calls the
+   repository by the order's name;
+2. GitHub holds exactly the lease for the branch;
+3. the tip is one commit, and its only parent is the default branch's head, read at that moment;
+4. the tip's tree is the lease's tree: a flatten changes no content;
+5. the tip is unsigned: its commit has no `gpgsig` header, and its parts make its id again.
+
+Then the lease is kept on `refs/cake/pins/<lease>` on GitHub (`POST git/refs`), the commit is made
+there (`POST git/commits`: its author and committer at their own dates and offsets, no signature;
+the answer's sha must be the tip and its verification `unsigned`), the branch is moved by the
+GraphQL `updateRefs` mutation leased on the lease (`beforeOid`; never `PATCH git/refs`), and read
+back. Anything else is refused, and nothing is sent. Tested by
+`bobbys_stand_push_order_moves_the_wip_over_the_api_with_no_git_or_gh` (a fakehub; no gh runs,
+and only the git calls of a pass with no order) and `a_stand_push_order_that_fails_a_check_sends_nothing`
+in `crates/cake/tests/signed.rs`.
+
 ## Unattended wip push: the one thing in Empathic cake pushes without a signature
 
 A `cake watch` entry for an Empathic repository may declare `unattended_wip_push = "wip/bdelanghe"`. Then, and only in a watch

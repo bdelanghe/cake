@@ -66,7 +66,7 @@ pub fn admits(
     o: &Order,
     up_to_main: Option<&super::up_to_main::UpToMain>,
 ) -> Result<()> {
-    if matches!(o, Order::Stand { .. }) {
+    if o.bobbys_own().is_some() {
         bail!("a stand order is bobby's own, never delegated");
     }
     d.verify(root, now, floor, revoked)?;
@@ -228,7 +228,9 @@ fn scope_acts(cake: &str, targets: &Targets, o: &Order, plans: &crate::signed_pl
             }
             Ok(plan_acts(&s))
         }
-        Order::Stand { .. } => bail!("a stand order is bobby's own, never delegated"),
+        Order::Stand { .. } | Order::StandPush { .. } => {
+            bail!("a stand order is bobby's own, never delegated")
+        }
         Order::UpToMain { .. } => bail!("an up-to-main order is never delegated"),
     }
 }
