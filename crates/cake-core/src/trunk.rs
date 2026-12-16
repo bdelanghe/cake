@@ -49,6 +49,8 @@ use std::path::Path;
 /// Branch names that are a trunk in every repository, whatever a plan says.
 pub const ALWAYS: &[&str] = &["main", "master", "trunk"];
 
+pub(crate) const PUSH_VERB: &str = "push";
+
 /// `branch` without a leading `refs/heads/`.
 fn short(branch: &str) -> &str {
     branch.strip_prefix("refs/heads/").unwrap_or(branch)
@@ -165,7 +167,7 @@ pub fn push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Ve
     Ok(vec![
         "-c".to_string(),
         "core.fsmonitor=false".to_string(),
-        "push".to_string(),
+        PUSH_VERB.to_string(),
         "-q".to_string(),
         format!("--force-with-lease=refs/heads/{b}:{}", p.lease),
         // one branch and nothing else: no submodule pushed along (push.recurseSubmodules) and no
@@ -215,7 +217,7 @@ pub fn pin_push_args(what: &str, remote: &str, sha: &str) -> Result<Vec<String>>
     Ok(vec![
         "-c".to_string(),
         "core.fsmonitor=false".to_string(),
-        "push".to_string(),
+        PUSH_VERB.to_string(),
         "-q".to_string(),
         format!("--force-with-lease={r}:"),
         "--no-recurse-submodules".to_string(),
