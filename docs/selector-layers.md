@@ -70,7 +70,7 @@ from each `Cargo.toml`'s `[package] name`. They are never stored in the selector
 | `fn` | `function_item`, including methods in an `impl_item` | `function_declaration`, `method_definition`, and `variable_declarator` holding an arrow or function expression | | |
 | `struct` `enum` `trait` `const` | the matching `*_item` | | | |
 | `impl` | `impl_item`, filtered by `type` and by `trait` | | | |
-| `module` | the whole module source file or an inline `mod` body and its declaration | | | |
+| `module` | the whole module source file or an inline `mod` body and its declaration | the whole script file, named by its file stem | | |
 | `test` | a `function_item` with `#[test]` or `#[tokio::test]`, or a `mod` with `#[cfg(test)]` | a `test(…)`, `it(…)` or `describe(…)` call whose first argument is the name | | |
 | `component` | | a function returning JSX | the whole component, named by its file stem | |
 | `route` | an axum `.route("<url>", <method>(handler))` call, plus its handler `fn` | | | |
@@ -90,10 +90,13 @@ numeric version followed by an underscore or hyphen. Use `creates` for
 `CREATE TABLE` and `alters` for `ALTER TABLE` or `CREATE INDEX … ON`.
 The `crate` scope also applies to `.sql` files under a Cargo package.
 
-TypeScript and JavaScript function, component and test matches support `.ts`,
-`.tsx`, `.mts`, `.cts`, `.mjs` and `.js` as applicable. The `package` scope
-reads the nearest npm package manifest at the frozen commit. Use `component`
-or `fn` to scope a selector to an enclosing TSX component or script function.
+TypeScript and JavaScript selectors support `.ts`, `.tsx`, `.mts`, `.cts`,
+`.mjs`, `.cjs` and `.js` as applicable. A script `module` uses the file name
+without its last extension, so `fake-stripe.test.mjs` matches
+`{"kind":"module","name":"fake-stripe.test","in":[{"package":"clax-worker"}]}`.
+The `package` scope reads the nearest npm package manifest at the frozen commit.
+Use `component` or `fn` to scope a selector to an enclosing TSX component or
+script function.
 
 Axum routes support `get`, `post`, `put`, `delete` and `patch`, either
 bare or qualified with `axum::routing::`. A route hit counts once for `expect`.
@@ -172,13 +175,12 @@ test, or component. These legacy spans have remaining gaps.
 |---|---|
 | `pay.bought-credits` | `docs/contract.md`, `crates/clax-core/tests/toolpath/history.json` and the JSON/JSONL snapshots in `crates/clax-core/tests/toolpath/expected/`. Audit macro entries in `crates/clax-core/src/audit/mod.rs`, the standalone SQL text in `crates/clax-store/src/credits.rs`, and the module declaration in `crates/clax-server/tests/integration.rs`. |
 | `pay.purchase-routes` | `docs/contract.md`, `docs/usage.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, `web/playwright.demo.config.ts` and `web/shell/src/purchase-states-cases.json`. Imports and declarations in `crates/clax-server/src/router.rs`, `crates/clax-server/src/routes/mod.rs` and `crates/clax-server/tests/integration.rs`, guard entries in `crates/clax-server/src/routes/guards.rs`, and isolated comments or assertions in the route and feedback files. |
-| `pay.stripe-staging` | Imports, top-level statements and code outside the selected functions and tests in `crates/clax-worker/deploy-lib.mjs`, `crates/clax-worker/deploy.mjs` and `crates/clax-worker/deploy-lib.test.mjs`. |
 | `pay.stripe-webhook` | `docs/contract.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, the module declaration in `crates/clax-http/src/lib.rs`, the router comment in `crates/clax-server/src/router.rs`, and guard entries in `crates/clax-server/src/routes/guards.rs`. |
 | `pay.usage-banner` | `web/shell/index.html`, isolated import, type and constant spans in `web/shell/src/api.ts`, `web/shell/src/bot/meter.ts`, `web/shell/src/bot/send.svelte.ts`, `web/shell/src/settings/screens.ts` and `web/shell/src/view/send-menu.ts`, and the screen registration in `web/shell/src/settings/Settings.svelte`. |
 | `pay.admin-payments`, `pay.pack-catalog` | `docs/contract.md`, documentation lines in `crates/clax-server/src/routes/admin.rs`, guard entries in `crates/clax-server/src/routes/guards.rs` and module declarations in `crates/clax-server/tests/integration.rs` and `crates/clax-store/src/lib.rs`. The Admin Usage section, constant and client type spans in `web/shell/src/bot/AdminUsage.svelte`, `web/shell/src/bot/admin.test.ts` and `web/shell/src/bot/api-payments.ts`. |
 | `pay.migrations` | Standalone numbering comments and the migration-mark iteration in `crates/clax-store/src/migrations.rs`. |
 | `pay.usage-page` | `web/shell/src/usage-seed-cases.json`, type, constant and import spans in `web/shell/src/bot/{api,model,model.test,pages.test}.ts`, and target or module declarations in `bazel/workspace.bzl` and `crates/clax-testkit/src/lib.rs`. |
-| `pay.stripe-checkout` | `docs/contract.md`, `docs/usage.md`, `crates/clax-http/{BUILD.bazel,src/payments/checkout.session.json}`, `crates/clax-worker/{BUILD.bazel,README.md,package.json,stripe-checkout-sessions.json,wrangler.jsonc}` and `scripts/worker-checks.sh`. Module declarations, guard entries, the Rust payment-provider type alias and validation excerpts, and top-level or fixture code outside the selected Worker functions and tests. |
+| `pay.stripe-checkout` | `docs/contract.md`, `docs/usage.md`, `crates/clax-http/{BUILD.bazel,src/payments/checkout.session.json}`, `crates/clax-worker/{BUILD.bazel,README.md,package.json,stripe-checkout-sessions.json,wrangler.jsonc}` and `scripts/worker-checks.sh`. Module declarations, guard entries, and the Rust payment-provider type alias and validation excerpts. |
 
 ## Build order
 

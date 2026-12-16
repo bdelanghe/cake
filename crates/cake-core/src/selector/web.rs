@@ -23,6 +23,14 @@ impl ScriptSource {
         package: Option<&str>,
     ) -> Vec<(usize, usize, &str)> {
         let src = self.doc.src.as_str();
+        let package_scope = || package.map(|name| Scope::Package(name.into()));
+        if selector.kind == Kind::Module {
+            return selector
+                .inside(package_scope())
+                .then(|| (1, src.lines().count().max(1), src))
+                .into_iter()
+                .collect();
+        }
         let mut matches = Vec::new();
         for node in nodes(self.doc.tree.root_node()) {
             let span = match selector.kind {
@@ -55,7 +63,7 @@ impl ScriptSource {
                         .then(|| Scope::Component(name.into()));
                     std::iter::once(Scope::Fn(name.into())).chain(component)
                 });
-            if selector.inside(parents.chain(package.map(|name| Scope::Package(name.into())))) {
+            if selector.inside(parents.chain(package_scope())) {
                 let (first, last) = place(span);
                 matches.push((first, last, &src[span.byte_range()]));
             }
