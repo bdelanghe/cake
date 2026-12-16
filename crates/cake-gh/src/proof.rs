@@ -8,6 +8,11 @@
 //! cake serves, so `cake/slice` was red on every pull request until it landed. The read still
 //! carries `signature.isValid`, and the description says how many commits are signed.
 //!
+//! The trailer alone is a stamp, so the proof also verifies what serving owns: the head's tree is
+//! the tree the plan bakes the named slice to at the wip the prover stands on (`cake prove` and
+//! `serve pr` run in the wip's checkout). A head whose tree differs fails, naming the paths that
+//! differ; a slice the plan does not have fails.
+//!
 //! It is a commit status (`POST /repos/{o}/{r}/statuses/{sha}`, context `cake/slice`), not a check
 //! run: GitHub lets only a GitHub App write check runs, and cake sends as a person through gh. A
 //! branch rule can require a status context the same way it requires a check.
@@ -34,6 +39,8 @@ pub struct Commit {
     pub message: String,
     /// GitHub verified its signature (`signature.isValid`); false when it has none.
     pub verified: bool,
+    /// its tree's object id
+    pub tree: String,
 }
 
 /// What one read of a pull request gives the proof.
@@ -56,7 +63,7 @@ pub fn query(repo: &str, number: u64) -> Result<Request> {
         method: "POST".into(),
         path: "/graphql".into(),
         body: json!({
-            "query": format!("query($owner: String!, $name: String!, $number: Int!) {{ repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ headRefOid commits(first: {MAX_COMMITS}) {{ totalCount nodes {{ commit {{ oid message signature {{ isValid }} }} }} }} }} }} }}"),
+            "query": format!("query($owner: String!, $name: String!, $number: Int!) {{ repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ headRefOid commits(first: {MAX_COMMITS}) {{ totalCount nodes {{ commit {{ oid message tree {{ oid }} signature {{ isValid }} }} }} }} }} }} }}"),
             "variables": { "owner": owner, "name": name, "number": number },
         }),
         slice: None,
@@ -84,6 +91,7 @@ pub fn read(reply: &Value) -> Result<PullCommits> {
                 oid: c["oid"].as_str().unwrap_or("").into(),
                 message: c["message"].as_str().unwrap_or("").into(),
                 verified: c["signature"]["isValid"].as_bool().unwrap_or(false),
+                tree: c["tree"]["oid"].as_str().unwrap_or("").into(),
             }
         })
         .collect();
@@ -165,18 +173,72 @@ pub fn status(repo: &str, sha: &str, state: &str, description: &str) -> Request 
     }
 }
 
-/// Read pull request `number` with `send`, and the status request its proof makes.
+/// The head commit's slice and tree, when the head names one slice.
+pub fn head_slice(p: &PullCommits) -> Option<(String, String)> {
+    let c = p.commits.iter().find(|c| c.oid == p.head)?;
+    Some((slice_of(&c.message)?, c.tree.clone()))
+}
+
+/// The head's tree against what the plan bakes its slice to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tree {
+    /// the head's tree is the slice's, baked at `wip`
+    Same { slice: String, wip: String },
+    /// it is not; `paths` are the paths that differ (empty when they could not be listed)
+    Differs { slice: String, wip: String, paths: Vec<String> },
+    /// the plan at `wip` has no slice of that name
+    NotPlanned { slice: String, wip: String },
+}
+
+/// [`verdict`], and the head's tree: a pull request whose commits all name their slice passes
+/// only when its head's tree is the one the plan bakes. `None`: the head names no one slice, which
+/// [`verdict`] already fails.
+pub fn verdict_tree(p: &PullCommits, t: Option<&Tree>) -> (&'static str, String) {
+    let (state, description) = verdict(p);
+    if state != "success" {
+        return (state, description);
+    }
+    let short = |w: &str| w[..w.len().min(7)].to_string();
+    match t {
+        None => ("failure", "its head names no one slice (Cake-Slice)".into()),
+        Some(Tree::Same { slice, wip }) => (
+            "success",
+            cut(&format!("tree is slice {slice} at wip {}; {description}", short(wip))),
+        ),
+        Some(Tree::Differs { slice, wip, paths }) => {
+            let listed = match paths.as_slice() {
+                [] => "the paths could not be listed".to_string(),
+                [a] => a.clone(),
+                [a, b] => format!("{a}, {b}"),
+                [a, b, rest @ ..] => format!("{a}, {b} (+{} more)", rest.len()),
+            };
+            ("failure", cut(&format!("tree is not slice {slice} at wip {}: {listed}", short(wip))))
+        }
+        Some(Tree::NotPlanned { slice, wip }) => (
+            "failure",
+            cut(&format!("names slice {slice}, which the plan at wip {} does not have", short(wip))),
+        ),
+    }
+}
+
+/// Read pull request `number` with `send`, check its head's tree with `tree` (given the head's
+/// slice and tree), and make the status request its proof makes.
 pub fn prove(
     send: &mut dyn FnMut(&Request) -> Result<(u16, Value)>,
     repo: &str,
     number: u64,
+    tree: &mut dyn FnMut(&str, &str, &str) -> Result<Tree>,
 ) -> Result<(PullCommits, Request)> {
     let (code, reply) = send(&query(repo, number)?)?;
     if code >= 300 {
         bail!("{repo}#{number}: the read of its commits answered {code}: {reply}");
     }
     let p = read(&reply)?;
-    let (state, description) = verdict(&p);
+    let t = match head_slice(&p) {
+        Some((slice, t)) => Some(tree(&slice, &t, &p.head)?),
+        None => None,
+    };
+    let (state, description) = verdict_tree(&p, t.as_ref());
     let r = status(repo, &p.head, state, &description);
     Ok((p, r))
 }
