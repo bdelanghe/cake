@@ -598,8 +598,8 @@ fn derived_wants(
             cake_core::qual::verify_pins(repo, &r.pins)
                 .map_err(|e| anyhow::anyhow!("{}: {e:#}", w.slice))?;
             w.title = r.title;
-            // the body is for people (no record ids, no hashes); the pinned quals are the
-            // derivation's inputs (in `r.inputs` too), shown beside it, never in it
+            // The body cites the first intent by short record id and pin. Keep the full pins
+            // alongside the signed body for verification.
             w.body = derive::sign(r.body);
             w.pins = r.pins.iter().map(|p| format!("{}@{}", p.id, p.sha)).collect();
             w.labels = Some(r.labels);

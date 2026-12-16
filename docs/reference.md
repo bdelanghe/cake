@@ -164,8 +164,8 @@ Lines are compared by path, side and text key, never by number: a rebase that on
 
 - `ice` prints the table after its `selector` lines (`pressure: none` when there is nothing to say), on a refusal too; `--json` adds `pressure`, the rows.
 - `show` prints a `pressure` section with each slice's rows (and `no owner`); `--json` adds `pressure`, a list of `{slice, rows}`.
-- A selecting slice's PR inputs hash (`qual::Fields::inputs`, `cake-pr/2`) covers the selector files, their spans and line counts, and its grew, shrank, vanished and overlap rows against the lock on disk; a slice that only takes hashes as before. Neither the selectors nor the hash are printed in the PR text.
-- A slice's PR body (`crates/cake-core/src/qual.rs`) is for a person reading it in a minute: its intent's detail (the why) first, then one line per claim, at most 150 words. Only records tagged `slice:<id>` are the slice's claims, whatever file they are about; the intent is the one tagged `slice:<id>`, else an untagged intent on a file the slice changes. No headers, no title repeated, no stack counter, no file table or test list, no hashes, record ids or hidden comments.
+- A selecting slice's PR inputs hash (`qual::Fields::inputs`, `cake-pr/4`) covers the selector files, their spans and line counts, and its grew, shrank, vanished and overlap rows against the lock on disk; a slice that only takes hashes as before. Neither the selectors nor the hash are printed in the PR text.
+- A slice's PR body (`crates/cake-core/src/qual.rs`) cites the first intent, summarizes the changed paths, lists checks from the intents, and names the base and any branch above it. Open claim records supply labels. `cake serve pr` appends its marker as an HTML comment.
 
 ## Verbs
 
@@ -547,7 +547,7 @@ A slice is fresh until it is `stale_after` old, then stale: the default is 7 day
 
 ## Naming
 
-See naming.md: `cake plate <slice>` / `unplate` (or `pin` / `unpin`; planning → plated: held still by `ice --check`; every PR is ready, and people are asked only while its head checks pass); every body opens with a glance `n/m · outcome · phase` and the why in one sentence. Slice ids are stable (`Cake-Slice` trailer); a slice `outcome` makes the PR title `<n>/<m> <outcome>`; `[meta] branch` names new branches; an open PR keeps its head.
+See naming.md: `cake plate <slice>` / `unplate` (or `pin` / `unpin`; planning → plated: held still by `ice --check`; every PR is ready, and people are asked only while its head checks pass). Slice ids are stable (`Cake-Slice` trailer). `[meta] branch` names new branches and an open PR keeps its head.
 
 ## GitHub wire types are generated
 

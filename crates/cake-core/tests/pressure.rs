@@ -683,10 +683,10 @@ fn the_pr_inputs_hash_covers_each_selector_and_what_changed_since_the_last_serve
         [Signal::Empty, Signal::Grew]
     );
     let out = body(p, &[], &["retry", "later"], &now, changes.clone());
-    // the selectors and the pressure are inputs, not text: the body is for people
-    for no in ["##", "retry", "Record", "0123456789ab", "tree-sitter", "grew", "sha256"] {
-        assert!(!out.body.contains(no), "{no:?} in:\n{}", out.body);
-    }
+    assert_eq!(
+        out.body,
+        "quality:s1 · record int1\nTouches `src/lib.rs`.\nStack: on `main`.\n"
+    );
     // the inputs hash covers the pressure: the same slice with nothing changed is another hash
     let calm = body(p, &[], &["retry", "later"], &now, vec![]);
     assert_ne!(calm.inputs, out.inputs);

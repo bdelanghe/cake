@@ -1,25 +1,10 @@
-//! A slice's PR fields, rendered from its qualifier records and its selectors, and nothing else
-//! (Bobby, 2026-12-02: "derived from qualifier and selectors"; "structured helpful provable and
-//! cache bustable").
+//! A slice's PR fields, rendered from its qualifier intents, diff stat, and stack position.
 //!
-//! Qualifier records are the `.qual` files (JSONL, one record a line) that `qualifier record` writes
-//! next to the code. They ride on the wip and are never served as files (they are in the fridge's
-//! `never`), so they are read from the wip's tree. A slice's records are the open annotations
-//! tagged `slice:<id>` ([`for_slice`]). Among them:
-//! - `intent`: why the slice exists. Its summary is the PR title, its detail the body's why. A
-//!   slice with no intent record is not rendered: it is held, and serve names it.
-//!   With no intent tagged for the slice, an untagged one on a file it changes is its intent.
-//!   Several intents: the earliest is the title, all are the why.
-//! - every other kind (`pass`, `fail`, `concern`, `blocker`, …): a claim, one line under the why.
+//! The first intent gives the title and quality citation. Each intent can contribute checks to the
+//! body. A slice without an intent is held. The slice's other open annotations drive labels.
+//! Superseded and resolved records are removed before rendering.
 //!
-//! Records superseded by a later one (`supersedes`) are gone; a `resolve` closes the one it
-//! supersedes and is not itself a claim.
-//!
-//! The body is for a person reading it in a minute (Bobby, 2026-12-02: "readable in a minute
-//! tops", "nothing in the description or title that isn't for human"): the why first, then the
-//! claims, at most [`WORDS`] words, with no headers, no title repeated, no stack counter, no file
-//! table or test list (GitHub shows those), and no hashes, record ids or hidden comments. The hash
-//! of every input the rendering read is [`Fields::inputs`], kept out of the text.
+//! The derivation tracks its inputs in [`Fields::inputs`] and its pinned records in [`Fields::pins`].
 
 use std::path::Path;
 
@@ -30,7 +15,7 @@ use crate::derive::{Facts, Place};
 use crate::tree::git;
 
 /// Bump when the rendering changes, so every body renders anew.
-pub const RENDERER: &str = "cake-pr/3";
+pub const RENDERER: &str = "cake-pr/4";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Record {
@@ -333,9 +318,9 @@ fn ref_line(refs: &serde_json::Value) -> String {
 /// slice-to-cycle map (`{"slices": [{"repo", "slice", "node", "week", "owner", "intent": {"title",
 /// "goalTitle", "step"}, "refs": [{"url", "label"}]}]}`) gives each mapped slice of `repo` (every
 /// repo's when `repo` is empty) one intent record: the cycle node's title (`nodeTitle`, else its
-/// short `title`) is the PR title, its goal
-/// step the why, its week, owner and refs the context. The record is about the slice, not a file
-/// (`file` is empty, tagged `slice:<id>`). A slice the map leaves out gets none, so it is held.
+/// short `title`) is the PR title. The record carries the goal step, week, owner and refs.
+/// The record is tagged `slice:<id>` and has no file.
+/// A slice the map leaves out gets no intent and is held.
 pub fn from_cycle_map(text: &str, repo: &str) -> Result<Vec<Record>> {
     let v: serde_json::Value = serde_json::from_str(text)?;
     let generated = str_of(&v, "generated");
@@ -445,16 +430,8 @@ pub struct Fields {
     pub pins: Vec<Pin>,
 }
 
-/// Claim kinds that put a label on the PR while open, and come first in the body, in this order:
-/// what stops the merge first.
+/// Claim kinds that put a label on the PR while open, in label order.
 const LABELLED: [&str; 3] = ["blocker", "fail", "concern"];
-
-/// Claim kinds that report a check's result (`pass`, `fail`): they label the PR but are proof,
-/// not a quality, so the body never prints them.
-const PROOF: [&str; 2] = ["pass", "fail"];
-
-/// The most words a body has: readable in a minute.
-pub const WORDS: usize = 150;
 
 /// The named selectors a slice `selects`: each selector's file with its resolution (the lock's
 /// record), and the slice's pressure rows ([`crate::pressure`]). They feed [`Fields::inputs`], so a
@@ -465,153 +442,65 @@ pub struct Selected {
     pub pressure: Vec<crate::pressure::Row>,
 }
 
-fn words(s: &str) -> usize {
-    s.split_whitespace().count()
-}
-
-/// `text`'s sentences, each with its end mark: split after `.`, `?` or `!` followed by space.
-fn sentences(text: &str) -> Vec<String> {
-    let mut out = vec![];
-    let mut cur = String::new();
-    let mut chars = text.split_whitespace().peekable();
-    while let Some(w) = chars.next() {
-        if !cur.is_empty() {
-            cur.push(' ');
-        }
-        cur += w;
-        if w.ends_with(['.', '?', '!']) || chars.peek().is_none() {
-            out.push(std::mem::take(&mut cur));
-        }
-    }
-    out
-}
-
-/// The first `n` words of `s`, with an ellipsis when it is cut.
-fn first_words(s: &str, n: usize) -> String {
-    let w: Vec<&str> = s.split_whitespace().collect();
-    if w.len() <= n {
-        return w.join(" ");
-    }
-    format!("{}…", w[..n].join(" "))
-}
-
-/// A record's `ref` when a person can follow it: a web link (or the markdown links a cycle map
-/// gives); `git:<sha>` and local paths are not for people.
-fn link(r: &str) -> Option<&str> {
-    let r = r.trim();
-    (r.starts_with("https://") || r.starts_with("http://") || r.contains("](http")).then_some(r)
-}
-
-/// `concern` -> `Concern`.
-fn kind_word(k: &str) -> String {
-    let mut c = k.chars();
-    c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
-}
-
-/// The body: the why (the intents' details, the first one's summary being the title), then one
-/// line per claim, within [`WORDS`].
-fn body(intents: &[&Record], claims: &[&Record]) -> String {
-    // the why's paragraphs: the first intent's detail; a later intent's summary and detail
-    let mut why: Vec<String> = vec![];
-    for (i, r) in intents.iter().enumerate() {
-        let mut p = if i == 0 {
-            String::new()
-        } else {
-            r.summary.clone()
-        };
-        if !r.detail.is_empty() {
-            if !p.is_empty() {
-                p += " ";
-            }
-            p += &r.detail;
-        }
-        why.extend(p.split("\n\n").map(str::trim).filter(|x| !x.is_empty()).map(str::to_string));
-        if let Some(l) = link(&r.r#ref) {
-            why.push(l.to_string());
-        }
-    }
-    let mut ranked: Vec<&Record> = claims
+/// The quality citation, changed paths, intent checks, and stack position, one entry per line.
+fn body(
+    slice: &str,
+    first: &Record,
+    intents: &[&Record],
+    files: &[String],
+    place: &Place,
+) -> String {
+    let slug = first
+        .tags
         .iter()
-        .copied()
-        .filter(|r| !PROOF.contains(&r.kind.as_str()))
+        .find_map(|tag| tag.strip_prefix("quality:"))
+        .unwrap_or(slice);
+    // the pin commit stays out of the text (it is in `Fields::pins`): amending the wip rewrites the
+    // commit that wrote the record, and a body that named it would change what a signed order sends
+    let id: String = first.id.chars().take(8).collect();
+    let citation = format!("quality:{slug} · record {id}");
+
+    let paths: Vec<&str> = files
+        .iter()
+        .map(String::as_str)
+        .filter(|path| *path != crate::names::FILE && path.rsplit('/').next() != Some(".qual"))
         .collect();
-    ranked.sort_by_key(|r| {
-        LABELLED
-            .iter()
-            .position(|k| *k == r.kind)
-            .unwrap_or(LABELLED.len())
-    });
-    let lines: Vec<String> = ranked
+    let scope = match paths.as_slice() {
+        [] => "Quality records and selectors only.".to_string(),
+        [a] => format!("Touches `{a}`."),
+        [a, b] => format!("Touches `{a}` and `{b}`."),
+        [a, b, c] => format!("Touches `{a}`, `{b}` and `{c}`."),
+        [a, b, c, rest @ ..] => format!("Touches `{a}`, `{b}`, `{c}` and {} more.", rest.len()),
+    };
+
+    let mut lines = vec![citation, scope];
+    let mut checks = intents
         .iter()
-        .map(|r| match link(&r.r#ref) {
-            Some(l) => format!("- {}: {} ({l})", kind_word(&r.kind), r.summary),
-            None => format!("- {}: {}", kind_word(&r.kind), r.summary),
+        .flat_map(|&intent| {
+            intent
+                .detail
+                .lines()
+                .filter_map(|line| line.strip_prefix("check: "))
+                .map(move |check| format!("- {}: {check}", intent.subject))
         })
-        .collect();
-    // the why keeps at least half the words when there are claims to make room for
-    let claim_words: usize = lines.iter().map(|l| words(l)).sum();
-    let why_budget = WORDS - claim_words.min(WORDS / 2);
-    let mut used = 0;
-    let mut kept: Vec<String> = vec![];
-    'why: for p in &why {
-        let mut para = String::new();
-        for s in sentences(p) {
-            let n = words(&s);
-            if used + n > why_budget {
-                if used == 0 {
-                    // one sentence longer than the budget: its first words
-                    para = first_words(&s, why_budget);
-                    used = why_budget;
-                }
-                if !para.is_empty() {
-                    kept.push(para);
-                }
-                break 'why;
-            }
-            if !para.is_empty() {
-                para.push(' ');
-            }
-            para += &s;
-            used += n;
-        }
-        if !para.is_empty() {
-            kept.push(para);
-        }
+        .peekable();
+    if checks.peek().is_some() {
+        lines.push("Claims:".to_string());
+        lines.extend(checks);
     }
-    let mut b = kept.join("\n\n");
-    let mut shown = vec![];
-    for (i, l) in lines.iter().enumerate() {
-        let left = lines.len() - i - 1;
-        // room for this line, and for the "more" line when others would be left out
-        let more = if left > 0 { 6 } else { 0 };
-        let n = words(l);
-        if used + n + more > WORDS {
-            break;
-        }
-        shown.push(l.clone());
-        used += n;
-    }
-    let hidden = lines.len() - shown.len();
-    if hidden > 0 {
-        shown.push(format!(
-            "- {hidden} more {} on this slice.",
-            if hidden == 1 { "claim" } else { "claims" }
-        ));
-    }
-    if !shown.is_empty() {
-        if !b.is_empty() {
-            b += "\n\n";
-        }
-        b += &shown.join("\n");
-    }
-    b + "\n"
+
+    let into = &place.into;
+    lines.push(match &place.above {
+        Some(above) => format!("Stack: on `{into}`, under `{above}`."),
+        None => format!("Stack: on `{into}`."),
+    });
+    lines.join("\n") + "\n"
 }
 
 /// The PR fields of `slice`, or `None` when it has no intent record (it is held).
-/// `take` is the slice's selectors, `sel` its named selectors, `f` what they resolve to (its files
-/// and added tests); with the place, they are hashed into [`Fields::inputs`], not printed.
+/// The first intent's summary supplies the title. The body cites that intent and includes the
+/// changed paths, intent checks, and stack position. Open claim records supply the labels.
+/// The records, `take` selectors, named selections, diff facts, and place feed [`Fields::inputs`].
 pub fn render(
     slice: &str,
     take: &[String],
@@ -664,7 +553,7 @@ pub fn render(
     let used: Vec<&Record> = intents.iter().chain(claims.iter()).copied().collect();
     Some(Fields {
         title: first.summary.clone(),
-        body: body(&intents, &claims),
+        body: body(slice, first, &intents, &files, place),
         labels,
         inputs,
         pins: pins(&used),
@@ -752,46 +641,35 @@ mod tests {
         assert!(render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).is_none());
     }
 
-    /// What a body never carries: the title again, headers, hidden comments, hashes, record ids,
-    /// `git:` refs, a stack counter, a file table or a test list.
-    fn for_people(f: &Fields) {
-        let b = &f.body;
-        for no in ["##", "<!--", "sha256", "git:", " of 2", "1/2", "| File", "it_works", "slice:", ".rs", "Proves", "Verified", "Pass:", "Fail:"] {
-            assert!(!b.contains(no), "{no:?} in:\n{b}");
-        }
-        assert!(
-            !b.lines().any(|l| l.trim_start_matches(['#', '>', '*', ' ']).starts_with(&f.title)),
-            "a line repeats the title in:\n{b}"
-        );
-        assert!(!b.contains(&f.inputs), "the inputs hash is in:\n{b}");
-        assert!(words(b) <= WORDS, "{} words:\n{b}", words(b));
-    }
-
     #[test]
-    fn a_body_never_names_a_path_a_test_or_a_check_result() {
+    fn the_body_omits_proof_records_but_a_failure_still_labels_the_pr() {
         let tag = r#","tags":["slice:s"]"#;
         let rs = parse(
             &[
-                line("int111", "a.rs", "intent", "Parse faster", r#","detail":"Large files open at once.""#),
+                line(
+                    "int111",
+                    "a.rs",
+                    "intent",
+                    "Parse faster",
+                    r#","detail":"Large files open at once.""#,
+                ),
                 line("p1", "a.rs", "pass", "cargo test parse_fast ok", tag),
                 line("f1", "a.rs", "fail", "tests/parse.rs red in CI", tag),
-                line("c1", "a.rs", "concern", "no fuzzing", tag),
             ]
             .join("\n"),
         );
         let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).unwrap();
-        for_people(&f);
-        for no in ["cargo", "parse_fast", "tests/", "CI", "red"] {
-            assert!(!f.body.contains(no), "{no:?} in:\n{}", f.body);
-        }
-        assert!(f.body.contains("Concern: no fuzzing"), "{}", f.body);
-        // a failing check still labels the PR; it is just not in the words
-        assert!(f.labels.contains(&"qual:fail".to_string()), "{:?}", f.labels);
+        assert_eq!(f.title, "Parse faster");
+        assert_eq!(
+            f.body,
+            "quality:s · record int111\nTouches `a.rs`.\nStack: on `main`.\n"
+        );
+        assert_eq!(f.labels, ["cake", "qual:fail"]);
     }
 
     #[test]
-    fn the_intent_is_the_title_and_its_detail_the_why_then_the_slices_claims() {
-        let rs = parse(
+    fn an_intent_supplies_the_title_and_a_concern_supplies_a_label() {
+        let records = parse(
             &[
                 line(
                     "int1",
@@ -799,13 +677,6 @@ mod tests {
                     "intent",
                     "Parse faster",
                     r#","detail":"Bobby asked.","tags":["slice:s"]"#,
-                ),
-                line(
-                    "pass22",
-                    "a.rs",
-                    "pass",
-                    "bench 2x",
-                    r#","ref":"git:abc","tags":["slice:s"]"#,
                 ),
                 line(
                     "con333",
@@ -818,16 +689,127 @@ mod tests {
             ]
             .join("\n"),
         );
-        let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).unwrap();
+        let f = render(
+            "s",
+            &["a.rs".into()],
+            &none(),
+            &facts(&["a.rs"]),
+            &place(),
+            &records,
+        )
+        .unwrap();
         assert_eq!(f.title, "Parse faster");
-        // the why first, then the claims, what stops the merge first; a web ref is a link
         assert_eq!(
             f.body,
-            "Bobby asked.\n\n- Concern: no fuzzing (https://x/1)\n"
+            "quality:s · record int1\nTouches `a.rs`.\nStack: on `main`.\n"
         );
-        for_people(&f);
-        assert!(!f.body.contains("pass22") && !f.body.contains("con333"));
         assert_eq!(f.labels, ["cake", "qual:concern"]);
+    }
+
+    #[test]
+    fn take_money_body_cites_the_pinned_intent() {
+        let mut records = parse(
+            r#"{"metabox":"1","type":"annotation","subject":"pay","issuer":"mailto:bobby@localhost","issuer_type":"human","created_at":"2026-12-15T23:21:28.027076Z","id":"ed85fd11e985d1954f89c7c76c148d74a389ebd7f29cdb59f91e9c16b85c7209","body":{"detail":"name: .qualifier-names.json#pay","kind":"intent","summary":"A user can pay with Stripe and get credits they can spend","supersedes":"116a2a68049053259ac1292101118dd755c7525bcbc785b575b7fb784531d15a","tags":["quality:take-money","goal:cycle-2026-11-30-claxbot-ability-to-pay","session:claude-code:6cc500a8-34f6-416a-a99f-49d39c7e6f4d"]}}"#,
+        );
+        records[0].at = Some("cbab5281f828b7c89978bc1de0098fb4e9096af9".into());
+        let f = render(
+            "take-money",
+            &[],
+            &none(),
+            &facts(&[".qual", ".qualifier-names.json"]),
+            &Place {
+                n: 1,
+                m: 5,
+                into: "main".into(),
+                above: Some("quality/stripe-only".into()),
+            },
+            &records,
+        )
+        .unwrap();
+        assert_eq!(f.title, records[0].summary);
+        assert_eq!(
+            f.body,
+            "quality:take-money · record ed85fd11\n\
+             Quality records and selectors only.\n\
+             Stack: on `main`, under `quality/stripe-only`.\n"
+        );
+        let signed = crate::derive::sign(f.body);
+        assert!(signed.lines().filter(|line| !line.is_empty()).count() <= 5);
+        assert_eq!(signed.lines().last(), Some(crate::derive::MARKER));
+    }
+
+    #[test]
+    fn the_stripe_staging_claim_comes_from_the_intents_check() {
+        let records = parse(
+            r#"{"metabox":"1","type":"annotation","subject":"pay.stripe-staging","issuer":"mailto:bobby@localhost","issuer_type":"human","created_at":"2026-12-15T23:29:07.783030Z","id":"26b407df17320f70aff7d917ec595ca2d8ef1e6f63b23456228dd7f50a173696","body":{"detail":"name: .qualifier-names.json#pay.stripe-staging\ncheck: node --test crates/clax-worker/deploy-lib.test.mjs","kind":"intent","references":"ff22ba7e4c1aa2e51188d64f2feead7fd28829506a39c1aec967a0d33d54ec4b","summary":"Staging sells test credits only when its environment holds a Stripe test key and a webhook signing secret; a live key or a malformed secret is refused, and production never takes them","tags":["quality:stripe-only","goal:cycle-2026-11-30-claxbot-ability-to-pay","session:claude-code:6cc500a8-34f6-416a-a99f-49d39c7e6f4d"]}}"#,
+        );
+        let f = render(
+            "stripe-only",
+            &[],
+            &none(),
+            &facts(&["crates/clax-worker/deploy-lib.mjs"]),
+            &place(),
+            &records,
+        )
+        .unwrap();
+        assert_eq!(
+            f.body,
+            "quality:stripe-only · record 26b407df\n\
+             Touches `crates/clax-worker/deploy-lib.mjs`.\n\
+             Claims:\n\
+             - pay.stripe-staging: node --test crates/clax-worker/deploy-lib.test.mjs\n\
+             Stack: on `main`.\n"
+        );
+    }
+
+    #[test]
+    fn the_body_keeps_non_quality_paths_and_intent_checks_in_order() {
+        let records = parse(
+            &[
+                line(
+                    "first1",
+                    "selector.one",
+                    "intent",
+                    "First",
+                    r#","detail":"name: selector.one\ncheck: first\ncheck: second","tags":["slice:s","quality:goal"]"#,
+                ),
+                line(
+                    "second2",
+                    "selector.two",
+                    "intent",
+                    "Second",
+                    r#","detail":"check: third","tags":["slice:s"]"#,
+                ),
+            ]
+            .join("\n"),
+        );
+        let f = render(
+            "s",
+            &[],
+            &none(),
+            &facts(&[
+                "z.rs",
+                "nested/.qual",
+                "a.rs",
+                ".qualifier-names.json",
+                "b.qual",
+                "c.rs",
+            ]),
+            &place(),
+            &records,
+        )
+        .unwrap();
+        assert_eq!(f.title, "First");
+        assert_eq!(
+            f.body,
+            "quality:goal · record first1\n\
+             Touches `z.rs`, `a.rs`, `b.qual` and 1 more.\n\
+             Claims:\n\
+             - selector.one: first\n\
+             - selector.one: second\n\
+             - selector.two: third\n\
+             Stack: on `main`.\n"
+        );
     }
 
     #[test]
@@ -835,7 +817,7 @@ mod tests {
         let rs = parse(
             &[
                 line("int1", "a.rs", "intent", "Do it", r#","detail":"Because.""#),
-                // on a file the slice changes, but about another slice or none: not this body's
+                // These claims are about another slice or have no slice tag.
                 line("old1", "a.rs", "concern", "an old viewer worry", ""),
                 line("old22", "a.rs", "fail", "queue for slice 7", r#","tags":["slice:7"]"#),
                 line(
@@ -845,7 +827,7 @@ mod tests {
                     "a near-miss tag",
                     r#","tags":["slice:s-old"]"#,
                 ),
-                // tagged for this slice, on a file it does not change: this body's
+                // The tagged blocker labels this slice even on a different file.
                 line(
                     "mine4444",
                     "elsewhere.rs",
@@ -857,9 +839,11 @@ mod tests {
             .join("\n"),
         );
         let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).unwrap();
-        assert_eq!(f.body, "Because.\n\n- Blocker: needs a decision\n");
+        assert_eq!(
+            f.body,
+            "quality:s · record int1\nTouches `a.rs`.\nStack: on `main`.\n"
+        );
         assert_eq!(f.labels, ["cake", "qual:blocker"]);
-        for_people(&f);
     }
 
     #[test]
@@ -873,39 +857,11 @@ mod tests {
         );
         let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).unwrap();
         assert_eq!(f.title, "This slice");
-        assert!(!f.body.contains("old intent"), "{}", f.body);
-    }
-
-    #[test]
-    fn a_long_why_and_many_claims_stay_readable_in_a_minute() {
-        let why = (1..=30)
-            .map(|i| format!("Sentence {i} says why in seven words."))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut lines = vec![line(
-            "int1",
-            "a.rs",
-            "intent",
-            "Big",
-            &format!(r#","detail":"{why}","tags":["slice:s"]"#),
-        )];
-        for i in 0..20 {
-            lines.push(line(
-                &format!("c{i:03}"),
-                "a.rs",
-                if i == 19 { "blocker" } else { "concern" },
-                &format!("claim {i} holds for every input we tried"),
-                r#","tags":["slice:s"]"#,
-            ));
-        }
-        let f = render("s", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &parse(&lines.join("\n"))).unwrap();
-        for_people(&f);
-        // the why comes first and ends on a whole sentence
-        assert!(f.body.starts_with("Sentence 1 says why"), "{}", f.body);
-        assert!(f.body.split("\n\n").next().unwrap().ends_with('.'), "{}", f.body);
-        // the blocker is not the one cut, and what was cut is counted
-        assert!(f.body.contains("- Blocker: claim 19"), "{}", f.body);
-        assert!(f.body.contains("more claims on this slice."), "{}", f.body);
+        assert!(
+            f.body.starts_with("quality:s · record new22\n"),
+            "{}",
+            f.body
+        );
     }
 
     #[test]
@@ -946,9 +902,8 @@ mod tests {
         assert_eq!(f.title, "Isolated testing");
         assert_eq!(
             f.body,
-            "Land the setup.\n\ncycle goal: Isolated testing setup · week: cycle-2026-11-30 · owner: R\n\n[Hub goal page](https://hub/goal/g)\n"
+            "quality:s · record goal:g#s\nTouches `a.rs`.\nStack: on `main`.\n"
         );
-        for_people(&f);
         assert!(
             !f.body.contains("file://"),
             "local paths stay out of the PR"

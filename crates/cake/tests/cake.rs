@@ -983,9 +983,9 @@ fn a_pinned_slice_holds_its_derived_pr_body_still_until_it_is_unpinned() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("pr/1: plated at tree"));
     assert!(serve()["requests"][0]["body"].get("draft").is_none(), "pinned is ready for review");
     assert!(cake(&["ice", "--check"]).status.success());
-    // pr/1's intent record gains a why: its derived PR body moves, ice --check fails
+    // pr/1's intent gains a check, changing the pinned body and failing ice --check.
     let q = [
-        r#"{"metabox":"1","type":"annotation","subject":"a.txt","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"i1","body":{"kind":"intent","summary":"A changes","detail":"A5 was lost on export."}}"#.to_string(),
+        r#"{"metabox":"1","type":"annotation","subject":"a.txt","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"i1","body":{"kind":"intent","summary":"A changes","detail":"check: grep -Fx A5 a.txt"}}"#.to_string(),
         intent("i2", "shared.txt", "Shared changes"),
         intent("i3", "new.txt", "New file"),
     ]
@@ -1184,9 +1184,15 @@ fn a_derived_pr_cites_each_qual_as_its_record_id_at_the_commit_that_wrote_it() {
         .find(|b| b["slice"] == "pr/1")
         .expect("pr/1's fields");
     assert_eq!(one["pins"], serde_json::json!([format!("i1@{wrote}")]), "{v}");
-    // the pin is the derivation's input, not text for people: no record id or hash in the body
     let body = one["body"].as_str().unwrap();
-    assert!(!body.contains(&wrote) && !body.contains("i1"), "{body}");
+    assert_eq!(
+        body,
+        cake_core::derive::sign(format!(
+            "quality:pr/1 · record i1\n\
+             Touches `a.txt`.\n\
+             Stack: on `main`, under `cake/pr/2`.\n",
+        ))
+    );
 }
 
 #[test]
@@ -1698,15 +1704,16 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
         .iter()
         .find(|b| b["slice"] == "pr/2")
         .expect("pr/2's fields");
-    // the intent is the title; the body is the slice's tagged claims alone, with no title again,
-    // record id, ref, hash or stack counter
     assert_eq!(two["title"], "Add the new file");
     let body = two["body"].as_str().unwrap();
-    // then, last, the line every body cake serves ends with, a comment the page never shows: with
-    // the `cake` label and the `pr/*` branch, it is how a reader tells cake's pull requests apart
-    // a passing check is proof, which a body never states: only the marker remains
-    assert_eq!(body, format!("\n\n{}\n", cake_core::derive::MARKER));
-    assert!(!body.contains("First thing") && !body.contains("Because."), "{body}");
+    assert_eq!(
+        body,
+        cake_core::derive::sign(format!(
+            "quality:pr/2 · record int2\n\
+             Touches `new.txt` and `shared.txt`.\n\
+             Stack: on `cake/pr/1`.\n",
+        ))
+    );
 }
 
 #[test]
@@ -2861,7 +2868,10 @@ fn cake_ice_and_show_print_the_pressure() {
         let b = b
             .strip_suffix(&format!("\n{}\n", cake_core::derive::MARKER))
             .unwrap_or_else(|| panic!("no marker last in:\n{b}"));
-        for no in ["##", "Record `", "abababababab", "sha256", "<!--"] {
+        assert!(b.starts_with("quality:"), "{b}");
+        assert!(b.contains(" · record i1\n"), "{b}");
+        assert!(b.contains("Touches `src/lib.rs`.\n"), "{b}");
+        for no in ["retry", "later", "grew", "abababababab", "sha256", "<!--"] {
             assert!(!b.contains(no), "{no:?} in:\n{b}");
         }
     }

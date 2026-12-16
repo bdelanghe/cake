@@ -1088,7 +1088,7 @@ fn the_qualifier_is_the_claim_the_title_and_body_are_rendered_from() {
     let s = start_with_intent();
     let b = get(&s, "/t/0/s/one");
     assert!(b.contains("<div class=\"card qualifier\"><p><b>Adds the A line</b></p><pre>"), "{b}");
-    assert!(b.contains("Because A was missing."), "{b}");
+    assert!(b.contains("quality:one · record int1\nTouches `a.txt`."), "{b}");
     assert!(b.contains("rendered from this claim and the selector below"), "{b}");
     assert!(!b.contains("No claim yet"), "{b}");
     // the slice with no intent record is the one that is held
