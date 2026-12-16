@@ -101,5 +101,24 @@
         }
       ]
     }
+  },
+  "branch-maintenance": {
+    "$description": "A user can absorb selected paths and identify backed-up branches.",
+    "absorb": {
+      "$value": [
+        {
+          "type": "file",
+          "path": "crates/cake-core/src/absorb.rs"
+        }
+      ]
+    },
+    "tidy": {
+      "$value": [
+        {
+          "type": "file",
+          "path": "crates/cake-core/src/tidy.rs"
+        }
+      ]
+    }
   }
 }
