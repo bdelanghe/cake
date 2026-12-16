@@ -47,7 +47,9 @@ pub struct Request {
     pub slice: Option<String>,
 }
 
-/// The branch a slice's PR is opened from: the plan's `head_prefix` (default `cake/`), then its id.
+/// The branch a slice's PR is opened from: its `head`, else the plan's `branch` template, else
+/// [`Cut::branch_of`] (`head_prefix` + id, else its qual's tag, `:` to `/`). [`Cut::parse`] refused
+/// any slice of the plan it could not name, so only an id the plan does not hold falls back, to itself.
 pub fn head_of(cut: &Cut, slice_id: &str) -> String {
     let Some((i, s)) = cut
         .slices
@@ -55,10 +57,7 @@ pub fn head_of(cut: &Cut, slice_id: &str) -> String {
         .enumerate()
         .find(|(_, s)| s.id == slice_id)
     else {
-        return format!(
-            "{}{slice_id}",
-            cut.meta.head_prefix.as_deref().unwrap_or("cake/")
-        );
+        return cut.branch_of(slice_id).unwrap_or_else(|_| slice_id.to_string());
     };
     if let Some(h) = &s.head {
         return h.clone();
@@ -68,10 +67,7 @@ pub fn head_of(cut: &Cut, slice_id: &str) -> String {
             .replace("{n}", &(i + 1).to_string())
             .replace("{id}", slice_id)
             .replace("{slug}", &slug(s.outcome.as_deref().unwrap_or(slice_id))),
-        None => format!(
-            "{}{slice_id}",
-            cut.meta.head_prefix.as_deref().unwrap_or("cake/")
-        ),
+        None => cut.branch_of(slice_id).unwrap_or_else(|_| slice_id.to_string()),
     }
 }
 
