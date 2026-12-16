@@ -18,6 +18,7 @@ mod parts;
 mod pr_open;
 mod pr_slice;
 mod push_policy;
+mod remote_refs;
 mod shop_refresh;
 mod signed;
 mod signed_plan;

@@ -21,15 +21,13 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// What `remote` holds for its default branch `default` right now, asked of the remote itself
-/// (`git ls-remote <remote> refs/heads/<default>`), not the clone's last fetch. A remote that
-/// cannot be read, or holds no such branch, is an error.
-fn trunk_tip(repo: &Path, remote: &str, default: &str) -> Result<String> {
-    let full = format!("refs/heads/{default}");
-    let out = git(repo, &["ls-remote", remote, &full])?;
-    match out.lines().find_map(|l| {
-        let (sha, r) = l.split_once('\t')?;
-        (r == full).then(|| sha.to_string())
-    }) {
+/// instead of using the clone's last fetch. An unreadable remote or missing branch is an error.
+fn trunk_tip(
+    refs: &crate::remote_refs::RemoteRefs<'_, impl Fn(&[&str]) -> Result<String>>,
+    default: &str,
+) -> Result<String> {
+    let remote = refs.remote;
+    match refs.branch(default)? {
         Some(tip) => Ok(tip),
         None => bail!(
             "{remote} holds no {default}, its default branch, so what the stand brings in cannot be checked against the trunk; nothing was sent"
@@ -40,7 +38,7 @@ fn trunk_tip(repo: &Path, remote: &str, default: &str) -> Result<String> {
 /// Refuses unless `new` is exactly the merge stand of `old` on the trunk, in `repo`'s object
 /// store, with `remote` and its default branch `default` (as GitHub names it, read by the caller):
 /// 1. `new` is a merge commit of exactly two parents, the first `old` (the lease);
-/// 2. its second parent is an ancestor of `remote`'s `default` tip, read now by `git ls-remote`,
+/// 2. its second parent is an ancestor of `remote`'s `default` tip, read from the remote now,
 ///    so what the merge brings in is already on the trunk and nothing else;
 /// 3. `cake stand --merge`'s plan of `old` on that second parent
 ///    ([`cake_core::stand::merge::plan`], from the two commits alone) makes, with no refusal,
@@ -49,12 +47,13 @@ fn trunk_tip(repo: &Path, remote: &str, default: &str) -> Result<String> {
 /// `branch` only names the branch in a refusal. An `Err` is a refusal, and nothing was sent.
 pub fn check_merge_stand(
     repo: &Path,
-    remote: &str,
+    refs: &crate::remote_refs::RemoteRefs<'_, impl Fn(&[&str]) -> Result<String>>,
     default: &str,
     branch: &str,
     old: &str,
     new: &str,
 ) -> Result<()> {
+    let remote = refs.remote;
     // 1. a merge commit whose first parent is old
     let parents: Vec<String> = git(repo, &["rev-list", "--parents", "-n", "1", new])?
         .split_whitespace()
@@ -71,7 +70,7 @@ pub fn check_merge_stand(
         bail!("{new}'s first parent is {first}, not {old}, what {remote} holds for {branch}; nothing was sent");
     }
     // 2. the second parent is the trunk's, as the remote holds it now
-    let tip = trunk_tip(repo, remote, default)?;
+    let tip = trunk_tip(refs, default)?;
     if git(repo, &["cat-file", "-e", &format!("{tip}^{{commit}}")]).is_err() {
         bail!(
             "{remote}'s {default} is at {tip}, which is not in {}: fetch {remote} there first, so the merge's second parent can be checked against the trunk; nothing was sent",
@@ -106,4 +105,28 @@ pub fn check_merge_stand(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trunk_tip;
+    use crate::remote_refs::{
+        RemoteRefs,
+        tests::{Fixture, REPO},
+    };
+
+    #[test]
+    fn stood_trunk_tip_uses_rest() {
+        let test = Fixture::new(|fake, sha| {
+            fake.set_ref(REPO, "refs/heads/branch/with#hash", sha);
+        });
+        let refs = RemoteRefs::new("origin", &test.github, |args| super::git(test.path(), args));
+        assert_eq!(trunk_tip(&refs, "branch/with#hash").unwrap(), test.sha);
+        let missing = trunk_tip(&refs, "missing").unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .starts_with("origin holds no missing, its default branch")
+        );
+    }
 }

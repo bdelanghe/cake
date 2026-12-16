@@ -7,7 +7,7 @@
 //!   [`cake_core::trunk::wip_push_args`], which refuses GitHub's default branch (read now, for
 //!   `--github-repo`), the remote's recorded default and main, master and trunk.
 //! - Always with a lease: on the full commit id the clone last fetched for the wip
-//!   (`refs/remotes/<remote>/<wip>`). Before sending, origin is read again (`git ls-remote`):
+//!   (`refs/remotes/<remote>/<wip>`). Before sending, origin is read again:
 //!   when origin holds anything else, it moved, and nothing is sent. The lease holds the same rule
 //!   at the moment git sends, so a push made in between is refused by git, not overwritten.
 //! - Only over a commit that is kept: some `backup/wip-*` branch must point at origin's commit
@@ -40,10 +40,10 @@
 //! is not a fast-forward of origin's is refused, nothing sent, and so is one that is not the merge
 //! stand cake made of it on the trunk ([`crate::stood::check_merge_stand`], the check signed-serve
 //! makes of a stand order: two parents, the first origin's commit, the second in origin's default
-//! branch as `git ls-remote` reads it now, and exactly the tree `cake stand --merge` plans). Where
+//! branch as origin holds it now, and exactly the tree `cake stand --merge` plans). Where
 //! the push policy requires a signature, the line to sign is printed only after origin is read now
 //! and the push is found to be a fast-forward and that merge stand, on the default branch this
-//! clone records for the remote (`refs/remotes/<remote>/HEAD`, so GitHub is asked nothing; a clone
+//! clone records for the remote (`refs/remotes/<remote>/HEAD`; a clone
 //! with no record gets no line); signed-serve checks it again on GitHub's default branch. With
 //! nothing to push, such a branch is "nothing to push" as anywhere else, with nothing to sign. The arguments come from
 //! [`cake_core::trunk::stood_push_args`]; the lease, origin read again, the trunk refusal, the one
@@ -190,16 +190,6 @@ fn forward_only(repo: &Path, remote: &str, wip: &str, lease: &str, local: &str) 
     Ok(())
 }
 
-/// What the remote holds for `refs/heads/<wip>` right now, read from the remote itself.
-fn on_remote(repo: &Path, remote: &str, wip: &str) -> Result<Option<String>> {
-    let full = format!("refs/heads/{wip}");
-    let out = git(repo, &["ls-remote", remote, &full])?;
-    Ok(out.lines().find_map(|l| {
-        let (sha, r) = l.split_once('\t')?;
-        (r == full).then(|| sha.to_string())
-    }))
-}
-
 /// The remote's default branch as this clone records it (`refs/remotes/<remote>/HEAD`, set by a
 /// clone or `git remote set-head`), read without asking the remote or GitHub; `None` when the
 /// clone has no such record.
@@ -293,7 +283,7 @@ fn pushes_to_declared(url: &str, gr: &str) -> bool {
 }
 
 /// `owner/name` (lowercase) when `url` is spelled exactly as [`is_github_repo`] allows.
-fn exact_github_name(url: &str) -> Option<String> {
+pub(crate) fn exact_github_name(url: &str) -> Option<String> {
     if url.contains("::")
         || url
             .chars()
@@ -462,6 +452,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     // rule's signer signs for this exact push,
     // printed only after origin is read now and the push is found to be a real fast-forward and
     // the merge stand signed-serve checks for (`None`: nothing to push, so nothing to sign)
+    let refs = crate::remote_refs::RemoteRefs::new(remote, o.github, |args| git(repo, args));
     let signed_order: &dyn Fn() -> Result<Option<String>> = &|| {
         let Some(new) = commit_of(repo, &format!("refs/heads/{wip}")) else {
             bail!("there is no local branch {wip}; nothing was sent");
@@ -471,7 +462,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
                 "{remote} has no {wip} as this clone last fetched it: the first push of a branch is its owner's own; nothing was sent"
             );
         };
-        let now = on_remote(repo, remote, wip)?;
+        let now = refs.branch(wip)?;
         if now.as_deref() != Some(old.as_str()) {
             bail!(
                 "{remote} moved: it holds {} for {wip}, and this clone last saw {old}. Fetch, run cake stand again, then push; nothing was sent",
@@ -483,14 +474,13 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         }
         forward_only(repo, remote, wip, &old, &new)?;
         // the merge-stand check signed-serve makes, on the trunk this clone records for the
-        // remote (no GitHub call: nothing is asked of GitHub before a signature refusal), so a
-        // line signed-serve would refuse is never printed to be signed
+        // remote, so a line signed-serve would refuse is never printed to be signed
         let Some(default) = recorded_default(repo, remote) else {
             bail!(
                 "this clone does not record {remote}'s default branch (refs/remotes/{remote}/HEAD), so {wip} cannot be checked as the merge stand signed-serve requires, and no line is printed for Bobby to sign. Record it (git remote set-head {remote} --auto) and run this again; nothing was sent"
             );
         };
-        crate::stood::check_merge_stand(repo, remote, &default, wip, &old, &new)?;
+        crate::stood::check_merge_stand(repo, &refs, &default, wip, &old, &new)?;
         // the repository named only when --github-repo itself is the one whose rule the line is for
         Ok(Some(match cake_sign::repo_name(o.github_repo) {
             Ok(gr) if policy.required_for(&gr).is_some() => {
@@ -533,7 +523,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
             "{remote}'s {wip} was {l} when this run read it and is {lease} now: {remote} moved, so the stand is not over what {remote} holds; nothing was sent"
         );
     }
-    let now = on_remote(repo, remote, wip)?;
+    let now = refs.branch(wip)?;
     if now.as_deref() != Some(lease.as_str()) {
         bail!(
             "{remote} moved: it holds {} for {wip}, and this clone last saw {lease}. Fetch, run cake stand again, then push; nothing was sent",
@@ -600,7 +590,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     if !is_wip {
         // a branch that is not a wip is pushed only as the merge stand cake made of it on the
         // trunk, the same check signed-serve makes of a stand order
-        crate::stood::check_merge_stand(repo, remote, &default, wip, &lease, &local)?;
+        crate::stood::check_merge_stand(repo, &refs, &default, wip, &lease, &local)?;
     }
     let push = cake_core::trunk::Push {
         remote,
@@ -662,7 +652,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     if let Err(e) = git(repo, &a) {
         // An error from git is not proof that nothing was sent: the connection can drop after the
         // remote took the push and before git heard so. The remote itself says which it was.
-        match on_remote(repo, remote, wip) {
+        match refs.branch(wip) {
             Ok(Some(c)) if c == local => made_despite = Some(format!("{e}")),
             // the commit it had, another one, or no branch: it does not hold what was sent, so
             // the push was refused (a lease that no longer held is another pusher's commit there)
@@ -703,7 +693,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         ));
         return Ok(out);
     }
-    match on_remote(repo, remote, wip) {
+    match refs.branch(wip) {
         Ok(after) if after.as_deref() == Some(local.as_str()) => {}
         Ok(after) => {
             out.readback_warning = Some(format!(
@@ -754,6 +744,34 @@ mod tests {
         ] {
             assert!(!is_github_repo(url, "empathic/r"), "{url}");
         }
+    }
+
+    #[test]
+    fn wip_lease_uses_rest() {
+        use crate::remote_refs::tests::{Fixture, REPO};
+
+        let test = Fixture::new(|fake, sha| {
+            fake.set_ref(REPO, "refs/heads/wip/topic", sha);
+        });
+        test.git(&["branch", "wip/topic"]);
+        test.git(&["update-ref", "refs/remotes/origin/wip/topic", &test.sha]);
+        let out = run(&Opts {
+            repo: test.path(),
+            remote: "origin",
+            wip: "wip/topic",
+            github_repo: REPO,
+            github: &test.github,
+            plan_trunk: None,
+            apply: false,
+            unattended_wip_push: None,
+            push_policy: None,
+            expect_source: None,
+            expect_lease: None,
+            audit: None,
+        })
+        .unwrap();
+        assert_eq!(out.origin, test.sha);
+        assert_eq!(out.state, "nothing to push");
     }
 
     fn g(d: &Path, a: &[&str]) -> String {

@@ -1547,7 +1547,8 @@ fn carry_out_stand(t: &Target, repo: &str, branch: &str, old: &str, new: &str) -
         bail!("{old} is not an ancestor of {new}: the push would not be a fast-forward; nothing was sent");
     }
     // 4. and 5. new is the merge stand of old on the trunk, and nothing else
-    crate::stood::check_merge_stand(clone, "origin", &default, branch, old, new)?;
+    let refs = crate::remote_refs::RemoteRefs::new("origin", "gh", |args| run(clone, "git", args));
+    crate::stood::check_merge_stand(clone, &refs, &default, branch, old, new)?;
     let push = cake_core::trunk::stood_push_args(
         "signed-serve stand",
         &cake_core::trunk::Push {
