@@ -1,6 +1,7 @@
 # Named semantic selectors: a slice is what its records say, found in the code
 
-Status: design, not built. Source: Bobby, 2026-12-03. This builds on two earlier
+Status: the tree-sitter engine is built; selectors that carry no path are designed in
+[selector-layers.md](selector-layers.md). Source: Bobby, 2026-12-03. This builds on two earlier
 pieces of prior art in `~/.lobby/ops/decisions/`:
 - `BRIEF-2026-11-12-cake-named-selectors.md`: the changed line as the atom, and
   witnesses;
