@@ -90,7 +90,7 @@ fn str_of(v: &Value, k: &str) -> String {
     v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Entry {
     name: String,
     #[serde(default)]
@@ -491,15 +491,18 @@ impl<'a> SourceTree<'a> {
 
     fn rust_modules<'p>(path: &'p str, package: Option<(&str, &str)>) -> Vec<&'p str> {
         let file = Path::new(path);
-        let under_src = match package {
-            Some((dir, _)) => file.strip_prefix(Path::new(dir).join("src")).ok(),
+        let under_root = match package {
+            Some((dir, _)) => file
+                .strip_prefix(Path::new(dir).join("src"))
+                .ok()
+                .or_else(|| file.strip_prefix(Path::new(dir).join("tests")).ok()),
             None => path
                 .strip_prefix("src/")
                 .or_else(|| path.split_once("/src/").map(|(_, tail)| tail))
                 .map(Path::new),
         };
         let mut modules = vec![];
-        if let Some(relative) = under_src.and_then(Path::to_str) {
+        if let Some(relative) = under_root.and_then(Path::to_str) {
             if !matches!(relative, "lib.rs" | "main.rs") {
                 let path = relative
                     .strip_suffix("/mod.rs")
@@ -713,8 +716,32 @@ pub fn resolve(repo: &Path, commit: &str) -> Result<Names> {
 /// Resolve the target's Cake-side registry against the files at `commit`.
 /// An absent target or file uses the legacy registry at that commit.
 pub fn resolve_for(target: Option<&str>, repo: &Path, commit: &str) -> Result<Names> {
+    resolve_at(target_registry(target)?.as_deref(), repo, commit)
+}
+
+/// Resolve both trees against the same registry snapshot for an intent-derived cut.
+/// Only kind matches are used to assign removed lines.
+pub fn resolve_for_cut(
+    target: Option<&str>,
+    repo: &Path,
+    base: &str,
+    wip: &str,
+) -> Result<(Names, Names)> {
+    let mut entries = entries_at(target_registry(target)?.as_deref(), repo, wip)?;
+    let at_wip = resolve_at_commit(entries.clone(), repo, wip)?;
+    for entry in &mut entries {
+        if let Some(selectors) = &mut entry.value {
+            selectors.retain(|s| s.get("kind").is_some());
+        }
+    }
+    entries.retain(|entry| entry.value.as_ref().is_some_and(|value| !value.is_empty()));
+    let at_base = resolve_at_commit(entries, repo, base)?;
+    Ok((at_base, at_wip))
+}
+
+fn target_registry(target: Option<&str>) -> Result<Option<PathBuf>> {
     let Some(target) = target else {
-        return resolve(repo, commit);
+        return Ok(None);
     };
     let slug = |s: &str| {
         !matches!(s, "" | "." | "..")
@@ -732,11 +759,14 @@ pub fn resolve_for(target: Option<&str>, repo: &Path, commit: &str) -> Result<Na
     let root = std::env::var_os("CAKE_NAMES_DIR")
         .map(PathBuf::from)
         .or_else(|| gix::path::env::home_dir().map(|home| home.join(".local/state/cake/names")));
-    let path = root.map(|dir| dir.join(owner).join(format!("{name}.jsonl")));
-    resolve_at(path.as_deref(), repo, commit)
+    Ok(root.map(|dir| dir.join(owner).join(format!("{name}.jsonl"))))
 }
 
 fn resolve_at(path: Option<&Path>, repo: &Path, commit: &str) -> Result<Names> {
+    resolve_at_commit(entries_at(path, repo, commit)?, repo, commit)
+}
+
+fn entries_at(path: Option<&Path>, repo: &Path, commit: &str) -> Result<Vec<Entry>> {
     let show = |path: &str| git(repo, &["show", &format!("{commit}:{path}")], &[], None).ok();
     let entries = match path.map(std::fs::read_to_string) {
         Some(Ok(text)) => {
@@ -751,10 +781,15 @@ fn resolve_at(path: Option<&Path>, repo: &Path, commit: &str) -> Result<Names> {
             return Err(e).with_context(|| format!("read {}", path.display()));
         }
         _ => match show(FILE) {
-            None => return Ok(Names::new()),
+            None => Vec::new(),
             Some(text) => tokens(&text)?,
         },
     };
+    Ok(entries)
+}
+
+fn resolve_at_commit(entries: Vec<Entry>, repo: &Path, commit: &str) -> Result<Names> {
+    let show = |path: &str| git(repo, &["show", &format!("{commit}:{path}")], &[], None).ok();
     if entries
         .iter()
         .any(|e| e.value.iter().flatten().any(|s| s.get("kind").is_some()))
@@ -766,6 +801,113 @@ fn resolve_at(path: Option<&Path>, repo: &Path, commit: &str) -> Result<Names> {
     } else {
         Ok(resolve_entries(entries, show, None))
     }
+}
+
+/// The inclusive line ranges reached only by one registry, in old/new order.
+pub type CoverageDifference = (Vec<String>, Vec<String>);
+
+/// Compare the changed lines reached by two explicit JSONL registries.
+pub fn compare(
+    repo: &Path,
+    old: &Path,
+    new: &Path,
+    base: &str,
+    wip: &str,
+    prefix: &str,
+) -> Result<BTreeMap<String, CoverageDifference>> {
+    let base = crate::tree::rev(repo, base)?;
+    let wip = crate::tree::rev(repo, wip)?;
+    let units = crate::tree::units(repo, &base, &wip)?;
+    let read = |path: &Path| -> Result<_> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let entries = jsonl_entries(&text).map_err(|e| anyhow!("{}: {e:#}", path.display()))?;
+        let entries: Vec<_> = entries
+            .into_values()
+            .filter(|entry| !entry.retired && entry.name.starts_with(prefix))
+            .collect();
+        let keys = entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect::<BTreeSet<_>>();
+        let before = resolve_at_commit(entries.clone(), repo, &base)?;
+        let after = resolve_at_commit(entries, repo, &wip)?;
+        Ok((keys, before, after))
+    };
+    let (old_keys, old_base, old_wip) = read(old)?;
+    let (new_keys, new_base, new_wip) = read(new)?;
+    let changed: Vec<_> = units
+        .iter()
+        .map(|unit| {
+            (
+                unit.path.as_str(),
+                crate::tree::TextFile::of(unit).old,
+                crate::diff::lines(unit),
+            )
+        })
+        .collect();
+    let mut report = BTreeMap::new();
+    for name in old_keys.union(&new_keys) {
+        let mut old_only = BTreeSet::new();
+        let mut new_only = BTreeSet::new();
+        for (to, from, lines) in &changed {
+            for line in lines {
+                let (file, old_at, new_at) = if line.added {
+                    (*to, &old_wip, &new_wip)
+                } else {
+                    (from.as_str(), &old_base, &new_base)
+                };
+                let reaches = |names: &Names| {
+                    names
+                        .get(name)
+                        .is_some_and(|p| contains_line(p.all_places(), file, line.n))
+                };
+                match (reaches(old_at), reaches(new_at)) {
+                    (true, false) => {
+                        old_only.insert((file.to_owned(), line.added, line.n));
+                    }
+                    (false, true) => {
+                        new_only.insert((file.to_owned(), line.added, line.n));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let ranges = |set: BTreeSet<(String, bool, usize)>| {
+            crate::resolve::runs(
+                set.iter()
+                    .map(|(file, added, n)| (file.as_str(), *added, *n)),
+            )
+        };
+        report.insert(name.clone(), (ranges(old_only), ranges(new_only)));
+    }
+    Ok(report)
+}
+
+impl Places {
+    pub(crate) fn match_places(&self) -> impl Iterator<Item = (&str, usize, usize)> {
+        self.selectors
+            .iter()
+            .flat_map(|s| &s.matches)
+            .map(|m| (m.file.as_str(), m.start_line, m.end_line))
+    }
+
+    pub(crate) fn all_places(&self) -> impl Iterator<Item = (&str, usize, usize)> {
+        self.places
+            .iter()
+            .map(|(file, first, last)| (file.as_str(), *first, *last))
+            .chain(self.match_places())
+    }
+}
+
+pub(crate) fn contains_line<'a>(
+    places: impl IntoIterator<Item = (&'a str, usize, usize)>,
+    file: &str,
+    line: usize,
+) -> bool {
+    places
+        .into_iter()
+        .any(|(path, first, last)| path == file && (first..=last).contains(&line))
 }
 
 #[cfg(test)]
@@ -1002,6 +1144,142 @@ mod freeze_tests {
             .collect();
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn clax_pay_fixture_has_only_kind_selectors_and_keeps_the_pay_names() {
+        let fixture = include_str!("../tests/fixtures/clax-pay-pathless.jsonl");
+        let entries = jsonl_entries(fixture).unwrap();
+        let old = tokens(include_str!("../tests/fixtures/clax-qualifier-names.json")).unwrap();
+        let mut expected: BTreeSet<_> = old
+            .into_iter()
+            .map(|e| e.name)
+            .filter(|n| n == "pay" || n.starts_with("pay."))
+            .collect();
+        // The current registry adds a pack-catalog token after the older snapshot.
+        expected.insert("pay.pack-catalog".into());
+        assert_eq!(entries.keys().cloned().collect::<BTreeSet<_>>(), expected);
+        for entry in entries.values() {
+            for selector in entry.value.iter().flatten() {
+                assert!(selector.get("kind").is_some(), "{}: {selector}", entry.name);
+                for key in [
+                    "path", "line", "span", "sha", "quote", "exact", "prefix", "query",
+                ] {
+                    assert!(selector.get(key).is_none(), "{}: {selector}", entry.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn module_matches_its_whole_file_or_inline_body() {
+        let d = repo(&[
+            ("store/Cargo.toml", "[package]\nname = 'store'\n"),
+            (
+                "store/src/lib.rs",
+                "mod orders;\nmod inline {\n    fn item() {}\n}\n",
+            ),
+            ("store/src/orders.rs", "\n//! Orders\nfn item() {}\n\n"),
+            ("other/src/orders.rs", "fn other() {}\n"),
+        ]);
+        let p = d.path();
+        let file = registry(
+            p,
+            &[
+                (
+                    "orders",
+                    json!({"kind":"module","name":"orders","in":[{"crate":"store"}]}),
+                ),
+                (
+                    "inline",
+                    json!({"kind":"module","name":"inline","in":[{"crate":"store"}]}),
+                ),
+            ],
+        );
+        let names = resolve_at(Some(&file), p, "HEAD").unwrap();
+        check(&names, &["orders", "inline"]).unwrap();
+        assert_eq!(
+            names["orders"].match_places().collect::<Vec<_>>(),
+            [("store/src/orders.rs", 1, 4)]
+        );
+        assert_eq!(
+            names["inline"].match_places().collect::<Vec<_>>(),
+            [("store/src/lib.rs", 2, 4)]
+        );
+    }
+
+    #[test]
+    fn a_kind_cuts_only_its_match_spans_at_base_and_wip() {
+        let d = repo(&[
+            ("a.rs", "fn picked() { old(); }\nfn other() { old(); }\n"),
+            (FILE, r#"{"pay":{"pick":{"$value":[{"kind":"fn","name":"picked"}]}}}"#),
+        ]);
+        let p = d.path();
+        let old = registry(p, &[("pay.pick", json!({"type":"file","path":"a.rs"}))]);
+        let new = p.join("pathless.jsonl");
+        std::fs::write(
+            &new,
+            r#"{"name":"pay.pick","value":[{"kind":"fn","name":"picked"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("a.rs"),
+            "fn picked() { new(); }\nfn other() { new(); }\n",
+        )
+        .unwrap();
+        git(
+            p,
+            &[
+                "-c",
+                "user.name=Names test",
+                "-c",
+                "user.email=names@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qam",
+                "edit both functions",
+            ],
+            &[],
+            None,
+        )
+        .unwrap();
+
+        let diff = compare(p, &old, &new, "HEAD^", "HEAD", "pay.").unwrap();
+        assert_eq!(
+            diff["pay.pick"],
+            (vec!["a.rs:-2".into(), "a.rs:+2".into()], vec![])
+        );
+        let same = compare(p, &new, &new, "HEAD^", "HEAD", "pay.").unwrap();
+        assert_eq!(same["pay.pick"], (vec![], vec![]));
+        assert!(
+            compare(p, &old, &new, "HEAD^", "HEAD", "other.")
+                .unwrap()
+                .is_empty()
+        );
+
+        let units = crate::tree::units(p, "HEAD^", "HEAD").unwrap();
+        let (base, wip) = resolve_for_cut(None, p, "HEAD^", "HEAD").unwrap();
+        let records = crate::qual::parse(
+            r#"{"metabox":"1","type":"annotation","subject":"pay.pick","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"intent","body":{"kind":"intent","summary":"A symbol","tags":["quality:pick"]}}"#,
+        );
+        let (plan, report) = crate::plan::from_intents_with_base(
+            &units,
+            &records,
+            "HEAD^",
+            None,
+            &[],
+            &wip,
+            &base,
+            "HEAD",
+        )
+        .unwrap();
+        let cut = crate::cut::Cut::parse(&plan).unwrap();
+        assert_eq!(report.matches.len(), 1);
+        assert_eq!(cut.slices[0].take, ["a.rs:-1", "a.rs:+1"]);
+        assert_eq!(cut.fridge.take, ["a.rs:-2", "a.rs:+2"]);
+        let owned = crate::resolve::resolve(&units, &cut).unwrap();
+        assert_eq!(owned.split(0).unwrap(), ["pick", "fridge", "pick", "fridge"]);
     }
 
     #[test]

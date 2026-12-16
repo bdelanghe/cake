@@ -45,7 +45,7 @@ belongs to the name.
 
 | Field | Meaning |
 |---|---|
-| `kind` | the node kind: `fn`, `struct`, `enum`, `trait`, `impl`, `const`, `table`, `migration`, `route`, `test`, `component`, `workflow` |
+| `kind` | the node kind: `fn`, `struct`, `enum`, `trait`, `impl`, `const`, `module`, `table`, `migration`, `route`, `test`, `component`, `workflow` |
 | `name` | the exact symbol name |
 | `pattern` | a regex over the symbol name, used instead of `name` |
 | `of` / `for` | for `impl` only: the type it implements, and optionally the trait (`impl Store for OrderStore` is `{"of":"OrderStore","for":"Store"}`) |
@@ -70,6 +70,7 @@ from each `Cargo.toml`'s `[package] name`. They are never stored in the selector
 | `fn` | `function_item`, including methods in an `impl_item` | `function_declaration`, `method_definition`, and `variable_declarator` holding an arrow or function expression | | |
 | `struct` `enum` `trait` `const` | the matching `*_item` | | | |
 | `impl` | `impl_item`, filtered by `type` and by `trait` | | | |
+| `module` | the whole module source file or an inline `mod` body and its declaration | | | |
 | `test` | a `function_item` with `#[test]` or `#[tokio::test]`, or a `mod` with `#[cfg(test)]` | a `test(…)`, `it(…)` or `describe(…)` call whose first argument is the name | | |
 | `component` | | a function returning JSX | the whole component, named by its file stem | |
 | `route` | an axum `.route("<url>", <method>(handler))` call, plus its handler `fn` | | | |
@@ -156,11 +157,28 @@ through matches.
 
 ## Acceptance: clax `pay.*`
 
-The `pay.*` entries of the clax registry are rewritten in this form as the test
-fixture. The test runs the freeze at clax commit 38c5090b. For every pay name, it
-checks that the matches reach the same base..38c5090b hunks as the entry's current
-path selectors do. Any hunk only one side reaches is a failure, listed by
-`file:line`.
+The [fixture](../crates/cake-core/tests/fixtures/clax-pay-pathless.jsonl)
+keeps the registry's pay names, including its groups, and uses kind selectors
+for every token. On the cake-box, compare the registries in the Clax checkout
+from base `b652fbbd` to wip `5de71a49`. The comparison prints changed lines
+that only one registry reaches. See [`cake names compare`](reference.md#names-registry).
+
+### Not yet pathless
+
+The fixture uses the closest available kind when it can identify the operation,
+test, or component. These legacy spans have remaining gaps.
+
+| Name | Files and spans with gaps |
+|---|---|
+| `pay.bought-credits` | `docs/contract.md`, `crates/clax-core/tests/toolpath/history.json` and the JSON/JSONL snapshots in `crates/clax-core/tests/toolpath/expected/`. Audit macro entries in `crates/clax-core/src/audit/mod.rs`, the standalone SQL text in `crates/clax-store/src/credits.rs`, and the module declaration in `crates/clax-server/tests/integration.rs`. |
+| `pay.purchase-routes` | `docs/contract.md`, `docs/usage.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, `web/playwright.demo.config.ts` and `web/shell/src/purchase-states-cases.json`. Imports and declarations in `crates/clax-server/src/router.rs`, `crates/clax-server/src/routes/mod.rs` and `crates/clax-server/tests/integration.rs`, guard entries in `crates/clax-server/src/routes/guards.rs`, and isolated comments or assertions in the route and feedback files. |
+| `pay.stripe-staging` | Imports, top-level statements and code outside the selected functions and tests in `crates/clax-worker/deploy-lib.mjs`, `crates/clax-worker/deploy.mjs` and `crates/clax-worker/deploy-lib.test.mjs`. |
+| `pay.stripe-webhook` | `docs/contract.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, the module declaration in `crates/clax-http/src/lib.rs`, the router comment in `crates/clax-server/src/router.rs`, and guard entries in `crates/clax-server/src/routes/guards.rs`. |
+| `pay.usage-banner` | `web/shell/index.html`, isolated import, type and constant spans in `web/shell/src/api.ts`, `web/shell/src/bot/meter.ts`, `web/shell/src/bot/send.svelte.ts`, `web/shell/src/settings/screens.ts` and `web/shell/src/view/send-menu.ts`, and the screen registration in `web/shell/src/settings/Settings.svelte`. |
+| `pay.admin-payments`, `pay.pack-catalog` | `docs/contract.md`, documentation lines in `crates/clax-server/src/routes/admin.rs`, guard entries in `crates/clax-server/src/routes/guards.rs` and module declarations in `crates/clax-server/tests/integration.rs` and `crates/clax-store/src/lib.rs`. The Admin Usage section, constant and client type spans in `web/shell/src/bot/AdminUsage.svelte`, `web/shell/src/bot/admin.test.ts` and `web/shell/src/bot/api-payments.ts`. |
+| `pay.migrations` | Standalone numbering comments and the migration-mark iteration in `crates/clax-store/src/migrations.rs`. |
+| `pay.usage-page` | `web/shell/src/usage-seed-cases.json`, type, constant and import spans in `web/shell/src/bot/{api,model,model.test,pages.test}.ts`, and target or module declarations in `bazel/workspace.bzl` and `crates/clax-testkit/src/lib.rs`. |
+| `pay.stripe-checkout` | `docs/contract.md`, `docs/usage.md`, `crates/clax-http/{BUILD.bazel,src/payments/checkout.session.json}`, `crates/clax-worker/{BUILD.bazel,README.md,package.json,stripe-checkout-sessions.json,wrangler.jsonc}` and `scripts/worker-checks.sh`. Module declarations, guard entries, the Rust payment-provider type alias and validation excerpts, and top-level or fixture code outside the selected Worker functions and tests. |
 
 ## Build order
 
@@ -172,7 +190,7 @@ Each step is its own small ready PR:
 3. **Built.** SQL: `table` and `migration` through `sqlparser`, in `.sql` files and Rust
    strings.
 4. **Built.** TS and JS `fn` and `test`, TSX and Svelte `component`, Rust Axum `route`, and GitHub `workflow`.
-5. The clax `pay.*` fixture at 38c5090b, and cutting from matches.
+5. **Built.** The clax `pay.*` fixture and cutting from matches. Acceptance runs on the cake-box.
 6. Drift report at freeze.
 7. Remove `file`, `quote` and path-bearing `tree-sitter` selectors from the
    registry.

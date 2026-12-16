@@ -36,7 +36,7 @@ mod wip_push;
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use cake_core::{
     cut::Cut,
     lock,
@@ -119,6 +119,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   crumbs  explain why a cake is not iced: the hunks no slice claims
   crumbs --propose   the draft slices those hunks would be, one per intent record (its slice:<id> tag), as text to add to the plan's end; writes and sends nothing
   names jsonl <file>   convert a legacy qualifier names registry to JSONL on stdout
+  names compare --old <jsonl> --new <jsonl> --base <rev> --wip <rev> [--prefix pay.]
+                       compare the changed lines reached by each name
   select <name>   read-only: what the named selector cake/selectors/<name>.toml selects over base..wip: its spans, then each changed line inside them (path:+N on the wip, path:-N on the base) with its text; empty is red (shown, exit 0); reuses cake.lock's resolution when nothing it came from changed
   red <kind> <loc> <msg> [--selector <name>]   record what must become true before the code exists: `qualifier record <kind> <loc> <msg>` in a temporary worktree of the base branch (--base, else the plan's [meta] base, else main; a local branch no checkout has), then ONE local commit onto it holding the .qual alone; --selector also writes cake/selectors/<name>.toml into that commit, finding the item at <loc> (path:N or path:N:M; the innermost definition of the grammar's tags query), so its selection is empty at the base (red); refused, nothing recorded, when it cannot name that item; never pushes
   fridge  list the hunks held back in the fridge with the plan's reason
@@ -409,8 +411,10 @@ fn derived_plan_only(
     gh_repo: Option<&str>,
     only: Option<&str>,
 ) -> Result<(String, cake_core::plan::IntentReport, Vec<(String, String)>)> {
-    let us = tree::units(repo, base, wip)?;
-    let mut records = cake_core::qual::read(repo, wip)?;
+    let sha = tree::rev(repo, wip)?;
+    let base_sha = tree::rev(repo, base)?;
+    let us = tree::units(repo, &base_sha, &sha)?;
+    let mut records = cake_core::qual::read(repo, &sha)?;
     if let Some(q) = only {
         let tag = format!("quality:{q}");
         records.retain(|r| r.kind != "intent" || r.tags.iter().any(|t| *t == tag));
@@ -422,7 +426,7 @@ fn derived_plan_only(
         .arg("-C")
         .arg(repo)
         .args(["ls-tree", "--name-only"])
-        .arg(format!("{wip}:{}", cake_core::selector::DIR))
+        .arg(format!("{sha}:{}", cake_core::selector::DIR))
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
@@ -432,8 +436,7 @@ fn derived_plan_only(
         .map(str::to_string)
         .collect();
     // resolve the target registry's selectors at the commit the plan names
-    let sha = tree::rev(repo, wip)?;
-    let mut names = cake_core::names::resolve_for(gh_repo, repo, &sha)?;
+    let (base_names, mut names) = cake_core::names::resolve_for_cut(gh_repo, repo, &base_sha, &sha)?;
     if only.is_some() {
         let cited: Vec<&str> = records
             .iter()
@@ -446,8 +449,16 @@ fn derived_plan_only(
                 .any(|c| n == c || n.starts_with(&format!("{c}.")))
         });
     }
-    let (t, rep) =
-        cake_core::plan::from_intents(&us, &records, base, gh_repo, &selectors, &names, &sha)?;
+    let (t, rep) = cake_core::plan::from_intents_with_base(
+        &us,
+        &records,
+        base,
+        gh_repo,
+        &selectors,
+        &names,
+        &base_names,
+        &sha,
+    )?;
     let trunk = if base == "main" {
         None
     } else {
@@ -1252,18 +1263,64 @@ fn main() -> Result<()> {
                 println!("no crumbs");
             }
         }
-        Some("names") => {
-            use anyhow::Context;
-
-            let [_, verb, file] = args.as_slice() else {
-                bail!("usage: cake names jsonl <file>");
-            };
-            if verb != "jsonl" {
-                bail!("usage: cake names jsonl <file>");
+        Some("names") => match args.as_slice() {
+            [_, verb, file] if verb == "jsonl" => {
+                let source =
+                    std::fs::read_to_string(file).with_context(|| format!("read {file}"))?;
+                print!("{}", cake_core::names::to_jsonl(&source)?);
             }
-            let source = std::fs::read_to_string(file).with_context(|| format!("read {file}"))?;
-            print!("{}", cake_core::names::to_jsonl(&source)?);
-        }
+            [_, verb, flags @ ..] if verb == "compare" => {
+                let mut values = std::collections::BTreeMap::new();
+                for pair in flags.chunks(2) {
+                    let [flag, value] = pair else {
+                        bail!("{} needs a value", pair[0]);
+                    };
+                    anyhow::ensure!(
+                        matches!(
+                            flag.as_str(),
+                            "--old" | "--new" | "--base" | "--wip" | "--prefix" | "--repo"
+                        ) && !value.starts_with("--")
+                            && values.insert(flag.as_str(), value.as_str()).is_none(),
+                        "invalid or repeated names compare option {flag}"
+                    );
+                }
+                let required = |flag| {
+                    values
+                        .get(flag)
+                        .copied()
+                        .with_context(|| format!("names compare requires {flag}"))
+                };
+                let results = cake_core::names::compare(
+                    &repo,
+                    std::path::Path::new(required("--old")?),
+                    std::path::Path::new(required("--new")?),
+                    required("--base")?,
+                    required("--wip")?,
+                    values.get("--prefix").copied().unwrap_or(""),
+                )?;
+                let mut differs = false;
+                for (name, (old_only, new_only)) in results {
+                    if old_only.is_empty() && new_only.is_empty() {
+                        println!("{name}: same");
+                    } else {
+                        differs = true;
+                        println!("{name}:");
+                        for range in old_only {
+                            println!("  old only {range}");
+                        }
+                        for range in new_only {
+                            println!("  new only {range}");
+                        }
+                    }
+                }
+                if differs {
+                    std::process::exit(1);
+                }
+            }
+            _ => bail!(
+                "usage: cake names jsonl <file> | cake names compare --old <jsonl> --new <jsonl> --base <rev> --wip <rev> [--prefix pay.]"
+            ),
+        },
         Some("select") => {
             // read-only: what one named selector selects over base..wip; empty is red, not an error
             let name = match args.get(1) {

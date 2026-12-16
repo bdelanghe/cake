@@ -18,12 +18,14 @@ impl KindSelector {
             "trait_item" => Kind::Trait,
             "const_item" => Kind::Const,
             "impl_item" => Kind::Impl,
-            "mod_item" => Kind::Test,
+            "mod_item" if self.kind == Kind::Test || node.child_by_field_name("body").is_some() => {
+                Kind::Module
+            }
             _ => return false,
         };
         if self.kind == Kind::Test {
             let attribute = match kind {
-                Kind::Test => test_module,
+                Kind::Module => test_module,
                 Kind::Fn => test_function,
                 _ => return false,
             };
@@ -168,6 +170,19 @@ impl RustSource {
             return self.find_sql(selector, package, modules);
         }
         let mut out = vec![];
+        if selector.kind == Kind::Module
+            && let Some((name, parents)) = modules.split_last()
+            && selector.matches_name(Some(name))
+            && selector.inside(
+                parents
+                    .iter()
+                    .rev()
+                    .map(|name| Scope::Module((*name).into()))
+                    .chain(package.map(|name| Scope::Crate(name.into()))),
+            )
+        {
+            out.push((1, src.lines().count().max(1), src));
+        }
         for node in nodes(self.doc.tree.root_node()) {
             if selector.matches(node, src) && selector.inside_rust(node, src, package, modules) {
                 let (first, last) = place(node);

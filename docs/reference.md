@@ -562,3 +562,15 @@ See naming.md: `cake plate <slice>` / `unplate` (or `pin` / `unpin`; planning â†
 
 `design/` hosts cake's tokens and components outside the plan pipeline, for screen-reader users to read with a keyboard, not just look at. `design/tokens.json` (W3C Design Tokens Community Group format) is the one source of truth for colour, radius, border, shadow and font-family tokens; `bun design/gen-tokens.ts` renders it to `design/tokens.css`, which `crates/cake/src/ui.rs` `include_str!`s â€” the UI and the design system read the same tokens and cannot drift. `cake ui parts --out DIR` writes one HTML fragment per UI component and state that `crates/cake/src/parts.rs` names, rendered by the exact functions `cake serve ui`'s pages call, plus `ui.css` and a `parts.json` index; it is dev-only tooling (left out of the printed `cake` usage on purpose) that `design/storybook/`'s story generator reads to build one Storybook story per part. `just design` runs the whole chain into `design/storybook-static/`, a static build to mount at `/cake/` (see `design/README.md`).
 
+
+## Names registry
+
+Run `cake names compare --old <jsonl> --new <jsonl> --base <rev> --wip <rev> [--prefix pay.]`
+from the repository checkout. Cake resolves each registry at both revisions and
+reports whether each name reaches the same changed lines. The optional prefix
+filters names in both registries. By default Cake compares all names.
+
+The command prints `same` for equal coverage. For different coverage it lists
+`old only` and `new only` ranges. A range such as `src/orders.rs:-4-6` uses
+line numbers in the base, and `src/orders.rs:+12-14` uses line numbers in the
+wip. The command is read-only and exits 1 if coverage differs for any name.
