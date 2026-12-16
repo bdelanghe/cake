@@ -3,6 +3,7 @@
 cake derives every pull request it serves. The plan says which hunks go together. The records say what the change is for.
 
 - **The title** is the first intent's summary. **The body** gives its quality and short pin, the changed paths, any intent checks, and the stack position. **Labels** still come from the slice's open claims (`cake_core::qual::render`).
+- **Stack position** links neighboring open pull requests by number after a full `cake serve pr` and shows branch names where no PR number is known. Signed orders preserve the links they read when approving each slice.
 - **The baked commit's message** is the first intent record's summary and detail (`cake_core::bake`).
 - **A slice with no intent record** on its files is held and named. `serve pr` never sends it, and no commit message or plan text stands in for the record.
 

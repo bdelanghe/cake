@@ -115,7 +115,9 @@ impl Target {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        a.extend(["--github".into(), "gh".into()]);
+        // Signed serving approves and sends each slice by its exact request hash, then sends
+        // the native stack requests. Keep link resolution out of those per-slice orders.
+        a.extend(["--github".into(), "gh".into(), "--keep-stack-lines".into()]);
         a.extend(["--plan".into(), self.plan.to_string_lossy().to_string()]);
         a.extend(["--wip".into(), self.wip.clone()]);
         if !self.pins.as_os_str().is_empty() {

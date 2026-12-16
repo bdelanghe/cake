@@ -1142,6 +1142,7 @@ fn main() -> Result<()> {
                 {
                     let (mut ws, _) =
                         derived_wants(&repo, &base, &wip, &cut, &now, &args)?;
+                    cake_gh::render_stack_lines(&mut ws, &open, false);
                     clear_defer_where_green(&mut ws, &open, client.as_ref(), &gh_repo, cut.trunk())?;
                     let drift =
                         cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?.differences;
@@ -3885,6 +3886,8 @@ fn main() -> Result<()> {
             let update = args.iter().any(|a| a == "--update");
             // the slices whose pull request is open and ready for review now, for the dry run's reader
             let mut ready: Vec<serde_json::Value> = vec![];
+            let keep_stack_lines = args.iter().any(|a| a == "--keep-stack-lines");
+            let mut open_prs = vec![];
             let (requests, differences, stacks_apart) = if update {
                 let Some((open, stacks)) =
                     github_state(&args, client.as_ref(), &gh_repo, &heads_of(&cut))?
@@ -3897,8 +3900,10 @@ fn main() -> Result<()> {
                     let mine = |p: &&cake_gh::Pr| p.head == w.head && p.state == "open" && !p.draft;
                     ready.extend(open.iter().find(mine).map(|p| json!({"slice": w.slice, "pr": p.number})));
                 }
+                cake_gh::render_stack_lines(&mut ws, &open, keep_stack_lines);
                 clear_defer_where_green(&mut ws, &open, client.as_ref(), &gh_repo, cut.trunk())?;
                 let u = cake_gh::plan_update_with(&ws, &gh_repo, &open, &stacks)?;
+                open_prs = open;
                 (u.requests, u.differences, u.unstacked)
             } else {
                 (cake_gh::plan_pr_with(&ws, &gh_repo)?, vec![], vec![])
@@ -3950,7 +3955,7 @@ fn main() -> Result<()> {
                     bail!("{why}; nothing was sent");
                 }
             }
-            let (requests, differences) = if only.is_empty() {
+            let (mut requests, differences) = if only.is_empty() {
                 (requests, differences)
             } else {
                 let mine = |s: &Option<String>| s.as_ref().is_some_and(|s| only.contains(s));
@@ -3959,6 +3964,10 @@ fn main() -> Result<()> {
                     differences.into_iter().filter(|d| mine(&d.slice)).collect(),
                 )
             };
+            if only.is_empty() && !keep_stack_lines {
+                let edits = cake_gh::stack_line_updates(&ws, &gh_repo, &open_prs, &requests);
+                requests.extend(edits);
+            }
             // the plan's identity: sha256 of the exact requests (as the dry run prints them in
             // --json). --expect-plan <sha> refuses, before anything is read or sent, unless the
             // requests about to be served are byte-for-byte the ones that were approved.
