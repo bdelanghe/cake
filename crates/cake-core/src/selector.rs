@@ -534,8 +534,10 @@ pub fn find_captured(lang: Lang, query: &str, capture: &str, src: &str) -> Resul
 /// and TypeScript decorators.
 const LEADING: [&str; 6] = ["line_comment", "block_comment", "attribute_item", "comment", "decorator", "inner_attribute_item"];
 
+mod kind;
 mod rust;
-pub(crate) use rust::{RustSelector, RustSource};
+mod sql;
+pub(crate) use {kind::KindSelector, rust::RustSource, sql::SqlFile};
 
 fn parse_clean(lang: Lang, src: &str) -> Result<StrDoc<Lang>> {
     let doc = parse(lang, src)?;
