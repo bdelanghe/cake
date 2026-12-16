@@ -1,4 +1,5 @@
-//! A blocking client for `cake serve pr --github <where>`. Two transports:
+//! A blocking client for `cake serve pr --github <where>`. Transports include:
+//! - `unix:/path/to/github.sock`: HTTP directly to the cake hub over its Unix socket.
 //! - `--github gh`: real GitHub through the GitHub CLI (`gh api`). gh reads its own token from its
 //!   keyring at run time (or the caller's `GH_TOKEN`), unless the [`Client`] was given one.
 //! - `--github http://127.0.0.1:PORT`: plain HTTP/1.1 to a LOOPBACK fakehub; any other URL is
@@ -153,6 +154,15 @@ impl Client {
         if self.token.is_some() {
             bail!("{}: a token is sent to {TOKEN_HOST} only", self.base);
         }
+        #[cfg(unix)]
+        if let Some(socket) = self.base.strip_prefix("unix:") {
+            let stream = std::os::unix::net::UnixStream::connect(socket)
+                .map_err(|e| anyhow::anyhow!("connecting to cake hub {socket}: {e}"))?;
+            let timeout = Some(std::time::Duration::from_secs(30));
+            stream.set_read_timeout(timeout)?;
+            stream.set_write_timeout(timeout)?;
+            return send_http_on(stream, "api.github.com", req, None, self.require_fresh);
+        }
         send_http(&self.base, req, self.require_fresh)
     }
 
@@ -219,8 +229,8 @@ fn hub_key_from(file: Option<&str>, env: Option<&str>) -> Result<Option<String>>
 fn http_head(addr: &str, req: &Request, len: usize, key: Option<&str>) -> String {
     let key = key.map(|k| format!("X-Cake-Hub-Key: {k}\r\n")).unwrap_or_default();
     format!(
-        "{} {} HTTP/1.1\r\nHost: {addr}\r\n{key}Connection: close\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n",
-        req.method, req.path
+        "{} {} HTTP/1.1\r\nHost: {addr}\r\n{key}Connection: close\r\nUser-Agent: cake-gh/{}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n",
+        req.method, req.path, env!("CARGO_PKG_VERSION")
     )
 }
 
@@ -233,17 +243,40 @@ fn send_http(base: &str, req: &Request, require_fresh: bool) -> Result<(u16, Val
         std::env::var(HUB_KEY_FILE_ENV).ok().as_deref(),
         std::env::var(HUB_KEY_ENV).ok().as_deref(),
     )?;
+    send_http_on(
+        TcpStream::connect(&addr)?,
+        &addr,
+        req,
+        key.as_deref(),
+        require_fresh,
+    )
+}
+
+fn send_http_on(
+    mut stream: impl Read + Write,
+    host: &str,
+    req: &Request,
+    key: Option<&str>,
+    require_fresh: bool,
+) -> Result<(u16, Value)> {
+    if !req.path.starts_with('/')
+        || req
+            .path
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        bail!("HTTP client needs a request path without whitespace or control characters");
+    }
     let payload = if req.body.is_null() {
         String::new()
     } else {
         req.body.to_string()
     };
-    let head = http_head(&addr, req, payload.len(), key.as_deref());
-    let mut s = TcpStream::connect(&addr)?;
-    s.write_all(head.as_bytes())?;
-    s.write_all(payload.as_bytes())?;
+    let head = http_head(host, req, payload.len(), key);
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(payload.as_bytes())?;
     let mut raw = Vec::new();
-    s.read_to_end(&mut raw)?;
+    stream.read_to_end(&mut raw)?;
     let text = String::from_utf8_lossy(&raw);
     let status: u16 = text
         .split_whitespace()
