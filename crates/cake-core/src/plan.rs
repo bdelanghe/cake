@@ -513,7 +513,7 @@ fn line_owners(u: &Unit, l: &crate::diff::Line, purposes: &[Purpose], names: &cr
                 names[n]
                     .places
                     .iter()
-                    .any(|(f, a, b)| *f == u.path && *a <= l.n && l.n <= *b)
+                    .any(|(file, first, last)| *file == u.path && (*first..=*last).contains(&l.n))
             })
         })
         .collect()
@@ -529,14 +529,19 @@ fn line_owners(u: &Unit, l: &crate::diff::Line, purposes: &[Purpose], names: &cr
 /// - else the hunk is split at place boundaries, the lines no place reaches to the fridge; a
 ///   hunk that removes lines is not split, and refuses the cut;
 /// - a `.qual` hunk's records go each with its quality ([`line_owners`]), the rest to the fridge.
-fn assign(u: &Unit, purposes: &[Purpose], names: &crate::names::Names) -> std::result::Result<HunkOwner, String> {
+fn assign(
+    u: &Unit,
+    purposes: &[Purpose],
+    names: &crate::names::Names,
+    base_names: &crate::names::Names,
+) -> std::result::Result<HunkOwner, String> {
     let ls = crate::diff::lines(u);
     let label = |i: usize| -> String {
         let p = &purposes[i];
         let n = p
             .names
             .iter()
-            .find(|n| names[*n].places.iter().any(|(f, _, _)| *f == u.path))
+            .find(|n| names[*n].all_places().any(|(f, _, _)| f == u.path))
             .or(p.names.first())
             .cloned()
             .unwrap_or_default();
@@ -565,8 +570,29 @@ fn assign(u: &Unit, purposes: &[Purpose], names: &crate::names::Names) -> std::r
         };
     }
     let mut each: Vec<Option<usize>> = Vec::with_capacity(ls.len());
+    let mut matched = false;
+    let base_path = crate::tree::TextFile::of(u).old;
     for l in &ls {
-        match line_owners(u, l, purposes, names).as_slice() {
+        let mut owners = line_owners(u, l, purposes, names);
+        if !is_qual(&u.path) {
+            let (at, file) = if l.added {
+                (names, &u.path)
+            } else {
+                (base_names, &base_path)
+            };
+            for (i, purpose) in purposes.iter().enumerate() {
+                if purpose.names.iter().any(|n| {
+                    at.get(n)
+                        .is_some_and(|p| crate::names::contains_line(p.match_places(), file, l.n))
+                }) {
+                    matched = true;
+                    if !owners.contains(&i) {
+                        owners.push(i);
+                    }
+                }
+            }
+        }
+        match owners.as_slice() {
             [] => each.push(None),
             [i] => each.push(Some(*i)),
             [i, j, ..] => {
@@ -583,7 +609,8 @@ fn assign(u: &Unit, purposes: &[Purpose], names: &crate::names::Names) -> std::r
             }
         }
     }
-    if is_qual(&u.path) {
+    // Kind matches give exact coverage on each side of the diff.
+    if matched || is_qual(&u.path) {
         return Ok(match each.first() {
             Some(first) if each.iter().all(|o| o == first) => HunkOwner::Whole(*first),
             _ => HunkOwner::Lines(each),
@@ -665,11 +692,11 @@ fn assign(u: &Unit, purposes: &[Purpose], names: &crate::names::Names) -> std::r
 ///   ([`crate::names::resolve_for`] at `wip`). A file whose every hunk it holds is taken by path. Its
 ///   `selects`: the `selector:<name>` tags that name a `cake/selectors/<name>.toml` of `selectors`.
 /// - The fridge takes every hunk no quality's places meet; the report lists them by file and lines.
-/// - Each hunk goes by its lines ([`assign`]): wholly to one quality, split at place boundaries
-///   when it only adds, its unreached lines to the fridge; a `.qual` hunk by each record's subject.
+/// - Kind selectors cut changed lines at the boundaries of their matches. Legacy selectors use
+///   hunk ownership rules, and a `.qual` hunk goes by each record's subject.
 /// - Refused, naming them: a selector of a cited name that finds nothing at `wip`, two selectors
 ///   whose places overlap ([`crate::names::check`]), a line two qualities reach, and a hunk that
-///   removes lines and would have to be split.
+///   removes lines and would have to split under legacy hunk ownership.
 /// - The report pins every record read as (id, `wip`) and lists each name's places, so the same
 ///   inputs give the same cut; the plan carries them as comments.
 /// - Every slice stands on the base; the caller chains them where `cake deps` finds one needs
@@ -683,6 +710,29 @@ pub fn from_intents(
     repo: Option<&str>,
     selectors: &[String],
     names: &crate::names::Names,
+    wip: &str,
+) -> Result<(String, IntentReport)> {
+    from_intents_with_base(
+        units,
+        records,
+        base,
+        repo,
+        selectors,
+        names,
+        &Default::default(),
+        wip,
+    )
+}
+
+/// Derive a plan with base-side kind matches for removed lines.
+pub fn from_intents_with_base(
+    units: &[Unit],
+    records: &[crate::qual::Record],
+    base: &str,
+    repo: Option<&str>,
+    selectors: &[String],
+    names: &crate::names::Names,
+    base_names: &crate::names::Names,
     wip: &str,
 ) -> Result<(String, IntentReport)> {
     let nix_out = repo.is_some_and(crate::cut::is_empathic);
@@ -797,9 +847,9 @@ pub fn from_intents(
             if let Some(q) = purposes[..i].iter().find(|q| q.names.contains(n)) {
                 refused.push(format!("{n}: cited by {} and {}", q.id, p.id));
             }
-            for (f, a, b) in &names[n].places {
+            for (f, a, b) in names[n].all_places() {
                 rep.regions
-                    .push((p.id.clone(), n.clone(), f.clone(), *a, *b));
+                    .push((p.id.clone(), n.clone(), f.to_owned(), a, b));
             }
             pins.extend(
                 names[n]
@@ -819,7 +869,7 @@ pub fn from_intents(
         if !served(&u.path) {
             continue;
         }
-        match assign(u, &purposes, names) {
+        match assign(u, &purposes, names, base_names) {
             Ok(o) => owner[k] = o,
             Err(e) => refused.push(e),
         }
@@ -900,8 +950,7 @@ pub fn from_intents(
         );
         for n in &p.names {
             let at: Vec<String> = names[n]
-                .places
-                .iter()
+                .all_places()
                 .map(|(f, a, b)| format!("{f}:{a}-{b}"))
                 .collect();
             out += &format!("# {n}: {}\n", at.join(", "));

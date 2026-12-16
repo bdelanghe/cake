@@ -3370,6 +3370,14 @@ fn derived_plan_reports_and_pins_rust_kind_matches() {
         serde_json::to_value(&cut.matches["greet"]).unwrap(),
         expected
     );
-    assert!(cut.fridge.take.iter().any(|take| take == "greet.rs"));
+    // the match spans the whole new file, so the slice takes it (cut from matches) and the fridge does not
+    assert!(
+        cut.slices
+            .iter()
+            .any(|s| s.take.iter().any(|take| take.starts_with("greet.rs"))),
+        "{}",
+        v["plan"]
+    );
+    assert!(!cut.fridge.take.iter().any(|take| take.starts_with("greet.rs")));
     assert_eq!(std::fs::read(&file).unwrap(), contents);
 }

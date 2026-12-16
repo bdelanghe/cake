@@ -12,6 +12,7 @@ pub(super) enum Kind {
     Trait,
     Const,
     Impl,
+    Module,
     Test,
     Table,
     Migration,
