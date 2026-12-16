@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+gix = { workspace = true, features = ["blocking-http-transport-curl-openssl"] }
+thiserror = "2"
 ast-grep-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

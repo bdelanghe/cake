@@ -19,7 +19,7 @@ cake-core = { path = "../cake-core" }
 cake-gh = { path = "../cake-gh", features = ["hub"] }
 cake-sign = { path = "../cake-sign" }
 # a stand-push reads the tip's commit object in-process (signed.rs): no git runs on that path
-gix = { version = "0.88.0", default-features = false, features = ["sha1"] }
+gix.workspace = true
 jj-verbs = { path = "../jj-verbs" }
 # kill, setsid, getpgid, ttyname and the process start time (runs.rs): no ps at run time
 libc = "0.2"
