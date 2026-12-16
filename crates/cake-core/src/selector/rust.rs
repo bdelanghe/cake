@@ -1,93 +1,15 @@
-use anyhow::{Result, ensure};
+use std::cell::OnceCell;
+use std::ops::Range;
+
+use anyhow::Result;
 use ast_grep_core::tree_sitter::StrDoc;
-use regex::Regex;
-use serde::Deserialize;
 use tree_sitter::Node;
 
+use super::kind::{Kind, KindSelector, Scope};
+use super::sql::{self, SqlSource};
 use super::{Lang, parse_clean, place};
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Kind {
-    Fn,
-    Struct,
-    Enum,
-    Trait,
-    Const,
-    Impl,
-    Test,
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Scope {
-    Crate(String),
-    Module(String),
-    Impl(String),
-    Fn(String),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Expect {
-    One,
-    Some,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RustSelector {
-    kind: Kind,
-    name: Option<String>,
-    #[serde(default, deserialize_with = "pattern")]
-    pattern: Option<Regex>,
-    of: Option<String>,
-    #[serde(rename = "for")]
-    trait_name: Option<String>,
-    #[serde(rename = "in", default)]
-    scopes: Vec<Scope>,
-    expect: Option<Expect>,
-}
-
-fn pattern<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Regex>, D::Error> {
-    Option::<String>::deserialize(de)?
-        .map(|s| Regex::new(&s).map_err(serde::de::Error::custom))
-        .transpose()
-}
-
-impl RustSelector {
-    pub(crate) fn read(value: &serde_json::Value) -> Result<Self> {
-        let sel: Self = serde_json::from_value(value.clone())?;
-        ensure!(
-            sel.name.is_none() || sel.pattern.is_none(),
-            "use either name or pattern"
-        );
-        ensure!(
-            sel.kind == Kind::Impl || (sel.of.is_none() && sel.trait_name.is_none()),
-            "of and for apply only to impl"
-        );
-        ensure!(
-            sel.kind == Kind::Impl || sel.name.is_some() || sel.pattern.is_some(),
-            "a selector needs a name or pattern"
-        );
-        Ok(sel)
-    }
-
-    pub(crate) fn expects_one(&self) -> bool {
-        match self.expect {
-            Some(Expect::One) => true,
-            Some(Expect::Some) => false,
-            None => self.pattern.is_none(),
-        }
-    }
-
-    pub(crate) fn crate_name(&self) -> Option<&str> {
-        self.scopes.iter().find_map(|step| match step {
-            Scope::Crate(name) => Some(name.as_str()),
-            _ => None,
-        })
-    }
-
+impl KindSelector {
     fn matches(&self, node: Node<'_>, src: &str) -> bool {
         let kind = match node.kind() {
             "function_item" => Kind::Fn,
@@ -112,20 +34,20 @@ impl RustSelector {
             return false;
         }
         let name = item_name(node, src);
-        self.name
-            .as_deref()
-            .is_none_or(|wanted| name == Some(wanted))
-            && self
-                .pattern
-                .as_ref()
-                .is_none_or(|p| name.is_some_and(|n| p.is_match(n)))
+        self.matches_name(name)
             && self.of.as_deref().is_none_or(|wanted| name == Some(wanted))
             && self.trait_name.as_deref().is_none_or(|wanted| {
                 type_name(node.child_by_field_name("trait"), src) == Some(wanted)
             })
     }
 
-    fn inside(&self, node: Node<'_>, src: &str, package: Option<&str>, modules: &[&str]) -> bool {
+    pub(super) fn inside(
+        &self,
+        node: Option<Node<'_>>,
+        src: &str,
+        package: Option<&str>,
+        modules: &[&str],
+    ) -> bool {
         if self.scopes.is_empty() {
             return true;
         }
@@ -135,7 +57,7 @@ impl RustSelector {
                 steps.next();
             }
         };
-        for parent in std::iter::successors(node.parent(), Node::parent) {
+        for parent in std::iter::successors(node.and_then(|node| node.parent()), Node::parent) {
             let Some(name) = item_name(parent, src) else {
                 continue;
             };
@@ -225,32 +147,141 @@ fn test_module(attr: Node<'_>, src: &str) -> bool {
         .eq(["(", "test", ")"])
 }
 
-pub(crate) struct RustSource(StrDoc<Lang>);
+pub(crate) struct RustSource {
+    doc: StrDoc<Lang>,
+    sql: OnceCell<Vec<EmbeddedSql>>,
+}
+
+struct EmbeddedSql {
+    literal: Range<usize>,
+    migration: bool,
+    source: SqlSource,
+}
 
 impl RustSource {
     pub(crate) fn parse(src: &str) -> Result<Self> {
-        Ok(Self(parse_clean(Lang::Rust, src)?))
+        Ok(Self {
+            doc: parse_clean(Lang::Rust, src)?,
+            sql: OnceCell::new(),
+        })
     }
 
     pub(crate) fn find<'s>(
         &'s self,
-        selector: &RustSelector,
+        selector: &KindSelector,
         package: Option<&str>,
         modules: &[&str],
     ) -> Vec<(usize, usize, &'s str)> {
-        let src = self.0.src.as_str();
+        let src = self.doc.src.as_str();
+        if selector.is_sql() {
+            return self.find_sql(selector, package, modules);
+        }
         let mut out = vec![];
-        let mut pending = vec![self.0.tree.root_node()];
-        while let Some(node) = pending.pop() {
-            if selector.matches(node, src) && selector.inside(node, src, package, modules) {
+        for node in nodes(self.doc.tree.root_node()) {
+            if selector.matches(node, src) && selector.inside(Some(node), src, package, modules) {
                 let (first, last) = place(node);
                 out.push((first, last, &src[node.byte_range()]));
             }
-            let mut cursor = node.walk();
-            let first_child = pending.len();
-            pending.extend(node.named_children(&mut cursor));
-            pending[first_child..].reverse();
         }
         out
     }
+
+    fn find_sql<'s>(
+        &'s self,
+        selector: &KindSelector,
+        package: Option<&str>,
+        modules: &[&str],
+    ) -> Vec<(usize, usize, &'s str)> {
+        let src = self.doc.src.as_str();
+        let root = self.doc.tree.root_node();
+        let embedded = self.sql.get_or_init(|| {
+            nodes(root)
+                .filter(|node| is_string(*node, src))
+                .filter_map(|node| {
+                    let literal = node.byte_range();
+                    let source = SqlSource::rust_literal(&src[literal.clone()]).ok()?;
+                    (!source.is_empty()).then(|| EmbeddedSql {
+                        literal,
+                        migration: in_migrations(node, src),
+                        source,
+                    })
+                })
+                .collect()
+        });
+        embedded
+            .iter()
+            .filter_map(|entry| {
+                let range = &entry.literal;
+                let node = root.descendant_for_byte_range(range.start, range.end)?;
+                selector
+                    .inside(Some(node), src, package, modules)
+                    .then_some(entry)
+            })
+            .flat_map(|entry| {
+                entry
+                    .source
+                    .find(selector, entry.migration)
+                    .into_iter()
+                    .map(|range| {
+                        sql::place(
+                            src,
+                            entry.literal.start + range.start..entry.literal.start + range.end,
+                        )
+                    })
+            })
+            .collect()
+    }
+}
+
+fn nodes(root: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let mut pending = vec![root];
+    std::iter::from_fn(move || {
+        let node = pending.pop()?;
+        let mut cursor = node.walk();
+        let first_child = pending.len();
+        pending.extend(node.named_children(&mut cursor));
+        pending[first_child..].reverse();
+        Some(node)
+    })
+}
+
+fn is_string(node: Node<'_>, src: &str) -> bool {
+    let text = &src[node.byte_range()];
+    match node.kind() {
+        "string_literal" => text.starts_with('"'),
+        "raw_string_literal" => text.starts_with('r'),
+        _ => false,
+    }
+}
+
+fn in_migrations(node: Node<'_>, src: &str) -> bool {
+    let Some(array) = node
+        .parent()
+        .filter(|parent| parent.kind() == "array_expression")
+    else {
+        return false;
+    };
+    let Some(mut parent) = array.parent() else {
+        return false;
+    };
+    let mut value = array;
+    if parent.kind() == "reference_expression" {
+        value = parent;
+        let Some(item) = parent.parent() else {
+            return false;
+        };
+        parent = item;
+    }
+    if parent.kind() != "const_item"
+        || parent.child_by_field_name("value") != Some(value)
+        || !item_name(parent, src).is_some_and(|name| name.contains("MIGRATIONS"))
+        || array.child_by_field_name("length").is_some()
+    {
+        return false;
+    }
+    let mut cursor = array.walk();
+    array
+        .named_children(&mut cursor)
+        .filter(|child| !child.is_extra() && child.kind() != "attribute_item")
+        .all(|child| is_string(child, src))
 }

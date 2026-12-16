@@ -1,6 +1,6 @@
 # Qual, selector, match: selectors that do not know where things are
 
-Status: Rust selectors and freeze built. Source: Bobby, 2026-12-16, by way of the Coordinator.
+Status: Rust and SQL selectors and freeze built. Source: Bobby, 2026-12-16, by way of the Coordinator.
 This builds on [selectors.md](selectors.md), whose tree-sitter engine is built. It
 also builds on the names registry, which is JSONL in cake and keyed per target.
 
@@ -74,15 +74,23 @@ from each `Cargo.toml`'s `[package] name`. They are never stored in the selector
 | `component` | | a function returning JSX | the component, named by its module (the name Svelte gives it) | |
 | `route` | an axum `.route("<url>", <method>(handler))` call, plus its handler `fn` | the Worker's router call for that method and URL | | |
 | `table` | | | | the `CREATE TABLE <name>` statement, in `.sql` files or in a Rust string literal (raw or plain) |
-| `migration` | the migration unit (a `const` or a `fn`, with its version constant) whose SQL `creates` or `alters` the table | | | the statements of that migration |
+| `migration` | one string element of a `const` array named with `MIGRATIONS` | | | the whole migration file |
 | `workflow` | | | | a CI workflow file, named by its YAML `name:` (tree-sitter-yaml) |
 
-SQL inside a Rust string is parsed with `sqlparser`'s SQLite dialect. The match is
-the whole string literal, or the whole statement in a `.sql` file. This replaces
-`refined_by` from selectors.md.
+Cake parses `.sql` files and Rust string literals with `sqlparser`'s SQLite dialect.
+A `table` match covers the `CREATE TABLE` statement's own lines, including
+`CREATE TABLE IF NOT EXISTS`. In Rust those lines are mapped back to the source
+literal. Strings that do not parse as SQL are ignored. This replaces `refined_by`
+from selectors.md.
 
-New in-process dependencies: `tree-sitter-svelte-ng`, `tree-sitter-yaml` and
-`sqlparser`. The rest is already linked (selector.rs).
+A `migration` match covers the whole array element or the whole `.sql` file.
+Migration filenames contain `migration` (case-insensitive) or start with a
+numeric version followed by an underscore or hyphen. Use `creates` for
+`CREATE TABLE` and `alters` for `ALTER TABLE` or `CREATE INDEX … ON`.
+The `crate` scope also applies to `.sql` files under a Cargo package.
+
+The remaining in-process dependencies are `tree-sitter-svelte-ng` and
+`tree-sitter-yaml`.
 
 ## Freeze resolves; nothing writes back
 
@@ -151,7 +159,7 @@ Each step is its own small ready PR:
 1. This note.
 2. **Built.** Selector schema and Rust kinds (`fn`, `struct`, `enum`, `trait`, `const`, `impl`,
    `test`), with the freeze check, ambiguity, and match records in the plan hash.
-3. SQL: `table` and `migration` through `sqlparser`, in `.sql` files and Rust
+3. **Built.** SQL: `table` and `migration` through `sqlparser`, in `.sql` files and Rust
    strings.
 4. TS, TSX and Svelte: `fn`, `component`, `test`, `route`; then `workflow`.
 5. The clax `pay.*` fixture at 38c5090b, and cutting from matches.

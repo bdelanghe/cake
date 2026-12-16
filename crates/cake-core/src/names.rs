@@ -8,7 +8,7 @@
 //! and `tree-sitter` (`language`, `grammar`, `path`, `query`: the nodes captured as `@target`,
 //! out to an enclosing `export_statement` and up over the comments, attributes and decorators
 //! directly above). A tree-sitter selector whose `grammar` is not the one compiled in, or whose
-//! file does not parse cleanly, finds nothing and says so. Pathless Rust `kind` selectors
+//! file does not parse cleanly, finds nothing and says so. Pathless Rust and SQL `kind` selectors
 //! pin matches in the derived plan. A `refined_by` query only narrows places inside its
 //! selector's (a SQL statement inside a Rust
 //! string): no hunk meets the refined place without meeting the outer one, so the outer place is
@@ -23,7 +23,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::selector::{Lang, RustSelector, RustSource, find_places};
+use crate::selector::{KindSelector, Lang, RustSource, SqlFile, find_places};
 use crate::tree::{git, git_bytes};
 
 /// The legacy registry path and the file part of a qual's name reference.
@@ -57,7 +57,7 @@ pub struct Found {
     pub why: Option<String>,
 }
 
-/// A Rust item resolved at the commit being frozen. Lines are 1-based and inclusive.
+/// A syntax node resolved at the commit being frozen. Lines are 1-based and inclusive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Match {
     pub name: String,
@@ -177,7 +177,7 @@ fn jsonl_entries(text: &str) -> Result<BTreeMap<String, Entry>> {
                         "line {number}: selector {index} with kind forbids key {key:?}"
                     );
                 }
-                RustSelector::read(selector)
+                KindSelector::read(selector)
                     .map_err(|e| anyhow!("line {number}: {} selector {index}: {e}", entry.name))?;
             }
         }
@@ -213,7 +213,7 @@ pub fn resolve_with(text: &str, file: impl Fn(&str) -> Option<String>) -> Result
 fn resolve_entries(
     entries: impl IntoIterator<Item = Entry>,
     file: impl Fn(&str) -> Option<String>,
-    rust: Option<&RustTree<'_>>,
+    tree: Option<&SourceTree<'_>>,
 ) -> Names {
     let mut out = Names::new();
     for Entry {
@@ -233,7 +233,7 @@ fn resolve_entries(
         };
         for (index, selector) in selectors.iter().enumerate() {
             if selector.get("kind").is_some() {
-                let found = resolve_rust(rust, &name, index, selector);
+                let found = resolve_kind(tree, &name, index, selector);
                 if let Some(why) = &found.why {
                     p.notes.push(format!("selector {index}: {why}"));
                 }
@@ -305,19 +305,24 @@ fn resolve_entries(
     out
 }
 
-struct RustFile<'a> {
+struct SourceFile<'a> {
     path: &'a str,
     blob: &'a str,
-    source: OnceCell<Result<RustSource>>,
+    source: OnceCell<Result<Source>>,
 }
 
-struct RustTree<'a> {
+enum Source {
+    Rust(RustSource),
+    Sql(SqlFile),
+}
+
+struct SourceTree<'a> {
     repo: &'a Path,
-    files: Vec<RustFile<'a>>,
+    files: Vec<SourceFile<'a>>,
     packages: BTreeMap<&'a str, String>,
 }
 
-impl<'a> RustTree<'a> {
+impl<'a> SourceTree<'a> {
     fn read(repo: &'a Path, listing: &'a str) -> Result<Self> {
         let mut files = vec![];
         let mut packages = BTreeMap::new();
@@ -331,8 +336,8 @@ impl<'a> RustTree<'a> {
                 continue;
             }
             let blob = fields.next().context("missing blob id")?;
-            if path.ends_with(".rs") {
-                files.push(RustFile {
+            if path.ends_with(".rs") || path.ends_with(".sql") {
+                files.push(SourceFile {
                     path,
                     blob,
                     source: OnceCell::new(),
@@ -388,8 +393,8 @@ impl<'a> RustTree<'a> {
     }
 }
 
-fn resolve_rust(
-    tree: Option<&RustTree<'_>>,
+fn resolve_kind(
+    tree: Option<&SourceTree<'_>>,
     name: &str,
     selector_index: usize,
     value: &Value,
@@ -399,27 +404,48 @@ fn resolve_rust(
         pathless: true,
         ..Found::default()
     };
-    let result = (|| -> Result<()> {
-        let selector = RustSelector::read(value)?;
-        let tree = tree.context("a kind selector needs a commit tree")?;
-        let mut errors = vec![];
-        for file in &tree.files {
-            let (package, modules) = tree.position(file.path);
-            if selector
-                .crate_name()
-                .is_some_and(|wanted| package != Some(wanted))
-            {
-                continue;
-            }
-            let source = file.source.get_or_init(|| {
-                let bytes = git_bytes(tree.repo, &["cat-file", "blob", file.blob], &[], None)?;
-                RustSource::parse(std::str::from_utf8(&bytes).context("Rust source is not UTF-8")?)
-            });
-            match source {
-                Ok(src) => {
-                    found
-                        .matches
-                        .extend(src.find(&selector, package, &modules).into_iter().map(
+    let result =
+        (|| -> Result<()> {
+            let selector = KindSelector::read(value)?;
+            let tree = tree.context("a kind selector needs a commit tree")?;
+            let mut errors = vec![];
+            for file in &tree.files {
+                let (package, modules) = tree.position(file.path);
+                if selector
+                    .crate_name()
+                    .is_some_and(|wanted| package != Some(wanted))
+                {
+                    continue;
+                }
+                let sql = file.path.ends_with(".sql");
+                if sql
+                    && (!selector.is_sql()
+                        || !Path::new(file.path)
+                            .file_stem()
+                            .and_then(|stem| stem.to_str())
+                            .is_some_and(|stem| selector.accepts_sql_file(stem)))
+                {
+                    continue;
+                }
+                let source = file.source.get_or_init(|| {
+                    let bytes = git_bytes(tree.repo, &["cat-file", "blob", file.blob], &[], None)?;
+                    if sql {
+                        SqlFile::parse(String::from_utf8(bytes).context("SQL source is not UTF-8")?)
+                            .map(Source::Sql)
+                    } else {
+                        RustSource::parse(
+                            std::str::from_utf8(&bytes).context("Rust source is not UTF-8")?,
+                        )
+                        .map(Source::Rust)
+                    }
+                });
+                match source {
+                    Ok(source) => {
+                        let matches = match source {
+                            Source::Rust(src) => src.find(&selector, package, &modules),
+                            Source::Sql(src) => src.find(&selector, package),
+                        };
+                        found.matches.extend(matches.into_iter().map(
                             |(start_line, end_line, node)| Match {
                                 name: name.to_owned(),
                                 selector_index,
@@ -430,27 +456,27 @@ fn resolve_rust(
                                 node_sha256: crate::pins::sha256(node),
                             },
                         ))
+                    }
+                    Err(e) => errors.push(format!("{}: {e:#}", file.path)),
                 }
-                Err(e) => errors.push(format!("{}: {e:#}", file.path)),
             }
-        }
-        if found.matches.is_empty() {
-            errors.push("resolves to nothing (0 matches)".into());
-        } else if selector.expects_one() && found.matches.len() > 1 {
-            let candidates: Vec<_> = found
-                .matches
-                .iter()
-                .map(|m| format!("{}:{}", m.file, m.start_line))
-                .collect();
-            errors.push(format!(
-                "expected one match, found {}: {}",
-                candidates.len(),
-                candidates.join(", ")
-            ));
-        }
-        ensure!(errors.is_empty(), "{}", errors.join("; "));
-        Ok(())
-    })();
+            if found.matches.is_empty() {
+                errors.push("resolves to nothing (0 matches)".into());
+            } else if selector.expects_one() && found.matches.len() > 1 {
+                let candidates: Vec<_> = found
+                    .matches
+                    .iter()
+                    .map(|m| format!("{}:{}", m.file, m.start_line))
+                    .collect();
+                errors.push(format!(
+                    "expected one match, found {}: {}",
+                    candidates.len(),
+                    candidates.join(", ")
+                ));
+            }
+            ensure!(errors.is_empty(), "{}", errors.join("; "));
+            Ok(())
+        })();
     found.why = result.err().map(|e| format!("{e:#}"));
     found
 }
@@ -572,8 +598,8 @@ fn resolve_at(path: Option<&Path>, repo: &Path, commit: &str) -> Result<Names> {
     {
         let listing = git_bytes(repo, &["ls-tree", "-r", "-z", commit], &[], None)?;
         let listing = std::str::from_utf8(&listing).context("read paths in the commit tree")?;
-        let rust = RustTree::read(repo, listing)?;
-        Ok(resolve_entries(entries, show, Some(&rust)))
+        let tree = SourceTree::read(repo, listing)?;
+        Ok(resolve_entries(entries, show, Some(&tree)))
     } else {
         Ok(resolve_entries(entries, show, None))
     }
@@ -889,6 +915,154 @@ mod rust_tests {
             names["async"].selectors[0].matches[0].node_sha256,
             crate::pins::sha256("async fn smoke() {}")
         );
+    }
+
+    #[test]
+    fn sql_kinds_resolve_statement_lines_and_whole_migration_elements() {
+        let rust = concat!(
+            "pub const MIGRATIONS: &[&str] = &[\n",
+            "    \"CREATE TABLE IF NOT EXISTS artifacts (\n",
+            "       id INTEGER PRIMARY KEY\n",
+            "    );\n",
+            "    CREATE TABLE versions (id INTEGER DEFAULT 0);\n",
+            "    CREATE TABLE events (message TEXT DEFAULT ';');\",\n",
+            "    r#\"CREATE TABLE sessions (id INTEGER);\n",
+            "    ALTER TABLE artifacts ADD COLUMN title TEXT;\n",
+            "    CREATE INDEX titles ON artifacts (title)\"#,\n",
+            "];\n",
+            "const OTHER_MIGRATIONS: [&str; 1] = [\"CREATE INDEX versions_id ON versions (id)\"];\n",
+            "const QUERY: &str = \"CREATE TABLE ghost (id INT); this is not SQL\";\n",
+            "const STRINGS: [&str; 1] = [\"CREATE TABLE other (id INT)\"];\n",
+            "const ESCAPED: &str = \"SELECT 'é';\\nCREATE TABLE \\\"quoted\\\" (id INT);\n",
+            "    CREATE TABLE last (id INT)\";\n",
+        );
+        let path = "app_data/migrations.rs";
+        let d = repo(&[(path, rust)]);
+        let file = registry(
+            d.path(),
+            &[
+                ("artifacts", json!({"kind": "table", "name": "artifacts"})),
+                (
+                    "versions",
+                    json!({"kind": "table", "pattern": "^versions$"}),
+                ),
+                ("sessions", json!({"kind": "table", "name": "sessions"})),
+                (
+                    "creates",
+                    json!({"kind": "migration", "creates": "versions"}),
+                ),
+                (
+                    "alters",
+                    json!({"kind": "migration", "alters": "artifacts"}),
+                ),
+                ("index", json!({"kind": "migration", "alters": "versions"})),
+                ("quoted", json!({"kind": "table", "name": "quoted"})),
+                ("last", json!({"kind": "table", "name": "last"})),
+                ("missing", json!({"kind": "table", "name": "ghost"})),
+                ("other", json!({"kind": "migration", "creates": "other"})),
+            ],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        for (name, start, last, text) in [
+            (
+                "artifacts",
+                2,
+                4,
+                "CREATE TABLE IF NOT EXISTS artifacts (\n       id INTEGER PRIMARY KEY\n    );",
+            ),
+            (
+                "versions",
+                5,
+                5,
+                "CREATE TABLE versions (id INTEGER DEFAULT 0);",
+            ),
+            ("sessions", 7, 7, "CREATE TABLE sessions (id INTEGER);"),
+            (
+                "creates",
+                2,
+                6,
+                "\"CREATE TABLE IF NOT EXISTS artifacts (\n       id INTEGER PRIMARY KEY\n    );\n    CREATE TABLE versions (id INTEGER DEFAULT 0);\n    CREATE TABLE events (message TEXT DEFAULT ';');\"",
+            ),
+            (
+                "alters",
+                7,
+                9,
+                "r#\"CREATE TABLE sessions (id INTEGER);\n    ALTER TABLE artifacts ADD COLUMN title TEXT;\n    CREATE INDEX titles ON artifacts (title)\"#",
+            ),
+            (
+                "index",
+                11,
+                11,
+                "\"CREATE INDEX versions_id ON versions (id)\"",
+            ),
+            ("quoted", 14, 14, "CREATE TABLE \\\"quoted\\\" (id INT);"),
+            ("last", 15, 15, "CREATE TABLE last (id INT)"),
+        ] {
+            check(&names, &[name]).unwrap();
+            let hits = &names[name].selectors[0].matches;
+            assert_eq!(hits.len(), 1);
+            let hit = &hits[0];
+            assert_eq!(
+                (hit.file.as_str(), hit.start_line, hit.end_line),
+                (path, start, last)
+            );
+            assert_eq!(hit.node_sha256, crate::pins::sha256(text), "{name}");
+        }
+        for name in ["missing", "other"] {
+            let error = check(&names, &[name]).unwrap_err().to_string();
+            assert!(error.contains("resolves to nothing"), "{error}");
+        }
+    }
+
+    #[test]
+    fn sql_files_participate_in_ambiguity_and_crate_scope() {
+        let sql = "-- migration\n\nCREATE TABLE credit_orders (\n  id INTEGER\n);\n\n";
+        let migration = "store/migrations/001_create_orders.sql";
+        let d = repo(&[
+            ("store/Cargo.toml", "[package]\nname = 'store'\n"),
+            (migration, sql),
+            (
+                "tests/fixtures/schema.sql",
+                "CREATE TABLE credit_orders (id INTEGER);\n",
+            ),
+        ]);
+        let file = registry(
+            d.path(),
+            &[
+                (
+                    "ambiguous",
+                    json!({"kind": "table", "name": "credit_orders"}),
+                ),
+                (
+                    "table",
+                    json!({"kind": "table", "name": "credit_orders", "in": [{"crate": "store"}]}),
+                ),
+                (
+                    "migration",
+                    json!({"kind": "migration", "creates": "credit_orders"}),
+                ),
+            ],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        check(&names, &["table", "migration"]).unwrap();
+        let table = &names["table"].selectors[0].matches[0];
+        assert_eq!(
+            (table.file.as_str(), table.start_line, table.end_line),
+            (migration, 3, 5)
+        );
+        let unit = &names["migration"].selectors[0].matches[0];
+        assert_eq!(
+            (unit.file.as_str(), unit.start_line, unit.end_line),
+            (migration, 1, 6)
+        );
+        assert_eq!(unit.node_sha256, crate::pins::sha256(sql));
+        let error = check(&names, &["ambiguous"]).unwrap_err().to_string();
+        assert!(error.contains("expected one match, found 2"), "{error}");
+        assert!(
+            error.contains("store/migrations/001_create_orders.sql:3"),
+            "{error}"
+        );
+        assert!(error.contains("tests/fixtures/schema.sql:1"), "{error}");
     }
 
     #[test]
