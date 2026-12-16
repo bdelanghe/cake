@@ -7,7 +7,7 @@ use tree_sitter::Node;
 
 use super::kind::{Kind, KindSelector, Scope, children, nodes};
 use super::sql::{self, SqlSource};
-use super::{Lang, parse_clean, place};
+use super::{Lang, kind_place, parse_clean};
 
 impl KindSelector {
     fn matches(&self, node: Node<'_>, src: &str) -> bool {
@@ -40,6 +40,20 @@ impl KindSelector {
             && self.of.as_deref().is_none_or(|wanted| name == Some(wanted))
             && self.trait_name.as_deref().is_none_or(|wanted| {
                 type_name(node.child_by_field_name("trait"), src) == Some(wanted)
+            })
+    }
+
+    pub(crate) fn matches_module_file(&self, package: Option<&str>, modules: &[&str]) -> bool {
+        self.kind == Kind::Module
+            && modules.split_last().is_some_and(|(name, parents)| {
+                self.matches_name(Some(name))
+                    && self.inside(
+                        parents
+                            .iter()
+                            .rev()
+                            .map(|name| Scope::Module((*name).into()))
+                            .chain(package.map(|name| Scope::Crate(name.into()))),
+                    )
             })
     }
 
@@ -159,6 +173,10 @@ impl RustSource {
         })
     }
 
+    pub(crate) fn syntax(&self) -> (tree_sitter::Node<'_>, &str) {
+        (self.doc.tree.root_node(), &self.doc.src)
+    }
+
     pub(crate) fn find<'s>(
         &'s self,
         selector: &KindSelector,
@@ -170,22 +188,12 @@ impl RustSource {
             return self.find_sql(selector, package, modules);
         }
         let mut out = vec![];
-        if selector.kind == Kind::Module
-            && let Some((name, parents)) = modules.split_last()
-            && selector.matches_name(Some(name))
-            && selector.inside(
-                parents
-                    .iter()
-                    .rev()
-                    .map(|name| Scope::Module((*name).into()))
-                    .chain(package.map(|name| Scope::Crate(name.into()))),
-            )
-        {
+        if selector.matches_module_file(package, modules) {
             out.push((1, src.lines().count().max(1), src));
         }
         for node in nodes(self.doc.tree.root_node()) {
             if selector.matches(node, src) && selector.inside_rust(node, src, package, modules) {
-                let (first, last) = place(node);
+                let (first, last) = kind_place(node, src);
                 out.push((first, last, &src[node.byte_range()]));
             }
         }
@@ -205,7 +213,7 @@ impl RustSource {
                 if !selector.inside_rust(node, src, package, modules) {
                     return None;
                 }
-                let (first, last) = place(node);
+                let (first, last) = kind_place(node, src);
                 Some(((first, last, &src[node.byte_range()]), handler))
             })
             .collect()
@@ -229,7 +237,7 @@ impl RustSource {
             {
                 return None;
             }
-            let (first, last) = place(node);
+            let (first, last) = kind_place(node, src);
             Some((first, last, &src[node.byte_range()]))
         })
     }

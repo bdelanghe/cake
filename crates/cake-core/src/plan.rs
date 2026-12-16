@@ -859,10 +859,12 @@ pub fn from_intents_with_base(
             );
         }
         if !pins.is_empty() {
+            crate::names::Match::sort(&mut pins);
             rep.matches.extend(pins.iter().cloned());
             matches.insert(p.id.as_str(), pins);
         }
     }
+    crate::names::Match::sort(&mut rep.matches);
     // each hunk's owners, line by line ([`assign`]); a line two qualities reach refuses the cut
     let mut owner: Vec<HunkOwner> = vec![HunkOwner::Whole(None); units.len()];
     for (k, u) in units.iter().enumerate() {
