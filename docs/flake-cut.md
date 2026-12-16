@@ -73,7 +73,8 @@ checks each pin ref exists on origin before it writes the flake and again after 
 
 A slice is a derivation of one pinned qual. The qual is its input, `id@sha`: a
 quality record read from the pinned wip commit. The slice's branch, title,
-hunks, check and permalink are all derived from that qual and nothing else.
+check and permalink come from that qual. The cut resolves its named selectors
+against the pinned wip commit to find its hunks.
 Pay, for example, has four quals: stripe-only, grant-once, usage-visible and
 admin-read-only. Each one is a slice. Migrations-first is not a qual: it is a
 rule for ordering slices in the plan.
@@ -83,8 +84,8 @@ rule for ordering slices in the plan.
   `Quality -about-> Name`, where each Name is a selector name, carried as
   `ref = <owner>/<repo>@<sha>:.qualifier-names.json#<name>`. facto points at the
   code, and the code never points at facto. The slice build never reads facto:
-  it reads the quals from the pinned wip commit. The same inputs then give the
-  same slices.
+  it reads the quals from the pinned wip commit and resolves names using the
+  registry. The same inputs then give the same slices.
 - **A selector, never the selection.** A qual refers to its selector by name
   (`.qualifier-names.json#<name>`), never to what the selector matched. The
   selection (the matched hunks, spans and `path:line`s) exists only as an output
@@ -105,6 +106,16 @@ rule for ordering slices in the plan.
   `.qualifier-names.json`; those live in cake. Its records anchor to spans with
   content hashes, so a quality record is written with a name as its subject and
   no span.
+
+Cake reads the target registry from `$CAKE_NAMES_DIR/<owner>/<repo>.jsonl`.
+The default directory is `~/.local/state/cake/names`. If the target is unknown
+or its file is absent, Cake reads the wip commit's `.qualifier-names.json`.
+`cake names jsonl <file>` converts that legacy file to one JSON object per
+line. Groups carry a dotted `name` and `description`. Tokens also carry
+their selector list in `value` and retain their `type` when present. Append a
+replacement with `supersedes` set to the earlier name. To retire a name, append
+a replacement with `"retired": true` and `"value": []`. Qual refs keep their
+`.qualifier-names.json#<name>` spelling, and served slices omit the registry.
 
 ## Invariants
 

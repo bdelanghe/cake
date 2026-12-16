@@ -118,6 +118,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   crumbs --propose   the draft slices those hunks would be, one per intent record (its slice:<id> tag), as text to add to the plan's end; writes and sends nothing
+  names jsonl <file>   convert a legacy qualifier names registry to JSONL on stdout
   select <name>   read-only: what the named selector cake/selectors/<name>.toml selects over base..wip: its spans, then each changed line inside them (path:+N on the wip, path:-N on the base) with its text; empty is red (shown, exit 0); reuses cake.lock's resolution when nothing it came from changed
   red <kind> <loc> <msg> [--selector <name>]   record what must become true before the code exists: `qualifier record <kind> <loc> <msg>` in a temporary worktree of the base branch (--base, else the plan's [meta] base, else main; a local branch no checkout has), then ONE local commit onto it holding the .qual alone; --selector also writes cake/selectors/<name>.toml into that commit, finding the item at <loc> (path:N or path:N:M; the innermost definition of the grammar's tags query), so its selection is empty at the base (red); refused, nothing recorded, when it cannot name that item; never pushes
   fridge  list the hunks held back in the fridge with the plan's reason
@@ -125,7 +126,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
   plan [--github-repo o/r]   draft a cut file from the wip: one slice per top-level directory, each its own PR on the base, chained only where `cake deps` finds one needs another; iced as written. [meta] repo is --github-repo, else origin's on github.com; on an Empathic one Nix stays in the fridge
-  plan --from-intents [--github-repo o/r]   derive it from the wip's intent records: one slice per qual, its id the slug of the intent's quality:<slug> tag and its branch quality/<slug> (an intent with no such tag, or a tag that is not a slice name, refuses the cut), its take the hunks its names' selectors (.qualifier-names.json at the wip commit) reach, a hunk two quals reach refused, a name that reaches nothing refused; cake/selectors names its selects; unreached hunks in the fridge, listed by file and lines; chained by `cake deps`. With no plan file and no --plan, the verbs that read the plan (ice, show, list, bake, serve pr, deps, status ...) use this derived plan; the ones that edit it (sync, fix, move, toss, undo) need the file
+  plan --from-intents [--github-repo o/r]   derive it from the wip's intent records: one slice per qual, its id the slug of the intent's quality:<slug> tag and its branch quality/<slug> (an intent with no such tag, or a tag that is not a slice name, refuses the cut), its take the hunks its names' selectors (the target registry, or .qualifier-names.json at the wip commit) reach, a hunk two quals reach refused, a name that reaches nothing refused; cake/selectors names its selects; unreached hunks in the fridge, listed by file and lines; chained by `cake deps`. With no plan file and no --plan, the verbs that read the plan (ice, show, list, bake, serve pr, deps, status ...) use this derived plan; the ones that edit it (sync, fix, move, toss, undo) need the file
   plan --from-pr-records <dir> [--linear] [--never SEL]...   draft it from PR records (NN-<slug>.md Paths blocks, HOLD.md = fridge); leftovers reported; --linear stacks each on the one before, as pr/cut.sh does
   serve pr --github-repo o/r --dry-run | --github gh | --github http://127.0.0.1:PORT   one PR per slice, one native Stack per chain; gh sends to GitHub through the GitHub CLI (gh's own login, or the account a targets file declares for o/r: see where); push the slice branches first
   serve pr ... --expect-plan SHA256   serve only if the requests hash to SHA256 (the dry run prints it as plan sha256): an approval names exactly what is sent
@@ -386,9 +387,9 @@ fn chain(
 }
 
 /// The plan of a wip with no plan file: [`cake_core::plan::from_intents`] over base..wip, the
-/// wip's intent records and its names registry, all read at the wip's commit (its
-/// `cake/selectors/*.toml` the selectors a `selector:` tag may name besides the registry's),
-/// with `[meta] trunk` on a remote-tracking base, chained by `cake deps`.
+/// wip's intent records and the target's names registry, with selectors resolved at the wip's
+/// commit. A `selector:` tag may also name a selector in `cake/selectors/*.toml`.
+/// The plan carries `[meta] trunk` on a remote-tracking base and is chained by `cake deps`.
 fn derived_plan(
     repo: &std::path::Path,
     base: &str,
@@ -430,9 +431,9 @@ fn derived_plan_only(
         .filter_map(|n| n.strip_suffix(".toml"))
         .map(str::to_string)
         .collect();
-    // the records and the names registry are read at one commit, which the plan names
+    // resolve the target registry's selectors at the commit the plan names
     let sha = tree::rev(repo, wip)?;
-    let mut names = cake_core::names::resolve(repo, &sha)?;
+    let mut names = cake_core::names::resolve_for(gh_repo, repo, &sha)?;
     if only.is_some() {
         let cited: Vec<&str> = records
             .iter()
@@ -961,8 +962,7 @@ fn main() -> Result<()> {
                 derived_plan(&repo, &base, &wip, plan_repo(&args, &repo).as_deref())?;
             if rep.slices.is_empty() {
                 bail!(
-                    "no cut file at {plan} and no intent record citing a name of the wip's {} to derive one from (give one with --plan, record an intent on a registry name with `qualifier record intent <name> \"<why>\"`, or run cake where from the wip's checkout)",
-                    cake_core::names::FILE
+                    "no cut file at {plan} and no intent record citing a registry name to derive one from (give one with --plan, record an intent on a registry name with `qualifier record intent <name> \"<why>\"`, or run cake where from the wip's checkout)"
                 );
             }
             eprintln!(
@@ -1243,6 +1243,18 @@ fn main() -> Result<()> {
             if !as_json {
                 println!("no crumbs");
             }
+        }
+        Some("names") => {
+            use anyhow::Context;
+
+            let [_, verb, file] = args.as_slice() else {
+                bail!("usage: cake names jsonl <file>");
+            };
+            if verb != "jsonl" {
+                bail!("usage: cake names jsonl <file>");
+            }
+            let source = std::fs::read_to_string(file).with_context(|| format!("read {file}"))?;
+            print!("{}", cake_core::names::to_jsonl(&source)?);
         }
         Some("select") => {
             // read-only: what one named selector selects over base..wip; empty is red, not an error

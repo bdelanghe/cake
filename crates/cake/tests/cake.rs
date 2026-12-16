@@ -3164,6 +3164,33 @@ fn with_no_plan_file_the_plan_is_derived_from_the_intent_records() {
             .contains(&serde_json::json!(["shared-changes", "q.shared", "shared.txt", 18, 18])),
         "{v}"
     );
+    // Give the target its own registry, with a different place for q.a.
+    let registries = tempfile::tempdir().unwrap();
+    let owner = registries.path().join("test-owner");
+    std::fs::create_dir(&owner).unwrap();
+    let registry = owner.join("test-repo.jsonl");
+    let mut target_registry = cake_core::names::to_jsonl(&reg.to_string()).unwrap();
+    target_registry.push_str(
+        "{\"name\":\"q.a\",\"supersedes\":\"q.a\",\"value\":[{\"type\":\"file\",\"path\":\"a.txt\"}]}\n",
+    );
+    std::fs::write(&registry, target_registry).unwrap();
+    let o = cake_bin()
+        .current_dir(p)
+        .env("CAKE_NAMES_DIR", registries.path())
+        .args(["plan", "--from-intents", "--json", "--wip", "wip"])
+        .args(["--github-repo", "test-owner/test-repo"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let target: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let lines = std::fs::read_to_string(p.join("a.txt")).unwrap().lines().count();
+    assert!(
+        target["report"]["regions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(["changes", "q.a", "a.txt", 1, lines])),
+        "{target}"
+    );
     // no plan file anywhere: show and ice read the derived plan, and say so
     assert!(!p.join("cake/live/pr.toml").exists() && !p.join("cake/slice/cut.toml").exists());
     let o = run(&["show"]);
