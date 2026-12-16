@@ -19,6 +19,7 @@ pub(super) enum Kind {
     Component,
     Route,
     Workflow,
+    Target,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -26,6 +27,7 @@ pub(super) enum Kind {
 pub(super) enum Scope {
     Crate(String),
     Package(String),
+    Bazel(String),
     Component(String),
     Module(String),
     Impl(String),
@@ -72,8 +74,16 @@ impl KindSelector {
             "use either name or pattern"
         );
         ensure!(
-            sel.kind == Kind::Impl || (sel.of.is_none() && sel.trait_name.is_none()),
-            "of and for apply only to impl"
+            matches!(sel.kind, Kind::Impl | Kind::Target) || sel.of.is_none(),
+            "of applies only to impl or target"
+        );
+        ensure!(
+            sel.kind == Kind::Impl || sel.trait_name.is_none(),
+            "for applies only to impl"
+        );
+        ensure!(
+            sel.kind == Kind::Target || !sel.scopes.iter().any(|s| matches!(s, Scope::Bazel(_))),
+            "bazel scope applies only to target"
         );
         ensure!(
             matches!(sel.kind, Kind::Impl | Kind::Migration | Kind::Route)
@@ -143,8 +153,18 @@ impl KindSelector {
         self.kind == Kind::Route
     }
 
+    pub(crate) fn accepts_build(&self, directory: &str) -> bool {
+        self.kind == Kind::Target
+            && self.scopes.iter().all(|step| match step {
+                Scope::Bazel(label) => label.strip_prefix("//") == Some(directory),
+                Scope::Crate(_) | Scope::Package(_) => true,
+                _ => false,
+            })
+    }
+
     pub(crate) fn accepts_rust(&self) -> bool {
-        self.package_name().is_none() && !matches!(self.kind, Kind::Component | Kind::Workflow)
+        self.package_name().is_none()
+            && !matches!(self.kind, Kind::Component | Kind::Workflow | Kind::Target)
     }
 
     pub(crate) fn accepts_script(&self, tsx: bool, stem: &str) -> bool {

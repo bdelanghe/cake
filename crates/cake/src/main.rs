@@ -492,6 +492,9 @@ fn say_derived(rep: &cake_core::plan::IntentReport, chained: &[(String, String)]
     for (name, file) in &rep.shared_data {
         eprintln!("  {name}: shared data: {file}");
     }
+    for (name, entry) in &rep.shared_entries {
+        eprintln!("  {name}: shared entry: {entry}");
+    }
     for (id, intents) in &rep.no_hunks {
         eprintln!(
             "no hunks: {id} (intent {}): its names' places meet no change",
