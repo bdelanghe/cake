@@ -3,7 +3,7 @@ use ast_grep_core::tree_sitter::StrDoc;
 use tree_sitter::Node;
 
 use super::kind::{Kind, KindSelector, Scope, children, nodes};
-use super::{Lang, enclosing_export, parse_clean, place, sql};
+use super::{Lang, enclosing_export, kind_place, parse_clean, sql};
 
 pub(crate) struct ScriptSource {
     doc: StrDoc<Lang>,
@@ -15,6 +15,10 @@ impl ScriptSource {
         Ok(Self {
             doc: parse_clean(lang, src)?,
         })
+    }
+
+    pub(crate) fn syntax(&self) -> (tree_sitter::Node<'_>, &str) {
+        (self.doc.tree.root_node(), &self.doc.src)
     }
 
     pub(crate) fn find(
@@ -64,7 +68,7 @@ impl ScriptSource {
                     std::iter::once(Scope::Fn(name.into())).chain(component)
                 });
             if selector.inside(parents.chain(package_scope())) {
-                let (first, last) = place(span);
+                let (first, last) = kind_place(span, src);
                 matches.push((first, last, &src[span.byte_range()]));
             }
         }

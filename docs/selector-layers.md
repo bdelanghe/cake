@@ -132,6 +132,24 @@ Workflow names are read in-process with `serde_yaml` from files directly in
    Drift goes in the plan's report and the slice's pressure (selectors.md,
    Pressure). It is never silently re-pinned.
 
+### Match attachments
+
+Kind selectors also pin related source lines. Each attachment carries the name
+and selector index of its item, its own file, line span, blob SHA and text hash,
+and an `attached: true` flag. Match records sort by file and start line.
+
+- A Rust `use` or a TypeScript or JavaScript `import` follows the items matched by
+  the same registry name when every imported name appears at least once and all
+  its uses in the file are inside those items. The resolver checks local
+  identifier occurrences in the syntax tree. It keeps a grouped or multiline
+  statement together and pins it to the first matched item that uses it. Imports
+  with no explicit names stay where they are. A whole-file Svelte component match
+  already covers its script imports.
+- A match for a Rust module source file includes the parent file's `mod x;`
+  declaration, including visibility and outer attributes such as `#[cfg(test)]`.
+- Consecutive `//` or `/* */` comments directly above an item follow it. A blank
+  line ends the block. Doc comments stay in the item's span.
+
 ## Cut from matches
 
 A slice's patch is the changed lines (base..batter) that fall inside its matches'
@@ -174,13 +192,13 @@ test, or component. These legacy spans have remaining gaps.
 | Name | Files and spans with gaps |
 |---|---|
 | `pay.bought-credits` | `docs/contract.md`, `crates/clax-core/tests/toolpath/history.json` and the JSON/JSONL snapshots in `crates/clax-core/tests/toolpath/expected/`. Audit macro entries in `crates/clax-core/src/audit/mod.rs`, the standalone SQL text in `crates/clax-store/src/credits.rs`, and the module declaration in `crates/clax-server/tests/integration.rs`. |
-| `pay.purchase-routes` | `docs/contract.md`, `docs/usage.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, `web/playwright.demo.config.ts` and `web/shell/src/purchase-states-cases.json`. Imports and declarations in `crates/clax-server/src/router.rs`, `crates/clax-server/src/routes/mod.rs` and `crates/clax-server/tests/integration.rs`, guard entries in `crates/clax-server/src/routes/guards.rs`, and isolated comments or assertions in the route and feedback files. |
-| `pay.stripe-webhook` | `docs/contract.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, the module declaration in `crates/clax-http/src/lib.rs`, the router comment in `crates/clax-server/src/router.rs`, and guard entries in `crates/clax-server/src/routes/guards.rs`. |
-| `pay.usage-banner` | `web/shell/index.html`, isolated import, type and constant spans in `web/shell/src/api.ts`, `web/shell/src/bot/meter.ts`, `web/shell/src/bot/send.svelte.ts`, `web/shell/src/settings/screens.ts` and `web/shell/src/view/send-menu.ts`, and the screen registration in `web/shell/src/settings/Settings.svelte`. |
-| `pay.admin-payments`, `pay.pack-catalog` | `docs/contract.md`, documentation lines in `crates/clax-server/src/routes/admin.rs`, guard entries in `crates/clax-server/src/routes/guards.rs` and module declarations in `crates/clax-server/tests/integration.rs` and `crates/clax-store/src/lib.rs`. The Admin Usage section, constant and client type spans in `web/shell/src/bot/AdminUsage.svelte`, `web/shell/src/bot/admin.test.ts` and `web/shell/src/bot/api-payments.ts`. |
+| `pay.purchase-routes` | `docs/contract.md`, `docs/usage.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, `web/playwright.demo.config.ts` and `web/shell/src/purchase-states-cases.json`. Shared imports in `crates/clax-server/src/router.rs`, guard entries in `crates/clax-server/src/routes/guards.rs`, and isolated comments or assertions in the route and feedback files. |
+| `pay.stripe-webhook` | `docs/contract.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, and guard entries in `crates/clax-server/src/routes/guards.rs`. |
+| `pay.usage-banner` | `web/shell/index.html`, shared imports, type and constant spans in `web/shell/src/api.ts`, `web/shell/src/bot/meter.ts`, `web/shell/src/bot/send.svelte.ts`, `web/shell/src/settings/screens.ts` and `web/shell/src/view/send-menu.ts`, and the screen registration in `web/shell/src/settings/Settings.svelte`. |
+| `pay.admin-payments`, `pay.pack-catalog` | `docs/contract.md`, documentation lines in `crates/clax-server/src/routes/admin.rs`, and guard entries in `crates/clax-server/src/routes/guards.rs`. The Admin Usage section, constant and client type spans in `web/shell/src/bot/AdminUsage.svelte`, `web/shell/src/bot/admin.test.ts` and `web/shell/src/bot/api-payments.ts`. |
 | `pay.migrations` | Standalone numbering comments and the migration-mark iteration in `crates/clax-store/src/migrations.rs`. |
-| `pay.usage-page` | `web/shell/src/usage-seed-cases.json`, type, constant and import spans in `web/shell/src/bot/{api,model,model.test,pages.test}.ts`, and target or module declarations in `bazel/workspace.bzl` and `crates/clax-testkit/src/lib.rs`. |
-| `pay.stripe-checkout` | `docs/contract.md`, `docs/usage.md`, `crates/clax-http/{BUILD.bazel,src/payments/checkout.session.json}`, `crates/clax-worker/{BUILD.bazel,README.md,package.json,stripe-checkout-sessions.json,wrangler.jsonc}` and `scripts/worker-checks.sh`. Module declarations, guard entries, and the Rust payment-provider type alias and validation excerpts. |
+| `pay.usage-page` | `web/shell/src/usage-seed-cases.json`, type and constant spans and shared imports in `web/shell/src/bot/{api,model,model.test,pages.test}.ts`, and target declarations in `bazel/workspace.bzl`. |
+| `pay.stripe-checkout` | `docs/contract.md`, `docs/usage.md`, `crates/clax-http/{BUILD.bazel,src/payments/checkout.session.json}`, `crates/clax-worker/{BUILD.bazel,README.md,package.json,stripe-checkout-sessions.json,wrangler.jsonc}` and `scripts/worker-checks.sh`. Guard entries, the Rust payment-provider type alias and validation excerpts. |
 
 ## Build order
 

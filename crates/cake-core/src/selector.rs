@@ -535,6 +535,7 @@ pub fn find_captured(lang: Lang, query: &str, capture: &str, src: &str) -> Resul
 /// and TypeScript decorators.
 const LEADING: [&str; 6] = ["line_comment", "block_comment", "attribute_item", "comment", "decorator", "inner_attribute_item"];
 
+pub(crate) mod attachments;
 mod kind;
 mod rust;
 mod sql;
@@ -583,6 +584,14 @@ fn last_line(node: tree_sitter::Node<'_>) -> usize {
 
 fn place(node: tree_sitter::Node<'_>) -> (usize, usize) {
     let first = leading(node).last().unwrap_or(node);
+    (first.start_position().row + 1, last_line(node))
+}
+
+fn kind_place(node: tree_sitter::Node<'_>, src: &str) -> (usize, usize) {
+    let first = leading(node)
+        .filter(|&node| !attachments::ordinary_comment(node, src))
+        .last()
+        .unwrap_or(node);
     (first.start_position().row + 1, last_line(node))
 }
 

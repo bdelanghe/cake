@@ -17,12 +17,14 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::selector::attachments::{self, Span};
 use crate::selector::{
     KindSelector, Lang, RustSource, ScriptSource, SqlFile, WholeFile, find_places,
 };
@@ -69,6 +71,33 @@ pub struct Match {
     pub end_line: usize,
     pub blob_sha: String,
     pub node_sha256: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attached: bool,
+}
+
+impl Match {
+    fn new(
+        name: &str,
+        selector_index: usize,
+        file: &SourceFile<'_>,
+        (start_line, end_line, text): Span<'_>,
+        attached: bool,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            selector_index,
+            file: file.path.to_owned(),
+            start_line,
+            end_line,
+            blob_sha: file.blob.to_owned(),
+            node_sha256: crate::pins::sha256(text),
+            attached,
+        }
+    }
+
+    pub(crate) fn sort(matches: &mut [Self]) {
+        matches.sort_by(|a, b| (&a.file, a.start_line).cmp(&(&b.file, b.start_line)));
+    }
 }
 
 /// Every name in the registry, by its dotted path, with its places.
@@ -233,9 +262,10 @@ fn resolve_entries(
             description,
             ..Places::default()
         };
+        let mut hits = Vec::new();
         for (index, selector) in selectors.iter().enumerate() {
             if selector.get("kind").is_some() {
-                let found = resolve_kind(tree, &name, index, selector);
+                let found = resolve_kind(tree, &name, index, selector, &mut hits);
                 if let Some(why) = &found.why {
                     p.notes.push(format!("selector {index}: {why}"));
                 }
@@ -301,6 +331,9 @@ fn resolve_entries(
                 }
             }
             p.selectors.push(found);
+        }
+        if let Some(tree) = tree {
+            attach(tree, &name, &mut p.selectors, &mut hits);
         }
         out.insert(name, p);
     }
@@ -514,32 +547,154 @@ impl<'a> SourceTree<'a> {
     }
 }
 
-fn resolve_kind(
-    tree: Option<&SourceTree<'_>>,
+struct SyntaxHit<'a> {
+    file: &'a SourceFile<'a>,
+    bytes: Range<usize>,
+    first_line: usize,
+    selector_index: usize,
+    module_file: bool,
+}
+
+impl Source {
+    fn syntax(&self) -> Option<(tree_sitter::Node<'_>, &str)> {
+        match self {
+            Self::Rust(src) => Some(src.syntax()),
+            Self::Script(src) => Some(src.syntax()),
+            // A Svelte component match already covers the whole file.
+            _ => None,
+        }
+    }
+}
+
+fn module_path(path: &Path) -> PathBuf {
+    if path.file_name().is_some_and(|name| name == "mod.rs") {
+        path.parent().unwrap_or(Path::new("")).into()
+    } else {
+        path.with_extension("")
+    }
+}
+
+fn module_directory(path: &Path, package: Option<(&str, &str)>) -> PathBuf {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let target_root = package.is_some_and(|(dir, _)| {
+        let relative = parent.strip_prefix(dir).ok();
+        ["tests", "examples", "benches", "src/bin"]
+            .iter()
+            .any(|dir| relative == Some(Path::new(dir)))
+    });
+    if target_root
+        || path
+            .file_name()
+            .is_some_and(|name| name == "lib.rs" || name == "main.rs")
+    {
+        parent.into()
+    } else {
+        module_path(path)
+    }
+}
+
+fn attach(tree: &SourceTree<'_>, name: &str, selectors: &mut [Found], hits: &mut [SyntaxHit<'_>]) {
+    hits.sort_by_key(|hit| (hit.file.path, hit.bytes.start, hit.selector_index));
+    let mut additions = Vec::new();
+    for items in hits.chunk_by(|a, b| a.file.path == b.file.path) {
+        let file = items[0].file;
+        let Some((root, src)) = file.parse(tree.repo).as_ref().ok().and_then(Source::syntax) else {
+            continue;
+        };
+        let spans: Vec<_> = items
+            .iter()
+            .map(|item| attachments::item_bytes(root, &item.bytes, item.first_line))
+            .collect();
+        let rust = matches!(file.kind, FileKind::Rust);
+        // Whole-file matches already own every import and comment in this file.
+        if !spans
+            .iter()
+            .any(|span| span.start == 0 && span.end == src.len())
+        {
+            additions.extend(
+                attachments::imports(root, src, &spans, rust)
+                    .into_iter()
+                    .map(|(i, span)| (items[i].selector_index, file, span)),
+            );
+            for item in items {
+                if let Some(span) = attachments::comments(root, src, &item.bytes, item.first_line) {
+                    additions.push((item.selector_index, file, span));
+                }
+            }
+        }
+        if let Some(item) = items.iter().find(|item| item.module_file) {
+            let target = Path::new(file.path);
+            let package = tree.rust_package(file.path);
+            for parent in tree.files.iter().filter(|parent| {
+                parent.path != file.path
+                    && matches!(parent.kind, FileKind::Rust)
+                    && tree.rust_package(parent.path) == package
+            }) {
+                let path = Path::new(parent.path);
+                let dir = module_directory(path, package);
+                if let Ok(Source::Rust(source)) = parent.parse(tree.repo) {
+                    let (root, src) = source.syntax();
+                    if !target.starts_with(&dir) && !src.contains("path") {
+                        continue;
+                    }
+                    additions.extend(
+                        attachments::module_declarations(root, src, path, &dir, target)
+                            .into_iter()
+                            .map(|span| (item.selector_index, parent, span)),
+                    );
+                }
+            }
+        }
+    }
+    additions.sort_by_key(|(index, file, (first, _, _))| (file.path, *first, *index));
+    for (index, file, span) in additions {
+        if !selectors
+            .iter()
+            .flat_map(|selector| &selector.matches)
+            .any(|hit| hit.file == file.path && hit.start_line <= span.1 && span.0 <= hit.end_line)
+        {
+            selectors[index]
+                .matches
+                .push(Match::new(name, index, file, span, true));
+        }
+    }
+    for selector in selectors {
+        Match::sort(&mut selector.matches);
+    }
+}
+
+fn resolve_kind<'a>(
+    tree: Option<&'a SourceTree<'a>>,
     name: &str,
     selector_index: usize,
     value: &Value,
+    hits: &mut Vec<SyntaxHit<'a>>,
 ) -> Found {
     let mut found = Found {
         kind: str_of(value, "kind"),
         pathless: true,
         ..Found::default()
     };
+    let first_hit = hits.len();
     let result = (|| -> Result<()> {
         let selector = KindSelector::read(value)?;
         let tree = tree.context("a kind selector needs a commit tree")?;
         let mut errors = vec![];
         let mut handlers = BTreeSet::new();
-        let mut pin = |file: &SourceFile<'_>, (start_line, end_line, node): (_, _, &str)| {
-            found.matches.push(Match {
-                name: name.to_owned(),
-                selector_index,
-                file: file.path.to_owned(),
-                start_line,
-                end_line,
-                blob_sha: file.blob.to_owned(),
-                node_sha256: crate::pins::sha256(node),
-            });
+        let mut pin = |file: &'a SourceFile<'a>, span: Span<'a>, module_file| {
+            found
+                .matches
+                .push(Match::new(name, selector_index, file, span, false));
+            if let Some((_, src)) = file.parse(tree.repo).as_ref().ok().and_then(Source::syntax) {
+                let offset = span.2.as_ptr() as usize - src.as_ptr() as usize;
+                hits.push(SyntaxHit {
+                    file,
+                    bytes: offset..offset + span.2.len(),
+                    first_line: span.0,
+                    selector_index,
+                    module_file,
+                });
+            }
         };
         let mut count = 0;
         for file in tree.files.iter().filter(|f| f.accepts(&selector)) {
@@ -570,6 +725,7 @@ fn resolve_kind(
                     }
                 }
             };
+            let module_file = selector.matches_module_file(package, &modules);
             let places = match file.parse(tree.repo) {
                 Ok(Source::Rust(src)) if selector.is_route() => src
                     .routes(&selector, package, &modules)
@@ -591,8 +747,8 @@ fn resolve_kind(
                 }
             };
             count += places.len();
-            for span in places {
-                pin(file, span);
+            for (index, span) in places.into_iter().enumerate() {
+                pin(file, span, module_file && index == 0);
             }
         }
         if count > 0 && (!selector.expects_one() || count == 1) {
@@ -611,7 +767,7 @@ fn resolve_kind(
                     }
                 }
                 match candidates.as_slice() {
-                    [(file, span)] => pin(file, *span),
+                    [(file, span)] => pin(file, *span, false),
                     [] => {}
                     _ => {
                         let places: Vec<_> = candidates
@@ -643,6 +799,9 @@ fn resolve_kind(
         ensure!(errors.is_empty(), "{}", errors.join("; "));
         Ok(())
     })();
+    if result.is_err() {
+        hits.truncate(first_hit);
+    }
     found.why = result.err().map(|e| format!("{e:#}"));
     found
 }
@@ -1177,7 +1336,7 @@ mod freeze_tests {
             ("store/Cargo.toml", "[package]\nname = 'store'\n"),
             (
                 "store/src/lib.rs",
-                "mod orders;\nmod inline {\n    fn item() {}\n}\n",
+                "#[cfg(test)]\npub mod orders;\nmod inline {\n    fn item() {}\n}\n",
             ),
             ("store/src/orders.rs", "\n//! Orders\nfn item() {}\n\n"),
             ("other/src/orders.rs", "fn other() {}\n"),
@@ -1200,11 +1359,213 @@ mod freeze_tests {
         check(&names, &["orders", "inline"]).unwrap();
         assert_eq!(
             names["orders"].match_places().collect::<Vec<_>>(),
-            [("store/src/orders.rs", 1, 4)]
+            [("store/src/lib.rs", 1, 2), ("store/src/orders.rs", 1, 4)]
         );
         assert_eq!(
             names["inline"].match_places().collect::<Vec<_>>(),
-            [("store/src/lib.rs", 2, 4)]
+            [("store/src/lib.rs", 3, 5)]
+        );
+    }
+
+    #[test]
+    fn attachments_follow_rust_uses_and_leading_comments() {
+        let src = concat!(
+            "use a::Used as Alias;\n",
+            "use a::Shared;\n",
+            "use a::{Both, Outside};\n",
+            "use a::{Inside, Unused};\n",
+            "use a::{Inside, *};\n",
+            "use a::b::{self, Inside};\n",
+            "// disconnected\n",
+            "\n",
+            "/* directly\n",
+            "   above */\n",
+            "// still adjacent\n",
+            "/// Documentation\n",
+            "#[attribute(Alias)]\n",
+            "fn picked() { Shared(); Both(); Inside(); b::call(); }\n",
+            "fn other() { Shared(); Outside(); }\n",
+        );
+        let d = repo(&[("src/lib.rs", src)]);
+        let file = registry(d.path(), &[("pick", json!({"kind":"fn","name":"picked"}))]);
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        check(&names, &["pick"]).unwrap();
+        let matches = &names["pick"].selectors[0].matches;
+        assert_eq!(
+            matches
+                .iter()
+                .map(|m| (m.start_line, m.end_line, m.attached))
+                .collect::<Vec<_>>(),
+            [(1, 1, true), (6, 6, true), (9, 11, true), (12, 14, false)]
+        );
+        for (m, text) in matches.iter().zip([
+            "use a::Used as Alias;",
+            "use a::b::{self, Inside};",
+            "/* directly\n   above */\n// still adjacent",
+        ]) {
+            assert_eq!(m.selector_index, 0);
+            assert_eq!(m.name, "pick");
+            assert_eq!(m.blob_sha, matches[3].blob_sha);
+            assert_eq!(m.node_sha256, crate::pins::sha256(text));
+            assert_eq!(json!(m)["attached"], true);
+        }
+        let ordinary = json!(&matches[3]);
+        assert!(ordinary.get("attached").is_none());
+        assert_eq!(
+            serde_json::from_value::<Match>(ordinary).unwrap(),
+            matches[3]
+        );
+    }
+
+    #[test]
+    fn attachments_follow_whole_script_imports_shared_by_a_name() {
+        let script = concat!(
+            "import { remote as local } from './a';\n",
+            "import defaultValue, {\n   inside, otherExport\n} from './b';\n",
+            "import { shared } from './c';\n",
+            "import { missing } from './d';\n",
+            "import './side-effect';\n",
+            "export function picked() { local(); defaultValue(); inside(); shared(); }\n",
+            "export const alsoPicked = () => otherExport();\n",
+            "function other() { shared(); }\n",
+        );
+        let d = repo(&[("app.ts", script)]);
+        let entries = jsonl_entries(r#"{"name":"pick","value":[{"kind":"fn","name":"alsoPicked"},{"kind":"fn","name":"picked"}]}"#).unwrap().into_values().collect();
+        let names = resolve_at_commit(entries, d.path(), "HEAD").unwrap();
+        check(&names, &["pick"]).unwrap();
+        let selectors = &names["pick"].selectors;
+        assert_eq!(selectors[0].matches.len(), 1);
+        assert_eq!(
+            selectors[1]
+                .matches
+                .iter()
+                .map(|m| (m.start_line, m.end_line, m.attached))
+                .collect::<Vec<_>>(),
+            [(1, 1, true), (2, 4, true), (8, 8, false)]
+        );
+    }
+
+    #[test]
+    fn attachments_follow_only_the_parent_of_a_module_file() {
+        let d = repo(&[
+            ("Cargo.toml", "[package]\nname = 'store'\n"),
+            ("tests/integration.rs", "mod payments;\n"),
+            ("tests/payments.rs", "fn example() {}\n"),
+            (
+                "src/lib.rs",
+                "mod billing {\n  #[cfg(test)]\n  pub mod payments;\n}\n",
+            ),
+            ("src/billing/payments/mod.rs", "fn item() {}\n"),
+            ("src/other.rs", "mod payments;\n"),
+        ]);
+        let file = registry(
+            d.path(),
+            &[
+                (
+                    "billing",
+                    json!({"kind":"module","name":"payments","in":[{"module":"billing"}]}),
+                ),
+                (
+                    "test",
+                    json!({"kind":"module","name":"payments","expect":"some"}),
+                ),
+            ],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        assert_eq!(
+            names["billing"].match_places().collect::<Vec<_>>(),
+            [("src/billing/payments/mod.rs", 1, 1), ("src/lib.rs", 2, 3)]
+        );
+        assert_eq!(
+            names["test"].match_places().collect::<Vec<_>>(),
+            [
+                ("src/billing/payments/mod.rs", 1, 1),
+                ("src/lib.rs", 2, 3),
+                ("tests/integration.rs", 1, 1),
+                ("tests/payments.rs", 1, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn attachments_follow_a_module_declared_with_a_path_attribute() {
+        let d = repo(&[
+            ("src/billing.rs", "#[path = \"alternate/payments.rs\"]\nmod payments;\n"),
+            ("src/alternate/payments.rs", "fn item() {}\n"),
+            ("src/billing/payments.rs", "fn unrelated() {}\n"),
+        ]);
+        let file = registry(d.path(), &[
+            ("actual", json!({"kind":"module","name":"payments","in":[{"module":"alternate"}]})),
+            ("unrelated", json!({"kind":"module","name":"payments","in":[{"module":"billing"}]})),
+        ]);
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        assert_eq!(
+            names["actual"].match_places().collect::<Vec<_>>(),
+            [("src/alternate/payments.rs", 1, 1), ("src/billing.rs", 1, 2)]
+        );
+        assert_eq!(
+            names["unrelated"].match_places().collect::<Vec<_>>(),
+            [("src/billing/payments.rs", 1, 1)]
+        );
+    }
+
+    #[test]
+    fn attachments_cut_imports_from_the_side_where_the_name_is_used() {
+        let d = repo(&[
+            ("src/lib.rs", "use a::old;\nfn picked() { old(); }\n"),
+            (
+                FILE,
+                r#"{"pay":{"pick":{"$value":[{"kind":"fn","name":"picked"}]}}}"#,
+            ),
+        ]);
+        let p = d.path();
+        std::fs::write(
+            p.join("src/lib.rs"),
+            "use a::new;\nfn picked() { new(); }\n",
+        )
+        .unwrap();
+        git(
+            p,
+            &[
+                "-c",
+                "user.name=Names test",
+                "-c",
+                "user.email=names@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qam",
+                "replace import",
+            ],
+            &[],
+            None,
+        )
+        .unwrap();
+
+        let (base, wip) = resolve_for_cut(None, p, "HEAD^", "HEAD").unwrap();
+        let units = crate::tree::units(p, "HEAD^", "HEAD").unwrap();
+        let records = crate::qual::parse(
+            r#"{"metabox":"1","type":"annotation","subject":"pay.pick","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"intent","body":{"kind":"intent","summary":"A symbol","tags":["quality:pick"]}}"#,
+        );
+        let (plan, report) = crate::plan::from_intents_with_base(
+            &units,
+            &records,
+            "HEAD^",
+            None,
+            &[],
+            &wip,
+            &base,
+            "HEAD",
+        )
+        .unwrap();
+        let cut = crate::cut::Cut::parse(&plan).unwrap();
+        assert!(cut.fridge.take.is_empty());
+        assert_eq!(cut.matches["pick"], report.matches);
+        assert_eq!(report.matches.len(), 2);
+        assert!(report.matches[0].attached);
+        assert_eq!(
+            report.matches[0].node_sha256,
+            crate::pins::sha256("use a::new;")
         );
     }
 
@@ -1686,7 +2047,7 @@ mod freeze_tests {
             ("method", "a/src/app.ts", 2, 2),
             ("expression", "a/src/app.ts", 3, 3),
             ("js", "a/src/main.js", 1, 1),
-            ("js-test", "a/src/app.test.mjs", 1, 2),
+            ("js-test", "a/src/app.test.mjs", 2, 2),
             ("ts-test", "a/src/app.test.ts", 2, 2),
             ("suite", "a/src/app.test.ts", 1, 3),
             ("tsx", "a/src/view.tsx", 1, 4),
@@ -1695,7 +2056,11 @@ mod freeze_tests {
             ("nested-fn", "a/src/view.tsx", 2, 2),
         ] {
             check(&names, &[name]).unwrap();
-            let m = &names[name].selectors[0].matches[0];
+            let m = names[name].selectors[0]
+                .matches
+                .iter()
+                .find(|m| !m.attached)
+                .unwrap();
             assert_eq!(
                 (m.file.as_str(), m.start_line, m.end_line),
                 (file, first, last),
@@ -1707,7 +2072,7 @@ mod freeze_tests {
             crate::pins::sha256(export)
         );
         assert_eq!(
-            names["js-test"].selectors[0].matches[0].node_sha256,
+            names["js-test"].selectors[0].matches[1].node_sha256,
             crate::pins::sha256(test)
         );
         let error = check(&names, &["ambiguous", "not-jsx"])
@@ -1780,6 +2145,7 @@ mod freeze_tests {
                     "fn router() {\n",
                     "    Router::new()\n",
                     "        .route(\"/api/boom\", axum::routing::get(boom));\n",
+                    "    // The other route.\n",
                     "    Router::new().route(r\"/api/other\", post(closure::handler));\n",
                     "    Router::new().route(\"/api/second\", get(boom));\n",
                     "}\n",
@@ -1828,16 +2194,23 @@ mod freeze_tests {
         assert_eq!(
             spans("boom"),
             [
-                ("server/src/routes.rs", 2, 3),
-                ("server/src/handlers.rs", 1, 1)
+                ("server/src/handlers.rs", 1, 1),
+                ("server/src/routes.rs", 2, 3)
             ]
         );
-        assert_eq!(spans("other"), [("server/src/routes.rs", 4, 4)]);
+        assert_eq!(
+            spans("other"),
+            [
+                ("server/src/routes.rs", 4, 4),
+                ("server/src/routes.rs", 5, 5)
+            ]
+        );
+        assert!(names["other"].selectors[0].matches[0].attached);
         assert_eq!(
             spans("second"),
             [
-                ("server/src/routes.rs", 5, 5),
-                ("server/src/handlers.rs", 1, 1)
+                ("server/src/handlers.rs", 1, 1),
+                ("server/src/routes.rs", 6, 6)
             ]
         );
         let error = check(&names, &["both", "wrong-method"])
