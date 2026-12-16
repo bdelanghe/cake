@@ -145,6 +145,13 @@ commit give the same commit ids wherever and whenever they are baked. So the has
 requests. A plan whose pull requests all already match has no requests, and its request hash is the constant sha256 of `[]`;
 its order's hash is still its own, through the commit lines.
 
+What signed-serve pushes is signed. The order names the unsigned baked commit; once Bobby's signed order is checked, signed-serve
+makes each commit the slice adds on the plan's base again with `git commit-tree -S` under the serving user's own git signing key
+(the same tree, author, committer, dates and message, on the signed copy of its parent) and pushes that. Before the push every
+one of those commits must verify as a good signature (`git log --format=%G?` is `G`); anything else refuses the order with nothing
+pushed, and there is no unsigned fallback (`crates/cake/src/signed_commits.rs`). An ssh signature is deterministic, so the same
+baked commit signs to the same commit, and a listing that finds origin already holding the signed copy calls the branch unchanged.
+
 ### What a plan-wide signature authorises, and nothing more
 - **Which repository:** the one named in the order, and only if it is in the targets file. Branches go to `origin` of that target's clone.
 - **How many branches, each force-pushed:** exactly `<N>`, one per slice, each named `pr/*`, `stack/*` or `cake/*`. Each is pushed

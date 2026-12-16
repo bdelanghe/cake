@@ -45,6 +45,28 @@ fn world() -> World {
     git(&work, &["init", "-q", "-b", "main"]);
     git(&work, &["config", "user.email", "t@t"]);
     git(&work, &["config", "user.name", "t"]);
+    // the approver's signing key is a throwaway one, trusted by this clone alone (never the
+    // host's): signed-serve signs what it pushes with it; the world's own commits stay unsigned
+    let key = root.join("signing-key");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let pubkey = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    std::fs::write(root.join("allowed-signers"), format!("t@t {pubkey}")).unwrap();
+    for (k, v) in [
+        ("commit.gpgsign", "false".to_string()),
+        ("gpg.format", "ssh".to_string()),
+        ("user.signingkey", key.display().to_string()),
+        (
+            "gpg.ssh.allowedSignersFile",
+            root.join("allowed-signers").display().to_string(),
+        ),
+    ] {
+        git(&work, &["config", k, &v]);
+    }
     std::fs::write(work.join("a.txt"), "a\n").unwrap();
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-qm", "base"]);
@@ -289,6 +311,16 @@ fn when_a_pull_is_created(w: &World, command: &str) {
     script(&w.gh, &body.replace(old, &new));
 }
 
+/// What origin holds for `branch`, checked to be the approver's signed copy of `baked`: the same
+/// tree, author and message, and a signature git verifies as good (`%G?` is `G`).
+fn signed_copy_on_origin(w: &World, branch: &str, baked: &str) -> String {
+    let held = git(&w.origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    let f = |c: &str| git(&w.work, &["log", "-1", "--format=%T %an %ae %ad %B", c]);
+    assert_eq!(f(&held), f(baked), "{branch}: {held} is not a copy of {baked}");
+    assert_eq!(git(&w.work, &["log", "-1", "--format=%G?", &held]), "G", "{branch}: {held}");
+    held
+}
+
 fn cake_branches_on_origin(w: &World) -> String {
     git(
         &w.origin,
@@ -355,6 +387,42 @@ fn bobbys_signed_order_bakes_pushes_serves_and_replies_with_the_link() {
     serve(&w);
     let after = std::fs::read_to_string(&w.log).unwrap();
     assert!(!after[before..].contains("chitin say"), "{after}");
+}
+
+/// A served branch carries only commits signed by the approver: signed-serve signs what it pushes,
+/// and a commit git does not verify as signed (here the key is no longer trusted) is never pushed,
+/// with no unsigned fallback; the reply says why and no pull request is touched.
+#[test]
+fn a_slice_whose_commits_do_not_verify_as_signed_is_never_pushed() {
+    let w = world();
+    let commits = baked_commits(&w);
+    let sha = plan_sha(&w);
+    let allowed = w.state.parent().unwrap().join("allowed-signers");
+    let trusted = std::fs::read_to_string(&allowed).unwrap();
+    std::fs::write(&allowed, "").unwrap();
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(
+        calls.contains("chitin say --as cake-serve bobby pr/1: nothing was sent: ")
+            && calls.contains("not every commit is signed by the approver"),
+        "{calls}"
+    );
+    assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
+    assert!(!calls.contains("-X POST"), "{calls}");
+    // trusted again, the same order is carried out, and origin holds the signed copy
+    std::fs::write(&allowed, trusted).unwrap();
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m2", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {sha}")})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert!(calls.contains("bobby pr/1: served https://github.com/o/r/pull/7"), "{calls}");
+    signed_copy_on_origin(&w, "cake/pr/1", &commits[0]);
 }
 
 #[test]
@@ -1198,12 +1266,13 @@ fn signed_orders_plan_order_prints_one_line_that_signed_serve_accepts() {
         "refs/heads/cake/pr/1\nrefs/heads/cake/pr/2",
         "{calls}"
     );
-    // origin now has the baked commits, and the listing, which asks origin, says so
+    // origin now has the baked commits, signed, and the listing, which asks origin, says so
     let again = plan_order_listing(&w);
     for (n, c) in [(1, &commits[0]), (2, &commits[1])] {
+        let held = signed_copy_on_origin(&w, &format!("cake/pr/{n}"), c);
         assert!(
             again.contains(&format!(
-                "# o/r pr/{n}: branch cake/pr/{n}, origin has {c}, pushed as {c}: unchanged\n"
+                "# o/r pr/{n}: branch cake/pr/{n}, origin has {held}, pushed as {c}: unchanged\n"
             )),
             "{again}"
         );
@@ -1241,11 +1310,7 @@ fn the_listing_reads_origin_itself_so_a_branch_the_clone_never_fetched_is_not_ca
     serve(&w);
     let calls = std::fs::read_to_string(&w.log).unwrap();
     assert!(calls.contains("bobby o/r: all 2 slices served"), "{calls}");
-    assert_eq!(
-        git(&w.origin, &["rev-parse", "refs/heads/cake/pr/2"]),
-        commits[1],
-        "{calls}"
-    );
+    signed_copy_on_origin(&w, "cake/pr/2", &commits[1]);
 }
 
 #[test]
@@ -1545,6 +1610,16 @@ fn served_from_a_box(w: &World, on_box: &str, url: Option<&str>) -> std::path::P
     );
     git(&serving, &["config", "user.email", "t@t"]);
     git(&serving, &["config", "user.name", "t"]);
+    // the serving clone signs what it serves with the world's throwaway approver key
+    for k in [
+        "commit.gpgsign",
+        "gpg.format",
+        "user.signingkey",
+        "gpg.ssh.allowedSignersFile",
+    ] {
+        let v = git(&w.work, &["config", k]);
+        git(&serving, &["config", k, &v]);
+    }
     let the_box = root.join("box.git");
     git(root, &["init", "-q", "--bare", the_box.to_str().unwrap()]);
     git(
@@ -2354,7 +2429,7 @@ fn a_wip_branch_is_read_at_origins_head_and_the_signed_order_bakes_that_commit()
         calls.contains("chitin say --as cake-serve bobby pr/1: served https://github.com/o/r/pull/7"),
         "{calls}"
     );
-    assert_eq!(git(&w.origin, &["rev-parse", "refs/heads/cake/pr/1"]), commit, "{calls}");
+    let commit = signed_copy_on_origin(&w, "cake/pr/1", &commit);
     // the clax slice's own workspace: the member it lacks is gone, its lock still loads
     let toml = git(&w.origin, &["show", &format!("{commit}:Cargo.toml")]);
     assert!(toml.contains("crates/clax-bot") && !toml.contains("\"crates/clax-fleet\""), "{toml}");

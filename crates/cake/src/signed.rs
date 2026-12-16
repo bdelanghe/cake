@@ -422,6 +422,21 @@ fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+/// The commit the plan's base names in the serving clone: what a slice's commits are made on.
+fn plan_base(t: &Target) -> Result<String> {
+    let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
+        .with_context(|| format!("read plan {}", t.plan.display()))?;
+    let base = cut.meta.base.as_deref().unwrap_or("main");
+    Ok(run(
+        &t.clone,
+        "git",
+        &["rev-parse", "--verify", "-q", &format!("{base}^{{commit}}")],
+    )
+    .with_context(|| format!("the plan's base `{base}` in {}", t.clone.display()))?
+    .trim()
+    .to_string())
+}
+
 /// The plan's base must resolve to a commit in the serving clone: a base such as `gh/main` that
 /// exists only in the clone the plan was cut in makes every `serve pr` here fail late, after
 /// someone has signed. Checked when orders are listed and again before anything is carried out,
@@ -616,6 +631,9 @@ pub struct Branch {
     pub commit: String,
     /// the commit origin holds for that branch (`git ls-remote origin`), `None` when it has none
     pub was: Option<String>,
+    /// `was` is the signed copy of `commit` (`signed_commits::is_signed_copy`): what serving it
+    /// pushes is already there
+    pub was_signed: bool,
     /// the slice's own request hash (`slice_plan_hash`): its `--expect-plan` when it is sent
     pub requests_sha256: String,
     /// what those requests do, for the signer (`effects`)
@@ -908,12 +926,17 @@ fn branch_of(t: &Target, slice: &str, baked: &Value, own: Own) -> Result<Branch>
     // what origin holds for the branch now: listed for the signer, hashed, and the lease
     let was = remote_head(t, &branch)
         .with_context(|| format!("{slice}: read origin for its branch {branch}"))?;
+    let base = plan_base(t)?;
+    let was_signed = was
+        .as_deref()
+        .is_some_and(|w| crate::signed_commits::is_signed_copy(&t.clone, w, &commit, &base));
     let (requests_sha256, effects, acts) = own;
     Ok(Branch {
         slice: slice.into(),
         branch,
         commit,
         was,
+        was_signed,
         requests_sha256,
         effects,
         acts,
@@ -1140,7 +1163,7 @@ enum Push {
 fn push_of(b: &Branch) -> Push {
     match b.was.as_deref() {
         None => Push::New,
-        Some(c) if c == b.commit => Push::Unchanged,
+        Some(c) if c == b.commit || b.was_signed => Push::Unchanged,
         Some(_) => Push::Replaced,
     }
 }
@@ -1788,10 +1811,15 @@ fn send_slice(
             k.commit
         );
     }
-    // what the push expects origin to hold, and what it pushes
-    let (lease, source) = (k.was.as_deref().unwrap_or(""), &k.commit);
     let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
+    // the kept commit, signed now (this is Bobby's order), and every commit it adds on the plan's
+    // base verified as signed before anything is pushed: never an unsigned fallback
+    let base = plan_base(t)?;
+    let signed = crate::signed_commits::sign(&t.clone, &k.commit, &base)?;
+    crate::signed_commits::require_signed(&t.clone, &signed, &base)?;
+    // what the push expects origin to hold, and what it pushes
+    let (lease, source) = (k.was.as_deref().unwrap_or(""), &signed);
     let push = cake_core::trunk::push_args(
         "signed-serve",
         &cake_core::trunk::Push {
@@ -2207,6 +2235,7 @@ mod tests {
             branch: format!("cake/{slice}"),
             commit: commit.into(),
             was: was.map(String::from),
+            was_signed: false,
             requests_sha256: "b".repeat(64),
             effects: vec![],
             acts: vec![],
