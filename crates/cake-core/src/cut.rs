@@ -11,6 +11,9 @@ pub struct Cut {
     /// The fridge: hunks held back, with a reason (`[fridge]`; the old `[box]` and `[hold]` are accepted).
     #[serde(alias = "box", alias = "hold", rename = "fridge")]
     pub fridge: Hold,
+    /// Frozen registry matches keyed by quality, including qualities without a slice.
+    #[serde(default)]
+    pub matches: std::collections::BTreeMap<String, Vec<crate::names::Match>>,
     /// The selection of each named selector the slices `selects`, by name: not in the plan's
     /// text, but resolved over the diff by [`crate::selector::attached`] before `resolve` reads it.
     #[serde(skip)]

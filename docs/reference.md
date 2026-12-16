@@ -164,6 +164,7 @@ Lines are compared by path, side and text key, never by number: a rebase that on
 
 - `ice` prints the table after its `selector` lines (`pressure: none` when there is nothing to say), on a refusal too; `--json` adds `pressure`, the rows.
 - `show` prints a `pressure` section with each slice's rows (and `no owner`); `--json` adds `pressure`, a list of `{slice, rows}`.
+- The [names registry](selector-layers.md) accepts pathless Rust kind selectors. Plan freeze checks their matches at the wip commit and pins them in the report and plan hash.
 - A selecting slice's PR inputs hash (`qual::Fields::inputs`, `cake-pr/4`) covers the selector files, their spans and line counts, and its grew, shrank, vanished and overlap rows against the lock on disk; a slice that only takes hashes as before. Neither the selectors nor the hash are printed in the PR text.
 - A slice's PR body (`crates/cake-core/src/qual.rs`) cites the first intent, summarizes the changed paths, lists checks from the intents, and names the base and any branch above it. Open claim records supply labels. `cake serve pr` appends its marker as an HTML comment.
 

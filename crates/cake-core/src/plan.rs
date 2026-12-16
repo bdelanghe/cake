@@ -1,6 +1,8 @@
 //! `plan` (draft a cut file from the wip), `show` (the whole cake: owners and their hunks) and
 //! `move` (send one hunk to another owner by editing the cut file).
 
+use std::collections::BTreeMap;
+
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 
@@ -438,6 +440,8 @@ pub struct IntentReport {
     /// (slice, name, file, first line, last line): each name's places at that commit, which
     /// decided the slice's hunks.
     pub regions: Vec<(String, String, String, usize, usize)>,
+    /// Pathless selector matches pinned at the wip commit.
+    pub matches: Vec<crate::names::Match>,
 }
 
 /// One quality: the intents that share a `quality:<slug>` tag, the records tagged
@@ -786,7 +790,9 @@ pub fn from_intents(
     if let Err(e) = crate::names::check(names, &cited) {
         refused.push(format!("{e:#}"));
     }
+    let mut matches = BTreeMap::new();
     for (i, p) in purposes.iter().enumerate() {
+        let mut pins = vec![];
         for n in &p.names {
             if let Some(q) = purposes[..i].iter().find(|q| q.names.contains(n)) {
                 refused.push(format!("{n}: cited by {} and {}", q.id, p.id));
@@ -795,6 +801,16 @@ pub fn from_intents(
                 rep.regions
                     .push((p.id.clone(), n.clone(), f.clone(), *a, *b));
             }
+            pins.extend(
+                names[n]
+                    .selectors
+                    .iter()
+                    .flat_map(|s| s.matches.iter().cloned()),
+            );
+        }
+        if !pins.is_empty() {
+            rep.matches.extend(pins.iter().cloned());
+            matches.insert(p.id.as_str(), pins);
         }
     }
     // each hunk's owners, line by line ([`assign`]); a line two qualities reach refuses the cut
@@ -921,6 +937,10 @@ pub fn from_intents(
         }
     }
     out += &format!("\n[fridge]\ntake = [{}]\n", list(&rep.fridge));
+    if !matches.is_empty() {
+        out.push('\n');
+        out += &toml::to_string(&BTreeMap::from([("matches", matches)]))?;
+    }
     Ok((out, rep))
 }
 

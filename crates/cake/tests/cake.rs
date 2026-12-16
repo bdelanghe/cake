@@ -3323,3 +3323,53 @@ fn with_no_plan_file_the_plan_is_derived_from_the_intent_records() {
     let o = run(&["toss", "changes"]);
     assert!(!o.status.success());
 }
+
+#[test]
+fn derived_plan_reports_and_pins_rust_kind_matches() {
+    let d = repo();
+    let p = d.path();
+    let registry = tempfile::tempdir().unwrap();
+    let owner = registry.path().join("test-owner");
+    std::fs::create_dir(&owner).unwrap();
+    let file = owner.join("test-repo.jsonl");
+    let contents = b"{\"name\":\"quality\",\"value\":[{\"kind\":\"fn\",\"name\":\"greet\"}]}\n";
+    std::fs::write(&file, contents).unwrap();
+    let record = intent("i1", "quality", "A user can greet").replace(
+        r#""kind":"intent""#,
+        r#""kind":"intent","tags":["quality:greet"]"#,
+    );
+    std::fs::write(p.join(".qual"), record + "\n").unwrap();
+    let node = "fn greet() {}";
+    std::fs::write(p.join("greet.rs"), format!("/// greet\n{node}\n")).unwrap();
+    git(p, &["add", ".qual", "greet.rs"]);
+    git(p, &["commit", "-qm", "Add a greeting"]);
+    let o = cake_bin()
+        .current_dir(p)
+        .env("CAKE_NAMES_DIR", registry.path())
+        .args(["plan", "--from-intents", "--json", "--wip", "wip"])
+        .args(["--github-repo", "test-owner/test-repo"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let cut = Cut::parse(v["plan"].as_str().unwrap()).unwrap();
+    let blob = Command::new("git")
+        .current_dir(p)
+        .args(["rev-parse", "wip:greet.rs"])
+        .output()
+        .unwrap();
+    assert!(blob.status.success());
+    let expected = serde_json::json!([{
+        "name": "quality", "selector_index": 0, "file": "greet.rs",
+        "start_line": 1, "end_line": 2,
+        "blob_sha": String::from_utf8(blob.stdout).unwrap().trim(),
+        "node_sha256": cake_core::pins::sha256(node),
+    }]);
+    assert_eq!(v["report"]["matches"], expected);
+    assert_eq!(
+        serde_json::to_value(&cut.matches["greet"]).unwrap(),
+        expected
+    );
+    assert!(cut.fridge.take.iter().any(|take| take == "greet.rs"));
+    assert_eq!(std::fs::read(&file).unwrap(), contents);
+}

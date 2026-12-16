@@ -472,6 +472,12 @@ fn say_derived(rep: &cake_core::plan::IntentReport, chained: &[(String, String)]
     for (s, n, f, a, b) in &rep.regions {
         eprintln!("  {s}: {n} is {f}:{a}-{b}");
     }
+    for m in &rep.matches {
+        eprintln!(
+            "  {} selector {}: {}:{}-{}",
+            m.name, m.selector_index, m.file, m.start_line, m.end_line
+        );
+    }
     for (id, intents) in &rep.no_hunks {
         eprintln!(
             "no hunks: {id} (intent {}): its names' places meet no change",
@@ -580,6 +586,7 @@ fn derived_wants(
         };
         let mut sel = cake_core::qual::Selected {
             selectors: vec![],
+            matches: cut.matches.get(&w.slice).cloned().unwrap_or_default(),
             pressure: pressure
                 .rows
                 .iter()
@@ -3968,10 +3975,19 @@ fn main() -> Result<()> {
                 let edits = cake_gh::stack_line_updates(&ws, &gh_repo, &open_prs, &requests);
                 requests.extend(edits);
             }
-            // the plan's identity: sha256 of the exact requests (as the dry run prints them in
-            // --json). --expect-plan <sha> refuses, before anything is read or sent, unless the
-            // requests about to be served are byte-for-byte the ones that were approved.
-            let plan_sha256 = cake_core::pins::sha256(&serde_json::to_string(&requests)?);
+            // Signed plans pin the exact requests and the registry matches for the selected
+            // qualities. Preserve the request digest for plans without pathless selectors.
+            let matches: std::collections::BTreeMap<_, _> = cut
+                .matches
+                .iter()
+                .filter(|(id, _)| only.is_empty() || only.contains(id))
+                .collect();
+            let inputs = if matches.is_empty() {
+                serde_json::to_string(&requests)?
+            } else {
+                serde_json::to_string(&json!({"requests": requests, "matches": matches}))?
+            };
+            let plan_sha256 = cake_core::pins::sha256(&inputs);
             valued(&args, "--expect-plan")?;
             let expect = arg(&args, "--expect-plan", "");
             if !expect.is_empty() && expect != plan_sha256 {
@@ -4115,7 +4131,7 @@ fn main() -> Result<()> {
             }
             if as_json {
                 show(
-                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "differences": differences, "branches": branches, "bodies": bodies, "held": unrendered, "ready": ready, "stacks_apart": stacks_apart}),
+                    json!({"iced": true, "dry_run": true, "plan_sha256": plan_sha256, "requests": requests, "matches": matches, "differences": differences, "branches": branches, "bodies": bodies, "held": unrendered, "ready": ready, "stacks_apart": stacks_apart}),
                 );
             } else {
                 // --bodies: each slice's derived title and body first

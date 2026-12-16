@@ -439,6 +439,7 @@ const LABELLED: [&str; 3] = ["blocker", "fail", "concern"];
 #[derive(Debug, Clone, Default)]
 pub struct Selected {
     pub selectors: Vec<(crate::selector::Selector, crate::selector::Record)>,
+    pub matches: Vec<crate::names::Match>,
     pub pressure: Vec<crate::pressure::Row>,
 }
 
@@ -555,6 +556,9 @@ pub fn render(
                 .collect::<Vec<_>>()
         );
         inputs["since"] = serde_json::json!(since);
+    }
+    if !sel.matches.is_empty() {
+        inputs["matches"] = serde_json::json!(sel.matches);
     }
     let inputs = crate::pins::sha256(&inputs.to_string());
     let mut labels = vec!["cake".to_string()];
