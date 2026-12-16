@@ -1,7 +1,7 @@
 //! `plan` (draft a cut file from the wip), `show` (the whole cake: owners and their hunks) and
 //! `move` (send one hunk to another owner by editing the cut file).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
@@ -442,6 +442,9 @@ pub struct IntentReport {
     pub regions: Vec<(String, String, String, usize, usize)>,
     /// Pathless selector matches pinned at the wip commit.
     pub matches: Vec<crate::names::Match>,
+    /// (name, file) for data shared with unmatched items at the wip commit.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub shared_data: BTreeSet<(String, String)>,
 }
 
 /// One quality: the intents that share a `quality:<slug>` tag, the records tagged
@@ -856,6 +859,12 @@ pub fn from_intents_with_base(
                     .selectors
                     .iter()
                     .flat_map(|s| s.matches.iter().cloned()),
+            );
+            rep.shared_data.extend(
+                names[n]
+                    .shared_data
+                    .iter()
+                    .map(|file| (n.clone(), file.clone())),
             );
         }
         if !pins.is_empty() {

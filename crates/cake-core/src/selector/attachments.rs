@@ -228,6 +228,61 @@ fn local_path(base: &Path, path: &Path) -> Option<PathBuf> {
     Some(normalized)
 }
 
+/// Resolve literal paths using the directory that the source construct reads from.
+pub(crate) fn data_paths(
+    root: Node<'_>,
+    src: &str,
+    directory: &Path,
+    crate_root: Option<&Path>,
+    rust: bool,
+) -> Vec<(Range<usize>, String)> {
+    nodes(root)
+        .filter_map(|node| {
+            let literal = &src[node.byte_range()];
+            let (base, value) = if rust {
+                if !matches!(node.kind(), "string_literal" | "raw_string_literal") {
+                    return None;
+                }
+                let value = syn::parse_str::<syn::LitStr>(literal).ok()?.value();
+                let invocation = std::iter::successors(node.parent(), Node::parent)
+                    .find(|parent| parent.kind() == "macro_invocation");
+                let include = invocation
+                    .and_then(|call| call.child_by_field_name("macro"))
+                    .and_then(|mac| src[mac.byte_range()].rsplit("::").next())
+                    .is_some_and(|name| {
+                        matches!(name, "include_str" | "include_bytes" | "include")
+                    });
+                (if include { directory } else { crate_root? }, value)
+            } else {
+                if node.kind() != "string"
+                    && !(node.kind() == "template_string"
+                        && children(node).all(|n| n.kind() != "template_substitution"))
+                {
+                    return None;
+                }
+                let value = super::web::string_value(literal)?;
+                let import = node.parent().is_some_and(|parent| {
+                    parent.kind() == "import_statement"
+                        || (parent.kind() == "arguments"
+                            && parent.parent().is_some_and(|call| {
+                                call.child_by_field_name("function")
+                                    .is_some_and(|name| name.kind() == "import")
+                            }))
+                });
+                if import && !value.starts_with("./") && !value.starts_with("../") {
+                    return None;
+                }
+                (directory, value)
+            };
+            if value.is_empty() || value.chars().any(char::is_control) {
+                return None;
+            }
+            let path = local_path(base, Path::new(&value))?;
+            Some((node.byte_range(), path.into_os_string().into_string().ok()?))
+        })
+        .collect()
+}
+
 /// Inline ancestors add directories. A literal path attribute can override the
 /// conventional module filename.
 pub(crate) fn module_declarations<'a>(

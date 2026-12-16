@@ -149,6 +149,18 @@ and an `attached: true` flag. Match records sort by file and start line.
   declaration, including visibility and outer attributes such as `#[cfg(test)]`.
 - Consecutive `//` or `/* */` comments directly above an item follow it. A blank
   line ends the block. Doc comments stay in the item's span.
+- A matched Rust or script test, module or fn (the helper a test reads its data
+  through, or code that embeds it) follows literal paths to UTF-8 data
+  files in the frozen tree. Rust resolves literals from the nearest `Cargo.toml`,
+  and `include_str!`, `include_bytes!` and `include!` from the source file's
+  directory. Scripts resolve local reads and relative imports from the script's
+  directory. A directory literal covers all data files beneath it. Each
+  attachment spans the whole file and hashes its text. If an unmatched item
+  in the same crate or npm package names the file, the resolve report lists it
+  as `shared data` and the resolver skips the attachment. A literal that names
+  the repository root, a whole crate or package directory, or a directory that
+  holds the naming file's own crate attaches nothing (`".."` from a test would
+  name everything); a sibling crate's fixture directory is fine.
 
 ## Cut from matches
 
@@ -191,7 +203,7 @@ test, or component. These legacy spans have remaining gaps.
 
 | Name | Files and spans with gaps |
 |---|---|
-| `pay.bought-credits` | `docs/contract.md`, `crates/clax-core/tests/toolpath/history.json` and the JSON/JSONL snapshots in `crates/clax-core/tests/toolpath/expected/`. Audit macro entries in `crates/clax-core/src/audit/mod.rs`, the standalone SQL text in `crates/clax-store/src/credits.rs`, and the module declaration in `crates/clax-server/tests/integration.rs`. |
+| `pay.bought-credits` | `docs/contract.md`, audit macro entries in `crates/clax-core/src/audit/mod.rs`, the standalone SQL text in `crates/clax-store/src/credits.rs`, and the module declaration in `crates/clax-server/tests/integration.rs`. |
 | `pay.purchase-routes` | `docs/contract.md`, `docs/usage.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, `web/playwright.demo.config.ts` and `web/shell/src/purchase-states-cases.json`. Shared imports in `crates/clax-server/src/router.rs`, guard entries in `crates/clax-server/src/routes/guards.rs`, and isolated comments or assertions in the route and feedback files. |
 | `pay.stripe-webhook` | `docs/contract.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, and guard entries in `crates/clax-server/src/routes/guards.rs`. |
 | `pay.usage-banner` | `web/shell/index.html`, shared imports, type and constant spans in `web/shell/src/api.ts`, `web/shell/src/bot/meter.ts`, `web/shell/src/bot/send.svelte.ts`, `web/shell/src/settings/screens.ts` and `web/shell/src/view/send-menu.ts`, and the screen registration in `web/shell/src/settings/Settings.svelte`. |

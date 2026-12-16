@@ -182,7 +182,7 @@ fn test_statement<'t>(node: Node<'t>, src: &str) -> Option<(String, Node<'t>)> {
 }
 
 // The syntax tree has validated the literal. Decode its escapes for exact and regex matching.
-fn string_value(literal: &str) -> Option<String> {
+pub(super) fn string_value(literal: &str) -> Option<String> {
     let mut chars = literal
         .get(1..literal.len().checked_sub(1)?)?
         .chars()

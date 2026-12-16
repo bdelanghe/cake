@@ -44,6 +44,9 @@ pub struct Places {
     pub notes: Vec<String>,
     /// Each selector's own places, in registry order: what [`check`] compares.
     pub selectors: Vec<Found>,
+    /// Data named by both a matched and an unmatched item in the same source scope.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub shared_data: BTreeSet<String>,
 }
 
 /// One selector of a name at a commit, with its legacy places or pathless matches.
@@ -79,17 +82,17 @@ impl Match {
     fn new(
         name: &str,
         selector_index: usize,
-        file: &SourceFile<'_>,
+        file: (&str, &str),
         (start_line, end_line, text): Span<'_>,
         attached: bool,
     ) -> Self {
         Self {
             name: name.to_owned(),
             selector_index,
-            file: file.path.to_owned(),
+            file: file.0.to_owned(),
             start_line,
             end_line,
-            blob_sha: file.blob.to_owned(),
+            blob_sha: file.1.to_owned(),
             node_sha256: crate::pins::sha256(text),
             attached,
         }
@@ -334,6 +337,7 @@ fn resolve_entries(
         }
         if let Some(tree) = tree {
             attach(tree, &name, &mut p.selectors, &mut hits);
+            attach_data(tree, &name, &mut p, &hits);
         }
         out.insert(name, p);
     }
@@ -345,6 +349,7 @@ struct SourceFile<'a> {
     blob: &'a str,
     kind: FileKind,
     source: OnceCell<Result<Source>>,
+    data_paths: OnceCell<Vec<(Range<usize>, String)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -435,6 +440,13 @@ struct SourceTree<'a> {
     files: Vec<SourceFile<'a>>,
     packages: BTreeMap<&'a str, String>,
     npm: BTreeMap<&'a str, NpmManifest<'a>>,
+    cargo_dirs: BTreeSet<&'a str>,
+    data: BTreeMap<&'a str, DataFile<'a>>,
+}
+
+struct DataFile<'a> {
+    blob: &'a str,
+    text: OnceCell<Option<String>>,
 }
 
 impl<'a> SourceTree<'a> {
@@ -442,6 +454,8 @@ impl<'a> SourceTree<'a> {
         let mut files = vec![];
         let mut packages = BTreeMap::new();
         let mut npm = BTreeMap::new();
+        let mut cargo_dirs = BTreeSet::new();
+        let mut data = BTreeMap::new();
         for entry in listing.split_terminator('\0') {
             let Some((head, path)) = entry.split_once('\t') else {
                 bail!("invalid git ls-tree entry");
@@ -459,8 +473,11 @@ impl<'a> SourceTree<'a> {
                     blob,
                     kind,
                     source: OnceCell::new(),
+                    data_paths: OnceCell::new(),
                 });
-            } else if leaf == "package.json" {
+                continue;
+            }
+            if leaf == "package.json" {
                 npm.insert(
                     dir,
                     NpmManifest {
@@ -469,6 +486,7 @@ impl<'a> SourceTree<'a> {
                     },
                 );
             } else if leaf == "Cargo.toml" {
+                cargo_dirs.insert(dir);
                 let text = git(repo, &["cat-file", "blob", blob], &[], None)?;
                 let manifest: toml::Table = toml::from_str(&text)
                     .with_context(|| format!("read {path} at the frozen commit"))?;
@@ -480,6 +498,13 @@ impl<'a> SourceTree<'a> {
                     packages.insert(dir, name.to_owned());
                 }
             }
+            data.insert(
+                path,
+                DataFile {
+                    blob,
+                    text: OnceCell::new(),
+                },
+            );
         }
         files.sort_by_key(|file| file.path);
         Ok(Self {
@@ -487,7 +512,61 @@ impl<'a> SourceTree<'a> {
             files,
             packages,
             npm,
+            cargo_dirs,
+            data,
         })
+    }
+
+    fn manifest_dir(&self, path: &str, rust: bool) -> Option<&'a str> {
+        Path::new(path).ancestors().skip(1).find_map(|dir| {
+            let dir = dir.to_str()?;
+            if rust {
+                self.cargo_dirs.get(dir).copied()
+            } else {
+                self.npm.get_key_value(dir).map(|(dir, _)| *dir)
+            }
+        })
+    }
+
+    fn paths_in<'f>(&self, file: &'f SourceFile<'a>) -> &'f [(Range<usize>, String)] {
+        file.data_paths.get_or_init(|| {
+            let Some((root, src)) = file.parse(self.repo).as_ref().ok().and_then(Source::syntax)
+            else {
+                return Vec::new();
+            };
+            let rust = matches!(file.kind, FileKind::Rust);
+            let directory = Path::new(file.path)
+                .parent()
+                .unwrap_or_else(|| Path::new(""));
+            let crate_root = rust.then(|| self.manifest_dir(file.path, true)).flatten();
+            attachments::data_paths(root, src, directory, crate_root.map(Path::new), rust)
+        })
+    }
+
+    fn data_scope(&self, file: &SourceFile<'a>) -> (bool, &'a str) {
+        let rust = matches!(file.kind, FileKind::Rust);
+        (
+            rust,
+            self.manifest_dir(file.path, rust).unwrap_or(file.path),
+        )
+    }
+
+    fn data_at(&self, path: &str) -> impl Iterator<Item = &'a str> + '_ {
+        let exact = self.data.get_key_value(path).map(|(path, _)| *path);
+        let prefix = if path.is_empty() {
+            String::new()
+        } else {
+            format!("{path}/")
+        };
+        exact.into_iter().chain(
+            self.data
+                .range::<str, _>((
+                    std::ops::Bound::Included(prefix.as_str()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .map(|(path, _)| *path)
+                .take_while(move |path| path.starts_with(&prefix)),
+        )
     }
 
     fn npm_package(&self, path: &str) -> Result<Option<&str>> {
@@ -653,12 +732,135 @@ fn attach(tree: &SourceTree<'_>, name: &str, selectors: &mut [Found], hits: &mut
             .flat_map(|selector| &selector.matches)
             .any(|hit| hit.file == file.path && hit.start_line <= span.1 && span.0 <= hit.end_line)
         {
-            selectors[index]
-                .matches
-                .push(Match::new(name, index, file, span, true));
+            selectors[index].matches.push(Match::new(
+                name,
+                index,
+                (file.path, file.blob),
+                span,
+                true,
+            ));
         }
     }
     for selector in selectors {
+        Match::sort(&mut selector.matches);
+    }
+}
+
+/// Whether a data path a literal names is narrow enough to follow the item: never the repo root
+/// or outside it, never a crate or package directory as a whole, and never a directory that holds
+/// the naming file's own crate or package (`".."`, `"../.."` from a test would name everything).
+/// A sibling crate's fixture directory (`../clax-core/tests/toolpath`) is narrow enough.
+fn narrow_data_path(tree: &SourceTree<'_>, scope: &str, file: &str, path: &str) -> bool {
+    let dir = if scope == file {
+        Path::new(file).parent().and_then(Path::to_str).unwrap_or("")
+    } else {
+        scope
+    };
+    let holds = |outer: &str, inner: &str| {
+        outer == inner || inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'))
+    };
+    !(path.is_empty()
+        || path == "."
+        || path.starts_with("..")
+        || holds(path, dir)
+        || tree.cargo_dirs.contains(path)
+        || tree.npm.contains_key(path))
+}
+
+fn attach_data<'a>(tree: &SourceTree<'a>, name: &str, places: &mut Places, hits: &[SyntaxHit<'a>]) {
+    let within = |hit: &SyntaxHit<'_>, bytes: &Range<usize>| {
+        hit.bytes.start <= bytes.start && bytes.end <= hit.bytes.end
+    };
+    let mut scopes: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+    for items in hits.chunk_by(|a, b| a.file.path == b.file.path) {
+        let file = items[0].file;
+        let eligible: Vec<_> = items
+            .iter()
+            .filter(|hit| {
+                matches!(
+                    places.selectors[hit.selector_index].kind.as_str(),
+                    // a test, a module, or a fn: the helper a test reads its data through, or
+                    // the code that embeds it (`include_str!`)
+                    "test" | "module" | "fn"
+                )
+            })
+            .collect();
+        if eligible.is_empty() {
+            continue;
+        }
+        let scope = tree.data_scope(file);
+        for (bytes, path) in tree.paths_in(file) {
+            // a literal naming the repo, a whole crate or package, or a directory holding the
+            // test's own crate names more than the test's data ([`narrow_data_path`])
+            if !narrow_data_path(tree, scope.1, file.path, path) {
+                continue;
+            }
+            if let Some(owner) = eligible.iter().find(|hit| within(hit, bytes)) {
+                for path in tree.data_at(path) {
+                    scopes
+                        .entry(scope)
+                        .or_default()
+                        .entry(path)
+                        .or_insert(owner.selector_index);
+                }
+            }
+        }
+    }
+    if scopes.is_empty() {
+        return;
+    }
+
+    let mut shared = BTreeSet::new();
+    let mut owners = BTreeMap::new();
+    for file in &tree.files {
+        if !matches!(file.kind, FileKind::Rust | FileKind::Script { .. }) {
+            continue;
+        }
+        let Some(candidates) = scopes.get(&tree.data_scope(file)) else {
+            continue;
+        };
+        let first = hits.partition_point(|hit| hit.file.path < file.path);
+        let items = hits[first..]
+            .iter()
+            .take_while(|hit| hit.file.path == file.path);
+        for (bytes, path) in tree.paths_in(file) {
+            if !items.clone().any(|hit| within(hit, bytes)) {
+                shared.extend(
+                    tree.data_at(path)
+                        .filter(|path| candidates.contains_key(path)),
+                );
+            }
+        }
+    }
+    for candidates in scopes.into_values() {
+        for (path, index) in candidates {
+            owners.entry(path).or_insert(index);
+        }
+    }
+    for (path, index) in owners {
+        if shared.contains(path) {
+            places.shared_data.insert(path.to_owned());
+            places.notes.push(format!("shared data: {path}"));
+        } else {
+            let data = &tree.data[path];
+            let text = data.text.get_or_init(|| {
+                let bytes =
+                    git_bytes(tree.repo, &["cat-file", "blob", data.blob], &[], None).ok()?;
+                String::from_utf8(bytes).ok()
+            });
+            if let Some(text) = text {
+                let span = (1, text.lines().count().max(1), text.as_str());
+                places.selectors[index].matches.push(Match::new(
+                    name,
+                    index,
+                    (path, data.blob),
+                    span,
+                    true,
+                ));
+            }
+        }
+    }
+    for selector in &mut places.selectors {
         Match::sort(&mut selector.matches);
     }
 }
@@ -682,9 +884,13 @@ fn resolve_kind<'a>(
         let mut errors = vec![];
         let mut handlers = BTreeSet::new();
         let mut pin = |file: &'a SourceFile<'a>, span: Span<'a>, module_file| {
-            found
-                .matches
-                .push(Match::new(name, selector_index, file, span, false));
+            found.matches.push(Match::new(
+                name,
+                selector_index,
+                (file.path, file.blob),
+                span,
+                false,
+            ));
             if let Some((_, src)) = file.parse(tree.repo).as_ref().ok().and_then(Source::syntax) {
                 let offset = span.2.as_ptr() as usize - src.as_ptr() as usize;
                 hits.push(SyntaxHit {
@@ -1443,6 +1649,246 @@ mod freeze_tests {
                 .collect::<Vec<_>>(),
             [(1, 1, true), (2, 4, true), (8, 8, false)]
         );
+    }
+
+    #[test]
+    fn data_attachments_follow_rust_test_literals() {
+        let data = "{\n  \"x\": true\n}\n";
+        let d = repo(&[
+            ("store/Cargo.toml", "[package]\nname = 'store'\n"),
+            (
+                "store/tests/selected.rs",
+                r#"
+#[test]
+fn selected() {
+    include_str!("fixtures/x.json");
+    include_bytes!("fixtures/y.json");
+    include!("fixtures/code.rs");
+    read("fixtures/expected");
+    read("fixtures/shared.json");
+    read("fixtures/code.rs");
+    // read("fixtures/ignored.json");
+}
+"#,
+            ),
+            ("store/tests/fixtures/x.json", data),
+            ("store/tests/fixtures/y.json", "{}"),
+            ("store/tests/fixtures/code.rs", "fn code() {}"),
+            ("store/fixtures/expected/deep/one.snap", "snapshot"),
+            ("store/fixtures/expected/two.jsonl", "{}"),
+            ("store/fixtures/expected/code.rs", "fn code() {}"),
+            ("store/fixtures/expected-extra/one.snap", "neighbor"),
+            ("store/fixtures/shared.json", "{}"),
+            ("store/fixtures/code.rs", "fn code() {}"),
+            ("store/fixtures/ignored.json", "{}"),
+            (
+                "store/tests/other.rs",
+                "#[test]\nfn other() { include_str!(\"../fixtures/shared.json\"); }",
+            ),
+            ("elsewhere/Cargo.toml", "[package]\nname = 'elsewhere'\n"),
+            (
+                "elsewhere/tests/other.rs",
+                "#[test]\nfn other() { include_str!(\"../../store/tests/fixtures/x.json\"); }",
+            ),
+        ]);
+        let entries = jsonl_entries(
+            r#"{"name":"pick","value":[{"kind":"test","name":"selected","in":[{"crate":"store"}]}]}"#,
+        ).unwrap().into_values().collect();
+        let names = resolve_at_commit(entries, d.path(), "HEAD").unwrap();
+        check(&names, &["pick"]).unwrap();
+        let place = &names["pick"];
+        let attached: Vec<_> = place.selectors[0]
+            .matches
+            .iter()
+            .filter(|m| m.attached)
+            .collect();
+        assert_eq!(
+            attached
+                .iter()
+                .map(|m| (m.file.as_str(), m.start_line, m.end_line))
+                .collect::<Vec<_>>(),
+            [
+                ("store/fixtures/expected/deep/one.snap", 1, 1),
+                ("store/fixtures/expected/two.jsonl", 1, 1),
+                ("store/tests/fixtures/x.json", 1, 3),
+                ("store/tests/fixtures/y.json", 1, 1),
+            ],
+        );
+        assert_eq!(attached[2].node_sha256, crate::pins::sha256(data));
+        assert_eq!(place.notes, ["shared data: store/fixtures/shared.json"]);
+    }
+
+    #[test]
+    fn data_attachments_follow_a_module_fixture_directory() {
+        let d = repo(&[
+            ("store/Cargo.toml", "[package]\nname = 'store'\n"),
+            (
+                "store/src/snapshots.rs",
+                r#"fn fixture() { path(env!("CARGO_MANIFEST_DIR")).join("fixtures"); }"#,
+            ),
+            ("store/fixtures/output.json", "{}"),
+        ]);
+        let entries = jsonl_entries(
+            r#"{"name":"pick","value":[{"kind":"module","name":"snapshots","in":[{"crate":"store"}]}]}"#,
+        )
+        .unwrap()
+        .into_values()
+        .collect();
+        let names = resolve_at_commit(entries, d.path(), "HEAD").unwrap();
+        check(&names, &["pick"]).unwrap();
+        let attached = &names["pick"].selectors[0].matches[0];
+        assert_eq!(attached.file, "store/fixtures/output.json");
+        assert!(attached.attached);
+    }
+
+    #[test]
+    fn data_attachments_follow_a_sibling_crate_fixture_directory() {
+        let d = repo(&[
+            ("store/Cargo.toml", "[package]\nname = 'store'\n"),
+            (
+                "store/src/snapshots.rs",
+                r#"fn fixture() { path(env!("CARGO_MANIFEST_DIR")).join("../other/fixtures"); }"#,
+            ),
+            ("other/fixtures/output.json", "{}"),
+        ]);
+        let entries = jsonl_entries(
+            r#"{"name":"pick","value":[{"kind":"module","name":"snapshots","in":[{"crate":"store"}]}]}"#,
+        )
+        .unwrap()
+        .into_values()
+        .collect();
+        let names = resolve_at_commit(entries, d.path(), "HEAD").unwrap();
+        check(&names, &["pick"]).unwrap();
+        let attached = names["pick"].selectors[0]
+            .matches
+            .iter()
+            .find(|m| m.attached)
+            .unwrap();
+        assert_eq!(attached.file, "other/fixtures/output.json");
+    }
+
+    #[test]
+    fn data_follows_a_declared_test_module_that_joins_a_sibling_fixture_directory() {
+        let d = repo(&[
+            ("store/Cargo.toml", "[package]\nname = 'store'\n"),
+            ("store/src/lib.rs", "pub mod toolpath;\n"),
+            ("store/src/toolpath/mod.rs", "pub fn seal() {}\n#[cfg(test)]\nmod tests;\n"),
+            (
+                "store/src/toolpath/tests.rs",
+                "fn data(name: &str) -> PathBuf {\n    PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))\n        .join(\"../core/tests/toolpath\")\n        .join(name)\n}\n",
+            ),
+            ("core/Cargo.toml", "[package]\nname = 'core'\n"),
+            ("core/tests/toolpath/expected/export.json", "{}"),
+        ]);
+        let entries = jsonl_entries(
+            r#"{"name":"pick","value":[{"kind":"module","name":"tests","in":[{"crate":"store"},{"module":"toolpath"}]}]}"#,
+        )
+        .unwrap()
+        .into_values()
+        .collect();
+        let names = resolve_at_commit(entries, d.path(), "HEAD").unwrap();
+        check(&names, &["pick"]).unwrap();
+        let files: Vec<_> = names["pick"].selectors[0]
+            .matches
+            .iter()
+            .map(|m| (m.file.as_str(), m.attached))
+            .collect();
+        assert!(
+            files.contains(&("core/tests/toolpath/expected/export.json", true)),
+            "{files:?} {:?}",
+            names["pick"].notes
+        );
+    }
+
+    #[test]
+    fn data_follows_the_fn_a_test_reads_it_through() {
+        let d = repo(&[
+            ("store/Cargo.toml", "[package]\nname = 'store'\n"),
+            (
+                "store/src/golden.rs",
+                "fn data(name: &str) -> PathBuf {\n    PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"golden\").join(name)\n}\n",
+            ),
+            ("store/golden/a.json", "{}"),
+        ]);
+        let entries = jsonl_entries(
+            r#"{"name":"pick","value":[{"kind":"fn","name":"data","in":[{"crate":"store"}]}]}"#,
+        )
+        .unwrap()
+        .into_values()
+        .collect();
+        let names = resolve_at_commit(entries, d.path(), "HEAD").unwrap();
+        check(&names, &["pick"]).unwrap();
+        assert!(names["pick"].selectors[0]
+            .matches
+            .iter()
+            .any(|m| m.attached && m.file == "store/golden/a.json"));
+    }
+
+    #[test]
+    fn data_naming_the_repo_or_a_whole_crate_never_attaches() {
+        let d = repo(&[
+            ("store/Cargo.toml", "[package]\nname = 'store'\n"),
+            (
+                "store/src/snapshots.rs",
+                r#"fn fixture() { let root = path(env!("CARGO_MANIFEST_DIR")); root.join(".."); root.join(""); root.join("../other"); }"#,
+            ),
+            ("store/fixtures/output.json", "{}"),
+            ("other/Cargo.toml", "[package]\nname = 'other'\n"),
+            ("other/fixtures/output.json", "{}"),
+            ("README.json", "{}"),
+        ]);
+        let entries = jsonl_entries(
+            r#"{"name":"pick","value":[{"kind":"module","name":"snapshots","in":[{"crate":"store"}]}]}"#,
+        )
+        .unwrap()
+        .into_values()
+        .collect();
+        let names = resolve_at_commit(entries, d.path(), "HEAD").unwrap();
+        check(&names, &["pick"]).unwrap();
+        assert!(
+            names["pick"].selectors[0].matches.iter().all(|m| !m.attached),
+            "{:?}",
+            names["pick"].selectors[0].matches
+        );
+    }
+
+    #[test]
+    fn data_attachments_follow_relative_script_reads() {
+        let d = repo(&[
+            ("web/package.json", r#"{"name":"web"}"#),
+            (
+                "web/tests/payment.test.ts",
+                r#"
+test("selected", async () => {
+    readFile("./cases.json");
+    await import("../more.json");
+    await import("./helper.ts");
+    readFile("./shared.json");
+});
+"#,
+            ),
+            ("web/tests/cases.json", "{}"),
+            ("web/more.json", "{}"),
+            ("web/tests/helper.ts", "export const x = 1;"),
+            ("web/tests/shared.json", "{}"),
+            ("web/other.ts", "import cases from './tests/shared.json';"),
+        ]);
+        let entries = jsonl_entries(
+            r#"{"name":"pick","value":[{"kind":"test","name":"selected","in":[{"package":"web"}]}]}"#,
+        ).unwrap().into_values().collect();
+        let names = resolve_at_commit(entries, d.path(), "HEAD").unwrap();
+        check(&names, &["pick"]).unwrap();
+        let place = &names["pick"];
+        assert_eq!(
+            place.selectors[0]
+                .matches
+                .iter()
+                .filter(|m| m.attached)
+                .map(|m| m.file.as_str())
+                .collect::<Vec<_>>(),
+            ["web/more.json", "web/tests/cases.json"],
+        );
+        assert_eq!(place.notes, ["shared data: web/tests/shared.json"]);
     }
 
     #[test]
