@@ -1,4 +1,5 @@
 pub mod bake;
+pub mod cake_box;
 pub mod cargo;
 pub mod check;
 pub mod cut;

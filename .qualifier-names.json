@@ -82,5 +82,24 @@
         }
       ]
     }
+  },
+  "box": {
+    "$description": "A user's push, run and status Operations for the cake-box",
+    "jumphost": {
+      "$description": "The default dry run and exact command arguments for a leased scratch push and fixed detached checks through planar-jump",
+      "$value": [
+        {
+          "type": "file",
+          "path": "crates/cake-core/src/cake_box.rs"
+        },
+        {
+          "type": "tree-sitter",
+          "language": "rust",
+          "grammar": "tree-sitter-rust@0.24.2",
+          "path": "crates/cake/src/main.rs",
+          "query": "((function_item name: (identifier) @n (#eq? @n \"box_command\")) @target)"
+        }
+      ]
+    }
   }
 }

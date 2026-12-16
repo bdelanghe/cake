@@ -264,7 +264,7 @@ pub fn kill_group(_pid: u32) {}
 
 /// `tree` extracted whole into `dir` (a plain `tar -x`, no `src/` subdirectory: the check runs
 /// as if it were the slice's own checkout).
-fn extract(repo: &Path, tree: &str, dir: &Path) -> Result<()> {
+pub(crate) fn extract(repo: &Path, tree: &str, dir: &Path) -> Result<()> {
     let tar = dir.join(".cake-check.tar");
     git(
         repo,
