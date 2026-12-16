@@ -85,11 +85,13 @@ stop)
     echo "$name: already finished with exit $(cat "$rc")"
     exit 0
   fi
-  # the session is already ended by cake's step before this one; this ends the job if it outlived it
+  # the job first, then its children: a job whose child died first would record that exit itself. Cake ends the
+  # session in the step after this one, which takes whatever is left in it.
   if running; then
     job=$(cat "$pid")
     kids=$(pgrep -P "$job")
-    kill -TERM "$job" $kids 2>/dev/null
+    kill -TERM "$job" 2>/dev/null
+    [ -z "$kids" ] || kill -TERM $kids 2>/dev/null
   fi
   echo "stopped by cake box stop" >>"$log"
   rm -rf "$tree"

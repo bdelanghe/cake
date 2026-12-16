@@ -150,7 +150,7 @@ fn job_plan(op: &str, name: &str, commit: Option<&str>, apply: bool) -> Result<P
             ]
         }
         ("status", None) => vec![script(&["status", name])],
-        ("stop", None) => vec![session(&["kill", &id], true), script(&["stop", name])],
+        ("stop", None) => vec![script(&["stop", name]), session(&["kill", &id], true)],
         _ => bail!("usage: {USAGE}"),
     };
     Ok(Plan { steps, apply })
@@ -273,8 +273,8 @@ mod tests {
             (
                 vec!["stop", "clax-check-1", "--apply"],
                 vec![
-                    session(&["kill", "cake-box-clax-check-1"], true),
                     script(&["stop", "clax-check-1"]),
+                    session(&["kill", "cake-box-clax-check-1"], true),
                 ],
             ),
         ] {

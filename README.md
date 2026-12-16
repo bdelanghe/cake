@@ -75,7 +75,7 @@ The cake-box answers **can**. Cake provides the CLI Interface with four Operatio
 Pass the full expected remote SHA as the lease. Forty zeroes require a new ref.
 `run` starts a job: a detached Planar session, under a fresh job name, that checks one pushed commit, given by its full SHA.
 `status` says whether the job is running or the exit code it recorded, then the log tail.
-`stop` ends the job's session and records exit 143. The job log records **did**, with the commit that Activity used.
+`stop` ends the job, records exit 143, then ends its session. The job log records **did**, with the commit that Activity used.
 
 All four Operations print their commands, one JSON argument vector a line, by default. Add `--apply` to run them.
 Cake uses the configured `planar-jump` SSH alias. Nothing is installed on the box: run, status and stop send one fixed
