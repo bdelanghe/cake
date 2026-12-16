@@ -646,7 +646,7 @@ fn assign(u: &Unit, purposes: &[Purpose], names: &crate::names::Names) -> std::r
     Ok(HunkOwner::Lines(out))
 }
 
-/// A plan derived from the wip's intent records and its names registry, both read at one wip
+/// A plan derived from the wip's intent records and the names registry resolved at one wip
 /// commit `wip` (`cake plan --from-intents`, and every verb that reads the plan when none is
 /// there). Selectors alone decide which hunks a slice takes: what a record says about lines or
 /// files does not.
@@ -658,7 +658,7 @@ fn assign(u: &Unit, purposes: &[Purpose], names: &crate::names::Names) -> std::r
 ///   with no prefix. An intent citing no name drives nothing; one that cites a name but has no
 ///   `quality:` tag, or one whose slug is not a slice name, refuses the cut, naming it.
 /// - Its `take`: the hunks of base..wip that meet a place of one of its names
-///   ([`crate::names::resolve`] at `wip`). A file whose every hunk it holds is taken by path. Its
+///   ([`crate::names::resolve_for`] at `wip`). A file whose every hunk it holds is taken by path. Its
 ///   `selects`: the `selector:<name>` tags that name a `cake/selectors/<name>.toml` of `selectors`.
 /// - The fridge takes every hunk no quality's places meet; the report lists them by file and lines.
 /// - Each hunk goes by its lines ([`assign`]): wholly to one quality, split at place boundaries
@@ -856,8 +856,7 @@ pub fn from_intents(
     };
     let list = |xs: &[String]| xs.iter().map(|x| q(x)).collect::<Vec<_>>().join(", ");
     let mut out = format!(
-        "# derived by `cake plan --from-intents` at {wip} from the wip's intent records and {}:\n# one slice per quality, its hunks those its names' selectors reach; a plan file, when there\n# is one, is read instead\n",
-        crate::names::FILE
+        "# derived by `cake plan --from-intents` at {wip} from the wip's intent records and the names registry:\n# one slice per quality, its hunks those its names' selectors reach; a plan file, when there\n# is one, is read instead\n"
     );
     let meta = meta_of(base, repo, base != "main");
     if !meta.is_empty() {

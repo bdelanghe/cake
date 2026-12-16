@@ -1,9 +1,7 @@
-//! A qualifier names registry, `.qualifier-names.json` at the top of the repository (qualifier's
-//! docs/selector-anchors.md, layer 2): the W3C Design Tokens shape, a capability a group and a
-//! facet a token. Each token names one thing (`claxbot-pay.purchases-table`): `$description` is
-//! its definition sentence ("the table that records …"), `$value` its selectors, and a place any
-//! selector matches belongs to the name. [`resolve`] computes each name's places (file and lines)
-//! at one commit; nothing stores them.
+//! Cake's per-target qualifier names registry, with the repository's W3C Design Tokens file as
+//! a fallback. A token names one thing (`claxbot-pay.purchases-table`). Its description defines
+//! it and its value lists its selectors. Dotted names express groups. Resolution computes each
+//! token's places (file and lines) at one commit.
 //!
 //! The selectors read: `file` (`path`: the whole file), `quote` (`path`, `exact`, and a `prefix`
 //! that only makes the match unique: every place `exact` occurs after `prefix`, its own lines)
@@ -15,22 +13,24 @@
 //! string): no hunk meets the refined place without meeting the outer one, so the outer place is
 //! what a cut reads and `refined_by` is not run.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
-use serde::Serialize;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::selector::{Lang, find_places};
 use crate::tree::git;
 
-/// Where the registry is, at the top of the repository.
+/// The legacy registry path and the file part of a qual's name reference.
 pub const FILE: &str = ".qualifier-names.json";
 
 /// One name's places at a commit, and why a selector found none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Places {
-    /// The definition sentence (`$description`).
+    /// The definition sentence.
     pub description: String,
     /// (file, first line, last line), 1-based inclusive, in selector order.
     pub places: Vec<(String, usize, usize)>,
@@ -65,61 +65,150 @@ struct Selector {
     prefix: String,
 }
 
-fn str_of(v: &serde_json::Value, k: &str) -> String {
+fn str_of(v: &Value, k: &str) -> String {
     v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
 
-/// The tokens of a registry: (dotted name, description, selectors). A group is an object whose
-/// keys not starting with `$` are its members; a token is one with a `$value` list.
-fn tokens(text: &str) -> Result<Vec<(String, String, Vec<Selector>)>> {
-    let v: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| anyhow!("{FILE} is not JSON: {e}"))?;
-    let mut out = vec![];
-    fn walk(
-        v: &serde_json::Value,
-        name: &str,
-        out: &mut Vec<(String, String, Vec<Selector>)>,
-    ) {
-        let Some(o) = v.as_object() else { return };
-        if let Some(list) = o.get("$value").and_then(|x| x.as_array()) {
-            let sels = list
-                .iter()
-                .map(|s| Selector {
-                    kind: str_of(s, "type"),
-                    path: str_of(s, "path"),
-                    language: str_of(s, "language"),
-                    grammar: str_of(s, "grammar"),
-                    query: str_of(s, "query"),
-                    exact: str_of(s, "exact"),
-                    prefix: str_of(s, "prefix"),
-                })
-                .collect();
-            out.push((name.to_string(), str_of(v, "$description"), sels));
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Entry {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retired: bool,
+}
+
+/// Read the groups and tokens of a legacy registry, each parent before its children.
+fn tokens(text: &str) -> Result<Vec<Entry>> {
+    fn walk(v: &Value, name: &str, out: &mut Vec<Entry>) {
+        let Some(object) = v.as_object() else { return };
+        let value = object.get("$value").and_then(Value::as_array);
+        if !name.is_empty() || value.is_some() {
+            out.push(Entry {
+                name: name.to_string(),
+                description: str_of(v, "$description"),
+                kind: value
+                    .and_then(|_| v.get("$type"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                value: value.cloned(),
+                supersedes: None,
+                retired: false,
+            });
+        }
+        if value.is_some() {
             return;
         }
-        for (k, child) in o.iter().filter(|(k, _)| !k.starts_with('$')) {
-            let n = if name.is_empty() {
-                k.clone()
+        for (key, child) in object.iter().filter(|(key, _)| !key.starts_with('$')) {
+            let child_name = if name.is_empty() {
+                key.clone()
             } else {
-                format!("{name}.{k}")
+                format!("{name}.{key}")
             };
-            walk(child, &n, out);
+            walk(child, &child_name, out);
         }
     }
-    walk(&v, "", &mut out);
+
+    let value = serde_json::from_str(text).with_context(|| format!("{FILE} is not JSON"))?;
+    let mut entries = Vec::new();
+    walk(&value, "", &mut entries);
+    Ok(entries)
+}
+
+/// Convert a legacy registry to one JSON object per group or token, parent first.
+pub fn to_jsonl(json_text: &str) -> Result<String> {
+    let mut out = String::new();
+    for entry in tokens(json_text)? {
+        out.push_str(&serde_json::to_string(&entry)?);
+        out.push('\n');
+    }
     Ok(out)
 }
 
-/// Each name of `text` (a registry) resolved with `file`, which reads a path's text at the
+fn jsonl_entries(text: &str) -> Result<BTreeMap<String, Entry>> {
+    let mut entries = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        ensure!(
+            line.trim_start().starts_with('{'),
+            "line {number}: expected a JSON object"
+        );
+        let entry: Entry = serde_json::from_str(line).with_context(|| format!("line {number}"))?;
+        ensure!(
+            !entry.name.split('.').any(str::is_empty),
+            "line {number}: invalid dotted name {:?}",
+            entry.name
+        );
+        ensure!(
+            entry.kind.is_none() || entry.value.is_some(),
+            "line {number}: a group has no type"
+        );
+        if entry.retired {
+            ensure!(
+                entry.supersedes.is_some() && entry.value.as_ref().is_some_and(Vec::is_empty),
+                "line {number}: retirement requires supersedes and an empty value"
+            );
+        }
+        if let Some(previous) = &entry.supersedes {
+            ensure!(
+                entries.remove(previous).is_some(),
+                "line {number}: supersedes refers to an unknown name {previous:?}"
+            );
+        } else if seen.contains(&entry.name) {
+            bail!(
+                "line {number}: duplicate name {:?} requires supersedes",
+                entry.name
+            );
+        }
+        seen.insert(entry.name.clone());
+        entries.insert(entry.name.clone(), entry);
+    }
+    Ok(entries)
+}
+
+/// Each token of a legacy registry resolved with `file`, which reads a path's text at the
 /// commit the cut is made at (`None`: the file is not there).
 pub fn resolve_with(text: &str, file: impl Fn(&str) -> Option<String>) -> Result<Names> {
+    Ok(resolve_entries(tokens(text)?, file))
+}
+
+fn resolve_entries(
+    entries: impl IntoIterator<Item = Entry>,
+    file: impl Fn(&str) -> Option<String>,
+) -> Names {
     let mut out = Names::new();
-    for (name, description, sels) in tokens(text)? {
+    for Entry {
+        name,
+        description,
+        value,
+        retired,
+        ..
+    } in entries
+    {
+        let Some(selectors) = value.filter(|_| !retired) else {
+            continue;
+        };
         let mut p = Places {
             description,
             ..Places::default()
         };
-        for s in &sels {
+        for selector in &selectors {
+            let s = Selector {
+                kind: str_of(selector, "type"),
+                path: str_of(selector, "path"),
+                language: str_of(selector, "language"),
+                grammar: str_of(selector, "grammar"),
+                query: str_of(selector, "query"),
+                exact: str_of(selector, "exact"),
+                prefix: str_of(selector, "prefix"),
+            };
             let mut found = Found {
                 kind: s.kind.clone(),
                 path: s.path.clone(),
@@ -158,7 +247,10 @@ pub fn resolve_with(text: &str, file: impl Fn(&str) -> Option<String>) -> Result
                     found.why = Some("0 matches".into());
                 }
                 Ok(rs) => {
-                    found.places = rs.into_iter().map(|(a, b)| (s.path.clone(), a, b)).collect();
+                    found.places = rs
+                        .into_iter()
+                        .map(|(a, b)| (s.path.clone(), a, b))
+                        .collect();
                     p.places.extend(found.places.iter().cloned());
                 }
                 Err(e) => {
@@ -170,7 +262,7 @@ pub fn resolve_with(text: &str, file: impl Fn(&str) -> Option<String>) -> Result
         }
         out.insert(name, p);
     }
-    Ok(out)
+    out
 }
 
 /// Refuses, naming each selector, file and lines, what a cut cannot be made from: a selector of
@@ -189,7 +281,7 @@ pub fn check(names: &Names, cited: &[&str]) -> Result<()> {
         }
         seen.push(n);
         let Some(p) = names.get(*n) else {
-            bad.push(format!("{n}: no such name in {FILE}"));
+            bad.push(format!("{n}: no such name in the registry"));
             continue;
         };
         if p.selectors.is_empty() {
@@ -229,9 +321,50 @@ pub fn check(names: &Names, cited: &[&str]) -> Result<()> {
     }
 }
 
-/// The registry at `commit` of `repo`, every name resolved there. No registry: no names.
+/// Resolve the repository's legacy registry at `commit`. No registry means no names.
 pub fn resolve(repo: &Path, commit: &str) -> Result<Names> {
+    resolve_at(None, repo, commit)
+}
+
+/// Resolve the target's Cake-side registry against the files at `commit`.
+/// An absent target or file uses the legacy registry at that commit.
+pub fn resolve_for(target: Option<&str>, repo: &Path, commit: &str) -> Result<Names> {
+    let Some(target) = target else {
+        return resolve(repo, commit);
+    };
+    let slug = |s: &str| {
+        !matches!(s, "" | "." | "..")
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    };
+    let (owner, name) = target
+        .split_once('/')
+        .context("registry target must be owner/repo")?;
+    ensure!(
+        slug(owner) && slug(name),
+        "invalid registry target {target:?}"
+    );
+
+    let root = std::env::var_os("CAKE_NAMES_DIR")
+        .map(PathBuf::from)
+        .or_else(|| gix::path::env::home_dir().map(|home| home.join(".local/state/cake/names")));
+    let path = root.map(|dir| dir.join(owner).join(format!("{name}.jsonl")));
+    resolve_at(path.as_deref(), repo, commit)
+}
+
+fn resolve_at(path: Option<&Path>, repo: &Path, commit: &str) -> Result<Names> {
     let show = |path: &str| git(repo, &["show", &format!("{commit}:{path}")], &[], None).ok();
+    if let Some(path) = path {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let entries =
+                    jsonl_entries(&text).with_context(|| format!("{}", path.display()))?;
+                return Ok(resolve_entries(entries.into_values(), show));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
     match show(FILE) {
         None => Ok(Names::new()),
         Some(text) => resolve_with(&text, show),
@@ -255,6 +388,63 @@ mod tests {
             "path": "src/m.rs", "query": "(function_item) @target"}]}
       }
     }"#;
+
+    #[test]
+    fn clax_registry_round_trips_with_each_parent_first() {
+        let source = include_str!("../tests/fixtures/clax-qualifier-names.json");
+        let converted = to_jsonl(source).unwrap();
+        let expected = tokens(source).unwrap();
+        let mut seen = BTreeSet::new();
+        assert_eq!(converted.lines().count(), expected.len());
+        for (line, entry) in converted.lines().zip(&expected) {
+            let object: Value = serde_json::from_str(line).unwrap();
+            assert!(object.is_object());
+            assert_eq!(object["name"], entry.name.as_str());
+            if let Some((parent, _)) = entry.name.rsplit_once('.') {
+                assert!(seen.contains(parent), "missing earlier parent {parent}");
+            }
+            assert!(seen.insert(entry.name.as_str()));
+        }
+        let round_trip = jsonl_entries(&converted).unwrap();
+        assert_eq!(round_trip.len(), expected.len());
+        for entry in expected {
+            assert_eq!(round_trip.get(&entry.name), Some(&entry));
+        }
+    }
+
+    #[test]
+    fn converter_lists_each_parent_before_its_children_and_siblings_by_name() {
+        // serde_json's map is sorted (no preserve_order: that would reorder every JSON object
+        // the workspace hashes), so the output is the same for any key order in the source
+        let converted = to_jsonl(r#"{"z":{"b":{},"a":{}},"a":{}}"#).unwrap();
+        let names: Vec<String> = converted
+            .lines()
+            .map(|line| serde_json::from_str::<Entry>(line).unwrap().name)
+            .collect();
+        assert_eq!(names, ["a", "z", "z.a", "z.b"]);
+    }
+
+    #[test]
+    fn superseding_a_name_replaces_its_value_and_can_retire_it() {
+        let original = r#"{"name":"pay.orders","value":[{"type":"file","path":"old.rs"}]}"#;
+        let replacement = r#"{"name":"pay.orders","supersedes":"pay.orders","value":[{"type":"file","path":"new.rs"}]}"#;
+        let retired =
+            r#"{"name":"pay.orders","supersedes":"pay.orders","value":[],"retired":true}"#;
+        let text = format!("{original}\n{replacement}");
+        let entries = jsonl_entries(&text).unwrap();
+        let names = resolve_entries(entries.into_values(), |_| Some("code".into()));
+        assert_eq!(names["pay.orders"].places, [("new.rs".to_string(), 1, 1)]);
+
+        let entries = jsonl_entries(&format!("{text}\n{retired}")).unwrap();
+        assert!(resolve_entries(entries.into_values(), |_| None).is_empty());
+    }
+
+    #[test]
+    fn repeating_a_name_without_supersedes_reports_its_line() {
+        let entry = r#"{"name":"pay","description":"Taking payment"}"#;
+        let error = jsonl_entries(&format!("{entry}\n{entry}")).unwrap_err();
+        assert!(error.to_string().contains("line 2: duplicate name \"pay\""));
+    }
 
     fn file(p: &str) -> Option<String> {
         match p {
