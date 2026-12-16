@@ -19,6 +19,9 @@
             version = "0.1.0";
             src = ./.;
             strictDeps = true;
+            # Gitoxide uses libcurl for in-process HTTPS mirror fetches.
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.curl pkgs.openssl ];
           };
           deps = craneLib.buildDepsOnly common;
         in {
