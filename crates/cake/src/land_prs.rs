@@ -2539,7 +2539,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     }
     // the queue is known: from here the run has a record (`cake runs`)
     rec.begin(&queue.repo, queue.prs.len());
-    let github = crate::arg(args, "--github", "gh");
+    let github = crate::github_base(args);
     let state = if has("--state") {
         PathBuf::from(crate::arg(args, "--state", ""))
     } else {

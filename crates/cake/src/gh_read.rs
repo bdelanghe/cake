@@ -132,7 +132,7 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
         Some("key-run") => budget::Caller::KeyRun,
         Some(other) => bail!("--for takes `background` or `key-run`, not {other:?}"),
     };
-    let url = flag("--github").pop().unwrap_or_else(|| "gh".into());
+    let url = cake_gh::client::base(flag("--github").pop().as_deref());
     // a rate limit that cannot be read is not taken as room left
     let pools = budget::read(&url)
         .map_err(|e| anyhow!("cake gh read: could not read GitHub's rate limit ({e}); nothing was sent"))?;

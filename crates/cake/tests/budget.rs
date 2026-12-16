@@ -98,3 +98,43 @@ fn limits_that_cannot_be_read_exit_2_not_1() {
     assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(String::from_utf8_lossy(&o.stderr).contains("could not read GitHub's limits"));
 }
+
+#[test]
+fn with_cake_github_naming_a_hub_the_limits_are_read_from_it_and_no_gh_runs() {
+    use std::io::{BufRead, BufReader, Write};
+    let d = tempfile::tempdir().unwrap();
+    // a gh that must not run: it leaves a mark and fails
+    let p = d.path().join("gh");
+    std::fs::write(&p, format!("#!/bin/sh\ntouch '{}/ran'\nexit 9\n", d.path().display())).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub = format!("http://{}", listener.local_addr().unwrap());
+    let answer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let (mut first, mut line) = (String::new(), String::new());
+        reader.read_line(&mut first).unwrap();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let body = r#"{"resources":{"core":{"limit":5000,"remaining":3519,"reset":1797002411},"graphql":{"limit":5000,"remaining":4768,"reset":1797002448}}}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        first
+    });
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .env("CAKE_GH", &p)
+        .env("CAKE_GITHUB", &hub)
+        .env_remove("CAKE_HUB_KEY")
+        .env_remove("CAKE_HUB_KEY_FILE")
+        .args(["budget", "--now", "1797001911"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
+    assert!(out.starts_with("ok: rest 3519 of 5000 left"), "{out}");
+    assert!(answer.join().unwrap().starts_with("GET /rate_limit "));
+    assert!(!d.path().join("ran").exists(), "gh ran with a hub as the base");
+}

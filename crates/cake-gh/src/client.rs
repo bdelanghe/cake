@@ -167,6 +167,22 @@ impl Client {
     }
 }
 
+/// The GitHub base a verb talks to: its `--github` value, else `CAKE_GITHUB`, else `gh`. One
+/// place picks it, so pointing every verb at a hub (or later the galaxy edge) is one setting.
+/// An empty value counts as not given.
+pub fn base(flag: Option<&str>) -> String {
+    base_from(flag, std::env::var("CAKE_GITHUB").ok().as_deref())
+}
+
+fn base_from(flag: Option<&str>, env: Option<&str>) -> String {
+    [flag, env]
+        .into_iter()
+        .flatten()
+        .find(|v| !v.is_empty())
+        .unwrap_or("gh")
+        .to_string()
+}
+
 /// Send one request; returns (status, JSON body, `Null` when the body is empty or not JSON).
 /// No token of cake's: gh decides who it is ([`Client::ambient`]).
 pub fn send(base: &str, req: &Request) -> Result<(u16, Value)> {
@@ -495,6 +511,18 @@ mod tests {
         let result = Client::ambient(&base).require_fresh().send(&get());
         assert!(result.unwrap_err().to_string().contains("stale answer"));
         respond.join().unwrap();
+    }
+
+    #[test]
+    fn the_base_is_the_flag_then_cake_github_then_gh() {
+        let hub = "http://127.0.0.1:8443";
+        assert_eq!(base_from(Some("gh"), Some(hub)), "gh");
+        assert_eq!(base_from(Some(hub), None), hub);
+        assert_eq!(base_from(None, Some(hub)), hub);
+        assert_eq!(base_from(None, None), "gh");
+        // an empty value is not given: `--github ""` or `CAKE_GITHUB=` falls through
+        assert_eq!(base_from(Some(""), Some(hub)), hub);
+        assert_eq!(base_from(None, Some("")), "gh");
     }
 
     #[test]
