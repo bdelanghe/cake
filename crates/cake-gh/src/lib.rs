@@ -112,8 +112,7 @@ pub struct Want {
     pub n: usize,
     pub m: usize,
     pub above: Option<String>,
-    /// The quals its title and body were derived from, each `id@<full commit id>`: the derivation's
-    /// inputs, never printed in the body.
+    /// The full `record-id@commit-id` pairs for the quals used to derive the title and body.
     pub pins: Vec<String>,
 }
 

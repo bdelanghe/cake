@@ -2,7 +2,7 @@
 
 cake derives every pull request it serves. The plan says which hunks go together. The records say what the change is for.
 
-- **Title, body and labels** come from the slice's intent and claim records (`qualifier record`, read from the wip's `.qual`; `cake_core::qual::render`).
+- **The title** is the first intent's summary. **The body** gives its quality and short pin, the changed paths, any intent checks, and the stack position. **Labels** still come from the slice's open claims (`cake_core::qual::render`).
 - **The baked commit's message** is the first intent record's summary and detail (`cake_core::bake`).
 - **A slice with no intent record** on its files is held and named. `serve pr` never sends it, and no commit message or plan text stands in for the record.
 
@@ -13,7 +13,7 @@ cake derives every pull request it serves. The plan says which hunks go together
 | key | instead |
 |-|-|
 | `title` | the intent record's `summary` |
-| `body`, `prose` | the intent record's `--detail` and the claims on the slice's files |
+| `body`, `prose` | derived from the intents, diff stat, and stack position |
 | `outcome` | the intent record's `summary` |
 | `draft` | nothing: every PR opens ready |
 
@@ -31,7 +31,7 @@ clax, changeling and home must make this move before they take a cake with the r
 1. For each slice, record its text as an intent on one of its files:
 
    ```sh
-   qualifier record intent <file> "<the outcome or title>" --detail "<the prose>" --tag slice:<id>
+   qualifier record intent <file> "<the outcome or title>" --detail "check: <command>" --tag slice:<id>
    ```
 
    The `slice:<id>` tag ties the record to the slice even when the file is shared.
@@ -42,8 +42,8 @@ A plan that is still pinned (`cake plate`) sees its PR bodies change once, becau
 
 ## Every qual is cited pinned
 
-A derivation cites each qual it reads as a pair: the record's id and the full 40-hex id of the commit that wrote the record's line (`git blame` over the wip's `.qual` files; `cake_core::qual::read`). The pair is part of the render inputs (`Fields::inputs` hashes each record with its commit), and `serve pr --dry-run --json` lists each slice's pins beside its body; the body itself carries no record id or hash. The same pins give the same title and body. A wip commit that leaves the record's line alone leaves its pin alone.
+A derivation cites each qual it reads as a pair: the record's id and the full 40-hex id of the commit that wrote the record's line (`git blame` over the wip's `.qual` files; `cake_core::qual::read`). The pair is part of the render inputs (`Fields::inputs` hashes each record with its commit), and `serve pr --dry-run --json` lists each slice's pins beside its body. The body shows the first intent's record id, abbreviated to eight characters, and never the commit: amending the wip rewrites the commit that wrote a record, and a body that named it would change what an already signed order sends. A wip commit that leaves the record's line alone leaves its pin alone.
 
 `serve pr` and `bake` refuse a derivation when a pin has no full commit id, or when that commit's `.qual` files hold no record with that id. The refusal names the pin. A pin is never re-resolved: if the record is edited or superseded later, the next derivation has a new pin, so new inputs.
 
-Changeling's permalink for a pin is `/gh/{owner}/{repo}/qual/{id}@{sha}` (`qual::permalink`). Pages beside a PR link it; the body does not, since a body carries no record ids.
+Changeling's permalink for a pin is `/gh/{owner}/{repo}/qual/{id}@{sha}` (`qual::permalink`). Pages beside a PR can link directly to the full pin.
