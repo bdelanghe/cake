@@ -21,6 +21,7 @@ mod push_policy;
 mod remote_refs;
 mod shop_refresh;
 mod signed;
+mod signed_commits;
 mod signed_plan;
 mod ui;
 mod release;

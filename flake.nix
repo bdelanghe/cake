@@ -45,7 +45,8 @@
             preBuild = "rm -f target/release/fakehub";
             # (no ps: the run records read a pid's start time and command line from /proc on
             # Linux, and macOS has its own /bin/ps; crates/cake/src/runs.rs)
-            nativeCheckInputs = [ pkgs.git ];
+            # ssh-keygen: signed-serve's tests sign and verify with a throwaway ssh key
+            nativeCheckInputs = [ pkgs.git pkgs.openssh ];
           });
         };
       # The design system's Storybook as a static site, built from this commit alone: the parts this very cake writes
