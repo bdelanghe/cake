@@ -147,9 +147,14 @@ impl KindSelector {
         self.package_name().is_none() && !matches!(self.kind, Kind::Component | Kind::Workflow)
     }
 
-    pub(crate) fn accepts_script(&self, tsx: bool) -> bool {
+    pub(crate) fn accepts_script(&self, tsx: bool, stem: &str) -> bool {
         self.crate_name().is_none()
-            && (matches!(self.kind, Kind::Fn | Kind::Test) || (tsx && self.kind == Kind::Component))
+            && match self.kind {
+                Kind::Fn | Kind::Test => true,
+                Kind::Module => self.matches_name(Some(stem)),
+                Kind::Component => tsx,
+                _ => false,
+            }
     }
 
     pub(crate) fn accepts_component_file(&self, stem: &str) -> bool {

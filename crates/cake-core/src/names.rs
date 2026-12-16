@@ -329,7 +329,7 @@ impl FileKind {
         match ext {
             "rs" => Some(Self::Rust),
             "sql" => Some(Self::Sql),
-            "ts" | "mts" | "cts" | "mjs" | "js" => Some(Self::Script { tsx: false }),
+            "ts" | "mts" | "cts" | "mjs" | "cjs" | "js" => Some(Self::Script { tsx: false }),
             "tsx" => Some(Self::Script { tsx: true }),
             "svelte" => Some(Self::Svelte),
             "yml" | "yaml"
@@ -367,7 +367,7 @@ impl SourceFile<'_> {
                     && selector.is_sql()
                     && selector.accepts_sql_file(self.stem())
             }
-            FileKind::Script { tsx } => selector.accepts_script(tsx),
+            FileKind::Script { tsx } => selector.accepts_script(tsx, self.stem()),
             FileKind::Svelte => selector.accepts_component_file(self.stem()),
             FileKind::Workflow => {
                 selector.is_workflow()
@@ -1206,6 +1206,78 @@ mod freeze_tests {
             names["inline"].match_places().collect::<Vec<_>>(),
             [("store/src/lib.rs", 2, 4)]
         );
+    }
+
+    #[test]
+    fn script_module_matches_whole_files_by_stem_and_package() {
+        let script = "\n// Module comment\nexport const value = 1;\n\n";
+        let d = repo(&[
+            ("worker/package.json", r#"{"name":"worker"}"#),
+            ("worker/src/fake-stripe.mjs", script),
+            (
+                "worker/src/fake-stripe.test.mjs",
+                "test('runs', () => {});\n",
+            ),
+            ("worker/src/common.cjs", "module.exports = {};\n"),
+            ("other/package.json", r#"{"name":"other"}"#),
+            ("other/fake-stripe.mjs", "export const other = 1;\n"),
+        ]);
+        let p = d.path();
+        let file = registry(
+            p,
+            &["fake-stripe", "fake-stripe.test", "common"].map(|name| {
+                (
+                    name,
+                    json!({"kind":"module","name":name,"in":[{"package":"worker"}]}),
+                )
+            }),
+        );
+        let names = resolve_at(Some(&file), p, "HEAD").unwrap();
+        check(&names, &["fake-stripe", "fake-stripe.test", "common"]).unwrap();
+        for (name, path, last) in [
+            ("fake-stripe", "worker/src/fake-stripe.mjs", 4),
+            ("fake-stripe.test", "worker/src/fake-stripe.test.mjs", 1),
+            ("common", "worker/src/common.cjs", 1),
+        ] {
+            assert_eq!(
+                names[name].match_places().collect::<Vec<_>>(),
+                [(path, 1, last)]
+            );
+        }
+        assert_eq!(
+            names["fake-stripe"].selectors[0].matches[0].node_sha256,
+            crate::pins::sha256(script)
+        );
+    }
+
+    #[test]
+    fn script_module_requires_one_match_when_requested() {
+        let d = repo(&[
+            ("package.json", r#"{"name":"worker"}"#),
+            ("src/shared.mjs", "export const value = 1;\n"),
+            ("tests/shared.cjs", "module.exports = {};\n"),
+        ]);
+        let p = d.path();
+        let file = registry(
+            p,
+            &[
+                (
+                    "one",
+                    json!({"kind":"module","name":"shared","in":[{"package":"worker"}],"expect":"one"}),
+                ),
+                (
+                    "some",
+                    json!({"kind":"module","name":"shared","in":[{"package":"worker"}],"expect":"some"}),
+                ),
+            ],
+        );
+        let names = resolve_at(Some(&file), p, "HEAD").unwrap();
+        check(&names, &["some"]).unwrap();
+        assert_eq!(names["some"].match_places().count(), 2);
+        let error = check(&names, &["one"]).unwrap_err().to_string();
+        assert!(error.contains("expected one match, found 2"), "{error}");
+        assert!(error.contains("src/shared.mjs:1"), "{error}");
+        assert!(error.contains("tests/shared.cjs:1"), "{error}");
     }
 
     #[test]
