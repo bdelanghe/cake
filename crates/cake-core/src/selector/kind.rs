@@ -1,6 +1,7 @@
 use anyhow::{Result, ensure};
 use regex::Regex;
 use serde::Deserialize;
+use tree_sitter::Node;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -14,12 +15,17 @@ pub(super) enum Kind {
     Test,
     Table,
     Migration,
+    Component,
+    Route,
+    Workflow,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Scope {
     Crate(String),
+    Package(String),
+    Component(String),
     Module(String),
     Impl(String),
     Fn(String),
@@ -47,6 +53,8 @@ pub(crate) struct KindSelector {
     expect: Option<Expect>,
     pub(super) creates: Option<String>,
     pub(super) alters: Option<String>,
+    pub(super) method: Option<String>,
+    pub(super) route: Option<String>,
 }
 
 fn pattern<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Regex>, D::Error> {
@@ -67,7 +75,7 @@ impl KindSelector {
             "of and for apply only to impl"
         );
         ensure!(
-            matches!(sel.kind, Kind::Impl | Kind::Migration)
+            matches!(sel.kind, Kind::Impl | Kind::Migration | Kind::Route)
                 || sel.name.is_some()
                 || sel.pattern.is_some(),
             "a selector needs a name or pattern"
@@ -85,6 +93,24 @@ impl KindSelector {
             ensure!(
                 sel.creates.is_none() && sel.alters.is_none(),
                 "creates and alters apply only to migration"
+            );
+        }
+        if sel.kind == Kind::Route {
+            ensure!(
+                matches!(
+                    sel.method.as_deref(),
+                    Some("get" | "post" | "put" | "delete" | "patch")
+                ),
+                "route requires method get, post, put, delete or patch"
+            );
+            ensure!(
+                sel.name.is_none() && (sel.route.is_some() != sel.pattern.is_some()),
+                "route uses either route or pattern"
+            );
+        } else {
+            ensure!(
+                sel.method.is_none() && sel.route.is_none(),
+                "method and route apply only to route"
             );
         }
         Ok(sel)
@@ -105,6 +131,43 @@ impl KindSelector {
         })
     }
 
+    pub(crate) fn package_name(&self) -> Option<&str> {
+        self.scopes.iter().find_map(|step| match step {
+            Scope::Package(name) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn is_route(&self) -> bool {
+        self.kind == Kind::Route
+    }
+
+    pub(crate) fn accepts_rust(&self) -> bool {
+        self.package_name().is_none() && !matches!(self.kind, Kind::Component | Kind::Workflow)
+    }
+
+    pub(crate) fn accepts_script(&self, tsx: bool) -> bool {
+        self.crate_name().is_none()
+            && (matches!(self.kind, Kind::Fn | Kind::Test) || (tsx && self.kind == Kind::Component))
+    }
+
+    pub(crate) fn accepts_component_file(&self, stem: &str) -> bool {
+        self.kind == Kind::Component && self.crate_name().is_none() && self.matches_name(Some(stem))
+    }
+
+    pub(crate) fn is_workflow(&self) -> bool {
+        self.kind == Kind::Workflow
+    }
+
+    // The caller supplies ancestors in order from the innermost to the outermost.
+    pub(super) fn inside(&self, ancestors: impl IntoIterator<Item = Scope>) -> bool {
+        let mut ancestors = ancestors.into_iter();
+        self.scopes
+            .iter()
+            .rev()
+            .all(|step| ancestors.any(|ancestor| step == &ancestor))
+    }
+
     pub(crate) fn is_sql(&self) -> bool {
         matches!(self.kind, Kind::Table | Kind::Migration)
     }
@@ -120,10 +183,31 @@ impl KindSelector {
     pub(super) fn matches_name(&self, name: Option<&str>) -> bool {
         self.name
             .as_deref()
+            .or(self.route.as_deref())
             .is_none_or(|wanted| name == Some(wanted))
             && self
                 .pattern
                 .as_ref()
                 .is_none_or(|p| name.is_some_and(|n| p.is_match(n)))
     }
+}
+
+pub(super) fn children(node: Node<'_>) -> impl DoubleEndedIterator<Item = Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|n| !n.is_extra())
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+pub(super) fn nodes(root: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let mut pending = vec![root];
+    std::iter::from_fn(move || {
+        let node = pending.pop()?;
+        let mut cursor = node.walk();
+        let first_child = pending.len();
+        pending.extend(node.named_children(&mut cursor));
+        pending[first_child..].reverse();
+        Some(node)
+    })
 }

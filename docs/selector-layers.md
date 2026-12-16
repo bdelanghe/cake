@@ -1,6 +1,6 @@
 # Qual, selector, match: selectors that do not know where things are
 
-Status: Rust and SQL selectors and freeze built. Source: Bobby, 2026-12-16, by way of the Coordinator.
+Status: Rust, SQL, TypeScript, JavaScript, Svelte and workflow selectors resolve at freeze. Source: Bobby, 2026-12-16, by way of the Coordinator.
 This builds on [selectors.md](selectors.md), whose tree-sitter engine is built. It
 also builds on the names registry, which is JSONL in cake and keyed per target.
 
@@ -50,7 +50,7 @@ belongs to the name.
 | `pattern` | a regex over the symbol name, used instead of `name` |
 | `of` / `for` | for `impl` only: the type it implements, and optionally the trait (`impl Store for OrderStore` is `{"of":"OrderStore","for":"Store"}`) |
 | `creates` / `alters` | for `migration` only: the table the migration's SQL creates or alters |
-| `method` / `route` | for `route` only: the HTTP method and the URL pattern; the route is a URL, never a file path |
+| `method` / `route` | for `route` only: the lowercase HTTP method and exact URL, or use the method with a regex in `pattern` |
 | `in` | the structural position: a chain from outside to inside of `crate` (a Cargo package name), `package` (an npm package name), `module`, `impl`, `fn` or `component`. Each step is a name, never a directory. |
 | `expect` | `one`, the default when `name` is given, or `some`, the default for `pattern` |
 
@@ -65,17 +65,17 @@ Syntax resolves in-process with libraries. Git supplies the files and manifests
 from the commit being resolved. For example, `crate` is found
 from each `Cargo.toml`'s `[package] name`. They are never stored in the selector.
 
-| Kind | Rust (tree-sitter-rust) | TS / TSX (tree-sitter-typescript) | Svelte (tree-sitter-svelte) | SQL (sqlparser) |
+| Kind | Rust (tree-sitter-rust) | TS / JS (tree-sitter-typescript) | Svelte (tree-sitter-svelte-ng) | SQL / YAML |
 |---|---|---|---|---|
-| `fn` | `function_item`, including methods in an `impl_item` | `function_declaration`, `method_definition`, and `variable_declarator` holding an arrow function | functions in the `<script>` block, parsed as TS | |
-| `struct` `enum` `trait` `const` | the matching `*_item` | `class_declaration`, `interface_declaration`, `enum_declaration` | | |
+| `fn` | `function_item`, including methods in an `impl_item` | `function_declaration`, `method_definition`, and `variable_declarator` holding an arrow or function expression | | |
+| `struct` `enum` `trait` `const` | the matching `*_item` | | | |
 | `impl` | `impl_item`, filtered by `type` and by `trait` | | | |
 | `test` | a `function_item` with `#[test]` or `#[tokio::test]`, or a `mod` with `#[cfg(test)]` | a `test(…)`, `it(…)` or `describe(…)` call whose first argument is the name | | |
-| `component` | | a function returning JSX | the component, named by its module (the name Svelte gives it) | |
-| `route` | an axum `.route("<url>", <method>(handler))` call, plus its handler `fn` | the Worker's router call for that method and URL | | |
+| `component` | | a function returning JSX | the whole component, named by its file stem | |
+| `route` | an axum `.route("<url>", <method>(handler))` call, plus its handler `fn` | | | |
 | `table` | | | | the `CREATE TABLE <name>` statement, in `.sql` files or in a Rust string literal (raw or plain) |
 | `migration` | one string element of a `const` array named with `MIGRATIONS` | | | the whole migration file |
-| `workflow` | | | | a CI workflow file, named by its YAML `name:` (tree-sitter-yaml) |
+| `workflow` | | | | the whole GitHub workflow file, named by its top-level YAML `name` |
 
 Cake parses `.sql` files and Rust string literals with `sqlparser`'s SQLite dialect.
 A `table` match covers the `CREATE TABLE` statement's own lines, including
@@ -89,8 +89,18 @@ numeric version followed by an underscore or hyphen. Use `creates` for
 `CREATE TABLE` and `alters` for `ALTER TABLE` or `CREATE INDEX … ON`.
 The `crate` scope also applies to `.sql` files under a Cargo package.
 
-The remaining in-process dependencies are `tree-sitter-svelte-ng` and
-`tree-sitter-yaml`.
+TypeScript and JavaScript function, component and test matches support `.ts`,
+`.tsx`, `.mts`, `.cts`, `.mjs` and `.js` as applicable. The `package` scope
+reads the nearest npm package manifest at the frozen commit. Use `component`
+or `fn` to scope a selector to an enclosing TSX component or script function.
+
+Axum routes support `get`, `post`, `put`, `delete` and `patch`, either
+bare or qualified with `axum::routing::`. A route hit counts once for `expect`.
+Cake pins its call and any uniquely named plain handler function in the same
+Cargo package. TypeScript routes are not resolved yet.
+
+Workflow names are read in-process with `serde_yaml` from files directly in
+`.github/workflows`.
 
 ## Freeze resolves; nothing writes back
 
@@ -161,7 +171,7 @@ Each step is its own small ready PR:
    `test`), with the freeze check, ambiguity, and match records in the plan hash.
 3. **Built.** SQL: `table` and `migration` through `sqlparser`, in `.sql` files and Rust
    strings.
-4. TS, TSX and Svelte: `fn`, `component`, `test`, `route`; then `workflow`.
+4. **Built.** TS and JS `fn` and `test`, TSX and Svelte `component`, Rust Axum `route`, and GitHub `workflow`.
 5. The clax `pay.*` fixture at 38c5090b, and cutting from matches.
 6. Drift report at freeze.
 7. Remove `file`, `quote` and path-bearing `tree-sitter` selectors from the

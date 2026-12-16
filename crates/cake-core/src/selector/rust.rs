@@ -5,7 +5,7 @@ use anyhow::Result;
 use ast_grep_core::tree_sitter::StrDoc;
 use tree_sitter::Node;
 
-use super::kind::{Kind, KindSelector, Scope};
+use super::kind::{Kind, KindSelector, Scope, children, nodes};
 use super::sql::{self, SqlSource};
 use super::{Lang, parse_clean, place};
 
@@ -41,41 +41,32 @@ impl KindSelector {
             })
     }
 
-    pub(super) fn inside(
+    fn inside_rust(
         &self,
-        node: Option<Node<'_>>,
+        node: Node<'_>,
         src: &str,
         package: Option<&str>,
         modules: &[&str],
     ) -> bool {
-        if self.scopes.is_empty() {
-            return true;
-        }
-        let mut steps = self.scopes.iter().rev().peekable();
-        let mut take = |scope: &Scope| {
-            if steps.peek().is_some_and(|step| *step == scope) {
-                steps.next();
+        let parents = std::iter::successors(node.parent(), Node::parent).filter_map(|parent| {
+            let name = item_name(parent, src)?;
+            match parent.kind() {
+                "mod_item" => Some(Scope::Module(name.into())),
+                "impl_item" => Some(Scope::Impl(name.into())),
+                "function_item" => Some(Scope::Fn(name.into())),
+                _ => None,
             }
-        };
-        for parent in std::iter::successors(node.and_then(|node| node.parent()), Node::parent) {
-            let Some(name) = item_name(parent, src) else {
-                continue;
-            };
-            let scope = match parent.kind() {
-                "mod_item" => Scope::Module(name.into()),
-                "impl_item" => Scope::Impl(name.into()),
-                "function_item" => Scope::Fn(name.into()),
-                _ => continue,
-            };
-            take(&scope);
-        }
-        for module in modules.iter().rev() {
-            take(&Scope::Module((*module).into()));
-        }
-        if let Some(package) = package {
-            take(&Scope::Crate(package.into()));
-        }
-        steps.next().is_none()
+        });
+        self.inside(
+            parents
+                .chain(
+                    modules
+                        .iter()
+                        .rev()
+                        .map(|name| Scope::Module((*name).into())),
+                )
+                .chain(package.map(|name| Scope::Crate(name.into()))),
+        )
     }
 }
 
@@ -178,12 +169,54 @@ impl RustSource {
         }
         let mut out = vec![];
         for node in nodes(self.doc.tree.root_node()) {
-            if selector.matches(node, src) && selector.inside(Some(node), src, package, modules) {
+            if selector.matches(node, src) && selector.inside_rust(node, src, package, modules) {
                 let (first, last) = place(node);
                 out.push((first, last, &src[node.byte_range()]));
             }
         }
         out
+    }
+
+    pub(crate) fn routes<'s>(
+        &'s self,
+        selector: &KindSelector,
+        package: Option<&str>,
+        modules: &[&str],
+    ) -> Vec<((usize, usize, &'s str), Option<&'s str>)> {
+        let src = self.doc.src.as_str();
+        nodes(self.doc.tree.root_node())
+            .filter_map(|node| {
+                let handler = route_call(node, src, selector)?;
+                if !selector.inside_rust(node, src, package, modules) {
+                    return None;
+                }
+                let (first, last) = place(node);
+                Some(((first, last, &src[node.byte_range()]), handler))
+            })
+            .collect()
+    }
+
+    pub(crate) fn handlers<'s>(
+        &'s self,
+        name: &'s str,
+    ) -> impl Iterator<Item = (usize, usize, &'s str)> {
+        let src = self.doc.src.as_str();
+        nodes(self.doc.tree.root_node()).filter_map(move |node| {
+            if node.kind() != "function_item" || item_name(node, src) != Some(name) {
+                return None;
+            }
+            let parent = node.parent()?;
+            // A bare handler can name a free function, including one in another module.
+            if parent.kind() != "source_file"
+                && parent
+                    .parent()
+                    .is_none_or(|n| n.kind() != "mod_item" && parent.kind() != "block")
+            {
+                return None;
+            }
+            let (first, last) = place(node);
+            Some((first, last, &src[node.byte_range()]))
+        })
     }
 
     fn find_sql<'s>(
@@ -214,7 +247,7 @@ impl RustSource {
                 let range = &entry.literal;
                 let node = root.descendant_for_byte_range(range.start, range.end)?;
                 selector
-                    .inside(Some(node), src, package, modules)
+                    .inside_rust(node, src, package, modules)
                     .then_some(entry)
             })
             .flat_map(|entry| {
@@ -233,16 +266,40 @@ impl RustSource {
     }
 }
 
-fn nodes(root: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    let mut pending = vec![root];
-    std::iter::from_fn(move || {
-        let node = pending.pop()?;
-        let mut cursor = node.walk();
-        let first_child = pending.len();
-        pending.extend(node.named_children(&mut cursor));
-        pending[first_child..].reverse();
-        Some(node)
-    })
+fn route_call<'s>(
+    node: Node<'_>,
+    src: &'s str,
+    selector: &KindSelector,
+) -> Option<Option<&'s str>> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let function = node.child_by_field_name("function")?;
+    let field = function.child_by_field_name("field")?;
+    if function.kind() != "field_expression" || &src[field.byte_range()] != "route" {
+        return None;
+    }
+    let mut args = children(node.child_by_field_name("arguments")?);
+    let url = args.next().filter(|n| is_string(*n, src))?;
+    let routing = args.next().filter(|n| n.kind() == "call_expression")?;
+    if args.next().is_some() {
+        return None;
+    }
+    let url = syn::parse_str::<syn::LitStr>(&src[url.byte_range()])
+        .ok()?
+        .value();
+    let function = routing.child_by_field_name("function")?;
+    let method = &src[function.byte_range()];
+    let method = method.strip_prefix("axum::routing::").unwrap_or(method);
+    if selector.method.as_deref() != Some(method) || !selector.matches_name(Some(&url)) {
+        return None;
+    }
+    let mut args = children(routing.child_by_field_name("arguments")?);
+    let handler = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    Some((handler.kind() == "identifier").then(|| &src[handler.byte_range()]))
 }
 
 fn is_string(node: Node<'_>, src: &str) -> bool {

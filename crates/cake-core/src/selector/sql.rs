@@ -7,7 +7,7 @@ use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
-use super::kind::{Kind, KindSelector};
+use super::kind::{Kind, KindSelector, Scope};
 
 #[derive(PartialEq, Eq)]
 enum Effect {
@@ -223,7 +223,7 @@ impl SqlFile {
         selector: &KindSelector,
         package: Option<&str>,
     ) -> Vec<(usize, usize, &str)> {
-        if !selector.inside(None, "", package, &[]) {
+        if !selector.inside(package.map(|name| Scope::Crate(name.into()))) {
             return Vec::new();
         }
         self.source

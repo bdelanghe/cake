@@ -8,7 +8,7 @@
 //! and `tree-sitter` (`language`, `grammar`, `path`, `query`: the nodes captured as `@target`,
 //! out to an enclosing `export_statement` and up over the comments, attributes and decorators
 //! directly above). A tree-sitter selector whose `grammar` is not the one compiled in, or whose
-//! file does not parse cleanly, finds nothing and says so. Pathless Rust and SQL `kind` selectors
+//! file does not parse cleanly, finds nothing and says so. Pathless `kind` selectors
 //! pin matches in the derived plan. A `refined_by` query only narrows places inside its
 //! selector's (a SQL statement inside a Rust
 //! string): no hunk meets the refined place without meeting the outer one, so the outer place is
@@ -23,7 +23,9 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::selector::{KindSelector, Lang, RustSource, SqlFile, find_places};
+use crate::selector::{
+    KindSelector, Lang, RustSource, ScriptSource, SqlFile, WholeFile, find_places,
+};
 use crate::tree::{git, git_bytes};
 
 /// The legacy registry path and the file part of a qual's name reference.
@@ -308,24 +310,105 @@ fn resolve_entries(
 struct SourceFile<'a> {
     path: &'a str,
     blob: &'a str,
+    kind: FileKind,
     source: OnceCell<Result<Source>>,
+}
+
+#[derive(Clone, Copy)]
+enum FileKind {
+    Rust,
+    Sql,
+    Script { tsx: bool },
+    Svelte,
+    Workflow,
+}
+
+impl FileKind {
+    fn of(path: &str) -> Option<Self> {
+        let (stem, ext) = path.rsplit_once('.')?;
+        match ext {
+            "rs" => Some(Self::Rust),
+            "sql" => Some(Self::Sql),
+            "ts" | "mts" | "cts" | "mjs" | "js" => Some(Self::Script { tsx: false }),
+            "tsx" => Some(Self::Script { tsx: true }),
+            "svelte" => Some(Self::Svelte),
+            "yml" | "yaml"
+                if stem
+                    .strip_prefix(".github/workflows/")
+                    .is_some_and(|name| !name.is_empty() && !name.contains('/')) =>
+            {
+                Some(Self::Workflow)
+            }
+            _ => None,
+        }
+    }
 }
 
 enum Source {
     Rust(RustSource),
     Sql(SqlFile),
+    Script(ScriptSource),
+    Whole(WholeFile),
+}
+
+impl SourceFile<'_> {
+    fn stem(&self) -> &str {
+        Path::new(self.path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("")
+    }
+
+    fn accepts(&self, selector: &KindSelector) -> bool {
+        match self.kind {
+            FileKind::Rust => selector.accepts_rust(),
+            FileKind::Sql => {
+                selector.package_name().is_none()
+                    && selector.is_sql()
+                    && selector.accepts_sql_file(self.stem())
+            }
+            FileKind::Script { tsx } => selector.accepts_script(tsx),
+            FileKind::Svelte => selector.accepts_component_file(self.stem()),
+            FileKind::Workflow => {
+                selector.is_workflow()
+                    && selector.crate_name().is_none()
+                    && selector.package_name().is_none()
+            }
+        }
+    }
+
+    fn parse(&self, repo: &Path) -> &Result<Source> {
+        self.source.get_or_init(|| {
+            let bytes = git_bytes(repo, &["cat-file", "blob", self.blob], &[], None)?;
+            let text = String::from_utf8(bytes).context("source is not UTF-8")?;
+            match self.kind {
+                FileKind::Rust => RustSource::parse(&text).map(Source::Rust),
+                FileKind::Sql => SqlFile::parse(text).map(Source::Sql),
+                FileKind::Script { tsx } => ScriptSource::parse(&text, tsx).map(Source::Script),
+                FileKind::Svelte => WholeFile::svelte(text, self.stem()).map(Source::Whole),
+                FileKind::Workflow => WholeFile::workflow(text).map(Source::Whole),
+            }
+        })
+    }
+}
+
+struct NpmManifest<'a> {
+    blob: &'a str,
+    name: OnceCell<Result<Option<String>>>,
 }
 
 struct SourceTree<'a> {
     repo: &'a Path,
     files: Vec<SourceFile<'a>>,
     packages: BTreeMap<&'a str, String>,
+    npm: BTreeMap<&'a str, NpmManifest<'a>>,
 }
 
 impl<'a> SourceTree<'a> {
     fn read(repo: &'a Path, listing: &'a str) -> Result<Self> {
         let mut files = vec![];
         let mut packages = BTreeMap::new();
+        let mut npm = BTreeMap::new();
         for entry in listing.split_terminator('\0') {
             let Some((head, path)) = entry.split_once('\t') else {
                 bail!("invalid git ls-tree entry");
@@ -336,16 +419,23 @@ impl<'a> SourceTree<'a> {
                 continue;
             }
             let blob = fields.next().context("missing blob id")?;
-            if path.ends_with(".rs") || path.ends_with(".sql") {
+            let (dir, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+            if let Some(kind) = FileKind::of(path) {
                 files.push(SourceFile {
                     path,
                     blob,
+                    kind,
                     source: OnceCell::new(),
                 });
-            } else if Path::new(path)
-                .file_name()
-                .is_some_and(|name| name == "Cargo.toml")
-            {
+            } else if leaf == "package.json" {
+                npm.insert(
+                    dir,
+                    NpmManifest {
+                        blob,
+                        name: OnceCell::new(),
+                    },
+                );
+            } else if leaf == "Cargo.toml" {
                 let text = git(repo, &["cat-file", "blob", blob], &[], None)?;
                 let manifest: toml::Table = toml::from_str(&text)
                     .with_context(|| format!("read {path} at the frozen commit"))?;
@@ -354,7 +444,6 @@ impl<'a> SourceTree<'a> {
                     .and_then(|package| package.get("name"))
                     .and_then(toml::Value::as_str)
                 {
-                    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
                     packages.insert(dir, name.to_owned());
                 }
             }
@@ -364,15 +453,44 @@ impl<'a> SourceTree<'a> {
             repo,
             files,
             packages,
+            npm,
         })
     }
 
-    fn position<'p>(&'p self, path: &'p str) -> (Option<&'p str>, Vec<&'p str>) {
-        let file = Path::new(path);
-        let package = file.ancestors().skip(1).find_map(|dir| {
+    fn npm_package(&self, path: &str) -> Result<Option<&str>> {
+        let manifest = Path::new(path).ancestors().skip(1).find_map(|dir| {
             let dir = dir.to_str()?;
-            self.packages.get(dir).map(|name| (dir, name.as_str()))
+            self.npm.get(dir).map(|manifest| (dir, manifest))
         });
+        let Some((dir, manifest)) = manifest else {
+            return Ok(None);
+        };
+        let name = manifest.name.get_or_init(|| {
+            let bytes = git_bytes(self.repo, &["cat-file", "blob", manifest.blob], &[], None)?;
+            let manifest: Value = serde_json::from_slice(&bytes)?;
+            Ok(manifest
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned))
+        });
+        match name {
+            Ok(name) => Ok(name.as_deref()),
+            Err(error) => {
+                let path = Path::new(dir).join("package.json");
+                bail!("read {} at the frozen commit: {error:#}", path.display())
+            }
+        }
+    }
+
+    fn rust_package(&self, path: &str) -> Option<(&str, &str)> {
+        Path::new(path).ancestors().skip(1).find_map(|dir| {
+            let (dir, name) = self.packages.get_key_value(dir.to_str()?)?;
+            Some((*dir, name.as_str()))
+        })
+    }
+
+    fn rust_modules<'p>(path: &'p str, package: Option<(&str, &str)>) -> Vec<&'p str> {
+        let file = Path::new(path);
         let under_src = match package {
             Some((dir, _)) => file.strip_prefix(Path::new(dir).join("src")).ok(),
             None => path
@@ -389,7 +507,7 @@ impl<'a> SourceTree<'a> {
                 modules.extend(path.into_iter().flat_map(|p| p.split('/')));
             }
         }
-        (package.map(|(_, name)| name), modules)
+        modules
     }
 }
 
@@ -404,79 +522,124 @@ fn resolve_kind(
         pathless: true,
         ..Found::default()
     };
-    let result =
-        (|| -> Result<()> {
-            let selector = KindSelector::read(value)?;
-            let tree = tree.context("a kind selector needs a commit tree")?;
-            let mut errors = vec![];
-            for file in &tree.files {
-                let (package, modules) = tree.position(file.path);
-                if selector
-                    .crate_name()
-                    .is_some_and(|wanted| package != Some(wanted))
-                {
-                    continue;
+    let result = (|| -> Result<()> {
+        let selector = KindSelector::read(value)?;
+        let tree = tree.context("a kind selector needs a commit tree")?;
+        let mut errors = vec![];
+        let mut handlers = BTreeSet::new();
+        let mut pin = |file: &SourceFile<'_>, (start_line, end_line, node): (_, _, &str)| {
+            found.matches.push(Match {
+                name: name.to_owned(),
+                selector_index,
+                file: file.path.to_owned(),
+                start_line,
+                end_line,
+                blob_sha: file.blob.to_owned(),
+                node_sha256: crate::pins::sha256(node),
+            });
+        };
+        let mut count = 0;
+        for file in tree.files.iter().filter(|f| f.accepts(&selector)) {
+            let mut krate = None;
+            let mut modules = Vec::new();
+            let package = match file.kind {
+                FileKind::Rust | FileKind::Sql => {
+                    krate = tree.rust_package(file.path);
+                    let package = krate.map(|(_, name)| name);
+                    if selector
+                        .crate_name()
+                        .is_some_and(|wanted| package != Some(wanted))
+                    {
+                        continue;
+                    }
+                    modules = SourceTree::rust_modules(file.path, krate);
+                    package
                 }
-                let sql = file.path.ends_with(".sql");
-                if sql
-                    && (!selector.is_sql()
-                        || !Path::new(file.path)
-                            .file_stem()
-                            .and_then(|stem| stem.to_str())
-                            .is_some_and(|stem| selector.accepts_sql_file(stem)))
-                {
-                    continue;
-                }
-                let source = file.source.get_or_init(|| {
-                    let bytes = git_bytes(tree.repo, &["cat-file", "blob", file.blob], &[], None)?;
-                    if sql {
-                        SqlFile::parse(String::from_utf8(bytes).context("SQL source is not UTF-8")?)
-                            .map(Source::Sql)
+                _ => {
+                    if let Some(wanted) = selector.package_name() {
+                        let package = tree.npm_package(file.path)?;
+                        if package != Some(wanted) {
+                            continue;
+                        }
+                        package
                     } else {
-                        RustSource::parse(
-                            std::str::from_utf8(&bytes).context("Rust source is not UTF-8")?,
-                        )
-                        .map(Source::Rust)
+                        None
                     }
-                });
-                match source {
-                    Ok(source) => {
-                        let matches = match source {
-                            Source::Rust(src) => src.find(&selector, package, &modules),
-                            Source::Sql(src) => src.find(&selector, package),
-                        };
-                        found.matches.extend(matches.into_iter().map(
-                            |(start_line, end_line, node)| Match {
-                                name: name.to_owned(),
-                                selector_index,
-                                file: file.path.to_owned(),
-                                start_line,
-                                end_line,
-                                blob_sha: file.blob.to_owned(),
-                                node_sha256: crate::pins::sha256(node),
-                            },
-                        ))
+                }
+            };
+            let places = match file.parse(tree.repo) {
+                Ok(Source::Rust(src)) if selector.is_route() => src
+                    .routes(&selector, package, &modules)
+                    .into_iter()
+                    .map(|(span, handler)| {
+                        if let Some(handler) = handler {
+                            handlers.insert((krate.map(|(dir, _)| dir), handler));
+                        }
+                        span
+                    })
+                    .collect(),
+                Ok(Source::Rust(src)) => src.find(&selector, package, &modules),
+                Ok(Source::Sql(src)) => src.find(&selector, package),
+                Ok(Source::Script(src)) => src.find(&selector, package),
+                Ok(Source::Whole(src)) => src.find(&selector, package).into_iter().collect(),
+                Err(e) => {
+                    errors.push(format!("{}: {e:#}", file.path));
+                    continue;
+                }
+            };
+            count += places.len();
+            for span in places {
+                pin(file, span);
+            }
+        }
+        if count > 0 && (!selector.expects_one() || count == 1) {
+            for (dir, handler) in handlers {
+                let mut candidates = Vec::new();
+                for file in tree
+                    .files
+                    .iter()
+                    .filter(|f| matches!(f.kind, FileKind::Rust))
+                {
+                    if tree.rust_package(file.path).map(|(dir, _)| dir) != dir {
+                        continue;
                     }
-                    Err(e) => errors.push(format!("{}: {e:#}", file.path)),
+                    if let Ok(Source::Rust(src)) = file.parse(tree.repo) {
+                        candidates.extend(src.handlers(handler).map(|span| (file, span)));
+                    }
+                }
+                match candidates.as_slice() {
+                    [(file, span)] => pin(file, *span),
+                    [] => {}
+                    _ => {
+                        let places: Vec<_> = candidates
+                            .iter()
+                            .map(|(file, (line, _, _))| format!("{}:{line}", file.path))
+                            .collect();
+                        errors.push(format!(
+                            "ambiguous route handler {handler}: {}",
+                            places.join(", ")
+                        ));
+                    }
                 }
             }
-            if found.matches.is_empty() {
-                errors.push("resolves to nothing (0 matches)".into());
-            } else if selector.expects_one() && found.matches.len() > 1 {
-                let candidates: Vec<_> = found
-                    .matches
-                    .iter()
-                    .map(|m| format!("{}:{}", m.file, m.start_line))
-                    .collect();
-                errors.push(format!(
-                    "expected one match, found {}: {}",
-                    candidates.len(),
-                    candidates.join(", ")
-                ));
-            }
-            ensure!(errors.is_empty(), "{}", errors.join("; "));
-            Ok(())
-        })();
+        }
+        if count == 0 {
+            errors.push("resolves to nothing (0 matches)".into());
+        } else if selector.expects_one() && count > 1 {
+            let candidates: Vec<_> = found
+                .matches
+                .iter()
+                .map(|m| format!("{}:{}", m.file, m.start_line))
+                .collect();
+            errors.push(format!(
+                "expected one match, found {}: {}",
+                candidates.len(),
+                candidates.join(", ")
+            ));
+        }
+        ensure!(errors.is_empty(), "{}", errors.join("; "));
+        Ok(())
+    })();
     found.why = result.err().map(|e| format!("{e:#}"));
     found
 }
@@ -797,7 +960,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod rust_tests {
+mod freeze_tests {
     use super::*;
     use serde_json::json;
 
@@ -1108,6 +1271,233 @@ mod rust_tests {
             assert!(error.contains(expected), "{error}");
         }
         assert_eq!(std::fs::read(file).unwrap(), before);
+    }
+
+    #[test]
+    fn script_names_pin_functions_components_and_test_statements() {
+        let export = "export const shared = () => 1;";
+        let script = format!(
+            "{export}\nclass Client {{ send() {{}} }}\nconst ordinary = function () {{}};\n"
+        );
+        let test = r#"test('can\x20ship', () => {});"#;
+        let tsx = concat!(
+            "export function Panel() {\n",
+            "  function helper() {}\n",
+            "  return (<><div /></>);\n",
+            "}\n",
+            "export const Badge = () => <strong />;\n",
+            "function Ordinary() { const callback = () => <b />; return 1; }\n",
+        );
+        let d = repo(&[
+            ("a/package.json", r#"{"name":"@scope/first"}"#),
+            ("b/package.json", r#"{"name":"second"}"#),
+            ("a/src/app.ts", &script),
+            ("b/src/app.mts", "function shared() {}\n"),
+            ("a/src/main.js", "export function start() {}\n"),
+            ("a/src/app.test.mjs", &format!("// case\n{test}\n")),
+            (
+                "a/src/app.test.ts",
+                "describe(\"suite\", () => {\n  it(\"runs\", () => {});\n});\n",
+            ),
+            ("a/src/view.tsx", tsx),
+        ]);
+        let p = d.path();
+        std::fs::write(p.join("a/package.json"), r#"{"name":"dirty"}"#).unwrap();
+        let file = registry(
+            p,
+            &[
+                (
+                    "scoped",
+                    json!({"kind":"fn","name":"shared","in":[{"package":"@scope/first"}]}),
+                ),
+                ("method", json!({"kind":"fn","name":"send"})),
+                ("expression", json!({"kind":"fn","name":"ordinary"})),
+                ("js", json!({"kind":"fn","name":"start"})),
+                ("js-test", json!({"kind":"test","name":"can ship"})),
+                ("ts-test", json!({"kind":"test","pattern":"^runs$"})),
+                ("suite", json!({"kind":"test","name":"suite"})),
+                ("tsx", json!({"kind":"component","name":"Panel"})),
+                ("arrow", json!({"kind":"component","name":"Badge"})),
+                (
+                    "nested",
+                    json!({"kind":"fn","name":"helper","in":[{"package":"@scope/first"},{"component":"Panel"}]}),
+                ),
+                (
+                    "nested-fn",
+                    json!({"kind":"fn","name":"helper","in":[{"fn":"Panel"}]}),
+                ),
+                ("ambiguous", json!({"kind":"fn","name":"shared"})),
+                ("not-jsx", json!({"kind":"component","name":"Ordinary"})),
+            ],
+        );
+        let names = resolve_at(Some(&file), p, "HEAD").unwrap();
+        for (name, file, first, last) in [
+            ("scoped", "a/src/app.ts", 1, 1),
+            ("method", "a/src/app.ts", 2, 2),
+            ("expression", "a/src/app.ts", 3, 3),
+            ("js", "a/src/main.js", 1, 1),
+            ("js-test", "a/src/app.test.mjs", 1, 2),
+            ("ts-test", "a/src/app.test.ts", 2, 2),
+            ("suite", "a/src/app.test.ts", 1, 3),
+            ("tsx", "a/src/view.tsx", 1, 4),
+            ("arrow", "a/src/view.tsx", 5, 5),
+            ("nested", "a/src/view.tsx", 2, 2),
+            ("nested-fn", "a/src/view.tsx", 2, 2),
+        ] {
+            check(&names, &[name]).unwrap();
+            let m = &names[name].selectors[0].matches[0];
+            assert_eq!(
+                (m.file.as_str(), m.start_line, m.end_line),
+                (file, first, last),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            names["scoped"].selectors[0].matches[0].node_sha256,
+            crate::pins::sha256(export)
+        );
+        assert_eq!(
+            names["js-test"].selectors[0].matches[0].node_sha256,
+            crate::pins::sha256(test)
+        );
+        let error = check(&names, &["ambiguous", "not-jsx"])
+            .unwrap_err()
+            .to_string();
+        for expected in [
+            "expected one match, found 2",
+            "a/src/app.ts:1",
+            "b/src/app.mts:1",
+            "not-jsx selector 0 (component): resolves to nothing",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn whole_file_names_use_svelte_stems_and_top_level_workflow_names() {
+        let svelte = "<script lang=\"ts\">let count: number = 1;</script>\n<h1>{count}</h1>\n";
+        let workflow = "name: 'ci'\non: push\njobs:\n  build:\n    name: nested\n";
+        let d = repo(&[
+            ("web/package.json", r#"{"name":"web"}"#),
+            ("web/view/AppSettings.svelte", svelte),
+            (".github/workflows/build.yml", workflow),
+            (".github/workflows/nested/ignore.yml", "name: ci\n"),
+            (".github/other.yml", "name: ci\n"),
+            ("invalid/Broken.svelte", "<div>{#if broken}\n"),
+        ]);
+        let file = registry(
+            d.path(),
+            &[
+                (
+                    "app",
+                    json!({"kind":"component","name":"AppSettings","in":[{"package":"web"}]}),
+                ),
+                ("ci", json!({"kind":"workflow","name":"ci"})),
+                ("nested", json!({"kind":"workflow","name":"nested"})),
+                ("broken", json!({"kind":"component","name":"Broken"})),
+            ],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        check(&names, &["app", "ci"]).unwrap();
+        for (name, path, text, last) in [
+            ("app", "web/view/AppSettings.svelte", svelte, 2),
+            ("ci", ".github/workflows/build.yml", workflow, 5),
+        ] {
+            let m = &names[name].selectors[0].matches[0];
+            assert_eq!((m.file.as_str(), m.start_line, m.end_line), (path, 1, last));
+            assert_eq!(m.node_sha256, crate::pins::sha256(text));
+        }
+        let error = check(&names, &["nested", "broken"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("nested selector 0 (workflow): resolves to nothing"),
+            "{error}"
+        );
+        assert!(
+            error.contains("invalid/Broken.svelte: Svelte does not parse cleanly"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn axum_routes_pin_the_call_and_a_same_crate_handler() {
+        let d = repo(&[
+            ("server/Cargo.toml", "[package]\nname = 'server'\n"),
+            (
+                "server/src/routes.rs",
+                concat!(
+                    "fn router() {\n",
+                    "    Router::new()\n",
+                    "        .route(\"/api/boom\", axum::routing::get(boom));\n",
+                    "    Router::new().route(r\"/api/other\", post(closure::handler));\n",
+                    "    Router::new().route(\"/api/second\", get(boom));\n",
+                    "}\n",
+                ),
+            ),
+            ("server/src/handlers.rs", "pub async fn boom() {}\n"),
+            ("other/Cargo.toml", "[package]\nname = 'other'\n"),
+            ("other/src/lib.rs", "fn boom() {}\n"),
+        ]);
+        let file = registry(
+            d.path(),
+            &[
+                (
+                    "boom",
+                    json!({"kind":"route","method":"get","route":"/api/boom"}),
+                ),
+                (
+                    "other",
+                    json!({"kind":"route","method":"post","pattern":"^/api/other$"}),
+                ),
+                (
+                    "second",
+                    json!({"kind":"route","method":"get","route":"/api/second"}),
+                ),
+                (
+                    "both",
+                    json!({"kind":"route","method":"get","pattern":"^/api/","expect":"one"}),
+                ),
+                (
+                    "wrong-method",
+                    json!({"kind":"route","method":"delete","route":"/api/boom"}),
+                ),
+            ],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        for name in ["boom", "other", "second"] {
+            check(&names, &[name]).unwrap();
+        }
+        let spans = |name: &str| {
+            names[name].selectors[0]
+                .matches
+                .iter()
+                .map(|m| (m.file.as_str(), m.start_line, m.end_line))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            spans("boom"),
+            [
+                ("server/src/routes.rs", 2, 3),
+                ("server/src/handlers.rs", 1, 1)
+            ]
+        );
+        assert_eq!(spans("other"), [("server/src/routes.rs", 4, 4)]);
+        assert_eq!(
+            spans("second"),
+            [
+                ("server/src/routes.rs", 5, 5),
+                ("server/src/handlers.rs", 1, 1)
+            ]
+        );
+        let error = check(&names, &["both", "wrong-method"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("expected one match, found 2"), "{error}");
+        assert!(
+            error.contains("wrong-method selector 0 (route): resolves to nothing"),
+            "{error}"
+        );
     }
 
     #[test]
