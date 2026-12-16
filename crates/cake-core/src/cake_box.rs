@@ -1,70 +1,49 @@
-//! The Clax cake-box destination, transport plans and fixed check recipe.
-
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+//! The Clax cake-box destination, transport plans and the fixed job script (cake_box.sh).
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::{check, tree, trunk};
+use crate::trunk;
 
 const BOX: &str = "work-goal1-claxbot-pay";
 const ROUTE: &str = "planar-jump";
 const BARE: &str = "/home/bobby/clax.git";
-const ABSORB_REF: &str = "refs/heads/absorb-wip";
 const RECIPE: &str = "clax-check";
-const WORKER: &str = "__box-worker";
-const CHECKS: &[(&str, &[&str])] = &[
-    (
-        "node",
-        &[
-            "--test",
-            "crates/clax-worker/deploy-lib.test.mjs",
-            "crates/clax-worker/test-deploy-config.mjs",
-        ],
-    ),
-    ("cargo", &["check", "--locked"]),
-    (
-        "cargo",
-        &[
-            "test",
-            "--locked",
-            "-p",
-            "clax-server",
-            "--test",
-            "api_clax_admin_payments",
-        ],
-    ),
-];
 
-pub const USAGE: &str = "cake box push <ref> --lease <sha> [--apply]\n  cake box run <name> [--apply] -- clax-check\n  cake box status <name> [--apply]";
+pub const USAGE: &str = "cake box push <ref> --lease <sha> [--apply]\n  cake box run <name> --commit <sha> -- clax-check [--apply]\n  cake box status <name> [--apply]\n  cake box stop <name> [--apply]";
+
+/// One command of a plan. `may_fail` marks a step whose failure the plan goes on past, such as ending a session
+/// that already ended.
+#[derive(Debug, PartialEq)]
+pub struct Step {
+    pub argv: Vec<String>,
+    /// The fixed box script, written to the command's stdin; none for git and `session` lines.
+    pub stdin: Option<&'static str>,
+    pub may_fail: bool,
+}
 
 #[derive(Debug)]
 pub struct Plan {
-    argv: Vec<String>,
+    steps: Vec<Step>,
     apply: bool,
 }
 
 impl Plan {
-    fn new<const N: usize>(argv: [String; N], apply: bool) -> Self {
-        Self {
-            argv: argv.into(),
-            apply,
-        }
-    }
-
-    pub fn argv(&self) -> &[String] {
-        &self.argv
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
     }
 
     pub fn is_dry_run(&self) -> bool {
         !self.apply
     }
 
-    pub fn execute(&self, transport: impl FnOnce(&[String]) -> Result<()>) -> Result<()> {
+    pub fn execute(&self, mut transport: impl FnMut(&Step) -> Result<()>) -> Result<()> {
         if self.apply {
-            transport(self.argv())?;
+            for step in &self.steps {
+                match transport(step) {
+                    Err(err) if !step.may_fail => return Err(err),
+                    _ => {}
+                }
+            }
         }
         Ok(())
     }
@@ -111,160 +90,90 @@ fn push_plan(reference: &str, lease: &str, apply: bool) -> Result<Plan> {
     };
     let mut argv = vec!["git".into(), "-c".into(), "push.gpgSign=false".into()];
     argv.extend(trunk::push_args("cake box push", &push, trunk::ALWAYS)?);
-    Ok(Plan { argv, apply })
+    Ok(Plan {
+        steps: vec![Step {
+            argv,
+            stdin: None,
+            may_fail: false,
+        }],
+        apply,
+    })
 }
 
-fn run_plan(name: &str, apply: bool) -> Result<Plan> {
+/// The box side of run, status and stop: one fixed script, sent to `bash -s` over stdin.
+pub const SCRIPT: &str = include_str!("cake_box.sh");
+/// The box user's home, where the script keeps each job's files (`out/<name>.{log,rc,pid,job}`).
+const HOME: &str = "/home/bobby";
+
+fn checked_sha(sha: &str) -> Result<&str> {
+    ensure!(
+        sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "--commit requires a full 40-digit lowercase Git SHA"
+    );
+    Ok(sha)
+}
+
+fn ssh(words: &[&str], stdin: Option<&'static str>, may_fail: bool) -> Step {
+    let mut argv: Vec<String> = ["ssh", "-T", &target()].map(str::to_owned).into();
+    argv.extend(words.iter().map(|w| (*w).to_owned()));
+    Step {
+        argv,
+        stdin,
+        may_fail,
+    }
+}
+
+/// `bash -s -- <words>` on the box, reading the fixed script.
+fn script(words: &[&str]) -> Step {
+    ssh(
+        &[&["bash", "-s", "--"], words].concat(),
+        Some(SCRIPT),
+        false,
+    )
+}
+
+/// Planar's ssh front runs a `session` line itself; the box has no `session` program, so it is a step of its own.
+fn session(words: &[&str], may_fail: bool) -> Step {
+    ssh(&[&["session"], words].concat(), None, may_fail)
+}
+
+fn job_plan(op: &str, name: &str, commit: Option<&str>, apply: bool) -> Result<Plan> {
     let name = checked_name(name)?;
-    Ok(Plan::new(
-        [
-            "ssh".into(),
-            "-T".into(),
-            target(),
-            "session".into(),
-            "start".into(),
-            format!("cake-box-{name}"),
-            "--".into(),
-            "cake".into(),
-            WORKER.into(),
-            "run".into(),
-            name.into(),
-            RECIPE.into(),
-        ],
-        apply,
-    ))
-}
-
-fn status_plan(name: &str, apply: bool) -> Result<Plan> {
-    Ok(Plan::new(
-        [
-            "ssh",
-            "-T",
-            &target(),
-            "cake",
-            WORKER,
-            "status",
-            checked_name(name)?,
-        ]
-        .map(str::to_owned),
-        apply,
-    ))
+    let id = format!("cake-box-{name}");
+    let steps = match (op, commit) {
+        ("run", Some(commit)) => {
+            let commit = checked_sha(commit)?;
+            let job = format!("{HOME}/out/{name}.job");
+            vec![
+                script(&["prepare", name, commit]),
+                session(&["start", &id, "--", "bash", &job, name, commit], false),
+            ]
+        }
+        ("status", None) => vec![script(&["status", name])],
+        ("stop", None) => vec![session(&["kill", &id], true), script(&["stop", name])],
+        _ => bail!("usage: {USAGE}"),
+    };
+    Ok(Plan { steps, apply })
 }
 
 pub fn plan(args: &[&str]) -> Result<Plan> {
-    match args {
-        [trunk::PUSH_VERB, reference, "--lease", lease] => push_plan(reference, lease, false),
-        [trunk::PUSH_VERB, reference, "--lease", lease, "--apply"] => {
-            push_plan(reference, lease, true)
+    let apply = args.last() == Some(&"--apply");
+    let words = if apply { &args[..args.len() - 1] } else { args };
+    match words {
+        [trunk::PUSH_VERB, reference, "--lease", lease] => push_plan(reference, lease, apply),
+        ["run", name, "--commit", commit, "--", RECIPE] => {
+            job_plan("run", name, Some(commit), apply)
         }
-        ["run", name, "--", RECIPE] => run_plan(name, false),
-        ["run", name, "--apply", "--", RECIPE] | ["run", name, "--", RECIPE, "--apply"] => {
-            run_plan(name, true)
-        }
-        ["status", name] => status_plan(name, false),
-        ["status", name, "--apply"] => status_plan(name, true),
+        [op @ ("status" | "stop"), name] => job_plan(op, name, None, apply),
         _ => bail!("usage: {USAGE}"),
-    }
-}
-
-fn run_job(out: &Path, name: &str, recipe: impl FnOnce(&mut File) -> Result<i32>) -> Result<()> {
-    fs::create_dir_all(out)?;
-    let rc = out.join(format!("{name}.rc"));
-    ensure!(
-        !rc.try_exists()?,
-        "cake-box job {name} already has a result"
-    );
-    let mut result = tempfile::NamedTempFile::new_in(out)?;
-    let mut log = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(out.join(format!("{name}.log")))
-        .with_context(|| format!("claim log for cake-box job {name}; use a fresh job name"))?;
-
-    let code = match recipe(&mut log) {
-        Ok(code) => code,
-        Err(err) => {
-            // Publish the failure even if the filesystem cannot append the diagnostic.
-            let _ = writeln!(log, "{err:#}");
-            1
-        }
-    };
-    writeln!(result, "{code}")?;
-    result.persist_noclobber(rc)?;
-    Ok(())
-}
-
-fn clax_check(log: &mut File) -> Result<i32> {
-    let repo = Path::new(BARE);
-    let commit = tree::rev(repo, ABSORB_REF)?;
-    writeln!(log, "{RECIPE} on {ABSORB_REF} at {commit}")?;
-    let work = tempfile::tempdir()?;
-    check::extract(repo, &commit, work.path())?;
-    for (program, args) in CHECKS {
-        writeln!(log, "$ {program} {}", args.join(" "))?;
-        let status = Command::new(program)
-            .args(*args)
-            .current_dir(work.path())
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log.try_clone()?)
-            .status()
-            .with_context(|| format!("run {program}"))?;
-        if !status.success() {
-            #[cfg(unix)]
-            use std::os::unix::process::ExitStatusExt;
-            #[cfg(unix)]
-            let code = status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-            #[cfg(not(unix))]
-            let code = status.code().unwrap_or(1);
-            return Ok(code);
-        }
-    }
-    Ok(0)
-}
-
-fn job_status(out: &Path, name: &str) -> Result<String> {
-    let status = match fs::read_to_string(out.join(format!("{name}.rc"))) {
-        Ok(rc) => format!(
-            "{name}: exit {}",
-            rc.trim()
-                .parse::<i32>()
-                .context("invalid cake-box exit code")?
-        ),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            format!("{name}: no exit code recorded")
-        }
-        Err(err) => return Err(err).context("read cake-box exit code"),
-    };
-    let mut log = File::open(out.join(format!("{name}.log")))
-        .with_context(|| format!("read log for cake-box job {name}"))?;
-    const TAIL_BYTES: u64 = 16 * 1024;
-    let start = log.metadata()?.len().saturating_sub(TAIL_BYTES);
-    log.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    log.take(TAIL_BYTES).read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let tail: Vec<_> = text.lines().rev().take(40).collect();
-    let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
-    Ok(format!("{status}\n{tail}"))
-}
-
-pub fn worker(out: &Path, args: &[&str]) -> Result<Option<String>> {
-    match args {
-        ["run", name, RECIPE] => {
-            run_job(out, checked_name(name)?, clax_check)?;
-            Ok(None)
-        }
-        ["status", name] => job_status(out, checked_name(name)?).map(Some),
-        _ => bail!("unknown cake-box worker operation"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::process::Command;
 
     const LEASE: &str = "f284969b013f7ddc5d742613bcc0afa515112f49";
 
@@ -281,10 +190,11 @@ mod tests {
             "--apply",
         ])?;
         assert!(!apply.is_dry_run());
-        apply.execute(|argv| {
-            assert_eq!(argv, dry.argv());
+        assert_eq!(apply.steps(), dry.steps());
+        apply.execute(|step| {
+            assert_eq!(step.stdin, None);
             assert_eq!(
-                argv,
+                step.argv,
                 [
                     "git",
                     "-c",
@@ -306,43 +216,117 @@ mod tests {
     }
 
     #[test]
-    fn run_and_status_send_one_fixed_remote_command() -> Result<()> {
-        let expected = [
-            "ssh",
-            "-T",
-            "work-goal1-claxbot-pay@planar-jump",
-            "session",
-            "start",
-            "cake-box-clax-check-1",
-            "--",
-            "cake",
-            "__box-worker",
-            "run",
-            "clax-check-1",
-            "clax-check",
-        ];
-        let dry = plan(&["run", "clax-check-1", "--", "clax-check"])?;
+    fn run_status_and_stop_send_the_fixed_script_and_session_lines_through_the_jumphost()
+    -> Result<()> {
+        let ssh = |words: &[&str]| -> Vec<String> {
+            [&["ssh", "-T", "work-goal1-claxbot-pay@planar-jump"], words]
+                .concat()
+                .iter()
+                .map(|w| (*w).to_owned())
+                .collect()
+        };
+        let script = |words: &[&str]| Step {
+            argv: ssh(&[&["bash", "-s", "--"], words].concat()),
+            stdin: Some(SCRIPT),
+            may_fail: false,
+        };
+        let session = |words: &[&str], may_fail| Step {
+            argv: ssh(&[&["session"], words].concat()),
+            stdin: None,
+            may_fail,
+        };
+        let dry = plan(&["run", "clax-check-1", "--commit", LEASE, "--", "clax-check"])?;
         dry.execute(|_| panic!("a dry run must never call the transport"))?;
-        assert_eq!(dry.argv(), expected);
-        plan(&["run", "clax-check-1", "--apply", "--", "clax-check"])?.execute(|argv| {
-            assert_eq!(argv, expected);
-            Ok(())
-        })?;
-        plan(&["status", "clax-check-1", "--apply"])?.execute(|argv| {
-            assert_eq!(
-                argv,
-                [
-                    "ssh",
-                    "-T",
-                    "work-goal1-claxbot-pay@planar-jump",
-                    "cake",
-                    "__box-worker",
-                    "status",
+        assert!(dry.is_dry_run());
+        let job = "/home/bobby/out/clax-check-1.job";
+        for (words, expected) in [
+            (
+                vec![
+                    "run",
                     "clax-check-1",
-                ]
+                    "--commit",
+                    LEASE,
+                    "--",
+                    "clax-check",
+                    "--apply",
+                ],
+                vec![
+                    script(&["prepare", "clax-check-1", LEASE]),
+                    session(
+                        &[
+                            "start",
+                            "cake-box-clax-check-1",
+                            "--",
+                            "bash",
+                            job,
+                            "clax-check-1",
+                            LEASE,
+                        ],
+                        false,
+                    ),
+                ],
+            ),
+            (
+                vec!["status", "clax-check-1", "--apply"],
+                vec![script(&["status", "clax-check-1"])],
+            ),
+            (
+                vec!["stop", "clax-check-1", "--apply"],
+                vec![
+                    session(&["kill", "cake-box-clax-check-1"], true),
+                    script(&["stop", "clax-check-1"]),
+                ],
+            ),
+        ] {
+            let mut sent = Vec::new();
+            plan(&words)?.execute(|step| {
+                sent.push(step.argv.clone());
+                Ok(())
+            })?;
+            assert_eq!(plan(&words)?.steps(), expected, "{words:?}");
+            assert_eq!(
+                sent,
+                expected.iter().map(|s| s.argv.clone()).collect::<Vec<_>>()
             );
-            Ok(())
-        })
+        }
+        assert_eq!(
+            dry.steps()[0].argv,
+            script(&["prepare", "clax-check-1", LEASE]).argv
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_step_stops_the_plan_unless_it_may_fail() -> Result<()> {
+        let mut sent = 0;
+        plan(&["stop", "job", "--apply"])?.execute(|step| {
+            sent += 1;
+            if step.may_fail {
+                bail!("no such session")
+            } else {
+                Ok(())
+            }
+        })?;
+        assert_eq!(sent, 2);
+        let mut sent = 0;
+        let run = plan(&[
+            "run",
+            "job",
+            "--commit",
+            LEASE,
+            "--",
+            "clax-check",
+            "--apply",
+        ])?;
+        assert!(
+            run.execute(|_| {
+                sent += 1;
+                bail!("commit is not on the box")
+            })
+            .is_err()
+        );
+        assert_eq!(sent, 1, "no session starts after a failed prepare");
+        Ok(())
     }
 
     #[test]
@@ -362,34 +346,252 @@ mod tests {
         assert!(plan(&[trunk::PUSH_VERB, "absorb-wip"]).is_err());
         assert!(plan(&[trunk::PUSH_VERB, "absorb-wip", "--lease", "HEAD"]).is_err());
         assert!(plan(&[trunk::PUSH_VERB, "scratch/new-run", "--lease", LEASE]).is_ok());
-        for name in ["../out", "-n", "a;id", "a|id", "a b"] {
-            assert!(plan(&["run", name, "--", "clax-check"]).is_err(), "{name}");
+        for name in ["../out", "-n", "a;id", "a|id", "a b", "$(id)"] {
+            assert!(
+                plan(&["run", name, "--commit", LEASE, "--", "clax-check"]).is_err(),
+                "{name}"
+            );
             assert!(plan(&["status", name]).is_err(), "{name}");
+            assert!(plan(&["stop", name]).is_err(), "{name}");
         }
-        assert!(plan(&["run", "job", "--", "node", "--test"]).is_err());
-        assert!(worker(Path::new("."), &["run", "job", "shell"]).is_err());
+        for commit in [
+            "HEAD",
+            "absorb-wip",
+            &LEASE[..12],
+            &LEASE.to_uppercase(),
+            "a;id",
+        ] {
+            assert!(
+                plan(&["run", "job", "--commit", commit, "--", "clax-check"]).is_err(),
+                "{commit}"
+            );
+        }
+        assert!(plan(&["run", "job", "--", "clax-check"]).is_err());
+        assert!(plan(&["run", "job", "--commit", LEASE, "--", "node", "--test"]).is_err());
+        assert!(plan(&["exec", "job"]).is_err());
+    }
+
+    /// A box stand-in: a bare repository in HOME, a `session` that plays Planar's ssh front (it maps /home/bobby to
+    /// HOME), and `node` and `cargo` that say what they were asked. FAKE_BOX_HOLD keeps a job running in the background.
+    struct FakeBox {
+        dir: tempfile::TempDir,
+        commit: String,
+    }
+
+    const FAKE_SESSION: &str = r#"echo "$*" >>"$HOME/session.calls"
+bg=$HOME/session.bg
+case $1 in
+start)
+  shift 3
+  set -- "${@//\/home\/bobby/$HOME}"
+  if [ -n "${FAKE_BOX_HOLD:-}" ]; then "$@" & echo $! >"$bg"; else "$@"; fi
+  ;;
+kill)
+  [ -e "$bg" ] || { echo "no session $2" >&2; exit 1; }
+  pkill -P "$(cat "$bg")"; kill "$(cat "$bg")"; rm -f "$bg"
+  ;;
+esac
+"#;
+
+    impl FakeBox {
+        fn new() -> Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin)?;
+            for (name, body) in [
+                ("session", FAKE_SESSION),
+                (
+                    "node",
+                    "[ -z \"${FAKE_BOX_HOLD:-}\" ] || exec sleep 30\necho node ran \"$PWD\" \"$CARGO_TARGET_DIR\"\n",
+                ),
+                (
+                    "cargo",
+                    "echo cargo \"$@\"\n[ \"$1\" != test ] || exit \"${FAKE_CARGO_TEST_RC:-0}\"\n",
+                ),
+            ] {
+                let path = bin.join(name);
+                std::fs::write(&path, format!("#!/bin/bash\n{body}"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+                }
+            }
+            let git = |args: &[&str]| -> Result<String> {
+                let out = Command::new("git")
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@t")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@t")
+                    .output()?;
+                ensure!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+            };
+            let src = root.join("src");
+            let src = src.to_str().context("utf-8 temp path")?;
+            git(&["init", "-q", src])?;
+            std::fs::write(root.join("src/README"), "clax\n")?;
+            git(&["-C", src, "add", "README"])?;
+            git(&[
+                "-C",
+                src,
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "c",
+            ])?;
+            let commit = git(&["-C", src, "rev-parse", "HEAD"])?;
+            let bare = root.join("clax.git");
+            git(&[
+                "clone",
+                "-q",
+                "--bare",
+                src,
+                bare.to_str().context("utf-8 temp path")?,
+            ])?;
+            Ok(Self { dir, commit })
+        }
+
+        fn home(&self) -> &Path {
+            self.dir.path()
+        }
+
+        /// Applies a plan here: each step's words after `ssh -T <box>` run in HOME, with the step's stdin.
+        /// Returns whether the plan finished and everything the steps printed.
+        fn apply(&self, words: &[&str], env: &[(&str, &str)]) -> Result<(bool, String)> {
+            use std::io::Write;
+            let mut text = String::new();
+            let finished = plan(&[words, &["--apply"]].concat())?.execute(|step| {
+                assert_eq!(
+                    step.argv[..3],
+                    ["ssh", "-T", "work-goal1-claxbot-pay@planar-jump"]
+                );
+                let path = format!(
+                    "{}:{}",
+                    self.home().join("bin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                );
+                let mut child = Command::new(&step.argv[3])
+                    .args(&step.argv[4..])
+                    .env("HOME", self.home())
+                    .env("PATH", path)
+                    .envs(env.iter().copied())
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()?;
+                let mut stdin = child.stdin.take().context("stdin")?;
+                stdin.write_all(step.stdin.unwrap_or("").as_bytes())?;
+                drop(stdin);
+                let out = child.wait_with_output()?;
+                text.push_str(&String::from_utf8_lossy(&out.stdout));
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+                ensure!(out.status.success(), "{:?} failed", step.argv);
+                Ok(())
+            });
+            Ok((finished.is_ok(), text))
+        }
     }
 
     #[test]
-    fn job_keeps_its_log_and_exit_code_even_if_a_retry_reuses_its_name() -> Result<()> {
-        let out = tempfile::tempdir()?;
-        let path = out.path();
-        run_job(path, "job", |log| {
-            assert!(job_status(path, "job")?.contains("no exit code recorded"));
-            assert!(run_job(path, "job", |_| panic!("duplicate running job")).is_err());
-            for i in 0..45 {
-                writeln!(log, "line {i}")?;
+    fn script_runs_the_pinned_commit_reports_it_and_refuses_reuse() -> Result<()> {
+        let fake = FakeBox::new()?;
+        let commit = fake.commit.clone();
+        let run = |name: &str, commit: &str, env: &[(&str, &str)]| {
+            fake.apply(&["run", name, "--commit", commit, "--", "clax-check"], env)
+        };
+        let (ok, text) = run("job-1", &commit, &[])?;
+        assert!(ok, "{text}");
+        let (ok, status) = fake.apply(&["status", "job-1"], &[])?;
+        assert!(ok, "{status}");
+        assert!(status.starts_with("job-1: exit 0\n"), "{status}");
+        assert!(
+            status.contains(&format!("clax-check on {commit}")),
+            "{status}"
+        );
+        assert!(status.contains("$ cargo check --locked"), "{status}");
+        assert!(
+            status.contains("cargo test --locked -p clax-server --test api_clax_admin_payments")
+        );
+        let out = fake.home().join("out");
+        let ran = format!(
+            "node ran {} {}",
+            out.join("job-1.tree").display(),
+            out.join("clax-target").display()
+        );
+        assert!(status.contains(&ran), "{status}");
+        assert!(
+            !out.join("job-1.tree").exists(),
+            "the job removes its own tree"
+        );
+
+        let (ok, again) = run("job-1", &commit, &[])?;
+        assert!(!ok && again.contains("already exists"), "{again}");
+        let (ok, stop) = fake.apply(&["stop", "job-1"], &[])?;
+        assert!(
+            ok && stop.contains("already finished with exit 0"),
+            "{stop}"
+        );
+
+        assert!(run("job-2", &commit, &[("FAKE_CARGO_TEST_RC", "3")])?.0);
+        assert!(
+            fake.apply(&["status", "job-2"], &[])?
+                .1
+                .starts_with("job-2: exit 3\n")
+        );
+
+        let (ok, text) = run("job-3", &"0".repeat(40), &[])?;
+        assert!(!ok && text.contains("cake box push it first"), "{text}");
+        let calls = std::fs::read_to_string(fake.home().join("session.calls"))?;
+        assert!(
+            !calls.contains("cake-box-job-3"),
+            "no session for a commit the box lacks: {calls}"
+        );
+        let (ok, text) = fake.apply(&["status", "job-3"], &[])?;
+        assert!(!ok && text.contains("no cake-box job job-3"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn script_reports_a_running_job_and_stops_it() -> Result<()> {
+        let fake = FakeBox::new()?;
+        let commit = fake.commit.clone();
+        let hold = [("FAKE_BOX_HOLD", "1")];
+        let (ok, text) = fake.apply(
+            &["run", "held", "--commit", &commit, "--", "clax-check"],
+            &hold,
+        )?;
+        assert!(ok, "{text}");
+        let pid = fake.home().join("out/held.pid");
+        for _ in 0..100 {
+            if pid.exists() {
+                break;
             }
-            Ok(7)
-        })?;
-        assert!(run_job(path, "job", |_| panic!("duplicate completed job")).is_err());
-        assert_eq!(fs::read_to_string(path.join("job.rc"))?, "7\n");
-        let status = job_status(path, "job")?;
-        assert_eq!(status.lines().count(), 41);
-        assert!(status.starts_with("job: exit 7\nline 5\n"));
-        assert!(status.ends_with("line 44"));
-        run_job(path, "failed", |_| bail!("setup failed"))?;
-        assert_eq!(job_status(path, "failed")?, "failed: exit 1\nsetup failed");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let (_, status) = fake.apply(&["status", "held"], &[])?;
+        assert!(status.starts_with("held: running\n"), "{status}");
+        let (ok, stop) = fake.apply(&["stop", "held"], &[])?;
+        assert!(ok && stop.contains("held: stopped"), "{stop}");
+        let calls = std::fs::read_to_string(fake.home().join("session.calls"))?;
+        assert!(calls.contains("kill cake-box-held"), "{calls}");
+        let (_, status) = fake.apply(&["status", "held"], &[])?;
+        assert!(status.starts_with("held: exit 143\n"), "{status}");
+        assert!(status.contains("stopped by cake box stop"), "{status}");
+        // stopping again finds the recorded exit and a session that is gone
+        let (ok, again) = fake.apply(&["stop", "held"], &[])?;
+        assert!(
+            ok && again.contains("already finished with exit 143"),
+            "{again}"
+        );
         Ok(())
     }
 }

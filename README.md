@@ -70,25 +70,29 @@ Error: not iced: 1 problem(s) (see `cake crumbs`)
 
 ## Run Clax checks on the cake-box
 
-The cake-box answers **can**. Cake provides the CLI Interface with three Operations.
+The cake-box answers **can**. Cake provides the CLI Interface with four Operations.
 `push` sends the current worktree's `HEAD` to `absorb-wip` or `scratch/<name>` in the box's bare repository.
 Pass the full expected remote SHA as the lease. Forty zeroes require a new ref.
-`run` starts a detached Planar session with a fresh job name.
-`status` shows the recorded exit code and log tail. The job log records **did** with the exact commit used by that Activity.
+`run` starts a job: a detached Planar session, under a fresh job name, that checks one pushed commit, given by its full SHA.
+`status` says whether the job is running or the exit code it recorded, then the log tail.
+`stop` ends the job's session and records exit 143. The job log records **did**, with the commit that Activity used.
 
-All three Operations print their argument vector as JSON by default. Add `--apply` to execute it.
-Cake uses the configured `planar-jump` SSH alias. The same version of `cake` must be on the box's PATH for run and status.
+All four Operations print their commands, one JSON argument vector a line, by default. Add `--apply` to run them.
+Cake uses the configured `planar-jump` SSH alias. Nothing is installed on the box: run, status and stop send one fixed
+script, `crates/cake-core/src/cake_box.sh`, to `bash -s` over stdin, followed only by a checked job name and SHA.
+Planar's `session start` and `session kill` are separate ssh lines, since Planar handles `session` itself.
 
 ```sh
 cake box push absorb-wip --lease "$EXPECTED_SHA"
-cake box run clax-check-1 -- clax-check
+cake box run clax-check-1 --commit "$PUSHED_SHA" -- clax-check
 cake box status clax-check-1
+cake box stop clax-check-1
 ```
 
-The `clax-check` recipe snapshots the box's `absorb-wip` once when the job starts and runs the
-deploy-script tests, `cargo check --locked`, and the Clax server admin payments test in that order.
-The job writes `~/out/<name>.log` and publishes `~/out/<name>.rc` when it finishes. Use a fresh job
-name for a retry. The exit code can be absent while a job is running or if Planar interrupted it.
+The `clax-check` recipe extracts that commit from the box's bare repository and runs the deploy-script tests,
+`cargo check --locked`, and the Clax server admin payments test in that order, with one shared
+`~/out/clax-target` so a new job builds incrementally. The job writes `~/out/<name>.log` and publishes
+`~/out/<name>.rc` when it finishes. Use a fresh job name for a retry.
 
 ## Boring but true
 

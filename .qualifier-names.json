@@ -84,13 +84,17 @@
     }
   },
   "box": {
-    "$description": "A user's push, run and status Operations for the cake-box",
+    "$description": "A user's push, run, status and stop Operations for the cake-box",
     "jumphost": {
-      "$description": "The default dry run and exact command arguments for a leased scratch push and fixed detached checks through planar-jump",
+      "$description": "The default dry run and exact command arguments for a leased scratch push, and the fixed script that starts, reads and stops a commit-pinned check job, through planar-jump",
       "$value": [
         {
           "type": "file",
           "path": "crates/cake-core/src/cake_box.rs"
+        },
+        {
+          "type": "file",
+          "path": "crates/cake-core/src/cake_box.sh"
         },
         {
           "type": "tree-sitter",
