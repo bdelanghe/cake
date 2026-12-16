@@ -18,7 +18,7 @@ credit = "{name}, for {nod}: {licence}"
 name = "batter"
 verb = "stand"
 doing = "mixing the batter for"
-says = "One commit on wip/<you> holds everything in flight, stood on the newest base."
+says = "One commit on wip/<you> holds everything in flight, stood on the newest base. Batter absorb carries selected files onto the expected batter tip."
 
 [[step]]
 name = "bake"

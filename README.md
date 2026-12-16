@@ -112,3 +112,21 @@ Every verb and plan key: [docs/reference.md](docs/reference.md). Also [naming](d
 MIT. See [LICENSE](LICENSE). Copyright (c) 2026 Robert DeLanghe.
 
 <p align="center"><img src="assets/mark.svg" alt="cake: a slice of rainbow layer cake with white icing and sprinkles" width="64"><br>GO EAT. 🎉</p>
+
+### Absorb files and tidy branches
+
+`cake batter absorb --repo PATH --recipe absorb.toml` prints the planned tree and each source's result. Paths are exact, repository-relative files. Sources that name the same path must agree on its contents and mode.
+
+```toml
+batter = "refs/heads/wip/example"
+expected_base = "<full commit ID>"
+skip = [{ ref = "refs/heads/old-plan", reason = "superseded by the current cut" }]
+
+[[sources]]
+ref = "refs/heads/test-runner"
+paths = ["scripts/run-tests.sh"]
+```
+
+`--apply` advances the local batter by one unsigned commit if the expected base still holds. Use a batter branch that is clear of worktrees. `--push-to PATH` also advances the same ref in a separate bare repository on the same lease.
+
+`cake tidy branches --repo PATH --owner LOGIN --bundle BACKUP` reports branches whose tips are ancestors of main or the owner's batter, or are recorded in the verified bundle. Local ownership uses the tip's committer email and the configured Git committer email. Use `--owner-email EMAIL` when those identities differ. Add `--github-repo OWNER/REPO` to protect open PR heads and bases from the clone's origin, or supply those branch names one per line with `--open-pr-heads FILE`. One of those sources is required for `--apply`, which deletes eligible local refs only. Checked-out branches are always kept. With GitHub, supply an owner branch inventory using `--remote-branches FILE` (branch name in the first column) to print remote deletion intents with their exact tips for signing.
