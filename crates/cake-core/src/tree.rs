@@ -23,7 +23,7 @@ pub(crate) fn git(
 }
 
 /// [`git`] with bytes in and out (a blob is not always text).
-fn git_bytes(
+pub(crate) fn git_bytes(
     repo: &Path,
     args: &[&str],
     envs: &[(&str, &str)],

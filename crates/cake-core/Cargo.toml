@@ -10,6 +10,7 @@ anyhow.workspace = true
 gix = { workspace = true, features = ["blocking-http-transport-curl-openssl"] }
 thiserror = "2"
 ast-grep-core.workspace = true
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

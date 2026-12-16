@@ -1,6 +1,6 @@
 # Qual, selector, match: selectors that do not know where things are
 
-Status: design, not built. Source: Bobby, 2026-12-16, by way of the Coordinator.
+Status: Rust selectors and freeze built. Source: Bobby, 2026-12-16, by way of the Coordinator.
 This builds on [selectors.md](selectors.md), whose tree-sitter engine is built. It
 also builds on the names registry, which is JSONL in cake and keyed per target.
 
@@ -38,7 +38,7 @@ belongs to the name.
 {"name":"pay.orders","type":"ledger","description":"…","value":[
   {"kind":"table","name":"credit_orders"},
   {"kind":"table","name":"payment_events"},
-  {"kind":"impl","of":"OrderStore","in":{"crate":"clax-store"}},
+  {"kind":"impl","of":"OrderStore","in":[{"crate":"clax-store"}]},
   {"kind":"migration","creates":"credit_orders"}
 ]}
 ```
@@ -54,15 +54,15 @@ belongs to the name.
 | `in` | the structural position: a chain from outside to inside of `crate` (a Cargo package name), `package` (an npm package name), `module`, `impl`, `fn` or `component`. Each step is a name, never a directory. |
 | `expect` | `one`, the default when `name` is given, or `some`, the default for `pattern` |
 
-The registry refuses `path`, `line`, `span`, `sha`, `exact` and `prefix` keys in a
+The registry refuses `path`, `line`, `span`, `sha`, `exact`, `prefix` and `query` keys in a
 selector of this form. The old `file`, `quote` and `tree-sitter` selectors still
 resolve until the clax entries have moved over. After that, they are removed (see
 Build order).
 
 ## How each kind resolves
 
-Everything resolves in-process with libraries, and no subprocess runs. Positions
-come from the repo at the commit being resolved. For example, `crate` is found
+Syntax resolves in-process with libraries. Git supplies the files and manifests
+from the commit being resolved. For example, `crate` is found
 from each `Cargo.toml`'s `[package] name`. They are never stored in the selector.
 
 | Kind | Rust (tree-sitter-rust) | TS / TSX (tree-sitter-typescript) | Svelte (tree-sitter-svelte) | SQL (sqlparser) |
@@ -149,7 +149,7 @@ path selectors do. Any hunk only one side reaches is a failure, listed by
 Each step is its own small ready PR:
 
 1. This note.
-2. Selector schema and Rust kinds (`fn`, `struct`, `enum`, `trait`, `const`, `impl`,
+2. **Built.** Selector schema and Rust kinds (`fn`, `struct`, `enum`, `trait`, `const`, `impl`,
    `test`), with the freeze check, ambiguity, and match records in the plan hash.
 3. SQL: `table` and `migration` through `sqlparser`, in `.sql` files and Rust
    strings.

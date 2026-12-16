@@ -534,39 +534,58 @@ pub fn find_captured(lang: Lang, query: &str, capture: &str, src: &str) -> Resul
 /// and TypeScript decorators.
 const LEADING: [&str; 6] = ["line_comment", "block_comment", "attribute_item", "comment", "decorator", "inner_attribute_item"];
 
+mod rust;
+pub(crate) use rust::{RustSelector, RustSource};
+
+fn parse_clean(lang: Lang, src: &str) -> Result<StrDoc<Lang>> {
+    let doc = parse(lang, src)?;
+    if doc.tree.root_node().has_error() {
+        bail!(
+            "{} does not parse cleanly, so its places cannot be told",
+            lang.name()
+        );
+    }
+    Ok(doc)
+}
+
+fn leading(node: tree_sitter::Node<'_>) -> impl Iterator<Item = tree_sitter::Node<'_>> {
+    std::iter::successors(Some(node), |n| {
+        let above = n.prev_sibling().filter(|a| LEADING.contains(&a.kind()))?;
+        (last_line(above) >= n.start_position().row).then_some(above)
+    })
+    .skip(1)
+}
+
+fn last_line(node: tree_sitter::Node<'_>) -> usize {
+    let end = node.end_position();
+    if end.column == 0 && end.row > node.start_position().row {
+        end.row
+    } else {
+        end.row + 1
+    }
+}
+
+fn place(node: tree_sitter::Node<'_>) -> (usize, usize) {
+    let first = leading(node).last().unwrap_or(node);
+    (first.start_position().row + 1, last_line(node))
+}
+
 /// The places of the nodes captured as `@<capture>`, as a names registry reads them: each node
 /// widened out to an enclosing `export_statement`, then upward over the comments, attributes and
 /// decorators directly above it (no blank line between). A file that does not parse cleanly is
 /// refused: its places cannot be told.
 pub fn find_places(lang: Lang, query: &str, capture: &str, src: &str) -> Result<Vec<(usize, usize)>> {
     let c = compile_for(lang, query, capture)?;
-    let doc = parse(lang, src)?;
-    if doc.tree.root_node().has_error() {
-        bail!("{} does not parse cleanly, so its places cannot be told", lang.name());
-    }
+    let doc = parse_clean(lang, src)?;
     let mut cursor = tree_sitter::QueryCursor::new();
     let mut ms = cursor.matches(&c.query, doc.tree.root_node(), src.as_bytes());
     let mut out = vec![];
     while let Some(m) = ms.next() {
-        for n in m.nodes_for_capture_index(c.item) {
-            let mut n = n;
+        for mut n in m.nodes_for_capture_index(c.item) {
             while let Some(p) = n.parent().filter(|p| p.kind() == "export_statement") {
                 n = p;
             }
-            let (s, e) = (n.start_position(), n.end_position());
-            let to = if e.column == 0 && e.row > s.row { e.row } else { e.row + 1 };
-            let mut from = s.row;
-            let mut above = n.prev_sibling();
-            while let Some(a) = above.filter(|a| LEADING.contains(&a.kind())) {
-                let end = a.end_position();
-                let end_row = if end.column == 0 && end.row > a.start_position().row { end.row - 1 } else { end.row };
-                if end_row + 1 < from {
-                    break;
-                }
-                from = a.start_position().row;
-                above = a.prev_sibling();
-            }
-            out.push((from + 1, to));
+            out.push(place(n));
         }
     }
     Ok(merge(out))

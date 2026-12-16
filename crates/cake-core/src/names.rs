@@ -8,11 +8,13 @@
 //! and `tree-sitter` (`language`, `grammar`, `path`, `query`: the nodes captured as `@target`,
 //! out to an enclosing `export_statement` and up over the comments, attributes and decorators
 //! directly above). A tree-sitter selector whose `grammar` is not the one compiled in, or whose
-//! file does not parse cleanly, finds nothing and says so. A
-//! `refined_by` query only narrows places inside its selector's (a SQL statement inside a Rust
+//! file does not parse cleanly, finds nothing and says so. Pathless Rust `kind` selectors
+//! pin matches in the derived plan. A `refined_by` query only narrows places inside its
+//! selector's (a SQL statement inside a Rust
 //! string): no hunk meets the refined place without meeting the outer one, so the outer place is
 //! what a cut reads and `refined_by` is not run.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -21,8 +23,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::selector::{Lang, find_places};
-use crate::tree::git;
+use crate::selector::{Lang, RustSelector, RustSource, find_places};
+use crate::tree::{git, git_bytes};
 
 /// The legacy registry path and the file part of a qual's name reference.
 pub const FILE: &str = ".qualifier-names.json";
@@ -40,14 +42,31 @@ pub struct Places {
     pub selectors: Vec<Found>,
 }
 
-/// One selector of a name, at a commit: its kind, path and places (file, first, last line).
+/// One selector of a name at a commit, with its legacy places or pathless matches.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Found {
     pub kind: String,
     pub path: String,
     pub places: Vec<(String, usize, usize)>,
+    /// The pathless matches pinned by freeze.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<Match>,
+    #[serde(skip)]
+    pathless: bool,
     /// Why it found nothing, when it found nothing.
     pub why: Option<String>,
+}
+
+/// A Rust item resolved at the commit being frozen. Lines are 1-based and inclusive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Match {
+    pub name: String,
+    pub selector_index: usize,
+    pub file: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub blob_sha: String,
+    pub node_sha256: String,
 }
 
 /// Every name in the registry, by its dotted path, with its places.
@@ -150,6 +169,18 @@ fn jsonl_entries(text: &str) -> Result<BTreeMap<String, Entry>> {
             entry.kind.is_none() || entry.value.is_some(),
             "line {number}: a group has no type"
         );
+        for (index, selector) in entry.value.iter().flatten().enumerate() {
+            if selector.get("kind").is_some() {
+                for key in ["path", "line", "span", "sha", "exact", "prefix", "query"] {
+                    ensure!(
+                        selector.get(key).is_none(),
+                        "line {number}: selector {index} with kind forbids key {key:?}"
+                    );
+                }
+                RustSelector::read(selector)
+                    .map_err(|e| anyhow!("line {number}: {} selector {index}: {e}", entry.name))?;
+            }
+        }
         if entry.retired {
             ensure!(
                 entry.supersedes.is_some() && entry.value.as_ref().is_some_and(Vec::is_empty),
@@ -176,12 +207,13 @@ fn jsonl_entries(text: &str) -> Result<BTreeMap<String, Entry>> {
 /// Each token of a legacy registry resolved with `file`, which reads a path's text at the
 /// commit the cut is made at (`None`: the file is not there).
 pub fn resolve_with(text: &str, file: impl Fn(&str) -> Option<String>) -> Result<Names> {
-    Ok(resolve_entries(tokens(text)?, file))
+    Ok(resolve_entries(tokens(text)?, file, None))
 }
 
 fn resolve_entries(
     entries: impl IntoIterator<Item = Entry>,
     file: impl Fn(&str) -> Option<String>,
+    rust: Option<&RustTree<'_>>,
 ) -> Names {
     let mut out = Names::new();
     for Entry {
@@ -199,7 +231,15 @@ fn resolve_entries(
             description,
             ..Places::default()
         };
-        for selector in &selectors {
+        for (index, selector) in selectors.iter().enumerate() {
+            if selector.get("kind").is_some() {
+                let found = resolve_rust(rust, &name, index, selector);
+                if let Some(why) = &found.why {
+                    p.notes.push(format!("selector {index}: {why}"));
+                }
+                p.selectors.push(found);
+                continue;
+            }
             let s = Selector {
                 kind: str_of(selector, "type"),
                 path: str_of(selector, "path"),
@@ -265,11 +305,162 @@ fn resolve_entries(
     out
 }
 
+struct RustFile<'a> {
+    path: &'a str,
+    blob: &'a str,
+    source: OnceCell<Result<RustSource>>,
+}
+
+struct RustTree<'a> {
+    repo: &'a Path,
+    files: Vec<RustFile<'a>>,
+    packages: BTreeMap<&'a str, String>,
+}
+
+impl<'a> RustTree<'a> {
+    fn read(repo: &'a Path, listing: &'a str) -> Result<Self> {
+        let mut files = vec![];
+        let mut packages = BTreeMap::new();
+        for entry in listing.split_terminator('\0') {
+            let Some((head, path)) = entry.split_once('\t') else {
+                bail!("invalid git ls-tree entry");
+            };
+            let mut fields = head.split_whitespace();
+            let mode = fields.next();
+            if fields.next() != Some("blob") || mode == Some("120000") {
+                continue;
+            }
+            let blob = fields.next().context("missing blob id")?;
+            if path.ends_with(".rs") {
+                files.push(RustFile {
+                    path,
+                    blob,
+                    source: OnceCell::new(),
+                });
+            } else if Path::new(path)
+                .file_name()
+                .is_some_and(|name| name == "Cargo.toml")
+            {
+                let text = git(repo, &["cat-file", "blob", blob], &[], None)?;
+                let manifest: toml::Table = toml::from_str(&text)
+                    .with_context(|| format!("read {path} at the frozen commit"))?;
+                if let Some(name) = manifest
+                    .get("package")
+                    .and_then(|package| package.get("name"))
+                    .and_then(toml::Value::as_str)
+                {
+                    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                    packages.insert(dir, name.to_owned());
+                }
+            }
+        }
+        files.sort_by_key(|file| file.path);
+        Ok(Self {
+            repo,
+            files,
+            packages,
+        })
+    }
+
+    fn position<'p>(&'p self, path: &'p str) -> (Option<&'p str>, Vec<&'p str>) {
+        let file = Path::new(path);
+        let package = file.ancestors().skip(1).find_map(|dir| {
+            let dir = dir.to_str()?;
+            self.packages.get(dir).map(|name| (dir, name.as_str()))
+        });
+        let under_src = match package {
+            Some((dir, _)) => file.strip_prefix(Path::new(dir).join("src")).ok(),
+            None => path
+                .strip_prefix("src/")
+                .or_else(|| path.split_once("/src/").map(|(_, tail)| tail))
+                .map(Path::new),
+        };
+        let mut modules = vec![];
+        if let Some(relative) = under_src.and_then(Path::to_str) {
+            if !matches!(relative, "lib.rs" | "main.rs") {
+                let path = relative
+                    .strip_suffix("/mod.rs")
+                    .or_else(|| relative.strip_suffix(".rs"));
+                modules.extend(path.into_iter().flat_map(|p| p.split('/')));
+            }
+        }
+        (package.map(|(_, name)| name), modules)
+    }
+}
+
+fn resolve_rust(
+    tree: Option<&RustTree<'_>>,
+    name: &str,
+    selector_index: usize,
+    value: &Value,
+) -> Found {
+    let mut found = Found {
+        kind: str_of(value, "kind"),
+        pathless: true,
+        ..Found::default()
+    };
+    let result = (|| -> Result<()> {
+        let selector = RustSelector::read(value)?;
+        let tree = tree.context("a kind selector needs a commit tree")?;
+        let mut errors = vec![];
+        for file in &tree.files {
+            let (package, modules) = tree.position(file.path);
+            if selector
+                .crate_name()
+                .is_some_and(|wanted| package != Some(wanted))
+            {
+                continue;
+            }
+            let source = file.source.get_or_init(|| {
+                let bytes = git_bytes(tree.repo, &["cat-file", "blob", file.blob], &[], None)?;
+                RustSource::parse(std::str::from_utf8(&bytes).context("Rust source is not UTF-8")?)
+            });
+            match source {
+                Ok(src) => {
+                    found
+                        .matches
+                        .extend(src.find(&selector, package, &modules).into_iter().map(
+                            |(start_line, end_line, node)| Match {
+                                name: name.to_owned(),
+                                selector_index,
+                                file: file.path.to_owned(),
+                                start_line,
+                                end_line,
+                                blob_sha: file.blob.to_owned(),
+                                node_sha256: crate::pins::sha256(node),
+                            },
+                        ))
+                }
+                Err(e) => errors.push(format!("{}: {e:#}", file.path)),
+            }
+        }
+        if found.matches.is_empty() {
+            errors.push("resolves to nothing (0 matches)".into());
+        } else if selector.expects_one() && found.matches.len() > 1 {
+            let candidates: Vec<_> = found
+                .matches
+                .iter()
+                .map(|m| format!("{}:{}", m.file, m.start_line))
+                .collect();
+            errors.push(format!(
+                "expected one match, found {}: {}",
+                candidates.len(),
+                candidates.join(", ")
+            ));
+        }
+        ensure!(errors.is_empty(), "{}", errors.join("; "));
+        Ok(())
+    })();
+    found.why = result.err().map(|e| format!("{e:#}"));
+    found
+}
+
 /// Refuses, naming each selector, file and lines, what a cut cannot be made from: a selector of
 /// one of `cited` that finds nothing, and two selectors (of one name, of two, or of two qualities)
 /// whose places overlap, whether or not any change falls in the overlap. A name of `cited` the
 /// registry does not hold is refused too. Pure: the cut derivation calls it before cutting, and
-/// fails when it does.
+/// fails when it does. A pathless selector must also satisfy its expected match count and have
+/// clean syntax in its candidate files.
 pub fn check(names: &Names, cited: &[&str]) -> Result<()> {
     let mut bad: Vec<String> = vec![];
     // (name, selector index, kind, file, first, last)
@@ -288,7 +479,11 @@ pub fn check(names: &Names, cited: &[&str]) -> Result<()> {
             bad.push(format!("{n}: has no selector"));
         }
         for (i, s) in p.selectors.iter().enumerate() {
-            if s.places.is_empty() {
+            if s.pathless {
+                if let Some(why) = &s.why {
+                    bad.push(format!("{n} selector {i} ({}): {why}", s.kind));
+                }
+            } else if s.places.is_empty() {
                 bad.push(format!(
                     "{n} selector {i} ({}) on {}: resolves to nothing ({})",
                     s.kind,
@@ -354,20 +549,33 @@ pub fn resolve_for(target: Option<&str>, repo: &Path, commit: &str) -> Result<Na
 
 fn resolve_at(path: Option<&Path>, repo: &Path, commit: &str) -> Result<Names> {
     let show = |path: &str| git(repo, &["show", &format!("{commit}:{path}")], &[], None).ok();
-    if let Some(path) = path {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let entries =
-                    jsonl_entries(&text).with_context(|| format!("{}", path.display()))?;
-                return Ok(resolve_entries(entries.into_values(), show));
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    let entries = match path.map(std::fs::read_to_string) {
+        Some(Ok(text)) => {
+            let path = path.expect("read a registry path");
+            jsonl_entries(&text)
+                .map_err(|e| anyhow!("{}: {e:#}", path.display()))?
+                .into_values()
+                .collect()
         }
-    }
-    match show(FILE) {
-        None => Ok(Names::new()),
-        Some(text) => resolve_with(&text, show),
+        Some(Err(e)) if e.kind() != ErrorKind::NotFound => {
+            let path = path.expect("read a registry path");
+            return Err(e).with_context(|| format!("read {}", path.display()));
+        }
+        _ => match show(FILE) {
+            None => return Ok(Names::new()),
+            Some(text) => tokens(&text)?,
+        },
+    };
+    if entries
+        .iter()
+        .any(|e| e.value.iter().flatten().any(|s| s.get("kind").is_some()))
+    {
+        let listing = git_bytes(repo, &["ls-tree", "-r", "-z", commit], &[], None)?;
+        let listing = std::str::from_utf8(&listing).context("read paths in the commit tree")?;
+        let rust = RustTree::read(repo, listing)?;
+        Ok(resolve_entries(entries, show, Some(&rust)))
+    } else {
+        Ok(resolve_entries(entries, show, None))
     }
 }
 
@@ -432,11 +640,11 @@ mod tests {
             r#"{"name":"pay.orders","supersedes":"pay.orders","value":[],"retired":true}"#;
         let text = format!("{original}\n{replacement}");
         let entries = jsonl_entries(&text).unwrap();
-        let names = resolve_entries(entries.into_values(), |_| Some("code".into()));
+        let names = resolve_entries(entries.into_values(), |_| Some("code".into()), None);
         assert_eq!(names["pay.orders"].places, [("new.rs".to_string(), 1, 1)]);
 
         let entries = jsonl_entries(&format!("{text}\n{retired}")).unwrap();
-        assert!(resolve_entries(entries.into_values(), |_| None).is_empty());
+        assert!(resolve_entries(entries.into_values(), |_| None, None).is_empty());
     }
 
     #[test]
@@ -559,5 +767,222 @@ mod tests {
             "{:?}",
             n["pay.old"].notes
         );
+    }
+}
+
+#[cfg(test)]
+mod rust_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        git(repo, &["init", "-q"], &[], None).unwrap();
+        for (name, text) in files {
+            let path = repo.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        git(repo, &["add", "."], &[], None).unwrap();
+        git(
+            repo,
+            &[
+                "-c",
+                "user.name=Names test",
+                "-c",
+                "user.email=names@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "test tree",
+            ],
+            &[],
+            None,
+        )
+        .unwrap();
+        temp
+    }
+
+    fn registry(root: &Path, selectors: &[(&str, Value)]) -> PathBuf {
+        let path = root.join("names.jsonl");
+        let text: String = selectors
+            .iter()
+            .map(|(name, selector)| format!("{}\n", json!({"name": name, "value": [selector]})))
+            .collect();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn rust_kinds_match_items_and_pin_their_spans() {
+        let code = concat!(
+            "mod types {\n",
+            "    pub struct A<T>(T);\n",
+            "    pub enum B { V }\n",
+            "    pub trait T<X> {}\n",
+            "}\n",
+            "mod inner {\n",
+            "    impl super::types::T<u8> for super::types::A<u8> {\n",
+            "        fn outer() { fn nested() {} }\n",
+            "    }\n",
+            "}\n",
+            "const C: u8 = 1;\n",
+            "\n",
+            "/// Async smoke test\n",
+            "#[tokio :: test]\n",
+            "async fn smoke() {}\n",
+            "\n",
+            "#[cfg( test )]\n",
+            "mod tests {}\n",
+            "#[test]\n",
+            "fn ordinary() {}\n",
+        );
+        let d = repo(&[("src/a/mod.rs", code)]);
+        let p = d.path();
+        let file = registry(
+            p,
+            &[
+                ("struct", json!({"kind": "struct", "name": "A"})),
+                ("enum", json!({"kind": "enum", "name": "B"})),
+                ("trait", json!({"kind": "trait", "name": "T"})),
+                ("impl", json!({"kind": "impl", "of": "A", "for": "T"})),
+                (
+                    "fn",
+                    json!({"kind": "fn", "name": "nested", "in": [
+                        {"module": "a"}, {"module": "inner"}, {"impl": "A"}, {"fn": "outer"}
+                    ]}),
+                ),
+                ("const", json!({"kind": "const", "name": "C"})),
+                ("async", json!({"kind": "test", "name": "smoke"})),
+                ("module", json!({"kind": "test", "name": "tests"})),
+                ("ordinary", json!({"kind": "test", "name": "ordinary"})),
+            ],
+        );
+        let names = resolve_at(Some(&file), p, "HEAD").unwrap();
+        let blob = git(p, &["rev-parse", "HEAD:src/a/mod.rs"], &[], None).unwrap();
+        for (name, start, end) in [
+            ("struct", 2, 2),
+            ("enum", 3, 3),
+            ("trait", 4, 4),
+            ("impl", 7, 9),
+            ("fn", 8, 8),
+            ("const", 11, 11),
+            ("async", 13, 15),
+            ("module", 17, 18),
+            ("ordinary", 19, 20),
+        ] {
+            check(&names, &[name]).unwrap();
+            let hits = &names[name].selectors[0].matches;
+            assert_eq!(hits.len(), 1, "{name}");
+            let hit = &hits[0];
+            assert_eq!((&*hit.name, hit.selector_index), (name, 0));
+            assert_eq!(
+                (&*hit.file, hit.start_line, hit.end_line),
+                ("src/a/mod.rs", start, end)
+            );
+            assert_eq!(hit.blob_sha, blob.trim());
+            assert!(names[name].places.is_empty());
+        }
+        assert_eq!(
+            names["async"].selectors[0].matches[0].node_sha256,
+            crate::pins::sha256("async fn smoke() {}")
+        );
+    }
+
+    #[test]
+    fn rust_freeze_uses_committed_packages_and_keeps_the_registry_byte_identical() {
+        let d = repo(&[
+            ("a/Cargo.toml", "[package]\nname = 'first'\n"),
+            ("b/Cargo.toml", "[package]\nname = 'second'\n"),
+            ("a/src/same.rs", "fn shared() {}\n"),
+            ("b/src/same/mod.rs", "\nfn shared() {}\n"),
+        ]);
+        let p = d.path();
+        std::fs::write(p.join("a/Cargo.toml"), "[package]\nname = 'dirty'\n").unwrap();
+        std::fs::write(p.join("a/src/same.rs"), "broken checkout").unwrap();
+        let file = registry(
+            p,
+            &[
+                (
+                    "one",
+                    json!({"kind": "fn", "name": "shared", "in": [{"crate": "first"}, {"module": "same"}]}),
+                ),
+                ("both", json!({"kind": "fn", "pattern": "^shar"})),
+                (
+                    "ambiguous",
+                    json!({"kind": "fn", "name": "shared", "expect": "one"}),
+                ),
+                ("missing", json!({"kind": "fn", "name": "absent"})),
+            ],
+        );
+        let before = std::fs::read(&file).unwrap();
+        let names = resolve_at(Some(&file), p, "HEAD").unwrap();
+        check(&names, &["one", "both"]).unwrap();
+        assert_eq!(names["one"].selectors[0].matches[0].file, "a/src/same.rs");
+        assert_eq!(names["both"].selectors[0].matches.len(), 2);
+        let error = check(&names, &["ambiguous", "missing"])
+            .unwrap_err()
+            .to_string();
+        for expected in [
+            "ambiguous selector 0",
+            "a/src/same.rs:1",
+            "b/src/same/mod.rs:2",
+            "missing selector 0 (fn): resolves to nothing",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(std::fs::read(file).unwrap(), before);
+    }
+
+    #[test]
+    fn rust_freeze_refuses_an_unclean_candidate_even_with_a_match() {
+        let d = repo(&[("bad.rs", "fn broken(\n"), ("good.rs", "fn valid() {}\n")]);
+        let file = registry(
+            d.path(),
+            &[("valid", json!({"kind": "fn", "name": "valid"}))],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        assert_eq!(names["valid"].selectors[0].matches.len(), 1);
+        let error = check(&names, &["valid"]).unwrap_err().to_string();
+        assert!(
+            error.contains("valid selector 0 (fn): bad.rs: rust does not parse cleanly"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_derived_plan_pins_matches_even_when_no_hunk_is_cut() {
+        let d = repo(&[("a.rs", "fn first() {}\nfn second() {}\n")]);
+        let records = crate::qual::parse(
+            r#"{"metabox":"1","type":"annotation","subject":"symbol","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"intent","body":{"kind":"intent","summary":"A symbol","tags":["quality:symbol"]}}"#,
+        );
+        let frozen = |name| {
+            let file = registry(d.path(), &[("symbol", json!({"kind": "fn", "name": name}))]);
+            let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+            crate::plan::from_intents(&[], &records, "main", None, &[], &names, "HEAD").unwrap()
+        };
+        let (first, report) = frozen("first");
+        let cut = crate::cut::Cut::parse(&first).unwrap();
+        assert!(cut.slices.is_empty());
+        assert_eq!(report.matches.len(), 1);
+        assert_eq!(cut.matches["symbol"], report.matches);
+        let (second, report) = frozen("second");
+        assert_eq!(report.matches[0].start_line, 2);
+        assert_ne!(crate::pins::sha256(&first), crate::pins::sha256(&second));
+    }
+
+    #[test]
+    fn jsonl_kind_selectors_report_forbidden_keys_and_line_numbers() {
+        for key in ["path", "line", "span", "sha", "exact", "prefix", "query"] {
+            let text = format!(
+                "{{\"name\":\"group\"}}\n{}",
+                json!({"name": "group.member", "value": [{"kind": "fn", "name": "x", (key): "a.rs"}]})
+            );
+            let error = jsonl_entries(&text).unwrap_err().to_string();
+            assert!(error.contains("line 2"), "{error}");
+            assert!(error.contains(&format!("key {key:?}")), "{error}");
+        }
     }
 }

@@ -291,6 +291,7 @@ dependencies = [
  "ast-grep-core",
  "gix",
  "gix-pack",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",

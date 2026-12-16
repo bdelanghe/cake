@@ -652,6 +652,7 @@ fn body(
     let sel = qual::Selected {
         selectors,
         pressure,
+        ..Default::default()
     };
     qual::render("s1", take, &sel, &f, &place, &records).unwrap()
 }
