@@ -4,6 +4,7 @@ mod approvers;
 mod bakehouses;
 mod budget;
 mod claims;
+mod cut_trees;
 mod gh_read;
 mod heads;
 mod hook;
@@ -388,8 +389,28 @@ fn derived_plan(
     wip: &str,
     gh_repo: Option<&str>,
 ) -> Result<(String, cake_core::plan::IntentReport, Vec<(String, String)>)> {
+    derived_plan_only(repo, base, wip, gh_repo, None)
+}
+
+/// [`derived_plan`], or with `only` one quality's: its intent records (tagged `quality:<only>`) and
+/// the names they cite, every other record and name left out, so its hunks are what its own
+/// selectors reach and everything else is fridge (`cake cut --only`).
+fn derived_plan_only(
+    repo: &std::path::Path,
+    base: &str,
+    wip: &str,
+    gh_repo: Option<&str>,
+    only: Option<&str>,
+) -> Result<(String, cake_core::plan::IntentReport, Vec<(String, String)>)> {
     let us = tree::units(repo, base, wip)?;
-    let records = cake_core::qual::read(repo, wip)?;
+    let mut records = cake_core::qual::read(repo, wip)?;
+    if let Some(q) = only {
+        let tag = format!("quality:{q}");
+        records.retain(|r| r.kind != "intent" || r.tags.iter().any(|t| *t == tag));
+        if !records.iter().any(|r| r.kind == "intent") {
+            bail!("no intent record carries {tag}");
+        }
+    }
     let names = std::process::Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -405,7 +426,19 @@ fn derived_plan(
         .collect();
     // the records and the names registry are read at one commit, which the plan names
     let sha = tree::rev(repo, wip)?;
-    let names = cake_core::names::resolve(repo, &sha)?;
+    let mut names = cake_core::names::resolve(repo, &sha)?;
+    if only.is_some() {
+        let cited: Vec<&str> = records
+            .iter()
+            .filter(|r| r.kind == "intent")
+            .map(|r| r.file.as_str())
+            .collect();
+        names.retain(|n, _| {
+            cited
+                .iter()
+                .any(|c| n == c || n.starts_with(&format!("{c}.")))
+        });
+    }
     let (t, rep) =
         cake_core::plan::from_intents(&us, &records, base, gh_repo, &selectors, &names, &sha)?;
     let trunk = if base == "main" {
@@ -1226,6 +1259,11 @@ fn main() -> Result<()> {
                 print!("{}", r.text());
             }
         }
+        // the cut over two source trees, for a sandboxed build (cut_trees.rs)
+        Some("cut") => cut_trees::run(&args)?,
+        Some("apply") => cut_trees::apply(&args)?,
+        Some("tidy") => cut_trees::tidy(&args)?,
+        Some("tidy-apply") => cut_trees::tidy_apply(&args)?,
         Some("fridge") => {
             let cut = load()?;
             if as_json {

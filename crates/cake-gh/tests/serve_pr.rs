@@ -180,6 +180,33 @@ fn branches_follow_the_plans_naming_rule_and_a_pinned_head_is_kept() {
     assert_eq!(cake_gh::head_of(&c, "01-convo"), "pr/01-convo-breakdowns");
     // no outcome: the slug is the id's
     assert_eq!(cake_gh::head_of(&c, "02-z"), "stack/3-02z");
+    // no head_prefix: a slice's branch is its qual's tag, literally, every ':' a '/', no prefix
+    let one = |meta: &str, qual: &str| {
+        Cut::parse(&format!("[meta]\nbase='main'\n{meta}\n[[slice]]\nid='buy-credits'\ntitle='t'\n{qual}\ntake=['a']\n[fridge]\ntake=[]\n"))
+    };
+    let head = |meta: &str, qual: &str| cake_gh::head_of(&one(meta, qual).unwrap(), "buy-credits");
+    assert_eq!(head("", "qual='quality:buy-credits'"), "quality/buy-credits");
+    assert_eq!(head("", "qual='a:b:c'"), "a/b/c");
+    // no colon, no slash: nothing is added
+    assert_eq!(head("", "qual='buy-credits'"), "buy-credits");
+    // explicit overrides still win: head_prefix, then the branch template
+    assert_eq!(head("head_prefix='pr/'", "qual='quality:buy-credits'"), "pr/buy-credits");
+    assert_eq!(head("branch='stack/{n}-{id}'", "qual='quality:buy-credits'"), "stack/1-buy-credits");
+    // a plan written before quals (no slice carries one) keeps cake/
+    assert_eq!(head("", ""), "cake/buy-credits");
+    // refused, not rewritten: a tag git would not take, and one that would not map back
+    for bad in ["quality::x", "quality:x.lock", "quality:a b", "quality/x", ":x", "x:"] {
+        let e = one("", &format!("qual={bad:?}")).unwrap_err().to_string();
+        assert!(e.contains("slice buy-credits") && e.contains(bad), "{bad}: {e}");
+    }
+    // a slice with no qual in a plan whose slices carry quals is refused, naming it
+    let e = Cut::parse(
+        "[meta]\nbase='main'\n[[slice]]\nid='a'\nqual='quality:a'\ntake=['a']\n[[slice]]\nid='orphan'\ntake=['b']\n[fridge]\ntake=[]\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("slice orphan has no qual"), "{e}");
+    assert_eq!(cake_core::cut::qual_branch("quality:buy-credits").unwrap().replace('/', ":"), "quality:buy-credits");
     let reqs = plan_pr(&c, "o/r").unwrap();
     let creates: Vec<_> = reqs.iter().filter(|r| r.path.ends_with("/pulls")).collect();
     assert_eq!(creates[1].body["base"], "stack/1-agents-run-from");

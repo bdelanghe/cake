@@ -39,8 +39,10 @@ pub struct Meta {
     pub check_reads: Vec<String>,
     /// How long before a slice is stale: `7d` (the default), overridable per slice.
     pub stale_after: Option<String>,
-    /// What a slice's branch is called: this prefix, then the slice id. Absent = `cake/`; a plan
-    /// drafted from PR records says `""` (the ids are already the branch names pr/cut.sh makes).
+    /// What a slice's branch is called, as an explicit override: this prefix, then the slice id. A
+    /// plan drafted from PR records says `""` (the ids are already the branch names pr/cut.sh
+    /// makes). Absent = each slice's branch is its qual's tag ([`qual_branch`]); a plan none of
+    /// whose slices carries a qual keeps the old `cake/` ([`Cut::branch_of`]).
     pub head_prefix: Option<String>,
     /// The branch a PR on the base goes into, when `base` is not a branch name (a commit, or
     /// `origin/main`). Absent = `base`.
@@ -69,6 +71,56 @@ pub const EMPATHIC_NIX_WHY: &str = "Nix stays in the fridge on Empathic reposito
 /// Whether `repo` (`owner/name`, as `[meta] repo` names it) is an Empathic repository: the owner
 /// `empathic`, without regard to case, as GitHub compares owners. A URL naming an `empathic` owner
 /// counts too, as `cake stand --all` reads origin's.
+/// The branch a qual's tag names, literally: every `:` becomes `/` and nothing else changes, no
+/// prefix added (`quality:buy-credits` -> `quality/buy-credits`, `a:b:c` -> `a/b/c`,
+/// `buy-credits` -> `buy-credits`). One-to-one and reversible (`/` back to `:`), so a tag that
+/// already holds a `/` is refused, as is one whose branch `git check-ref-format --branch` would
+/// reject ([`branch_name_ok`]): it is refused, never rewritten.
+pub fn qual_branch(tag: &str) -> anyhow::Result<String> {
+    if tag.contains('/') {
+        anyhow::bail!("qual {tag:?} holds a '/': its branch would not map back to one tag");
+    }
+    let b = tag.replace(':', "/");
+    if !branch_name_ok(&b) {
+        anyhow::bail!("qual {tag:?} gives branch {b:?}, which git check-ref-format refuses");
+    }
+    Ok(b)
+}
+
+/// Whether `git check-ref-format --branch` accepts `b` (git-check-ref-format(1), rules 1-10).
+pub fn branch_name_ok(b: &str) -> bool {
+    !b.is_empty()
+        && b != "@"
+        && !b.starts_with('-')
+        && !b.starts_with('/')
+        && !b.ends_with('/')
+        && !b.ends_with('.')
+        && !b.contains("//")
+        && !b.contains("..")
+        && !b.contains("@{")
+        && !b.chars().any(|c| c.is_ascii_control() || " ~^:?*[\\".contains(c))
+        && b.split('/').all(|c| !c.starts_with('.') && !c.ends_with(".lock"))
+}
+
+impl Cut {
+    /// The branch of a slice with no `head` of its own when the plan has no `branch` template
+    /// (cake_gh::head_of applies those two first): the plan's `head_prefix` + its id, an explicit
+    /// override; else its qual's tag ([`qual_branch`]). A plan none of whose slices carries a qual
+    /// (written before quals) keeps `cake/<id>`. Refused, naming the slice: one with no qual in a
+    /// plan whose slices carry quals, and a qual git would not take as a branch.
+    pub fn branch_of(&self, slice_id: &str) -> anyhow::Result<String> {
+        if let Some(p) = &self.meta.head_prefix {
+            return Ok(format!("{p}{slice_id}"));
+        }
+        let s = self.slices.iter().find(|s| s.id == slice_id);
+        match s.and_then(|s| s.qual.as_deref()) {
+            Some(q) => qual_branch(q).map_err(|e| anyhow::anyhow!("slice {slice_id}: {e}")),
+            None if self.slices.iter().all(|s| s.qual.is_none()) => Ok(format!("cake/{slice_id}")),
+            None => anyhow::bail!("slice {slice_id} has no qual, so it has no branch name (give it a qual, a `head`, or the plan a `head_prefix` or `branch`)"),
+        }
+    }
+}
+
 pub fn is_empathic(repo: &str) -> bool {
     let r = repo.trim().to_ascii_lowercase();
     r.starts_with("empathic/") || r.contains("/empathic/") || r.contains(":empathic/")
@@ -110,6 +162,9 @@ pub struct Slice {
     /// The branch this slice's PR is on, when it must not follow `[meta] branch`: an open PR keeps
     /// its head (GitHub closes a PR whose head branch is renamed; measured, docs/naming.md).
     pub head: Option<String>,
+    /// The qual this slice serves, as its intent's tag (`quality:buy-credits`): the first in plan
+    /// order when several are grouped. Names the slice's branch ([`Cut::branch_of`]).
+    pub qual: Option<String>,
     #[serde(default)]
     pub take: Vec<String>,
     /// Named selectors (`cake/selectors/<name>.toml`): the slice holds the changed lines inside
@@ -150,7 +205,14 @@ impl Cut {
     /// The plan as written, whatever it carries: for cake's own rewrites of a plan (`move`,
     /// `toss`, `chain_by_deps`) and for tests. A plan a verb acts on is read with [`Cut::load`].
     pub fn parse(text: &str) -> anyhow::Result<Cut> {
-        Ok(toml::from_str(text)?)
+        let cut: Cut = toml::from_str(text)?;
+        // every slice must have a branch name: refuse here, naming the slice, rather than invent one
+        if cut.meta.branch.is_none() {
+            for s in cut.slices.iter().filter(|s| s.head.is_none()) {
+                cut.branch_of(&s.id)?;
+            }
+        }
+        Ok(cut)
     }
 
     /// The plan a verb acts on: [`Cut::parse`], refused when it carries a static PR value

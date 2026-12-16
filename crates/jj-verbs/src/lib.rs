@@ -586,6 +586,153 @@ impl Jj {
             .collect())
     }
 
+    /// Commit `files` over `parent` and point the branch `branch` (git `refs/heads/<branch>`) at it:
+    /// each path is set to the given bytes and executable bit, or removed (`None`). Author,
+    /// committer, time and change id are fixed (the change id from the tree), so the same inputs
+    /// make the same commit id. The commit is unsigned. Besides the branch, jj-lib writes its own
+    /// refs/jj/keep/<id> for the commit; `cake apply` removes the ones it made.
+    pub fn commit_files(
+        &self,
+        parent: &str,
+        files: &[(String, Option<(Vec<u8>, bool)>)],
+        description: &str,
+        when_secs: i64,
+        branch: &str,
+    ) -> Result<String> {
+        use jj_lib::backend::{ChangeId, MillisSinceEpoch, Signature, Timestamp};
+        use jj_lib::op_store::RefTarget;
+        use jj_lib::ref_name::RefName;
+        let parent_c = self.commit_of(parent)?;
+        pollster::block_on(async {
+            let mut builder = MergedTreeBuilder::new(parent_c.tree());
+            for (path, f) in files {
+                let tpath = RepoPathBuf::from_relative_path(path)?;
+                match f {
+                    None => builder.set_or_remove(tpath, Merge::absent()),
+                    Some((bytes, exec)) => {
+                        let mut cur = futures::io::Cursor::new(bytes.clone());
+                        let id = self.store.write_file(&tpath, &mut cur).await?;
+                        builder.set_or_remove(
+                            tpath,
+                            Merge::normal(TreeValue::File {
+                                id,
+                                executable: *exec,
+                                copy_id: CopyId::placeholder(),
+                            }),
+                        );
+                    }
+                }
+            }
+            let tree = builder.write_tree().await?;
+            let tree_hex = self.tree_id_hex(&tree);
+            let cid = (0..16)
+                .map(|i| u8::from_str_radix(&tree_hex[2 * i..2 * i + 2], 16))
+                .collect::<Result<Vec<u8>, _>>()
+                .map_err(|e| anyhow!("tree id {tree_hex}: {e}"))?;
+            let sig = Signature {
+                name: "cake".into(),
+                email: "cut@cake.invalid".into(),
+                timestamp: Timestamp {
+                    timestamp: MillisSinceEpoch(when_secs * 1000),
+                    tz_offset: 0,
+                },
+            };
+            let mut tx = self.repo().start_transaction();
+            let written = tx
+                .repo_mut()
+                .new_commit(vec![parent_c.id().clone()], tree.clone())
+                .set_description(description)
+                .set_change_id(ChangeId::new(cid))
+                .set_author(sig.clone())
+                .set_committer(sig)
+                .write()
+                .await;
+            // the same inputs make the same commit: one already in the repo (a second apply, or a
+            // clone that fetched cut/<q>) is reused when it is that commit, same parent and tree
+            let id = match written {
+                Ok(c) => c.id().clone(),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let hex = msg
+                        .strip_prefix("Newly-created commit ")
+                        .and_then(|m| m.strip_suffix(" already exists"))
+                        .ok_or_else(|| anyhow!("{msg}"))?;
+                    let id = CommitId::try_from_hex(hex).ok_or_else(|| anyhow!("{msg}"))?;
+                    let c = self.store.get_commit(&id)?;
+                    if c.parent_ids() != [parent_c.id().clone()]
+                        || c.tree().tree_ids() != tree.tree_ids()
+                        || c.description() != description
+                    {
+                        return Err(anyhow!("{msg}, and it is not this slice's commit"));
+                    }
+                    tx = self.repo().start_transaction();
+                    id
+                }
+            };
+            let commit = self.store.get_commit(&id)?;
+            tx.repo_mut()
+                .set_local_bookmark_target(RefName::new(branch), RefTarget::normal(commit.id().clone()));
+            let stats = jj_lib::git::export_refs(tx.repo_mut()).map_err(|e| anyhow!("export {branch}: {e}"))?;
+            if !stats.failed_bookmarks.is_empty() {
+                return Err(anyhow!("export {branch}: git refused {:?}", stats.failed_bookmarks));
+            }
+            self.set_repo(tx.commit("cake apply").await?);
+            Ok(commit.id().hex())
+        })
+    }
+
+    /// Rewrite `rev` with `files` set over its own tree (bytes and executable bit, or `None` to
+    /// remove), keeping its parents, author, committer and message, and point the branch `branch`
+    /// at the result. Unsigned. When `files` change nothing, `rev` itself is returned and moved to.
+    pub fn retree(
+        &self,
+        rev: &str,
+        files: &[(String, Option<(Vec<u8>, bool)>)],
+        branch: &str,
+    ) -> Result<String> {
+        use jj_lib::op_store::RefTarget;
+        use jj_lib::ref_name::RefName;
+        let c = self.commit_of(rev)?;
+        pollster::block_on(async {
+            let mut builder = MergedTreeBuilder::new(c.tree());
+            for (path, f) in files {
+                let tpath = RepoPathBuf::from_relative_path(path)?;
+                match f {
+                    None => builder.set_or_remove(tpath, Merge::absent()),
+                    Some((bytes, exec)) => {
+                        let mut cur = futures::io::Cursor::new(bytes.clone());
+                        let id = self.store.write_file(&tpath, &mut cur).await?;
+                        builder.set_or_remove(
+                            tpath,
+                            Merge::normal(TreeValue::File { id, executable: *exec, copy_id: CopyId::placeholder() }),
+                        );
+                    }
+                }
+            }
+            let tree = builder.write_tree().await?;
+            let mut tx = self.repo().start_transaction();
+            let id = if tree.tree_ids() == c.tree().tree_ids() {
+                c.id().clone()
+            } else {
+                tx.repo_mut()
+                    .rewrite_commit(&c)
+                    .set_tree(tree)
+                    .set_committer(c.committer().clone())
+                    .write()
+                    .await?
+                    .id()
+                    .clone()
+            };
+            tx.repo_mut().set_local_bookmark_target(RefName::new(branch), RefTarget::normal(id.clone()));
+            let stats = jj_lib::git::export_refs(tx.repo_mut()).map_err(|e| anyhow!("export {branch}: {e}"))?;
+            if !stats.failed_bookmarks.is_empty() {
+                return Err(anyhow!("export {branch}: git refused {:?}", stats.failed_bookmarks));
+            }
+            self.set_repo(tx.commit("cake tidy").await?);
+            Ok(id.hex())
+        })
+    }
+
     pub fn description_of(&self, rev: &str) -> Result<String> {
         Ok(self.commit_of(rev)?.description().to_string())
     }

@@ -61,7 +61,7 @@ Every key:
 | | `check_provides` | `tool = "<selector or slice id>"`: a tool the check needs that only that owner's hunk installs; hidden from `PATH` for a slice whose chain lacks it |
 | | `check_reads` | paths an external tool reads from a slice's own pushed tree (gitleaks' `.gitleaks.toml`); `fix` moves a missing one back into the slice that needs it |
 | | `stale_after` | age after which a slice is stale (`7d` default; `45s`, `90m`, `36h`, `2w` also parse) |
-| | `head_prefix` | branch name prefix (default `cake/`) |
+| | `head_prefix` | branch name prefix, an explicit override; absent = each slice's branch is its `qual` (below); a plan none of whose slices has a `qual` keeps `cake/` |
 | | `branch` | branch name template: `{n}` place, `{id}`, `{slug}` (first three words of `outcome`) |
 | | `title_words` | most words in an `outcome` (default 6; `ice` fails a longer one) |
 | | `repo` | the GitHub repository the slices are cut for (`owner/name`); `cake plan` writes it from `--github-repo`, else from origin's URL on github.com. Absent = unknown |
@@ -73,6 +73,7 @@ Every key:
 | | `proves` | the claims the slice proves (a PR's title and body are never in the plan: `title`, `body`, `prose`, `outcome` and `draft` are refused, see derived-prs.md) |
 | | `assignees`, `reviewers`, `labels` | PR state (a `draft` key in an old plan is read and ignored: every PR opens ready); absent = cake leaves it alone (except the `cake` label, which every PR cake serves carries) |
 | | `head` | pin the branch name of an already-open PR |
+| | `qual` | the qual the slice serves, its intent's tag (`quality:buy-credits`; the first in plan order when several); `cake plan --from-intents` writes it. With no `head`, `branch` or `head_prefix` it is the slice's branch, literally, every `:` a `/` and nothing added: `quality:buy-credits` gives `quality/buy-credits`, `a:b:c` gives `a/b/c`, `buy-credits` stays `buy-credits`. A tag holding a `/`, or whose branch `git check-ref-format --branch` rejects, is refused, never rewritten; so is a slice with no `qual` in a plan whose slices have one |
 | | `body` | a body for the PR before derivation; `serve pr` replaces it with the derived one |
 | | `stale_after` | this slice's own threshold |
 | | `check` | this slice's own check, overriding `[meta] check`; `""` means it has none |
