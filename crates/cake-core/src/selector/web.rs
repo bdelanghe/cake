@@ -1,0 +1,280 @@
+use anyhow::{Context, Result, ensure};
+use ast_grep_core::tree_sitter::StrDoc;
+use tree_sitter::Node;
+
+use super::kind::{Kind, KindSelector, Scope, children, nodes};
+use super::{Lang, enclosing_export, parse_clean, place, sql};
+
+pub(crate) struct ScriptSource {
+    doc: StrDoc<Lang>,
+}
+
+impl ScriptSource {
+    pub(crate) fn parse(src: &str, tsx: bool) -> Result<Self> {
+        let lang = if tsx { Lang::Tsx } else { Lang::TypeScript };
+        Ok(Self {
+            doc: parse_clean(lang, src)?,
+        })
+    }
+
+    pub(crate) fn find(
+        &self,
+        selector: &KindSelector,
+        package: Option<&str>,
+    ) -> Vec<(usize, usize, &str)> {
+        let src = self.doc.src.as_str();
+        let mut matches = Vec::new();
+        for node in nodes(self.doc.tree.root_node()) {
+            let span = match selector.kind {
+                Kind::Fn | Kind::Component => {
+                    let Some((name, function)) = definition(node, src) else {
+                        continue;
+                    };
+                    if !selector.matches_name(Some(name))
+                        || (selector.kind == Kind::Component && !returns_jsx(function, src))
+                    {
+                        continue;
+                    }
+                    definition_span(node)
+                }
+                Kind::Test => {
+                    let Some((name, statement)) = test_statement(node, src) else {
+                        continue;
+                    };
+                    if !selector.matches_name(Some(&name)) {
+                        continue;
+                    }
+                    statement
+                }
+                _ => continue,
+            };
+            let parents = std::iter::successors(node.parent(), Node::parent)
+                .filter_map(|parent| definition(parent, src))
+                .flat_map(|(name, function)| {
+                    let component = (self.doc.lang == Lang::Tsx && returns_jsx(function, src))
+                        .then(|| Scope::Component(name.into()));
+                    std::iter::once(Scope::Fn(name.into())).chain(component)
+                });
+            if selector.inside(parents.chain(package.map(|name| Scope::Package(name.into())))) {
+                let (first, last) = place(span);
+                matches.push((first, last, &src[span.byte_range()]));
+            }
+        }
+        matches
+    }
+}
+
+fn definition<'s, 't>(node: Node<'t>, src: &'s str) -> Option<(&'s str, Node<'t>)> {
+    let function = match node.kind() {
+        "function_declaration" | "generator_function_declaration" | "method_definition" => node,
+        "variable_declarator" => node.child_by_field_name("value").filter(|value| {
+            matches!(
+                value.kind(),
+                "arrow_function" | "function_expression" | "generator_function"
+            )
+        })?,
+        _ => return None,
+    };
+    let name = node.child_by_field_name("name").filter(|name| {
+        matches!(
+            name.kind(),
+            "identifier" | "property_identifier" | "private_property_identifier"
+        )
+    })?;
+    Some((&src[name.byte_range()], function))
+}
+
+fn definition_span(node: Node<'_>) -> Node<'_> {
+    if node.kind() == "variable_declarator"
+        && let Some(declaration) = node.parent()
+    {
+        let export = enclosing_export(declaration);
+        if export != declaration
+            || children(declaration)
+                .filter(|n| n.kind() == "variable_declarator")
+                .count()
+                == 1
+        {
+            return export;
+        }
+    }
+    enclosing_export(node)
+}
+
+fn returns_jsx(function: Node<'_>, src: &str) -> bool {
+    function.child_by_field_name("body").is_some_and(|body| {
+        if body.kind() == "statement_block" {
+            has_jsx_return(body, src)
+        } else {
+            jsx_expression(body, src)
+        }
+    })
+}
+
+fn has_jsx_return(node: Node<'_>, src: &str) -> bool {
+    match node.kind() {
+        "return_statement" => children(node).any(|expr| jsx_expression(expr, src)),
+        "arrow_function"
+        | "function_expression"
+        | "generator_function"
+        | "method_definition"
+        | "function_declaration"
+        | "generator_function_declaration"
+        | "class"
+        | "class_declaration" => false,
+        _ => children(node).any(|child| has_jsx_return(child, src)),
+    }
+}
+
+fn jsx_expression(node: Node<'_>, src: &str) -> bool {
+    match node.kind() {
+        "jsx_element" | "jsx_self_closing_element" => true,
+        "parenthesized_expression"
+        | "as_expression"
+        | "satisfies_expression"
+        | "non_null_expression" => children(node)
+            .next()
+            .is_some_and(|n| jsx_expression(n, src)),
+        "ternary_expression" => ["consequence", "alternative"]
+            .into_iter()
+            .filter_map(|field| node.child_by_field_name(field))
+            .any(|n| jsx_expression(n, src)),
+        "binary_expression" => node
+            .child_by_field_name("operator")
+            .is_some_and(|operator| {
+                matches!(&src[operator.byte_range()], "&&" | "||" | "??")
+                    && children(node).any(|n| jsx_expression(n, src))
+            }),
+        _ => false,
+    }
+}
+
+fn test_statement<'t>(node: Node<'t>, src: &str) -> Option<(String, Node<'t>)> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let function = node.child_by_field_name("function")?;
+    if function.kind() != "identifier"
+        || !matches!(&src[function.byte_range()], "test" | "it" | "describe")
+    {
+        return None;
+    }
+    let statement = node
+        .parent()
+        .filter(|p| p.kind() == "expression_statement")?;
+    let arg = children(node.child_by_field_name("arguments")?).next()?;
+    if arg.kind() != "string" {
+        return None;
+    }
+    Some((string_value(&src[arg.byte_range()])?, statement))
+}
+
+// The syntax tree has validated the literal. Decode its escapes for exact and regex matching.
+fn string_value(literal: &str) -> Option<String> {
+    let mut chars = literal
+        .get(1..literal.len().checked_sub(1)?)?
+        .chars()
+        .peekable();
+    let mut units = Vec::new();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            units.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+            continue;
+        }
+        let escaped = chars.next()?;
+        let unit = match escaped {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                continue;
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => continue,
+            'b' => 8,
+            'f' => 12,
+            'n' => 10,
+            'r' => 13,
+            't' => 9,
+            'v' => 11,
+            'x' => hex_units(&mut chars, 2)?,
+            'u' if chars.next_if_eq(&'{').is_some() => {
+                let mut code: u32 = 0;
+                while chars.next_if_eq(&'}').is_none() {
+                    code = code
+                        .checked_mul(16)?
+                        .checked_add(chars.next()?.to_digit(16)?)?;
+                }
+                if let Ok(unit) = u16::try_from(code) {
+                    units.push(unit);
+                } else {
+                    units.extend_from_slice(char::from_u32(code)?.encode_utf16(&mut [0; 2]));
+                }
+                continue;
+            }
+            'u' => hex_units(&mut chars, 4)?,
+            '0'..='7' => {
+                let mut octal = escaped.to_digit(8)?;
+                for _ in 0..if octal < 4 { 2 } else { 1 } {
+                    let Some(digit) = chars.next_if(|c| matches!(c, '0'..='7')) else {
+                        break;
+                    };
+                    octal = octal * 8 + digit.to_digit(8)?;
+                }
+                octal as u16
+            }
+            other => {
+                units.extend_from_slice(other.encode_utf16(&mut [0; 2]));
+                continue;
+            }
+        };
+        units.push(unit);
+    }
+    String::from_utf16(&units).ok()
+}
+
+fn hex_units(chars: &mut impl Iterator<Item = char>, digits: usize) -> Option<u16> {
+    (0..digits).try_fold(0, |value, _| {
+        Some(value * 16 + chars.next()?.to_digit(16)? as u16)
+    })
+}
+
+pub(crate) struct WholeFile {
+    text: String,
+    name: Option<String>,
+}
+
+impl WholeFile {
+    pub(crate) fn svelte(text: String, stem: &str) -> Result<Self> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&tree_sitter_svelte_ng::LANGUAGE.into())?;
+        let tree = parser.parse(&text, None).context("parse Svelte")?;
+        ensure!(
+            !tree.root_node().has_error(),
+            "Svelte does not parse cleanly"
+        );
+        Ok(Self {
+            text,
+            name: Some(stem.into()),
+        })
+    }
+
+    pub(crate) fn workflow(text: String) -> Result<Self> {
+        let document: serde_yaml::Value =
+            serde_yaml::from_str(&text).context("workflow YAML does not parse cleanly")?;
+        let name = document
+            .as_mapping()
+            .and_then(|mapping| mapping.get("name"))
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::to_owned);
+        Ok(Self { text, name })
+    }
+
+    pub(crate) fn find(
+        &self,
+        selector: &KindSelector,
+        package: Option<&str>,
+    ) -> Option<(usize, usize, &str)> {
+        let name = self.name.as_deref()?;
+        (selector.matches_name(Some(name))
+            && selector.inside(package.map(|name| Scope::Package(name.into()))))
+        .then(|| sql::place(&self.text, 0..self.text.len()))
+    }
+}

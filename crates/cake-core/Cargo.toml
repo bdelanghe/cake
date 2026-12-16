@@ -13,6 +13,7 @@ ast-grep-core.workspace = true
 regex = "1"
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 sha2.workspace = true
 sqlparser = { version = "0.63", default-features = false, features = ["std"] }
 syn = { version = "2", default-features = false, features = ["parsing"] }
@@ -23,6 +24,7 @@ tree-sitter-md.workspace = true
 tree-sitter-nix.workspace = true
 tree-sitter-python.workspace = true
 tree-sitter-rust.workspace = true
+tree-sitter-svelte-ng.workspace = true
 tree-sitter-toml-ng.workspace = true
 tree-sitter-typescript.workspace = true
 gix-pack = { version = "0.75.0", default-features = false, features = ["sha1", "streaming-input"] }

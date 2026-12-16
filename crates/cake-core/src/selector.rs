@@ -43,6 +43,7 @@ pub const VERSIONS: &[(&str, &str)] = &[
     ("tree-sitter-nix", "0.3.0"),
     ("tree-sitter-python", "0.25.0"),
     ("tree-sitter-rust", "0.24.2"),
+    ("tree-sitter-svelte-ng", "1.0.2"),
     ("tree-sitter-toml-ng", "0.7.0"),
     ("tree-sitter-typescript", "0.23.2"),
 ];
@@ -537,7 +538,13 @@ const LEADING: [&str; 6] = ["line_comment", "block_comment", "attribute_item", "
 mod kind;
 mod rust;
 mod sql;
-pub(crate) use {kind::KindSelector, rust::RustSource, sql::SqlFile};
+mod web;
+pub(crate) use {
+    kind::KindSelector,
+    rust::RustSource,
+    sql::SqlFile,
+    web::{ScriptSource, WholeFile},
+};
 
 fn parse_clean(lang: Lang, src: &str) -> Result<StrDoc<Lang>> {
     let doc = parse(lang, src)?;
@@ -548,6 +555,13 @@ fn parse_clean(lang: Lang, src: &str) -> Result<StrDoc<Lang>> {
         );
     }
     Ok(doc)
+}
+
+fn enclosing_export(mut node: tree_sitter::Node<'_>) -> tree_sitter::Node<'_> {
+    while let Some(parent) = node.parent().filter(|p| p.kind() == "export_statement") {
+        node = parent;
+    }
+    node
 }
 
 fn leading(node: tree_sitter::Node<'_>) -> impl Iterator<Item = tree_sitter::Node<'_>> {
@@ -583,11 +597,8 @@ pub fn find_places(lang: Lang, query: &str, capture: &str, src: &str) -> Result<
     let mut ms = cursor.matches(&c.query, doc.tree.root_node(), src.as_bytes());
     let mut out = vec![];
     while let Some(m) = ms.next() {
-        for mut n in m.nodes_for_capture_index(c.item) {
-            while let Some(p) = n.parent().filter(|p| p.kind() == "export_statement") {
-                n = p;
-            }
-            out.push(place(n));
+        for node in m.nodes_for_capture_index(c.item) {
+            out.push(place(enclosing_export(node)));
         }
     }
     Ok(merge(out))
