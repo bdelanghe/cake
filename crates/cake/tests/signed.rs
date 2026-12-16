@@ -180,7 +180,7 @@ fn cake(w: &World, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-/// The plan sha256 a dry run prints: one slice's with `only`, the whole plan's without.
+/// The request hash a signed dry run prints for one slice or the whole plan.
 fn dry_run_sha(w: &World, only: Option<&str>) -> String {
     let t = std::fs::read_to_string(&w.targets).unwrap();
     let field = |k: &str| {
@@ -201,6 +201,7 @@ fn dry_run_sha(w: &World, only: Option<&str>) -> String {
         "--update",
         "--github",
         "gh",
+        "--keep-stack-lines",
         "--plan",
         plan.as_str(),
         "--wip",

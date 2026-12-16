@@ -31,7 +31,7 @@ pub mod shop;
 pub mod generated;
 
 use anyhow::{Result, bail};
-use cake_core::cut::Cut;
+use cake_core::{cut::Cut, qual::stack_line};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -464,7 +464,7 @@ pub fn plan_update_with(
     // slice -> its PR's number, when one is open
     let mut number: Vec<Option<u64>> = Vec::new();
     for w in ws {
-        let Some(p) = open.iter().find(|p| p.head == w.head && p.state == "open") else {
+        let Some(p) = open_pr(open, &w.head) else {
             diffs.push(Difference {
                 slice: Some(w.slice.clone()),
                 pr: None,
@@ -638,6 +638,142 @@ pub fn app_footer(body: &str) -> (&str, &str) {
     }
 }
 
+fn stack_line_range(body: &str) -> Option<std::ops::Range<usize>> {
+    let mut start = 0;
+    for line in app_footer(body).0.split_inclusive('\n') {
+        if line.starts_with("Stack: ") {
+            let text = line.strip_suffix('\n').unwrap_or(line);
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            return Some(start..start + text.len());
+        }
+        start += line.len();
+    }
+    None
+}
+
+fn open_pr<'a>(open: &'a [Pr], head: &str) -> Option<&'a Pr> {
+    open.iter().find(|p| p.head == head && p.state == "open")
+}
+
+/// Render the planned position before comparing the body with GitHub's. Branches outside the
+/// cut, including its trunk, have no number here.
+pub fn render_stack_lines(wants: &mut Wants, open: &[Pr], keep_live: bool) {
+    for chain in &wants.chains {
+        let numbers: Vec<_> = chain
+            .iter()
+            .filter_map(|&i| {
+                let w = &wants.list[i];
+                Some((w.head.clone(), open_pr(open, &w.head)?.number))
+            })
+            .collect();
+        for &i in chain {
+            let w = &mut wants.list[i];
+            let Some(range) = stack_line_range(&w.body) else {
+                continue;
+            };
+            let live_line = open_pr(open, &w.head)
+                .and_then(|p| stack_line_range(&p.body).map(|range| &p.body[range]));
+            let number = |branch: &str| {
+                let (_, n) = numbers.iter().find(|(head, _)| head == branch)?;
+                // A signed order serves each slice against its own exact request hash. A PR
+                // its earlier slice just created must not change a later slice's request.
+                if keep_live {
+                    let live_line = live_line?;
+                    let link = format!("#{n}");
+                    if branch == w.base {
+                        let into = live_line.strip_prefix("Stack: on ")?;
+                        (into
+                            .split_once(',')
+                            .map_or(into.trim_end_matches('.'), |(base, _)| base)
+                            == link)
+                            .then_some(*n)
+                    } else {
+                        live_line
+                            .ends_with(&format!(", under {link}."))
+                            .then_some(*n)
+                    }
+                } else {
+                    Some(*n)
+                }
+            };
+            let line = stack_line(&w.base, w.above.as_deref(), &number);
+            w.body.replace_range(range, &line);
+        }
+    }
+}
+
+/// Put the link edits in the request plan so its hash covers their targets and bodies. They run
+/// after creation, when the same slice references used by native stacks can be resolved.
+pub fn stack_line_updates(
+    wants: &Wants,
+    repo: &str,
+    open: &[Pr],
+    requests: &[Request],
+) -> Vec<Request> {
+    let pulls = format!("/repos/{repo}/pulls");
+    let creates = |w: &Want| {
+        requests.iter().find(|r| {
+            r.path == pulls && r.method == "POST" && r.slice.as_deref() == Some(w.slice.as_str())
+        })
+    };
+    let mut updates = vec![];
+    for chain in &wants.chains {
+        let members: Vec<_> = chain.iter().map(|&i| &wants.list[i]).collect();
+        let known: Vec<_> = members.iter().map(|w| open_pr(open, &w.head)).collect();
+        let created: Vec<_> = members.iter().map(|w| creates(w)).collect();
+        if created.iter().all(Option::is_none)
+            || known
+                .iter()
+                .zip(&created)
+                .any(|(p, r)| p.is_none() && r.is_none())
+        {
+            continue;
+        }
+        for (i, w) in members.iter().enumerate() {
+            let below = i.checked_sub(1);
+            let above = (i + 1 < members.len()).then_some(i + 1);
+            let neighbors = [below, above];
+            if !neighbors.iter().flatten().any(|&j| created[j].is_some()) {
+                continue;
+            }
+
+            let path = format!("{pulls}/{}", pr_ref(w, known[i]));
+            let body = created[i]
+                .or_else(|| {
+                    requests
+                        .iter()
+                        .find(|r| r.path == path && r.method == "PATCH")
+                })
+                .and_then(|r| r.body["body"].as_str())
+                .or_else(|| known[i].map(|p| p.body.as_str()));
+            let Some(body) = body.filter(|b| stack_line_range(b).is_some()) else {
+                continue;
+            };
+            let numbers: serde_json::Map<String, Value> = neighbors
+                .into_iter()
+                .flatten()
+                .map(|j| {
+                    let member = members[j];
+                    let number = match known[j] {
+                        Some(p) => json!(p.number),
+                        None => json!({"$pr": member.slice}),
+                    };
+                    (member.head.clone(), number)
+                })
+                .collect();
+            updates.push(Request {
+                method: "PATCH".into(),
+                path,
+                body: json!({"$stack_line": {
+                    "body": body, "into": w.base, "above": w.above, "numbers": numbers
+                }}),
+                slice: None,
+            });
+        }
+    }
+    updates
+}
+
 /// A JSON array of GitHub objects, or an array of such arrays (one recorded reply per lookup,
 /// joined): flattened, in order.
 pub fn flatten(v: &Value) -> Vec<&Value> {
@@ -647,18 +783,43 @@ pub fn flatten(v: &Value) -> Vec<&Value> {
     }
 }
 
-/// Replace every `{"$pr": slice id}` in a stack body, and every `{pr:<slice id>}` in a path, with
-/// the PR number made for that slice.
+/// Resolve the PR numbers used by native stacks and deferred Stack-line edits in a request body.
 pub fn substitute(body: &mut Value, made: &[(String, u64)]) -> Result<()> {
+    fn resolve(item: &mut Value, made: &[(String, u64)]) -> Result<()> {
+        if let Some(id) = item.get("$pr").and_then(Value::as_str) {
+            let Some((_, n)) = made.iter().find(|(s, _)| s == id) else {
+                bail!("stack refers to {id}, which has no PR yet");
+            };
+            *item = json!(n);
+        }
+        Ok(())
+    }
+
     if let Some(list) = body.get_mut("pull_requests").and_then(Value::as_array_mut) {
-        for item in list.iter_mut() {
-            if let Some(id) = item.get("$pr").and_then(Value::as_str) {
-                let Some((_, n)) = made.iter().find(|(s, _)| s == id) else {
-                    bail!("stack refers to {id}, which has no PR yet");
-                };
-                *item = json!(n);
+        for item in list {
+            resolve(item, made)?;
+        }
+    }
+    if let Some(edit) = body.get_mut("$stack_line") {
+        if let Some(numbers) = edit["numbers"].as_object_mut() {
+            for number in numbers.values_mut() {
+                resolve(number, made)?;
             }
         }
+        let mut text = edit["body"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("a Stack line edit needs the original PR body"))?
+            .to_string();
+        let range = stack_line_range(&text)
+            .ok_or_else(|| anyhow::anyhow!("a Stack line edit needs an existing Stack line"))?;
+        let into = edit["into"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("a Stack line edit needs a base branch"))?;
+        let line = stack_line(into, edit["above"].as_str(), &|branch| {
+            edit["numbers"][branch].as_u64()
+        });
+        text.replace_range(range, &line);
+        *body = json!({"body": text});
     }
     Ok(())
 }

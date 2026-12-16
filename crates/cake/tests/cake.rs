@@ -1119,10 +1119,14 @@ fn only_serves_one_slice_of_the_whole_plan_and_keeps_its_place() {
     };
     let all = run(&[]);
     // pr/1's reviewer is not asked yet: people wait until a PR's checks pass
-    assert_eq!(but_labels(&all).len(), 3, "2 PRs and the stack");
+    assert_eq!(
+        but_labels(&all).len(),
+        5,
+        "2 PRs, the stack, and 2 Stack-line edits"
+    );
     assert_eq!(
         all["requests"].as_array().unwrap().len(),
-        5,
+        7,
         "and each PR's cake label"
     );
     let one = run(&["--only", "pr/1"]);
@@ -1312,13 +1316,14 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     let reqs = but_labels(&v);
     let paths: Vec<&str> = reqs.iter().map(|r| r["path"].as_str().unwrap()).collect();
-    // the open PR's body is not what the repo derives: patched; pr/2 is created; the stack made
+    // Patch the drifted body, create pr/2, make the stack, then link pr/2 from pr/1.
     assert_eq!(
         paths,
         [
             "/repos/o/r/pulls/1",
             "/repos/o/r/pulls",
-            "/repos/o/r/stacks"
+            "/repos/o/r/stacks",
+            "/repos/o/r/pulls/1",
         ],
         "{v}"
     );
@@ -1327,6 +1332,13 @@ fn serve_pr_update_keeps_open_prs_names_differences_and_compares_branch_trees() 
         "the body derived from pr/1's intent record"
     );
     assert_eq!(reqs[1]["body"]["base"], "cake/pr/1");
+    assert!(
+        reqs[1]["body"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Stack: on #1.\n"),
+        "{v}"
+    );
     assert_eq!(
         reqs[2]["body"]["pull_requests"],
         serde_json::json!([1, {"$pr": "pr/2"}]),
@@ -1714,6 +1726,107 @@ fn serve_pr_renders_fields_from_qualifier_records_and_holds_a_slice_with_no_inte
              Stack: on `cake/pr/1`.\n",
         ))
     );
+}
+
+#[test]
+fn serve_links_a_three_slice_stack_once_on_fakehub() {
+    use serde_json::Value;
+
+    let d = intended();
+    let p = d.path();
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid='pr/1'\ntake=['a.txt']\n\
+         [[slice]]\nid='pr/2'\ntake=['shared.txt']\n\
+         [[slice]]\nid='pr/3'\ntake=['new.txt']\n\
+         [fridge]\ntake=[]\nnever=['.qual']\n",
+    )
+    .unwrap();
+    let serve = |extra: &[&str]| -> Value {
+        let out = cake_bin()
+            .current_dir(p)
+            .args([
+                "serve",
+                "pr",
+                "--wip",
+                "wip",
+                "--plan",
+                "plan.toml",
+                "--github-repo",
+                "o/r",
+                "--dry-run",
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let first = serve(&[]);
+    let requests: Vec<_> = first["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| cake_gh::Request {
+            method: r["method"].as_str().unwrap().into(),
+            path: r["path"].as_str().unwrap().into(),
+            body: r["body"].clone(),
+            slice: r["slice"].as_str().map(str::to_string),
+        })
+        .collect();
+    let mut hub = cake_gh::Fake::default();
+    let first_edit = requests.iter().position(|r| r.method == "PATCH").unwrap();
+    let made = hub.run(&requests[..first_edit]).unwrap();
+    assert_eq!(made.len(), 3);
+    let before = hub.prs().to_vec();
+    assert_eq!(before.len(), 3);
+    let expected = [
+        (
+            "Stack: on `main`, under `cake/pr/2`.",
+            "Stack: on `main`, under #2.",
+        ),
+        (
+            "Stack: on `cake/pr/1`, under `cake/pr/3`.",
+            "Stack: on #1, under #3.",
+        ),
+        ("Stack: on `cake/pr/2`.", "Stack: on #2."),
+    ];
+    let edits = &requests[first_edit..];
+    assert_eq!(edits.len(), expected.len());
+    for ((r, pr), (old, new)) in edits.iter().zip(&before).zip(expected) {
+        assert_eq!(r.method, "PATCH");
+        let path = cake_gh::substitute_path(&r.path, &made).unwrap();
+        assert_eq!(path, format!("/repos/o/r/pulls/{}", pr.number));
+        assert!(pr.body.contains(old), "{}", pr.body);
+        let after = pr.body.replacen(old, new, 1);
+        let mut body = r.body.clone();
+        cake_gh::substitute(&mut body, &made).unwrap();
+        assert_eq!(body, serde_json::json!({"body": after}));
+        let (status, reply) = hub.handle(&r.method, &path, body).unwrap();
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["body"].as_str(), Some(after.as_str()));
+    }
+
+    for (path, file) in [
+        ("/repos/o/r/pulls?state=open", "open.json"),
+        ("/repos/o/r/stacks", "stacks.json"),
+    ] {
+        let (status, value) = hub.handle("GET", path, Value::Null).unwrap();
+        assert_eq!(status, 200, "{value}");
+        std::fs::write(p.join(file), value.to_string()).unwrap();
+    }
+    let again = serve(&["--update", "--open", "open.json", "--stacks", "stacks.json"]);
+    assert_eq!(again["requests"], serde_json::json!([]), "{again}");
+    assert_eq!(again["differences"], serde_json::json!([]), "{again}");
+    let signed = serve(&[
+        "--update", "--open", "open.json", "--stacks", "stacks.json", "--keep-stack-lines",
+    ]);
+    assert_eq!(signed["requests"], serde_json::json!([]), "{signed}");
 }
 
 #[test]

@@ -442,6 +442,23 @@ pub struct Selected {
     pub pressure: Vec<crate::pressure::Row>,
 }
 
+/// The stack position, linking branches whose open PR numbers are known.
+pub fn stack_line(
+    into: &str,
+    above: Option<&str>,
+    numbers: &dyn Fn(&str) -> Option<u64>,
+) -> String {
+    let link = |branch: &str| match numbers(branch) {
+        Some(n) => format!("#{n}"),
+        None => format!("`{branch}`"),
+    };
+    let into = link(into);
+    match above {
+        Some(branch) => format!("Stack: on {into}, under {}.", link(branch)),
+        None => format!("Stack: on {into}."),
+    }
+}
+
 /// The quality citation, changed paths, intent checks, and stack position, one entry per line.
 fn body(
     slice: &str,
@@ -489,11 +506,7 @@ fn body(
         lines.extend(checks);
     }
 
-    let into = &place.into;
-    lines.push(match &place.above {
-        Some(above) => format!("Stack: on `{into}`, under `{above}`."),
-        None => format!("Stack: on `{into}`."),
-    });
+    lines.push(stack_line(&place.into, place.above.as_deref(), &|_| None));
     lines.join("\n") + "\n"
 }
 
@@ -562,6 +575,31 @@ pub fn render(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stack_position_links_only_known_pull_requests() {
+        use super::stack_line;
+
+        let numbers = |head: &str| match head {
+            "lower" => Some(266),
+            "upper" => Some(268),
+            _ => None,
+        };
+        assert_eq!(stack_line("main", None, &numbers), "Stack: on `main`.");
+        assert_eq!(
+            stack_line("main", Some("upper"), &numbers),
+            "Stack: on `main`, under #268."
+        );
+        assert_eq!(
+            stack_line("lower", Some("upper"), &numbers),
+            "Stack: on #266, under #268."
+        );
+        assert_eq!(
+            stack_line("lower", Some("unknown"), &numbers),
+            "Stack: on #266, under `unknown`."
+        );
+        assert_eq!(stack_line("lower", None, &numbers), "Stack: on #266.");
+    }
+
     use super::*;
     use crate::derive::{FileStat, Test};
 
