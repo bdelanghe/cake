@@ -184,6 +184,16 @@ fn read_plan(plan: impl AsRef<std::path::Path>) -> Result<String> {
     })
 }
 
+/// The GitHub base for a verb whose `--github` defaults to `gh`: the flag, else `CAKE_GITHUB`,
+/// else `gh` ([`cake_gh::client::base`]).
+fn github_base(args: &[String]) -> String {
+    let flag = args
+        .iter()
+        .position(|a| a == "--github")
+        .and_then(|i| args.get(i + 1));
+    cake_gh::client::base(flag.map(String::as_str))
+}
+
 fn arg(args: &[String], flag: &str, default: &str) -> String {
     args.iter()
         .position(|a| a == flag)
@@ -1680,7 +1690,7 @@ fn main() -> Result<()> {
             if !["", "rest", "graphql"].contains(&only.as_str()) {
                 bail!("--pool takes `rest` or `graphql`, not {only:?}");
             }
-            let pools = match budget::read(&arg(&args, "--github", "gh")) {
+            let pools = match budget::read(&github_base(&args)) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("could not read GitHub's limits: {e:#}");
@@ -1742,7 +1752,7 @@ fn main() -> Result<()> {
                 arg(&args, "--repo", "."),
                 arg(&args, "--base", "main"),
                 arg(&args, "--remote", "origin"),
-                arg(&args, "--github", "gh"),
+                github_base(&args),
             );
             let apply = args.iter().any(|a| a == "--apply");
             let out = pr_open::run(&pr_open::Opts {
@@ -1800,7 +1810,7 @@ fn main() -> Result<()> {
             if prs.is_empty() {
                 bail!("prove needs one --pr N or more");
             }
-            let url = arg(&args, "--github", "gh");
+            let url = github_base(&args);
             let dry = args.iter().any(|a| a == "--dry-run");
             // the trees the heads must have: the plan baked at the wip this checkout stands on
             let base = arg(&args, "--base", "");
@@ -1986,7 +1996,7 @@ fn main() -> Result<()> {
                     "usage: cake fetch --github-repo owner/name [--github gh|http://127.0.0.1:PORT] [--out pulls.json] [--stacks stacks.json]"
                 );
             }
-            let client = github_client(&args, &arg(&args, "--github", "gh"), &gh_repo)?;
+            let client = github_client(&args, &github_base(&args), &gh_repo)?;
             let (open, stacks) = cake_gh::read::fetch(
                 &mut |p| gh_get(&client, p),
                 &gh_repo,
@@ -2027,7 +2037,7 @@ fn main() -> Result<()> {
                     "usage: cake status --github-repo owner/name [--github gh|http://127.0.0.1:PORT] [--json]"
                 );
             }
-            let client = github_client(&args, &arg(&args, "--github", "gh"), &gh_repo)?;
+            let client = github_client(&args, &github_base(&args), &gh_repo)?;
             let slices: Vec<(String, String)> = cut
                 .slices
                 .iter()
@@ -2061,7 +2071,7 @@ fn main() -> Result<()> {
         }
         Some("shop") if args.iter().any(|a| a == "--targets") => {
             // one `cake shop` run per bakehouse of the targets file (bakehouses.rs)
-            let url = arg(&args, "--github", "gh");
+            let url = github_base(&args);
             let client = cake_gh::client::Client::ambient(&url);
             let login = cake_gh::shop::login(&mut |p: &str| gh_get(&client, p))?;
             let out_dir = Some(arg(&args, "--out-dir", "")).filter(|d| !d.is_empty()).map(PathBuf::from);
@@ -2080,7 +2090,7 @@ fn main() -> Result<()> {
         }
         Some("shop") => {
             // every repo of --owner that has --branch, against its default branch: read-only
-            let client = cake_gh::client::Client::ambient(&arg(&args, "--github", "gh"));
+            let client = cake_gh::client::Client::ambient(&github_base(&args));
             let get = &mut |p: &str| gh_get(&client, p);
             // --repo o/r: that one repo only (never the owner's other repos, never `/user`), for a
             // token that sees only it (a workflow's own); the owner-wide reads below are skipped
@@ -2397,7 +2407,7 @@ fn main() -> Result<()> {
         }
         Some("release-gate") => {
             // is one exact commit proven for a release (release.rs)? reads only
-            let client = cake_gh::client::Client::ambient(&arg(&args, "--github", "gh"));
+            let client = cake_gh::client::Client::ambient(&github_base(&args));
             let sha = arg(&args, "--sha", "");
             let need: Vec<String> = args
                 .windows(2)
@@ -3145,7 +3155,7 @@ fn main() -> Result<()> {
                 }
                 let targets = ui::load_targets(std::path::Path::new(&t))?;
                 let cake = std::env::current_exe()?.to_string_lossy().to_string();
-                let github = arg(&args, "--github", "gh");
+                let github = github_base(&args);
                 let opts = standing::Opts {
                     cake: &cake,
                     github: &github,
@@ -3220,7 +3230,7 @@ fn main() -> Result<()> {
                     remote: &remote,
                     wip: &wip,
                     github_repo: &github_repo,
-                    github: &arg(&args, "--github", "gh"),
+                    github: &github_base(&args),
                     // a stand has no plan, so no plan trunk beyond GitHub's and the remote's
                     plan_trunk: None,
                     apply,
