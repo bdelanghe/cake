@@ -144,6 +144,20 @@ impl KindSelector {
         })
     }
 
+    /// The name this selector looks for, when any file it matches in holds that name verbatim:
+    /// a Rust or TypeScript fn, struct, enum, trait or const, or an impl's type, is matched by
+    /// the identifier's own text. `None` for a pattern, and for every other kind: a test matches
+    /// a title string that escapes can spell, and a module, component, workflow, route, table,
+    /// migration or Markdown selector is matched by a path or a spelling of its own.
+    pub(crate) fn name_in_text(&self) -> Option<&str> {
+        match self.kind {
+            Kind::Fn | Kind::Struct | Kind::Enum | Kind::Trait | Kind::Const | Kind::Impl => {
+                self.name.as_deref()
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_route(&self) -> bool {
         self.kind == Kind::Route
     }

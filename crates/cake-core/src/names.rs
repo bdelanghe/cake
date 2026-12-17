@@ -9,6 +9,9 @@
 //! out to an enclosing `export_statement` and up over the comments, attributes and decorators
 //! directly above). A tree-sitter selector whose `grammar` is not the one compiled in, or whose
 //! file does not parse cleanly, finds nothing and says so. Pathless `kind` selectors
+//! read only the candidate files whose text holds the name they look for: a file that never
+//! names it has no match and cannot hide one, so it is not parsed, and a file of those that does
+//! not parse cleanly refuses the selector. Those selectors
 //! pin matches in the derived plan. A `refined_by` query only narrows places inside its
 //! selector's (a SQL statement inside a Rust
 //! string): no hunk meets the refined place without meeting the outer one, so the outer place is
@@ -350,6 +353,7 @@ struct SourceFile<'a> {
     kind: FileKind,
     source: OnceCell<Result<Source>>,
     data_paths: OnceCell<Vec<(Range<usize>, String)>>,
+    text: OnceCell<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -419,6 +423,18 @@ impl SourceFile<'_> {
         }
     }
 
+    /// Whether the file's text holds `word` anywhere. A file that cannot be read is taken to
+    /// hold it.
+    fn mentions(&self, repo: &Path, word: &str) -> bool {
+        self.text
+            .get_or_init(|| {
+                let bytes = git_bytes(repo, &["cat-file", "blob", self.blob], &[], None).ok()?;
+                String::from_utf8(bytes).ok()
+            })
+            .as_deref()
+            .is_none_or(|text| text.contains(word))
+    }
+
     fn parse(&self, repo: &Path) -> &Result<Source> {
         self.source.get_or_init(|| {
             let bytes = git_bytes(repo, &["cat-file", "blob", self.blob], &[], None)?;
@@ -479,6 +495,7 @@ impl<'a> SourceTree<'a> {
                     kind,
                     source: OnceCell::new(),
                     data_paths: OnceCell::new(),
+                    text: OnceCell::new(),
                 });
                 // A Markdown document can also be data read by a matched test.
                 if !matches!(kind, FileKind::Markdown) {
@@ -961,6 +978,15 @@ fn resolve_kind<'a>(
                     }
                 }
             };
+            // A file whose text never holds the name looked for has no match, and cannot hide
+            // one if it does not parse: it is neither parsed nor walked.
+            if matches!(file.kind, FileKind::Rust | FileKind::Script { .. })
+                && selector
+                    .name_in_text()
+                    .is_some_and(|name| !file.mentions(tree.repo, name))
+            {
+                continue;
+            }
             let module_file = selector.matches_module_file(package, &modules);
             let places = match file.parse(tree.repo) {
                 Ok(Source::Rust(src)) if selector.is_route() => src
@@ -2895,7 +2921,8 @@ test("selected", async () => {
 
     #[test]
     fn rust_freeze_refuses_an_unclean_candidate_even_with_a_match() {
-        let d = repo(&[("bad.rs", "fn broken(\n"), ("good.rs", "fn valid() {}\n")]);
+        // the broken file names `valid`, so a match could hide in it
+        let d = repo(&[("bad.rs", "fn valid(\n"), ("good.rs", "fn valid() {}\n")]);
         let file = registry(
             d.path(),
             &[("valid", json!({"kind": "fn", "name": "valid"}))],
@@ -2907,6 +2934,89 @@ test("selected", async () => {
             error.contains("valid selector 0 (fn): bad.rs: rust does not parse cleanly"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_unclean_file_that_never_names_the_selector_does_not_refuse_it() {
+        let d = repo(&[
+            ("web/bridge.ts", "const using = new Set<number>();\nfn( {\n"),
+            ("web/pay.ts", "export function buyPack() {}\n"),
+            ("bad.rs", "fn broken(\n"),
+            ("good.rs", "fn valid() {}\n"),
+        ]);
+        let file = registry(
+            d.path(),
+            &[
+                ("buy", json!({"kind": "fn", "name": "buyPack"})),
+                ("valid", json!({"kind": "fn", "name": "valid"})),
+                ("using", json!({"kind": "fn", "name": "using"})),
+            ],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        check(&names, &["buy", "valid"]).unwrap();
+        let error = check(&names, &["using"]).unwrap_err().to_string();
+        assert!(
+            error.contains("web/bridge.ts: typescript does not parse cleanly"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn only_a_verbatim_identifier_name_skips_files_that_lack_it() {
+        let text = |sel: Value| KindSelector::read(&sel).unwrap().name_in_text().map(str::to_owned);
+        for (kind, name) in [
+            ("fn", "start"),
+            ("struct", "Order"),
+            ("enum", "Kind"),
+            ("trait", "Pay"),
+            ("const", "LIMIT"),
+            ("impl", "Order"),
+        ] {
+            assert_eq!(
+                text(json!({"kind": kind, "name": name})).as_deref(),
+                Some(name),
+                "{kind}"
+            );
+        }
+        // a test title, a pattern, and the kinds found by path or their own spelling
+        assert_eq!(text(json!({"kind": "test", "name": "can ship"})), None);
+        assert_eq!(text(json!({"kind": "fn", "pattern": "^start$"})), None);
+        assert_eq!(text(json!({"kind": "module", "name": "orders"})), None);
+        assert_eq!(text(json!({"kind": "component", "name": "Panel"})), None);
+        assert_eq!(text(json!({"kind": "workflow", "name": "ci"})), None);
+        assert_eq!(text(json!({"kind": "section", "name": "Pay"})), None);
+        assert_eq!(
+            text(json!({"kind": "route", "method": "get", "route": "/pay"})),
+            None
+        );
+    }
+
+    #[test]
+    fn an_exempt_selector_still_refuses_over_an_unclean_file() {
+        let d = repo(&[
+            ("web/broken.ts", "fn( {\n"),
+            ("web/ok.test.ts", "test('can\\x20ship', () => {});\n"),
+            ("good.rs", "fn valid() {}\n"),
+        ]);
+        let file = registry(
+            d.path(),
+            &[
+                ("title", json!({"kind": "test", "name": "can ship"})),
+                ("pattern", json!({"kind": "fn", "pattern": "^valid$"})),
+                ("valid", json!({"kind": "fn", "name": "valid"})),
+            ],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        // the test title is spelled with an escape: the file is still read and matched
+        assert_eq!(names["title"].selectors[0].matches.len(), 1);
+        for exempt in ["title", "pattern"] {
+            let error = check(&names, &[exempt]).unwrap_err().to_string();
+            assert!(
+                error.contains("web/broken.ts: typescript does not parse cleanly"),
+                "{exempt}: {error}"
+            );
+        }
+        check(&names, &["valid"]).unwrap();
     }
 
     #[test]
