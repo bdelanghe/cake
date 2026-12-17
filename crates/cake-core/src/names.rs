@@ -3017,6 +3017,132 @@ test("selected", async () => {
     }
 
     #[test]
+    fn script_names_pin_consts_classes_and_methods_by_class() {
+        let admin = concat!(
+            "const ALEX = person({ name: \"Alex\" });\n",
+            "const MIA = person({\n",
+            "  name: \"Mia\",\n",
+            "});\n",
+            "let draft = 1;\n",
+            "describe(\"Admin\", () => {\n",
+            "  it(\"lists\", () => {});\n",
+            "});\n",
+        );
+        let screens = concat!(
+            "export const SCREENS = [\n",
+            "  { id: \"usage\" },\n",
+            "];\n",
+            "export const screensFor = () => SCREENS;\n",
+        );
+        let api = concat!(
+            "export class RunActive extends Error {}\n",
+            "\n",
+            "export class ConfirmLargeChange extends Error {\n",
+            "  constructor(public changes: string[]) {\n",
+            "    super(\"large\");\n",
+            "  }\n",
+            "}\n",
+        );
+        let send = concat!(
+            "class BotView {\n",
+            "  me = \"\";\n",
+            "  list(aid: string): void {\n",
+            "    this.me = aid;\n",
+            "  }\n",
+            "}\n",
+            "class QuestionsView {\n",
+            "  list(qs: string[]): void {}\n",
+            "}\n",
+        );
+        let d = repo(&[
+            ("web/admin.test.ts", admin),
+            ("web/screens.ts", screens),
+            ("web/api.ts", api),
+            ("web/send.svelte.ts", send),
+        ]);
+        let file = registry(
+            d.path(),
+            &[
+                ("fixture", json!({"kind":"const","name":"MIA"})),
+                ("array", json!({"kind":"const","name":"SCREENS"})),
+                ("class", json!({"kind":"class","name":"ConfirmLargeChange"})),
+                ("view", json!({"kind":"class","name":"BotView"})),
+                (
+                    "method",
+                    json!({"kind":"fn","name":"list","in":[{"class":"BotView"}]}),
+                ),
+                ("unscoped", json!({"kind":"fn","name":"list"})),
+                ("let", json!({"kind":"const","name":"draft"})),
+            ],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        for (name, file, first, last) in [
+            ("fixture", "web/admin.test.ts", 2, 4),
+            ("array", "web/screens.ts", 1, 3),
+            ("class", "web/api.ts", 3, 7),
+            ("view", "web/send.svelte.ts", 1, 6),
+            ("method", "web/send.svelte.ts", 3, 5),
+        ] {
+            check(&names, &[name]).unwrap();
+            let m = names[name].selectors[0]
+                .matches
+                .iter()
+                .find(|m| !m.attached)
+                .unwrap();
+            assert_eq!(
+                (m.file.as_str(), m.start_line, m.end_line),
+                (file, first, last),
+                "{name}"
+            );
+        }
+        // a method name two classes share needs its class; a `let` is not a constant
+        let error = check(&names, &["unscoped"]).unwrap_err().to_string();
+        assert!(error.contains("expected one match, found 2"), "{error}");
+        let error = check(&names, &["let"]).unwrap_err().to_string();
+        assert!(error.contains("resolves to nothing (0 matches)"), "{error}");
+    }
+
+    #[test]
+    fn script_names_pin_type_aliases_and_interfaces_apart_from_values() {
+        let settings = concat!(
+            "export type Ctx = {\n",
+            "  sells?: boolean;\n",
+            "};\n",
+            "export interface Screen {\n",
+            "  step?: boolean;\n",
+            "}\n",
+            "export const Ctx = 1;\n",
+        );
+        let d = repo(&[("web/settings.ts", settings)]);
+        let file = registry(
+            d.path(),
+            &[
+                ("ctx", json!({"kind":"type","name":"Ctx"})),
+                ("screen", json!({"kind":"interface","name":"Screen"})),
+                ("value", json!({"kind":"const","name":"Ctx"})),
+                ("wrong", json!({"kind":"type","name":"Screen"})),
+            ],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        for (name, first, last) in [("ctx", 1, 3), ("screen", 4, 6), ("value", 7, 7)] {
+            check(&names, &[name]).unwrap();
+            let m = names[name].selectors[0]
+                .matches
+                .iter()
+                .find(|m| !m.attached)
+                .unwrap();
+            assert_eq!(
+                (m.file.as_str(), m.start_line, m.end_line),
+                ("web/settings.ts", first, last),
+                "{name}"
+            );
+        }
+        // a type selector does not read an interface
+        let error = check(&names, &["wrong"]).unwrap_err().to_string();
+        assert!(error.contains("resolves to nothing (0 matches)"), "{error}");
+    }
+
+    #[test]
     fn an_unclean_file_that_never_names_the_selector_does_not_refuse_it() {
         let d = repo(&[
             ("web/bridge.ts", "const using = new Set<number>();\nfn( {\n"),

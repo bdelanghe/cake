@@ -99,14 +99,45 @@ impl ScriptSource {
                     }
                     statement
                 }
+                Kind::Const => {
+                    let Some(name) = constant(node, src) else {
+                        continue;
+                    };
+                    if !selector.matches_name(Some(name)) {
+                        continue;
+                    }
+                    definition_span(node)
+                }
+                Kind::Class | Kind::Type | Kind::Interface => {
+                    let kinds: &[&str] = match selector.kind {
+                        Kind::Class => &CLASSES,
+                        Kind::Type => &["type_alias_declaration"],
+                        _ => &["interface_declaration"],
+                    };
+                    let Some(name) = declared(node, src, kinds) else {
+                        continue;
+                    };
+                    if !selector.matches_name(Some(name)) {
+                        continue;
+                    }
+                    enclosing_export(node)
+                }
                 _ => continue,
             };
-            let parents = std::iter::successors(node.parent(), Node::parent)
-                .filter_map(|parent| definition(parent, src))
-                .flat_map(|(name, function)| {
-                    let component = (self.doc.lang == Lang::Tsx && returns_jsx(function, src))
-                        .then(|| Scope::Component(name.into()));
-                    std::iter::once(Scope::Fn(name.into())).chain(component)
+            let lang = self.doc.lang;
+            let parents =
+                std::iter::successors(node.parent(), Node::parent).flat_map(move |parent| {
+                    let class =
+                        declared(parent, src, &CLASSES).map(|name| Scope::Class(name.into()));
+                    let function =
+                        definition(parent, src)
+                            .into_iter()
+                            .flat_map(move |(name, function)| {
+                                let component = (lang == Lang::Tsx && returns_jsx(function, src))
+                                    .then(|| Scope::Component(name.into()));
+                                std::iter::once(Scope::Fn(name.into())).chain(component)
+                            });
+                    class.into_iter().chain(function)
                 });
             if selector.inside(parents.chain(package_scope())) {
                 let (first, last) = kind_place(span, src);
@@ -135,6 +166,37 @@ fn definition<'s, 't>(node: Node<'t>, src: &'s str) -> Option<(&'s str, Node<'t>
         )
     })?;
     Some((&src[name.byte_range()], function))
+}
+
+/// The name of a `const` declarator: `const a = …` and each name of `const a = 1, b = 2`
+/// (`let` and `var` are not constants).
+fn constant<'s>(node: Node<'_>, src: &'s str) -> Option<&'s str> {
+    if node.kind() != "variable_declarator" {
+        return None;
+    }
+    let declaration = node
+        .parent()
+        .filter(|parent| parent.kind() == "lexical_declaration")?;
+    let keyword = declaration.child(0)?;
+    if &src[keyword.byte_range()] != "const" {
+        return None;
+    }
+    let name = node
+        .child_by_field_name("name")
+        .filter(|name| name.kind() == "identifier")?;
+    Some(&src[name.byte_range()])
+}
+
+/// The node kinds of a class declaration (`class A {}`, `abstract class A {}`).
+const CLASSES: [&str; 2] = ["class_declaration", "abstract_class_declaration"];
+
+/// The name of a declaration of one of `kinds`: a class, a `type` alias or an `interface`.
+fn declared<'s>(node: Node<'_>, src: &'s str, kinds: &[&str]) -> Option<&'s str> {
+    if !kinds.contains(&node.kind()) {
+        return None;
+    }
+    let name = node.child_by_field_name("name")?;
+    Some(&src[name.byte_range()])
 }
 
 fn definition_span(node: Node<'_>) -> Node<'_> {

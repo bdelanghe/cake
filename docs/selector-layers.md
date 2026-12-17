@@ -45,13 +45,13 @@ belongs to the name.
 
 | Field | Meaning |
 |---|---|
-| `kind` | the node kind: `fn`, `struct`, `enum`, `trait`, `impl`, `const`, `module`, `table`, `migration`, `route`, `test`, `component`, `workflow`, `section`, `row`, `item` |
+| `kind` | the node kind: `fn`, `struct`, `enum`, `trait`, `impl`, `const`, `class`, `type`, `interface`, `module`, `table`, `migration`, `route`, `test`, `component`, `workflow`, `section`, `row`, `item` |
 | `name` | the exact symbol name |
 | `pattern` | a regex over the symbol name, used instead of `name` |
 | `of` / `for` | for `impl` only: the type it implements, and optionally the trait (`impl Store for OrderStore` is `{"of":"OrderStore","for":"Store"}`) |
 | `creates` / `alters` | for `migration` only: the table the migration's SQL creates or alters |
 | `method` / `route` | for `route` only: the lowercase HTTP method and exact URL, or use the method with a regex in `pattern` |
-| `in` | a chain from outside to inside of `crate` (a Cargo package name), `package` (an npm package name), `module`, `impl`, `fn`, `component`, `doc` or `section`. Each step is a name, never a directory. |
+| `in` | a chain from outside to inside of `crate` (a Cargo package name), `package` (an npm package name), `module`, `impl`, `class`, `fn`, `component`, `doc` or `section`. Each step is a name, never a directory. |
 | `expect` | `one`, the default when `name` is given, or `some`, the default for `pattern` |
 
 The registry refuses `path`, `line`, `span`, `sha`, `exact`, `prefix` and `query` keys in a
@@ -68,7 +68,10 @@ from each `Cargo.toml`'s `[package] name`. They are never stored in the selector
 | Kind | Rust (tree-sitter-rust) | TS / JS (tree-sitter-typescript) | Svelte (tree-sitter-svelte-ng) | SQL / YAML |
 |---|---|---|---|---|
 | `fn` | `function_item`, including methods in an `impl_item` | `function_declaration`, `method_definition`, and `variable_declarator` holding an arrow or function expression | | |
-| `struct` `enum` `trait` `const` | the matching `*_item` | | | |
+| `struct` `enum` `trait` | the matching `*_item` | | | |
+| `const` | `const_item` | a `const` declarator (not `let` or `var`), with its declaration and `export` when it is the only one | | |
+| `class` | | a `class_declaration` or `abstract_class_declaration`, with its `export` | | |
+| `type` `interface` | | a `type_alias_declaration` or `interface_declaration`, with its `export` | | |
 | `impl` | `impl_item`, filtered by `type` and by `trait` | | | |
 | `module` | the whole module source file or an inline `mod` body and its declaration | the whole script file, named by its file stem | | |
 | `test` | a `function_item` with `#[test]` or `#[tokio::test]`, or a `mod` with `#[cfg(test)]` | a `test(…)`, `it(…)` or `describe(…)` call whose first argument is the name | | |
@@ -95,8 +98,9 @@ TypeScript and JavaScript selectors support `.ts`, `.tsx`, `.mts`, `.cts`,
 without its last extension, so `fake-stripe.test.mjs` matches
 `{"kind":"module","name":"fake-stripe.test","in":[{"package":"clax-worker"}]}`.
 The `package` scope reads the nearest npm package manifest at the frozen commit.
-Use `component` or `fn` to scope a selector to an enclosing TSX component or
-script function.
+Use `component`, `fn` or `class` to scope a selector to an enclosing TSX component,
+script function or class: `{"kind":"fn","name":"list","in":[{"class":"BotView"}]}` is
+the `list` method of class `BotView`.
 
 Axum routes support `get`, `post`, `put`, `delete` and `patch`, either
 bare or qualified with `axum::routing::`. A route hit counts once for `expect`.
