@@ -20,6 +20,7 @@ pub mod qual;
 pub mod records;
 pub mod red;
 pub mod resolve;
+pub mod scratch;
 pub mod selector;
 pub mod shelf;
 pub mod stand;

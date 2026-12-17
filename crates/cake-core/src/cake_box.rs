@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::scratch::{self, Owner, Scratch};
 use crate::{check, tree, trunk};
 
 const BOX: &str = "work-goal1-claxbot-pay";
@@ -39,6 +40,10 @@ const CHECKS: &[(&str, &[&str])] = &[
 ];
 
 pub const USAGE: &str = "cake box push <ref> --lease <sha> [--apply]\n  cake box run <name> [--apply] -- clax-check\n  cake box status <name> [--apply]";
+
+/// The run-owned scratch root under the worker's out directory: every job's work tree, cargo target and temp
+/// files live in one directory here, owned by the job and removed when it ends (see [`scratch`]).
+const SCRATCH: &str = "scratch";
 
 #[derive(Debug)]
 pub struct Plan {
@@ -194,17 +199,30 @@ fn run_job(out: &Path, name: &str, recipe: impl FnOnce(&mut File) -> Result<i32>
     Ok(())
 }
 
-fn clax_check(log: &mut File) -> Result<i32> {
+fn clax_check(out: &Path, name: &str, log: &mut File) -> Result<i32> {
     let repo = Path::new(BARE);
     let commit = tree::rev(repo, ABSORB_REF)?;
     writeln!(log, "{RECIPE} on {ABSORB_REF} at {commit}")?;
-    let work = tempfile::tempdir()?;
-    check::extract(repo, &commit, work.path())?;
+    // One owner, one root: the work tree, cargo's target and every temp file of this job. Dropped when this
+    // function returns, by any path; a killed job leaves it marked for `sweep`.
+    let owned = Scratch::claim(
+        &out.join(SCRATCH),
+        &format!("{name}-"),
+        &Owner::this_process(&format!("cake-box-job/{name}")),
+    )?;
+    writeln!(log, "scratch {}", owned.path().display())?;
+    let work = owned.sub("tree")?;
+    let target = owned.sub("target")?;
+    let tmp = owned.sub("tmp")?;
+    check::extract(repo, &commit, &work)?;
     for (program, args) in CHECKS {
         writeln!(log, "$ {program} {}", args.join(" "))?;
         let status = Command::new(program)
             .args(*args)
-            .current_dir(work.path())
+            .current_dir(&work)
+            // set, never inherited: a CARGO_TARGET_DIR from the caller's shell would put the build outside the owner
+            .env("CARGO_TARGET_DIR", &target)
+            .env("TMPDIR", &tmp)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log.try_clone()?)
@@ -251,13 +269,44 @@ fn job_status(out: &Path, name: &str) -> Result<String> {
     Ok(format!("{status}\n{tail}"))
 }
 
+/// Ownerless scratch under the worker's scratch root: listed, and removed only with `--apply`.
+fn sweep_report(root: &Path, apply: bool) -> Result<String> {
+    let found = scratch::sweep(root, apply)?;
+    let verb = if apply { "removed" } else { "would remove" };
+    let mut lines: Vec<String> = found
+        .iter()
+        .map(|o| {
+            format!(
+                "{verb} {} (owner {} pid {} is gone)",
+                o.path.display(),
+                o.owner.activity,
+                o.owner.pid
+            )
+        })
+        .collect();
+    lines.push(format!(
+        "{} ownerless scratch under {}{}",
+        found.len(),
+        root.display(),
+        if apply || found.is_empty() {
+            ""
+        } else {
+            "; dry run, --apply removes"
+        }
+    ));
+    Ok(lines.join("\n"))
+}
+
 pub fn worker(out: &Path, args: &[&str]) -> Result<Option<String>> {
     match args {
         ["run", name, RECIPE] => {
-            run_job(out, checked_name(name)?, clax_check)?;
+            let name = checked_name(name)?;
+            run_job(out, name, |log| clax_check(out, name, log))?;
             Ok(None)
         }
         ["status", name] => job_status(out, checked_name(name)?).map(Some),
+        ["sweep"] => sweep_report(&out.join(SCRATCH), false).map(Some),
+        ["sweep", "--apply"] => sweep_report(&out.join(SCRATCH), true).map(Some),
         _ => bail!("unknown cake-box worker operation"),
     }
 }
@@ -368,6 +417,7 @@ mod tests {
         }
         assert!(plan(&["run", "job", "--", "node", "--test"]).is_err());
         assert!(worker(Path::new("."), &["run", "job", "shell"]).is_err());
+        assert!(worker(Path::new("."), &["sweep", "--force"]).is_err());
     }
 
     #[test]
@@ -390,6 +440,15 @@ mod tests {
         assert!(status.ends_with("line 44"));
         run_job(path, "failed", |_| bail!("setup failed"))?;
         assert_eq!(job_status(path, "failed")?, "failed: exit 1\nsetup failed");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_sweep_is_dry_by_default_and_names_its_root() -> Result<()> {
+        let out = tempfile::tempdir()?;
+        let report = worker(out.path(), &["sweep"])?.context("a report")?;
+        assert!(report.starts_with("0 ownerless scratch under "), "{report}");
+        assert!(report.ends_with("/scratch"), "{report}");
         Ok(())
     }
 }
