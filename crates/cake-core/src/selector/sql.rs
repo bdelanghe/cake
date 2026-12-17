@@ -4,6 +4,7 @@ use std::ops::Range;
 use anyhow::{Context, Result, ensure};
 use sqlparser::ast::{ObjectName, Statement};
 use sqlparser::dialect::SQLiteDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
@@ -47,7 +48,15 @@ impl SqlSource {
                 break;
             }
             let start = first.span.start;
-            let statement = parser.parse_statement()?;
+            // A trigger changes no table's shape, and SQLite's trigger SQL is wider than
+            // sqlparser's (`WHEN NEW.state IS NOT 'paid'`), so its whole `BEGIN ... END`,
+            // inner semicolons included, is read past as one statement.
+            let statement = if starts_trigger(&parser) {
+                skip_trigger(&mut parser)?;
+                None
+            } else {
+                Some(parser.parse_statement()?)
+            };
             // The AST has spans, but some omit keywords and punctuation. The parser
             // tells us which tokens belong to the statement, even with nested SQL.
             ensure!(
@@ -57,9 +66,9 @@ impl SqlSource {
             );
             let end = parser.get_current_token().span.end;
             let (effect, table): (Effect, ObjectName) = match statement {
-                Statement::CreateTable(table) => (Effect::Creates, table.name),
-                Statement::AlterTable(table) => (Effect::Alters, table.name),
-                Statement::CreateIndex(index) => (Effect::Alters, index.table_name),
+                Some(Statement::CreateTable(table)) => (Effect::Creates, table.name),
+                Some(Statement::AlterTable(table)) => (Effect::Alters, table.name),
+                Some(Statement::CreateIndex(index)) => (Effect::Alters, index.table_name),
                 _ => continue,
             };
             if let Some(table) = table.0.last().and_then(|part| part.as_ident()) {
@@ -132,6 +141,44 @@ impl SqlSource {
 
     pub(super) fn is_empty(&self) -> bool {
         self.statements.is_empty()
+    }
+}
+
+fn keyword(token: &Token) -> Option<Keyword> {
+    match token {
+        Token::Word(word) if word.quote_style.is_none() => Some(word.keyword),
+        _ => None,
+    }
+}
+
+/// `CREATE [TEMP | TEMPORARY] TRIGGER` is next.
+fn starts_trigger(parser: &Parser) -> bool {
+    let at = |n| keyword(&parser.peek_nth_token_ref(n).token);
+    at(0) == Some(Keyword::CREATE)
+        && match at(1) {
+            Some(Keyword::TEMP | Keyword::TEMPORARY) => at(2) == Some(Keyword::TRIGGER),
+            next => next == Some(Keyword::TRIGGER),
+        }
+}
+
+/// Consume a trigger through the `END` that closes its `BEGIN`. A `CASE ... END`, in the
+/// `WHEN` clause or the body, closes on its own `END`.
+fn skip_trigger(parser: &mut Parser) -> Result<()> {
+    let (mut depth, mut body) = (0usize, false);
+    loop {
+        let token = parser.next_token().token;
+        ensure!(token != Token::EOF, "expected END of SQL trigger");
+        match keyword(&token) {
+            Some(Keyword::BEGIN) => (depth, body) = (depth + 1, true),
+            Some(Keyword::CASE) => depth += 1,
+            Some(Keyword::END) if depth > 0 => {
+                depth -= 1;
+                if body && depth == 0 {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
     }
 }
 

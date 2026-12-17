@@ -2611,6 +2611,64 @@ test("selected", async () => {
     }
 
     #[test]
+    fn a_migration_with_sqlite_triggers_reads_each_trigger_as_one_statement() {
+        // The shape of clax's payment migrations: `WHEN ... IS NOT <expr>` and
+        // `BEGIN SELECT RAISE(ABORT, '...'); END;`, which sqlparser does not read.
+        let rust = concat!(
+            "pub const MIGRATIONS: &[&str] = &[\n",
+            "    \"CREATE TABLE payment_events (\n",
+            "        provider TEXT NOT NULL CHECK (provider <> ''),\n",
+            "        event_id TEXT NOT NULL CHECK (event_id <> ''),\n",
+            "        PRIMARY KEY (provider, event_id)\n",
+            "    ) WITHOUT ROWID;\n",
+            "    CREATE TRIGGER payment_events_once BEFORE INSERT ON payment_events\n",
+            "    WHEN EXISTS (SELECT 1 FROM payment_events\n",
+            "        WHERE provider = NEW.provider AND event_id = NEW.event_id)\n",
+            "    BEGIN SELECT RAISE(ABORT, 'a payment event is recorded once'); END;\n",
+            "    CREATE TRIGGER payment_events_fixed BEFORE UPDATE ON payment_events\n",
+            "    WHEN NEW.provider IS NOT OLD.provider\n",
+            "        OR (OLD.event_id = 'x' AND NEW.event_id IS NOT 'x')\n",
+            "    BEGIN SELECT RAISE(ABORT, 'a payment event''s row is not changed'); END;\n",
+            "    CREATE TEMP TRIGGER payment_events_case AFTER INSERT ON payment_events\n",
+            "    WHEN CASE WHEN NEW.provider = 'a' THEN 1 ELSE 0 END\n",
+            "    BEGIN UPDATE payment_events SET provider = CASE WHEN provider = '' THEN 'x' ELSE provider END; END;\n",
+            "    CREATE TABLE pack_catalogs (version INTEGER PRIMARY KEY);\",\n",
+            "];\n",
+        );
+        let path = "store/src/migrations.rs";
+        let d = repo(&[(path, rust)]);
+        let file = registry(
+            d.path(),
+            &[
+                (
+                    "events",
+                    json!({"kind": "migration", "creates": "payment_events"}),
+                ),
+                (
+                    "catalogs",
+                    json!({"kind": "migration", "creates": "pack_catalogs"}),
+                ),
+                ("table", json!({"kind": "table", "name": "pack_catalogs"})),
+            ],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        for (name, start, last) in [("events", 2, 18), ("catalogs", 2, 18), ("table", 18, 18)] {
+            check(&names, &[name]).unwrap();
+            let hits = &names[name].selectors[0].matches;
+            assert_eq!(hits.len(), 1, "{name}");
+            assert_eq!(
+                (hits[0].file.as_str(), hits[0].start_line, hits[0].end_line),
+                (path, start, last),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            names["table"].selectors[0].matches[0].node_sha256,
+            crate::pins::sha256("CREATE TABLE pack_catalogs (version INTEGER PRIMARY KEY);")
+        );
+    }
+
+    #[test]
     fn sql_files_participate_in_ambiguity_and_crate_scope() {
         let sql = "-- migration\n\nCREATE TABLE credit_orders (\n  id INTEGER\n);\n\n";
         let migration = "store/migrations/001_create_orders.sql";
