@@ -3381,3 +3381,47 @@ fn derived_plan_reports_and_pins_rust_kind_matches() {
     assert!(!cut.fridge.take.iter().any(|take| take.starts_with("greet.rs")));
     assert_eq!(std::fs::read(&file).unwrap(), contents);
 }
+
+/// A wip that carries its own plan (cake/live/pr.toml, as a served wip does): one derivation puts
+/// the plan's files in the fridge's `never`, so no slice takes them and nothing leaves them over.
+#[test]
+fn a_derived_plan_fridges_the_plan_files_the_wip_carries() {
+    let d = repo();
+    let p = d.path();
+    let registry = tempfile::tempdir().unwrap();
+    let owner = registry.path().join("test-owner");
+    std::fs::create_dir(&owner).unwrap();
+    std::fs::write(
+        owner.join("test-repo.jsonl"),
+        b"{\"name\":\"quality\",\"value\":[{\"kind\":\"fn\",\"name\":\"greet\"}]}\n",
+    )
+    .unwrap();
+    let record = intent("i1", "quality", "A user can greet").replace(
+        r#""kind":"intent""#,
+        r#""kind":"intent","tags":["quality:greet"]"#,
+    );
+    std::fs::write(p.join(".qual"), record + "\n").unwrap();
+    std::fs::write(p.join("greet.rs"), "fn greet() {}\n").unwrap();
+    std::fs::create_dir_all(p.join("cake/live")).unwrap();
+    std::fs::write(p.join("cake/live/pr.toml"), "[meta]\nbase = 'main'\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "Add a greeting and its plan"]);
+    let o = cake_bin()
+        .current_dir(p)
+        .env("CAKE_NAMES_DIR", registry.path())
+        .args(["plan", "--from-intents", "--json", "--wip", "wip"])
+        .args(["--github-repo", "test-owner/test-repo"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let cut = Cut::parse(v["plan"].as_str().unwrap()).unwrap();
+    assert!(cut.fridge.never.iter().any(|n| n == "cake/live/**"), "{}", v["plan"]);
+    let taken = |t: &String| t.starts_with("cake/");
+    assert!(!cut.fridge.take.iter().any(taken), "{}", v["plan"]);
+    assert!(!cut.slices.iter().any(|s| s.take.iter().any(taken)), "{}", v["plan"]);
+    assert!(
+        !v["report"]["fridge_lines"].to_string().contains("cake/live"),
+        "{v}"
+    );
+}
