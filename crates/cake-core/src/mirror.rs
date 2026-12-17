@@ -131,6 +131,12 @@ pub fn fetch(owner: &str, repo: &str, url: &str) -> Result<Vec<RefChange>> {
     fetch_at(&checked_path(owner, repo)?, &url, credentials)
 }
 
+/// [`fetch`] into the mirror at `path`, for a caller that owns its location (`cake box fetch`).
+pub fn fetch_into(path: &Path, url: &str) -> Result<Vec<RefChange>> {
+    let (url, credentials) = parse_url(url)?;
+    fetch_at(path, &url, credentials)
+}
+
 fn lock(path: &Path) -> Result<File> {
     fs::create_dir_all(path.parent().expect("mirror path has a parent"))?;
     // Keep the lock file in place so all fetches lock the same inode, even across processes.
