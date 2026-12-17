@@ -1226,6 +1226,20 @@ pub fn from_intents_at(
             }
         }
     }
+    // the scripts a name's test or pattern selectors did not read: they do not parse cleanly
+    let mut skipped = String::new();
+    for p in &purposes {
+        for n in &p.names {
+            for s in &names[n].selectors {
+                for file in &s.skipped_unclean {
+                    skipped += &format!("# {n}: skipped unclean {file}\n");
+                }
+            }
+        }
+    }
+    if !skipped.is_empty() {
+        out += &format!("\n{skipped}");
+    }
     out += &format!("\n[fridge]\ntake = [{}]\n", list(&rep.fridge));
     if !matches.is_empty() {
         out.push('\n');

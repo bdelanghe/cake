@@ -3,18 +3,59 @@ use ast_grep_core::tree_sitter::StrDoc;
 use tree_sitter::Node;
 
 use super::kind::{Kind, KindSelector, Scope, children, nodes};
-use super::{Lang, enclosing_export, kind_place, parse_clean, sql};
+use super::{Lang, enclosing_export, kind_place, parse, sql};
 
 pub(crate) struct ScriptSource {
     doc: StrDoc<Lang>,
 }
 
+/// A TypeScript or JavaScript file with a syntax error: the 1-based line of its first ERROR or
+/// MISSING node. How the grammar recovers around an error cannot be told by reading the file, so
+/// no place in it is read at all.
+#[derive(Debug)]
+pub(crate) struct Unclean {
+    pub(crate) lang: &'static str,
+    pub(crate) line: usize,
+}
+
+impl std::fmt::Display for Unclean {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} does not parse cleanly, so its places cannot be told",
+            self.lang
+        )
+    }
+}
+
+impl std::error::Error for Unclean {}
+
+/// The first ERROR or MISSING node under `node`, in document order.
+fn first_error(node: Node<'_>) -> Option<Node<'_>> {
+    if node.is_error() || node.is_missing() {
+        return Some(node);
+    }
+    if !node.has_error() {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+    children.into_iter().find_map(first_error)
+}
+
 impl ScriptSource {
+    /// Refuses a file with a syntax error anywhere, as [`Unclean`].
     pub(crate) fn parse(src: &str, tsx: bool) -> Result<Self> {
         let lang = if tsx { Lang::Tsx } else { Lang::TypeScript };
-        Ok(Self {
-            doc: parse_clean(lang, src)?,
-        })
+        let doc = parse(lang, src)?;
+        if let Some(error) = first_error(doc.tree.root_node()) {
+            return Err(Unclean {
+                lang: lang.name(),
+                line: error.start_position().row + 1,
+            }
+            .into());
+        }
+        Ok(Self { doc })
     }
 
     pub(crate) fn syntax(&self) -> (tree_sitter::Node<'_>, &str) {
