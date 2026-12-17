@@ -19,6 +19,9 @@ pub(super) enum Kind {
     Component,
     Route,
     Workflow,
+    Section,
+    Row,
+    Item,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -30,6 +33,8 @@ pub(super) enum Scope {
     Module(String),
     Impl(String),
     Fn(String),
+    Doc(String),
+    Section(String),
 }
 
 #[derive(Deserialize)]
@@ -144,7 +149,22 @@ impl KindSelector {
     }
 
     pub(crate) fn accepts_rust(&self) -> bool {
-        self.package_name().is_none() && !matches!(self.kind, Kind::Component | Kind::Workflow)
+        self.package_name().is_none()
+            && !matches!(self.kind, Kind::Component | Kind::Workflow)
+            && !self.is_markdown()
+    }
+
+    fn is_markdown(&self) -> bool {
+        matches!(self.kind, Kind::Section | Kind::Row | Kind::Item)
+    }
+
+    pub(crate) fn accepts_markdown(&self, stem: &str) -> bool {
+        self.is_markdown()
+            && self.scopes.iter().all(|scope| match scope {
+                Scope::Doc(doc) => doc == stem,
+                Scope::Crate(_) | Scope::Package(_) | Scope::Section(_) => true,
+                _ => false,
+            })
     }
 
     pub(crate) fn accepts_script(&self, tsx: bool, stem: &str) -> bool {

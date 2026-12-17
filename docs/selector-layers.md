@@ -1,6 +1,6 @@
 # Qual, selector, match: selectors that do not know where things are
 
-Status: Rust, SQL, TypeScript, JavaScript, Svelte and workflow selectors resolve at freeze. Source: Bobby, 2026-12-16, by way of the Coordinator.
+Status: Rust, SQL, TypeScript, JavaScript, Svelte, workflow and Markdown selectors resolve at freeze. Source: Bobby, 2026-12-16, by way of the Coordinator.
 This builds on [selectors.md](selectors.md), whose tree-sitter engine is built. It
 also builds on the names registry, which is JSONL in cake and keyed per target.
 
@@ -45,13 +45,13 @@ belongs to the name.
 
 | Field | Meaning |
 |---|---|
-| `kind` | the node kind: `fn`, `struct`, `enum`, `trait`, `impl`, `const`, `module`, `table`, `migration`, `route`, `test`, `component`, `workflow` |
+| `kind` | the node kind: `fn`, `struct`, `enum`, `trait`, `impl`, `const`, `module`, `table`, `migration`, `route`, `test`, `component`, `workflow`, `section`, `row`, `item` |
 | `name` | the exact symbol name |
 | `pattern` | a regex over the symbol name, used instead of `name` |
 | `of` / `for` | for `impl` only: the type it implements, and optionally the trait (`impl Store for OrderStore` is `{"of":"OrderStore","for":"Store"}`) |
 | `creates` / `alters` | for `migration` only: the table the migration's SQL creates or alters |
 | `method` / `route` | for `route` only: the lowercase HTTP method and exact URL, or use the method with a regex in `pattern` |
-| `in` | the structural position: a chain from outside to inside of `crate` (a Cargo package name), `package` (an npm package name), `module`, `impl`, `fn` or `component`. Each step is a name, never a directory. |
+| `in` | a chain from outside to inside of `crate` (a Cargo package name), `package` (an npm package name), `module`, `impl`, `fn`, `component`, `doc` or `section`. Each step is a name, never a directory. |
 | `expect` | `one`, the default when `name` is given, or `some`, the default for `pattern` |
 
 The registry refuses `path`, `line`, `span`, `sha`, `exact`, `prefix` and `query` keys in a
@@ -105,6 +105,22 @@ Cargo package. TypeScript routes are not resolved yet.
 
 Workflow names are read in-process with `serde_yaml` from files directly in
 `.github/workflows`.
+
+Markdown selectors use CommonMark with pipe tables, parsed in-process from
+`.md` files. A `doc` scope names the file stem. An enclosing `crate` or
+`package` scope can distinguish docs with the same stem.
+
+| Kind | Text matched by `name` or `pattern` | Lines pinned |
+|---|---|---|
+| `section` | The heading text with inline markup as written. Scopes can name enclosing headings in order. | From the heading through the line before the next heading of the same or higher level, or through the end of the document. |
+| `row` | The first cell of a table body row with inline markup stripped. | The row's single source line. |
+| `item` | A top-level list item's source text after its list marker, including continuation text. | The list item and its continuation lines. |
+
+A section scope narrows this route to one table.
+
+```json
+{"kind":"row","name":"POST /_clax/stripe/webhook","in":[{"doc":"contract"},{"section":"The route table"}]}
+```
 
 ## Freeze resolves; nothing writes back
 
@@ -199,18 +215,22 @@ that only one registry reaches. See [`cake names compare`](reference.md#names-re
 ### Not yet pathless
 
 The fixture uses the closest available kind when it can identify the operation,
-test, or component. These legacy spans have remaining gaps.
+test, or component. Some legacy Markdown quotes reach the same lines under
+multiple names. The fixture assigns the pack rows to `pay.pack-catalog`, the
+payments rows to `pay.admin-payments`, and the purchase and confirmation rows
+to `pay.purchase-routes`. The store section, including its flags paragraph,
+belongs to `pay.bought-credits`. These legacy spans have remaining gaps.
 
 | Name | Files and spans with gaps |
 |---|---|
-| `pay.bought-credits` | `docs/contract.md`, audit macro entries in `crates/clax-core/src/audit/mod.rs`, the standalone SQL text in `crates/clax-store/src/credits.rs`, and the module declaration in `crates/clax-server/tests/integration.rs`. |
-| `pay.purchase-routes` | `docs/contract.md`, `docs/usage.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, `web/playwright.demo.config.ts` and `web/shell/src/purchase-states-cases.json`. Shared imports in `crates/clax-server/src/router.rs`, guard entries in `crates/clax-server/src/routes/guards.rs`, and isolated comments or assertions in the route and feedback files. |
-| `pay.stripe-webhook` | `docs/contract.md`, `docs/superpowers/specs/2026-10-21-claxbot-design.md`, and guard entries in `crates/clax-server/src/routes/guards.rs`. |
+| `pay.bought-credits` | Shared configuration and audit prose in `docs/contract.md`, audit macro entries in `crates/clax-core/src/audit/mod.rs`, the standalone SQL text in `crates/clax-store/src/credits.rs`, and the module declaration in `crates/clax-server/tests/integration.rs`. |
+| `pay.purchase-routes` | The Settings row with a shared empty first cell in `docs/usage.md`, `web/playwright.demo.config.ts` and `web/shell/src/purchase-states-cases.json`. Shared imports in `crates/clax-server/src/router.rs`, guard entries in `crates/clax-server/src/routes/guards.rs`, and isolated comments or assertions in the route and feedback files. |
+| `pay.stripe-webhook` | The adjacent container route captured by the old quote in `docs/contract.md`, and guard entries in `crates/clax-server/src/routes/guards.rs`. |
 | `pay.usage-banner` | `web/shell/index.html`, shared imports, type and constant spans in `web/shell/src/api.ts`, `web/shell/src/bot/meter.ts`, `web/shell/src/bot/send.svelte.ts`, `web/shell/src/settings/screens.ts` and `web/shell/src/view/send-menu.ts`, and the screen registration in `web/shell/src/settings/Settings.svelte`. |
-| `pay.admin-payments`, `pay.pack-catalog` | `docs/contract.md`, documentation lines in `crates/clax-server/src/routes/admin.rs`, and guard entries in `crates/clax-server/src/routes/guards.rs`. The Admin Usage section, constant and client type spans in `web/shell/src/bot/AdminUsage.svelte`, `web/shell/src/bot/admin.test.ts` and `web/shell/src/bot/api-payments.ts`. |
+| `pay.admin-payments`, `pay.pack-catalog` | Shared configuration prose in `docs/contract.md`, documentation lines in `crates/clax-server/src/routes/admin.rs`, and guard entries in `crates/clax-server/src/routes/guards.rs`. The Admin Usage section, constant and client type spans in `web/shell/src/bot/AdminUsage.svelte`, `web/shell/src/bot/admin.test.ts` and `web/shell/src/bot/api-payments.ts`. |
 | `pay.migrations` | Standalone numbering comments and the migration-mark iteration in `crates/clax-store/src/migrations.rs`. |
 | `pay.usage-page` | `web/shell/src/usage-seed-cases.json`, type and constant spans and shared imports in `web/shell/src/bot/{api,model,model.test,pages.test}.ts`, and target declarations in `bazel/workspace.bzl`. |
-| `pay.stripe-checkout` | `docs/contract.md`, `docs/usage.md`, `crates/clax-http/{BUILD.bazel,src/payments/checkout.session.json}`, `crates/clax-worker/{BUILD.bazel,README.md,package.json,stripe-checkout-sessions.json,wrangler.jsonc}` and `scripts/worker-checks.sh`. Guard entries, the Rust payment-provider type alias and validation excerpts. |
+| `pay.stripe-checkout` | Shared settings prose in `docs/contract.md` and `docs/usage.md`, `crates/clax-http/{BUILD.bazel,src/payments/checkout.session.json}`, `crates/clax-worker/{BUILD.bazel,package.json,stripe-checkout-sessions.json,wrangler.jsonc}` and `scripts/worker-checks.sh`. Guard entries, the Rust payment-provider type alias and validation excerpts. |
 
 ## Build order
 

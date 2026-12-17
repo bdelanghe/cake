@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use crate::selector::attachments::{self, Span};
 use crate::selector::{
-    KindSelector, Lang, RustSource, ScriptSource, SqlFile, WholeFile, find_places,
+    KindSelector, Lang, MarkdownSource, RustSource, ScriptSource, SqlFile, WholeFile, find_places,
 };
 use crate::tree::{git, git_bytes};
 
@@ -359,6 +359,7 @@ enum FileKind {
     Script { tsx: bool },
     Svelte,
     Workflow,
+    Markdown,
 }
 
 impl FileKind {
@@ -370,6 +371,7 @@ impl FileKind {
             "ts" | "mts" | "cts" | "mjs" | "cjs" | "js" => Some(Self::Script { tsx: false }),
             "tsx" => Some(Self::Script { tsx: true }),
             "svelte" => Some(Self::Svelte),
+            "md" => Some(Self::Markdown),
             "yml" | "yaml"
                 if stem
                     .strip_prefix(".github/workflows/")
@@ -387,6 +389,7 @@ enum Source {
     Sql(SqlFile),
     Script(ScriptSource),
     Whole(WholeFile),
+    Markdown(MarkdownSource),
 }
 
 impl SourceFile<'_> {
@@ -407,6 +410,7 @@ impl SourceFile<'_> {
             }
             FileKind::Script { tsx } => selector.accepts_script(tsx, self.stem()),
             FileKind::Svelte => selector.accepts_component_file(self.stem()),
+            FileKind::Markdown => selector.accepts_markdown(self.stem()),
             FileKind::Workflow => {
                 selector.is_workflow()
                     && selector.crate_name().is_none()
@@ -425,6 +429,7 @@ impl SourceFile<'_> {
                 FileKind::Script { tsx } => ScriptSource::parse(&text, tsx).map(Source::Script),
                 FileKind::Svelte => WholeFile::svelte(text, self.stem()).map(Source::Whole),
                 FileKind::Workflow => WholeFile::workflow(text).map(Source::Whole),
+                FileKind::Markdown => Ok(Source::Markdown(MarkdownSource::parse(text))),
             }
         })
     }
@@ -475,7 +480,10 @@ impl<'a> SourceTree<'a> {
                     source: OnceCell::new(),
                     data_paths: OnceCell::new(),
                 });
-                continue;
+                // A Markdown document can also be data read by a matched test.
+                if !matches!(kind, FileKind::Markdown) {
+                    continue;
+                }
             }
             if leaf == "package.json" {
                 npm.insert(
@@ -530,6 +538,9 @@ impl<'a> SourceTree<'a> {
 
     fn paths_in<'f>(&self, file: &'f SourceFile<'a>) -> &'f [(Range<usize>, String)] {
         file.data_paths.get_or_init(|| {
+            if matches!(file.kind, FileKind::Markdown) {
+                return Vec::new();
+            }
             let Some((root, src)) = file.parse(self.repo).as_ref().ok().and_then(Source::syntax)
             else {
                 return Vec::new();
@@ -911,6 +922,7 @@ fn resolve_kind<'a>(
         for file in tree.files.iter().filter(|f| f.accepts(&selector)) {
             let mut krate = None;
             let mut modules = Vec::new();
+            let mut markdown_npm = None;
             let package = match file.kind {
                 FileKind::Rust | FileKind::Sql => {
                     krate = tree.rust_package(file.path);
@@ -923,6 +935,19 @@ fn resolve_kind<'a>(
                     }
                     modules = SourceTree::rust_modules(file.path, krate);
                     package
+                }
+                FileKind::Markdown => {
+                    let crate_name = tree.rust_package(file.path).map(|(_, name)| name);
+                    if selector.crate_name().is_some_and(|name| crate_name != Some(name)) {
+                        continue;
+                    }
+                    if let Some(wanted) = selector.package_name() {
+                        markdown_npm = tree.npm_package(file.path)?;
+                        if markdown_npm != Some(wanted) {
+                            continue;
+                        }
+                    }
+                    crate_name
                 }
                 _ => {
                     if let Some(wanted) = selector.package_name() {
@@ -952,6 +977,9 @@ fn resolve_kind<'a>(
                 Ok(Source::Sql(src)) => src.find(&selector, package),
                 Ok(Source::Script(src)) => src.find(&selector, package),
                 Ok(Source::Whole(src)) => src.find(&selector, package).into_iter().collect(),
+                Ok(Source::Markdown(src)) => {
+                    src.find(&selector, file.stem(), package, markdown_npm)
+                }
                 Err(e) => {
                     errors.push(format!("{}: {e:#}", file.path));
                     continue;
@@ -1517,6 +1545,159 @@ mod freeze_tests {
     }
 
     #[test]
+    fn markdown_sections_pin_headings_and_stop_at_the_next_peer() {
+        let doc = concat!(
+            "# Outer\n",
+            "## Keep `markup` ##\n",
+            "Intro.\n",
+            "~~~\n",
+            "## Inside a fence\n",
+            "~~~\n",
+            "### Child *heading*\n",
+            "Nested.\n",
+            "\n",
+            "Peer\n",
+            "----\n",
+            "Peer body.\n",
+            "# Next\n",
+            "End without a newline",
+        );
+        let d = repo(&[("docs/contract.md", doc)]);
+        let p = d.path();
+        let file = registry(
+            p,
+            &[
+                (
+                    "outer",
+                    json!({"kind": "section", "name": "Outer", "in": [{"doc": "contract"}]}),
+                ),
+                (
+                    "keep",
+                    json!({"kind": "section", "name": "Keep `markup`", "in": [{"doc": "contract"}, {"section": "Outer"}]}),
+                ),
+                (
+                    "child",
+                    json!({"kind": "section", "name": "Child *heading*", "in": [{"doc": "contract"}, {"section": "Outer"}, {"section": "Keep `markup`"}]}),
+                ),
+                (
+                    "pattern",
+                    json!({"kind": "section", "pattern": "^(Peer|Next)$", "in": [{"doc": "contract"}]}),
+                ),
+                (
+                    "missing",
+                    json!({"kind": "section", "name": "Inside a fence", "in": [{"doc": "contract"}]}),
+                ),
+            ],
+        );
+        let names = resolve_at(Some(&file), p, "HEAD").unwrap();
+        for (name, spans) in [
+            ("outer", vec![(1, 12)]),
+            ("keep", vec![(2, 9)]),
+            ("child", vec![(7, 9)]),
+            ("pattern", vec![(10, 12), (13, 14)]),
+        ] {
+            check(&names, &[name]).unwrap();
+            let hits = &names[name].selectors[0].matches;
+            assert_eq!(
+                hits.iter()
+                    .map(|m| (m.start_line, m.end_line))
+                    .collect::<Vec<_>>(),
+                spans
+            );
+        }
+        assert!(
+            check(&names, &["missing"])
+                .unwrap_err()
+                .to_string()
+                .contains("missing selector 0 (section): resolves to nothing")
+        );
+    }
+
+    #[test]
+    fn markdown_doc_stems_can_be_narrowed_by_crate_or_package() {
+        let d = repo(&[
+            ("a/Cargo.toml", "[package]\nname = 'first'\n"),
+            ("a/README.md", "# Intro\n"),
+            ("b/package.json", r#"{"name":"second"}"#),
+            ("b/docs/README.md", "\n# Intro\n"),
+        ]);
+        let p = d.path();
+        let file = registry(
+            p,
+            &[
+                (
+                    "ambiguous",
+                    json!({"kind": "section", "name": "Intro", "in": [{"doc": "README"}]}),
+                ),
+                (
+                    "crate",
+                    json!({"kind": "section", "name": "Intro", "in": [{"crate": "first"}, {"doc": "README"}]}),
+                ),
+                (
+                    "npm",
+                    json!({"kind": "section", "name": "Intro", "in": [{"package": "second"}, {"doc": "README"}]}),
+                ),
+            ],
+        );
+        let names = resolve_at(Some(&file), p, "HEAD").unwrap();
+        check(&names, &["crate", "npm"]).unwrap();
+        assert_eq!(names["crate"].selectors[0].matches[0].file, "a/README.md");
+        assert_eq!(
+            names["npm"].selectors[0].matches[0].file,
+            "b/docs/README.md"
+        );
+        let error = check(&names, &["ambiguous"]).unwrap_err().to_string();
+        for expected in [
+            "ambiguous selector 0",
+            "a/README.md:1",
+            "b/docs/README.md:2",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn markdown_rows_use_first_cell_text_and_items_include_continuations() {
+        let doc = concat!(
+            "# Guide\n",
+            "## The route table\n",
+            "| Route | Meaning |\n",
+            "| --- | --- |\n",
+            "| `/_clax/stripe/webhook` | Webhook |\n",
+            "| **[payment](/other)** | `/_clax/stripe/webhook` |\n",
+            "\n",
+            "## Checks\n",
+            "- `node test-payments.mjs`: payment checks\n",
+            "  including a restart\n",
+            "  - nested payment check\n",
+            "- Other check\n",
+        );
+        let d = repo(&[("README.md", doc)]);
+        let p = d.path();
+        let file = registry(
+            p,
+            &[
+                (
+                    "webhook",
+                    json!({"kind": "row", "name": "/_clax/stripe/webhook", "in": [{"doc": "README"}, {"section": "The route table"}]}),
+                ),
+                ("plain", json!({"kind": "row", "pattern": "^payment$"})),
+                (
+                    "checks",
+                    json!({"kind": "item", "pattern": "test-payments|nested payment", "in": [{"doc": "README"}, {"section": "Checks"}]}),
+                ),
+            ],
+        );
+        let names = resolve_at(Some(&file), p, "HEAD").unwrap();
+        check(&names, &["webhook", "plain", "checks"]).unwrap();
+        for (name, first, last) in [("webhook", 5, 5), ("plain", 6, 6), ("checks", 9, 11)] {
+            let hits = &names[name].selectors[0].matches;
+            assert_eq!(hits.len(), 1);
+            assert_eq!((hits[0].start_line, hits[0].end_line), (first, last));
+        }
+    }
+
+    #[test]
     fn clax_pay_fixture_has_only_kind_selectors_and_keeps_the_pay_names() {
         let fixture = include_str!("../tests/fixtures/clax-pay-pathless.jsonl");
         let entries = jsonl_entries(fixture).unwrap();
@@ -1668,6 +1849,7 @@ mod freeze_tests {
 fn selected() {
     include_str!("fixtures/x.json");
     include_bytes!("fixtures/y.json");
+    include_str!("fixtures/guide.md");
     include!("fixtures/code.rs");
     read("fixtures/expected");
     read("fixtures/shared.json");
@@ -1678,6 +1860,7 @@ fn selected() {
             ),
             ("store/tests/fixtures/x.json", data),
             ("store/tests/fixtures/y.json", "{}"),
+            ("store/tests/fixtures/guide.md", "# Guide\n"),
             ("store/tests/fixtures/code.rs", "fn code() {}"),
             ("store/fixtures/expected/deep/one.snap", "snapshot"),
             ("store/fixtures/expected/two.jsonl", "{}"),
@@ -1715,11 +1898,12 @@ fn selected() {
             [
                 ("store/fixtures/expected/deep/one.snap", 1, 1),
                 ("store/fixtures/expected/two.jsonl", 1, 1),
+                ("store/tests/fixtures/guide.md", 1, 1),
                 ("store/tests/fixtures/x.json", 1, 3),
                 ("store/tests/fixtures/y.json", 1, 1),
             ],
         );
-        assert_eq!(attached[2].node_sha256, crate::pins::sha256(data));
+        assert_eq!(attached[3].node_sha256, crate::pins::sha256(data));
         assert_eq!(place.notes, ["shared data: store/fixtures/shared.json"]);
     }
 
