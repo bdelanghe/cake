@@ -18,7 +18,10 @@ pub(super) fn ordinary_comment(node: Node<'_>, src: &str) -> bool {
                 "outer_doc_comment_marker" | "inner_doc_comment_marker"
             )
         }),
-        "comment" => (text.starts_with("//") || text.starts_with("/*")) && !text.starts_with("/**"),
+        "comment" => {
+            text.starts_with('#')
+                || ((text.starts_with("//") || text.starts_with("/*")) && !text.starts_with("/**"))
+        }
         _ => false,
     }
 }
@@ -51,7 +54,7 @@ pub(crate) fn comments<'a>(
 ) -> Option<Span<'a>> {
     let node = exact_node(root, bytes)?;
     // A route call can be the value of a statement that starts on the same line.
-    let statement = if node.kind() == "call_expression" {
+    let statement = if matches!(node.kind(), "call_expression" | "call") {
         std::iter::successors(node.parent(), Node::parent)
             .take_while(|parent| parent.start_position().row == node.start_position().row)
             .find(|parent| matches!(parent.kind(), "let_declaration" | "expression_statement"))
@@ -200,14 +203,14 @@ fn script_names<'a>(node: Node<'_>, src: &'a str, names: &mut Vec<&'a str>) -> b
     true
 }
 
-fn starts_line(node: Node<'_>, src: &str) -> bool {
+pub(super) fn starts_line(node: Node<'_>, src: &str) -> bool {
     src[..node.start_byte()]
         .rsplit('\n')
         .next()
         .is_some_and(|prefix| prefix.trim().is_empty())
 }
 
-fn span<'a>(node: Node<'_>, src: &'a str) -> Span<'a> {
+pub(super) fn span<'a>(node: Node<'_>, src: &'a str) -> Span<'a> {
     (
         node.start_position().row + 1,
         last_line(node),
@@ -215,7 +218,7 @@ fn span<'a>(node: Node<'_>, src: &'a str) -> Span<'a> {
     )
 }
 
-fn local_path(base: &Path, path: &Path) -> Option<PathBuf> {
+pub(crate) fn local_path(base: &Path, path: &Path) -> Option<PathBuf> {
     let mut normalized = base.to_path_buf();
     for component in path.components() {
         match component {

@@ -536,11 +536,13 @@ pub fn find_captured(lang: Lang, query: &str, capture: &str, src: &str) -> Resul
 const LEADING: [&str; 6] = ["line_comment", "block_comment", "attribute_item", "comment", "decorator", "inner_attribute_item"];
 
 pub(crate) mod attachments;
+mod bazel;
 mod kind;
 mod rust;
 mod sql;
 mod web;
 pub(crate) use {
+    bazel::{BazelSource, build_file},
     kind::KindSelector,
     rust::RustSource,
     sql::SqlFile,

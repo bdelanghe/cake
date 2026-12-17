@@ -45,13 +45,13 @@ belongs to the name.
 
 | Field | Meaning |
 |---|---|
-| `kind` | the node kind: `fn`, `struct`, `enum`, `trait`, `impl`, `const`, `module`, `table`, `migration`, `route`, `test`, `component`, `workflow` |
+| `kind` | the node kind: `fn`, `struct`, `enum`, `trait`, `impl`, `const`, `module`, `table`, `migration`, `route`, `test`, `component`, `workflow`, `target` |
 | `name` | the exact symbol name |
 | `pattern` | a regex over the symbol name, used instead of `name` |
-| `of` / `for` | for `impl` only: the type it implements, and optionally the trait (`impl Store for OrderStore` is `{"of":"OrderStore","for":"Store"}`) |
+| `of` / `for` | for `impl`, the type and optionally the trait (`impl Store for OrderStore` is `{"of":"OrderStore","for":"Store"}`). For `target`, `of` optionally narrows by Bazel rule kind. |
 | `creates` / `alters` | for `migration` only: the table the migration's SQL creates or alters |
 | `method` / `route` | for `route` only: the lowercase HTTP method and exact URL, or use the method with a regex in `pattern` |
-| `in` | the structural position: a chain from outside to inside of `crate` (a Cargo package name), `package` (an npm package name), `module`, `impl`, `fn` or `component`. Each step is a name, never a directory. |
+| `in` | the structural position: a chain from outside to inside of `crate` (a Cargo package name), `package` (an npm package name), `module`, `impl`, `fn` or `component`. A `target` can also use a `bazel` package label. |
 | `expect` | `one`, the default when `name` is given, or `some`, the default for `pattern` |
 
 The registry refuses `path`, `line`, `span`, `sha`, `exact`, `prefix` and `query` keys in a
@@ -106,6 +106,12 @@ Cargo package. TypeScript routes are not resolved yet.
 Workflow names are read in-process with `serde_yaml` from files directly in
 `.github/workflows`.
 
+A Bazel `target` covers the whole rule call with a literal `name` argument in
+`BUILD.bazel` or `BUILD`. Cake parses Starlark with tree-sitter-python.
+For example, `{"kind":"target","name":"payments_test","of":"js_test","in":[{"bazel":"//crates/clax-worker"}]}`
+matches a `js_test` call in the named Bazel package. A `crate` or `package`
+scope instead finds the BUILD file next to the Cargo or npm manifest for that name.
+
 ## Freeze resolves; nothing writes back
 
 1. **Resolve at freeze.** When cake computes a plan hash (a plan dry run,
@@ -147,8 +153,9 @@ and an `attached: true` flag. Match records sort by file and start line.
   already covers its script imports.
 - A match for a Rust module source file includes the parent file's `mod x;`
   declaration, including visibility and outer attributes such as `#[cfg(test)]`.
-- Consecutive `//` or `/* */` comments directly above an item follow it. A blank
-  line ends the block. Doc comments stay in the item's span.
+- Consecutive `//` or `/* */` comments directly above an item follow it, as do
+  `#` comments above a Bazel target. A blank line ends the block. Doc comments
+  stay in the item's span.
 - A matched Rust or script test, module or fn (the helper a test reads its data
   through, or code that embeds it) follows literal paths to UTF-8 data
   files in the frozen tree. Rust resolves literals from the nearest `Cargo.toml`,
@@ -161,6 +168,15 @@ and an `attached: true` flag. Match records sort by file and start line.
   the repository root, a whole crate or package directory, or a directory that
   holds the naming file's own crate attaches nothing (`".."` from a test would
   name everything); a sibling crate's fixture directory is fine.
+- In `BUILD`, `BUILD.bazel` or `.bzl` files, a literal string that is a whole
+  list element or dict value follows a file wholly matched or attached for
+  the same name. Cake looks up relative filenames from the Bazel package and
+  then from the workspace root. In workspace dictionaries, an enclosing key
+  naming a directory with a BUILD file supplies the package. A label such as
+  `"//crates/clax-http:checkout_session"` follows its matched target. The
+  attachment covers the entry's own lines, including the key for a dict
+  entry. If another name covers the referenced file or target, the report
+  lists a `shared entry` and leaves the entry unattached.
 
 ## Cut from matches
 
@@ -209,8 +225,8 @@ test, or component. These legacy spans have remaining gaps.
 | `pay.usage-banner` | `web/shell/index.html`, shared imports, type and constant spans in `web/shell/src/api.ts`, `web/shell/src/bot/meter.ts`, `web/shell/src/bot/send.svelte.ts`, `web/shell/src/settings/screens.ts` and `web/shell/src/view/send-menu.ts`, and the screen registration in `web/shell/src/settings/Settings.svelte`. |
 | `pay.admin-payments`, `pay.pack-catalog` | `docs/contract.md`, documentation lines in `crates/clax-server/src/routes/admin.rs`, and guard entries in `crates/clax-server/src/routes/guards.rs`. The Admin Usage section, constant and client type spans in `web/shell/src/bot/AdminUsage.svelte`, `web/shell/src/bot/admin.test.ts` and `web/shell/src/bot/api-payments.ts`. |
 | `pay.migrations` | Standalone numbering comments and the migration-mark iteration in `crates/clax-store/src/migrations.rs`. |
-| `pay.usage-page` | `web/shell/src/usage-seed-cases.json`, type and constant spans and shared imports in `web/shell/src/bot/{api,model,model.test,pages.test}.ts`, and target declarations in `bazel/workspace.bzl`. |
-| `pay.stripe-checkout` | `docs/contract.md`, `docs/usage.md`, `crates/clax-http/{BUILD.bazel,src/payments/checkout.session.json}`, `crates/clax-worker/{BUILD.bazel,README.md,package.json,stripe-checkout-sessions.json,wrangler.jsonc}` and `scripts/worker-checks.sh`. Guard entries, the Rust payment-provider type alias and validation excerpts. |
+| `pay.usage-page` | `web/shell/src/usage-seed-cases.json`, and type and constant spans and shared imports in `web/shell/src/bot/{api,model,model.test,pages.test}.ts`. |
+| `pay.stripe-checkout` | `docs/contract.md`, `docs/usage.md`, `crates/clax-http/src/payments/checkout.session.json`, `crates/clax-worker/{README.md,package.json,stripe-checkout-sessions.json,wrangler.jsonc}` and `scripts/worker-checks.sh`. Blank lines around Bazel targets, and the list delimiters and `wrangler.jsonc` entry in the Worker BUILD file. Guard entries, the Rust payment-provider type alias and validation excerpts. |
 
 ## Build order
 

@@ -26,9 +26,12 @@ use serde_json::Value;
 
 use crate::selector::attachments::{self, Span};
 use crate::selector::{
-    KindSelector, Lang, RustSource, ScriptSource, SqlFile, WholeFile, find_places,
+    BazelSource, KindSelector, Lang, RustSource, ScriptSource, SqlFile, WholeFile, build_file,
+    find_places,
 };
 use crate::tree::{git, git_bytes};
+
+mod bazel;
 
 /// The legacy registry path and the file part of a qual's name reference.
 pub const FILE: &str = ".qualifier-names.json";
@@ -47,6 +50,9 @@ pub struct Places {
     /// Data named by both a matched and an unmatched item in the same source scope.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub shared_data: BTreeSet<String>,
+    /// Bazel entries whose referenced file or target belongs to multiple names.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub shared_entries: BTreeSet<String>,
 }
 
 /// One selector of a name at a commit, with its legacy places or pathless matches.
@@ -341,6 +347,9 @@ fn resolve_entries(
         }
         out.insert(name, p);
     }
+    if let Some(tree) = tree {
+        bazel::attach_entries(tree, &file, &mut out);
+    }
     out
 }
 
@@ -359,12 +368,17 @@ enum FileKind {
     Script { tsx: bool },
     Svelte,
     Workflow,
+    Bazel { build: bool },
 }
 
 impl FileKind {
     fn of(path: &str) -> Option<Self> {
+        if build_file(path.rsplit('/').next()?) {
+            return Some(Self::Bazel { build: true });
+        }
         let (stem, ext) = path.rsplit_once('.')?;
         match ext {
+            "bzl" => Some(Self::Bazel { build: false }),
             "rs" => Some(Self::Rust),
             "sql" => Some(Self::Sql),
             "ts" | "mts" | "cts" | "mjs" | "cjs" | "js" => Some(Self::Script { tsx: false }),
@@ -387,9 +401,14 @@ enum Source {
     Sql(SqlFile),
     Script(ScriptSource),
     Whole(WholeFile),
+    Bazel(BazelSource),
 }
 
 impl SourceFile<'_> {
+    fn directory(&self) -> &str {
+        self.path.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+
     fn stem(&self) -> &str {
         Path::new(self.path)
             .file_stem()
@@ -412,6 +431,7 @@ impl SourceFile<'_> {
                     && selector.crate_name().is_none()
                     && selector.package_name().is_none()
             }
+            FileKind::Bazel { build } => build && selector.accepts_build(self.directory()),
         }
     }
 
@@ -425,6 +445,7 @@ impl SourceFile<'_> {
                 FileKind::Script { tsx } => ScriptSource::parse(&text, tsx).map(Source::Script),
                 FileKind::Svelte => WholeFile::svelte(text, self.stem()).map(Source::Whole),
                 FileKind::Workflow => WholeFile::workflow(text).map(Source::Whole),
+                FileKind::Bazel { .. } => BazelSource::parse(&text).map(Source::Bazel),
             }
         })
     }
@@ -441,6 +462,7 @@ struct SourceTree<'a> {
     packages: BTreeMap<&'a str, String>,
     npm: BTreeMap<&'a str, NpmManifest<'a>>,
     cargo_dirs: BTreeSet<&'a str>,
+    bazel_dirs: BTreeSet<&'a str>,
     data: BTreeMap<&'a str, DataFile<'a>>,
 }
 
@@ -455,6 +477,7 @@ impl<'a> SourceTree<'a> {
         let mut packages = BTreeMap::new();
         let mut npm = BTreeMap::new();
         let mut cargo_dirs = BTreeSet::new();
+        let mut bazel_dirs = BTreeSet::new();
         let mut data = BTreeMap::new();
         for entry in listing.split_terminator('\0') {
             let Some((head, path)) = entry.split_once('\t') else {
@@ -468,6 +491,9 @@ impl<'a> SourceTree<'a> {
             let blob = fields.next().context("missing blob id")?;
             let (dir, leaf) = path.rsplit_once('/').unwrap_or(("", path));
             if let Some(kind) = FileKind::of(path) {
+                if matches!(kind, FileKind::Bazel { build: true }) {
+                    bazel_dirs.insert(dir);
+                }
                 files.push(SourceFile {
                     path,
                     blob,
@@ -475,7 +501,10 @@ impl<'a> SourceTree<'a> {
                     source: OnceCell::new(),
                     data_paths: OnceCell::new(),
                 });
-                continue;
+                // Bazel files may also be data referenced by existing selectors.
+                if !matches!(kind, FileKind::Bazel { .. }) {
+                    continue;
+                }
             }
             if leaf == "package.json" {
                 npm.insert(
@@ -513,6 +542,7 @@ impl<'a> SourceTree<'a> {
             packages,
             npm,
             cargo_dirs,
+            bazel_dirs,
             data,
         })
     }
@@ -639,6 +669,7 @@ impl Source {
         match self {
             Self::Rust(src) => Some(src.syntax()),
             Self::Script(src) => Some(src.syntax()),
+            Self::Bazel(src) => Some(src.syntax()),
             // A Svelte component match already covers the whole file.
             _ => None,
         }
@@ -690,11 +721,13 @@ fn attach(tree: &SourceTree<'_>, name: &str, selectors: &mut [Found], hits: &mut
             .iter()
             .any(|span| span.start == 0 && span.end == src.len())
         {
-            additions.extend(
-                attachments::imports(root, src, &spans, rust)
-                    .into_iter()
-                    .map(|(i, span)| (items[i].selector_index, file, span)),
-            );
+            if !matches!(file.kind, FileKind::Bazel { .. }) {
+                additions.extend(
+                    attachments::imports(root, src, &spans, rust)
+                        .into_iter()
+                        .map(|(i, span)| (items[i].selector_index, file, span)),
+                );
+            }
             for item in items {
                 if let Some(span) = attachments::comments(root, src, &item.bytes, item.first_line) {
                     additions.push((item.selector_index, file, span));
@@ -924,6 +957,20 @@ fn resolve_kind<'a>(
                     modules = SourceTree::rust_modules(file.path, krate);
                     package
                 }
+                FileKind::Bazel { .. } => {
+                    let dir = file.directory();
+                    if selector.crate_name().is_some_and(|wanted| {
+                        tree.packages.get(dir).is_none_or(|name| name != wanted)
+                    }) {
+                        continue;
+                    }
+                    if let Some(wanted) = selector.package_name()
+                        && (!tree.npm.contains_key(dir) || tree.npm_package(file.path)? != Some(wanted))
+                    {
+                        continue;
+                    }
+                    None
+                }
                 _ => {
                     if let Some(wanted) = selector.package_name() {
                         let package = tree.npm_package(file.path)?;
@@ -952,6 +999,7 @@ fn resolve_kind<'a>(
                 Ok(Source::Sql(src)) => src.find(&selector, package),
                 Ok(Source::Script(src)) => src.find(&selector, package),
                 Ok(Source::Whole(src)) => src.find(&selector, package).into_iter().collect(),
+                Ok(Source::Bazel(src)) => src.find(&selector),
                 Err(e) => {
                     errors.push(format!("{}: {e:#}", file.path));
                     continue;
@@ -1514,6 +1562,158 @@ mod freeze_tests {
             .collect();
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn bazel_targets_resolve_by_name_rule_and_package() {
+        let d = repo(&[
+            ("worker/Cargo.toml", "[package]\nname = 'worker-crate'\n"),
+            ("worker/package.json", r#"{"name":"worker-npm"}"#),
+            (
+                "worker/BUILD.bazel",
+                "# Separate comment.\n\n# Runs the payment test.\njs_test(\n    name = 'payments_test',\n)\n",
+            ),
+            ("worker/child/BUILD", "other_rule(name = 'payments_test')\n"),
+        ]);
+        let path = registry(
+            d.path(),
+            &[
+                (
+                    "crate",
+                    json!({"kind":"target","name":"payments_test","in":[{"crate":"worker-crate"}]}),
+                ),
+                (
+                    "npm",
+                    json!({"kind":"target","name":"payments_test","in":[{"package":"worker-npm"}]}),
+                ),
+                (
+                    "label",
+                    json!({"kind":"target","name":"payments_test","in":[{"bazel":"//worker"}]}),
+                ),
+                (
+                    "rule",
+                    json!({"kind":"target","pattern":"^payments_","of":"js_test","expect":"one"}),
+                ),
+                (
+                    "ambiguous",
+                    json!({"kind":"target","name":"payments_test","expect":"one"}),
+                ),
+            ],
+        );
+        let names = resolve_at(Some(&path), d.path(), "HEAD").unwrap();
+        for name in ["crate", "npm", "label", "rule"] {
+            check(&names, &[name]).unwrap();
+            assert_eq!(
+                names[name].selectors[0]
+                    .matches
+                    .iter()
+                    .map(|m| (m.file.as_str(), m.start_line, m.end_line, m.attached))
+                    .collect::<Vec<_>>(),
+                [
+                    ("worker/BUILD.bazel", 3, 3, true),
+                    ("worker/BUILD.bazel", 4, 6, false)
+                ]
+            );
+        }
+        let error = check(&names, &["ambiguous"]).unwrap_err().to_string();
+        assert!(error.contains("expected one match, found 2"), "{error}");
+        assert!(error.contains("worker/BUILD.bazel:4"), "{error}");
+        assert!(error.contains("worker/child/BUILD:1"), "{error}");
+    }
+
+    #[test]
+    fn bazel_entries_follow_scripts_data_and_targets() {
+        let d = repo(&[
+            (
+                "worker/BUILD",
+                concat!(
+                    "runner(name = 'run'); runner(name = 'unmatched_rule')\n",
+                    "entries = [\n",
+                    "    'script.mjs', # whole list element\n",
+                    "    'unmatched.mjs',\n",
+                    "    'case.json',\n",
+                    "    '//worker:run',\n",
+                    "    'unmatched.mjs' + 'script.mjs',\n",
+                    "    '//worker:unmatched_rule',\n",
+                    "]\n",
+                    "inline = ['script.mjs']\n",
+                ),
+            ),
+            (
+                "bazel/workspace.bzl",
+                "metadata = {\n    'worker': {\n        'run': 'src/seed.rs',\n    },\n    'script': 'worker/script.mjs',\n    'worker/script.mjs': 'no-file',\n}\n",
+            ),
+            ("worker/script.mjs", "export const input = 'case.json';\n"),
+            ("worker/unmatched.mjs", "export const cwd = '.';\n"),
+            ("worker/case.json", "{}\n"),
+            ("worker/Cargo.toml", "[package]\nname = 'worker'\n"),
+            ("worker/package.json", r#"{"name":"worker"}"#),
+            ("worker/src/seed.rs", "fn main() {}\n"),
+        ]);
+        let path = registry(
+            d.path(),
+            &[
+                ("script", json!({"kind":"module","name":"script"})),
+                ("target", json!({"kind":"target","name":"run"})),
+                (
+                    "seed",
+                    json!({"kind":"module","name":"seed","in":[{"crate":"worker"}]}),
+                ),
+            ],
+        );
+        let names = resolve_at(Some(&path), d.path(), "HEAD").unwrap();
+        check(&names, &["script", "target", "seed"]).unwrap();
+        assert_eq!(
+            names["script"].match_places().collect::<Vec<_>>(),
+            [
+                ("bazel/workspace.bzl", 5, 5),
+                ("worker/BUILD", 3, 3),
+                ("worker/BUILD", 5, 5),
+                ("worker/case.json", 1, 1),
+                ("worker/script.mjs", 1, 1)
+            ]
+        );
+        assert_eq!(
+            names["target"].match_places().collect::<Vec<_>>(),
+            [("worker/BUILD", 1, 1), ("worker/BUILD", 6, 6)]
+        );
+        let seed = &names["seed"].selectors[0].matches[0];
+        assert!(seed.attached);
+        assert_eq!(
+            (seed.file.as_str(), seed.start_line, seed.end_line),
+            ("bazel/workspace.bzl", 3, 3)
+        );
+        assert_eq!(
+            seed.node_sha256,
+            crate::pins::sha256("'run': 'src/seed.rs'")
+        );
+    }
+
+    #[test]
+    fn bazel_entries_report_shared_references_without_attaching() {
+        let d = repo(&[
+            ("worker/BUILD", "entries = [\n    'script.mjs',\n]\n"),
+            (
+                "worker/script.mjs",
+                "export function helper() {}\nexport const k = 1;\n",
+            ),
+        ]);
+        let path = registry(
+            d.path(),
+            &[
+                ("whole", json!({"kind":"module","name":"script"})),
+                ("part", json!({"kind":"fn","name":"helper"})),
+            ],
+        );
+        let names = resolve_at(Some(&path), d.path(), "HEAD").unwrap();
+        assert_eq!(
+            names["whole"].notes,
+            ["shared entry: worker/BUILD:2 (script.mjs)"]
+        );
+        assert_eq!(
+            names["whole"].match_places().collect::<Vec<_>>(),
+            [("worker/script.mjs", 1, 2)]
+        );
     }
 
     #[test]

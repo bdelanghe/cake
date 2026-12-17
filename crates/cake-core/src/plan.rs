@@ -445,6 +445,9 @@ pub struct IntentReport {
     /// (name, file) for data shared with unmatched items at the wip commit.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub shared_data: BTreeSet<(String, String)>,
+    /// (name, entry location) for Bazel entries shared with another registry name.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub shared_entries: BTreeSet<(String, String)>,
 }
 
 /// One quality: the intents that share a `quality:<slug>` tag, the records tagged
@@ -865,6 +868,12 @@ pub fn from_intents_with_base(
                     .shared_data
                     .iter()
                     .map(|file| (n.clone(), file.clone())),
+            );
+            rep.shared_entries.extend(
+                names[n]
+                    .shared_entries
+                    .iter()
+                    .map(|entry| (n.clone(), entry.clone())),
             );
         }
         if !pins.is_empty() {
