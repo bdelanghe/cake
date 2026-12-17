@@ -2920,6 +2920,60 @@ test("selected", async () => {
     }
 
     #[test]
+    fn chained_routes_each_own_only_their_own_route_call() {
+        let d = repo(&[
+            ("server/Cargo.toml", "[package]\nname = 'server'\n"),
+            (
+                "server/src/routes.rs",
+                concat!(
+                    "fn router() {\n",
+                    "    Router::new()\n",
+                    "        .route(\"/api/admin/payments\", get(payments))\n",
+                    "        .route(\"/api/admin/packs\", get(packs))\n",
+                    "        // Publishing a draft.\n",
+                    "        .route(\"/api/admin/packs/publish\", get(publish))\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "server/src/handlers.rs",
+                "pub async fn payments() {}\npub async fn packs() {}\npub async fn publish() {}\n",
+            ),
+        ]);
+        let file = registry(
+            d.path(),
+            &[
+                (
+                    "payments",
+                    json!({"kind":"route","method":"get","route":"/api/admin/payments"}),
+                ),
+                (
+                    "packs",
+                    json!({"kind":"route","method":"get","pattern":"^/api/admin/packs"}),
+                ),
+            ],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        // Before, the last route's span was the whole chain from `Router::new()`, so the
+        // two names overlapped.
+        check(&names, &["payments", "packs"]).unwrap();
+        let routes = |name: &str| {
+            names[name].selectors[0]
+                .matches
+                .iter()
+                .filter(|m| m.file == "server/src/routes.rs")
+                .map(|m| (m.start_line, m.end_line))
+                .collect::<Vec<_>>()
+        };
+        // the first route keeps its receiver, `Router::new()` on line 2
+        assert_eq!(routes("payments"), [(2, 3)]);
+        let packs = routes("packs");
+        assert!(packs.contains(&(4, 4)), "{packs:?}");
+        assert!(packs.iter().all(|&(first, _)| first >= 4), "{packs:?}");
+        assert!(packs.iter().any(|&(_, last)| last == 6), "{packs:?}");
+    }
+
+    #[test]
     fn rust_freeze_refuses_an_unclean_candidate_even_with_a_match() {
         // the broken file names `valid`, so a match could hide in it
         let d = repo(&[("bad.rs", "fn valid(\n"), ("good.rs", "fn valid() {}\n")]);
