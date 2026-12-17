@@ -3353,6 +3353,28 @@ fn derived_plan_reports_and_pins_rust_kind_matches() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     let cut = Cut::parse(v["plan"].as_str().unwrap()).unwrap();
+    // the registry is an input: the plan names its hash, and editing it changes the plan
+    assert_eq!(
+        cut.meta.names_sha256.as_deref(),
+        Some(cake_core::pins::sha256(std::str::from_utf8(contents).unwrap()).as_str())
+    );
+    let edited = b"{\"name\":\"quality\",\"description\":\"greets\",\"value\":[{\"kind\":\"fn\",\"name\":\"greet\"}]}\n";
+    std::fs::write(&file, edited).unwrap();
+    let again = cake_bin()
+        .current_dir(p)
+        .env("CAKE_NAMES_DIR", registry.path())
+        .args(["plan", "--from-intents", "--json", "--wip", "wip"])
+        .args(["--github-repo", "test-owner/test-repo"])
+        .output()
+        .unwrap();
+    assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
+    let again: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_ne!(again["plan"], v["plan"]);
+    assert_eq!(
+        Cut::parse(again["plan"].as_str().unwrap()).unwrap().meta.names_sha256,
+        Some(cake_core::pins::sha256(std::str::from_utf8(edited).unwrap()))
+    );
+    std::fs::write(&file, contents).unwrap();
     let blob = Command::new("git")
         .current_dir(p)
         .args(["rev-parse", "wip:greet.rs"])

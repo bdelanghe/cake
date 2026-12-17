@@ -61,6 +61,9 @@ pub struct Meta {
     /// rule applies. On an Empathic one ([`is_empathic`]) the Nix class is never served
     /// ([`Cut::never`]).
     pub repo: Option<String>,
+    /// The sha256 of the names registry a derived plan was resolved against
+    /// ([`crate::names::registry_sha256`]): an input of the cut, so the plan's hash covers it.
+    pub names_sha256: Option<String>,
 }
 
 /// What no slice of an Empathic plan may serve, whatever its own `[fridge] never` says: any `*.nix`
