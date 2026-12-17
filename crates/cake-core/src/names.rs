@@ -816,7 +816,8 @@ fn attach_data<'a>(tree: &SourceTree<'a>, name: &str, places: &mut Places, hits:
         if !matches!(file.kind, FileKind::Rust | FileKind::Script { .. }) {
             continue;
         }
-        let Some(candidates) = scopes.get(&tree.data_scope(file)) else {
+        let scope = tree.data_scope(file);
+        let Some(candidates) = scopes.get(&scope) else {
             continue;
         };
         let first = hits.partition_point(|hit| hit.file.path < file.path);
@@ -824,7 +825,11 @@ fn attach_data<'a>(tree: &SourceTree<'a>, name: &str, places: &mut Places, hits:
             .iter()
             .take_while(|hit| hit.file.path == file.path);
         for (bytes, path) in tree.paths_in(file) {
-            if !items.clone().any(|hit| within(hit, bytes)) {
+            // A read outside the matched items shares data only through a narrow path:
+            // a URL such as "/" or a ".." names the whole scope, not a file in it.
+            if narrow_data_path(tree, scope.1, file.path, path)
+                && !items.clone().any(|hit| within(hit, bytes))
+            {
                 shared.extend(
                     tree.data_at(path)
                         .filter(|path| candidates.contains_key(path)),
@@ -1849,6 +1854,41 @@ fn selected() {
             names["pick"].selectors[0].matches.iter().all(|m| !m.attached),
             "{:?}",
             names["pick"].selectors[0].matches
+        );
+    }
+
+    #[test]
+    fn a_broad_path_outside_the_match_does_not_share_its_data() {
+        let d = repo(&[
+            ("store/Cargo.toml", "[package]\nname = 'store'\n"),
+            ("store/src/lib.rs", "mod snapshots;\nmod other;\n"),
+            (
+                "store/src/snapshots.rs",
+                r#"fn fixture() { include_str!("../fixtures/output.json"); }"#,
+            ),
+            (
+                "store/src/other.rs",
+                r#"fn root() { let root = path(env!("CARGO_MANIFEST_DIR")); root.join(".."); root.join(""); }"#,
+            ),
+            ("store/fixtures/output.json", "{}"),
+        ]);
+        let entries = jsonl_entries(
+            r#"{"name":"pick","value":[{"kind":"module","name":"snapshots","in":[{"crate":"store"}]}]}"#,
+        )
+        .unwrap()
+        .into_values()
+        .collect();
+        let names = resolve_at_commit(entries, d.path(), "HEAD").unwrap();
+        check(&names, &["pick"]).unwrap();
+        assert_eq!(
+            names["pick"].selectors[0]
+                .matches
+                .iter()
+                .filter(|m| m.attached)
+                .map(|m| m.file.as_str())
+                .collect::<Vec<_>>(),
+            // lib.rs is the `mod snapshots;` line, which follows its module.
+            ["store/fixtures/output.json", "store/src/lib.rs"]
         );
     }
 
