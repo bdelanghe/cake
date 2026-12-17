@@ -153,6 +153,7 @@ fn authority_list(p: &str) -> bool {
         "programs/perm-brokers/declared-grants.json"
             | "hosts/chitin-pubkeys.nix"
             | "lobby-seats/chitin-keys.json"
+            | "seat-contracts/chitin-keys.json"
             | ".github/allowed_signers"
             | ".github/reviewed-lobby-revs"
     ) || (p.starts_with("tests/tier0-") && p.ends_with(".txt"))
@@ -163,7 +164,8 @@ fn rule_file(p: &str) -> Option<&'static str> {
     if p.starts_with(".github/") {
         return Some("CI, rulesets and the auto-merge judge (.github)");
     }
-    if p.starts_with("lobby-seats/") {
+    // home renames lobby-seats/ to seat-contracts/; both names stay rule files.
+    if p.starts_with("lobby-seats/") || p.starts_with("seat-contracts/") {
         return Some("seat contracts: grants, instructedBy, charters, deny lists");
     }
     if p.starts_with("programs/perm-brokers/") {
@@ -933,6 +935,9 @@ mod tests {
         let wc = m("lobby-seats/chitin-keys.json", b, widened);
         assert!(!may(&p, &wc, CLK, BG));
         assert!(may(&p, &wc, CLK, BOBBY));
+        // the same list under home's new directory name
+        assert!(!may(&p, &m("seat-contracts/chitin-keys.json", b, widened), CLK, BG));
+        assert!(may(&p, &m("seat-contracts/chitin-keys.json", b, narrowed), CLK, BG));
         let changed = "{\n  \"a\": \"k1\",\n  \"b\": \"kX\",\n  \"c\": \"k3\"\n}\n";
         assert!(!may(&p, &m("lobby-seats/chitin-keys.json", b, changed), CLK, BG));
         let grants = "{\"holders\": [\n  \"x\",\n  \"y\"\n]}\n";
@@ -967,6 +972,8 @@ mod tests {
             ".github/workflows-nix/run/auto-merge-decide.sh",
             "lobby-seats/chitin-inbox-deny.nix",
             "lobby-seats/charters/x.md",
+            "seat-contracts/chitin-inbox-deny.nix",
+            "seat-contracts/charters/x.md",
             "programs/approvals/approvals.ts",
             "programs/chitin-inbox.nix",
             "programs/credential-store/store.sh",
