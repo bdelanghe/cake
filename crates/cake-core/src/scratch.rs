@@ -177,6 +177,75 @@ pub fn sweep(root: &Path, apply: bool) -> Result<Vec<Orphan>> {
     Ok(found)
 }
 
+/// The lease file inside a shared directory: which run holds it now.
+pub const LEASE: &str = ".cake-lease";
+
+/// A run's exclusive hold on a long-lived shared directory (a warm cache owned by an Operation, not by any one
+/// run). The directory outlives the run; the lease does not: it is removed on drop. A lease whose holder is gone
+/// (killed, rebooted) is taken over; a live or uncheckable holder refuses the claim.
+#[derive(Debug)]
+pub struct Lease {
+    file: PathBuf,
+}
+
+impl Lease {
+    pub fn claim(dir: &Path, owner: &Owner) -> Result<Lease> {
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        let file = dir.join(LEASE);
+        let create = || {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)
+        };
+        let mut handle = match create() {
+            Ok(handle) => handle,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let held = fs::read_to_string(&file).unwrap_or_default();
+                match Owner::parse(&held) {
+                    Some(holder) if holder.gone() == Some(true) => {
+                        fs::remove_file(&file).context("drop a gone holder's lease")?;
+                        create().with_context(|| format!("take over {}", file.display()))?
+                    }
+                    Some(holder) => anyhow::bail!(
+                        "{} is held by {} (pid {}); one run at a time",
+                        dir.display(),
+                        holder.activity,
+                        holder.pid
+                    ),
+                    None => anyhow::bail!(
+                        "{} has an unreadable lease; look at it by hand",
+                        file.display()
+                    ),
+                }
+            }
+            Err(err) => return Err(err).with_context(|| format!("claim {}", file.display())),
+        };
+        use std::io::Write;
+        handle.write_all(owner.render().as_bytes())?;
+        Ok(Lease { file })
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.file);
+    }
+}
+
+/// Bytes under `path`, not following symlinks.
+pub fn size(path: &Path) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    let mut total = 0;
+    for entry in fs::read_dir(path)? {
+        total += size(&entry?.path())?;
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +352,52 @@ mod tests {
         }
         assert!(live.path().exists());
         assert!(sweep(r, false)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_lease_is_exclusive_dropped_with_its_run_and_taken_over_from_a_gone_holder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let shared = dir.path().join("warm");
+        {
+            let _held = Lease::claim(&shared, &Owner::this_process("run-1"))?;
+            let err = Lease::claim(&shared, &Owner::this_process("run-2")).unwrap_err();
+            assert!(format!("{err:#}").contains("held by run-1"), "{err:#}");
+        }
+        assert!(!shared.join(LEASE).exists(), "the lease outlived its run");
+        // the shared directory itself is not the run's to drop
+        assert!(shared.is_dir());
+
+        fs::write(shared.join(LEASE), "garbage")?;
+        assert!(Lease::claim(&shared, &Owner::this_process("run-3")).is_err());
+        if live_owner_known() {
+            let gone = Owner {
+                start: "0".into(),
+                ..Owner::this_process("killed")
+            };
+            fs::write(shared.join(LEASE), gone.render())?;
+            let _taken = Lease::claim(&shared, &Owner::this_process("run-4"))?;
+            let text = fs::read_to_string(shared.join(LEASE))?;
+            assert!(text.starts_with("activity=run-4\n"), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn size_counts_files_and_does_not_follow_symlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        fs::create_dir(d.join("a"))?;
+        fs::write(d.join("a").join("f"), [0u8; 100])?;
+        fs::write(d.join("g"), [0u8; 23])?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("big"), [0u8; 4096])?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), d.join("link"))?;
+        let link = fs::symlink_metadata(d.join("link"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(size(d)?, 123 + link);
         Ok(())
     }
 

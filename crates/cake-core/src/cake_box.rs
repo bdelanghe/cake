@@ -3,11 +3,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::scratch::{self, Owner, Scratch};
+use crate::scratch::{self, Lease, Owner, Scratch};
 use crate::{check, tree, trunk};
 
 const BOX: &str = "work-goal1-claxbot-pay";
@@ -39,11 +40,33 @@ const CHECKS: &[(&str, &[&str])] = &[
     ),
 ];
 
-pub const USAGE: &str = "cake box push <ref> --lease <sha> [--apply]\n  cake box run <name> [--apply] -- clax-check\n  cake box status <name> [--apply]";
+pub const USAGE: &str = "cake box push <ref> --lease <sha> [--apply]\n  cake box run <name> [--apply] -- clax-check\n  cake box run <name> [--apply] -- slice-gate <ref>...\n  cake box status <name> [--apply]";
 
 /// The run-owned scratch root under the worker's out directory: every job's work tree, cargo target and temp
 /// files live in one directory here, owned by the job and removed when it ends (see [`scratch`]).
 const SCRATCH: &str = "scratch";
+
+/// The slice gate: one Bazel invocation per ref (build, fmt, clippy and tests together), then the node deploy-lib
+/// test. A pre-serve smoke test; the gate of record is clax PR CI. Ported from `slice-gate10.sh`.
+const SLICE_GATE: &str = "slice-gate";
+/// Long-lived state owned by an Operation, not by one run: `~/out/shared/<operation>/`. One run at a time holds it
+/// (a [`Lease`]); it survives the run, bounded by its own cap.
+const SHARED: &str = "shared";
+/// Above this, the gate's warm Bazel output base is expunged before the run.
+const GATE_CAP: u64 = 8 << 30;
+/// A step does not start below this much free disk (KiB), as in the script.
+const DISK_FLOOR_KIB: u64 = 900_000;
+const MAX_REFS: usize = 8;
+/// Bazel fetches nothing from GitHub on the box: the box reaches GitHub only through cake. A repository rule that
+/// needs a download the repository cache lacks fails here instead of going out.
+const BLOCKED_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 
 #[derive(Debug)]
 pub struct Plan {
@@ -119,25 +142,49 @@ fn push_plan(reference: &str, lease: &str, apply: bool) -> Result<Plan> {
     Ok(Plan { argv, apply })
 }
 
-fn run_plan(name: &str, apply: bool) -> Result<Plan> {
+fn run_plan(name: &str, recipe: &[&str], apply: bool) -> Result<Plan> {
     let name = checked_name(name)?;
-    Ok(Plan::new(
-        [
-            "ssh".into(),
-            "-T".into(),
-            target(),
-            "session".into(),
-            "start".into(),
-            format!("cake-box-{name}"),
-            "--".into(),
-            "cake".into(),
-            WORKER.into(),
-            "run".into(),
-            name.into(),
-            RECIPE.into(),
-        ],
-        apply,
-    ))
+    let mut argv: Vec<String> = [
+        "ssh".into(),
+        "-T".into(),
+        target(),
+        "session".into(),
+        "start".into(),
+        format!("cake-box-{name}"),
+        "--".into(),
+        "cake".into(),
+        WORKER.into(),
+        "run".into(),
+        name.into(),
+    ]
+    .into();
+    argv.extend(recipe.iter().map(|w| (*w).to_owned()));
+    Ok(Plan { argv, apply })
+}
+
+/// A ref the slice gate may check, as the bare repo names it: a full commit SHA, `absorb-wip`, or a branch whose
+/// every `/`-separated part is a plain name (no `..`, no `:`, no leading `-`).
+fn gate_ref(reference: &str) -> Result<String> {
+    if reference.len() == 40 && reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(reference.to_owned());
+    }
+    let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);
+    ensure!(
+        branch.split('/').count() <= 4,
+        "slice-gate ref {reference:?} is too deep"
+    );
+    for part in branch.split('/') {
+        checked_name(part).with_context(|| format!("slice-gate ref {reference:?}"))?;
+    }
+    Ok(format!("refs/heads/{branch}"))
+}
+
+fn gate_refs(refs: &[&str]) -> Result<Vec<String>> {
+    ensure!(
+        (1..=MAX_REFS).contains(&refs.len()),
+        "slice-gate takes 1 to {MAX_REFS} refs"
+    );
+    refs.iter().map(|r| gate_ref(r)).collect()
 }
 
 fn status_plan(name: &str, apply: bool) -> Result<Plan> {
@@ -162,9 +209,23 @@ pub fn plan(args: &[&str]) -> Result<Plan> {
         [trunk::PUSH_VERB, reference, "--lease", lease, "--apply"] => {
             push_plan(reference, lease, true)
         }
-        ["run", name, "--", RECIPE] => run_plan(name, false),
+        ["run", name, "--", RECIPE] => run_plan(name, &[RECIPE], false),
         ["run", name, "--apply", "--", RECIPE] | ["run", name, "--", RECIPE, "--apply"] => {
-            run_plan(name, true)
+            run_plan(name, &[RECIPE], true)
+        }
+        ["run", name, apply @ ("--" | "--apply"), rest @ ..] => {
+            let apply = *apply == "--apply";
+            let recipe = if apply {
+                rest.strip_prefix(&["--"][..])
+                    .with_context(|| format!("usage: {USAGE}"))?
+            } else {
+                rest
+            };
+            let [SLICE_GATE, refs @ ..] = recipe else {
+                bail!("usage: {USAGE}")
+            };
+            gate_refs(refs)?;
+            run_plan(name, recipe, apply)
         }
         ["status", name] => status_plan(name, false),
         ["status", name, "--apply"] => status_plan(name, true),
@@ -229,18 +290,203 @@ fn clax_check(out: &Path, name: &str, log: &mut File) -> Result<i32> {
             .status()
             .with_context(|| format!("run {program}"))?;
         if !status.success() {
-            #[cfg(unix)]
-            use std::os::unix::process::ExitStatusExt;
-            #[cfg(unix)]
-            let code = status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-            #[cfg(not(unix))]
-            let code = status.code().unwrap_or(1);
-            return Ok(code);
+            return Ok(exit_code(status));
         }
     }
     Ok(0)
+}
+
+fn exit_code(status: ExitStatus) -> i32 {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(unix)]
+    let code = status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    #[cfg(not(unix))]
+    let code = status.code().unwrap_or(1);
+    code
+}
+
+/// The Bazel downloader config the gate passes: every GitHub host blocked.
+fn downloader_config() -> String {
+    BLOCKED_HOSTS
+        .iter()
+        .map(|h| format!("block {h}\n"))
+        .collect()
+}
+
+/// The gate's Bazel argv for one ref: the output base is explicit (the Operation's warm base), never derived
+/// from the work tree's path, so no tree can leave a base behind.
+fn gate_bazel(output_base: &Path, downloader: &Path) -> Vec<String> {
+    let mut argv = vec![
+        "./tools/bazel".to_owned(),
+        format!("--output_base={}", output_base.display()),
+        "test".into(),
+    ];
+    argv.extend(
+        [
+            "--config=remote",
+            "--remote_download_minimal",
+            "--nobuild_runfile_links",
+            "--disk_cache=",
+            "--jobs=8",
+        ]
+        .map(str::to_owned),
+    );
+    argv.push(format!("--downloader_config={}", downloader.display()));
+    argv.extend(
+        [
+            "--keep_going",
+            "--config=fmt",
+            "--config=clippy",
+            "--test_output=errors",
+            "--",
+            "//crates/...",
+            "//web:unit",
+            "-//crates/clax-worker:clax_worker_wasm_shared",
+        ]
+        .map(str::to_owned),
+    );
+    argv
+}
+
+/// Free KiB on the filesystem holding `path`; `None` if `df` cannot say (the gate then stops: fail closed).
+fn avail_kib(path: &Path) -> Option<u64> {
+    let out = Command::new("df")
+        .args(["--output=avail", "-k"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .last()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// One gate step at nice 10, its output in the job log; returns its exit code and seconds.
+fn gate_step(log: &mut File, dir: &Path, tmp: &Path, argv: &[String]) -> Result<(i32, u64)> {
+    writeln!(log, "$ {}", argv.join(" "))?;
+    let t0 = Instant::now();
+    let status = Command::new("nice")
+        .args(["-n", "10"])
+        .args(argv)
+        .current_dir(dir)
+        .env("TMPDIR", tmp)
+        .env_remove("PLANAR_BOX")
+        .env_remove("CARGO_TARGET_DIR")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?)
+        .status()
+        .with_context(|| format!("run {}", argv[0]))?;
+    Ok((exit_code(status), t0.elapsed().as_secs()))
+}
+
+/// The slice gate over `refs` (already checked by [`gate_refs`]). Ownership:
+/// - the warm Bazel output base and the work tree are `~/out/shared/slice-gate/`, owned by the slice-gate
+///   Operation; this run holds its lease, and expunges the base first when it is over [`GATE_CAP`];
+/// - the run's own temp files and downloader config are its scratch, dropped when it returns.
+fn slice_gate(out: &Path, name: &str, refs: &[String], log: &mut File) -> Result<i32> {
+    let repo = Path::new(BARE);
+    let owner = Owner::this_process(&format!("cake-box-job/{name}"));
+    let shared = out.join(SHARED).join(SLICE_GATE);
+    let _lease = Lease::claim(&shared, &owner)?;
+    let output_base = shared.join("bazel");
+    let work = shared.join("tree");
+    let owned = Scratch::claim(&out.join(SCRATCH), &format!("{name}-"), &owner)?;
+    let tmp = owned.sub("tmp")?;
+    let downloader = owned.path().join("downloader.cfg");
+    fs::write(&downloader, downloader_config())?;
+    writeln!(
+        log,
+        "{SLICE_GATE}: output base {}, scratch {}",
+        output_base.display(),
+        owned.path().display()
+    )?;
+    let main = tree::rev(repo, "refs/heads/main").ok();
+    let bazel = gate_bazel(&output_base, &downloader);
+    let mut summary = Vec::new();
+    let mut worst = 0;
+    let mut warm = false;
+    for reference in refs {
+        let Ok(commit) = tree::rev(repo, reference) else {
+            summary.push(format!("{reference} checkout-failed"));
+            worst = if worst == 0 { 1 } else { worst };
+            continue;
+        };
+        match avail_kib(out) {
+            Some(kib) if kib > DISK_FLOOR_KIB => {}
+            kib => {
+                summary.push(format!("STOP disk avail {kib:?}k"));
+                worst = 3;
+                break;
+            }
+        }
+        if work.exists() {
+            fs::remove_dir_all(&work).context("reset the gate's work tree")?;
+        }
+        fs::create_dir_all(&work)?;
+        check::extract(repo, &commit, &work)?;
+        if !warm {
+            let used = scratch::size(&output_base).unwrap_or(0);
+            if used > GATE_CAP {
+                writeln!(
+                    log,
+                    "output base is {used} bytes, over the {GATE_CAP} cap: expunging"
+                )?;
+                let expunge = [
+                    "./tools/bazel".to_owned(),
+                    format!("--output_base={}", output_base.display()),
+                    "clean".into(),
+                    "--expunge".into(),
+                ];
+                gate_step(log, &work, &tmp, &expunge)?;
+            }
+            warm = true;
+        }
+        let mut line = format!("{reference} {}", &commit[..8]);
+        for (step, argv) in [
+            ("bazel", bazel.clone()),
+            (
+                "node",
+                ["node", "--test", "crates/clax-worker/deploy-lib.test.mjs"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+        ] {
+            let (rc, secs) = gate_step(log, &work, &tmp, &argv)?;
+            line.push_str(&format!(" {step}={rc}/{secs}s"));
+            if rc != 0 && worst == 0 {
+                worst = rc;
+            }
+        }
+        if let Some(main) = &main {
+            let diff = tree::git(repo, &["diff", main, &commit], &[], None).unwrap_or_default();
+            let count = diff
+                .lines()
+                .filter(|l| l.starts_with('+') && l.to_ascii_lowercase().contains("tailscale"))
+                .count();
+            line.push_str(&format!(" tailscale={count}"));
+        }
+        summary.push(line);
+    }
+    if warm {
+        let shutdown = [
+            "./tools/bazel".to_owned(),
+            format!("--output_base={}", output_base.display()),
+            "shutdown".into(),
+        ];
+        gate_step(log, &work, &tmp, &shutdown)?;
+    }
+    writeln!(log, "summary:")?;
+    for line in summary {
+        writeln!(log, "{line}")?;
+    }
+    Ok(worst)
 }
 
 fn job_status(out: &Path, name: &str) -> Result<String> {
@@ -302,6 +548,12 @@ pub fn worker(out: &Path, args: &[&str]) -> Result<Option<String>> {
         ["run", name, RECIPE] => {
             let name = checked_name(name)?;
             run_job(out, name, |log| clax_check(out, name, log))?;
+            Ok(None)
+        }
+        ["run", name, SLICE_GATE, refs @ ..] => {
+            let name = checked_name(name)?;
+            let refs = gate_refs(refs)?;
+            run_job(out, name, |log| slice_gate(out, name, &refs, log))?;
             Ok(None)
         }
         ["status", name] => job_status(out, checked_name(name)?).map(Some),
@@ -441,6 +693,118 @@ mod tests {
         run_job(path, "failed", |_| bail!("setup failed"))?;
         assert_eq!(job_status(path, "failed")?, "failed: exit 1\nsetup failed");
         Ok(())
+    }
+
+    #[test]
+    fn slice_gate_runs_on_named_refs_only() -> Result<()> {
+        let dry = plan(&[
+            "run",
+            "sg-1",
+            "--",
+            "slice-gate",
+            "absorb-wip",
+            "r9/stripe-only",
+            LEASE,
+        ])?;
+        assert!(dry.is_dry_run());
+        assert_eq!(
+            dry.argv()[7..],
+            [
+                "cake",
+                "__box-worker",
+                "run",
+                "sg-1",
+                "slice-gate",
+                "absorb-wip",
+                "r9/stripe-only",
+                LEASE
+            ]
+        );
+        let apply = plan(&["run", "sg-1", "--apply", "--", "slice-gate", "pack-catalog"])?;
+        assert!(!apply.is_dry_run());
+        assert_eq!(
+            apply.argv().last().map(String::as_str),
+            Some("pack-catalog")
+        );
+
+        assert_eq!(gate_ref("absorb-wip")?, ABSORB_REF);
+        assert_eq!(
+            gate_ref("refs/heads/r9/usage-visible")?,
+            "refs/heads/r9/usage-visible"
+        );
+        assert_eq!(gate_ref(LEASE)?, LEASE);
+        for bad in [
+            "../main",
+            "r9/../x",
+            "-x",
+            "a:b",
+            "a b",
+            "r9//x",
+            "",
+            "a/b/c/d/e",
+        ] {
+            assert!(gate_ref(bad).is_err(), "{bad:?}");
+            assert!(
+                plan(&["run", "sg", "--", "slice-gate", bad]).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(plan(&["run", "sg", "--", "slice-gate"]).is_err());
+        assert!(
+            plan(&[
+                "run",
+                "sg",
+                "--",
+                "slice-gate",
+                "a",
+                "b",
+                "c",
+                "d",
+                "e",
+                "f",
+                "g",
+                "h",
+                "i"
+            ])
+            .is_err()
+        );
+        assert!(plan(&["run", "sg", "--apply", "slice-gate", "main"]).is_err());
+        // the worker checks refs before it claims a log, a lease or a tree
+        let out = tempfile::tempdir()?;
+        assert!(worker(out.path(), &["run", "sg", "slice-gate"]).is_err());
+        assert!(worker(out.path(), &["run", "sg", "slice-gate", "a;id"]).is_err());
+        assert!(fs::read_dir(out.path())?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn slice_gate_bazel_has_an_explicit_output_base_and_never_reaches_github() {
+        let argv = gate_bazel(
+            Path::new("/o/shared/slice-gate/bazel"),
+            Path::new("/s/downloader.cfg"),
+        );
+        assert_eq!(
+            argv[..3],
+            [
+                "./tools/bazel",
+                "--output_base=/o/shared/slice-gate/bazel",
+                "test"
+            ]
+        );
+        assert!(argv.contains(&"--downloader_config=/s/downloader.cfg".to_owned()));
+        assert!(argv.contains(&"--disk_cache=".to_owned()));
+        assert!(argv.iter().all(|a| !a.contains("github")));
+        let config = downloader_config();
+        for host in [
+            "github.com",
+            "codeload.github.com",
+            "objects.githubusercontent.com",
+        ] {
+            assert!(
+                config.lines().any(|l| l == format!("block {host}")),
+                "{host}"
+            );
+        }
     }
 
     #[test]
