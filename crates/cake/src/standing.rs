@@ -47,7 +47,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::watch::Wip;
 
@@ -129,7 +129,7 @@ fn stood_ref(wip: &str) -> String {
 }
 
 /// What standing one target did.
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Outcome {
     pub repo: String,
     pub branch: String,
@@ -159,12 +159,65 @@ pub struct Outcome {
     /// set on a `left-untouched` outcome that says nothing about the wip itself, so the next pass
     /// simply tries again: `lock` (another standing run holds the clone) or `fetch` (the fetch
     /// from origin failed). The page then keeps the snapshot's own rule for the "behind" item.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transient: Option<String>,
     /// `cake watch` only: how many passes in a row the stand was skipped, this one included (0,
     /// and absent, when it was not). At [`SKIPS_BEFORE_ATTENTION`] the skip is no longer transient.
-    #[serde(skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub skips: u64,
+    /// the commit of origin's trunk this stand was made on (or found the wip on): the base the
+    /// cake is stood on. Empty when origin's trunk was never read. `cake watch` stands again only
+    /// when origin's trunk is not this commit (`stand_base::unmoved`)
+    #[serde(default)]
+    pub base: String,
+    /// a predicted conflict that stopped the stand: each file, with the slices of the cake whose
+    /// step changes it (from the target's `cake.lock`; none when there is no lock to read)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<ConflictAt>,
+}
+
+/// One file a stand stopped on, and the slices that change it.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct ConflictAt {
+    pub file: String,
+    pub slices: Vec<String>,
+}
+
+/// Each file of the stand's predicted conflicts, with the slices whose step in the target's
+/// `cake.lock` changes it (a slice's step is its tree against the tree below it, the lock's base
+/// first). A lock that is absent, or whose trees the clone lacks, names no slice.
+fn conflicts_at(w: &Wip, r: &cake_core::stand::Report) -> Vec<ConflictAt> {
+    let mut files: Vec<String> = r
+        .rebase
+        .conflicts
+        .iter()
+        .flat_map(|c| c.files.iter().cloned())
+        .collect();
+    files.sort();
+    files.dedup();
+    let lock = std::fs::read_to_string(w.dir.join("cake.lock"))
+        .ok()
+        .and_then(|t| cake_core::lock::Lock::parse(&t).ok());
+    let mut changed: Vec<(String, Vec<String>)> = vec![];
+    if let Some(l) = &lock {
+        let mut below = l.base.clone();
+        for s in &l.steps {
+            let names = git(&w.clone, &["diff", "--name-only", &below, &s.tree]).unwrap_or_default();
+            changed.push((s.owner.clone(), names.lines().map(String::from).collect()));
+            below = s.tree.clone();
+        }
+    }
+    files
+        .into_iter()
+        .map(|file| ConflictAt {
+            slices: changed
+                .iter()
+                .filter(|(_, names)| names.contains(&file))
+                .map(|(owner, _)| owner.clone())
+                .collect(),
+            file,
+        })
+        .collect()
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -265,7 +318,7 @@ fn commit_of(dir: &Path, r: &str) -> Option<String> {
 /// The stand's branch name at origin: the plan's `[meta] trunk`, else origin's default branch
 /// (the clone's `origin/HEAD`, else what origin itself says its HEAD is). Refused unless it is a
 /// valid branch name.
-fn stand_branch(
+pub(crate) fn stand_branch(
     clone: &Path,
     plan: &Path,
     refs: &crate::remote_refs::RemoteRefs<'_, impl Fn(&[&str]) -> Result<String>>,
@@ -530,6 +583,8 @@ pub fn stand_target(w: &Wip, o: &Opts) -> Outcome {
         unsigned: false,
         transient: None,
         skips: 0,
+        base: String::new(),
+        conflicts: vec![],
     };
     let done = match Lock::take(&w.clone) {
         Ok(Taken::Mine(_lock)) => attempt(w, o, &mut out),
@@ -617,6 +672,7 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
         bail!("origin has no {wip}: the first push of a wip is its owner's own");
     };
     out.from = origin_tip.clone();
+    out.base = stand_tip.clone();
     // 2. origin's wip already has the stand and is one commit on it: nothing to do. A wip that has
     // the stand but carries more than one commit is flattened like a wip that is behind
     // (bobby, 2026-12-15: "make sure that wip is only one commit")
@@ -694,6 +750,7 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
             .ok_or_else(|| anyhow!("there is no local {wip} to push"))?;
     } else {
         // 4. any refusal: the wip stays exactly as it was
+        out.conflicts = conflicts_at(w, &rep);
         let why = refusals(&rep);
         if !why.is_empty() {
             bail!("{}", why.join("; "));
