@@ -181,6 +181,13 @@ baked commit signs to the same commit, and a listing that finds origin already h
   `cake stand --push` pushes a stood wip by hand (reference.md), leased, never to a trunk, and never where the push policy
   (below) requires a signature. A pull request's branch that `cake stand --merge` stood is pushed there by its own order,
   below, never by a plan order.
+- **The wip, when the target's `wip` is itself a branch (`wip = "wip/<name>"`).** That branch is the wip the order pushes, as if
+  `branch` named it. `cake signed-orders --repo <o/r> --wip <commit> --plan-order` lists the order at a cut that origin's head
+  is not yet (it must be in the serving clone; a `git worktree` of it holds it); the order names that commit
+  (`... wip <commit> plan <sha256>`), and carrying it out force-pushes it to the branch first by the push above, leased, never to a
+  trunk, `bobby`'s own order only. Here the commits origin's wip has that the cut lacks need no stood backup beforehand: the push
+  itself keeps origin's commit on `backup/wip-origin-*` before it is sent. One signature moves the wip and serves the slices.
+  Origin's commit is in the order's hash, so an order listed before origin's wip moved is refused, nothing sent.
 - **Stacks.** The plan's stack requests, exactly as the whole-plan request hash covers them, and named in the `#` line: a stack
   is taken apart before the first slice, and made or added to after the last. If a slice fails, a stack taken apart stays apart
   and the reply says so. The `#` line lists every pull request in a stack taken apart by number, and an order whose stack holds a

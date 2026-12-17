@@ -2669,3 +2669,53 @@ fn signed_orders_stand_push_prints_the_one_order_line() {
         assert!(!String::from_utf8_lossy(&o.stdout).contains("cake stand-push"));
     }
 }
+
+/// A target whose wip is the branch itself: `signed-orders --wip <commit>` lists the plan order at a
+/// cut origin's head is not, and Bobby's one signature pushes that commit to the branch (leased,
+/// origin's old commit kept) and then serves every slice.
+#[test]
+fn a_branch_wips_plan_order_at_an_unpushed_cut_pushes_it_then_serves() {
+    let w = world();
+    let wip = target_field(&w, "wip");
+    git(&w.work, &["push", "-q", "origin", "main:refs/heads/wip/bdelanghe"]);
+    let was = git(&w.work, &["rev-parse", "main"]);
+    target_wip(&w, "wip/bdelanghe");
+    let o = orders(&w, &["--repo", "o/r", "--wip", &wip, "--plan-order"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        out.contains(&format!(
+            "the wip wip/bdelanghe at {:?}: origin has {was}, pushed as {wip}: force-pushed first",
+            w.origin.display().to_string()
+        )),
+        "{out}"
+    );
+    let line = out.lines().last().unwrap().to_string();
+    assert!(
+        line.starts_with(&format!("cake serve o/r all 2 slices wip {wip} plan ")),
+        "{out}"
+    );
+    inbox(
+        &w,
+        &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": line})],
+    );
+    serve(&w);
+    let calls = std::fs::read_to_string(&w.log).unwrap();
+    assert_eq!(
+        git(&w.origin, &["rev-parse", "refs/heads/wip/bdelanghe"]),
+        wip,
+        "{calls}"
+    );
+    let backup = format!("refs/heads/backup/wip-origin-{}", &was[..12]);
+    assert_eq!(git(&w.work, &["rev-parse", &backup]), was, "{calls}");
+    assert!(calls.contains("bobby o/r: all 2 slices served"), "{calls}");
+    // a pinned target takes no --wip
+    target_wip(&w, &wip);
+    let o = orders(&w, &["--repo", "o/r", "--wip", &wip, "--plan-order"]);
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("--wip is for a target whose wip is a branch"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
