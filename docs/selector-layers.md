@@ -186,6 +186,31 @@ atom (selectors.md, What a selection is), and `ice`'s invariant is unchanged: ev
 changed line is owned once, by one slice or by the fridge. Paths reach the cut only
 through matches.
 
+### The stack and the lines no selector reaches
+
+- **Stack.** An intent tagged `after:<slug>` makes its quality's slice stand on that slice.
+  The plan writes the slices in that order, and `cake deps` does not re-chain a stack the
+  quals declare. A freeze is refused when an `after:` names no other slice, when one quality
+  names two, or when the tags form a cycle.
+- **New symbols follow their slice.** Some added lines are reached by no match: an enum
+  variant, a match arm, a list entry, a manifest line. Such a line goes to a slice when every
+  identifier it names that the base lacks also appears in some slice's own added lines. It
+  goes to the first slice in stack order by which all of those identifiers exist.
+  - A line that names no new identifier stays in the fridge, and so does a line naming one
+    that only the fridge has. A running total such as `last_seq: 136` is one of these.
+  - Whether the base holds a word is one `git grep -w -F` at the base commit.
+  - The report lists each line moved (`followed:`), and the fridge count still counts the rest.
+- **A call waits for what it calls.** A line a selector reaches can still name a new
+  identifier that a later slice defines: a one-line call into a later quality's code, placed
+  inside an earlier quality's handler. That line moves to the latest slice defining any new
+  identifier it names, so the earlier slice still builds.
+  - A line defines the word after `fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`,
+    `mod`, `function`, `class`, `interface` or `TABLE`. When several slices define one word,
+    the first in stack order counts. A line never moves for a word it defines itself.
+  - This is syntax only: no build and no type check. A moved line can leave the earlier slice
+    using a binding the line made, and then that slice fails its own CI. The `followed:` lines
+    in the report are where to look.
+
 ## Prior art, and what is taken
 
 - **SCIP symbols** (`scheme manager package version descriptors`). The `in` chain

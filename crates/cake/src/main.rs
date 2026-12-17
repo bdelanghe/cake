@@ -450,7 +450,8 @@ fn derived_plan_only(
                 .any(|c| n == c || n.starts_with(&format!("{c}.")))
         });
     }
-    let (t, rep) = cake_core::plan::from_intents_with_base(
+    let base_has = |w: &std::collections::BTreeSet<String>| tree::words_at(repo, &base_sha, w);
+    let (t, rep) = cake_core::plan::from_intents_at(
         &us,
         &records,
         base,
@@ -459,6 +460,7 @@ fn derived_plan_only(
         &names,
         &base_names,
         &sha,
+        &base_has,
     )?;
     let trunk = if base == "main" {
         None
@@ -469,7 +471,12 @@ fn derived_plan_only(
         Some(branch) => cake_core::plan::set_trunk(&t, base, &branch),
         None => t,
     };
-    let (text, chained) = chain(repo, base, wip, &us, text)?;
+    // a stack the quals declare (`after:`) is kept as declared: `cake deps` does not re-chain it
+    let (text, chained) = if rep.stack.is_empty() {
+        chain(repo, base, wip, &us, text)?
+    } else {
+        (text, vec![])
+    };
     Ok((text, rep, chained))
 }
 
@@ -480,6 +487,12 @@ fn say_derived(rep: &cake_core::plan::IntentReport, chained: &[(String, String)]
     }
     for (s, on) in chained {
         eprintln!("chained: {s} stands on {on} (cake deps: it needs it)");
+    }
+    for (s, on) in &rep.stack {
+        eprintln!("stacked: {s} stands on {on} (after:{on})");
+    }
+    for (s, l) in &rep.followed {
+        eprintln!("followed: {l} to {s} (a new symbol it names)");
     }
     for (s, n, f, a, b) in &rep.regions {
         eprintln!("  {s}: {n} is {f}:{a}-{b}");

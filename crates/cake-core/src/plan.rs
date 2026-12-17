@@ -445,6 +445,10 @@ pub struct IntentReport {
     /// (name, file) for data shared with unmatched items at the wip commit.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub shared_data: BTreeSet<(String, String)>,
+    /// (slice, the slice it stands on) for each `after:` tag: the stack the quals declare.
+    pub stack: Vec<(String, String)>,
+    /// (slice, `path:+n`): each line no selector reaches that followed a new symbol to a slice.
+    pub followed: Vec<(String, String)>,
 }
 
 /// One quality: the intents that share a `quality:<slug>` tag, the records tagged
@@ -455,6 +459,170 @@ struct Purpose<'a> {
     records: Vec<&'a crate::qual::Record>,
     names: Vec<String>,
     selectors: Vec<String>,
+    /// The slice it stands on, from its intents' `after:<slug>` tag: the slices form a stack.
+    after: Option<String>,
+}
+
+/// The identifiers of a line (letters, digits and `_`, not starting with a digit, three or more
+/// long): the words [`crate::tree::words_at`] looks for in the base, as `git grep -w` sees words.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| w.len() >= 3 && !w.as_bytes()[0].is_ascii_digit())
+}
+
+/// The names a line defines: the word after `fn`, `struct`, `enum`, `trait`, `type`, `const`,
+/// `static`, `mod`, `function`, `class`, `interface` or `TABLE` (past `IF NOT EXISTS`).
+fn defines(text: &str) -> Vec<&str> {
+    const KEYS: [&str; 13] = [
+        "fn", "struct", "enum", "trait", "type", "const", "static", "mod", "function", "class",
+        "interface", "TABLE", "table",
+    ];
+    const SKIP: [&str; 6] = ["IF", "NOT", "EXISTS", "if", "not", "exists"];
+    let toks: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    toks.iter()
+        .enumerate()
+        .filter(|(_, t)| KEYS.contains(*t))
+        .filter_map(|(k, _)| toks[k + 1..].iter().find(|n| !SKIP.contains(*n)).copied())
+        .collect()
+}
+
+/// New symbols follow their slice. An added line no selector reaches (not blank or brackets only,
+/// not in a `.qual`) goes to a slice when every word it names that the base lacks (`base_has`
+/// answers which the base holds) is a word of some slice's own added lines: to the first slice, in
+/// stack order, by which all of them exist. A line that names no new word, or one only the fridge
+/// has, stays in the fridge. A line a selector reaches moves up the stack when it names a new
+/// word ([`defines`]) first defined by a later slice: to the latest such slice, so a call into a
+/// later slice's code waits for it. A blank or bracket-only line between two lines this moves to
+/// one slice, or after the last of them in its hunk, goes with them. Returns each line moved, as
+/// (slice, `path:+n`).
+fn follow_new_symbols(
+    units: &[Unit],
+    owner: &mut [HunkOwner],
+    purposes: &[Purpose],
+    served: &dyn Fn(&str) -> bool,
+    base_has: &dyn Fn(&BTreeSet<String>) -> Result<BTreeSet<String>>,
+) -> Result<Vec<(String, String)>> {
+    let lines: Vec<Vec<crate::diff::Line>> = units.iter().map(crate::diff::lines).collect();
+    let at = |o: &HunkOwner, j: usize| match o {
+        HunkOwner::Whole(x) => *x,
+        HunkOwner::Lines(v) => v[j],
+    };
+    let open = |k: usize| served(&units[k].path) && !is_qual(&units[k].path);
+    let mut used: Vec<BTreeSet<&str>> = vec![BTreeSet::new(); purposes.len()];
+    // the first slice, in stack order, whose own added lines define a word
+    let mut defined: std::collections::BTreeMap<&str, usize> = Default::default();
+    let mut asked: BTreeSet<String> = BTreeSet::new();
+    for (k, ls) in lines.iter().enumerate().filter(|(k, _)| open(*k)) {
+        for (j, l) in ls.iter().enumerate().filter(|(_, l)| l.added) {
+            if !neutral(&l.text) {
+                asked.extend(words(&l.text).map(str::to_string));
+            }
+            if let Some(i) = at(&owner[k], j) {
+                used[i].extend(words(&l.text));
+                for w in defines(&l.text) {
+                    let d = defined.entry(w).or_insert(i);
+                    *d = (*d).min(i);
+                }
+            }
+        }
+    }
+    let first = |w: &str| (0..purposes.len()).find(|i| used[*i].contains(w));
+    let in_base = base_has(&asked)?;
+    let mut moved = vec![];
+    for (k, ls) in lines.iter().enumerate().filter(|(k, _)| open(*k)) {
+        let mut each: Vec<Option<usize>> = (0..ls.len()).map(|j| at(&owner[k], j)).collect();
+        let mut by_rule = vec![false; ls.len()];
+        for (j, l) in ls.iter().enumerate() {
+            if !l.added || neutral(&l.text) {
+                continue;
+            }
+            if let Some(a) = each[j] {
+                let own = defines(&l.text);
+                let later = words(&l.text)
+                    .filter(|w| !in_base.contains(*w) && !own.contains(w))
+                    .filter_map(|w| defined.get(w).copied())
+                    .max()
+                    .filter(|d| *d > a);
+                if let Some(d) = later {
+                    each[j] = Some(d);
+                    by_rule[j] = true;
+                    moved.push((
+                        purposes[d].id.clone(),
+                        format!("{}:+{}", units[k].path, l.n),
+                    ));
+                }
+                continue;
+            }
+            let fresh: Vec<&str> = words(&l.text).filter(|w| !in_base.contains(*w)).collect();
+            let slices: Option<Vec<usize>> = fresh.iter().map(|&w| first(w)).collect();
+            if let Some(i) = slices.and_then(|s| s.into_iter().max()) {
+                each[j] = Some(i);
+                by_rule[j] = true;
+                moved.push((
+                    purposes[i].id.clone(),
+                    format!("{}:+{}", units[k].path, l.n),
+                ));
+            }
+        }
+        if !by_rule.contains(&true) {
+            continue;
+        }
+        // a neutral line goes with the moved lines around it
+        for j in 0..ls.len() {
+            if each[j].is_some() || !ls[j].added || !neutral(&ls[j].text) {
+                continue;
+            }
+            let before = (0..j).rev().find(|b| !neutral(&ls[*b].text) || by_rule[*b]);
+            let after = (j + 1..ls.len()).find(|a| !neutral(&ls[*a].text));
+            let join = before
+                .filter(|b| by_rule[*b])
+                .filter(|b| after.is_none_or(|a| by_rule[a] && each[a] == each[*b]));
+            if let Some(b) = join {
+                each[j] = each[b];
+                by_rule[j] = true;
+            }
+        }
+        owner[k] = match each.first() {
+            Some(f) if each.iter().all(|o| o == f) => HunkOwner::Whole(*f),
+            _ => HunkOwner::Lines(each),
+        };
+    }
+    Ok(moved)
+}
+
+/// Order `purposes` so each stands after the one its `after:` names, keeping plan order
+/// otherwise. Refuses, naming it, an `after:` that names no other slice, and a cycle.
+fn stack<'a>(purposes: Vec<Purpose<'a>>, refused: &mut Vec<String>) -> Vec<Purpose<'a>> {
+    let ids: Vec<String> = purposes.iter().map(|p| p.id.clone()).collect();
+    for p in &purposes {
+        let stray = p.after.as_ref().filter(|a| **a == p.id || !ids.contains(a));
+        if let Some(a) = stray {
+            refused.push(format!("{}: after:{a} names no other slice", p.id));
+        }
+    }
+    let mut rest = purposes;
+    let mut out: Vec<Purpose> = vec![];
+    while !rest.is_empty() {
+        let ready = rest.iter().position(|p| {
+            p.after
+                .as_ref()
+                .is_none_or(|a| *a == p.id || !ids.contains(a) || out.iter().any(|q| q.id == *a))
+        });
+        match ready {
+            Some(k) => out.push(rest.remove(k)),
+            None => {
+                // sorted, so the message does not hang on plan order
+                let mut ring: Vec<&str> = rest.iter().map(|p| p.id.as_str()).collect();
+                ring.sort_unstable();
+                refused.push(format!("after: tags make a cycle: {}", ring.join(", ")));
+                out.append(&mut rest);
+            }
+        }
+    }
+    out
 }
 
 /// The wip lines a hunk spans: its added lines, else (a hunk that only removes) the line its
@@ -728,6 +896,7 @@ pub fn from_intents(
 }
 
 /// Derive a plan with base-side kind matches for removed lines.
+#[allow(clippy::too_many_arguments)]
 pub fn from_intents_with_base(
     units: &[Unit],
     records: &[crate::qual::Record],
@@ -737,6 +906,29 @@ pub fn from_intents_with_base(
     names: &crate::names::Names,
     base_names: &crate::names::Names,
     wip: &str,
+) -> Result<(String, IntentReport)> {
+    // every word is the base's: no line follows a new symbol
+    let all = |w: &BTreeSet<String>| -> Result<BTreeSet<String>> { Ok(w.clone()) };
+    from_intents_at(
+        units, records, base, repo, selectors, names, base_names, wip, &all,
+    )
+}
+
+/// The freeze: [`from_intents_with_base`], and then the lines no selector reaches follow the new
+/// symbols they name ([`follow_new_symbols`]); `base_has` says which words the base holds
+/// ([`crate::tree::words_at`] at the base). Slices whose intents carry `after:<slug>` stand on that
+/// slice, in that order, and are not chained by `cake deps`.
+#[allow(clippy::too_many_arguments)]
+pub fn from_intents_at(
+    units: &[Unit],
+    records: &[crate::qual::Record],
+    base: &str,
+    repo: Option<&str>,
+    selectors: &[String],
+    names: &crate::names::Names,
+    base_names: &crate::names::Names,
+    wip: &str,
+    base_has: &dyn Fn(&BTreeSet<String>) -> Result<BTreeSet<String>>,
 ) -> Result<(String, IntentReport)> {
     let nix_out = repo.is_some_and(crate::cut::is_empathic);
     let served = |p: &str| !(nix_out && crate::cut::is_empathic_nix(p));
@@ -795,12 +987,37 @@ pub fn from_intents_with_base(
                     records: vec![],
                     names: vec![],
                     selectors: vec![],
+                    after: None,
                 });
                 purposes.len() - 1
             }
         };
         purposes[at].intents.push(r);
     }
+    // the stack: a quality stands on the one its intents' `after:<slug>` tag names
+    for p in &mut purposes {
+        let mut afters: Vec<&str> = p
+            .intents
+            .iter()
+            .flat_map(|r| r.tags.iter().filter_map(|t| t.strip_prefix("after:")))
+            .collect();
+        afters.sort_unstable();
+        afters.dedup();
+        match afters.as_slice() {
+            [] => {}
+            [a] => p.after = Some(a.to_string()),
+            _ => untagged.push(format!(
+                "{}: after:{}: a slice stands on one slice",
+                p.id,
+                afters.join(" and after:")
+            )),
+        }
+    }
+    let mut purposes = stack(purposes, &mut untagged);
+    rep.stack = purposes
+        .iter()
+        .filter_map(|p| p.after.clone().map(|a| (p.id.clone(), a)))
+        .collect();
     for p in &mut purposes {
         let ids: Vec<String> = p.intents.iter().map(|r| r.id.clone()).collect();
         let tags: Vec<String> = ids.iter().map(|id| format!("intent:{id}")).collect();
@@ -885,6 +1102,9 @@ pub fn from_intents_with_base(
             Err(e) => refused.push(e),
         }
     }
+    if refused.is_empty() {
+        rep.followed = follow_new_symbols(units, &mut owner, &purposes, &served, base_has)?;
+    }
     if !refused.is_empty() {
         bail!(
             "base..{wip} is not cut, nothing derived:\n  {}",
@@ -939,6 +1159,7 @@ pub fn from_intents_with_base(
     if !meta.is_empty() {
         out += &format!("\n[meta]\n{meta}");
     }
+    let mut emitted: Vec<String> = vec![];
     for (i, p) in purposes.iter().enumerate() {
         let ids: Vec<String> = p.intents.iter().map(|r| r.id.clone()).collect();
         for r in &p.records {
@@ -951,6 +1172,15 @@ pub fn from_intents_with_base(
             rep.no_hunks.push((p.id.clone(), ids));
             continue;
         }
+        // it stands on the nearest slice below it in the stack that has hunks, else the base
+        let mut on = p.after.clone();
+        while let Some(a) = on.clone() {
+            if emitted.contains(&a) {
+                break;
+            }
+            on = purposes.iter().find(|q| q.id == a).and_then(|q| q.after.clone());
+        }
+        emitted.push(p.id.clone());
         out += &format!(
             "\n# from {}\n",
             p.records
@@ -970,7 +1200,7 @@ pub fn from_intents_with_base(
             "[[slice]]\nid = {}\nhead = {}\nbase = {}\ntake = [{}]\n",
             q(&p.id),
             q(&format!("quality/{}", p.id)),
-            q(base),
+            q(on.as_deref().unwrap_or(base)),
             list(&take)
         );
         if !p.selectors.is_empty() {
@@ -1339,5 +1569,352 @@ mod size_tests {
     fn line_selectors_count_each_line_of_a_range() {
         let ls = ["a.txt:-3".to_string(), "a.txt:-7-9".to_string(), "a.txt:+4-5".to_string()];
         assert_eq!(selected_lines(&ls), (2, 4));
+    }
+}
+
+#[cfg(test)]
+mod freeze_tests {
+    use super::*;
+    use crate::cut::Cut;
+
+    /// A hunk adding `lines` at wip line `plus`.
+    fn unit(path: &str, id: &str, plus: usize, lines: &[&str]) -> Unit {
+        Unit {
+            path: path.into(),
+            id: id.into(),
+            header: format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"),
+            body: format!("@@ -{},0 +{plus},{} @@\n", plus - 1, lines.len())
+                + &lines.iter().map(|l| format!("+{l}\n")).collect::<String>(),
+            whole_file: false,
+        }
+    }
+
+    fn intent(id: &str, subject: &str, tags: &[&str]) -> String {
+        serde_json::json!({"type": "annotation", "id": id, "subject": subject,
+            "created_at": "2026-12-17T00:00:00Z",
+            "body": {"kind": "intent", "summary": id, "tags": tags}})
+        .to_string()
+    }
+
+    /// Quote selectors `(name, path, exact)` resolved over `files`.
+    fn names(sels: &[(&str, &str, &str)], files: &[(&str, &str)]) -> crate::names::Names {
+        let mut reg = serde_json::json!({});
+        for (n, path, exact) in sels {
+            let (group, token) = n.split_once('.').unwrap();
+            if reg.get(group).is_none() {
+                reg[group] = serde_json::json!({});
+            }
+            reg[group][token] = serde_json::json!({"$description": format!("the {token}"),
+                "$value": [{"type": "quote", "path": path, "exact": exact}]});
+        }
+        crate::names::resolve_with(&reg.to_string(), |p| {
+            files
+                .iter()
+                .find(|(f, _)| *f == p)
+                .map(|(_, t)| t.to_string())
+        })
+        .unwrap()
+    }
+
+    const ORDERS: &str = "fn grant() { AuditKind::AdminRefund; }";
+    const CATALOG: &str = "fn publish() { AuditKind::PackPublished; }";
+
+    fn pay_names() -> crate::names::Names {
+        names(
+            &[
+                ("pay.orders", "src/orders.rs", ORDERS),
+                ("pay.catalog", "src/catalog.rs", CATALOG),
+            ],
+            &[
+                ("src/orders.rs", &format!("{ORDERS}\n")),
+                ("src/catalog.rs", &format!("{CATALOG}\n")),
+            ],
+        )
+    }
+
+    /// The pay quals: grant-once, then pack-catalog on it.
+    fn pay_records(catalog_tags: &[&str]) -> Vec<crate::qual::Record> {
+        crate::qual::parse(
+            &[
+                intent("i-orders", "pay.orders", &["quality:grant-once"]),
+                intent("i-catalog", "pay.catalog", catalog_tags),
+            ]
+            .join("\n"),
+        )
+    }
+
+    /// The base holds every word but the three the wip adds.
+    fn base_has(w: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let new = ["AdminRefund", "PackPublished", "QueueDrained"];
+        Ok(w.iter()
+            .filter(|x| !new.contains(&x.as_str()))
+            .cloned()
+            .collect())
+    }
+
+    fn freeze(units: &[Unit], records: &[crate::qual::Record]) -> Result<(String, IntentReport)> {
+        let n = pay_names();
+        from_intents_at(
+            units,
+            records,
+            "main",
+            None,
+            &[],
+            &n,
+            &Default::default(),
+            "wipsha",
+            &base_has,
+        )
+    }
+
+    fn pay_units() -> Vec<Unit> {
+        vec![
+            unit("src/orders.rs", "o1", 1, &[ORDERS]),
+            unit("src/catalog.rs", "c1", 1, &[CATALOG]),
+            unit(
+                "src/audit.rs",
+                "a1",
+                10,
+                &[
+                    "    AdminRefund,",
+                    "    PackPublished,",
+                    "    AdminRefund | PackPublished => true,",
+                    "    QueueDrained,",
+                    "    count: 7,",
+                ],
+            ),
+            unit(
+                "src/audit.rs",
+                "a2",
+                30,
+                &["    PackPublished => 2,", "    }"],
+            ),
+        ]
+    }
+
+    #[test]
+    fn an_after_tag_stacks_a_slice_on_the_one_it_names() {
+        let records = pay_records(&["quality:pack-catalog", "after:grant-once"]);
+        let (plan, rep) = freeze(&pay_units(), &records).unwrap();
+        let cut = Cut::parse(&plan).unwrap();
+        let stack: Vec<(&str, Option<&str>)> = cut
+            .slices
+            .iter()
+            .map(|s| (s.id.as_str(), s.base.as_deref()))
+            .collect();
+        assert_eq!(
+            stack,
+            [
+                ("grant-once", Some("main")),
+                ("pack-catalog", Some("grant-once"))
+            ]
+        );
+        assert_eq!(
+            rep.stack,
+            [("pack-catalog".to_string(), "grant-once".to_string())]
+        );
+    }
+
+    #[test]
+    fn an_after_tag_orders_the_stack_whatever_order_the_records_come_in() {
+        let records = crate::qual::parse(
+            &[
+                intent(
+                    "i-catalog",
+                    "pay.catalog",
+                    &["quality:pack-catalog", "after:grant-once"],
+                ),
+                intent("i-orders", "pay.orders", &["quality:grant-once"]),
+            ]
+            .join("\n"),
+        );
+        let (plan, _) = freeze(&pay_units(), &records).unwrap();
+        let ids: Vec<String> = Cut::parse(&plan)
+            .unwrap()
+            .slices
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, ["grant-once", "pack-catalog"]);
+    }
+
+    #[test]
+    fn an_after_tag_naming_no_slice_or_making_a_cycle_refuses_the_cut() {
+        let stray = pay_records(&["quality:pack-catalog", "after:migrations"]);
+        let e = format!("{:#}", freeze(&pay_units(), &stray).unwrap_err());
+        assert!(
+            e.contains("pack-catalog: after:migrations names no other slice"),
+            "{e}"
+        );
+
+        let ring = crate::qual::parse(
+            &[
+                intent(
+                    "i-orders",
+                    "pay.orders",
+                    &["quality:grant-once", "after:pack-catalog"],
+                ),
+                intent(
+                    "i-catalog",
+                    "pay.catalog",
+                    &["quality:pack-catalog", "after:grant-once"],
+                ),
+            ]
+            .join("\n"),
+        );
+        let e = format!("{:#}", freeze(&pay_units(), &ring).unwrap_err());
+        assert!(
+            e.contains("after: tags make a cycle: grant-once, pack-catalog"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_line_no_selector_reaches_follows_the_new_symbols_it_names() {
+        let records = pay_records(&["quality:pack-catalog", "after:grant-once"]);
+        let (plan, rep) = freeze(&pay_units(), &records).unwrap();
+        let followed: Vec<(&str, &str)> = rep
+            .followed
+            .iter()
+            .map(|(s, l)| (s.as_str(), l.as_str()))
+            .collect();
+        assert_eq!(
+            followed,
+            [
+                // its one new symbol exists from grant-once on
+                ("grant-once", "src/audit.rs:+10"),
+                ("pack-catalog", "src/audit.rs:+11"),
+                // it names grant-once's and pack-catalog's: the first slice holding both
+                ("pack-catalog", "src/audit.rs:+12"),
+                ("pack-catalog", "src/audit.rs:+30"),
+            ]
+        );
+        let cut = Cut::parse(&plan).unwrap();
+        let catalog = cut.slices.iter().find(|s| s.id == "pack-catalog").unwrap();
+        // the closing bracket after the moved line goes with it: the whole hunk is the slice's
+        assert!(
+            catalog.take.contains(&"src/audit.rs#a2".to_string()),
+            "{plan}"
+        );
+        // a new symbol only the fridge has, and a line naming no new word, stay in the fridge
+        assert_eq!(rep.fridge_lines, ["src/audit.rs:+13-14"], "{plan}");
+    }
+
+    #[test]
+    fn with_no_new_words_every_unreached_line_stays_in_the_fridge() {
+        let records = pay_records(&["quality:pack-catalog", "after:grant-once"]);
+        let n = pay_names();
+        let all = |w: &BTreeSet<String>| -> Result<BTreeSet<String>> { Ok(w.clone()) };
+        let (_, rep) = from_intents_at(
+            &pay_units(),
+            &records,
+            "main",
+            None,
+            &[],
+            &n,
+            &Default::default(),
+            "wipsha",
+            &all,
+        )
+        .unwrap();
+        assert!(rep.followed.is_empty());
+        assert_eq!(
+            rep.fridge_lines,
+            ["src/audit.rs:10-14", "src/audit.rs:30-31"]
+        );
+    }
+
+    #[test]
+    fn a_reached_line_calling_a_later_slices_new_fn_waits_for_that_slice() {
+        const BUY: &str = "fn buy() { let packs = catalog_packs(st); }";
+        const DEF: &str = "pub fn catalog_packs(st: &Store) -> Vec<Pack> { vec![] }";
+        let n = names(
+            &[
+                ("pay.orders", "src/orders.rs", ORDERS),
+                ("pay.buy", "src/orders.rs", BUY),
+                ("pay.catalog", "src/catalog.rs", DEF),
+            ],
+            &[
+                ("src/orders.rs", &format!("{ORDERS}\n\n\n\n{BUY}\n")),
+                ("src/catalog.rs", &format!("{DEF}\n")),
+            ],
+        );
+        let records = crate::qual::parse(
+            &[
+                intent("i-orders", "pay.orders", &["quality:grant-once"]),
+                intent("i-buy", "pay.buy", &["quality:grant-once"]),
+                intent(
+                    "i-catalog",
+                    "pay.catalog",
+                    &["quality:pack-catalog", "after:grant-once"],
+                ),
+            ]
+            .join("\n"),
+        );
+        let units = vec![
+            unit("src/orders.rs", "o1", 1, &[ORDERS]),
+            unit("src/orders.rs", "o2", 5, &[BUY]),
+            unit("src/catalog.rs", "c1", 1, &[DEF]),
+        ];
+        let new = |w: &BTreeSet<String>| -> Result<BTreeSet<String>> {
+            Ok(w.iter()
+                .filter(|x| !["AdminRefund", "catalog_packs"].contains(&x.as_str()))
+                .cloned()
+                .collect())
+        };
+        let (plan, rep) = from_intents_at(
+            &units,
+            &records,
+            "main",
+            None,
+            &[],
+            &n,
+            &Default::default(),
+            "wipsha",
+            &new,
+        )
+        .unwrap();
+        // grant-once's selector reaches the call, but pack-catalog defines what it calls
+        assert_eq!(
+            rep.followed,
+            [("pack-catalog".to_string(), "src/orders.rs:+5".to_string())]
+        );
+        let cut = Cut::parse(&plan).unwrap();
+        let take = |id: &str| cut.slices.iter().find(|s| s.id == id).unwrap().take.clone();
+        assert!(take("pack-catalog").contains(&"src/orders.rs#o2".to_string()), "{plan}");
+        assert!(!take("grant-once").contains(&"src/orders.rs#o2".to_string()), "{plan}");
+        // the defining line stays where its selector put it: its one hunk is the whole file
+        assert!(take("pack-catalog").contains(&"src/catalog.rs".to_string()), "{plan}");
+    }
+
+    #[test]
+    fn a_line_defining_a_name_is_read_past_if_not_exists() {
+        assert_eq!(defines("pub fn catalog_packs(st: &Store)"), ["catalog_packs"]);
+        assert_eq!(
+            defines("CREATE TABLE IF NOT EXISTS catalog_packs ("),
+            ["catalog_packs"]
+        );
+        assert_eq!(defines("export type Week = { n: number }"), ["Week"]);
+        assert!(defines("let packs = catalog_packs(st)?;").is_empty());
+    }
+
+    #[test]
+    fn a_line_two_quals_select_refuses_the_freeze_naming_both() {
+        let records = crate::qual::parse(
+            &[
+                intent("i-orders", "pay.orders", &["quality:grant-once"]),
+                intent(
+                    "i-again",
+                    "pay.orders",
+                    &["quality:stripe-only", "after:grant-once"],
+                ),
+            ]
+            .join("\n"),
+        );
+        let e = format!("{:#}", freeze(&pay_units(), &records).unwrap_err());
+        assert!(
+            e.contains("pay.orders: cited by grant-once and stripe-only"),
+            "{e}"
+        );
     }
 }
