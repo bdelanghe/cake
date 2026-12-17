@@ -476,9 +476,57 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| w.len() >= 3 && !w.as_bytes()[0].is_ascii_digit())
 }
 
+/// `text` with what its quotes hold blanked: `"…"`, `'…'` and `` `…` `` on the line, a quote
+/// with no partner left as it is. A word in a string (SQL's `'admin.refund'`, a log message) is
+/// data, not a name the code calls.
+fn unquoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(['"', '\'', '`']) {
+        let q = rest[i..].chars().next().unwrap_or('"');
+        match rest[i + 1..].find(q) {
+            Some(j) => {
+                out.push_str(&rest[..i]);
+                out.push(' ');
+                rest = &rest[i + 1 + j + 1..];
+            }
+            None => {
+                out.push_str(&rest[..=i]);
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A column a SQL `CREATE TABLE` body defines: a line `<name> <type> …` whose type is a SQL type
+/// (`event_id TEXT NOT NULL,`). A constraint line (`PRIMARY KEY (…)`) defines nothing.
+fn sql_column(text: &str) -> Option<&str> {
+    const TYPES: [&str; 26] = [
+        "TEXT", "INTEGER", "INT", "BIGINT", "SMALLINT", "REAL", "BLOB", "NUMERIC", "DECIMAL",
+        "BOOLEAN", "BOOL", "TIMESTAMP", "TIMESTAMPTZ", "DATE", "DATETIME", "VARCHAR", "CHAR",
+        "UUID", "JSON", "JSONB", "SERIAL", "BIGSERIAL", "DOUBLE", "FLOAT", "BYTEA", "TIME",
+    ];
+    const NOT: [&str; 7] = ["PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "CONSTRAINT", "KEY", "INDEX"];
+    let mut it = text.split_whitespace();
+    let name = it.next()?.trim_matches('"');
+    let ty = it.next()?;
+    let ty = ty
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let ident = !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (ident && !NOT.contains(&name.to_ascii_uppercase().as_str()) && TYPES.contains(&ty.as_str()))
+        .then_some(name)
+}
+
 /// The names a line defines: the word after `fn`, `struct`, `enum`, `trait`, `type`, `const`,
 /// `static`, `mod`, `function`, `class`, `interface`, `TABLE` (past `IF NOT EXISTS`) or `COLUMN`,
-/// and the name of a `pub` field (`pub name: T`, `pub(crate) name: T`).
+/// the name of a `pub` field (`pub name: T`, `pub(crate) name: T`), and a SQL column ([`sql_column`]).
 fn defines(text: &str) -> Vec<&str> {
     const KEYS: [&str; 15] = [
         "fn", "struct", "enum", "trait", "type", "const", "static", "mod", "function", "class",
@@ -504,6 +552,7 @@ fn defines(text: &str) -> Vec<&str> {
         .filter(|(_, t)| KEYS.contains(*t))
         .filter_map(|(k, _)| toks[k + 1..].iter().find(|n| !SKIP.contains(*n)).copied())
         .chain(field)
+        .chain(sql_column(text))
         .collect()
 }
 
@@ -564,7 +613,8 @@ fn replacing(ls: &[crate::diff::Line], j: usize) -> Vec<usize> {
 /// stack order, by which all of them exist. A line that names no new word, or one only the fridge
 /// has, stays in the fridge. A line a selector reaches moves up the stack when it names a new
 /// word ([`defines`]) first defined by a later slice: to the latest such slice, so a call into a
-/// later slice's code waits for it. A blank or bracket-only line between two lines this moves to
+/// later slice's code waits for it. Only its code counts, not what its quotes hold ([`unquoted`]):
+/// a SQL string naming `refund` is not a call to a later `fn refund`. A blank or bracket-only line between two lines this moves to
 /// one slice, or after the last of them in its hunk, goes with them. A removed line no selector
 /// reaches goes with the added lines that replace it (its run of changes, no context between),
 /// when this moved them all to one slice: an edited line moves whole, never added twice.
@@ -621,7 +671,8 @@ fn follow_new_symbols(
             }
             if let Some(a) = each[j] {
                 let own = defines(&l.text);
-                let later = words(&l.text)
+                let code = unquoted(&l.text);
+                let later = words(&code)
                     .filter(|w| !in_base.contains(*w) && !own.contains(w))
                     .filter_map(|w| defined.get(w).copied())
                     .max()
@@ -2317,6 +2368,89 @@ mod freeze_tests {
         assert!(!take("grant-once").contains(&"src/orders.rs#o2".to_string()), "{plan}");
         // the defining line stays where its selector put it: its one hunk is the whole file
         assert!(take("pack-catalog").contains(&"src/catalog.rs".to_string()), "{plan}");
+    }
+
+    #[test]
+    fn a_reached_sql_line_stays_when_a_later_slice_only_names_its_column_or_quotes_it() {
+        // the clax pay stack: grant-once creates payment_events.event_id and writes an audit kind
+        // in a SQL string; stripe-only adds `fn refund`, admin-read-only a `pub event_id` field
+        const COL: &str = "event_id TEXT NOT NULL CHECK (event_id <> ''),";
+        const KEY: &str = "PRIMARY KEY (provider, event_id)";
+        const CREDIT: &str = "let kind = \"admin.refund\";";
+        const REFUND: &str = "pub fn refund() {}";
+        const FIELD: &str = "pub event_id: String,";
+        let n = names(
+            &[
+                ("pay.col", "src/migrations.rs", COL),
+                ("pay.key", "src/migrations.rs", KEY),
+                ("pay.credit", "src/credits.rs", CREDIT),
+                ("pay.refund", "src/refund.rs", REFUND),
+                ("pay.field", "src/admin.rs", FIELD),
+            ],
+            &[
+                ("src/migrations.rs", &format!("{COL}\n\n\n\n{KEY}\n")),
+                ("src/credits.rs", &format!("{CREDIT}\n")),
+                ("src/refund.rs", &format!("{REFUND}\n")),
+                ("src/admin.rs", &format!("{FIELD}\n")),
+            ],
+        );
+        let records = crate::qual::parse(
+            &[
+                intent("i-col", "pay.col", &["quality:grant-once"]),
+                intent("i-key", "pay.key", &["quality:grant-once"]),
+                intent("i-credit", "pay.credit", &["quality:grant-once"]),
+                intent(
+                    "i-refund",
+                    "pay.refund",
+                    &["quality:stripe-only", "after:grant-once"],
+                ),
+                intent(
+                    "i-field",
+                    "pay.field",
+                    &["quality:admin-read-only", "after:stripe-only"],
+                ),
+            ]
+            .join("\n"),
+        );
+        let units = vec![
+            unit("src/migrations.rs", "m1", 1, &[COL]),
+            unit("src/migrations.rs", "m2", 5, &[KEY]),
+            unit("src/credits.rs", "c1", 1, &[CREDIT]),
+            unit("src/refund.rs", "r1", 1, &[REFUND]),
+            unit("src/admin.rs", "a1", 1, &[FIELD]),
+        ];
+        let new = |w: &BTreeSet<String>| -> Result<BTreeSet<String>> {
+            Ok(w.iter()
+                .filter(|x| !["event_id", "refund", "provider"].contains(&x.as_str()))
+                .cloned()
+                .collect())
+        };
+        let (plan, rep) = from_intents_at(
+            &units,
+            &records,
+            "main",
+            None,
+            &[],
+            &n,
+            &Default::default(),
+            "wipsha",
+            &new,
+        )
+        .unwrap();
+        assert!(rep.followed.is_empty(), "{:?}", rep.followed);
+        let cut = Cut::parse(&plan).unwrap();
+        let has = |id: &str, path: &str| {
+            let s = cut.slices.iter().find(|s| s.id == id).unwrap();
+            s.take.iter().any(|t| t.starts_with(path))
+        };
+        for path in ["src/migrations.rs", "src/credits.rs"] {
+            assert!(has("grant-once", path), "{plan}");
+            assert!(!has("stripe-only", path), "{plan}");
+            assert!(!has("admin-read-only", path), "{plan}");
+        }
+        assert_eq!(defines(COL), ["event_id"]);
+        assert!(defines(KEY).is_empty());
+        assert_eq!(unquoted(CREDIT), "let kind =  ;");
     }
 
     #[test]
