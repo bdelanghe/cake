@@ -27,7 +27,7 @@
         in {
           inherit deps;
           # What a consumer runs: the `cake` binary alone, with no test run. Flakes that only call cake (the per-wip
-          # flakes `cut` generates) take this one; `default` stays the whole workspace with its tests, built by CI.
+          # flakes `cut` generates) take this one; `default` is the whole workspace, no tests either (see below).
           # It shares `deps`, so only the `cake` crate compiles on a new commit, and CI pushes it to the binary cache.
           cli = craneLib.buildPackage (common // {
             cargoArtifacts = deps;
@@ -43,10 +43,10 @@
             # crane's dummy manifests drop `required-features`, so the deps carry an empty stand-in `fakehub`. Cargo
             # does not rebuild it here (feature `fake` is off), and tests/cake.rs would run it instead of skipping.
             preBuild = "rm -f target/release/fakehub";
-            # (no ps: the run records read a pid's start time and command line from /proc on
-            # Linux, and macOS has its own /bin/ps; crates/cake/src/runs.rs)
-            # ssh-keygen: signed-serve's tests sign and verify with a throwaway ssh key
-            nativeCheckInputs = [ pkgs.git pkgs.openssh ];
+            # No test run in the package (2026-12-17): the tests run in cake's own CI, `unit` (the whole workspace),
+            # `sign` and `standing` in .github/workflows/check.yml, on every pull request. Running them again here meant
+            # every consumer (home's closure build) recompiled the tests in release and ran the suite before it could switch.
+            doCheck = false;
           });
         };
       # The design system's Storybook as a static site, built from this commit alone: the parts this very cake writes
