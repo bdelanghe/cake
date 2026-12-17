@@ -22,6 +22,50 @@ pub(crate) fn git(
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Which of `words` occur as a whole word in some text file of `commit`'s tree
+/// (`git grep -I -h -o -w -F`, the words fed on stdin). Exit 1, no file names one, is an empty set.
+pub fn words_at(
+    repo: &Path,
+    commit: &str,
+    words: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<String>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    if words.is_empty() {
+        return Ok(Default::default());
+    }
+    let patterns: String = words.iter().map(|w| format!("{w}\n")).collect();
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["grep", "-I", "-h", "-o", "-w", "-F", "-f", "-", commit])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run git grep")?;
+    let mut input = child.stdin.take().context("git grep stdin")?;
+    let out = std::thread::scope(|s| {
+        let feed = s.spawn(move || input.write_all(patterns.as_bytes()));
+        let out = child.wait_with_output();
+        let _ = feed.join();
+        out
+    })
+    .context("run git grep")?;
+    match out.status.code() {
+        Some(0) | Some(1) => {}
+        _ => bail!(
+            "git grep at {commit}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|w| words.contains(*w))
+        .map(str::to_string)
+        .collect())
+}
+
 /// [`git`] with bytes in and out (a blob is not always text).
 pub(crate) fn git_bytes(
     repo: &Path,
