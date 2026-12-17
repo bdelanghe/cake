@@ -18,8 +18,10 @@ const WORKER: &str = "__box-worker";
 /// The repositories the box has a bare repository for, and where: `cake box fetch` reads nothing else.
 const FETCHABLE: &[(&str, &str)] = &[("empathic/clax", BARE)];
 /// Where a fetched branch lands in the box's bare repository: never `refs/heads/`, so `absorb-wip`
-/// and `scratch/*`, the box's own branches, are never moved by a fetch.
-const FETCHED: &str = "refs/remotes/github/";
+/// and `scratch/*`, the box's own branches, are never moved by a fetch. The namespace is cake's: the
+/// box talks to GitHub only through cake, as a proxy, never directly (Bobby 2026-12-17), so it has
+/// no github remote, not even in a ref name.
+const FETCHED: &str = "refs/remotes/cake/";
 const CHECKS: &[(&str, &[&str])] = &[
     (
         "node",
@@ -150,7 +152,7 @@ fn checked_branch(branch: &str) -> Result<&str> {
 
 /// `cake box fetch <owner/repo> <branch>`: the box reads a GitHub branch with no credential of its
 /// own. cake updates its mirror of the repository from `origin` (on this side), then pushes the
-/// branch from the mirror to `refs/remotes/github/<branch>` in the box's bare repository, over the
+/// branch from the mirror to `refs/remotes/cake/<branch>` in the box's bare repository, over the
 /// same route `cake box push` uses. Forced, as `git fetch` updates a remote-tracking ref; never a
 /// branch of the box's own.
 fn fetch_plan_at(repo: &str, branch: &str, apply: bool, origin: String, mirror: PathBuf) -> Result<Plan> {
@@ -523,7 +525,7 @@ mod tests {
                 "--no-follow-tags",
                 "--",
                 "ssh://work-goal1-claxbot-pay@planar-jump/home/bobby/clax.git",
-                "+refs/heads/wip/bdelanghe:refs/remotes/github/wip/bdelanghe",
+                "+refs/heads/wip/bdelanghe:refs/remotes/cake/wip/bdelanghe",
             ]
         );
         Ok(())
@@ -559,7 +561,7 @@ mod tests {
                 .execute(|argv| to_local_box(argv, &stand_in))
         };
         run()?;
-        let fetched = "refs/remotes/github/wip/bdelanghe";
+        let fetched = "refs/remotes/cake/wip/bdelanghe";
         assert_eq!(git_in(&stand_in, &["rev-parse", fetched]), one);
         assert_eq!(
             git_in(&stand_in, &["for-each-ref", "--format=%(refname)", "refs/heads/"]),
@@ -575,6 +577,36 @@ mod tests {
         run()?;
         assert_eq!(git_in(&stand_in, &["rev-parse", fetched]), again);
         assert_eq!(git_in(&stand_in, &["rev-parse", "refs/heads/absorb-wip"]), one);
+        // the box is pushed to; it is given no remote, so it has nothing to reach GitHub with
+        assert_eq!(git_in(&stand_in, &["remote"]), "");
+        assert!(!git_in(&stand_in, &["config", "--list"]).contains("github.com"));
+        Ok(())
+    }
+
+    /// "as a proxy never directly" (Bobby 2026-12-17): every Operation's argv names the box by its
+    /// ssh route and cake's own ref namespace, and no GitHub URL or host, for any repo or branch.
+    #[test]
+    fn the_box_reaches_github_only_through_cake_never_directly() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let box_url = format!("ssh://{BOX}@{ROUTE}{BARE}");
+        assert!(!box_url.to_lowercase().contains("github"), "{box_url}");
+        // even when cake's own mirror is later fed over https from GitHub, that URL stays on this side
+        let origin = "https://github.com/empathic/clax.git".to_string();
+        let plans = [
+            fetch_plan_at("empathic/clax", "wip/bdelanghe", false, origin.clone(), temp.path().join("m.git"))?,
+            fetch_plan_at("empathic/clax", "main", true, origin, temp.path().join("m.git"))?,
+            plan(&[trunk::PUSH_VERB, "absorb-wip", "--lease", LEASE])?,
+            plan(&["run", "clax-check-1", "--", "clax-check"])?,
+            plan(&["status", "clax-check-1"])?,
+        ];
+        for p in &plans {
+            let argv = p.argv().join(" ").to_lowercase();
+            assert!(!argv.contains("github.com") && !argv.contains("api.github") && !argv.contains("git@github"), "{argv}");
+            assert!(!argv.contains("refs/remotes/github"), "{argv}");
+        }
+        let fetch = plans[0].argv();
+        assert_eq!(fetch[fetch.len() - 2], box_url, "the push-down goes to the box over its ssh route");
+        assert!(fetch.last().unwrap().ends_with(":refs/remotes/cake/wip/bdelanghe"));
         Ok(())
     }
 
