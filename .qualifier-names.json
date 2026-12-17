@@ -84,9 +84,9 @@
     }
   },
   "box": {
-    "$description": "A user's push, run and status Operations for the cake-box",
+    "$description": "A user's leased push Operation for the cake-box",
     "jumphost": {
-      "$description": "The default dry run and exact command arguments for a leased scratch push and fixed detached checks through planar-jump",
+      "$description": "The default dry run and exact command arguments for a leased scratch push through planar-jump",
       "$value": [
         {
           "type": "file",
