@@ -160,10 +160,19 @@ jobs:
   # `test` only, so the merge gate stays the fast static one, but a pull request's new tests now run before the merge
   # instead of first on main (2026-12-09: the cake shop PRs added tests that only compiled on their PRs). Off the wip
   # (a wip push runs only `test` and `eat`, so the newest wip is eaten in minutes).
+  #
+  # Fast (2026-12-17, run 50130382792: `cargo test` 232 s on a full cache hit): ~72 s compiling the workspace crates
+  # (the cache holds only the dependencies) and ~159 s running about 60 test binaries one after another. nextest runs
+  # every test of every binary in parallel; line tables instead of full debug info cut codegen and linking of the
+  # test binaries. Doc-tests are not nextest's, so `cargo test --doc` runs them after: every test still runs.
   unit:
     if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # file:line in backtraces stays; variable and type info goes. CI only: local and nix builds keep the default.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       # actions/checkout v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -173,22 +182,32 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       # Swatinem/rust-cache v2.9.3
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - name: cargo test
-        run: cargo test --workspace --all-features --locked
+      # cargo-nextest from nixpkgs as cake's flake.lock pins it (no new action, no unpinned download): the same
+      # install-nix-action `test` and `nix` use, then the binary cache's build of nixpkgs#cargo-nextest on PATH.
+      # cachix/install-nix-action v32.1.0 (flakes on)
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+      - name: cargo-nextest (nixpkgs, pinned by flake.lock)
+        run: |
+          nix build --inputs-from . nixpkgs#cargo-nextest --out-link "$RUNNER_TEMP/nextest"
+          echo "$RUNNER_TEMP/nextest/bin" >> "$GITHUB_PATH"
+      - name: cargo nextest (the workspace tests, in parallel)
+        run: cargo nextest run --workspace --all-features --locked --no-fail-fast
+      - name: cargo test --doc (the doc-tests nextest does not run)
+        run: cargo test --doc --workspace --all-features --locked
 
   # On main after a merge only, never on a pull request or the wip. A red build here shows on main before
   # bdelanghe/home's cake pin moves to it; the pin bump must wait for this job to pass on its commit.
   #
-  # The flake's package, built the way bdelanghe/home builds it: `nix build` runs the workspace tests inside the nix
-  # sandbox (no network, no HOME, only nativeCheckInputs on PATH). A test that leans on a program the sandbox lacks
-  # passes `cargo test` above and fails here, in cake's own CI, instead of in the machine build that pins cake
-  # (2026-12-01: the stand test called perl and turned home's main red).
+  # The flake's package, built the way bdelanghe/home builds it. The package runs no tests (flake.nix `doCheck = false`):
+  # `unit`, `sign` and `standing` run them on every pull request.
   #
-  # On main, every push. On a pull request the job always reports, and builds only when the change touches what the
-  # nix build is made from and nothing else tests: the flake, its lock, nix/, or the Storybook's npm manifest and lock
-  # (their hash is in flake.nix). So a flake change is built before it lands, and any other pull request spends seconds.
+  # On main only, every push: main is cake's release (home's pin moves to a main commit once this passes). No package
+  # build on a pull request (Bobby, 2026-12-17: "no build should happen on CI pr for cake only on release"); `test`
+  # still evaluates the flake there (`nix flake check --no-build`). What that gives up: a pull request that breaks the
+  # nix build itself is found here, on main after the merge, not before it. (The `want` step below always says yes on
+  # a push; it only weighed pull requests.)
   nix:
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -213,7 +232,7 @@ jobs:
       # cachix/install-nix-action v32.1.0 (flakes on)
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
         if: steps.want.outputs.run == 'true'
-      - name: nix build (the package, with its tests)
+      - name: nix build (the package)
         if: steps.want.outputs.run == 'true'
         run: nix build --print-build-logs .#default
       # The smoke test of the BUILT binary (a green test run does not prove the packaged CLI starts): the cake/self
