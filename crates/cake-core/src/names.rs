@@ -11,7 +11,10 @@
 //! file does not parse cleanly, finds nothing and says so. Pathless `kind` selectors
 //! read only the candidate files whose text holds the name they look for: a file that never
 //! names it has no match and cannot hide one, so it is not parsed, and a file of those that does
-//! not parse cleanly refuses the selector. Those selectors
+//! not parse cleanly refuses the selector. A selector no name narrows (a `test` title, a
+//! `pattern`) reads every candidate instead, so a TypeScript or JavaScript file of them that does
+//! not parse cleanly is skipped, not read, and named in the derived plan with its first error
+//! line; the selector still refuses when nothing else matches. Those selectors
 //! pin matches in the derived plan. A `refined_by` query only narrows places inside its
 //! selector's (a SQL statement inside a Rust
 //! string): no hunk meets the refined place without meeting the outer one, so the outer place is
@@ -29,7 +32,8 @@ use serde_json::Value;
 
 use crate::selector::attachments::{self, Span};
 use crate::selector::{
-    KindSelector, Lang, MarkdownSource, RustSource, ScriptSource, SqlFile, WholeFile, find_places,
+    KindSelector, Lang, MarkdownSource, RustSource, ScriptSource, SqlFile, Unclean, WholeFile,
+    find_places,
 };
 use crate::tree::{git, git_bytes};
 
@@ -61,6 +65,10 @@ pub struct Found {
     /// The pathless matches pinned by freeze.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub matches: Vec<Match>,
+    /// The TypeScript or JavaScript files a `test` or `pattern` selector did not read because
+    /// they do not parse cleanly, each as `path:line` of its first syntax error.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_unclean: Vec<String>,
     #[serde(skip)]
     pathless: bool,
     /// Why it found nothing, when it found nothing.
@@ -915,6 +923,7 @@ fn resolve_kind<'a>(
         let selector = KindSelector::read(value)?;
         let tree = tree.context("a kind selector needs a commit tree")?;
         let mut errors = vec![];
+        let mut skipped = vec![];
         let mut handlers = BTreeSet::new();
         let mut pin = |file: &'a SourceFile<'a>, span: Span<'a>, module_file| {
             found.matches.push(Match::new(
@@ -1006,6 +1015,17 @@ fn resolve_kind<'a>(
                 Ok(Source::Markdown(src)) => {
                     src.find(&selector, file.stem(), package, markdown_npm)
                 }
+                // a selector no text gate narrows reads every script, and does not hang on one
+                // that does not parse: it is skipped and named in the plan, and the selector
+                // still refuses when nothing else matches
+                Err(e)
+                    if selector.name_in_text().is_none()
+                        && e.downcast_ref::<Unclean>().is_some() =>
+                {
+                    let line = e.downcast_ref::<Unclean>().map_or(0, |u| u.line);
+                    skipped.push(format!("{}:{line}", file.path));
+                    continue;
+                }
                 Err(e) => {
                     errors.push(format!("{}: {e:#}", file.path));
                     continue;
@@ -1047,8 +1067,14 @@ fn resolve_kind<'a>(
                 }
             }
         }
-        if count == 0 {
+        found.skipped_unclean = skipped;
+        if count == 0 && found.skipped_unclean.is_empty() {
             errors.push("resolves to nothing (0 matches)".into());
+        } else if count == 0 {
+            errors.push(format!(
+                "resolves to nothing (0 matches); skipped unclean: {}",
+                found.skipped_unclean.join(", ")
+            ));
         } else if selector.expects_one() && count > 1 {
             let candidates: Vec<_> = found
                 .matches
@@ -3046,9 +3072,9 @@ test("selected", async () => {
     }
 
     #[test]
-    fn an_exempt_selector_still_refuses_over_an_unclean_file() {
+    fn an_exempt_selector_skips_an_unclean_script_and_names_it() {
         let d = repo(&[
-            ("web/broken.ts", "fn( {\n"),
+            ("web/broken.ts", "const a = 1;\nconst b = 2;\nconst c = (;\n"),
             ("web/ok.test.ts", "test('can\\x20ship', () => {});\n"),
             ("good.rs", "fn valid() {}\n"),
         ]);
@@ -3057,20 +3083,59 @@ test("selected", async () => {
             &[
                 ("title", json!({"kind": "test", "name": "can ship"})),
                 ("pattern", json!({"kind": "fn", "pattern": "^valid$"})),
-                ("valid", json!({"kind": "fn", "name": "valid"})),
+                ("lost", json!({"kind": "test", "name": "never written"})),
             ],
         );
         let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
         // the test title is spelled with an escape: the file is still read and matched
         assert_eq!(names["title"].selectors[0].matches.len(), 1);
+        // a clean file matches; the unclean one is not read, and is named with its first error
         for exempt in ["title", "pattern"] {
-            let error = check(&names, &[exempt]).unwrap_err().to_string();
-            assert!(
-                error.contains("web/broken.ts: typescript does not parse cleanly"),
-                "{exempt}: {error}"
-            );
+            check(&names, &[exempt]).unwrap();
+            let skipped = &names[exempt].selectors[0].skipped_unclean;
+            assert_eq!(skipped.len(), 1, "{exempt}: {skipped:?}");
+            assert!(skipped[0].starts_with("web/broken.ts:"), "{exempt}: {skipped:?}");
         }
-        check(&names, &["valid"]).unwrap();
+        // with only the unclean file left, the selector still refuses, naming what it skipped
+        let error = check(&names, &["lost"]).unwrap_err().to_string();
+        assert!(
+            error.contains("resolves to nothing (0 matches); skipped unclean: web/broken.ts:"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_exempt_selector_still_refuses_over_unclean_rust() {
+        let d = repo(&[("good.rs", "fn valid() {}\n"), ("bad.rs", "fn broken(\n")]);
+        let file = registry(
+            d.path(),
+            &[("pattern", json!({"kind": "fn", "pattern": "^valid$"}))],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        let error = check(&names, &["pattern"]).unwrap_err().to_string();
+        assert!(error.contains("bad.rs: rust does not parse cleanly"), "{error}");
+        assert!(names["pattern"].selectors[0].skipped_unclean.is_empty());
+    }
+
+    #[test]
+    fn the_derived_plan_names_the_scripts_a_test_selector_skipped() {
+        let d = repo(&[
+            ("web/pay.test.ts", "describe(\"buys credits\", () => {});\n"),
+            ("web/broken.test.ts", "describe(\"buys credits\", () => { (; });\n"),
+        ]);
+        let records = crate::qual::parse(
+            r#"{"metabox":"1","type":"annotation","subject":"buys","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"intent","body":{"kind":"intent","summary":"Buys","tags":["quality:buys"]}}"#,
+        );
+        let file = registry(
+            d.path(),
+            &[("buys", json!({"kind": "test", "name": "buys credits"}))],
+        );
+        let names = resolve_at(Some(&file), d.path(), "HEAD").unwrap();
+        let (plan, report) =
+            crate::plan::from_intents(&[], &records, "main", None, &[], &names, "HEAD").unwrap();
+        assert_eq!(report.matches.len(), 1, "{plan}");
+        assert_eq!(report.matches[0].file, "web/pay.test.ts");
+        assert!(plan.contains("# buys: skipped unclean web/broken.test.ts:1\n"), "{plan}");
     }
 
     #[test]

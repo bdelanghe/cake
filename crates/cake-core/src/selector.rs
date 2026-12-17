@@ -546,7 +546,7 @@ pub(crate) use {
     markdown::MarkdownSource,
     rust::RustSource,
     sql::SqlFile,
-    web::{ScriptSource, WholeFile},
+    web::{ScriptSource, Unclean, WholeFile},
 };
 
 fn parse_clean(lang: Lang, src: &str) -> Result<StrDoc<Lang>> {
