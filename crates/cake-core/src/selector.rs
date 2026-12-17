@@ -537,11 +537,13 @@ const LEADING: [&str; 6] = ["line_comment", "block_comment", "attribute_item", "
 
 pub(crate) mod attachments;
 mod kind;
+mod markdown;
 mod rust;
 mod sql;
 mod web;
 pub(crate) use {
     kind::KindSelector,
+    markdown::MarkdownSource,
     rust::RustSource,
     sql::SqlFile,
     web::{ScriptSource, WholeFile},
