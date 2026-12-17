@@ -31,6 +31,13 @@
 //! `cake_core::trunk::wip_push_args` (never a trunk), and only on bobby's own order; origin moved
 //! since the listing refuses the whole order with nothing sent.
 //!
+//! A target whose `wip` is itself a branch (`wip = "wip/<name>"`) is that branch's wip too: its plan
+//! order names a wip commit, which need not be origin's head (`signed-orders --wip <commit>` lists
+//! one for a cut not pushed yet, which must be in the serving clone). The order's hash covers the
+//! branch, origin's commit and the named one, and carrying it out force-pushes the named commit there
+//! first, by the same leased push on bobby's own order alone, origin's old commit kept on
+//! `backup/wip-origin-*` before it is sent. One signature both moves the wip and serves the slices.
+//!
 //! A top-level `senders = [...]` in the targets file widens who may order (default `["bobby"]`):
 //! serving only opens a PR, which is easy to pull back, and merging still needs Bobby's approval.
 //!
@@ -727,7 +734,9 @@ pub fn plan_order_hash(requests_sha256: &str, wip: &WipPush, branches: &[Branch]
 /// and a push that would drop commits from origin's wip that no `backup/wip-*` branch keeps.
 /// Run when the order is listed and again when it is carried out, before anything is sent.
 fn wip_of(t: &Target, repo: &str) -> Result<WipPush> {
-    let Some(branch) = &t.branch else {
+    // a target whose `wip` is a branch pushes there: an order may name a commit origin's head is
+    // not (a cut not pushed yet), and carrying it out puts that commit there first
+    let Some(branch) = t.branch.as_ref().or(t.wip_branch.as_ref()) else {
         return Ok(WipPush {
             commit: t.wip.clone(),
             ..Default::default()
@@ -791,7 +800,9 @@ fn wip_of(t: &Target, repo: &str) -> Result<WipPush> {
     .filter(|l| l.starts_with("backup/wip-"))
     .map(String::from)
     .collect();
-    if w.lost > 0 && w.kept.is_empty() {
+    // a branch-mode wip is the cut each order names: origin's commits it lacks are kept on
+    // `backup/wip-origin-*` in the serving clone by the push itself (`push_wip`), before it is sent
+    if w.lost > 0 && w.kept.is_empty() && t.wip_branch.is_none() {
         bail!(
             "origin's {branch} ({was}) has {} commit(s) the pinned wip {} lacks, and no backup/wip-* branch in {} keeps it: the force-push would drop them. Stand the wip over origin's (cake stand --apply keeps origin's commit on a backup), pin it and list again; there is no plan order",
             w.lost,
