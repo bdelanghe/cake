@@ -7,7 +7,7 @@ use tree_sitter::Node;
 
 use super::kind::{Kind, KindSelector, Scope, children, nodes};
 use super::sql::{self, SqlSource};
-use super::{Lang, kind_place, parse_clean};
+use super::{Lang, kind_place, last_line, parse_clean};
 
 impl KindSelector {
     fn matches(&self, node: Node<'_>, src: &str) -> bool {
@@ -209,12 +209,15 @@ impl RustSource {
         let src = self.doc.src.as_str();
         nodes(self.doc.tree.root_node())
             .filter_map(|node| {
-                let handler = route_call(node, src, selector)?;
+                let (route, handler) = route_call(node, src, selector)?;
                 if !selector.inside_rust(node, src, package, modules) {
                     return None;
                 }
-                let (first, last) = kind_place(node, src);
-                Some(((first, last, &src[node.byte_range()]), handler))
+                // A later route of a chain is only its own `.route(...)`, so chained routes
+                // never overlap.
+                let (first, _) = kind_place(route, src);
+                let text = &src[route.start_byte()..node.end_byte()];
+                Some(((first, last_line(node), text), handler))
             })
             .collect()
     }
@@ -289,11 +292,14 @@ impl RustSource {
     }
 }
 
-fn route_call<'s>(
-    node: Node<'_>,
+/// A `.route(url, method(handler))` call the selector names: where its place starts (the call,
+/// or its dot when an earlier route precedes it in the chain), and the handler when it is a
+/// bare name.
+fn route_call<'t, 's>(
+    node: Node<'t>,
     src: &'s str,
     selector: &KindSelector,
-) -> Option<Option<&'s str>> {
+) -> Option<(Node<'t>, Option<&'s str>)> {
     if node.kind() != "call_expression" {
         return None;
     }
@@ -302,6 +308,15 @@ fn route_call<'s>(
     if function.kind() != "field_expression" || &src[field.byte_range()] != "route" {
         return None;
     }
+    // The first route of a chain keeps its whole call, receiver included, and with it the
+    // comments above its statement. A later route's call holds the routes before it, so its
+    // place starts at its own dot.
+    let receiver = function.child_by_field_name("value")?;
+    let start = if nodes(receiver).any(|n| calls_route(n, src)) {
+        field.prev_sibling().filter(|n| n.kind() == ".").unwrap_or(field)
+    } else {
+        node
+    };
     let mut args = children(node.child_by_field_name("arguments")?);
     let url = args.next().filter(|n| is_string(*n, src))?;
     let routing = args.next().filter(|n| n.kind() == "call_expression")?;
@@ -322,7 +337,18 @@ fn route_call<'s>(
     if args.next().is_some() {
         return None;
     }
-    Some((handler.kind() == "identifier").then(|| &src[handler.byte_range()]))
+    Some((
+        start,
+        (handler.kind() == "identifier").then(|| &src[handler.byte_range()]),
+    ))
+}
+
+fn calls_route(node: Node<'_>, src: &str) -> bool {
+    node.kind() == "call_expression"
+        && node
+            .child_by_field_name("function")
+            .and_then(|function| function.child_by_field_name("field"))
+            .is_some_and(|field| &src[field.byte_range()] == "route")
 }
 
 fn is_string(node: Node<'_>, src: &str) -> bool {
