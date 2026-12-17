@@ -448,8 +448,13 @@ pub struct IntentReport {
     /// (slice, the slice it stands on) for each `after:` tag: the stack the quals declare.
     pub stack: Vec<(String, String)>,
     /// (slice, `path:+n`): each line no selector reaches that followed a new symbol to a slice, and
-    /// (slice, `path:-n`) each removed line that went with the added lines replacing it.
+    /// (slice, `path:-n`) each removed line that went with the added lines replacing it. The slice
+    /// is `fridge` for a reached line that left its slice for the fridge.
     pub followed: Vec<(String, String)>,
+    /// (slice, `path:+n`, word): each line left in its slice though it names a word only the fridge
+    /// defines, because it is not a whole line ([`whole_line`]): moving it would break the code.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<(String, String, String)>,
 }
 
 /// One quality: the intents that share a `quality:<slug>` tag, the records tagged
@@ -472,21 +477,84 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The names a line defines: the word after `fn`, `struct`, `enum`, `trait`, `type`, `const`,
-/// `static`, `mod`, `function`, `class`, `interface` or `TABLE` (past `IF NOT EXISTS`).
+/// `static`, `mod`, `function`, `class`, `interface`, `TABLE` (past `IF NOT EXISTS`) or `COLUMN`,
+/// and the name of a `pub` field (`pub name: T`, `pub(crate) name: T`).
 fn defines(text: &str) -> Vec<&str> {
-    const KEYS: [&str; 13] = [
+    const KEYS: [&str; 15] = [
         "fn", "struct", "enum", "trait", "type", "const", "static", "mod", "function", "class",
-        "interface", "TABLE", "table",
+        "interface", "TABLE", "table", "COLUMN", "column",
     ];
     const SKIP: [&str; 6] = ["IF", "NOT", "EXISTS", "if", "not", "exists"];
     let toks: Vec<&str> = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|t| !t.is_empty())
         .collect();
+    let field = text.trim_start().strip_prefix("pub").and_then(|rest| {
+        let rest = ["(crate)", "(super)"]
+            .iter()
+            .find_map(|v| rest.strip_prefix(v))
+            .unwrap_or(rest);
+        let rest = rest.strip_prefix(' ')?.trim_start();
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+        (end > 0 && rest[end..].starts_with(':') && !rest[end..].starts_with("::"))
+            .then_some(&rest[..end])
+    });
     toks.iter()
         .enumerate()
         .filter(|(_, t)| KEYS.contains(*t))
         .filter_map(|(k, _)| toks[k + 1..].iter().find(|n| !SKIP.contains(*n)).copied())
+        .chain(field)
+        .collect()
+}
+
+/// Whether `text` stands alone as a line of code: a `//` comment, or a statement, field, arm or
+/// element that ends in `;` or `,` and closes every bracket it opens (outside `"` and `` ` ``
+/// strings). Only such a line can leave its slice without breaking the code around it.
+fn whole_line(text: &str) -> bool {
+    let t = text.trim();
+    if t.starts_with("//") {
+        return true;
+    }
+    if !(t.ends_with(';') || t.ends_with(',')) {
+        return false;
+    }
+    let mut open: Vec<char> = vec![];
+    let (mut quote, mut escaped): (Option<char>, bool) = (None, false);
+    for c in t.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '`' => quote = Some(c),
+            '(' | '[' | '{' => open.push(c),
+            ')' | ']' | '}' => {
+                let opener = match c {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                if open.pop() != Some(opener) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    quote.is_none() && open.is_empty()
+}
+
+/// The added lines that replace removed line `j` of `ls`: the added lines, not [`neutral`], of
+/// its run of changes.
+fn replacing(ls: &[crate::diff::Line], j: usize) -> Vec<usize> {
+    (0..ls.len())
+        .filter(|b| ls[*b].added && ls[*b].block == ls[j].block && !neutral(&ls[*b].text))
         .collect()
 }
 
@@ -499,15 +567,24 @@ fn defines(text: &str) -> Vec<&str> {
 /// later slice's code waits for it. A blank or bracket-only line between two lines this moves to
 /// one slice, or after the last of them in its hunk, goes with them. A removed line no selector
 /// reaches goes with the added lines that replace it (its run of changes, no context between),
-/// when this moved them all to one slice: an edited line moves whole, never added twice. Returns
-/// each line moved, as (slice, `path:+n`), then each removed line, as (slice, `path:-n`).
+/// when this moved them all to one slice: an edited line moves whole, never added twice.
+///
+/// Then the fridge leg: a reached line naming a new word that the fridge's own added lines define
+/// ([`defines`]) and no slice up to its own does leaves for the fridge, with the removed lines it
+/// replaces, so the slice keeps the base's line. What a leaving line defines leaves with it, so
+/// this repeats until nothing more leaves. A line that is not whole ([`whole_line`]), one line of
+/// a longer statement, is left in place and named instead of breaking the code around it.
+///
+/// Returns each line moved, as (slice or `fridge`, `path:+n`), then each removed line, as (slice
+/// or `fridge`, `path:-n`); and each line left in place, as (slice, `path:+n`, word).
+#[allow(clippy::type_complexity)]
 fn follow_new_symbols(
     units: &[Unit],
     owner: &mut [HunkOwner],
     purposes: &[Purpose],
     served: &dyn Fn(&str) -> bool,
     base_has: &dyn Fn(&BTreeSet<String>) -> Result<BTreeSet<String>>,
-) -> Result<Vec<(String, String)>> {
+) -> Result<(Vec<(String, String)>, Vec<(String, String, String)>)> {
     let lines: Vec<Vec<crate::diff::Line>> = units.iter().map(crate::diff::lines).collect();
     let at = |o: &HunkOwner, j: usize| match o {
         HunkOwner::Whole(x) => *x,
@@ -593,10 +670,7 @@ fn follow_new_symbols(
             if ls[j].added || each[j].is_some() {
                 continue;
             }
-            let block = ls[j].block;
-            let telling: Vec<usize> = (0..ls.len())
-                .filter(|b| ls[*b].added && ls[*b].block == block && !neutral(&ls[*b].text))
-                .collect();
+            let telling = replacing(ls, j);
             let to = telling.first().and_then(|b| each[*b]).filter(|i| {
                 telling.iter().all(|b| each[*b] == Some(*i)) && telling.iter().any(|b| by_rule[*b])
             });
@@ -613,7 +687,99 @@ fn follow_new_symbols(
             _ => HunkOwner::Lines(each),
         };
     }
-    Ok(moved)
+    // the fridge leg: what only the fridge defines, a slice's line does not name
+    let mut slice_defs: Vec<BTreeMap<&str, usize>> = vec![BTreeMap::new(); purposes.len()];
+    let mut fridge_defs: BTreeSet<&str> = BTreeSet::new();
+    for (k, ls) in lines.iter().enumerate().filter(|(k, _)| open(*k)) {
+        for (j, l) in ls.iter().enumerate().filter(|(_, l)| l.added) {
+            for w in defines(&l.text) {
+                match at(&owner[k], j) {
+                    Some(i) => *slice_defs[i].entry(w).or_default() += 1,
+                    None => {
+                        fridge_defs.insert(w);
+                    }
+                }
+            }
+        }
+    }
+    let mut each: Vec<Vec<Option<usize>>> = lines
+        .iter()
+        .enumerate()
+        .map(|(k, ls)| (0..ls.len()).map(|j| at(&owner[k], j)).collect())
+        .collect();
+    let mut settled: Vec<Vec<bool>> = lines.iter().map(|ls| vec![false; ls.len()]).collect();
+    let mut dropped = settled.clone();
+    let mut left = vec![];
+    // until nothing more leaves: a line that leaves takes what it defines with it
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (k, ls) in lines.iter().enumerate().filter(|(k, _)| open(*k)) {
+            for (j, l) in ls.iter().enumerate() {
+                let Some(a) = each[k][j] else {
+                    continue;
+                };
+                if !l.added || settled[k][j] || neutral(&l.text) {
+                    continue;
+                }
+                let own = defines(&l.text);
+                let only_fridge = words(&l.text).find(|w| {
+                    !in_base.contains(*w)
+                        && !own.contains(w)
+                        && fridge_defs.contains(w)
+                        && slice_defs[..=a]
+                            .iter()
+                            .all(|d| d.get(w).is_none_or(|n| *n == 0))
+                });
+                let Some(w) = only_fridge else {
+                    continue;
+                };
+                settled[k][j] = true;
+                let at_line = format!("{}:+{}", units[k].path, l.n);
+                if !whole_line(&l.text) {
+                    left.push((purposes[a].id.clone(), at_line, w.to_string()));
+                    continue;
+                }
+                each[k][j] = None;
+                dropped[k][j] = true;
+                changed = true;
+                moved.push(("fridge".to_string(), at_line));
+                for d in own {
+                    if let Some(n) = slice_defs[a].get_mut(d) {
+                        *n -= 1;
+                    }
+                    fridge_defs.insert(d);
+                }
+            }
+        }
+    }
+    for (k, ls) in lines.iter().enumerate().filter(|(k, _)| open(*k)) {
+        if !dropped[k].contains(&true) {
+            continue;
+        }
+        // a removed line goes with the added lines that replace it: the slice keeps the base's
+        for j in 0..ls.len() {
+            let telling = replacing(ls, j);
+            if ls[j].added
+                || each[k][j].is_none()
+                || telling.is_empty()
+                || !telling.iter().all(|b| dropped[k][*b])
+            {
+                continue;
+            }
+            each[k][j] = None;
+            moved.push((
+                "fridge".to_string(),
+                format!("{}:-{}", units[k].path, ls[j].n),
+            ));
+        }
+        let e = std::mem::take(&mut each[k]);
+        owner[k] = match e.first() {
+            Some(f) if e.iter().all(|o| o == f) => HunkOwner::Whole(*f),
+            _ => HunkOwner::Lines(e),
+        };
+    }
+    Ok((moved, left))
 }
 
 /// Order `purposes` so each stands after the one its `after:` names, keeping plan order
@@ -1126,7 +1292,8 @@ pub fn from_intents_at(
         }
     }
     if refused.is_empty() {
-        rep.followed = follow_new_symbols(units, &mut owner, &purposes, &served, base_has)?;
+        (rep.followed, rep.left) =
+            follow_new_symbols(units, &mut owner, &purposes, &served, base_has)?;
     }
     if !refused.is_empty() {
         bail!(
@@ -1259,6 +1426,12 @@ pub fn from_intents_at(
                 }
             }
         }
+    }
+    // the lines the fridge leg could not move: they name what only the fridge defines
+    for (s, l, w) in &rep.left {
+        skipped += &format!(
+            "# {s}: left {l}: it names {w}, which only the fridge defines, and is not a whole line\n"
+        );
     }
     if !skipped.is_empty() {
         out += &format!("\n{skipped}");
@@ -1890,6 +2063,173 @@ mod freeze_tests {
         }
         // nothing of the edit is left behind: the old line never stays beside the new one
         assert_eq!(rep.fridge_lines, ["src/audit.rs:+13-14"], "{plan}");
+    }
+
+    /// Freeze `units` with one slice, grant-once, whose name quotes `exact` in `path`, over a base
+    /// that lacks the words `new`.
+    fn freeze_one(
+        units: &[Unit],
+        path: &str,
+        exact: &str,
+        new: &'static [&'static str],
+    ) -> (String, IntentReport) {
+        let n = names(
+            &[("pay.orders", path, exact)],
+            &[(path, &format!("{exact}\n"))],
+        );
+        let records =
+            crate::qual::parse(&intent("i-orders", "pay.orders", &["quality:grant-once"]));
+        let base = move |w: &BTreeSet<String>| -> Result<BTreeSet<String>> {
+            Ok(w.iter()
+                .filter(|x| !new.contains(&x.as_str()))
+                .cloned()
+                .collect())
+        };
+        from_intents_at(
+            units,
+            &records,
+            "main",
+            None,
+            &[],
+            &n,
+            &Default::default(),
+            "wipsha",
+            &base,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_reached_line_naming_what_only_the_fridge_defines_leaves_unless_it_is_not_whole() {
+        // the wip edits `let packs` to call the fridge's catalog_packs, and adds a two-line call
+        let wip = concat!(
+            "fn grant(st: &Store) {\n",
+            "    let packs = catalog_packs(st);\n",
+            "    done(st);\n",
+            "    let total = count(catalog_packs(st)\n",
+            "        .len());\n",
+            "}",
+        );
+        let orders = Unit {
+            path: "src/orders.rs".into(),
+            id: "o1".into(),
+            header: "diff --git a/src/orders.rs b/src/orders.rs\n--- a/src/orders.rs\n+++ b/src/orders.rs\n"
+                .into(),
+            body: concat!(
+                "@@ -1,4 +1,6 @@\n",
+                " fn grant(st: &Store) {\n",
+                "-    let packs = config_packs(st);\n",
+                "+    let packs = catalog_packs(st);\n",
+                "     done(st);\n",
+                "+    let total = count(catalog_packs(st)\n",
+                "+        .len());\n",
+                " }\n",
+            )
+            .into(),
+            whole_file: false,
+        };
+        // no slice names CatalogPack, so the defining line stays in the fridge
+        const DEF: &str = "pub fn catalog_packs(st: &Store) -> Vec<CatalogPack> { vec![] }";
+        let units = vec![orders, unit("src/catalog.rs", "c1", 1, &[DEF])];
+        let (plan, rep) = freeze_one(
+            &units,
+            "src/orders.rs",
+            wip,
+            &["catalog_packs", "CatalogPack"],
+        );
+        // the whole line leaves with the base line it replaces: the slice keeps `config_packs`
+        assert_eq!(
+            rep.followed,
+            [
+                ("fridge".to_string(), "src/orders.rs:+2".to_string()),
+                ("fridge".to_string(), "src/orders.rs:-2".to_string()),
+            ]
+        );
+        assert_eq!(
+            rep.fridge_lines,
+            ["src/orders.rs:-2", "src/orders.rs:+2", "src/catalog.rs:1-1"],
+            "{plan}"
+        );
+        let cut = Cut::parse(&plan).unwrap();
+        let take = &cut
+            .slices
+            .iter()
+            .find(|s| s.id == "grant-once")
+            .unwrap()
+            .take;
+        assert_eq!(take, &["src/orders.rs:+4-5".to_string()], "{plan}");
+        // one line of a longer call cannot leave without breaking it: left, and named in the plan
+        assert_eq!(
+            rep.left,
+            [(
+                "grant-once".to_string(),
+                "src/orders.rs:+4".to_string(),
+                "catalog_packs".to_string()
+            )]
+        );
+        assert!(
+            plan.contains(
+                "# grant-once: left src/orders.rs:+4: it names catalog_packs, which only the fridge defines, and is not a whole line\n"
+            ),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn a_line_that_leaves_takes_what_it_defines_and_a_slice_keeps_what_it_defines() {
+        let wip = concat!(
+            "pub struct Cfg {\n",
+            "    pub sells: bool,\n",
+            "    pub tailnet_login: Option<Login>,\n",
+            "}\n",
+            "fn cfg() -> Cfg {\n",
+            "    Cfg {\n",
+            "        sells: true,\n",
+            "        tailnet_login: None,\n",
+            "    }\n",
+            "}",
+        );
+        let lines: Vec<&str> = wip.lines().collect();
+        // the fridge defines Login and names the slice's `sells`, which it does not define
+        let fridge = [
+            "pub struct Login(TailnetId);",
+            "fn show(t: TailnetId, c: &Cfg) -> bool { c.sells }",
+        ];
+        let units = vec![
+            unit("src/config.rs", "c1", 1, &lines),
+            unit("src/tailnet.rs", "t1", 1, &fridge),
+        ];
+        let (plan, rep) = freeze_one(
+            &units,
+            "src/config.rs",
+            wip,
+            &["sells", "tailnet_login", "Login", "TailnetId"],
+        );
+        // the field leaves for naming Login; its use leaves after it, the field being the fridge's
+        assert_eq!(
+            rep.followed,
+            [
+                ("fridge".to_string(), "src/config.rs:+3".to_string()),
+                ("fridge".to_string(), "src/config.rs:+8".to_string()),
+            ]
+        );
+        let cut = Cut::parse(&plan).unwrap();
+        let take = &cut
+            .slices
+            .iter()
+            .find(|s| s.id == "grant-once")
+            .unwrap()
+            .take;
+        assert_eq!(
+            take,
+            &[
+                "src/config.rs:+1-2".to_string(),
+                "src/config.rs:+4-7".to_string(),
+                "src/config.rs:+9-10".to_string()
+            ],
+            "{plan}"
+        );
+        assert!(rep.left.is_empty());
     }
 
     #[test]
