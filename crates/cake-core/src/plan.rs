@@ -270,6 +270,13 @@ pub fn set_trunk(plan: &str, base: &str, trunk: &str) -> String {
     plan.replacen(&at, &format!("{at}trunk = {}\n", q(trunk)), 1)
 }
 
+/// `plan` with `[meta] names_sha256` set after its `base` line: the registry the plan was derived
+/// against, pinned as an input.
+pub fn set_names_sha256(plan: &str, base: &str, sha256: &str) -> String {
+    let at = format!("base = {}\n", q(base));
+    plan.replacen(&at, &format!("{at}names_sha256 = {}\n", q(sha256)), 1)
+}
+
 /// Chain the slices `deps` says need one another: a slice that needs another slice's hunks stands
 /// on it (`base` = that slice), the one it needs moved before it when it came later. One
 /// dependency per slice can be expressed this way; a slice that needs two chains keeps its base

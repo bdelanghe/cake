@@ -1137,6 +1137,24 @@ pub fn resolve_for_cut(
     Ok((at_base, at_wip))
 }
 
+/// The sha256 of the registry text [`resolve_for_cut`] reads for `target` at `wip`: the target's own
+/// file when it exists, else the wip's `.qualifier-names.json`; `None` when there is neither. A
+/// derived plan records it (`[meta] names_sha256`), so a registry edit changes the plan and its hash.
+pub fn registry_sha256(target: Option<&str>, repo: &Path, wip: &str) -> Result<Option<String>> {
+    if let Some(path) = target_registry(target)? {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => return Ok(Some(crate::pins::sha256(&text))),
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("read {}", path.display()));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(git(repo, &["show", &format!("{wip}:{FILE}")], &[], None)
+        .ok()
+        .map(|text| crate::pins::sha256(&text)))
+}
+
 fn target_registry(target: Option<&str>) -> Result<Option<PathBuf>> {
     let Some(target) = target else {
         return Ok(None);

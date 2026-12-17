@@ -468,6 +468,11 @@ fn derived_plan_only(
         Some(branch) => cake_core::plan::set_trunk(&t, base, &branch),
         None => t,
     };
+    // the registry is an input of the cut: its hash goes in the plan, so editing it changes the plan
+    let text = match cake_core::names::registry_sha256(gh_repo, repo, &sha)? {
+        Some(h) => cake_core::plan::set_names_sha256(&text, base, &h),
+        None => text,
+    };
     let (text, chained) = chain(repo, base, wip, &us, text)?;
     Ok((text, rep, chained))
 }

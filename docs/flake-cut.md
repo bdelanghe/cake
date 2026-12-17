@@ -110,6 +110,8 @@ rule for ordering slices in the plan.
 Cake reads the target registry from `$CAKE_NAMES_DIR/<owner>/<repo>.jsonl`.
 The default directory is `~/.local/state/cake/names`. If the target is unknown
 or its file is absent, Cake reads the wip commit's `.qualifier-names.json`.
+A derived plan records the sha256 of the registry text it read as
+`[meta] names_sha256`, so editing the registry changes the plan and its hash.
 `cake names jsonl <file>` converts that legacy file to one JSON object per
 line. Groups carry a dotted `name` and `description`. Tokens also carry
 their selector list in `value` and retain their `type` when present. Append a
