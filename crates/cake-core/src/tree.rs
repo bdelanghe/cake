@@ -22,48 +22,68 @@ pub(crate) fn git(
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Which of `words` occur as a whole word in some text file of `commit`'s tree
-/// (`git grep -I -h -o -w -F`, the words fed on stdin). Exit 1, no file names one, is an empty set.
+/// Which of `words` occur as a whole word in some text file of `commit`'s tree, as
+/// `git grep -I -w -F` sees them: a file with a NUL in its first 8000 bytes is binary and skipped,
+/// and a word is a run of ASCII letters, digits and `_`. Read in process, one pass over each blob:
+/// every identifier of a file is looked up in `words`, so the cost is the tree's size, not the
+/// tree's size times the number of words (`git grep -F -f` tries each word in turn). Stops once
+/// every word is found.
 pub fn words_at(
     repo: &Path,
     commit: &str,
     words: &std::collections::BTreeSet<String>,
 ) -> Result<std::collections::BTreeSet<String>> {
-    use std::io::Write;
-    use std::process::Stdio;
+    let mut found = std::collections::BTreeSet::new();
     if words.is_empty() {
-        return Ok(Default::default());
+        return Ok(found);
     }
-    let patterns: String = words.iter().map(|w| format!("{w}\n")).collect();
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["grep", "-I", "-h", "-o", "-w", "-F", "-f", "-", commit])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("run git grep")?;
-    let mut input = child.stdin.take().context("git grep stdin")?;
-    let out = std::thread::scope(|s| {
-        let feed = s.spawn(move || input.write_all(patterns.as_bytes()));
-        let out = child.wait_with_output();
-        let _ = feed.join();
-        out
-    })
-    .context("run git grep")?;
-    match out.status.code() {
-        Some(0) | Some(1) => {}
-        _ => bail!(
-            "git grep at {commit}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
+    let git = gix::open_opts(
+        repo,
+        gix::open::Options::default().permissions(gix::open::Permissions::isolated()),
+    )
+    .with_context(|| format!("open {}", repo.display()))?;
+    let id = rev(repo, commit)?
+        .parse::<gix::ObjectId>()
+        .map_err(|e| e.into_error())?;
+    let tree = git.find_commit(id)?.tree_id().map_err(|e| e.into_error())?;
+    let mut todo = vec![tree.detach()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = todo.pop() {
+        for entry in git.find_tree(id)?.iter() {
+            let entry = entry.map_err(|e| e.into_error())?;
+            let id = entry.id().detach();
+            if !seen.insert(id) {
+                continue;
+            }
+            if entry.mode().is_tree() {
+                todo.push(id);
+                continue;
+            }
+            if !entry.mode().is_blob_or_symlink() {
+                continue;
+            }
+            let blob = git.find_blob(id)?;
+            let data = blob.data.as_slice();
+            if data[..data.len().min(8000)].contains(&0) {
+                continue;
+            }
+            for w in data.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+                if w.len() < 3 {
+                    continue;
+                }
+                let Ok(w) = std::str::from_utf8(w) else {
+                    continue;
+                };
+                if !words.contains(w) || !found.insert(w.to_string()) {
+                    continue;
+                }
+                if found.len() == words.len() {
+                    return Ok(found);
+                }
+            }
+        }
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|w| words.contains(*w))
-        .map(str::to_string)
-        .collect())
+    Ok(found)
 }
 
 /// [`git`] with bytes in and out (a blob is not always text).
