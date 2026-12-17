@@ -12,6 +12,9 @@ pub(super) enum Kind {
     Trait,
     Const,
     Impl,
+    Class,
+    Type,
+    Interface,
     Module,
     Test,
     Table,
@@ -32,6 +35,7 @@ pub(super) enum Scope {
     Component(String),
     Module(String),
     Impl(String),
+    Class(String),
     Fn(String),
     Doc(String),
     Section(String),
@@ -145,15 +149,21 @@ impl KindSelector {
     }
 
     /// The name this selector looks for, when any file it matches in holds that name verbatim:
-    /// a Rust or TypeScript fn, struct, enum, trait or const, or an impl's type, is matched by
-    /// the identifier's own text. `None` for a pattern, and for every other kind: a test matches
+    /// a Rust or TypeScript fn, struct, enum, trait, const, class, type or interface, or an impl's
+    /// type, is matched by the identifier's own text. `None` for a pattern, and for every other kind: a test matches
     /// a title string that escapes can spell, and a module, component, workflow, route, table,
     /// migration or Markdown selector is matched by a path or a spelling of its own.
     pub(crate) fn name_in_text(&self) -> Option<&str> {
         match self.kind {
-            Kind::Fn | Kind::Struct | Kind::Enum | Kind::Trait | Kind::Const | Kind::Impl => {
-                self.name.as_deref()
-            }
+            Kind::Fn
+            | Kind::Struct
+            | Kind::Enum
+            | Kind::Trait
+            | Kind::Const
+            | Kind::Impl
+            | Kind::Class
+            | Kind::Type
+            | Kind::Interface => self.name.as_deref(),
             _ => None,
         }
     }
@@ -164,7 +174,10 @@ impl KindSelector {
 
     pub(crate) fn accepts_rust(&self) -> bool {
         self.package_name().is_none()
-            && !matches!(self.kind, Kind::Component | Kind::Workflow)
+            && !matches!(
+                self.kind,
+                Kind::Component | Kind::Workflow | Kind::Class | Kind::Type | Kind::Interface
+            )
             && !self.is_markdown()
     }
 
@@ -184,7 +197,12 @@ impl KindSelector {
     pub(crate) fn accepts_script(&self, tsx: bool, stem: &str) -> bool {
         self.crate_name().is_none()
             && match self.kind {
-                Kind::Fn | Kind::Test => true,
+                Kind::Fn
+                | Kind::Test
+                | Kind::Const
+                | Kind::Class
+                | Kind::Type
+                | Kind::Interface => true,
                 Kind::Module => self.matches_name(Some(stem)),
                 Kind::Component => tsx,
                 _ => false,
