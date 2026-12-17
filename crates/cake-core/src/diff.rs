@@ -29,6 +29,9 @@ pub struct Line {
     pub text: String,
     /// whether it ends in a newline (`\ No newline at end of file` follows it when not)
     pub eol: bool,
+    /// its run of changes in the hunk: lines with no context line between them share one, so a
+    /// removed line and the added line that replaces it do
+    pub block: usize,
 }
 
 /// `@@ -a[,k] +b[,m] @@...` -> (a, k, b, m).
@@ -78,6 +81,8 @@ pub fn lines(u: &Unit) -> Vec<Line> {
     let mut out: Vec<Line> = vec![];
     // the change a `\ No newline at end of file` would follow
     let mut last: Option<usize> = None;
+    // the run of changes, counted up at the first change after a context line
+    let (mut block, mut gap) = (0, false);
     for l in it {
         let (added, n) = match l.as_bytes().first() {
             Some(b'-') => (false, &mut old),
@@ -86,6 +91,7 @@ pub fn lines(u: &Unit) -> Vec<Line> {
                 old += 1;
                 new += 1;
                 last = None;
+                gap = !out.is_empty();
                 continue;
             }
             Some(b'\\') => {
@@ -96,11 +102,16 @@ pub fn lines(u: &Unit) -> Vec<Line> {
             }
             _ => continue,
         };
+        if gap {
+            block += 1;
+            gap = false;
+        }
         out.push(Line {
             added,
             n: *n,
             text: l[1..].to_string(),
             eol: true,
+            block,
         });
         *n += 1;
         last = Some(out.len() - 1);
