@@ -447,7 +447,8 @@ pub struct IntentReport {
     pub shared_data: BTreeSet<(String, String)>,
     /// (slice, the slice it stands on) for each `after:` tag: the stack the quals declare.
     pub stack: Vec<(String, String)>,
-    /// (slice, `path:+n`): each line no selector reaches that followed a new symbol to a slice.
+    /// (slice, `path:+n`): each line no selector reaches that followed a new symbol to a slice, and
+    /// (slice, `path:-n`) each removed line that went with the added lines replacing it.
     pub followed: Vec<(String, String)>,
 }
 
@@ -496,8 +497,10 @@ fn defines(text: &str) -> Vec<&str> {
 /// has, stays in the fridge. A line a selector reaches moves up the stack when it names a new
 /// word ([`defines`]) first defined by a later slice: to the latest such slice, so a call into a
 /// later slice's code waits for it. A blank or bracket-only line between two lines this moves to
-/// one slice, or after the last of them in its hunk, goes with them. Returns each line moved, as
-/// (slice, `path:+n`).
+/// one slice, or after the last of them in its hunk, goes with them. A removed line no selector
+/// reaches goes with the added lines that replace it (its run of changes, no context between),
+/// when this moved them all to one slice: an edited line moves whole, never added twice. Returns
+/// each line moved, as (slice, `path:+n`), then each removed line, as (slice, `path:-n`).
 fn follow_new_symbols(
     units: &[Unit],
     owner: &mut [HunkOwner],
@@ -583,6 +586,26 @@ fn follow_new_symbols(
             if let Some(b) = join {
                 each[j] = each[b];
                 by_rule[j] = true;
+            }
+        }
+        // a removed line goes with the added lines that replace it
+        for j in 0..ls.len() {
+            if ls[j].added || each[j].is_some() {
+                continue;
+            }
+            let block = ls[j].block;
+            let telling: Vec<usize> = (0..ls.len())
+                .filter(|b| ls[*b].added && ls[*b].block == block && !neutral(&ls[*b].text))
+                .collect();
+            let to = telling.first().and_then(|b| each[*b]).filter(|i| {
+                telling.iter().all(|b| each[*b] == Some(*i)) && telling.iter().any(|b| by_rule[*b])
+            });
+            if let Some(i) = to {
+                each[j] = Some(i);
+                moved.push((
+                    purposes[i].id.clone(),
+                    format!("{}:-{}", units[k].path, ls[j].n),
+                ));
             }
         }
         owner[k] = match each.first() {
@@ -1811,6 +1834,61 @@ mod freeze_tests {
             "{plan}"
         );
         // a new symbol only the fridge has, and a line naming no new word, stay in the fridge
+        assert_eq!(rep.fridge_lines, ["src/audit.rs:+13-14"], "{plan}");
+    }
+
+    #[test]
+    fn an_edited_line_follows_its_new_symbol_with_the_line_it_replaces() {
+        // a re-export gains one new name in each of two lines; a context line parts them
+        let edit = Unit {
+            path: "src/model.ts".into(),
+            id: "m1".into(),
+            header:
+                "diff --git a/src/model.ts b/src/model.ts\n--- a/src/model.ts\n+++ b/src/model.ts\n"
+                    .into(),
+            body: concat!(
+                "@@ -10,3 +10,3 @@\n",
+                "-export { banner, credits } from \"./meter\";\n",
+                "+export { banner, credits, PackPublished } from \"./meter\";\n",
+                " \n",
+                "-export { meter } from \"./orders\";\n",
+                "+export { meter, AdminRefund } from \"./orders\";\n",
+            )
+            .into(),
+            whole_file: false,
+        };
+        let mut units = pay_units();
+        units.push(edit);
+        let records = pay_records(&["quality:pack-catalog", "after:grant-once"]);
+        let (plan, rep) = freeze(&units, &records).unwrap();
+        let followed: Vec<(&str, &str)> = rep
+            .followed
+            .iter()
+            .map(|(s, l)| (s.as_str(), l.as_str()))
+            .filter(|(_, l)| l.starts_with("src/model.ts"))
+            .collect();
+        assert_eq!(
+            followed,
+            [
+                ("pack-catalog", "src/model.ts:+10"),
+                ("grant-once", "src/model.ts:+12"),
+                ("pack-catalog", "src/model.ts:-10"),
+                ("grant-once", "src/model.ts:-12"),
+            ]
+        );
+        let cut = Cut::parse(&plan).unwrap();
+        let take = |id: &str| cut.slices.iter().find(|s| s.id == id).unwrap().take.clone();
+        for (id, removed, added) in [
+            ("grant-once", "src/model.ts:-12", "src/model.ts:+12"),
+            ("pack-catalog", "src/model.ts:-10", "src/model.ts:+10"),
+        ] {
+            let t = take(id);
+            assert!(
+                t.contains(&removed.to_string()) && t.contains(&added.to_string()),
+                "{plan}"
+            );
+        }
+        // nothing of the edit is left behind: the old line never stays beside the new one
         assert_eq!(rep.fridge_lines, ["src/audit.rs:+13-14"], "{plan}");
     }
 
