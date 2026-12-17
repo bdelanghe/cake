@@ -1218,3 +1218,30 @@ fn a_conflicting_move_stops_and_is_said_once_with_its_slice_and_file() {
     assert_eq!(git(&w.work, &["rev-parse", "wip/x"]), local_wip);
     assert_eq!(git(&w.work, &["for-each-ref", "refs/heads/backup"]), "", "no stand was made");
 }
+
+/// Empathic: the watcher stands the wip in its clone and its push waits for the signed order. The
+/// next pass, on the same main and the same origin wip, does not stand it again and says nothing
+/// more: one move, one stand, one event, and origin is never written.
+#[test]
+fn an_empathic_stand_waiting_for_the_signature_is_not_stood_again() {
+    let w = world();
+    let t = standing(&w, "empathic/r", "stand = true\n");
+    let main = move_main(&w, "d.txt", "d\n");
+    let before = heads(&w);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-push-waits-signature", "{v}");
+    assert_eq!(v[0]["stand"]["base"], main.as_str(), "{v}");
+    let e = events(&w);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(e[0]["type"], "cake.stand.stood", "{e:?}");
+    let stood = git(&w.work, &["rev-parse", "wip/x"]);
+    let backups = git(&w.work, &["for-each-ref", "refs/heads/backup"]);
+    for _ in 0..2 {
+        let v = watch(&w, &t);
+        assert_eq!(v[0]["stand"]["state"], "stood-push-waits-signature", "{v}");
+    }
+    assert_eq!(events(&w).len(), 1, "told once");
+    assert_eq!(git(&w.work, &["rev-parse", "wip/x"]), stood);
+    assert_eq!(git(&w.work, &["for-each-ref", "refs/heads/backup"]), backups, "no second stand");
+    assert_eq!(heads(&w), before, "origin is never written");
+}

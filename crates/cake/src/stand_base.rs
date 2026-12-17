@@ -116,7 +116,8 @@ pub fn require_stood(
 
 /// What `cake watch` keeps instead of standing, when nothing moved since the recorded stand
 /// `prev`: origin's trunk is still the recorded base and origin's wip is the one the stand left
-/// (a stand that finished) or the one it stopped on (a conflict). `None`: stand, as before. Reads
+/// (a stand that finished), the one it stopped on (a conflict), or the one it was stood from (an
+/// Empathic stand whose push waits for the signed order). `None`: stand, as before. Reads
 /// origin (two refs, through the hub when origin is on GitHub); writes nothing.
 pub fn unmoved(w: &Wip, prev: Option<&Value>, github: &str, now: u64) -> Option<Outcome> {
     let prev: Outcome = serde_json::from_value(prev?.clone()).ok()?;
@@ -148,6 +149,14 @@ pub fn unmoved(w: &Wip, prev: Option<&Value>, github: &str, now: u64) -> Option<
             ..prev
         }),
         standing::UNTOUCHED if !prev.conflicts.is_empty() && wip_tip == prev.from => Some(prev),
+        // an Empathic stand whose push waits for the signed order: origin's wip is still the one it
+        // was stood from, so standing it again would only make the same commit again. Not under
+        // `unattended_wip_push`, whose pass pushes the stand it makes (or says why it did not)
+        standing::WAITS_SIGNATURE
+            if w.unattended_wip_push.is_none() && wip_tip == prev.from =>
+        {
+            Some(prev)
+        }
         _ => None,
     }
 }
