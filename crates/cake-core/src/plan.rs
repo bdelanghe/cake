@@ -727,6 +727,10 @@ pub fn from_intents(
     )
 }
 
+/// Where a plan and its lock live in a wip (`cake/live/pr.toml`, `cake/slice/cut.toml`,
+/// `cake/live/cake.lock`): a derived plan's fridge never serves them.
+pub const PLAN_DIRS: &[&str] = &["cake/live/", "cake/slice/"];
+
 /// Derive a plan with base-side kind matches for removed lines.
 pub fn from_intents_with_base(
     units: &[Unit],
@@ -739,7 +743,13 @@ pub fn from_intents_with_base(
     wip: &str,
 ) -> Result<(String, IntentReport)> {
     let nix_out = repo.is_some_and(crate::cut::is_empathic);
-    let served = |p: &str| !(nix_out && crate::cut::is_empathic_nix(p));
+    // the plan's own files (a plan committed in the wip, its lock) are never a slice's: the
+    // derived plan's fridge holds them by path (`never`), so one derivation covers a wip that
+    // carries its plan
+    let served = |p: &str| {
+        !(nix_out && crate::cut::is_empathic_nix(p))
+            && !PLAN_DIRS.iter().any(|d| p.starts_with(d))
+    };
     let mut rep = IntentReport::default();
     let mut purposes: Vec<Purpose> = vec![];
     let mut untagged: Vec<String> = vec![];
@@ -996,7 +1006,11 @@ pub fn from_intents_with_base(
             }
         }
     }
-    out += &format!("\n[fridge]\ntake = [{}]\n", list(&rep.fridge));
+    out += &format!(
+        "\n[fridge]\ntake = [{}]\nnever = [{}]\n",
+        list(&rep.fridge),
+        list(&PLAN_DIRS.iter().map(|d| format!("{d}**")).collect::<Vec<_>>())
+    );
     if !matches.is_empty() {
         out.push('\n');
         out += &toml::to_string(&BTreeMap::from([("matches", matches)]))?;
