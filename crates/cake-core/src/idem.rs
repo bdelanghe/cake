@@ -204,6 +204,10 @@ pub struct ServedTree {
     pub commit: String,
     /// its tree: the key
     pub tree: String,
+    /// the commit's parent, the base the slice was baked on: with `tree`, the second key a
+    /// `pull_request` run's merge depends on (the base tip it merged into may since have moved)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// The file in a serve state directory that holds the [`ServedTree`] lines.
@@ -327,6 +331,7 @@ mod tests {
             branch: "pr/pay".into(),
             commit: commit.into(),
             tree: tree.into(),
+            base: None,
         };
         let a = "32f48cea".repeat(5);
         let b = "9366a11a".repeat(5);

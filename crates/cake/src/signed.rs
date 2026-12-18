@@ -1861,7 +1861,9 @@ fn send_slice(
     // the tree a check runs on keeps its commits across re-bakes (cake_core::idem): a record that
     // cannot be written is said and never stops the serve
     let tree = b["tree"].as_str().unwrap_or("");
-    if let Err(e) = record_served_tree(state, repo, slice, branch, &signed, tree) {
+    // the pushed commit's own parent (the signed copy's, not bake's unsigned one): the base key
+    let base = cake_core::tree::rev(&t.clone, &format!("{signed}^")).ok();
+    if let Err(e) = record_served_tree(state, repo, slice, branch, &signed, tree, base) {
         eprintln!("{repo} {slice}: the served tree was not recorded: {e:#}");
     }
     // 2. serve exactly the plan that was checked
@@ -1888,6 +1890,7 @@ fn record_served_tree(
     branch: &str,
     commit: &str,
     tree: &str,
+    base: Option<String>,
 ) -> Result<()> {
     use std::io::Write;
     let r = cake_core::idem::ServedTree {
@@ -1896,6 +1899,7 @@ fn record_served_tree(
         branch: branch.to_string(),
         commit: commit.to_string(),
         tree: cake_core::idem::tree_id(tree)?,
+        base,
     };
     std::fs::OpenOptions::new()
         .create(true)
