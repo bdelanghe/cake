@@ -1358,6 +1358,7 @@ pub fn orders(
 fn carry_out_slice(
     cake: &str,
     t: &Target,
+    state: &Path,
     repo: &str,
     slice: &str,
     signed: &str,
@@ -1375,7 +1376,7 @@ fn carry_out_slice(
     let mut pushed = false;
     // the trunk as GitHub names it now, read before anything is sent: unread, nothing is
     let default = cake_gh::client::default_branch("gh", repo)?;
-    let prs = match send_slice(cake, t, repo, &b, &default, &mut pushed) {
+    let prs = match send_slice(cake, t, state, repo, &b, &default, &mut pushed) {
         Ok(prs) => prs,
         // not an `Err`: that reads as "nothing was sent"
         Err(e) if pushed => {
@@ -1404,6 +1405,7 @@ fn carry_out_slice(
 fn carry_out_plan(
     cake: &str,
     t: &Target,
+    state: &Path,
     repo: &str,
     slices: usize,
     signed: &str,
@@ -1457,7 +1459,7 @@ fn carry_out_plan(
     }
     for b in &scope.branches {
         let mut pushed = false;
-        match send_slice(cake, t, repo, b, &default, &mut pushed) {
+        match send_slice(cake, t, state, repo, b, &default, &mut pushed) {
             Ok(prs) if prs.is_empty() => served.push(format!(
                 "{}: served; GitHub already matched the plan",
                 b.slice
@@ -1778,6 +1780,7 @@ fn commit_object(clone: &Path, c: &str) -> Result<String> {
 fn send_slice(
     cake: &str,
     t: &Target,
+    state: &Path,
     repo: &str,
     k: &Branch,
     default: &str,
@@ -1855,6 +1858,12 @@ fn send_slice(
         &push.iter().map(String::as_str).collect::<Vec<_>>(),
     )?;
     *pushed = true;
+    // the tree a check runs on keeps its commits across re-bakes (cake_core::idem): a record that
+    // cannot be written is said and never stops the serve
+    let tree = b["tree"].as_str().unwrap_or("");
+    if let Err(e) = record_served_tree(state, repo, slice, branch, &signed, tree) {
+        eprintln!("{repo} {slice}: the served tree was not recorded: {e:#}");
+    }
     // 2. serve exactly the plan that was checked
     let mut send = serve;
     send.extend(["--expect-plan", &k.requests_sha256].map(String::from));
@@ -1868,6 +1877,32 @@ fn send_slice(
         .collect();
     prs.dedup();
     Ok(prs)
+}
+
+/// Append one served slice's {commit, tree} to `state`'s `served-trees.jsonl`
+/// (`cake_core::idem::ServedTree`): `cake tree-checks` finds every commit that carried a tree there.
+fn record_served_tree(
+    state: &Path,
+    repo: &str,
+    slice: &str,
+    branch: &str,
+    commit: &str,
+    tree: &str,
+) -> Result<()> {
+    use std::io::Write;
+    let r = cake_core::idem::ServedTree {
+        repo: repo.to_string(),
+        slice: slice.to_string(),
+        branch: branch.to_string(),
+        commit: commit.to_string(),
+        tree: cake_core::idem::tree_id(tree)?,
+    };
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state.join(cake_core::idem::SERVED_TREES))?
+        .write_all(r.line()?.as_bytes())?;
+    Ok(())
 }
 
 /// The replies as chitin messages of at most `max` characters each: whole lines are kept
@@ -1921,7 +1956,7 @@ fn serve_order(
                     plan_sha256,
                     ..
                 } => vec![
-                    carry_out_slice(cake, t, repo, slice, plan_sha256)
+                    carry_out_slice(cake, t, state, repo, slice, plan_sha256)
                         .unwrap_or_else(|e| format!("{slice}: nothing was sent: {e:#}")),
                 ],
                 Order::Plan {
@@ -1929,7 +1964,7 @@ fn serve_order(
                     slices,
                     plan_sha256,
                     ..
-                } => carry_out_plan(cake, t, repo, *slices, plan_sha256, from)
+                } => carry_out_plan(cake, t, state, repo, *slices, plan_sha256, from)
                     .unwrap_or_else(|e| vec![format!("{repo}: nothing was sent: {e:#}")]),
                 Order::Stand { repo, branch, .. } | Order::StandPush { repo, branch, .. } => vec![format!(
                     "{repo} {branch}: nothing was sent: a stand order is carried out only on {STAND_SIGNER}'s own signature"
