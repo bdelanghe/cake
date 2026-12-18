@@ -178,6 +178,16 @@ pub fn tree_of(repo: &Path, r: &str) -> Option<String> {
     .filter(|t| !t.is_empty())
 }
 
+/// `git ls-tree <commit> .github/workflows/` in `repo`: the lines `idem::workflow_blobs` reads.
+pub fn ls_workflows(repo: &Path, commit: &str) -> Result<String> {
+    git(
+        repo,
+        &["ls-tree", commit, crate::idem::WORKFLOWS],
+        &[],
+        None,
+    )
+}
+
 /// After the slice below `head` landed as a squash on `onto`: `head`'s commit again, on `onto`
 /// (same message, author, committer and dates). GitHub merges a retargeted PR against the
 /// pre-squash merge base, so a slice that edits the lines the one below it edited conflicts though

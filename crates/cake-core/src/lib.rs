@@ -9,6 +9,7 @@ pub mod diff;
 pub mod fix;
 pub mod fridge;
 pub mod gate;
+pub mod idem;
 pub mod lock;
 pub mod mirror;
 pub mod names;
