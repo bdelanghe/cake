@@ -126,7 +126,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   select <name>   read-only: what the named selector cake/selectors/<name>.toml selects over base..wip: its spans, then each changed line inside them (path:+N on the wip, path:-N on the base) with its text; empty is red (shown, exit 0); reuses cake.lock's resolution when nothing it came from changed
   red <kind> <loc> <msg> [--selector <name>]   record what must become true before the code exists: `qualifier record <kind> <loc> <msg>` in a temporary worktree of the base branch (--base, else the plan's [meta] base, else main; a local branch no checkout has), then ONE local commit onto it holding the .qual alone; --selector also writes cake/selectors/<name>.toml into that commit, finding the item at <loc> (path:N or path:N:M; the innermost definition of the grammar's tags query), so its selection is empty at the base (red); refused, nothing recorded, when it cannot name that item; never pushes
   fridge  list the hunks held back in the fridge with the plan's reason
-  tree-checks <check URI> | tree-checks --github-repo o/r --check NAME --tree TREE --state D [--github gh] [--json]   read-only: the runs of one check on one git tree, keyed by the tree and never the commit; the URI is https://idem.is/check/<owner>/<repo>/<check>/swh:1:dir:<40 hex tree id> (or idem:check/...; the check name percent-encoded as one segment). The commits come from D/served-trees.jsonl, one {commit, tree} line signed-serve appends per pushed slice; each is held to GitHub's tree for it and shown only as a locator. --github unix:<hub socket> (or CAKE_GITHUB) reads through the cake hub
+  tree-checks <check URI> | tree-checks --github-repo o/r (--workflow FILE | --app SLUG) --job NAME --tree TREE --state D [--github gh] [--json]   read-only: the runs of one check on one git tree, keyed by the tree and never the commit; the URI is https://idem.is/check/<owner>/<repo>/<workflow file>/<job>/swh:1:dir:<40 hex tree id> for an Actions job (the file's name in .github/workflows/; the job is the check run's name), or .../app:<slug>/<check name>/swh:1:dir:<tree> for any other check (or idem:check/...; file and job percent-encoded as one segment each). The commits come from D/served-trees.jsonl, one line signed-serve appends per pushed slice (commit, tree, base, workflow blobs); each is held to GitHub's tree for it and shown only as a locator. A run counts only when it tested the tree: its workflow is that file and its event checks out the commit (push, workflow_dispatch, ...); pull_request runs (a merge GitHub does not record), pull_request_target runs and app checks are listed apart. The workflow file's own id, swh:1:cnt:<blob>;origin=...;path=/.github/workflows/<file>, is shown from the record. --github unix:<hub socket> (or CAKE_GITHUB) reads through the cake hub
   release-gate --github-repo o/r --sha COMMIT --check NAME... [--on main] [--github gh]   is this exact commit proven for a release? it is on the branch, and the latest GitHub Actions run of every named check on it succeeded: pending, skipped, cancelled or absent is refused; reads only
   list    every hunk with its id, against the base show, move and ice use (--base, else the plan's [meta] base, else main)
   list --query Q   the hunks the hunk query Q picks (jj-verbs' language: changed(path:\"a.txt\", content:\"x\"), added(..), renamed(..), `|` `&` `~`), with their rebase-stable ids; read-only, the plan's selectors play no part
@@ -2618,7 +2618,12 @@ fn main() -> Result<()> {
                 Some(uri) => cake_core::idem::CheckOnTree::parse(uri)?,
                 None => cake_core::idem::CheckOnTree::new(
                     &arg(&args, "--github-repo", ""),
-                    &arg(&args, "--check", ""),
+                    match (arg(&args, "--workflow", ""), arg(&args, "--app", "")) {
+                        (w, a) if !w.is_empty() && a.is_empty() => cake_core::idem::Defined::workflow(&w)?,
+                        (w, a) if w.is_empty() && !a.is_empty() => cake_core::idem::Defined::app(&a)?,
+                        _ => bail!("cake tree-checks names the check by --workflow FILE (an Actions job) or --app SLUG (any other check), one of them"),
+                    },
+                    &arg(&args, "--job", ""),
                     &arg(&args, "--tree", ""),
                 )?,
             };

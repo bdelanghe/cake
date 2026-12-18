@@ -1863,7 +1863,20 @@ fn send_slice(
     let tree = b["tree"].as_str().unwrap_or("");
     // the pushed commit's own parent (the signed copy's, not bake's unsigned one): the base key
     let base = cake_core::tree::rev(&t.clone, &format!("{signed}^")).ok();
-    if let Err(e) = record_served_tree(state, repo, slice, branch, &signed, tree, base) {
+    // the workflow files the tree holds, by blob (read from the clone, no GitHub call)
+    let workflows = cake_core::tree::ls_workflows(&t.clone, &signed)
+        .map(|l| cake_core::idem::workflow_blobs(&l))
+        .unwrap_or_default();
+    let served = cake_core::idem::ServedTree {
+        repo: repo.to_string(),
+        slice: slice.to_string(),
+        branch: branch.to_string(),
+        commit: signed.clone(),
+        tree: tree.to_string(),
+        base,
+        workflows,
+    };
+    if let Err(e) = record_served_tree(state, served) {
         eprintln!("{repo} {slice}: the served tree was not recorded: {e:#}");
     }
     // 2. serve exactly the plan that was checked
@@ -1881,26 +1894,11 @@ fn send_slice(
     Ok(prs)
 }
 
-/// Append one served slice's {commit, tree} to `state`'s `served-trees.jsonl`
+/// Append one served slice's {commit, tree, base, workflow blobs} to `state`'s `served-trees.jsonl`
 /// (`cake_core::idem::ServedTree`): `cake tree-checks` finds every commit that carried a tree there.
-fn record_served_tree(
-    state: &Path,
-    repo: &str,
-    slice: &str,
-    branch: &str,
-    commit: &str,
-    tree: &str,
-    base: Option<String>,
-) -> Result<()> {
+fn record_served_tree(state: &Path, mut r: cake_core::idem::ServedTree) -> Result<()> {
     use std::io::Write;
-    let r = cake_core::idem::ServedTree {
-        repo: repo.to_string(),
-        slice: slice.to_string(),
-        branch: branch.to_string(),
-        commit: commit.to_string(),
-        tree: cake_core::idem::tree_id(tree)?,
-        base,
-    };
+    r.tree = cake_core::idem::tree_id(&r.tree)?;
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
