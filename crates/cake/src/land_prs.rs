@@ -61,9 +61,23 @@ pub const CONFLICT: &str = "conflict";
 pub const STOPPED: &str = "stopped";
 pub const NOT_REACHED: &str = "not-reached";
 /// Not landed, and not a verdict on the change (a check cancelled and not run again, checks that
-/// did not finish in time, checks that could not be read): the order stands, and the same command
-/// resumes it at the wait for checks, on the commit it already signed and pushed.
+/// did not finish in time, checks that could not be read): not final, and the order is not run
+/// again: it needs a new sign.
 pub const PARKED: &str = "parked";
+/// The outcome a final stop is recorded with in `land.jsonl` (a check failed on the change, the
+/// head moved, a stop a person must read): it spends its order.
+pub const SPENT: &str = "spent";
+
+/// Whether a verdict recorded with `outcome` is final, read from the outcome and never from the
+/// record's own `final`: [`LANDED`] and [`SPENT`] are, any other is not.
+pub fn is_final(outcome: &str) -> bool {
+    outcome == LANDED || outcome == SPENT
+}
+
+/// A commit id as a `land.jsonl` records it: exactly 40 lowercase hex digits.
+pub fn recorded_commit(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--approval ID] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--approval ID] [--signer git|github] [--github gh]";
 
@@ -215,7 +229,7 @@ pub struct Entry {
     /// before a signature
     pub head: Option<String>,
     /// that head exactly as the queue or the command line wrote it, not trimmed or lowercased:
-    /// a parked land resumes only under the same words ([`resumes`])
+    /// it is recorded with each attempt as written
     pub pin: Option<String>,
 }
 
@@ -1537,7 +1551,7 @@ fn spent(detail: impl Into<String>) -> Stop {
     }
 }
 
-/// [`PARKED`]: not final; the order stands.
+/// [`PARKED`]: not final, and the order is not run again: it needs a new sign.
 fn parked(detail: impl Into<String>) -> Stop {
     Stop {
         state: PARKED,
@@ -1560,7 +1574,7 @@ impl From<anyhow::Error> for Stop {
 /// Why a recorded head was not proven derived from the pinned one ([`Land::derived`]).
 enum Unproven {
     /// the evidence could not be read (a fetch, a git read, GitHub's word on a parent pull
-    /// request): nothing is known against the head, and the order stands
+    /// request): nothing is known against the head, and it is not final
     Unavailable(String),
     /// the evidence was read, and it does not hold: final
     Mismatch(String),
@@ -1637,12 +1651,8 @@ struct Land {
     approved: Option<String>,
     /// the orders this run began an attempt at (`attempt-begun` written): order -> attempt
     begun: BTreeMap<String, u64>,
-    /// the words that define this land, recorded with each attempt: a resumed parked attempt
-    /// must be run with the same ones ([`resumes`])
+    /// the words that define this land, recorded with each attempt
     terms: Value,
-    /// what the history of each order this run began an attempt at holds it to
-    /// ([`order_history`]): order -> its words, first signed commit and `onto`, carried forward
-    held: BTreeMap<String, Value>,
 }
 
 /// The order a landing carries out: pull request `pr` of `repo` at `head`, the head the queue
@@ -1693,7 +1703,11 @@ pub fn spent_by(audit: &str, order: &str) -> Option<u64> {
     audit
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .find(|v| v["event"] == "attempt" && v["order"] == order && v["final"] == true)
+        .find(|v| {
+            v["event"] == "attempt"
+                && v["order"] == order
+                && v["outcome"].as_str().is_some_and(is_final)
+        })
         .and_then(|v| v["attempt"].as_u64())
 }
 
@@ -1718,29 +1732,22 @@ pub fn unended(audit: &str, order: &str) -> Option<u64> {
         .find(|n| !ended.contains(n))
 }
 
-/// What every later attempt at `order` is held to, read from the order's whole history in a
-/// `land.jsonl`, never from its last line: a later verdict cannot loosen it. `None` when no
-/// attempt at the order has a verdict yet. Else `attempt` (the first attempt that signed, or the
-/// first with a verdict when none signed), `terms` (the words recorded with the order's attempts,
-/// absent when none were), `signed_head` and `onto` (the commit the first attempt that signed
-/// signed, and the trunk commit it stands on; empty while none signed): what [`resumes`] asks.
+/// The latest verdict of `order` in a `land.jsonl`, read from the order's whole history, never
+/// from its last line alone: `None` when no attempt at the order has a verdict yet, else its
+/// `attempt` and `outcome`. An order with a verdict is not run again ([`Land::begin`]).
 ///
 /// `Err` names the first line that contradicts the history before it, by number (from 1), and
 /// the land is refused (it fails closed): a verdict of an attempt no `attempt-begun` before it
 /// began, or of one that already has a verdict; an attempt begun twice, or numbered other than
 /// one after the attempt begun before it (the first is 1); any record of the order after its
-/// final verdict (a refusal's own `stopped` line names no order); a signed commit or `onto` that
-/// is not the first signed attempt's; words that are not those recorded with an earlier attempt.
+/// final verdict (a refusal's own `stopped` line names no order). Whether a verdict is final is
+/// read from its outcome ([`is_final`]).
 pub fn order_history(audit: &str, order: &str) -> std::result::Result<Option<Value>, String> {
     let mut begun: BTreeSet<u64> = BTreeSet::new();
     let mut ended: BTreeSet<u64> = BTreeSet::new();
     let mut last_begun = 0u64;
     let mut fin: Option<u64> = None;
-    let mut first_verdict: Option<u64> = None;
-    // (attempt, the words recorded with it)
-    let mut terms: Option<(u64, Value)> = None;
-    // (attempt, signed commit, onto)
-    let mut signed: Option<(u64, String, String)> = None;
+    let mut last: Option<Value> = None;
     for (i, l) in audit.lines().enumerate() {
         let at = i + 1;
         let Ok(v) = serde_json::from_str::<Value>(l) else {
@@ -1781,117 +1788,25 @@ pub fn order_history(audit: &str, order: &str) -> std::result::Result<Option<Val
                         "line {at}: a second verdict of attempt {n} at its order"
                     ));
                 }
-                if v["final"] == true {
+                if v["outcome"].as_str().is_some_and(is_final) {
                     fin = Some(n);
                 }
-                first_verdict.get_or_insert(n);
+                last = Some(json!({"attempt": n, "outcome": v["outcome"]}));
             }
             _ => {}
         }
-        if let Some(t) = v.get("terms").filter(|t| !t.is_null()) {
-            if let Some((k, was)) = &terms
-                && was != t
-            {
-                return Err(format!(
-                    "line {at}: the words recorded with attempt {n} are not those recorded with attempt {k}"
-                ));
-            }
-            if terms.is_none() {
-                terms = Some((n, t.clone()));
-            }
-        }
-        let head = v["signed_head"].as_str().filter(|h| !h.is_empty());
-        let onto = v["onto"].as_str().filter(|o| !o.is_empty());
-        if let Some((k, was, stands)) = &signed {
-            if let Some(h) = head
-                && h != was.as_str()
-            {
-                return Err(format!(
-                    "line {at}: attempt {n} records the signed commit {}, and attempt {k}, the first that signed, signed {}",
-                    short(h),
-                    short(was)
-                ));
-            }
-            if let Some(o) = onto
-                && o != stands.as_str()
-            {
-                let then = match stands.as_str() {
-                    "" => "a trunk commit it did not record".to_string(),
-                    s => short(s),
-                };
-                return Err(format!(
-                    "line {at}: attempt {n} records `onto` {}, and attempt {k}, the first that signed, stands on {then}",
-                    short(o)
-                ));
-            }
-        } else if let Some(h) = head {
-            signed = Some((n, h.to_string(), onto.unwrap_or("").to_string()));
-        }
     }
-    let Some(first) = first_verdict else {
-        return Ok(None);
-    };
-    let (attempt, head, onto) = signed.unwrap_or((first, String::new(), String::new()));
-    let mut held = json!({"attempt": attempt, "signed_head": head, "onto": onto});
-    if let Some((_, t)) = terms {
-        held["terms"] = t;
-    }
-    Ok(Some(held))
+    Ok(last)
 }
 
-/// What a resumed attempt must hold to of the parked one it resumes: the words that define the
-/// land (`terms`: repo, the pins exactly as they were written, trunk, signer, approval) must be
-/// the ones recorded with it, compared as written (no case folding, no prefix, no pin replaced by
-/// the head its chain starts at); the branch must still hold exactly the commit it signed and
-/// parked on; and the trunk must still be at the commit that signed commit stands on (`onto`):
-/// `tip` is the trunk now. A trunk that moved would have the resume sign and push a replacement,
-/// and that needs a new sign. `Err` names each difference. A parked attempt recorded without its
-/// words, or with a signed commit and no trunk commit, is refused (it fails closed). `parked` is
-/// what the order's whole history holds it to ([`order_history`]), whatever its last verdict was
-/// (parked, stopped, anything not final): only an order with no attempt yet asks nothing.
-pub fn resumes(
-    parked: &Value,
-    terms: &Value,
-    head: &str,
-    tip: &str,
-) -> std::result::Result<(), String> {
-    let mut differ = vec![];
-    match parked["terms"].as_object() {
-        Some(was) => {
-            for k in ["repo", "prs", "trunk", "signer", "approved"] {
-                let then = was.get(k).cloned().unwrap_or(Value::Null);
-                let now = &terms[k];
-                if &then != now {
-                    differ.push(format!("{k} was {then} and is {now}"));
-                }
-            }
-        }
-        None => differ.push("the words it parked with were not recorded".to_string()),
-    }
-    let signed = parked["signed_head"].as_str().unwrap_or("");
-    if !signed.is_empty() {
-        if signed != head {
-            differ.push(format!(
-                "the branch holds {}, not the commit it parked on, {}",
-                short(head),
-                short(signed)
-            ));
-        }
-        match parked["onto"].as_str().filter(|o| !o.is_empty()) {
-            None => differ.push("the trunk commit it parked on was not recorded".to_string()),
-            Some(onto) if onto != tip => differ.push(format!(
-                "trunk moved since the land parked ({} then, {} now); this needs a new sign",
-                short(onto),
-                short(tip)
-            )),
-            Some(_) => {}
-        }
-    }
-    if differ.is_empty() {
-        Ok(())
-    } else {
-        Err(differ.join("; "))
-    }
+/// The refusal of an order that already has a verdict (`held`, from [`order_history`]): an order
+/// is not resumed, so it needs a new sign. Resuming one under its sign is cake#434's.
+fn not_again(order: &str, held: &Value) -> Stop {
+    stopped(format!(
+        "attempt {} at its order {order} {}, and an order is not resumed: this needs a new sign (--approval with a new id); nothing was done",
+        held["attempt"],
+        held["outcome"].as_str().unwrap_or("ended")
+    ))
 }
 
 /// Every line of a `land.jsonl` is one the readers above can read: a JSON object with a known
@@ -1910,15 +1825,15 @@ pub fn audit_lines(audit: &str) -> std::result::Result<(), String> {
         let Some(event) = v["event"].as_str() else {
             return Err(format!("line {at} names no event"));
         };
-        // what each field must be: "text", "count" (a number of 0 or more), "id" or "yes/no"
+        // what each field must be: "text", "words" (text, not empty), "number" (1 or more),
+        // "count" (a number of 0 or more), "id" or "yes/no"
         let need: &[(&str, &str)] = match event {
-            "attempt-begun" => &[("order", "text"), ("attempt", "count")],
+            "attempt-begun" => &[("order", "words"), ("attempt", "number")],
             "attempt" => &[
-                ("order", "text"),
-                ("attempt", "count"),
-                ("outcome", "text"),
+                ("order", "words"),
+                ("attempt", "number"),
+                ("outcome", "words"),
                 ("final", "yes/no"),
-                ("signed_head", "text"),
             ],
             "infra-ended" => &[("head", "text"), ("run", "id")],
             "signed" | "pushed" | "merged" | "stopped" => &[("head", "text")],
@@ -1929,6 +1844,8 @@ pub fn audit_lines(audit: &str) -> std::result::Result<(), String> {
         for (field, kind) in need {
             let fits = v.get(*field).is_some_and(|f| match *kind {
                 "text" => f.is_string(),
+                "words" => f.as_str().is_some_and(|t| !t.is_empty()),
+                "number" => f.as_u64().is_some_and(|n| n >= 1),
                 "count" => f.is_u64(),
                 "id" => f.is_i64(),
                 _ => f.is_boolean(),
@@ -1938,6 +1855,34 @@ pub fn audit_lines(audit: &str) -> std::result::Result<(), String> {
                     "line {at} (`{event}`) has no `{field}` of the kind it needs ({kind})"
                 ));
             }
+        }
+        if event != "attempt" {
+            continue;
+        }
+        // a verdict's commits are absent or whole; an empty one is not "none"
+        for field in ["signed_head", "onto"] {
+            match v.get(field) {
+                None | Some(Value::Null) => {}
+                Some(f) if f.as_str().is_some_and(recorded_commit) => {}
+                Some(f) => {
+                    return Err(format!(
+                        "line {at} (`{event}`) has a `{field}` that is not a commit id (40 lowercase hex digits) nor null: {f}"
+                    ));
+                }
+            }
+        }
+        // whether it is final is read from its outcome; a record that says otherwise is refused
+        let outcome = v["outcome"].as_str().unwrap_or_default();
+        if v["final"] != is_final(outcome) {
+            return Err(format!(
+                "line {at} (`{event}`) records `final` {} with the outcome `{outcome}`, which is {}",
+                v["final"],
+                if is_final(outcome) {
+                    "final"
+                } else {
+                    "not final"
+                }
+            ));
         }
     }
     Ok(())
@@ -2002,7 +1947,8 @@ impl Land {
         }
         let file = self.state.join("land.jsonl");
         let audit = self.audit_text().map_err(|e| stopped(format!("{e:#}")))?;
-        // nothing is begun on a history that contradicts itself, nor after a final verdict
+        // nothing is begun on a history that contradicts itself, nor after a final verdict, nor
+        // after any verdict: an order is not run again
         let held = self.history_of(&audit, &order)?;
         if let Some(last) = spent_by(&audit, &order) {
             return Err(spent(format!(
@@ -2011,7 +1957,7 @@ impl Land {
         }
         if let Some(open) = unended(&audit, &order) {
             let why = format!(
-                "attempt {open} at its order {order} began and wrote no verdict (its run ended first): what came of it is not known, so the order is spent; it takes a new approval (--approval with its id); nothing was done"
+                "attempt {open} at its order {order} began and wrote no verdict (its run ended first): what came of it is not known, so the order is spent: this needs a new sign (--approval with a new id); nothing was done"
             );
             let line = json!({
                 "time": utc(now()),
@@ -2020,10 +1966,10 @@ impl Land {
                 "event": "attempt",
                 "order": order,
                 "attempt": open,
-                "outcome": STOPPED,
+                "outcome": SPENT,
                 "final": true,
                 "head": o.head,
-                "signed_head": "",
+                "signed_head": null,
                 "detail": why,
             });
             crate::wip_push::append_line(&file, &line).map_err(|e| {
@@ -2033,6 +1979,9 @@ impl Land {
                 ))
             })?;
             return Err(spent(why));
+        }
+        if let Some(held) = held {
+            return Err(not_again(&order, &held));
         }
         let number = attempts_of(&audit, &order) as u64 + 1;
         let line = json!({
@@ -2049,14 +1998,12 @@ impl Land {
                 file.display()
             ))
         })?;
-        if let Some(held) = held {
-            self.held.insert(order.clone(), held);
-        }
         self.begun.insert(order, number);
         Ok(())
     }
 
     /// [`order_history`] of `order`, its contradiction a stop that names the file and the line.
+    /// A record that is not whole is refused before this, by [`audit_lines`].
     fn history_of(&self, audit: &str, order: &str) -> std::result::Result<Option<Value>, Stop> {
         order_history(audit, order).map_err(|why| {
             stopped(format!(
@@ -2076,29 +2023,27 @@ impl Land {
         self.attempt_as(o, &o.state, fin)
     }
 
-    /// [`Land::attempt`], recorded with `outcome` in place of the line's state. With the signed
-    /// commit it records `onto`, the trunk commit that commit stands on (its one parent, empty
-    /// when that cannot be read): a parked attempt resumes only while the trunk is still there.
+    /// [`Land::attempt`], recorded with `outcome` in place of the line's state ([`SPENT`] for a
+    /// final stop). With the signed commit it records `onto`, the trunk commit that commit stands
+    /// on (its one parent; null when that cannot be read, as is a signed commit there is none of).
     fn attempt_as(&self, o: &Outcome, outcome: &str, fin: bool) -> Result<()> {
         let Some(head) = &o.queued_head else { return Ok(()) };
         let order = self.order_of(o.number, head);
         let Some(&number) = self.begun.get(&order) else { return Ok(()) };
         let file = self.state.join("land.jsonl");
-        let signed = o.signed_head.clone().unwrap_or_default();
-        // a resumed attempt carries the order's words and the trunk commit its first signed
-        // attempt stands on forward unchanged: a later verdict never loosens them
-        let held = self.held.get(&order);
-        let terms = held
-            .and_then(|h| h.get("terms"))
-            .unwrap_or(&self.terms)
-            .clone();
-        let onto = match held.filter(|h| h["signed_head"] != "") {
-            Some(h) => h["onto"].as_str().unwrap_or("").to_string(),
-            None if signed.is_empty() => String::new(),
-            None => match self.git.parents(&signed) {
-                Ok(p) if p.len() == 1 => p[0].clone(),
-                _ => String::new(),
-            },
+        // the trunk commit the signed commit stands on (its one parent), when it can be read
+        let onto = o
+            .signed_head
+            .as_deref()
+            .and_then(|signed| match self.git.parents(signed) {
+                Ok(p) if p.len() == 1 => Some(p[0].clone()),
+                _ => None,
+            });
+        // a final stop is recorded as spent: whether a verdict is final is read from its outcome
+        let outcome = if fin && outcome != LANDED {
+            SPENT
+        } else {
+            outcome
         };
         let line = json!({
             "time": utc(now()),
@@ -2110,10 +2055,10 @@ impl Land {
             "outcome": outcome,
             "final": fin,
             "head": o.head,
-            "signed_head": signed,
+            "signed_head": o.signed_head,
             "onto": onto,
             "detail": o.detail,
-            "terms": terms,
+            "terms": self.terms,
         });
         crate::wip_push::append_line(&file, &line).with_context(|| {
             format!(
@@ -2163,9 +2108,9 @@ impl Land {
     /// Step 1's judgement of what GitHub says. `Ok(true)`: it already landed on the trunk.
     /// A pull request merged into any other branch has not landed, and stops. An open one must
     /// be landable, and at the head the queue names for it when the queue names one (that head,
-    /// or a commit this state directory signed in its place). `tip`: the trunk as this run last
-    /// fetched it, which a parked attempt must still be on to resume ([`resumes`]).
-    fn admit(&self, o: &Outcome, view: &View, tip: &str) -> std::result::Result<bool, Stop> {
+    /// or a commit this state directory signed in its place). An order with a verdict already is
+    /// refused: it is not run again.
+    fn admit(&self, o: &Outcome, view: &View) -> std::result::Result<bool, Stop> {
         if view.merged {
             if view.base != self.trunk {
                 return Err(spent(format!(
@@ -2195,7 +2140,7 @@ impl Land {
                 && let Some(open) = unended(&audit, &order)
             {
                 return Err(stopped(format!(
-                    "attempt {open} at its order {order} began and wrote no verdict (its run ended first): what came of it is not known, so it is refused; nothing was done"
+                    "attempt {open} at its order {order} began and wrote no verdict (its run ended first): what came of it is not known, so it is refused: this needs a new sign (--approval with a new id); nothing was done"
                 )));
             }
             if let Some(last) = spent_by(&audit, &order) {
@@ -2204,15 +2149,9 @@ impl Land {
                 )));
             }
             // an earlier attempt that did not spend the order (parked, stopped, any verdict not
-            // final) resumes only as its order's whole history holds it: the same words, the
-            // first signed commit, on the trunk commit that commit stands on
-            if let Some(parked) = held
-                && let Err(why) = resumes(&parked, &self.terms, &view.head, tip)
-            {
-                return Err(stopped(format!(
-                    "attempt {} at its order {order} parked, and this run does not resume it as it parked: {why}; run it with the words it parked with; nothing was done",
-                    parked["attempt"]
-                )));
+            // final) is not resumed: the order is not run again
+            if let Some(held) = held {
+                return Err(not_again(&order, &held));
             }
         }
         Ok(false)
@@ -2367,7 +2306,7 @@ impl Land {
             Ok(_) => Ok(()),
             Err(Unproven::Mismatch(why)) => Err(spent(why)),
             Err(Unproven::Unavailable(why)) => Err(parked(format!(
-                "the proof that {} is derived from the pinned head could not be read ({why}): nothing is known against it, nothing was signed, and the order stands; the same command tries again",
+                "the proof that {} is derived from the pinned head could not be read ({why}): nothing is known against it, and nothing was signed; this needs a new sign",
                 short(head)
             ))),
         }
@@ -2872,7 +2811,7 @@ impl Land {
                 "{why}. It is not merged; the signed commit stays on its branch"
             ))),
             Err(NotPassed { why, fin: false }) => Err(parked(format!(
-                "{why}. No verdict on the change: it is not merged, the signed commit {} stays on its branch, and the order stands; the same command resumes at the wait for checks",
+                "{why}. No verdict on the change: it is not merged, and the signed commit {} stays on its branch; this needs a new sign",
                 short(sha)
             ))),
         }
@@ -3061,7 +3000,7 @@ impl Land {
         let n = o.number;
         let view = self.hub.view(n)?;
         o.fill(&view);
-        if self.admit(o, &view, today)? {
+        if self.admit(o, &view)? {
             o.state = ALREADY_LANDED.to_string();
             return Ok(());
         }
@@ -3193,10 +3132,9 @@ impl Land {
         if o.head.is_empty() {
             o.fill(&view);
         }
-        // the trunk is read before the pull request is admitted: a parked attempt resumes only
-        // on the trunk it parked on
+        // the trunk is read before the pull request is admitted
         let tip = self.git.fetch_trunk(&self.trunk)?;
-        if self.admit(o, &view, &tip)? {
+        if self.admit(o, &view)? {
             o.state = ALREADY_LANDED.to_string();
             self.rec.skipped();
             return Ok(());
@@ -3290,9 +3228,8 @@ impl Land {
                     o.detail.clear();
                 }
                 // an order the survey began (it signed ahead, or tried to) and the loop does not
-                // reach gets its verdict here: with a signed commit it is parked, so the next run
-                // resumes it only under the same words, on the same commit and trunk; without one
-                // it stands, not final
+                // reach gets its verdict here: with a signed commit it is parked; without one it
+                // keeps its state. Neither is final, and the order is not run again
                 let outcome = if o.signed_head.is_some() {
                     PARKED
                 } else {
@@ -3556,8 +3493,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     heads.extend(script_heads);
     let as_json = has("--json");
     // the words that define this land, each pin exactly as it was written (not trimmed, not
-    // lowercased, not replaced by the head its chain starts at): a parked land resumes only under
-    // the same words, compared as strings
+    // lowercased, not replaced by the head its chain starts at), recorded with each attempt
     let pins: Vec<String> = queue
         .prs
         .iter()
@@ -3592,7 +3528,6 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         approved,
         begun: BTreeMap::new(),
         terms,
-        held: BTreeMap::new(),
     };
     let prs = land.go(&queue, apply, has("--one-at-a-time"))?;
     let report = Report {
@@ -4070,84 +4005,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_attempt_resumes_only_with_its_words_and_on_its_signed_commit() {
-        let trunk = "4".repeat(40);
-        let pinned = "ab".repeat(20);
-        let terms = json!({"repo": "o/r", "prs": [format!("7@{pinned}")], "trunk": "main", "signer": "git", "approved": null});
-        let parked = json!({"event": "attempt", "outcome": PARKED, "final": false, "signed_head": B, "onto": trunk, "terms": terms});
-        assert_eq!(resumes(&parked, &terms, B, &trunk), Ok(()));
-        // another commit on the branch
-        let e = resumes(&parked, &terms, C, &trunk).unwrap_err();
-        assert!(e.contains("not the commit it parked on"), "{e}");
-        // other words: each difference is named
-        let mut other = terms.clone();
-        other["signer"] = json!("github");
-        other["approved"] = json!("sign-2");
-        let e = resumes(&parked, &other, B, &trunk).unwrap_err();
-        assert!(e.contains("signer was \"git\" and is \"github\""), "{e}");
-        assert!(e.contains("approved was null"), "{e}");
-        assert!(!e.contains("repo"), "{e}");
-        // a pin is compared as it was written: the same head in capitals, or a prefix, is not it
-        for pin in [
-            format!("7@{}", pinned.to_ascii_uppercase()),
-            format!("7@{}", &pinned[..12]),
-        ] {
-            let mut other = terms.clone();
-            other["prs"] = json!([pin]);
-            let e = resumes(&parked, &other, B, &trunk).unwrap_err();
-            assert!(e.contains("prs was"), "{e}");
-        }
-        // the trunk moved since it parked: a resume would sign a replacement, so it is refused
-        let e = resumes(&parked, &terms, B, C).unwrap_err();
-        assert!(e.contains("trunk moved since the land parked"), "{e}");
-        assert!(e.contains("needs a new sign"), "{e}");
-        // parked without the trunk commit, or without its words: refused, not let through
-        let mut no_onto = parked.clone();
-        no_onto["onto"] = json!("");
-        let e = resumes(&no_onto, &terms, B, &trunk).unwrap_err();
-        assert!(e.contains("trunk commit it parked on was not recorded"), "{e}");
-        let bare = json!({"outcome": PARKED, "final": false, "signed_head": ""});
-        let e = resumes(&bare, &other, C, &trunk).unwrap_err();
-        assert!(e.contains("words it parked with were not recorded"), "{e}");
-        // stopped, not final: asked all the same (a verdict that is not parked loosens nothing)
-        let stopped = json!({"outcome": STOPPED, "final": false, "signed_head": B, "terms": terms});
-        let e = resumes(&stopped, &other, C, &trunk).unwrap_err();
-        assert!(e.contains("signer was"), "{e}");
-        assert!(e.contains("not the commit it parked on"), "{e}");
-        assert!(
-            e.contains("trunk commit it parked on was not recorded"),
-            "{e}"
-        );
-        // the first attempt that signed holds the order: a later one with no signed commit does
-        // not replace it
-        let lines = |vs: &[Value]| {
-            vs.iter()
-                .map(|v| v.to_string())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let audit = lines(&[
-            json!({"event": "attempt-begun", "order": "x", "attempt": 1}),
-            json!({"event": "attempt", "order": "x", "attempt": 1, "final": false, "signed_head": ""}),
-            json!({"event": "attempt-begun", "order": "x", "attempt": 2}),
-            json!({"event": "attempt", "order": "x", "attempt": 2, "final": false, "signed_head": B, "onto": trunk}),
-            json!({"event": "attempt-begun", "order": "x", "attempt": 3}),
-            json!({"event": "attempt", "order": "x", "attempt": 3, "final": false, "signed_head": ""}),
-        ]);
-        let held = order_history(&audit, "x").unwrap().unwrap();
-        assert_eq!(held["attempt"], 2);
-        assert_eq!(held["signed_head"], B);
-        assert_eq!(order_history(&audit, "y"), Ok(None));
-    }
-
-    /// The Codex finding on cake#424: a resume that parked, then stopped on a merge timeout (not
-    /// final), wrote the last verdict; read from the last line alone, its trunk was not asked,
-    /// and a run after the trunk moved signed again. Read from the whole history, the first
-    /// signed attempt holds every later one.
-    #[test]
-    fn an_order_is_held_to_its_first_signed_attempt_whatever_its_last_verdict_says() {
-        let trunk = "4".repeat(40);
-        let terms = json!({"repo": "o/r", "prs": [format!("7@{A}")], "trunk": "main", "signer": "git", "approved": null});
+    fn a_record_of_attempts_that_contradicts_itself_is_refused_by_its_line() {
         let lines = |vs: &[Value]| {
             vs.iter()
                 .map(|v| v.to_string())
@@ -4155,86 +4013,29 @@ mod tests {
                 .join("\n")
         };
         let begun = |n: u64| json!({"event": "attempt-begun", "order": "x", "attempt": n});
-        let verdict = |n: u64, outcome: &str, fin: bool, head: &str, onto: &str, terms: &Value| json!({"event": "attempt", "order": "x", "attempt": n, "outcome": outcome, "final": fin, "signed_head": head, "onto": onto, "terms": terms});
+        let verdict = |n: u64, outcome: &str| json!({"event": "attempt", "order": "x", "attempt": n, "outcome": outcome, "final": is_final(outcome), "signed_head": null});
         assert_eq!(order_history("", "x"), Ok(None));
-        // begun and not ended: no verdict holds it yet
+        // begun and not ended: no verdict yet
         assert_eq!(order_history(&lines(&[begun(1)]), "x"), Ok(None));
-        let history = [
-            begun(1),
-            verdict(1, PARKED, false, B, &trunk, &terms),
-            // a line of another order, and a refusal's own line, which names no order
-            json!({"event": "attempt-begun", "order": "y", "attempt": 1}),
-            json!({"event": "stopped", "head": A}),
-            begun(2),
-            verdict(2, STOPPED, false, B, &trunk, &terms),
-        ];
-        let held = order_history(&lines(&history), "x").unwrap().unwrap();
-        assert_eq!(held["attempt"], 1);
-        assert_eq!(held["signed_head"], B);
-        assert_eq!(held["onto"], trunk.as_str());
-        assert_eq!(held["terms"], terms);
-        // the last verdict is a stop, not final: the trunk is asked all the same
-        let e = resumes(&held, &terms, B, C).unwrap_err();
-        assert!(e.contains("trunk moved since the land parked"), "{e}");
-        assert!(e.contains("needs a new sign"), "{e}");
-        assert_eq!(resumes(&held, &terms, B, &trunk), Ok(()));
-        // a refused resume that wrote no signed commit, nor `onto`, loosens nothing either
-        let mut more = history.to_vec();
-        more.push(begun(3));
-        more.push(verdict(3, STOPPED, false, "", "", &terms));
-        let held = order_history(&lines(&more), "x").unwrap().unwrap();
-        assert_eq!(
-            (held["attempt"].as_u64(), held["onto"].as_str()),
-            (Some(1), Some(trunk.as_str()))
-        );
-        // a final verdict, then a refusal's own `stopped` line: whole
+        // the latest verdict, whatever came before it
+        let held = order_history(&lines(&[begun(1), verdict(1, PARKED)]), "x")
+            .unwrap()
+            .unwrap();
+        assert_eq!(held, json!({"attempt": 1, "outcome": PARKED}));
+        // a final verdict, then a refusal's own `stopped` line (which names no order): whole
         let spent = [
             begun(1),
-            verdict(1, STOPPED, true, "", "", &terms),
+            verdict(1, SPENT),
             json!({"event": "stopped", "head": A}),
         ];
         assert!(order_history(&lines(&spent), "x").is_ok());
-        // an unsigned first attempt holds the words alone
-        let held = order_history(
-            &lines(&[begun(1), verdict(1, PARKED, false, "", "", &terms)]),
-            "x",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            (held["attempt"].as_u64(), held["signed_head"].as_str()),
-            (Some(1), Some(""))
-        );
-        let mut other = terms.clone();
-        other["prs"] = json!(["7"]);
-        assert!(
-            resumes(&held, &other, A, &trunk)
-                .unwrap_err()
-                .contains("prs was")
-        );
-    }
-
-    #[test]
-    fn a_record_of_attempts_that_contradicts_itself_is_refused_by_its_line() {
-        let trunk = "4".repeat(40);
-        let terms = json!({"repo": "o/r", "prs": ["7"], "trunk": "main", "signer": "git", "approved": null});
-        let mut other = terms.clone();
-        other["signer"] = json!("github");
-        let lines = |vs: &[Value]| {
-            vs.iter()
-                .map(|v| v.to_string())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let begun = |n: u64| json!({"event": "attempt-begun", "order": "x", "attempt": n});
-        let verdict = |n: u64, fin: bool, head: &str, onto: &str, terms: &Value| json!({"event": "attempt", "order": "x", "attempt": n, "outcome": PARKED, "final": fin, "signed_head": head, "onto": onto, "terms": terms});
         for (history, says) in [
             (
-                vec![verdict(1, false, B, &trunk, &terms)],
+                vec![verdict(1, PARKED)],
                 "line 1: a verdict of attempt 1 at its order, and no `attempt-begun`",
             ),
             (
-                vec![begun(1), verdict(2, false, "", "", &terms)],
+                vec![begun(1), verdict(2, PARKED)],
                 "line 2: a verdict of attempt 2",
             ),
             (
@@ -4246,47 +4047,20 @@ mod tests {
                 "line 1: attempt 2 at its order is begun after attempt 0",
             ),
             (
-                vec![begun(1), verdict(1, false, "", "", &terms), begun(3)],
+                vec![begun(1), verdict(1, PARKED), begun(3)],
                 "line 3: attempt 3 at its order is begun after attempt 1: attempts go up by exactly 1",
             ),
             (
-                vec![
-                    begun(1),
-                    verdict(1, false, "", "", &terms),
-                    verdict(1, false, "", "", &terms),
-                ],
+                vec![begun(1), verdict(1, PARKED), verdict(1, PARKED)],
                 "line 3: a second verdict of attempt 1",
             ),
             (
-                vec![begun(1), verdict(1, true, "", "", &terms), begun(2)],
+                vec![begun(1), verdict(1, SPENT), begun(2)],
                 "line 3: a record of its order after its final verdict (attempt 1)",
             ),
             (
-                vec![
-                    begun(1),
-                    verdict(1, false, B, &trunk, &terms),
-                    begun(2),
-                    verdict(2, false, C, &trunk, &terms),
-                ],
-                "line 4: attempt 2 records the signed commit 333333333333",
-            ),
-            (
-                vec![
-                    begun(1),
-                    verdict(1, false, B, &trunk, &terms),
-                    begun(2),
-                    verdict(2, false, B, C, &terms),
-                ],
-                "line 4: attempt 2 records `onto` 333333333333",
-            ),
-            (
-                vec![
-                    begun(1),
-                    verdict(1, false, B, &trunk, &terms),
-                    begun(2),
-                    verdict(2, false, B, &trunk, &other),
-                ],
-                "line 4: the words recorded with attempt 2 are not those recorded with attempt 1",
+                vec![begun(1), verdict(1, LANDED), verdict(1, PARKED)],
+                "line 3: a record of its order after its final verdict (attempt 1)",
             ),
         ] {
             let e = order_history(&lines(&history), "x").unwrap_err();
@@ -4320,6 +4094,38 @@ mod tests {
             (
                 json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": "no", "signed_head": B}).to_string(),
                 "line 1 (`attempt`) has no `final`",
+            ),
+            (
+                json!({"event": "attempt-begun", "order": "", "attempt": 1}).to_string(),
+                "line 1 (`attempt-begun`) has no `order`",
+            ),
+            (
+                json!({"event": "attempt-begun", "order": "x", "attempt": 0}).to_string(),
+                "line 1 (`attempt-begun`) has no `attempt`",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": "", "final": false}).to_string(),
+                "line 1 (`attempt`) has no `outcome`",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": ""}).to_string(),
+                "line 1 (`attempt`) has a `signed_head` that is not a commit id",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": B.to_uppercase()}).to_string(),
+                "line 1 (`attempt`) has a `signed_head` that is not a commit id",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": B, "onto": "main"}).to_string(),
+                "line 1 (`attempt`) has a `onto` that is not a commit id",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": LANDED, "final": false, "signed_head": B}).to_string(),
+                "line 1 (`attempt`) records `final` false with the outcome `landed`, which is final",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": STOPPED, "final": true, "signed_head": null}).to_string(),
+                "line 1 (`attempt`) records `final` true with the outcome `stopped`, which is not final",
             ),
         ] {
             let e = audit_lines(&text).unwrap_err();
@@ -4376,7 +4182,16 @@ mod tests {
         assert_eq!(attempts_of("not json\n", &order), 0);
         // no final attempt: the order stands; the first final one spends it
         assert_eq!(spent_by(&audit, &order), None);
-        let audit = format!("{audit}\n{}", json!({"event": "attempt", "order": order, "attempt": 3, "final": true}));
+        let audit = format!(
+            "{audit}\n{}",
+            json!({"event": "attempt", "order": order, "attempt": 3, "outcome": SPENT, "final": true})
+        );
+        // a `final` that says so is not read: the outcome is
+        let edited = format!(
+            "{audit}\n{}",
+            json!({"event": "attempt", "order": other, "attempt": 1, "outcome": STOPPED, "final": true})
+        );
+        assert_eq!(spent_by(&edited, &other), None);
         assert_eq!(spent_by(&audit, &order), Some(3));
         assert_eq!(spent_by(&audit, &other), None);
         assert_eq!(spent_by(&audit, &signed_again), None);
