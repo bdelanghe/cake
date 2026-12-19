@@ -10,6 +10,12 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::{check, tree, trunk};
 
 const BOX: &str = "work-goal1-claxbot-pay";
+/// The Planar pool whose members (named `<POOL>-xxxx`) are the only other boxes `--box` may name.
+/// Its one declaration in the mesh is the planar/ module of bdelanghe/infra; this name must match it.
+const POOL: &str = "seats";
+/// Planar names a member `<pool>-` plus four lowercase letters or digits; the length keeps the
+/// pool's golden box (`seats-golden`) and anything else under the prefix out of the set.
+const MEMBER_SUFFIX_LEN: usize = 4;
 const ROUTE: &str = "planar-jump";
 const BARE: &str = "/home/bobby/clax.git";
 const ABSORB_REF: &str = "refs/heads/absorb-wip";
@@ -38,7 +44,7 @@ const CHECKS: &[(&str, &[&str])] = &[
     ),
 ];
 
-pub const USAGE: &str = "cake box push <ref> --lease <sha> [--apply]\n  cake box run <name> [--apply] -- clax-check\n  cake box status <name> [--apply]";
+pub const USAGE: &str = "cake box [--box <box>] push <ref> --lease <sha> [--apply]\n  cake box [--box <box>] run <name> [--apply] -- clax-check\n  cake box [--box <box>] status <name> [--apply]\n  <box>: work-goal1-claxbot-pay (the default) or a member of pool seats (seats-xxxx)";
 
 #[derive(Debug)]
 pub struct Plan {
@@ -85,11 +91,30 @@ fn checked_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-fn target() -> String {
-    format!("{BOX}@{ROUTE}")
+/// The cake-box itself or one member of pool [`POOL`]: a closed set, so `--box` reaches no other box.
+fn checked_box(name: &str) -> Result<&str> {
+    let name = checked_name(name)?;
+    ensure!(
+        name == BOX
+            || name
+                .strip_prefix(POOL)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|member| {
+                    member.len() == MEMBER_SUFFIX_LEN
+                        && member
+                            .bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                }),
+        "--box {name:?} is neither {BOX} nor a member of pool {POOL} ({POOL}-xxxx)"
+    );
+    Ok(name)
 }
 
-fn push_plan(reference: &str, lease: &str, apply: bool) -> Result<Plan> {
+fn target(dest: &str) -> String {
+    format!("{dest}@{ROUTE}")
+}
+
+fn push_plan(dest: &str, reference: &str, lease: &str, apply: bool) -> Result<Plan> {
     let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);
     if branch != "absorb-wip" {
         checked_name(
@@ -102,7 +127,7 @@ fn push_plan(reference: &str, lease: &str, apply: bool) -> Result<Plan> {
         lease.len() == 40 && lease.bytes().all(|b| b.is_ascii_hexdigit()),
         "--lease requires a full 40-digit Git SHA"
     );
-    let remote = format!("ssh://{}{BARE}", target());
+    let remote = format!("ssh://{}{BARE}", target(dest));
     let push = trunk::Push {
         remote: &remote,
         branch,
@@ -114,13 +139,13 @@ fn push_plan(reference: &str, lease: &str, apply: bool) -> Result<Plan> {
     Ok(Plan { argv, apply })
 }
 
-fn run_plan(name: &str, apply: bool) -> Result<Plan> {
+fn run_plan(dest: &str, name: &str, apply: bool) -> Result<Plan> {
     let name = checked_name(name)?;
     Ok(Plan::new(
         [
             "ssh".into(),
             "-T".into(),
-            target(),
+            target(dest),
             "session".into(),
             "start".into(),
             format!("cake-box-{name}"),
@@ -135,12 +160,12 @@ fn run_plan(name: &str, apply: bool) -> Result<Plan> {
     ))
 }
 
-fn status_plan(name: &str, apply: bool) -> Result<Plan> {
+fn status_plan(dest: &str, name: &str, apply: bool) -> Result<Plan> {
     Ok(Plan::new(
         [
             "ssh",
             "-T",
-            &target(),
+            &target(dest),
             "cake",
             WORKER,
             "status",
@@ -153,16 +178,23 @@ fn status_plan(name: &str, apply: bool) -> Result<Plan> {
 
 pub fn plan(args: &[&str]) -> Result<Plan> {
     match args {
-        [trunk::PUSH_VERB, reference, "--lease", lease] => push_plan(reference, lease, false),
+        ["--box", dest, rest @ ..] => plan_for(checked_box(dest)?, rest),
+        _ => plan_for(BOX, args),
+    }
+}
+
+fn plan_for(dest: &str, args: &[&str]) -> Result<Plan> {
+    match args {
+        [trunk::PUSH_VERB, reference, "--lease", lease] => push_plan(dest, reference, lease, false),
         [trunk::PUSH_VERB, reference, "--lease", lease, "--apply"] => {
-            push_plan(reference, lease, true)
+            push_plan(dest, reference, lease, true)
         }
-        ["run", name, "--", RECIPE] => run_plan(name, false),
+        ["run", name, "--", RECIPE] => run_plan(dest, name, false),
         ["run", name, "--apply", "--", RECIPE] | ["run", name, "--", RECIPE, "--apply"] => {
-            run_plan(name, true)
+            run_plan(dest, name, true)
         }
-        ["status", name] => status_plan(name, false),
-        ["status", name, "--apply"] => status_plan(name, true),
+        ["status", name] => status_plan(dest, name, false),
+        ["status", name, "--apply"] => status_plan(dest, name, true),
         _ => bail!("usage: {USAGE}"),
     }
 }
@@ -368,6 +400,51 @@ mod tests {
         }
         assert!(plan(&["run", "job", "--", "node", "--test"]).is_err());
         assert!(worker(Path::new("."), &["run", "job", "shell"]).is_err());
+    }
+
+    #[test]
+    fn box_names_a_pool_member_or_the_cake_box_and_nothing_else() -> Result<()> {
+        let push = plan(&[
+            "--box",
+            "seats-vqw7",
+            trunk::PUSH_VERB,
+            "scratch/run-1",
+            "--lease",
+            LEASE,
+        ])?;
+        assert_eq!(
+            push.argv().iter().rev().nth(1).map(String::as_str),
+            Some("ssh://seats-vqw7@planar-jump/home/bobby/clax.git")
+        );
+        let run = plan(&["--box", "seats-vqw7", "run", "c-1", "--", "clax-check"])?;
+        assert_eq!(run.argv()[2], "seats-vqw7@planar-jump");
+        let status = plan(&["--box", "seats-vqw7", "status", "c-1", "--apply"])?;
+        assert!(!status.is_dry_run());
+        assert_eq!(status.argv()[2], "seats-vqw7@planar-jump");
+        let default = plan(&["--box", BOX, "status", "c-1"])?;
+        assert_eq!(default.argv(), plan(&["status", "c-1"])?.argv());
+        for dest in [
+            "seats-",
+            "seats",
+            "seats-ABC",
+            "seats-a_b",
+            "seats-small-a1b2",
+            "seatsa1b2",
+            "seats-golden",
+            "seats-abc",
+            "seats-abcde",
+            "clax-golden-small",
+            "work-goal1-claxbot-pay2",
+            "seats-a;id",
+            "seats-../x",
+            "-oProxyCommand=id",
+            "planar-jump",
+        ] {
+            assert!(plan(&["--box", dest, "status", "c-1"]).is_err(), "{dest}");
+        }
+        assert!(plan(&["--box", "seats-vqw7", "--box", BOX, "status", "c-1"]).is_err());
+        assert!(plan(&["status", "c-1", "--box", "seats-vqw7"]).is_err());
+        Ok(())
     }
 
     #[test]
