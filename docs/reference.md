@@ -466,7 +466,60 @@ A dry run by default; only `--apply` acts, and the last line of a dry run names 
 
 What it never does: push to a trunk (the push is built by `cake_core::trunk::commit_push_args`, which refuses one), send `bypass_rules` or any admin flag, merge while a rule is not passing, pass git a key or a signing option, delete a branch, or touch your checkout.
 
-**`--approval <id>`: one land per sign.** `--apply` needs the 12-hex chitin intent id of Bobby's sign, and the sign's pins record must read `approved`. After the reads that change nothing, and before the first signature, cake spends the sign at chitin: `chitin intent verify <id> --subject git:<head>... --consume cake-land` must answer `consumed-by-you` (chitin creates the consume marker exclusively, so a second spend by anyone refuses), then `chitin pins mark <id> running`, read back as `running`. Any failure refuses the land with nothing signed. From then on the sign is spent whatever happens: a crash, a failed check or a parked pull request leaves it spent, and a rerun needs a new sign. At the end it is marked `ran` when anything landed, else `refused`. The once-only rule rests on chitin's consume marker; chitin's `pins mark` itself also accepts pending→running and running→running, so "approved only" is cake's read just before the spend. It needs chitin#271 (the typed `outcome`) and #272 (pins records and the fresh pin check) deployed: an older chitin answers without `outcome`, and cake refuses.
+**`--approval <id>`: one land per sign.** `--apply` needs the 12-hex chitin intent id of Bobby's sign (`--chitin <path>` names the verifier; chitin by default). Each check below is made by equality, never as a subset. The dry run with `--approval` makes every one of them except the spend.
+
+The signed text must end in exactly one `cake-land/v1` block (read by `crates/cake/src/land_block.rs`; chitin#273's `src/land-block.ts` reads it by the same rules):
+
+```
+cake-land/v1
+approval: <12 lowercase hex: this sign's own id>
+operation: land
+mode: stacked|one-at-a-time
+lander-sha256: <64 lowercase hex>
+expires: <YYYY-MM-DDTHH:MM:SSZ>
+pin: <owner>/<repo>#<N>@<40 lowercase hex>
+pin: ...
+end cake-land/v1
+```
+
+- Prose may come before the block. The text ends exactly at `end cake-land/v1`: nothing after it, not even a line end.
+- No `\r`. Keys once each, in this order, one space after the colon, no trailing spaces.
+- One or more pins, all for one repo, no pull request twice, `<N>` in canonical decimal.
+- Refused outside the block: any line whose start, after trimming, is `pin:`, and any mention of `cake-land/`.
+- A text without a valid block refuses. Nothing is read from prose.
+
+The checks, before the spend:
+- the void list (`CAKE_VOID_APPROVALS`) does not name the sign;
+- `chitin intent verify <id> --subject git:<head>... --json` says ok, signed by Bobby, for the digest of the text cake reads from chitin's record;
+- the read-only verify does not say `authorizes`, and its `block` equals cake's own reading of the block, field by field and in order;
+- the block's `approval` is `<id>` (a record filed under another id is not this sign);
+- `operation` is `land`;
+- `mode` is this run's (`--one-at-a-time` or stacked);
+- `lander-sha256` is well formed (not compared; see the limits);
+- now is before `expires`;
+- the pins are exactly the queue's pull requests at their pinned heads, in queue order;
+- the pins record reads `approved`, not expired, and its ordered list is the same;
+- each pinned pull request, read fresh from GitHub, is open at its pin, or merged into the trunk at its pin. A pull request merged at its pin is skipped as already landed, with nothing signed; when every pin was already landed the sign settles `ran`. Closed, merged at another head or into another branch, or moved ("pin moved"): refused, nothing signed.
+
+Then the spend, the last step before the first signature:
+1. `chitin intent verify <id> --subject git:<head>... --consume cake-land --json` must answer `outcome: consumed-by-you` and `authorizes: true`, with the same id, signer, digest and block. chitin's ledger entry is keyed by the signed content (sender and nonce), not by the id, so a second spend by anyone, under any id, refuses.
+2. The void list is read again.
+3. `chitin pins mark <id> running`, then the whole pins record is read back: `running`, not expired, the same ordered pins. The signed text and its block are read again and checked again.
+4. Every pin is read fresh from GitHub again.
+
+Any failure refuses the land with nothing signed. A failure from step 2 on leaves the sign spent and marks it `refused`. From the spend on, the sign is spent whatever happens: a crash, a failed check or a parked pull request leaves it spent, and a rerun needs a new sign. During the run the void list is read again before each signature and each merge: a sign voided mid-run stops the run before its next merge. At the end the sign is marked `ran` when anything landed (or everything was already landed at its pin), else `refused`.
+
+The once-only rule rests on chitin's consume ledger. chitin's `pins mark` itself also accepts pending→running and running→running, so "approved only" is cake's read just before the spend. It needs chitin#271 (the typed `outcome`), #272 (pins records and the fresh pin check) and #273 (the block parser, `authorizes`, `block`) deployed. An older chitin answers without `outcome`, `authorizes` or `block`, and cake refuses.
+
+The dry run spends nothing, and cake writes nothing at chitin then. chitin's read-only verify may still write: it marks a pins record whose expiry has passed `expired`.
+
+Network reads `--approval` adds: one `GET /repos/{owner}/{repo}/pulls/{n}` per queued pull request before the spend (the dry run included), and the same again after the spend. The void-list rereads are local file reads. chitin's own verify reads GitHub too.
+
+**Stated limits of `--approval`.** These are not closed by cake:
+- A withdrawal is kept in two places: chitin's record and cake's void list. Anything running as Bobby's own user account can edit both: it can delete the void line, or point `CAKE_VOID_APPROVALS`, `CHITIN_STATE_DIR` or `CAKE_SIGN_PINS` at its own copies. It can also restore chitin's state from before a spend. A missing void list means nothing is void. Closing it needs the verifier and its records under a separate identity (design section 6, his sign). Until then, a withdrawn sign whose pins still hold on GitHub would land again if both places were undone. After a push or a merge, a replay is refused by GitHub's own state ("pin moved", or merged at another head) whatever chitin kept.
+- The verifier is the caller's to choose (`--chitin`, `CAKE_CHITIN`), and so are the endpoints (`--github`, `CAKE_LAND_REMOTE`). A verifier that answers yes to everything still has to meet cake's own equality checks and the fresh GitHub reads, but it is never asked for the signature. The same uid controls the verifier binary, `PATH`, the state dirs and the markers.
+- The lander hash: cake checks only that `lander-sha256` is well formed. It is bound by the executor's sha256 check of the file it runs, not by cake.
+- A stop after the spend costs the sign. A crash, a kill, a failed check or a parked pull request after the spend needs a new sign.
 
 **`--signer github`: GitHub signs, no key.** Step 5 changes and nothing else does. Instead of `git commit-tree -S`, GitHub makes the one commit itself: cake makes a scratch branch `cake-land/github-sign/<pr>-<first 12 hex of the trunk's tip>` at the trunk's tip (`POST …/git/refs`), sends the change from the trunk's tree to the built tree as one GraphQL `createCommitOnBranch` on it, fetches the commit, and deletes the scratch branch again whatever happened. GitHub signs such a commit as the account gh acts as, and shows it as verified, which `required_signatures` takes (measured 2026-12-12 on bdelanghe/cake; a commit made through `POST …/git/commits` is not signed). The commit is held to three things before anything is pushed: its tree is the built tree, its one parent is the trunk's tip, and GitHub says it is verified. Then it is recorded and pushed to the pull request's branch with the same lease as a signed one, and the rest of the landing is the same. What it signs, and what it stops on before anything is written (the dry run says so too):
 - only pull requests opened by the account gh acts as (`GET /user`): GitHub signs as that account, so it never signs someone else's change as yours;

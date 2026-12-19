@@ -68,7 +68,7 @@ pub fn dir() -> Option<PathBuf> {
 
 /// Seconds since the epoch of an RFC 3339 time (`2026-12-19T05:00:00Z`, fractions and offsets
 /// allowed), or `None` when it is not one.
-fn unix(t: &str) -> Option<i64> {
+pub fn unix(t: &str) -> Option<i64> {
     let t = t.trim();
     let b = t.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
@@ -112,7 +112,8 @@ fn unix(t: &str) -> Option<i64> {
     Some(days * 86_400 + h * 3600 + mi * 60 + se - offset)
 }
 
-fn now() -> i64 {
+/// Seconds since the epoch, now.
+pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
