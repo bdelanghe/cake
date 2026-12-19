@@ -13,8 +13,8 @@
 //! or, for a sign that pins several branches, `"pins": [{"repo", "branch", "head", "pr"}, …]` in
 //! place of the top-level `repo`, `branch` and `head`. A sign is live while its state is
 //! `pending`, `approved` or `running`, and while its state is a word this module does not know
-//! (a new state locks until cake learns it). `ran`, `withdrawn`, `expired`, `declined` and
-//! `void` lock nothing.
+//! (a new state locks until cake learns it). `ran`, `refused` (the executor's final state, an
+//! expiry included), `withdrawn`, `expired`, `declined` and `void` lock nothing.
 //!
 //! A push to a branch a live sign pins is refused, naming the sign and how to go on (withdraw
 //! it, or wait for it to run). The one writer allowed is that sign's own lander: a push that names
@@ -36,7 +36,7 @@ pub const ENV: &str = "CAKE_SIGN_PINS";
 pub const UNDER_ENV: &str = "CAKE_UNDER_SIGN";
 
 /// The states in which a sign locks nothing.
-const INERT: [&str; 5] = ["ran", "withdrawn", "expired", "declined", "void"];
+const INERT: [&str; 6] = ["ran", "refused", "withdrawn", "expired", "declined", "void"];
 
 /// One branch one live sign pins.
 #[derive(Debug, Clone, PartialEq, Eq)]
