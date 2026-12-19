@@ -5,6 +5,8 @@
 // Check: the same recipe re-derives wordmark.svg's own "cake" glyph for glyph.
 // Run (usvg and the Nunito variable font from nixpkgs):
 //   nix shell nixpkgs#resvg -c env NUNITO="$(nix build --no-link --print-out-paths nixpkgs#nunito)/share/fonts/truetype/Nunito/Nunito[wght].ttf" bun assets/make-wordmark-shop.ts
+import { colorIn } from "../design/tokens-lib.ts";
+
 const dir = import.meta.dir;
 const font = process.env.NUNITO;
 if (!font) throw new Error("set NUNITO to the Nunito[wght].ttf path (see the Run line)");
@@ -26,10 +28,10 @@ const glyphs = [...outlined.matchAll(/<path[^>]*\sd="([^"]+)"[^>]*>/g)]
   .map((m) => m[1]);
 if (glyphs.length === 0) throw new Error("usvg set no glyphs: is NUNITO the Nunito variable font?");
 
-// the word's ink in each theme comes from design/tokens.json (color.light.ink, color.dark.ink); after a
-// run, copy the "shop" group into design/assets-src/wordmark-shop.svg and run `bun design/gen-assets.ts`
+// the word's ink in each theme comes from design/tokens.json (ink, light and dark); after a run, copy
+// the "shop" group into design/assets-src/wordmark-shop.svg and run `bun design/gen-assets.ts`
 const tokens = await Bun.file(`${dir}/../design/tokens.json`).json();
-for (const [name, ink] of [["wordmark.svg", tokens.color.light.ink.$value], ["wordmark-dark.svg", tokens.color.dark.ink.$value]] as const) {
+for (const [name, ink] of [["wordmark.svg", colorIn(tokens, "light", "ink")], ["wordmark-dark.svg", colorIn(tokens, "dark", "ink")]] as const) {
   let src = await Bun.file(`${dir}/${name}`).text();
   const word = `<g fill="${ink}">`;
   if (!src.includes(word)) throw new Error(`${name}: no "${word}" (the word's group) to match`);
