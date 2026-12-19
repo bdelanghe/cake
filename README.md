@@ -78,11 +78,13 @@ Pass the full expected remote SHA as the lease. Forty zeroes require a new ref.
 
 All three Operations print their argument vector as JSON by default. Add `--apply` to execute it.
 Cake uses the configured `planar-jump` SSH alias. The same version of `cake` must be on the box's PATH for run and status.
+The box is `work-goal1-claxbot-pay` unless `--box <box>` comes first. `--box` names that box or a member of the Planar pool `seats` (`seats-xxxx`), and no other box.
 
 ```sh
 cake box push absorb-wip --lease "$EXPECTED_SHA"
 cake box run clax-check-1 -- clax-check
 cake box status clax-check-1
+cake box --box seats-vqw7 status clax-check-1
 ```
 
 The `clax-check` recipe snapshots the box's `absorb-wip` once when the job starts and runs the
