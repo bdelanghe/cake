@@ -83,6 +83,24 @@ pub enum Signer {
     GitHub,
 }
 
+/// `--signer github` has GitHub sign as the account gh acts as: that is never Bobby's pinned key,
+/// and GitHub's `verified` is never counted as his signature. So where the push policy (the
+/// compiled `policy/push.toml`) requires a signature for the repository, by its name or by the
+/// remote's URL, it is refused, naming the rule.
+pub fn github_signer_allowed(
+    policy: &crate::push_policy::Policy,
+    repo: &str,
+    url: &str,
+) -> Result<()> {
+    if let Some(r) = policy.required_for(repo).or_else(|| policy.required_in_url(url)) {
+        bail!(
+            "{repo}: {}, and --signer github has GitHub sign as the account gh acts as, never with that signer's pinned key: land it with --signer git; nothing was done",
+            r.describe()
+        );
+    }
+    Ok(())
+}
+
 pub fn signer_of(word: &str) -> Result<Signer> {
     match word {
         "git" => Ok(Signer::Git),
@@ -1165,8 +1183,9 @@ fn default_state(repo: &str) -> Result<PathBuf> {
 /// Where the trunk's tip is kept in the clone.
 const TRUNK_REF: &str = "refs/cake-land/trunk";
 
-/// The landing's own bare clone.
-struct Git(PathBuf);
+/// The landing's own bare clone, and the home its sealed git runs under (the account's, from
+/// the password database).
+struct Git(PathBuf, PathBuf);
 
 impl Git {
     fn branch_moved(&self, github: &str, branch: &str, head: &str) -> bool {
@@ -1177,9 +1196,9 @@ impl Git {
 
     /// `<state>/clone`: made once (`git init --bare`, one remote), reused after. Only what a
     /// landing needs is ever fetched into it.
-    fn open(state: &Path, url: &str) -> Result<Git> {
+    fn open(state: &Path, url: &str, home: &Path) -> Result<Git> {
         let dir = state.join("clone");
-        let g = Git(dir.clone());
+        let g = Git(dir.clone(), home.to_path_buf());
         if dir.join("HEAD").exists() {
             let have = g.ok(&["remote", "get-url", "origin"])?;
             if have != url {
@@ -1196,20 +1215,19 @@ impl Git {
         Ok(g)
     }
 
-    /// git in the clone, and nowhere else: a `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE` in
-    /// the caller's environment would send it to another repository, so they are taken out.
-    fn cmd(&self) -> Command {
-        let mut c = Command::new("git");
-        c.arg("-C")
-            .arg(&self.0)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
-        c
+    /// git in the clone, and nowhere else: the pinned git, sealed
+    /// (`cake_core::pinned_tools::transport_git`): none of the caller's environment (a `GIT_DIR`,
+    /// `GIT_CONFIG_*`, `GIT_EXEC_PATH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS` or `PATH` of the caller's
+    /// would send it elsewhere or run another program), no system or global configuration, the
+    /// pinned gh as its one credential helper for github.com and the pinned ssh as its ssh.
+    fn cmd(&self) -> Result<Command> {
+        let mut c = cake_core::pinned_tools::transport_git(&self.1)?;
+        c.arg("-C").arg(&self.0);
+        Ok(c)
     }
 
     fn raw(&self, a: &[&str]) -> Result<std::process::Output> {
-        self.cmd()
+        self.cmd()?
             .args(a)
             .stdin(Stdio::null())
             .output()
@@ -1302,7 +1320,7 @@ impl Git {
     /// never sent, with an identity of its own so it needs none of the user's. It is not signed
     /// (git commit-tree signs only when told to with -S).
     fn pretend(&self, tree: &str, parent: &str) -> Result<String> {
-        let o = self.cmd()
+        let o = self.cmd()?
             .args([
                 "commit-tree",
                 "-p",
@@ -1342,8 +1360,11 @@ impl Git {
         message_file: &Path,
         check: &signed_by::Verifier,
     ) -> Result<String> {
-        let o = self.cmd()
+        let o = self.cmd()?
             .args(crate::approvers::git_signing_args())
+            // the key and identity are the user's own, read alone; nothing else of the global
+            // configuration is used
+            .args(cake_core::pinned_tools::signing_identity_args(&self.0, &self.1)?)
             .args(["commit-tree", "-S", "-p", parent, "-F"])
             .arg(message_file)
             .arg(tree)
@@ -2767,12 +2788,19 @@ fn run_recorded(
             );
         }
     }
-    // CAKE_LAND_REMOTE (tests only): the URL the clone fetches from and pushes to
-    let url = std::env::var("CAKE_LAND_REMOTE")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| format!("https://github.com/{}.git", queue.repo));
-    let git = Git::open(&state, &url)?;
+    // CAKE_LAND_REMOTE (a `test-signers` build alone): the URL the clone fetches from and pushes
+    // to. The packaged binary reads no variable for it: the remote is GitHub's.
+    #[cfg(feature = "test-signers")]
+    let remote = std::env::var("CAKE_LAND_REMOTE").ok().filter(|u| !u.is_empty());
+    #[cfg(not(feature = "test-signers"))]
+    let remote: Option<String> = None;
+    let url = remote.unwrap_or_else(|| format!("https://github.com/{}.git", queue.repo));
+    // GitHub signs as the account gh acts as, never with Bobby's pinned key: where his
+    // signature is required, --signer github is refused before anything is signed
+    if signer == Signer::GitHub {
+        github_signer_allowed(&crate::push_policy::Policy::compiled()?, &queue.repo, &url)?;
+    }
+    let git = Git::open(&state, &url, &crate::account_home()?)?;
     let trunks = trunk::trunks(&git.0, "origin", &trunk_name, &trunk_name)?;
     // the checks the trunk's rules require, read from GitHub, never a list kept here
     let rules = Value::Array(cake_gh::read::get_all(
@@ -2870,7 +2898,7 @@ mod tests {
         let test = Fixture::new(|fake, sha| {
             fake.set_ref(REPO, "refs/heads/topic", sha);
         });
-        let git = Git(test.path().to_path_buf());
+        let git = Git(test.path().to_path_buf(), test.path().to_path_buf());
         assert!(git.branch_moved(&test.github, "topic", A));
         assert!(!git.branch_moved(&test.github, "topic", &test.sha));
         assert!(git.branch_moved(&test.github, "removed", &test.sha));
@@ -3529,6 +3557,20 @@ mod tests {
         assert_eq!(signer_of("github").unwrap(), Signer::GitHub);
         assert!(signer_of("GitHub").is_err());
         assert!(signer_of("").is_err());
+    }
+
+    #[test]
+    fn github_signs_nowhere_the_push_policy_requires_a_signature() {
+        let p = crate::push_policy::Policy::compiled().unwrap();
+        let url = |r: &str| format!("https://github.com/{r}.git");
+        for repo in ["empathic/clax", "Empathic/Other"] {
+            let e = format!("{:#}", github_signer_allowed(&p, repo, &url(repo)).unwrap_err());
+            assert!(e.contains("signature required from bobby") && e.contains("--signer git"), "{e}");
+        }
+        // the name is fine, but the remote it would push to is one the policy covers
+        let e = github_signer_allowed(&p, "bdelanghe/cake", &url("empathic/clax")).unwrap_err();
+        assert!(format!("{e:#}").contains("signature required"), "{e:#}");
+        github_signer_allowed(&p, "bdelanghe/cake", &url("bdelanghe/cake")).unwrap();
     }
 
     #[test]

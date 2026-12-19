@@ -50,6 +50,9 @@ tower-layer = { version = "=0.3.3", optional = true }
 tower-service = { version = "=0.3.3", optional = true }
 
 [dev-dependencies]
+# the tests' stand-in gh (`CAKE_GH`, honoured only where cake_core::pinned_tools::STAND_INS, feature
+# test-tools); a build that is not a test never sees a dev-dependency
+cake-core = { path = "../cake-core", features = ["test-tools"] }
 tokio = { version = "1.52.3", default-features = false, features = ["rt-multi-thread", "net", "macros", "sync", "io-util"] }
 toml.workspace = true
 tempfile.workspace = true

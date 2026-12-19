@@ -15,7 +15,8 @@
 //! `GH_HOST=github.com` whatever the caller's `GH_HOST` says, and without the caller's
 //! `GITHUB_TOKEN` or enterprise tokens beside it. A request path that is a URL of its own is
 //! refused, and a loopback fakehub is never given a token. A client with a token runs the gh on
-//! PATH; `CAKE_GH` (a stand-in gh) is honoured only by a client without one. Without a token gh
+//! PATH; `CAKE_GH` (a stand-in gh) is honoured only by a test build, and only by a client without
+//! one. Without a token gh
 //! decides who it is, and which host it asks, except for the repository read ([`repository`],
 //! [`default_branch`]) that guards a push to github.com: that one is always asked of github.com.
 
@@ -143,11 +144,13 @@ impl Client {
     /// `GH_HOST` says, token or not.
     pub(crate) fn send_to(&self, req: &Request, on_github: bool) -> Result<(u16, Value)> {
         if self.base == "gh" {
-            // `CAKE_GH` (a stand-in gh) is honoured only without a token: a token goes to the gh
-            // on PATH, never to whatever program an environment variable names
-            let gh = match self.token {
-                Some(_) => "gh".to_string(),
-                None => std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
+            // `CAKE_GH` (a stand-in gh) is honoured only by a test build
+            // (`cake_core::pinned_tools::STAND_INS`), and only without a token: a token goes to
+            // the gh on PATH, never to whatever program an environment variable names, and the
+            // packaged binary reads no such variable at all
+            let gh = match (&self.token, std::env::var("CAKE_GH")) {
+                (None, Ok(g)) if cake_core::pinned_tools::STAND_INS && !g.is_empty() => g,
+                _ => "gh".to_string(),
             };
             return send_gh_on(&gh, req, self.token.as_ref(), on_github, self.require_fresh);
         }
