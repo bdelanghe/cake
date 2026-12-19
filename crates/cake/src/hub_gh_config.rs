@@ -15,9 +15,9 @@ const TOKEN_NOTE: &str = "gh still wants a token of its own before it sends, so 
 
 /// Run the verb. The exit code: 0, or 1 when `--check` finds that gh would not reach a hub.
 pub fn run(args: &[String]) -> Result<i32> {
-    crate::valued(args, "--dir")?;
-    crate::valued(args, "--socket")?;
-    let dir = crate::arg(args, "--dir", "");
+    crate::cli::valued(args, "--dir")?;
+    crate::cli::valued(args, "--socket")?;
+    let dir = crate::cli::arg(args, "--dir", "");
     if dir.is_empty() {
         bail!("{USAGE}");
     }
@@ -29,17 +29,17 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
         return Ok(match gh_config::check(&dir, gh_config::CHECK_TIMEOUT) {
             Ok(line) => {
-                crate::out(&format!("{line}\n"));
+                crate::cli::out(&format!("{line}\n"));
                 0
             }
             Err(e) => {
-                crate::out(&format!("no: {e:#}\n"));
+                crate::cli::out(&format!("no: {e:#}\n"));
                 1
             }
         });
     }
     // the same default `cake hub proxy` binds
-    let socket = match crate::arg(args, "--socket", "").as_str() {
+    let socket = match crate::cli::arg(args, "--socket", "").as_str() {
         "" => hub::default_socket(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
             .ok_or_else(|| anyhow!("no --socket given, and neither XDG_STATE_HOME nor HOME is set"))?,
         s => std::path::absolute(s)?,
@@ -52,7 +52,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     };
     let was = p.was.as_deref().map(|w| format!("; it named {w}")).unwrap_or_default();
     if !p.changes() {
-        crate::out(&format!(
+        crate::cli::out(&format!(
             "already: {} sends gh to {}; nothing to write\n{env_line}\n",
             p.file.display(),
             p.socket
@@ -78,11 +78,11 @@ pub fn run(args: &[String]) -> Result<i32> {
             quoted(&dir.to_string_lossy()),
             quoted(&p.socket)
         );
-        crate::out(&s);
+        crate::cli::out(&s);
         return Ok(0);
     }
     gh_config::apply(&p)?;
-    crate::out(&format!(
+    crate::cli::out(&format!(
         "wrote {}: {}: {}{kept}{was}\n{env_line}\n",
         p.file.display(),
         gh_config::SOCKET_KEY,

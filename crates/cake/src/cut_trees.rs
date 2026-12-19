@@ -53,7 +53,7 @@ fn git(repo: &Path, when: &str, args: &[&str]) -> Result<String> {
 }
 
 fn need(args: &[String], flag: &str) -> Result<String> {
-    let v = crate::arg(args, flag, "");
+    let v = crate::cli::arg(args, flag, "");
     if v.is_empty() {
         bail!("cake cut: {flag} is required");
     }
@@ -139,12 +139,12 @@ pub fn run(args: &[String]) -> Result<()> {
     let base_tree = abs_dir(args, "--base-tree")?;
     let wip_tree = abs_dir(args, "--wip-tree")?;
     // tree-only by default: the scratch shas then stand for the trees, and nothing else enters
-    let base_rev = crate::arg(args, "--base-rev", "");
-    let wip_rev = crate::arg(args, "--wip-rev", "");
-    let when = crate::arg(args, "--when", "0");
+    let base_rev = crate::cli::arg(args, "--base-rev", "");
+    let wip_rev = crate::cli::arg(args, "--wip-rev", "");
+    let when = crate::cli::arg(args, "--when", "0");
     let named = !base_rev.is_empty() && !wip_rev.is_empty();
     let out = std::env::current_dir()?.join(need(args, "--out")?);
-    let only = crate::arg(args, "--only", "");
+    let only = crate::cli::arg(args, "--only", "");
     let only = (!only.is_empty()).then_some(only.as_str());
 
     let (scratch, r) = scratch_repo("cut", &base_tree, &wip_tree, &base_rev, &wip_rev, &when)?;
@@ -255,7 +255,7 @@ pub fn apply(args: &[String]) -> Result<()> {
     let when: i64 = need(args, "--when")?.parse().context("--when")?;
     // each slice's branch: --prefix + its id, else the plan's rule (Cut::branch_of: its qual's tag,
     // `:` to `/`; a slice with no qual is refused)
-    let prefix = crate::arg(args, "--prefix", "");
+    let prefix = crate::cli::arg(args, "--prefix", "");
     let mut dirs = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -269,7 +269,7 @@ pub fn apply(args: &[String]) -> Result<()> {
     if dirs.is_empty() {
         bail!("cake apply: no slice directories given");
     }
-    let wip = crate::arg(args, "--wip", "");
+    let wip = crate::cli::arg(args, "--wip", "");
     let made = without_new_keeps(&repo, || commit_slices(&repo, &base, &wip, when, &prefix, &dirs))?;
     for (branch, id) in made {
         println!("{branch}\t{id}");

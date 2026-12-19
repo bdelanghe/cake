@@ -28,7 +28,7 @@ use cake_core::signed_by::{self, Verifier};
 /// `PATH=/usr/bin:/bin`, the C locale, no system or global configuration, no prompt, no
 /// replacement objects. The repository's own configuration is the only one git reads.
 fn sealed(repo: &Path) -> Result<Command> {
-    let mut c = cake_core::pinned_tools::sealed_git(&crate::account_home()?)?;
+    let mut c = cake_core::pinned_tools::sealed_git(&crate::cli::account_home()?)?;
     c.current_dir(repo);
     Ok(c)
 }
@@ -228,7 +228,7 @@ pub fn sign(check: &Verifier, repo: &Path, tip: &str, base: &str) -> Result<Stri
     let mut signing = crate::approvers::git_signing_args();
     signing.extend(cake_core::pinned_tools::signing_identity_args(
         repo,
-        &crate::account_home()?,
+        &crate::cli::account_home()?,
     )?);
     // the agent, if any, reaches the signing call alone
     let sock = cake_core::pinned_tools::ssh_auth_sock();

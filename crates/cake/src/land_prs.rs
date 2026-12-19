@@ -1702,7 +1702,7 @@ impl Land {
     /// One pull request's line, on stdout, as soon as it is known.
     fn tell(&self, o: &Outcome) {
         if self.lines {
-            crate::out(&format!("{}\n", o.line()));
+            crate::cli::out(&format!("{}\n", o.line()));
         }
     }
 
@@ -2895,11 +2895,11 @@ fn load_queue(args: &[String]) -> Result<Queue> {
     match (has("--queue"), has("--prs")) {
         (true, true) => bail!("give --queue or --prs, not both; nothing was done"),
         (true, false) => {
-            let file = crate::arg(args, "--queue", "");
+            let file = crate::cli::arg(args, "--queue", "");
             let text = std::fs::read_to_string(&file).with_context(|| format!("read {file}"))?;
             let q = parse_queue(&text).with_context(|| file.clone())?;
             if has("--github-repo") {
-                let named = cake_sign::repo_name(&crate::arg(args, "--github-repo", ""))?;
+                let named = cake_sign::repo_name(&crate::cli::arg(args, "--github-repo", ""))?;
                 if named != q.repo {
                     bail!(
                         "--github-repo {named} is not the queue's repo {}; nothing was done",
@@ -2914,8 +2914,8 @@ fn load_queue(args: &[String]) -> Result<Queue> {
                 bail!("{USAGE}");
             }
             parse_prs(
-                &crate::arg(args, "--github-repo", ""),
-                &crate::arg(args, "--prs", ""),
+                &crate::cli::arg(args, "--github-repo", ""),
+                &crate::cli::arg(args, "--prs", ""),
             )
         }
         (false, false) => bail!("{USAGE}"),
@@ -2932,7 +2932,7 @@ pub fn detach(args: &[String]) -> Result<()> {
         );
     }
     for f in ["--queue", "--prs", "--github-repo"] {
-        crate::valued(args, f)?;
+        crate::cli::valued(args, f)?;
     }
     let queue = load_queue(args)?;
     runs::refuse_if_live(&queue.repo)?;
@@ -2956,9 +2956,9 @@ fn run_recorded(
         "--heads-from",
         "--signer",
     ] {
-        crate::valued(args, f)?;
+        crate::cli::valued(args, f)?;
     }
-    let signer = signer_of(&crate::arg(args, "--signer", "git"))?;
+    let signer = signer_of(&crate::cli::arg(args, "--signer", "git"))?;
     github_signer_pinned(signer, GITHUB_SIGNER_PINNED)?;
     // the flags of the slice landing mean nothing here, and must not be read as agreed to
     for f in [
@@ -2979,7 +2979,7 @@ fn run_recorded(
     }
     let mut queue = load_queue(args)?;
     if has("--at") {
-        pin_heads(&mut queue, &crate::arg(args, "--at", ""))?;
+        pin_heads(&mut queue, &crate::cli::arg(args, "--at", ""))?;
     }
     let apply = has("--apply");
     // one live run per repo, whoever started it: refused before the run has a record. The
@@ -2992,9 +2992,9 @@ fn run_recorded(
     }
     // the queue is known: from here the run has a record (`cake runs`)
     rec.begin(&queue.repo, queue.prs.len());
-    let github = crate::land_github_base(args)?;
+    let github = crate::cli::land_github_base(args)?;
     let state = if has("--state") {
-        PathBuf::from(crate::arg(args, "--state", ""))
+        PathBuf::from(crate::cli::arg(args, "--state", ""))
     } else {
         default_state(&queue.repo)?
     };
@@ -3007,7 +3007,7 @@ fn run_recorded(
     // the pinned gh's own configuration must not route its calls elsewhere (a Unix socket, another
     // API host): checked once, before the first GitHub call
     if github == "gh" {
-        cake_gh::client::check_gh_config(&crate::account_home()?)?;
+        cake_gh::client::check_gh_config(&crate::cli::account_home()?)?;
     }
     // --heads-from FILE (repeatable): the landing script's record of the heads it landed
     let mut script_heads: Vec<(u64, String)> = vec![];
@@ -3060,7 +3060,7 @@ fn run_recorded(
     if signer == Signer::GitHub {
         github_signer_allowed(&crate::push_policy::Policy::compiled()?, &queue.repo, &url)?;
     }
-    let git = Git::open(&state, &url, &crate::account_home()?)?;
+    let git = Git::open(&state, &url, &crate::cli::account_home()?)?;
     let trunks = trunk::trunks(&git.0, "origin", &trunk_name, &trunk_name)?;
     // the checks the trunk's rules require, read from GitHub, never a list kept here
     let rules = Value::Array(cake_gh::read::get_all(
@@ -3122,7 +3122,7 @@ fn run_recorded(
         prs,
     };
     if as_json {
-        crate::out(&format!("{}\n", serde_json::to_value(&report)?));
+        crate::cli::out(&format!("{}\n", serde_json::to_value(&report)?));
     } else if !apply {
         // each pull request's line was printed when it was known; the last line of a dry run
         // names the exact command that acts, pinned to the heads this dry run read
@@ -3132,7 +3132,7 @@ fn run_recorded(
             .filter(|o| o.state != LANDED && o.state != ALREADY_LANDED)
             .map(|o| (o.number, o.head.clone()))
             .collect();
-        crate::out(&format!(
+        crate::cli::out(&format!(
             "dry run: nothing was signed, pushed or merged; to act: {}\n",
             apply_command(args, &read)
         ));

@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 /// The pinned git in `repo`, sealed (`cake_core::pinned_tools::sealed_git`): none of the caller's
 /// environment, no system or global configuration, no replacement objects.
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let o = cake_core::pinned_tools::sealed_git(&crate::account_home()?)?
+    let o = cake_core::pinned_tools::sealed_git(&crate::cli::account_home()?)?
         .arg("-C")
         .arg(repo)
         .args(args)
