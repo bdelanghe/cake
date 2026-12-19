@@ -76,7 +76,8 @@ jobs:
         run: |
           pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
           git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
-          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
+          sh_out=$(pin bash); tar_out=$(pin gnutar); co_out=$(pin coreutils); ps_out=$(pin procps)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; echo "CAKE_SH_BIN=$sh_out/bin/sh"; echo "CAKE_TAR_BIN=$tar_out/bin/tar"; echo "CAKE_CP_BIN=$co_out/bin/cp"; echo "CAKE_CHMOD_BIN=$co_out/bin/chmod"; echo "CAKE_KILL_BIN=$co_out/bin/kill"; echo "CAKE_PS_BIN=$ps_out/bin/ps"; } >> "$GITHUB_ENV"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       # Swatinem/rust-cache v2.9.3
       # one key with `eat`, so eat restores the debug cake this job builds
@@ -125,7 +126,8 @@ jobs:
         run: |
           pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
           git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
-          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
+          sh_out=$(pin bash); tar_out=$(pin gnutar); co_out=$(pin coreutils); ps_out=$(pin procps)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; echo "CAKE_SH_BIN=$sh_out/bin/sh"; echo "CAKE_TAR_BIN=$tar_out/bin/tar"; echo "CAKE_CP_BIN=$co_out/bin/cp"; echo "CAKE_CHMOD_BIN=$co_out/bin/chmod"; echo "CAKE_KILL_BIN=$co_out/bin/kill"; echo "CAKE_PS_BIN=$ps_out/bin/ps"; } >> "$GITHUB_ENV"
       - name: cargo test (cake-sign and land_sign, as packaged)
         run: |
           cargo test -p cake-sign --locked
@@ -163,7 +165,8 @@ jobs:
         run: |
           pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
           git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
-          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
+          sh_out=$(pin bash); tar_out=$(pin gnutar); co_out=$(pin coreutils); ps_out=$(pin procps)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; echo "CAKE_SH_BIN=$sh_out/bin/sh"; echo "CAKE_TAR_BIN=$tar_out/bin/tar"; echo "CAKE_CP_BIN=$co_out/bin/cp"; echo "CAKE_CHMOD_BIN=$co_out/bin/chmod"; echo "CAKE_KILL_BIN=$co_out/bin/kill"; echo "CAKE_PS_BIN=$ps_out/bin/ps"; } >> "$GITHUB_ENV"
       - name: git identity for the tests' own commits
         run: |
           git config --global user.email ci@example.invalid
@@ -213,7 +216,8 @@ jobs:
         run: |
           pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
           git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
-          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
+          sh_out=$(pin bash); tar_out=$(pin gnutar); co_out=$(pin coreutils); ps_out=$(pin procps)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; echo "CAKE_SH_BIN=$sh_out/bin/sh"; echo "CAKE_TAR_BIN=$tar_out/bin/tar"; echo "CAKE_CP_BIN=$co_out/bin/cp"; echo "CAKE_CHMOD_BIN=$co_out/bin/chmod"; echo "CAKE_KILL_BIN=$co_out/bin/kill"; echo "CAKE_PS_BIN=$ps_out/bin/ps"; } >> "$GITHUB_ENV"
       - name: cargo nextest (the workspace tests, in parallel)
         run: cargo nextest run --workspace --all-features --locked --no-fail-fast
       - name: cargo test --doc (the doc-tests nextest does not run)
@@ -264,6 +268,9 @@ jobs:
       - name: the built cake runs (cake/self by the nix-built binary)
         if: steps.want.outputs.run == 'true'
         run: ./result/bin/cake ice --check --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949
+      - name: nix build .#checks.x86_64-linux.packaged-seal (the packaged cake finds no tool by name)
+        if: steps.want.outputs.run == 'true'
+        run: nix build --print-build-logs --no-link .#checks.x86_64-linux.packaged-seal
       # The Storybook as a host serves it: the parts by the cake just built, the stories, the static site. It must
       # list the component stories and the docs, or the site would be an empty shell.
       - name: nix build .#design (the Storybook, built from this commit alone)
@@ -329,7 +336,8 @@ jobs:
         run: |
           pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
           git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
-          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
+          sh_out=$(pin bash); tar_out=$(pin gnutar); co_out=$(pin coreutils); ps_out=$(pin procps)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; echo "CAKE_SH_BIN=$sh_out/bin/sh"; echo "CAKE_TAR_BIN=$tar_out/bin/tar"; echo "CAKE_CP_BIN=$co_out/bin/cp"; echo "CAKE_CHMOD_BIN=$co_out/bin/chmod"; echo "CAKE_KILL_BIN=$co_out/bin/kill"; echo "CAKE_PS_BIN=$ps_out/bin/ps"; } >> "$GITHUB_ENV"
       - name: cake (debug, the build `test` made)
         if: steps.plan.outputs.found == 'yes'
         run: |
@@ -403,7 +411,8 @@ jobs:
         run: |
           pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
           git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
-          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
+          sh_out=$(pin bash); tar_out=$(pin gnutar); co_out=$(pin coreutils); ps_out=$(pin procps)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; echo "CAKE_SH_BIN=$sh_out/bin/sh"; echo "CAKE_TAR_BIN=$tar_out/bin/tar"; echo "CAKE_CP_BIN=$co_out/bin/cp"; echo "CAKE_CHMOD_BIN=$co_out/bin/chmod"; echo "CAKE_KILL_BIN=$co_out/bin/kill"; echo "CAKE_PS_BIN=$ps_out/bin/ps"; } >> "$GITHUB_ENV"
       - name: SUMMARY.md against the parts (the diff is printed when it is stale)
         run: |
           cargo run --locked -q -p cake -- ui parts --out design/parts

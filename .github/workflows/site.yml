@@ -53,7 +53,8 @@ jobs:
         run: |
           pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
           git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
-          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
+          sh_out=$(pin bash); tar_out=$(pin gnutar); co_out=$(pin coreutils); ps_out=$(pin procps)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; echo "CAKE_SH_BIN=$sh_out/bin/sh"; echo "CAKE_TAR_BIN=$tar_out/bin/tar"; echo "CAKE_CP_BIN=$co_out/bin/cp"; echo "CAKE_CHMOD_BIN=$co_out/bin/chmod"; echo "CAKE_KILL_BIN=$co_out/bin/kill"; echo "CAKE_PS_BIN=$ps_out/bin/ps"; } >> "$GITHUB_ENV"
       - name: cargo build (the one crate; both builds need the cake binary)
         run: cargo build --locked -p cake
       - name: the privacy gate catches what it should
