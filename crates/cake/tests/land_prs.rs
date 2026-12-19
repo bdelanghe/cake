@@ -72,6 +72,9 @@ case "$method $path" in
     reply '200 OK'; printf '{"default_branch":"main","full_name":"o/r","permissions":{"push":%s}}' "$may" ;;
   'GET repos/o/r/rules/branches/main')
     reply '200 OK'; cat "$D/rules.json" ;;
+  'GET repos/o/r/check-runs/'*'/annotations')
+    id=${path#repos/o/r/check-runs/}; id=${id%/annotations}
+    reply '200 OK'; if [ -f "$D/annotations-$id.json" ]; then cat "$D/annotations-$id.json"; else printf '[]'; fi ;;
   'GET repos/o/r/commits/'*'/check-runs')
     if [ -f "$D/checks-403" ]; then reply '403 Forbidden'; printf '{"message":"API rate limit exceeded"}'; exit 0; fi
     reply '200 OK'; cat "$D/checks.json" ;;
@@ -84,6 +87,7 @@ case "$method $path" in
     printf '%s' "$body" > "$D/merge-$n.json"
     sha=$(printf '%s' "$body" | sed -n 's/.*"sha":"\([0-9a-f]*\)".*/\1/p')
     branch=$(cat "$d/branch")
+    if [ -f "$d/move-before-merge" ]; then git -C "$O" update-ref "refs/heads/$branch" "$(cat "$d/move-before-merge")"; fi
     if [ "$sha" != "$(git -C "$O" rev-parse -q --verify "refs/heads/$branch")" ]; then
       reply '409 Conflict'; printf '{"message":"Head branch was modified. Review and try the merge again."}'; exit 0
     fi
@@ -824,6 +828,92 @@ fn a_parked_land_resumes_under_its_order_without_signing_or_pushing_again() {
         attempts(&w, &order),
         [(1, "parked".to_string(), false), (2, "landed".to_string(), true)]
     );
+}
+
+/// A check-runs reply where these run ids carry one annotation each.
+fn annotated(runs: &[(i64, &str, &str, Option<&str>)], ids: &[i64]) -> String {
+    let mut v: Value = serde_json::from_str(&checks(runs)).unwrap();
+    for r in v["check_runs"].as_array_mut().unwrap() {
+        let id = r["id"].as_i64().unwrap();
+        r["output"]["annotations_count"] = json!(if ids.contains(&id) { 1 } else { 0 });
+    }
+    v.to_string()
+}
+
+/// bd-ci-eval's night: `test` fails because the runner's out-of-memory killer ended it (exit 137).
+/// That is no verdict on the change: the land parks and the order stands. Re-run and killed
+/// again, it parks again. The third run the infrastructure ends on the same head is past
+/// INFRA_RERUNS: a failure, final, and the order is spent.
+#[test]
+fn a_check_the_runner_killed_parks_twice_then_is_final() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let oom = r#"[{"message":"Process completed with exit code 137."}]"#;
+    let pin = format!("7@{h}");
+    let order = format!("idem.is/land/o/r/7@{h}");
+    let mut runs: Vec<(i64, &str, &str, Option<&str>)> = vec![];
+    for id in 1..=3i64 {
+        runs.push((id, "test", "completed", Some("failure")));
+        let ids: Vec<i64> = runs.iter().map(|r| r.0).collect();
+        std::fs::write(w.data.join("checks.json"), annotated(&runs, &ids)).unwrap();
+        std::fs::write(w.data.join(format!("annotations-{id}.json")), oom).unwrap();
+        let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+        assert!(!o.status.success(), "{}", all(&o));
+        let text = out(&o);
+        if id < 3 {
+            assert!(text.starts_with("parked: 7 its checks did not finish in 30 minutes"), "{text}");
+            assert!(text.contains("killed by the runner and not re-run: test"), "{text}");
+        } else {
+            assert!(
+                text.starts_with("stopped: 7 a check failed: test=ended-by-infrastructure-too-often"),
+                "{text}"
+            );
+        }
+    }
+    assert_eq!(w.signatures(), 1);
+    assert_eq!(
+        attempts(&w, &order),
+        [
+            (1, "parked".to_string(), false),
+            (2, "parked".to_string(), false),
+            (3, "stopped".to_string(), true)
+        ]
+    );
+    // the spent order is refused before anything is read further
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(out(&o).contains("was spent by attempt 3"), "{}", all(&o));
+}
+
+/// The merge names the signed commit as the head GitHub must merge, so a push to the branch
+/// between the last reading and the merge is refused by GitHub itself (409), and nothing lands.
+/// The next run of the same order finds the head moved: the order is spent.
+#[test]
+fn a_head_that_moves_just_before_the_merge_is_refused_by_github_and_spends_the_order() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let theirs = w.branch("theirs", "main", &[("c.txt", "pushed late\n")], "a late push");
+    w.set(7, "move-before-merge", &theirs);
+    let base = w.at("main");
+    let pin = format!("7@{h}");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(text.starts_with("stopped: 7 GitHub refused to merge it at "), "{text}");
+    assert!(text.contains("HTTP 409"), "{text}");
+    let signed = w.heads()[0].2.clone();
+    assert_eq!(w.merge_body(7)["sha"], signed.as_str());
+    assert_eq!(w.at("main"), base);
+    assert_eq!(w.at("fix/one"), theirs);
+    std::fs::remove_file(w.data.join("pr/7/move-before-merge")).unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(out(&o).starts_with("stopped: 7 the head moved since it was queued"), "{}", all(&o));
+    assert_eq!(
+        attempts(&w, &format!("idem.is/land/o/r/7@{h}")),
+        [(1, "stopped".to_string(), false), (2, "stopped".to_string(), true)]
+    );
+    assert_eq!(w.at("main"), base);
 }
 
 /// A heads record that names, as signed for the pinned head, a commit that is not what this

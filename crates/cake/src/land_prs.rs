@@ -690,6 +690,21 @@ const SETTLE_SECS: u64 = 20;
 /// GitHub's): not final. It waits, as a running check does, until a re-run of it concludes, or the
 /// wait gives up; a timeout while waiting for a runner says nothing about the change.
 pub const TIMEOUT_CANCELLED: &str = "cancelled-by-job-timeout";
+/// A run that failed because its runner killed it (cake's own word, from the run's annotation
+/// "Process completed with exit code 137": SIGKILL, as the runner's out-of-memory killer sends it;
+/// seen on bd-ci-eval's `nix eval`). Not final, as [`TIMEOUT_CANCELLED`]: it waits for a re-run.
+pub const KILLED_BY_RUNNER: &str = "killed-by-runner";
+/// How many runs of one head the infrastructure may end ([`TIMEOUT_CANCELLED`],
+/// [`KILLED_BY_RUNNER`]) and still be re-run: the next one is a verdict, final, so a change that
+/// truly exhausts memory cannot keep an order parked. Counted in `land.jsonl` (`infra-ended`).
+pub const INFRA_RERUNS: usize = 2;
+/// A run the infrastructure ended once more than [`INFRA_RERUNS`] allows: a failure, final.
+pub const INFRA_TOO_OFTEN: &str = "ended-by-infrastructure-too-often";
+
+/// Ended by the infrastructure, not by the change: it waits for a re-run.
+fn awaits_rerun(conclusion: &str) -> bool {
+    conclusion == TIMEOUT_CANCELLED || conclusion == KILLED_BY_RUNNER
+}
 
 fn or_none(names: &[&str]) -> String {
     if names.is_empty() {
@@ -710,7 +725,7 @@ impl Watch {
             .collect();
         let pending: Vec<&str> = runs
             .iter()
-            .filter(|r| r.status != "completed" || r.conclusion == TIMEOUT_CANCELLED)
+            .filter(|r| r.status != "completed" || awaits_rerun(&r.conclusion))
             .map(|r| r.name.as_str())
             .collect();
         let bad: Vec<String> = runs
@@ -720,6 +735,7 @@ impl Watch {
                     && !matches!(
                         r.conclusion.as_str(),
                         "success" | "skipped" | "neutral" | "cancelled" | TIMEOUT_CANCELLED
+                            | KILLED_BY_RUNNER
                     )
             })
             .map(|r| format!("{}={}", r.name, r.conclusion))
@@ -768,11 +784,17 @@ impl Watch {
                 .filter(|r| r.conclusion == TIMEOUT_CANCELLED)
                 .map(|r| r.name.as_str())
                 .collect();
+            let killed: Vec<&str> = runs
+                .iter()
+                .filter(|r| r.conclusion == KILLED_BY_RUNNER)
+                .map(|r| r.name.as_str())
+                .collect();
             return Reading::Parked(format!(
-                "its checks did not finish in 30 minutes (not reported: {}; still running: {}; cancelled by their job timeout and not re-run: {})",
+                "its checks did not finish in 30 minutes (not reported: {}; still running: {}; cancelled by their job timeout and not re-run: {}; killed by the runner and not re-run: {})",
                 or_none(&missing),
                 or_none(&pending),
-                or_none(&timed)
+                or_none(&timed),
+                or_none(&killed)
             ));
         }
         Reading::Wait
@@ -878,9 +900,9 @@ pub fn wait_checks_noting(
     }
 }
 
-/// The newest run of each check name that was cancelled and has annotations: `(id, name)`. Only
-/// these are asked why (one GET each, once).
-pub fn cancelled_with_annotations(v: &Value) -> Vec<(i64, String)> {
+/// The newest run of each check name that was cancelled or failed and has annotations:
+/// `(id, name, conclusion)`. Only these are asked why (one GET each, once).
+pub fn ended_with_annotations(v: &Value) -> Vec<(i64, String, String)> {
     let mut by: BTreeMap<String, &Value> = BTreeMap::new();
     for r in v["check_runs"].as_array().into_iter().flatten() {
         let (Some(id), Some(name)) = (r["id"].as_i64(), r["name"].as_str()) else { continue };
@@ -890,9 +912,37 @@ pub fn cancelled_with_annotations(v: &Value) -> Vec<(i64, String)> {
     }
     by.into_iter()
         .filter(|(_, r)| {
-            r["conclusion"] == "cancelled" && r["output"]["annotations_count"].as_u64().unwrap_or(0) > 0
+            (r["conclusion"] == "cancelled" || r["conclusion"] == "failure")
+                && r["output"]["annotations_count"].as_u64().unwrap_or(0) > 0
         })
-        .filter_map(|(n, r)| Some((r["id"].as_i64()?, n)))
+        .filter_map(|(n, r)| Some((r["id"].as_i64()?, n, r["conclusion"].as_str()?.to_string())))
+        .collect()
+}
+
+/// A run's annotations say its process was killed (`exit code 137`, SIGKILL).
+pub fn is_killed(annotations: &Value) -> bool {
+    annotations.as_array().into_iter().flatten().any(|a| {
+        a["message"].as_str().is_some_and(|m| m.contains("exit code 137"))
+    })
+}
+
+/// Whether the infrastructure ended a run, and how: a cancel by its job timeout, or a failure
+/// because the runner killed it. Anything else is the run's own conclusion.
+pub fn infra_end(conclusion: &str, annotations: &Value) -> Option<&'static str> {
+    match conclusion {
+        "cancelled" if is_job_timeout(annotations) => Some(TIMEOUT_CANCELLED),
+        "failure" if is_killed(annotations) => Some(KILLED_BY_RUNNER),
+        _ => None,
+    }
+}
+
+/// The runs of commit `sha` a `land.jsonl` records as ended by the infrastructure.
+pub fn infra_runs_of(audit: &str, sha: &str) -> std::collections::BTreeSet<i64> {
+    audit
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["event"] == "infra-ended" && v["head"] == sha)
+        .filter_map(|v| v["run"].as_i64())
         .collect()
 }
 
@@ -2226,23 +2276,61 @@ impl Land {
                 None
             }
         };
-        // a cancelled run's annotation, read once per run: was it its job's timeout?
-        let mut timed_out: BTreeMap<i64, bool> = BTreeMap::new();
+        // a cancelled or failed run's annotations, read once per run: did the infrastructure end
+        // it (its job's timeout, the runner's kill)? Each such run is recorded against this head,
+        // and past INFRA_RERUNS the next one is final.
+        let mut ended: BTreeMap<i64, Option<&'static str>> = BTreeMap::new();
+        let audit = self.state.join("land.jsonl");
         let done = wait_checks_noting(
             &mut || {
                 let v = cake_gh::land::check_runs(&mut |p: &str| self.hub.get(p), &path)
                     .map_err(|e| format!("{e:#}"))?;
                 let mut runs = newest_runs(&v).map_err(|e| format!("{e:#}"))?;
-                for (id, name) in cancelled_with_annotations(&v) {
-                    let t = *timed_out.entry(id).or_insert_with(|| {
-                        self.hub
+                for (id, name, conclusion) in ended_with_annotations(&v) {
+                    // an answer is kept; a read that fails is asked again at the next reading,
+                    // and until then the run's own conclusion stands
+                    let end = match ended.get(&id) {
+                        Some(e) => *e,
+                        None => match self
+                            .hub
                             .get(&format!("/repos/{}/check-runs/{id}/annotations", self.hub.repo))
-                            .is_ok_and(|a| is_job_timeout(&a))
-                    });
-                    if t {
-                        for r in runs.iter_mut().filter(|r| r.name == name) {
-                            r.conclusion = TIMEOUT_CANCELLED.to_string();
+                        {
+                            Ok(a) => *ended.entry(id).or_insert(infra_end(&conclusion, &a)),
+                            Err(_) => None,
+                        },
+                    };
+                    let Some(end) = end else { continue };
+                    let seen = infra_runs_of(&std::fs::read_to_string(&audit).unwrap_or_default(), sha);
+                    let mark = if seen.contains(&id) {
+                        if seen.iter().position(|r| *r == id).unwrap_or(0) >= INFRA_RERUNS {
+                            INFRA_TOO_OFTEN
+                        } else {
+                            end
                         }
+                    } else {
+                        // every run the infrastructure ended is recorded, the one past the bound
+                        // too; a record that cannot be written cannot bound the re-runs: final
+                        let line = json!({
+                            "time": utc(now()),
+                            "repo": self.hub.repo,
+                            "pr": n,
+                            "event": "infra-ended",
+                            "head": sha,
+                            "check": name,
+                            "run": id,
+                            "why": end,
+                        });
+                        match crate::wip_push::append_line(&audit, &line) {
+                            Err(e) => {
+                                eprintln!("{n}: the infra-ended line was not written ({e:#}): final");
+                                INFRA_TOO_OFTEN
+                            }
+                            Ok(()) if seen.len() >= INFRA_RERUNS => INFRA_TOO_OFTEN,
+                            Ok(()) => end,
+                        }
+                    };
+                    for r in runs.iter_mut().filter(|r| r.name == name) {
+                        r.conclusion = mark.to_string();
                     }
                 }
                 Ok(runs)
@@ -3336,6 +3424,45 @@ mod tests {
     }
 
     #[test]
+    fn a_run_the_runner_killed_waits_for_a_re_run_and_too_many_are_final() {
+        let oom = serde_json::json!([{ "message": "Process completed with exit code 137." }]);
+        let one = serde_json::json!([{ "message": "Process completed with exit code 1." }]);
+        assert_eq!(infra_end("failure", &oom), Some(KILLED_BY_RUNNER));
+        assert_eq!(infra_end("failure", &one), None);
+        assert_eq!(infra_end("cancelled", &oom), None);
+        let t = serde_json::json!([{ "message": "The job running on runner r has exceeded the maximum execution time of 2 minutes." }]);
+        assert_eq!(infra_end("cancelled", &t), Some(TIMEOUT_CANCELLED));
+        // a failed run with annotations is asked why, too
+        let v = serde_json::json!({ "check_runs": [
+            { "id": 7, "name": "eval", "conclusion": "failure", "output": { "annotations_count": 1 } },
+        ]});
+        assert_eq!(ended_with_annotations(&v), [(7, "eval".to_string(), "failure".to_string())]);
+        // killed: pending until a re-run concludes, parked at the deadline
+        let killed = [run_of("eval", "completed", KILLED_BY_RUNNER)];
+        let mut w = Watch::default();
+        assert_eq!(w.read(&killed, &need(&["eval"])), Reading::Wait);
+        w.elapsed = CHECK_SECS;
+        let Reading::Parked(e) = w.read(&killed, &need(&["eval"])) else { panic!() };
+        assert!(e.contains("killed by the runner and not re-run: eval"), "{e}");
+        // one more than the bound: a failure, final
+        let often = [run_of("eval", "completed", INFRA_TOO_OFTEN)];
+        assert!(matches!(Watch::default().read(&often, &[]), Reading::Failed(_)));
+        // the runs ended by the infrastructure are counted per head from the record
+        let h = "a".repeat(40);
+        let audit = [
+            json!({"event": "infra-ended", "head": h, "run": 1}),
+            json!({"event": "infra-ended", "head": h, "run": 1}),
+            json!({"event": "infra-ended", "head": "b".repeat(40), "run": 2}),
+            json!({"event": "infra-ended", "head": h, "run": 3}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert_eq!(infra_runs_of(&audit, &h).into_iter().collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
     fn only_a_check_that_concluded_on_the_change_ends_the_wait_final() {
         let ask = |runs: Vec<Run>| {
             wait_checks(&mut || Ok(runs.clone()), &need(&["test"]), &mut |s| s).unwrap_err()
@@ -3406,7 +3533,10 @@ mod tests {
             { "id": 4, "name": "test", "conclusion": "cancelled", "output": { "annotations_count": 1 } },
             { "id": 5, "name": "test", "conclusion": "success", "output": { "annotations_count": 0 } },
         ]});
-        assert_eq!(cancelled_with_annotations(&v), [(1, "draft-gate".to_string())]);
+        assert_eq!(
+            ended_with_annotations(&v),
+            [(1, "draft-gate".to_string(), "cancelled".to_string())]
+        );
         let t = serde_json::json!([{ "message": "The job running on runner nix-eval-2 has exceeded the maximum execution time of 2 minutes." }]);
         assert!(is_job_timeout(&t));
         assert!(!is_job_timeout(&serde_json::json!([{ "message": "The operation was canceled." }])));
