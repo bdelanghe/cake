@@ -429,7 +429,18 @@ impl Limits {
             let Some((program, lead)) = cmd.split_first() else {
                 return;
             };
-            let mut c = std::process::Command::new(program);
+            // Caller-named by design (`--on-reserve CMD`). Passed back in: PATH, HOME, TMPDIR,
+            // LANG, LC_ALL. No token variable and nothing else of the hub's environment.
+            let mut c = match cake_core::pinned_tools::caller_program(
+                program,
+                &["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"],
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("cake hub: --on-reserve {program} could not run: {e}");
+                    return;
+                }
+            };
             // `--` first: a pool name can never be read as an option
             c.args(lead).arg("--").args(&args).stdin(Stdio::null()).stdout(Stdio::null());
             for (name, _) in std::env::vars_os() {
