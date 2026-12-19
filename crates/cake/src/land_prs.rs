@@ -439,7 +439,10 @@ pub fn is_queued_head(records: &[Record], pr: u64, head: &str, queued: &str) -> 
 
 /// The newest run of each check name in a check-runs list (`{check_runs: [...]}`; run ids grow,
 /// so the highest id per name is the newest). Read without the generated types, so a conclusion
-/// they do not know (`stale`) is a conclusion to judge, not a list that cannot be read.
+/// they do not know (`stale`) is a conclusion to judge, not a list that cannot be read. A run with
+/// a conclusion is finished whatever its `status` reads: GitHub left cake#372's nix run reading
+/// `in_progress` with conclusion `success` (2026-12-15), and a wait on it ran to its stop. A
+/// `completed_at` alone is not enough: a re-run can carry the old one while it goes again.
 pub fn newest_runs(v: &Value) -> Result<Vec<Run>> {
     let list = v["check_runs"]
         .as_array()
@@ -452,10 +455,12 @@ pub fn newest_runs(v: &Value) -> Result<Vec<Run>> {
             bail!("a check run without an id, a name or a status");
         };
         if by.get(name).is_none_or(|x| x.0 < id) {
+            let conclusion = r["conclusion"].as_str().unwrap_or("");
+            let done = !conclusion.is_empty();
             let run = Run {
                 name: name.to_string(),
-                status: status.to_string(),
-                conclusion: r["conclusion"].as_str().unwrap_or("").to_string(),
+                status: if done { "completed" } else { status }.to_string(),
+                conclusion: conclusion.to_string(),
                 url: r["html_url"].as_str().unwrap_or("").to_string(),
             };
             by.insert(name.to_string(), (id, run));
@@ -2812,6 +2817,21 @@ mod tests {
         assert_eq!(
             runs,
             [run_of("test", "in_progress", ""), run_of("unit", "completed", "stale")]
+        );
+        // a run GitHub left reading in_progress with a conclusion is finished; one with only a
+        // completed_at is still going
+        let stuck = json!({ "check_runs": [
+            { "id": 4, "name": "nix", "status": "in_progress", "conclusion": "success", "completed_at": "2026-12-15T10:00:00Z" },
+            { "id": 5, "name": "eval", "status": "in_progress", "conclusion": null, "completed_at": "2026-12-15T10:00:00Z" },
+            { "id": 6, "name": "test", "status": "queued", "conclusion": null, "completed_at": null },
+        ]});
+        assert_eq!(
+            newest_runs(&stuck).unwrap(),
+            [run_of("eval", "in_progress", ""), run_of("nix", "completed", "success"), run_of("test", "queued", "")]
+        );
+        assert_eq!(
+            Watch::default().read(&newest_runs(&stuck).unwrap()[1..2], &[]),
+            Watch::default().read(&[run_of("nix", "completed", "success")], &[])
         );
         // stale is not a pass: it stops like a failure, by name
         assert_eq!(
