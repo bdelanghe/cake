@@ -413,7 +413,16 @@ fn reason_first(e: &anyhow::Error) -> String {
 }
 
 fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
-    let o = Command::new(prog)
+    let mut c = match prog {
+        // git is the pinned one, sealed, with the pinned gh as its one credential helper and the
+        // pinned ssh (`cake_core::pinned_tools::transport_git`)
+        "git" => cake_core::pinned_tools::transport_git(&crate::account_home()?)?,
+        // the other programs signed serve runs are this cake (`cake`: the running binary's own
+        // path) and chitin (`CAKE_CHITIN`, else chitin on PATH), as main names them; neither is
+        // git, gh or ssh, and both need the caller's environment (chitin's socket, cake's state)
+        _ => Command::new(prog),
+    };
+    let o = c
         .current_dir(dir)
         .args(args)
         .output()

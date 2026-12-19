@@ -76,13 +76,16 @@ pub fn trunks(
     let mut out: Vec<String> = ALWAYS.iter().map(|s| s.to_string()).collect();
     out.push(short(github_default).to_string());
     out.push(short(plan_trunk).to_string());
-    let head = std::process::Command::new("git")
+    // the pinned git, sealed (a read inside the clone: it needs no home of anyone's); a read
+    // that fails is an error, never "no record" (fewer trunks would refuse less)
+    let o = crate::pinned_tools::sealed_git(Path::new("/"))?
         .arg("-C")
         .arg(repo)
         .args(["symbolic-ref", "-q", &format!("refs/remotes/{remote}/HEAD")])
-        .output();
-    if let Ok(o) = head {
-        if o.status.success() {
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    match o.status.code() {
+        Some(0) => {
             let full = String::from_utf8_lossy(&o.stdout);
             if let Some(b) = full
                 .trim()
@@ -91,6 +94,13 @@ pub fn trunks(
                 out.push(b.to_string());
             }
         }
+        // `symbolic-ref -q`: 1 is "not a symbolic ref" (the clone records no default branch)
+        Some(1) => {}
+        _ => bail!(
+            "git symbolic-ref refs/remotes/{remote}/HEAD in {}: {}; nothing is pushed",
+            repo.display(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
     }
     out.sort();
     out.dedup();
@@ -407,6 +417,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{e}").contains("not a commit to lease on"), "{e}");
+    }
+
+    /// A clone git cannot read is an error, not a clone with no default branch: fewer trunks
+    /// would refuse fewer pushes.
+    #[test]
+    fn a_clone_git_cannot_read_is_refused_not_taken_as_no_default_branch() {
+        let d = tempfile::tempdir().unwrap();
+        let e = trunks(&d.path().join("none"), "origin", "cake/base", "develop").unwrap_err();
+        assert!(format!("{e}").contains("nothing is pushed"), "{e}");
     }
 
     /// The case the fixed names and the clone cannot see: the trunk is `develop`, the clone has
@@ -731,5 +750,76 @@ mod tests {
             }
         }
         assert!(found.is_empty(), "a push outside the trunk guard: {found:?}");
+    }
+
+    /// The same tripwire for the other ways a remote ref moves without the word `push`: git's
+    /// transport programs, and GitHub's ref-writing requests (a ref, `updateRefs`,
+    /// `createCommitOnBranch`, a merge). Each site that writes one is named here with why it may;
+    /// a new one fails until a reviewer adds it. Like the first, it sees only these literals in
+    /// non-comment lines: a path built some other way, or a program cake runs, it does not see.
+    #[test]
+    fn every_other_ref_write_is_a_named_site() {
+        const WRITES: &[&str] = &[
+            "send-pack",
+            "receive-pack",
+            "/git/refs",
+            "updateRefs(",
+            "createCommitOnBranch",
+            "/merge\"",
+            "/merge-async",
+        ];
+        // (file, literal): why it may
+        const NAMED: &[(&str, &str)] = &[
+            // keep_ref (creates a ref, never moves one) and swap_ref (the leased compare-and-swap
+            // of signed-serve's push_commit, which takes only an unsigned commit cake rehashed)
+            ("cake-gh/src/git_data.rs", "/git/refs"),
+            ("cake-gh/src/git_data.rs", "updateRefs("),
+            // `cake land --github-repo`'s squash merge-async, of the exact head `sha`
+            ("cake-gh/src/land.rs", "/merge-async"),
+            // the endpoint list the client is generated from
+            ("cake-gh-gen/src/lib.rs", "/merge-async"),
+            // `--signer github`'s scratch branch and commit, and the squash merge of exactly the
+            // head the landing verified and pushed
+            ("cake/src/land_prs.rs", "createCommitOnBranch"),
+            ("cake/src/land_prs.rs", "/git/refs"),
+            ("cake/src/land_prs.rs", "/merge\""),
+            // a test's fake request
+            ("cake/src/signed.rs", "/merge\""),
+            // a test's stand-in receive-pack
+            ("cake/src/wip_push.rs", "receive-pack"),
+        ];
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut found = Vec::new();
+        let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(crates)
+            .unwrap()
+            .map(|e| e.unwrap().path().join("src"))
+            .filter(|p| p.is_dir())
+            .collect();
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs")
+                    && !path.ends_with("cake-core/src/trunk.rs")
+                    && !path.ends_with("cake/src/hook.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (i, line) in text.lines().enumerate() {
+                        if line.trim_start().starts_with("//") {
+                            continue;
+                        }
+                        for w in WRITES {
+                            if line.contains(w)
+                                && !NAMED.iter().any(|(f, n)| n == w && path.ends_with(f))
+                            {
+                                found.push(format!("{}:{} ({w})", path.display(), i + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "a ref write that is not a named site: {found:?}");
     }
 }

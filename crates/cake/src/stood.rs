@@ -4,12 +4,18 @@
 //! `carry_out_stand`). It reads; it sends nothing.
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Result, bail};
 
+/// The pinned git in `repo`, sealed (`cake_core::pinned_tools::sealed_git`): none of the caller's
+/// environment, no system or global configuration, no replacement objects.
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(repo).args(args).output()?;
+    let o = cake_core::pinned_tools::sealed_git(&crate::account_home()?)?
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
