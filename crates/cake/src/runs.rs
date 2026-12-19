@@ -84,6 +84,25 @@ const DETACH_PASS: &[&str] = &[
 ];
 const ENV_LOG: &str = "CAKE_RUN_LOG";
 
+/// What a `test-signers` build's detached child also takes: the throwaway pinned key and its
+/// signing program (read only by such a build, `approvers.rs`) and the test's own git settings
+/// (`pinned_tools::git_env` lets them through in test builds only). A packaged build has none of
+/// this list: its detached child gets `DETACH_PASS` alone, and `GH_TOKEN` is still left behind.
+#[cfg(feature = "test-signers")]
+const DETACH_PASS_TESTS: &[&str] = &[
+    "CAKE_TEST_GIT_SIGNER",
+    "CAKE_TEST_GIT_SIGNING_PROGRAM",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+];
+#[cfg(not(feature = "test-signers"))]
+const DETACH_PASS_TESTS: &[&str] = &[];
+
 /// `<UTC stamp YYYYMMDDTHHMMSSZ>-cake-land`: the id of a run that starts now.
 fn new_id() -> String {
     let started = crate::land_prs::utc(crate::land_prs::now());
@@ -859,7 +878,8 @@ pub fn start_detached() -> Result<()> {
         .collect();
     // The detached run is this cake again (`cake_self`), its environment cleared and only
     // `DETACH_PASS` copied in; `GH_TOKEN` and the rest of the caller's environment stay behind.
-    let mut cmd = cake_core::pinned_tools::cake_self(DETACH_PASS)?;
+    let pass: Vec<&str> = DETACH_PASS.iter().chain(DETACH_PASS_TESTS).copied().collect();
+    let mut cmd = cake_core::pinned_tools::cake_self(&pass)?;
     cmd.args(&args)
         .env(ENV_ID, &id)
         .env(ENV_LOG, &out)
