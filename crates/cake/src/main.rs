@@ -504,16 +504,25 @@ fn derived_plan_only(
             bail!("no intent record carries {tag}");
         }
     }
-    let names = std::process::Command::new("git")
+    // no selectors directory is an answer git gives with success and no line; a failure is refused,
+    // never read as "no selectors" (sealed under `cake land`: tree::git_command)
+    let dir = format!("{}/", cake_core::selector::DIR);
+    let o = tree::git_command()?
         .arg("-C")
         .arg(repo)
-        .args(["ls-tree", "--name-only"])
-        .arg(format!("{sha}:{}", cake_core::selector::DIR))
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+        .args(["ls-tree", "--name-only", "--full-tree", &sha, "--", &dir])
+        .output()?;
+    if !o.status.success() {
+        bail!(
+            "cannot list {dir} at {sha} in {}: {}",
+            repo.display(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    let names = String::from_utf8_lossy(&o.stdout).into_owned();
     let selectors: Vec<String> = names
         .lines()
+        .filter_map(|n| n.strip_prefix(dir.as_str()))
         .filter_map(|n| n.strip_suffix(".toml"))
         .map(str::to_string)
         .collect();
@@ -771,7 +780,8 @@ fn restack_after(
     steps: &[cake_gh::land::Step],
     landed_to: Option<u64>,
 ) -> Result<usize> {
-    use cake_core::tree::{reparent_onto, rev};
+    // the pinned git, sealed, for every read and commit the restack makes (tree.rs `Git::Sealed`)
+    use cake_core::tree::{reparent_onto, sealed_rev as rev};
     let remote = arg(args, "--remote", "origin");
     let above: Vec<&cake_gh::Pr> = steps
         .iter()
@@ -797,7 +807,7 @@ fn restack_after(
         Ok(())
     };
     // where the push policy requires a signature (by --github-repo or by the remote's URL), a
-    // restacked head is pushed only if the Verifier passes it (land_prs::restacked_may_push)
+    // restacked head is pushed only if the Verifier passes it (land_prs::restack_push)
     let gh_repo = arg(args, "--github-repo", "");
     let policy = push_policy::Policy::compiled()?;
     let url = {
@@ -841,11 +851,13 @@ fn restack_after(
             );
             break;
         };
-        land_prs::restacked_may_push(&policy, &gh_repo, &url, &new, || {
-            signature_check()?.verify(repo, &new).map(|_| ())
-        })?;
-        let push = cake_core::trunk::push_args(
-            &format!("restack #{}", p.number),
+        // the one place a restack pushes: the Verifier check is inside it (land_prs.rs)
+        land_prs::restack_push(
+            repo,
+            &home,
+            &policy,
+            &gh_repo,
+            &url,
             &cake_core::trunk::Push {
                 remote: &remote,
                 branch: &p.head,
@@ -853,8 +865,9 @@ fn restack_after(
                 source: &new,
             },
             &trunks,
+            p.number,
+            || signature_check()?.verify(repo, &new).map(|_| ()),
         )?;
-        git(&push.iter().map(String::as_str).collect::<Vec<_>>())?;
         println!(
             "restacked #{} ({}): {} -> {}",
             p.number,
@@ -1077,6 +1090,11 @@ fn box_command(args: &[String]) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `cake land`, every form: every git cake-core's tree.rs runs in this process (the plan read
+    // or derived, the restack) is the pinned git, sealed (pinned_tools)
+    if args.first().map(String::as_str) == Some("land") {
+        cake_core::tree::seal_every_call();
+    }
     if matches!(args.first().map(String::as_str), Some("box" | "__box-worker")) {
         return box_command(&args);
     }

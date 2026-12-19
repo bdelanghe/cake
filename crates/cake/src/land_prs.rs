@@ -133,7 +133,7 @@ pub fn merge_needs_bobbys_signature(
 /// repository, by its name or by the remote's URL, the new head must pass `verify` (the one
 /// Verifier, Bobby's pinned key) before it is pushed. Otherwise the restack is refused and
 /// nothing is pushed.
-pub fn restacked_may_push(
+fn restacked_may_push(
     policy: &crate::push_policy::Policy,
     repo: &str,
     url: &str,
@@ -147,6 +147,41 @@ pub fn restacked_may_push(
                 r.describe()
             )
         })?;
+    }
+    Ok(())
+}
+
+/// One restacked head pushed: the only place `cake land`'s restack (main.rs `restack_after`)
+/// pushes. Where a signature is required, `restacked_may_push` runs here, before the push, so no
+/// caller can push a restacked head without it. The push uses the trunk guard and lease of
+/// `trunk::push_args`, and runs on the pinned git, sealed, with the pinned gh and ssh
+/// (`transport_git`).
+#[allow(clippy::too_many_arguments)]
+pub fn restack_push<S: AsRef<str>>(
+    repo: &Path,
+    home: &Path,
+    policy: &crate::push_policy::Policy,
+    gh_repo: &str,
+    url: &str,
+    push: &trunk::Push,
+    trunks: &[S],
+    number: u64,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    restacked_may_push(policy, gh_repo, url, push.source, verify)?;
+    let args = trunk::push_args(&format!("restack #{number}"), push, trunks)?;
+    let st = cake_core::pinned_tools::transport_git(home)?
+        .arg("-C")
+        .arg(repo)
+        .args(&args)
+        .stdin(Stdio::null())
+        .status()?;
+    if !st.success() {
+        bail!(
+            "restack #{number}: git could not send {} to {}; nothing else was pushed",
+            push.source,
+            push.branch
+        );
     }
     Ok(())
 }
@@ -3621,6 +3656,53 @@ mod tests {
         let e = github_signer_allowed(&p, "bdelanghe/cake", &url("empathic/clax")).unwrap_err();
         assert!(format!("{e:#}").contains("signature required"), "{e:#}");
         github_signer_allowed(&p, "bdelanghe/cake", &url("bdelanghe/cake")).unwrap();
+    }
+
+    /// The restack's one push: an unsigned restacked head (what `reparent_onto` makes) never
+    /// reaches a remote where a signature is required (the remote's branch stays where it was),
+    /// and is sent, on the lease, where none is. This catches removing the check from the one
+    /// function that pushes a restacked head.
+    #[test]
+    fn a_restack_push_never_sends_an_unsigned_head_where_a_signature_is_required() {
+        let d = tempfile::tempdir().unwrap();
+        let (origin, clone) = (d.path().join("origin"), d.path().join("clone"));
+        let g = |dir: &Path, a: &[&str]| -> String {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(a)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {a:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8(o.stdout).unwrap().trim().to_string()
+        };
+        std::fs::create_dir_all(&origin).unwrap();
+        g(&origin, &["init", "-q", "-b", "main"]);
+        g(&origin, &["commit", "-q", "--allow-empty", "-m", "below"]);
+        g(&origin, &["branch", "cake/two"]);
+        let was = g(&origin, &["rev-parse", "refs/heads/cake/two"]);
+        g(d.path(), &["clone", "-q", &origin.display().to_string(), &clone.display().to_string()]);
+        g(&clone, &["commit", "-q", "--allow-empty", "-m", "restacked, unsigned"]);
+        let new = g(&clone, &["rev-parse", "HEAD"]);
+        let at = || g(&origin, &["rev-parse", "refs/heads/cake/two"]);
+        let p = crate::push_policy::Policy::compiled().unwrap();
+        let url = origin.display().to_string();
+        let push = trunk::Push { remote: "origin", branch: "cake/two", lease: &was, source: &new };
+        for repo in ["empathic/clax", "Empathic/Other"] {
+            let e = restack_push(&clone, d.path(), &p, repo, &url, &push, &["main"], 3, || {
+                bail!("no gpgsig header")
+            })
+            .unwrap_err();
+            let e = format!("{e:#}");
+            assert!(e.contains("signature required from bobby") && e.contains("nothing was pushed"), "{e}");
+            assert_eq!(at(), was, "{repo}: an unsigned restacked head reached the remote");
+        }
+        restack_push(&clone, d.path(), &p, "o/r", &url, &push, &["main"], 3, || {
+            panic!("the Verifier is asked only where a signature is required")
+        })
+        .unwrap();
+        assert_eq!(at(), new);
     }
 
     /// The plan queue's merge needs Bobby's merge signature wherever the push policy requires a
