@@ -101,6 +101,21 @@ pub fn github_signer_allowed(
     Ok(())
 }
 
+/// Whether this build may land with `--signer github`. A `test-signers` build keeps it (its tests
+/// stand in for GitHub); every other build refuses it until a pinned key for the account GitHub
+/// signs as is compiled in.
+pub const GITHUB_SIGNER_PINNED: bool = cfg!(feature = "test-signers");
+
+/// Refuse `--signer github` unless `pinned`, before anything is read or sent: GitHub's own
+/// `verified` flag is not Bobby's pinned key, so without a key pinned for it the signature on the
+/// commit it makes proves nothing about who made it.
+pub fn github_signer_pinned(signer: Signer, pinned: bool) -> Result<()> {
+    if signer == Signer::GitHub && !pinned {
+        bail!("cake land --signer github needs pinned key for the account GitHub signs as; not in this build, and GitHub's verified flag is not Bobby's key. Land with --signer git. Nothing was read or done");
+    }
+    Ok(())
+}
+
 /// `cake land`'s plan queue (main.rs) merges a slice PR by squash (`merge-async`, pinned to the
 /// head's `sha`). Where a signature is required, it sends that merge only on Bobby's own signature
 /// over exactly it (`cake_sign`). Required means:
@@ -580,13 +595,18 @@ pub fn is_queued_head(records: &[Record], pr: u64, head: &str, queued: &str) -> 
     false
 }
 
-/// The newest run of each check name in a check-runs list (`{check_runs: [...]}`; run ids grow,
-/// so the highest id per name is the newest). Read without the generated types, so a conclusion
-/// they do not know (`stale`) is a conclusion to judge, not a list that cannot be read. A run with
-/// a conclusion is finished whatever its `status` reads: GitHub left cake#372's nix run reading
-/// `in_progress` with conclusion `success` (2026-12-15), and a wait on it ran to its stop. A
-/// `completed_at` alone is not enough: a re-run can carry the old one while it goes again.
-pub fn newest_runs(v: &Value) -> Result<Vec<Run>> {
+/// The newest run of each check name, among the runs of exactly `head`, in a check-runs list
+/// (`{check_runs: [...]}`; run ids grow, so the highest id per name is the newest). Read without
+/// the generated types, so a conclusion they do not know (`stale`) is a conclusion to judge, not a
+/// list that cannot be read.
+///
+/// A check counts only when its `status` is `completed`, and only for the commit it ran on: a run
+/// whose `head_sha` is another commit, or is not given, is not a run of `head` and is left out, so
+/// a required check it would have satisfied reads as not yet reported. A conclusion on a run whose
+/// status is not `completed` is not a result: GitHub once left cake#372's nix run reading
+/// `in_progress` beside `success` (2026-12-15), and the seal waits for that run to finish instead
+/// of reading it as a pass. (This reverses the earlier rule that a conclusion meant finished.)
+pub fn newest_runs(v: &Value, head: &str) -> Result<Vec<Run>> {
     let list = v["check_runs"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("not a check-runs list"))?;
@@ -597,13 +617,16 @@ pub fn newest_runs(v: &Value) -> Result<Vec<Run>> {
         else {
             bail!("a check run without an id, a name or a status");
         };
+        if r["head_sha"].as_str() != Some(head) {
+            continue;
+        }
         if by.get(name).is_none_or(|x| x.0 < id) {
             let conclusion = r["conclusion"].as_str().unwrap_or("");
-            let done = !conclusion.is_empty();
             let run = Run {
                 name: name.to_string(),
-                status: if done { "completed" } else { status }.to_string(),
-                conclusion: conclusion.to_string(),
+                status: status.to_string(),
+                // a conclusion is read only from a finished run
+                conclusion: if status == "completed" { conclusion } else { "" }.to_string(),
                 url: r["html_url"].as_str().unwrap_or("").to_string(),
             };
             by.insert(name.to_string(), (id, run));
@@ -1528,10 +1551,6 @@ impl Hub {
         let v = self.get(&format!("/repos/{}/pulls/{n}", self.repo))?;
         view_of(&self.repo, n, &v)
     }
-
-    fn merged(&self, n: u64) -> Result<bool> {
-        Ok(self.view(n)?.merged)
-    }
 }
 
 /// GitHub's message in an error reply, else the reply.
@@ -1695,6 +1714,7 @@ impl Land {
                     view.base, self.trunk
                 )));
             }
+            self.merged_by_cake(o, view)?;
             return Ok(true);
         }
         self.landable(view)?;
@@ -1708,6 +1728,105 @@ impl Land {
             )));
         }
         Ok(false)
+    }
+
+    /// A pull request GitHub shows as merged counts as landed by this queue only when it merged at
+    /// the head the queue names (or a commit this state directory signed in its place) and that
+    /// commit verifies under the pinned key. Anything else was merged outside cake: it is said, it
+    /// stops the run, and no `landed` line is written for it.
+    fn merged_by_cake(&self, o: &Outcome, view: &View) -> std::result::Result<(), Stop> {
+        let outside = |why: String| {
+            stopped(format!(
+                "merged outside cake, not recorded as a landing: {why}"
+            ))
+        };
+        let Some(queued) = &o.queued_head else {
+            return Err(outside(
+                "the queue names no head to compare its merged head with".to_string(),
+            ));
+        };
+        if !is_queued_head(&self.records, o.number, &view.head, queued) {
+            return Err(outside(format!(
+                "it merged at {}, and the queue names {}",
+                short(&view.head),
+                short(queued)
+            )));
+        }
+        if let Err(e) = self.git.fetch_commit(&view.head) {
+            return Err(outside(format!(
+                "its merged head {} could not be read to check its signature ({e:#})",
+                short(&view.head)
+            )));
+        }
+        if let Err(e) = self.verifier.verify(&self.git.0, &view.head) {
+            return Err(outside(format!(
+                "its merged head {} is not signed by the pinned key ({e:#})",
+                short(&view.head)
+            )));
+        }
+        Ok(())
+    }
+
+    /// After the merge: GitHub's pull request must read back merged at exactly the signed head,
+    /// as exactly the commit the merge answered, and that commit must be the signed commit's
+    /// tree on the base tip it was built on, and on the trunk.
+    fn seal_merge(
+        &self,
+        n: u64,
+        sha: &str,
+        v: &View,
+        became: &Option<String>,
+    ) -> std::result::Result<(), Stop> {
+        let bad = |why: String| {
+            stopped(format!(
+                "GitHub shows it merged, but not as signed: {why}. It is not recorded as landed"
+            ))
+        };
+        if v.head != sha {
+            return Err(bad(format!(
+                "it is merged at {}, not at the signed {}",
+                short(&v.head),
+                short(sha)
+            )));
+        }
+        let Some(became) = became else {
+            return Err(bad("the merge reply named no commit".to_string()));
+        };
+        if v.merge_commit != *became {
+            return Err(bad(format!(
+                "its merge commit is {}, and the merge answered {}",
+                short(&v.merge_commit),
+                short(became)
+            )));
+        }
+        let tip = self.git.fetch_trunk(&self.trunk)?;
+        self.git.fetch_commit(became)?;
+        self.git.fetch_commit(sha)?;
+        if !self.git.is_ancestor(became, &tip)? {
+            return Err(bad(format!(
+                "{} is not on {}",
+                short(became),
+                self.trunk
+            )));
+        }
+        if self.git.tree_of(became)? != self.git.tree_of(sha)? {
+            return Err(bad(format!(
+                "the tree of {} is not the tree of the signed {}",
+                short(became),
+                short(sha)
+            )));
+        }
+        let built_on = signed_by::parts(&self.git.0, sha)?.parents;
+        let landed_on = signed_by::parts(&self.git.0, became)?.parents;
+        if built_on.len() != 1 || landed_on != built_on {
+            return Err(bad(format!(
+                "{} does not stand on {}, the base tip the signed commit was built on",
+                short(became),
+                built_on.first().map(|p| short(p)).unwrap_or_default()
+            )));
+        }
+        let _ = n;
+        Ok(())
     }
 
     /// Has pull request `m` landed on the trunk as `onto` has it? Merged is not enough: its base
@@ -2029,7 +2148,14 @@ impl Land {
                     &format!("{n} {head} {signed}"),
                 )
             })
-            .and_then(|()| self.audit(n, "signed", head, &signed, &built.stat))
+            .and_then(|()| {
+                // GitHub's own signature is not Bobby's: that commit is `made-by-github`, never `signed`
+                let event = match self.signer {
+                    Signer::Git => "signed",
+                    Signer::GitHub => "made-by-github",
+                };
+                self.audit(n, event, head, &signed, &built.stat)
+            })
             .map_err(|e| {
                 acting(format!(
                     "the signed commit could not be recorded ({e:#}); nothing was pushed"
@@ -2249,7 +2375,7 @@ impl Land {
             &mut || {
                 let v = cake_gh::land::check_runs(&mut |p: &str| self.hub.get(p), &path)
                     .map_err(|e| format!("{e:#}"))?;
-                let mut runs = newest_runs(&v).map_err(|e| format!("{e:#}"))?;
+                let mut runs = newest_runs(&v, sha).map_err(|e| format!("{e:#}"))?;
                 for (id, name) in cancelled_with_annotations(&v) {
                     let t = *timed_out.entry(id).or_insert_with(|| {
                         self.hub
@@ -2369,9 +2495,12 @@ impl Land {
             if i > 0 {
                 self.sleeper.sleep(10);
             }
-            match self.hub.merged(n) {
-                Ok(true) => return Ok(became),
-                Ok(false) => {
+            match self.hub.view(n) {
+                Ok(v) if v.merged => {
+                    self.seal_merge(n, sha, &v, &became)?;
+                    return Ok(became);
+                }
+                Ok(_) => {
                     // a line a minute at least (each pass is 10 seconds)
                     if i % 6 == 0 {
                         eprintln!(
@@ -2806,6 +2935,7 @@ fn run_recorded(
         crate::valued(args, f)?;
     }
     let signer = signer_of(&crate::arg(args, "--signer", "git"))?;
+    github_signer_pinned(signer, GITHUB_SIGNER_PINNED)?;
     // the flags of the slice landing mean nothing here, and must not be read as agreed to
     for f in [
         "--plan",
@@ -3111,40 +3241,52 @@ mod tests {
         }
     }
 
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+    const OTHER: &str = "2222222222222222222222222222222222222222";
+
     #[test]
     fn the_newest_run_of_each_name_counts_and_an_unknown_conclusion_is_still_read() {
         let v = json!({ "total_count": 3, "check_runs": [
-            { "id": 1, "name": "test", "status": "completed", "conclusion": "success" },
-            { "id": 2, "name": "test", "status": "in_progress", "conclusion": null },
-            { "id": 3, "name": "unit", "status": "completed", "conclusion": "stale" },
+            { "id": 1, "head_sha": HEAD, "name": "test", "status": "completed", "conclusion": "success" },
+            { "id": 2, "head_sha": HEAD, "name": "test", "status": "in_progress", "conclusion": null },
+            { "id": 3, "head_sha": HEAD, "name": "unit", "status": "completed", "conclusion": "stale" },
         ]});
-        let runs = newest_runs(&v).unwrap();
+        let runs = newest_runs(&v, HEAD).unwrap();
         assert_eq!(
             runs,
             [run_of("test", "in_progress", ""), run_of("unit", "completed", "stale")]
-        );
-        // a run GitHub left reading in_progress with a conclusion is finished; one with only a
-        // completed_at is still going
-        let stuck = json!({ "check_runs": [
-            { "id": 4, "name": "nix", "status": "in_progress", "conclusion": "success", "completed_at": "2026-12-15T10:00:00Z" },
-            { "id": 5, "name": "eval", "status": "in_progress", "conclusion": null, "completed_at": "2026-12-15T10:00:00Z" },
-            { "id": 6, "name": "test", "status": "queued", "conclusion": null, "completed_at": null },
-        ]});
-        assert_eq!(
-            newest_runs(&stuck).unwrap(),
-            [run_of("eval", "in_progress", ""), run_of("nix", "completed", "success"), run_of("test", "queued", "")]
-        );
-        assert_eq!(
-            Watch::default().read(&newest_runs(&stuck).unwrap()[1..2], &[]),
-            Watch::default().read(&[run_of("nix", "completed", "success")], &[])
         );
         // stale is not a pass: it stops like a failure, by name
         assert_eq!(
             Watch::default().read(&runs[1..], &[]),
             Reading::Failed("a check failed: unit=stale".to_string())
         );
-        assert!(newest_runs(&json!({ "message": "API rate limit exceeded" })).is_err());
-        assert!(newest_runs(&json!({ "check_runs": [{ "name": "test" }] })).is_err());
+        assert!(newest_runs(&json!({ "message": "API rate limit exceeded" }), HEAD).is_err());
+        assert!(newest_runs(&json!({ "check_runs": [{ "name": "test" }] }), HEAD).is_err());
+    }
+
+    #[test]
+    fn a_check_counts_only_when_completed_and_only_for_the_signed_head() {
+        // conclusion success with status in_progress (cake#372's nix run, 2026-12-15) is not a pass
+        let stuck = json!({ "check_runs": [
+            { "id": 4, "head_sha": HEAD, "name": "nix", "status": "in_progress", "conclusion": "success", "completed_at": "2026-12-15T10:00:00Z" },
+            { "id": 5, "head_sha": HEAD, "name": "eval", "status": "in_progress", "conclusion": null },
+            { "id": 6, "head_sha": HEAD, "name": "test", "status": "queued", "conclusion": null },
+        ]});
+        let runs = newest_runs(&stuck, HEAD).unwrap();
+        assert_eq!(
+            runs,
+            [run_of("eval", "in_progress", ""), run_of("nix", "in_progress", ""), run_of("test", "queued", "")]
+        );
+        assert!(runs.iter().all(|r| r.status != "completed"));
+        // a green run of another commit, or of none named, is not a run of this head
+        let other = json!({ "check_runs": [
+            { "id": 7, "head_sha": OTHER, "name": "test", "status": "completed", "conclusion": "success" },
+            { "id": 8, "name": "unit", "status": "completed", "conclusion": "success" },
+            { "id": 9, "head_sha": HEAD, "name": "eval", "status": "completed", "conclusion": "success" },
+        ]});
+        assert_eq!(newest_runs(&other, HEAD).unwrap(), [run_of("eval", "completed", "success")]);
+        assert_eq!(newest_runs(&other, OTHER).unwrap(), [run_of("test", "completed", "success")]);
     }
 
     #[test]
@@ -3365,11 +3507,11 @@ mod tests {
             { "id": 1, "name": "eval", "status": "completed", "conclusion": "success" },
             { "name": "test", "status": "completed", "conclusion": "failure" },
         ]});
-        assert!(newest_runs(&v).is_err());
+        assert!(newest_runs(&v, HEAD).is_err());
         let null_id = serde_json::json!({ "check_runs": [
             { "id": null, "name": "test", "status": "completed", "conclusion": "failure" },
         ]});
-        assert!(newest_runs(&null_id).is_err());
+        assert!(newest_runs(&null_id, HEAD).is_err());
     }
 
     #[test]
@@ -3663,6 +3805,11 @@ mod tests {
         assert_eq!(signer_of("github").unwrap(), Signer::GitHub);
         assert!(signer_of("GitHub").is_err());
         assert!(signer_of("").is_err());
+        // a release build (no key pinned for GitHub's account) refuses --signer github
+        let e = format!("{:#}", github_signer_pinned(Signer::GitHub, false).unwrap_err());
+        assert!(e.contains("needs pinned key"), "{e}");
+        assert!(github_signer_pinned(Signer::Git, false).is_ok());
+        assert!(github_signer_pinned(Signer::GitHub, true).is_ok());
     }
 
     #[test]
