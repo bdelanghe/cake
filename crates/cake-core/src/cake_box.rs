@@ -1,4 +1,4 @@
-//! The Clax cake-box destination, transport plans and fixed check recipe.
+//! The cake-box destination, transport plans and fixed check recipes.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -17,9 +17,47 @@ const POOL: &str = "seats";
 /// pool's golden box (`seats-golden`) and anything else under the prefix out of the set.
 const MEMBER_SUFFIX_LEN: usize = 4;
 const ROUTE: &str = "planar-jump";
-const BARE: &str = "/home/bobby/clax.git";
 const ABSORB_REF: &str = "refs/heads/absorb-wip";
-const RECIPE: &str = "clax-check";
+
+#[derive(Clone, Copy)]
+enum Recipe {
+    ClaxCheck,
+    HomeChecks,
+}
+
+impl Recipe {
+    fn name(self) -> &'static str {
+        match self {
+            Self::ClaxCheck => "clax-check",
+            Self::HomeChecks => "home-checks",
+        }
+    }
+
+    fn parse(args: &[&str]) -> Result<(Self, Option<String>)> {
+        match args {
+            ["clax-check"] => Ok((Self::ClaxCheck, None)),
+            ["home-checks", sha] => {
+                ensure!(
+                    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "home-checks requires a full 40-digit Git SHA"
+                );
+                Ok((Self::HomeChecks, Some(sha.to_string())))
+            }
+            _ => bail!("expected clax-check or home-checks <sha>"),
+        }
+    }
+
+    fn bare(self) -> &'static str {
+        match self {
+            Self::ClaxCheck => "/home/bobby/clax.git",
+            Self::HomeChecks => "/home/bobby/home.git",
+        }
+    }
+}
+
+// Mirrors env.ONLY in home's .github/workflows-nix/eval.nix, PR Linux step.
+const HOME_ONLY: &str = "selftest-entity-catalogue-scan repo-identity-current home-packages-evaluate";
+
 const WORKER: &str = "__box-worker";
 const CHECKS: &[(&str, &[&str])] = &[
     (
@@ -44,7 +82,7 @@ const CHECKS: &[(&str, &[&str])] = &[
     ),
 ];
 
-pub const USAGE: &str = "cake box [--box <box>] push <ref> --lease <sha> [--apply]\n  cake box [--box <box>] run <name> [--apply] -- clax-check\n  cake box [--box <box>] status <name> [--apply]\n  <box>: work-goal1-claxbot-pay (the default) or a member of pool seats (seats-xxxx)";
+pub const USAGE: &str = "cake box [--box <box>] push [--repo clax|home] <ref> --lease <sha> [--apply]\n  cake box [--box <box>] run <name> [--apply] -- clax-check\n  cake box [--box <box>] run <name> [--apply] -- home-checks <sha>\n  cake box [--box <box>] status <name> [--apply]\n  <box>: work-goal1-claxbot-pay (the default) or a member of pool seats (seats-xxxx)";
 
 #[derive(Debug)]
 pub struct Plan {
@@ -114,20 +152,20 @@ fn target(dest: &str) -> String {
     format!("{dest}@{ROUTE}")
 }
 
-fn push_plan(dest: &str, reference: &str, lease: &str, apply: bool) -> Result<Plan> {
+fn push_plan(dest: &str, recipe: Recipe, reference: &str, lease: &str, apply: bool) -> Result<Plan> {
     let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);
-    if branch != "absorb-wip" {
-        checked_name(
-            branch
-                .strip_prefix("scratch/")
-                .context("expected absorb-wip or scratch/<name>")?,
-        )?;
+    if branch != "absorb-wip" || matches!(recipe, Recipe::HomeChecks) {
+        let expected = match recipe {
+            Recipe::ClaxCheck => "expected absorb-wip or scratch/<name>",
+            Recipe::HomeChecks => "expected scratch/<name>",
+        };
+        checked_name(branch.strip_prefix("scratch/").context(expected)?)?;
     }
     ensure!(
         lease.len() == 40 && lease.bytes().all(|b| b.is_ascii_hexdigit()),
         "--lease requires a full 40-digit Git SHA"
     );
-    let remote = format!("ssh://{}{BARE}", target(dest));
+    let remote = format!("ssh://{}{}", target(dest), recipe.bare());
     let push = trunk::Push {
         remote: &remote,
         branch,
@@ -139,25 +177,25 @@ fn push_plan(dest: &str, reference: &str, lease: &str, apply: bool) -> Result<Pl
     Ok(Plan { argv, apply })
 }
 
-fn run_plan(dest: &str, name: &str, apply: bool) -> Result<Plan> {
+fn run_plan(dest: &str, name: &str, args: &[&str], apply: bool) -> Result<Plan> {
     let name = checked_name(name)?;
-    Ok(Plan::new(
-        [
-            "ssh".into(),
-            "-T".into(),
-            target(dest),
-            "session".into(),
-            "start".into(),
-            format!("cake-box-{name}"),
-            "--".into(),
-            "cake".into(),
-            WORKER.into(),
-            "run".into(),
-            name.into(),
-            RECIPE.into(),
-        ],
-        apply,
-    ))
+    let (recipe, sha) = Recipe::parse(args)?;
+    let mut argv = vec![
+        "ssh".into(),
+        "-T".into(),
+        target(dest),
+        "session".into(),
+        "start".into(),
+        format!("cake-box-{name}"),
+        "--".into(),
+        "cake".into(),
+        WORKER.into(),
+        "run".into(),
+        name.into(),
+        recipe.name().into(),
+    ];
+    argv.extend(sha);
+    Ok(Plan { argv, apply })
 }
 
 fn status_plan(dest: &str, name: &str, apply: bool) -> Result<Plan> {
@@ -185,16 +223,28 @@ pub fn plan(args: &[&str]) -> Result<Plan> {
 
 fn plan_for(dest: &str, args: &[&str]) -> Result<Plan> {
     match args {
-        [trunk::PUSH_VERB, reference, "--lease", lease] => push_plan(dest, reference, lease, false),
-        [trunk::PUSH_VERB, reference, "--lease", lease, "--apply"] => {
-            push_plan(dest, reference, lease, true)
+        [trunk::PUSH_VERB, "--repo", repo, rest @ ..] => {
+            let recipe = match *repo {
+                "clax" => Recipe::ClaxCheck,
+                "home" => Recipe::HomeChecks,
+                _ => bail!("expected --repo clax or home"),
+            };
+            plan_push(dest, recipe, rest)
         }
-        ["run", name, "--", RECIPE] => run_plan(dest, name, false),
-        ["run", name, "--apply", "--", RECIPE] | ["run", name, "--", RECIPE, "--apply"] => {
-            run_plan(dest, name, true)
-        }
+        [trunk::PUSH_VERB, rest @ ..] => plan_push(dest, Recipe::ClaxCheck, rest),
+        ["run", name, "--", "clax-check", "--apply"] => run_plan(dest, name, &["clax-check"], true),
+        ["run", name, "--", recipe @ ..] => run_plan(dest, name, recipe, false),
+        ["run", name, "--apply", "--", recipe @ ..] => run_plan(dest, name, recipe, true),
         ["status", name] => status_plan(dest, name, false),
         ["status", name, "--apply"] => status_plan(dest, name, true),
+        _ => bail!("usage: {USAGE}"),
+    }
+}
+
+fn plan_push(dest: &str, recipe: Recipe, args: &[&str]) -> Result<Plan> {
+    match args {
+        [reference, "--lease", lease] => push_plan(dest, recipe, reference, lease, false),
+        [reference, "--lease", lease, "--apply"] => push_plan(dest, recipe, reference, lease, true),
         _ => bail!("usage: {USAGE}"),
     }
 }
@@ -227,9 +277,9 @@ fn run_job(out: &Path, name: &str, recipe: impl FnOnce(&mut File) -> Result<i32>
 }
 
 fn clax_check(log: &mut File) -> Result<i32> {
-    let repo = Path::new(BARE);
+    let repo = Path::new(Recipe::ClaxCheck.bare());
     let commit = tree::rev(repo, ABSORB_REF)?;
-    writeln!(log, "{RECIPE} on {ABSORB_REF} at {commit}")?;
+    writeln!(log, "{} on {ABSORB_REF} at {commit}", Recipe::ClaxCheck.name())?;
     let work = tempfile::tempdir()?;
     check::extract(repo, &commit, work.path())?;
     for (program, args) in CHECKS {
@@ -243,18 +293,68 @@ fn clax_check(log: &mut File) -> Result<i32> {
             .status()
             .with_context(|| format!("run {program}"))?;
         if !status.success() {
-            #[cfg(unix)]
-            use std::os::unix::process::ExitStatusExt;
-            #[cfg(unix)]
-            let code = status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-            #[cfg(not(unix))]
-            let code = status.code().unwrap_or(1);
-            return Ok(code);
+            return Ok(exit_code(status));
         }
     }
     Ok(0)
+}
+
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+    }
+    #[cfg(not(unix))]
+    {
+        status.code().unwrap_or(1)
+    }
+}
+
+fn home_checks(log: &mut File, sha: &str, repo: &Path, out: &Path) -> Result<i32> {
+    writeln!(log, "{} at {sha}", Recipe::HomeChecks.name())?;
+    let commit = tree::rev(repo, sha)
+        .with_context(|| format!("commit {sha} is absent from {}", repo.display()))?;
+    ensure!(commit.eq_ignore_ascii_case(sha), "{sha} is not a commit SHA");
+    let first_parent = tree::rev(repo, &format!("{commit}^1"))?;
+    writeln!(log, "first parent: {first_parent}")?;
+
+    let work = tempfile::tempdir()?;
+    let checkout = work.path().join("checkout");
+    let runner_temp = tempfile::tempdir()?;
+    let clone = Command::new("git")
+        .args(["clone", "--quiet", "--shared", "--no-checkout"])
+        .arg(repo)
+        .arg(&checkout)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?)
+        .status()
+        .context("clone home.git")?;
+    ensure!(clone.success(), "clone home.git failed: {clone}");
+    tree::git(
+        &checkout,
+        &["checkout", "--quiet", "--detach", &commit],
+        &[],
+        None,
+    )?;
+
+    let status = Command::new("bash")
+        .arg(".github/workflows-nix/run/prove-checks.sh")
+        .current_dir(&checkout)
+        .env("CHECKS_SYSTEM", "x86_64-linux")
+        .env("ONLY", HOME_ONLY)
+        .env("ONLY_TOUCHED", "HEAD^1")
+        .env("RUNNER_TEMP", runner_temp.path())
+        .env("CHECK_ROOTS", out.canonicalize()?.join("check-roots"))
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?)
+        .status()
+        .context("run home prove-checks.sh")?;
+    Ok(exit_code(status))
 }
 
 fn job_status(out: &Path, name: &str) -> Result<String> {
@@ -285,8 +385,16 @@ fn job_status(out: &Path, name: &str) -> Result<String> {
 
 pub fn worker(out: &Path, args: &[&str]) -> Result<Option<String>> {
     match args {
-        ["run", name, RECIPE] => {
-            run_job(out, checked_name(name)?, clax_check)?;
+        ["run", name, args @ ..] => {
+            let (recipe, sha) = Recipe::parse(args)?;
+            let name = checked_name(name)?;
+            match (recipe, sha) {
+                (Recipe::ClaxCheck, None) => run_job(out, name, clax_check)?,
+                (Recipe::HomeChecks, Some(sha)) => run_job(out, name, |log| {
+                    home_checks(log, &sha, Path::new(recipe.bare()), out)
+                })?,
+                _ => bail!("invalid recipe arguments"),
+            }
             Ok(None)
         }
         ["status", name] => job_status(out, checked_name(name)?).map(Some),
@@ -299,6 +407,78 @@ mod tests {
     use super::*;
 
     const LEASE: &str = "f284969b013f7ddc5d742613bcc0afa515112f49";
+
+    #[test]
+    fn home_checks_dry_and_apply_plan_the_same_sha() -> Result<()> {
+        let dry = plan(&["run", "home-1", "--", "home-checks", LEASE])?;
+        assert!(dry.is_dry_run());
+        dry.execute(|_| panic!("a dry run must never call the transport"))?;
+        let apply = plan(&["run", "home-1", "--apply", "--", "home-checks", LEASE])?;
+        assert!(!apply.is_dry_run());
+        apply.execute(|argv| {
+            assert_eq!(argv, dry.argv());
+            assert_eq!(argv, [
+                "ssh", "-T", "work-goal1-claxbot-pay@planar-jump",
+                "session", "start", "cake-box-home-1", "--", "cake",
+                "__box-worker", "run", "home-1", "home-checks", LEASE,
+            ]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn home_push_targets_home_bare_repo() -> Result<()> {
+        let push = plan(&[trunk::PUSH_VERB, "--repo", "home", "scratch/home-1", "--lease", LEASE])?;
+        assert_eq!(
+            push.argv().iter().rev().nth(1).map(String::as_str),
+            Some("ssh://work-goal1-claxbot-pay@planar-jump/home/bobby/home.git")
+        );
+        assert_eq!(
+            push.argv().last().map(String::as_str),
+            Some("HEAD:refs/heads/scratch/home-1")
+        );
+        assert!(plan(&[trunk::PUSH_VERB, "--repo", "home", "absorb-wip", "--lease", LEASE]).is_err());
+        assert!(plan(&[trunk::PUSH_VERB, "--repo", "other", "scratch/home-1", "--lease", LEASE]).is_err());
+        assert_eq!(
+            plan(&[trunk::PUSH_VERB, "--repo", "clax", "absorb-wip", "--lease", LEASE])?.argv(),
+            plan(&[trunk::PUSH_VERB, "absorb-wip", "--lease", LEASE])?.argv(),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recipe_arguments_are_closed_on_client_and_worker() {
+        let out = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["other"],
+            vec!["home-checks"],
+            vec!["home-checks", "abcd"],
+            vec!["home-checks", "z284969b013f7ddc5d742613bcc0afa515112f49"],
+            vec!["clax-check", LEASE],
+        ] {
+            let mut client = vec!["run", "job", "--"];
+            client.extend_from_slice(&args);
+            assert!(plan(&client).is_err());
+            let mut worker_args = vec!["run", "job"];
+            worker_args.extend_from_slice(&args);
+            assert!(worker(out.path(), &worker_args).is_err());
+        }
+        assert!(!out.path().join("job.log").exists());
+    }
+
+    #[test]
+    fn home_checks_missing_commit_records_failure() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        tree::git(repo.path(), &["init", "--bare", "--quiet"], &[], None)?;
+        let out = tempfile::tempdir()?;
+        run_job(out.path(), "missing", |log| {
+            home_checks(log, LEASE, repo.path(), out.path())
+        })?;
+        let status = job_status(out.path(), "missing")?;
+        assert!(status.starts_with("missing: exit 1\n"));
+        assert!(status.contains(&format!("commit {LEASE} is absent")));
+        Ok(())
+    }
 
     #[test]
     fn dry_and_apply_use_the_same_leased_jumphost_argv() -> Result<()> {
