@@ -624,9 +624,41 @@ impl StackRequests {
     }
 }
 
-/// Only these branch names are ever pushed.
-fn is_slice_branch(branch: &str) -> bool {
-    branch.starts_with("pr/") || branch.starts_with("stack/") || branch.starts_with("cake/")
+/// The prefixes of the only branch names cake ever pushes as slices: `quality/<slug>` is the
+/// fleet's name for a slice derived from a qual (`quality:<slug>`), the others are cake's own.
+pub(crate) const SLICE_BRANCH_PREFIXES: [&str; 4] = ["pr/", "stack/", "cake/", "quality/"];
+
+/// Only these branch names are ever pushed. A `quality/` branch is exactly `quality/<slug>`, the
+/// slug one lowercase segment (`[a-z0-9][a-z0-9-]*`, at most 100 bytes) as a qual's
+/// `quality:<slug>` gives it: nothing nested under it, nothing else that merely starts so.
+pub(crate) fn is_slice_branch(branch: &str) -> bool {
+    if let Some(slug) = branch.strip_prefix("quality/") {
+        return is_quality_slug(slug);
+    }
+    SLICE_BRANCH_PREFIXES.iter().any(|p| branch.starts_with(p))
+}
+
+fn is_quality_slug(slug: &str) -> bool {
+    slug.len() <= 100
+        && slug.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Why `repo`'s push policy would refuse `branch`, said before anything is baked or pushed.
+/// empathic checkouts push through the empathic pre-push hook, which lets only `pr/*` slice
+/// branches (and updates of `stack/*` ones already on the remote) through: a `cake/*` or
+/// `quality/*` head there is refused by the hook at the push, after the order was signed, with
+/// no reply on the order. Refusing it here gives the order a reply that says what to change.
+pub(crate) fn refused_head(repo: &str, branch: &str) -> Option<String> {
+    if !cake_core::cut::is_empathic(repo)
+        || branch.starts_with("pr/")
+        || branch.starts_with("stack/")
+    {
+        return None;
+    }
+    Some(format!(
+        "{repo}: its branch `{branch}` is not pr/*, and the empathic pre-push hook pushes only pr/* slice branches (and stack/* ones already on the remote); give the plan `head_prefix = 'pr/'` or the slice a `head` under pr/ and re-pin the order"
+    ))
 }
 
 /// One slice of a plan order: everything about it that the order's hash covers. Computed once,
@@ -927,8 +959,11 @@ fn branch_of(t: &Target, slice: &str, baked: &Value, own: Own) -> Result<Branch>
     let branch = b["branch"].as_str().unwrap_or("").to_string();
     if !is_slice_branch(&branch) {
         bail!(
-            "{slice}: its branch `{branch}` is not a slice branch (pr/*, stack/*, cake/*) and would not be pushed, so there is no order"
+            "{slice}: its branch `{branch}` is not a slice branch (pr/*, stack/*, cake/*, quality/*) and would not be pushed, so there is no order"
         );
+    }
+    if let Some(why) = refused_head(&t.repo, &branch) {
+        bail!("{slice}: {why}; so there is no order");
     }
     let commit = b["commit"].as_str().unwrap_or("").to_string();
     if !one_word(slice) || !one_word(&branch) || !one_word(&commit) {
@@ -1800,7 +1835,7 @@ fn send_slice(
     }
     let mut serve = t.serve_args(repo);
     serve.extend(["--only", slice, "--json"].map(String::from));
-    // 1. the slice's branch, baked from the pinned wip, pushed (pr/*, stack/*, cake/* only)
+    // 1. the slice's branch, baked from the pinned wip, pushed (pr/*, stack/*, cake/*, quality/* only)
     // a target's `checks` run on the slice's tree first (bake's gate); a failure bails before
     // --apply writes the branch, so nothing of the slice is pushed
     let mut bake = common(&["bake", "--apply"]);
@@ -1814,7 +1849,10 @@ fn send_slice(
         .ok_or_else(|| anyhow::anyhow!("{slice}: bake made no branch"))?;
     let branch = b["branch"].as_str().unwrap_or("");
     if !is_slice_branch(branch) {
-        bail!("{branch}: not a slice branch (pr/*, stack/*, cake/*); not pushed");
+        bail!("{branch}: not a slice branch (pr/*, stack/*, cake/*, quality/*); not pushed");
+    }
+    if let Some(why) = refused_head(&t.repo, branch) {
+        bail!("{why}; not pushed");
     }
     let commit = b["commit"].as_str().unwrap_or("");
     if k.branch != branch || k.commit != commit {
@@ -2067,6 +2105,45 @@ pub fn serve_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_branches_are_slice_branches_and_trunks_and_wips_are_not() {
+        for b in ["pr/1", "stack/pay", "cake/buildbarn-remote", "quality/buildbarn-remote"] {
+            assert!(is_slice_branch(b), "{b}");
+        }
+        for b in ["main", "wip/bdelanghe", "quality", "qualityx/a", "backup/wip-origin-1"] {
+            assert!(!is_slice_branch(b), "{b}");
+        }
+        // quality/ admits exactly one lowercase slug: nothing nested under it
+        let long = format!("quality/{}", "a".repeat(101));
+        for b in [
+            "quality/",
+            "quality/a/b",
+            "quality/release/1",
+            "quality/Pay",
+            "quality/-x",
+            "quality/x_y",
+            "quality/x.y",
+            "quality/x..y",
+            long.as_str(),
+        ] {
+            assert!(!is_slice_branch(b), "{b}");
+        }
+        assert!(is_slice_branch(&format!("quality/{}", "a".repeat(100))));
+        assert!(is_slice_branch("quality/1-pay-gate"));
+    }
+
+    #[test]
+    fn empathic_heads_must_be_pr_branches_and_other_repos_keep_every_slice_prefix() {
+        for b in ["cake/buildbarn-remote", "quality/buildbarn-remote"] {
+            let why = refused_head("empathic/clax", b).expect(b);
+            assert!(why.contains("head_prefix = 'pr/'"), "{why}");
+            assert_eq!(refused_head("bdelanghe/cake", b), None, "{b}");
+        }
+        for b in ["pr/buildbarn-remote", "stack/1-pay"] {
+            assert_eq!(refused_head("empathic/clax", b), None, "{b}");
+        }
+    }
 
     fn sha() -> String {
         "a".repeat(64)
