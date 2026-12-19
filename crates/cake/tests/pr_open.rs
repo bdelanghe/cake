@@ -198,3 +198,29 @@ fn a_branch_that_is_not_a_fast_forward_of_origins_is_refused() {
     assert_eq!(w.origin_has("bump"), Some(pushed));
     assert!(w.posted().is_none());
 }
+
+#[test]
+fn a_branch_a_live_sign_pins_is_not_pushed() {
+    let w = world();
+    let pins = w.t.path().join("pins");
+    std::fs::create_dir_all(&pins).unwrap();
+    std::fs::write(
+        pins.join("abcdef012345.json"),
+        r#"{"v":1,"sign":"abcdef012345","state":"approved","pins":[{"repo":"o/r","pr":1,"branch":"bump","head":"0123456789abcdef0123456789abcdef01234567"}],"at":"2026-12-19T05:00:00Z","expires_at":"2099-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let body = w.t.path().join("body.md");
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.work)
+        .args(["pr", "open", "--github-repo", "o/r", "--head", "bump", "--apply"])
+        .args(["--title", "bump the lock", "--body-file", body.to_str().unwrap()])
+        .env("CAKE_GH", &w.gh)
+        .env("CAKE_SIGN_PINS", &pins)
+        .envs(ENV)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("is pinned by sign abcdef012345"), "{}", text(&o));
+    assert_eq!(w.origin_has("bump"), None);
+    assert!(w.posted().is_none());
+}

@@ -154,6 +154,8 @@ pub fn run(o: &Opts) -> Result<Outcome> {
                     );
                 }
             }
+            // no push moves a branch a live sign pins (cake_core::sign_lock)
+            cake_core::sign_lock::refuse("pr open", &gr, o.head, lease.unwrap_or(""), None)?;
             Some(cake_core::trunk::push_args(
                 "pr open",
                 &cake_core::trunk::Push {

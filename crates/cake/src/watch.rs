@@ -563,6 +563,8 @@ fn serve_pass(
         }
         // absent then: the push must not find one now
         let lease = leases.get(branch).map(String::as_str).unwrap_or("");
+        // no push moves a branch a live sign pins (cake_core::sign_lock)
+        cake_core::sign_lock::refuse("watch", &w.repo, branch, lease, None)?;
         let push = cake_core::trunk::push_args(
             "watch",
             &cake_core::trunk::Push {
