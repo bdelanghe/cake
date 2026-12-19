@@ -71,7 +71,8 @@ Error: not iced: 1 problem(s) (see `cake crumbs`)
 ## Run Clax checks on the cake-box
 
 The cake-box answers **can**. Cake provides the CLI Interface with three Operations.
-`push` sends the current worktree's `HEAD` to `absorb-wip` or `scratch/<name>` in the box's bare repository.
+`push` sends the current worktree's `HEAD` to `absorb-wip`, `scratch/<name>` or `pr/<name>` in the box's bare repository.
+`pr/<name>` is the form a clone's pre-push hook lets through, so a push to a box goes through cake with no hook change.
 Pass the full expected remote SHA as the lease. Forty zeroes require a new ref.
 `run` starts a detached Planar session with a fresh job name.
 `status` shows the recorded exit code and log tail. The job log records **did** with the exact commit used by that Activity.

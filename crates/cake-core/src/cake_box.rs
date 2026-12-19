@@ -117,10 +117,13 @@ fn target(dest: &str) -> String {
 fn push_plan(dest: &str, reference: &str, lease: &str, apply: bool) -> Result<Plan> {
     let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);
     if branch != "absorb-wip" {
+        // pr/<name> is the form a clone's pre-push hook lets through ("only wip/bdelanghe and
+        // cake's pr/* branches are pushed"); <name> gets the same check as scratch/<name>
         checked_name(
             branch
                 .strip_prefix("scratch/")
-                .context("expected absorb-wip or scratch/<name>")?,
+                .or_else(|| branch.strip_prefix("pr/"))
+                .context("expected absorb-wip, scratch/<name> or pr/<name>")?,
         )?;
     }
     ensure!(
@@ -338,6 +341,39 @@ mod tests {
     }
 
     #[test]
+    fn a_pr_branch_is_pushed_to_that_branch_and_no_other() -> Result<()> {
+        for reference in ["pr/pay-sandbox-proof", "refs/heads/pr/pay-sandbox-proof"] {
+            let push = plan(&[trunk::PUSH_VERB, reference, "--lease", LEASE])?;
+            assert!(push.is_dry_run());
+            let argv = push.argv();
+            assert_eq!(
+                argv[argv.len() - 1],
+                "HEAD:refs/heads/pr/pay-sandbox-proof",
+                "{reference}"
+            );
+            assert!(
+                argv.contains(&format!(
+                    "--force-with-lease=refs/heads/pr/pay-sandbox-proof:{LEASE}"
+                )),
+                "{argv:?}"
+            );
+        }
+        let to_pool = plan(&[
+            "--box",
+            "seats-vqw7",
+            trunk::PUSH_VERB,
+            "pr/pay-sandbox-proof",
+            "--lease",
+            LEASE,
+        ])?;
+        assert_eq!(
+            to_pool.argv().iter().rev().nth(1).map(String::as_str),
+            Some("ssh://seats-vqw7@planar-jump/home/bobby/clax.git")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn run_and_status_send_one_fixed_remote_command() -> Result<()> {
         let expected = [
             "ssh",
@@ -385,6 +421,15 @@ mod tests {
             "refs/tags/absorb-wip",
             "scratch/../main",
             "scratch/a:b",
+            "pr/",
+            "pr/../main",
+            "pr/a:b",
+            "pr/a/b",
+            "pr/-n",
+            "pr/a b",
+            "prx/a",
+            "PR/a",
+            "refs/heads/pr/../main",
         ] {
             assert!(
                 plan(&[trunk::PUSH_VERB, branch, "--lease", LEASE]).is_err(),
