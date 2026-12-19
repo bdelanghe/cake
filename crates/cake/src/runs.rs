@@ -280,6 +280,12 @@ fn record_alive(v: &Value) -> bool {
     pid > 0 && alive(pid, v["command"].as_str().unwrap_or(""), v["pid_start"].as_str())
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct LandApproval {
+    pub id: String,
+    pub signer: Option<String>,
+}
+
 struct Fields {
     id: String,
     command: String,
@@ -299,6 +305,10 @@ struct Fields {
     state: &'static str,
     reason: Option<String>,
     exit_code: Option<i32>,
+    approval: Option<LandApproval>,
+    approval_mark_error: Option<String>,
+    check_waits: std::collections::BTreeMap<u64, Vec<&'static str>>,
+    attempts: std::collections::BTreeMap<u64, Value>,
 }
 
 impl Fields {
@@ -325,6 +335,10 @@ impl Fields {
             "state": self.state,
             "reason": self.reason,
             "exit_code": self.exit_code,
+            "approval": self.approval,
+            "approval_mark_error": self.approval_mark_error,
+            "check_waits": self.check_waits,
+            "attempts": self.attempts,
         })
     }
 }
@@ -386,6 +400,10 @@ impl Recorder {
                 state: "running",
                 reason: None,
                 exit_code: None,
+                approval: None,
+                approval_mark_error: None,
+                check_waits: Default::default(),
+                attempts: Default::default(),
             }),
             begun: Cell::new(false),
             warned: Cell::new(false),
@@ -417,6 +435,16 @@ impl Recorder {
         {
             eprintln!("run record: {}", file.display());
         }
+    }
+
+    pub fn approval(&self, approval: LandApproval) {
+        self.f.borrow_mut().approval = Some(approval);
+        self.write();
+    }
+
+    pub fn approval_mark_error(&self, error: String) {
+        self.f.borrow_mut().approval_mark_error = Some(error);
+        self.write();
     }
 
     /// Claim the record's file, so no other run writes the same one: `<id>.json`, else
@@ -458,6 +486,26 @@ impl Recorder {
     /// Rewrite the record as it is: a wait that is still going says so in `last_update`.
     pub fn touch(&self) {
         self.write();
+    }
+
+    pub fn land_attempt(&self, pr: u64, order: &str, number: u64, resumes: Option<u64>) {
+        self.f.borrow_mut().attempts.insert(
+            pr,
+            json!({
+                "order": order, "attempt": number, "resumes": resumes,
+            }),
+        );
+        self.write();
+    }
+
+    pub fn land_wait(&self, pr: u64, method: &'static str) {
+        let mut f = self.f.borrow_mut();
+        let methods = f.check_waits.entry(pr).or_default();
+        if !methods.contains(&method) {
+            methods.push(method);
+            drop(f);
+            self.write();
+        }
     }
 
     pub fn landed(&self) {

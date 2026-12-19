@@ -874,6 +874,9 @@ fn push_wip(t: &Target, w: &WipPush, default: &str, from: &str) -> Result<String
     // the push, made (and refused, for a trunk) before the backup is written
     let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
+    // no serve order moves a branch a live sign pins (cake_core::sign_lock): only that sign's own
+    // lander does, with `cake land --approval`
+    cake_core::sign_lock::refuse("signed-serve", &t.repo, branch, was, None)?;
     let trunks = cake_core::trunk::trunks(&t.clone, "origin", cut.trunk(), default)?;
     let args = cake_core::trunk::wip_push_args(
         "signed-serve",
@@ -1585,6 +1588,9 @@ fn carry_out_stand(t: &Target, repo: &str, branch: &str, old: &str, new: &str) -
     // 4. and 5. new is the merge stand of old on the trunk, and nothing else
     let refs = crate::remote_refs::RemoteRefs::new("origin", "gh", |args| run(clone, "git", args));
     crate::stood::check_merge_stand(clone, &refs, &default, branch, old, new)?;
+    // no serve order moves a branch a live sign pins (cake_core::sign_lock): only that sign's own
+    // lander does, with `cake land --approval`
+    cake_core::sign_lock::refuse("signed-serve stand", repo, branch, old, None)?;
     let push = cake_core::trunk::stood_push_args(
         "signed-serve stand",
         &cake_core::trunk::Push {
@@ -1729,6 +1735,9 @@ fn carry_out_stand_push(
     let raw = commit_object(&t.clone, tip)?;
     let parts = cake_gh::git_data::parse_commit(&raw)
         .with_context(|| format!("{tip} in {} could not be read as a commit; nothing was sent", t.clone.display()))?;
+    // no serve order moves a branch a live sign pins (cake_core::sign_lock): only that sign's own
+    // lander does, with `cake land --approval`
+    cake_core::sign_lock::refuse("signed-serve stand-push", repo, branch, lease, None)?;
     let client = cake_gh::client::Client::ambient(hub);
     let pushed = cake_gh::git_data::push_commit(&client, repo, branch, lease, tip, &parts)?;
     Ok(format!(
@@ -1828,6 +1837,9 @@ fn send_slice(
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     // the kept commit, signed now (this is Bobby's order), and every commit it adds on the plan's
     // base verified as signed before anything is pushed: never an unsigned fallback
+    // no serve order moves a branch a live sign pins (cake_core::sign_lock): only that sign's own
+    // lander does, with `cake land --approval`
+    cake_core::sign_lock::refuse("signed-serve", repo, branch, k.was.as_deref().unwrap_or(""), None)?;
     let base = plan_base(t)?;
     let signed = crate::signed_commits::sign(&t.clone, &k.commit, &base)?;
     crate::signed_commits::require_signed(&t.clone, &signed, &base)?;
