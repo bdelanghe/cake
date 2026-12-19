@@ -2429,7 +2429,12 @@ fn a_wip_branch_is_read_at_origins_head_and_the_signed_order_bakes_that_commit()
     target_wip(&w, "wip/bdelanghe");
     // both forms name the commit origin's head was when they were listed, before `plan`
     let o = orders(&w, &["--slice", "pr/1"]);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stderr),
+        String::from_utf8_lossy(&o.stdout)
+    );
     let listing = String::from_utf8(o.stdout).unwrap();
     let line = listing.lines().last().unwrap().to_string();
     assert!(

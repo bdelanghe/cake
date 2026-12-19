@@ -483,7 +483,11 @@ fn wrapped(mode: &str) -> (World, String, String) {
     std::fs::create_dir_all(&hooks).unwrap();
     script(
         &hooks.join("pre-push"),
-        &format!("#!/bin/sh\necho hook >> '{}'\nexit 0\n", w.dir.join("marker-hook").display()),
+        // the marker says where the hook ran and for what, so a failure names the push
+        &format!(
+            "#!/bin/sh\necho \"hook in $PWD git-dir=$GIT_DIR args=$*\" >> '{}'\nexit 0\n",
+            w.dir.join("marker-hook").display()
+        ),
     );
     let keycmd = w.dir.join("keycmd");
     script(
@@ -567,7 +571,12 @@ fn state_clone_push_config_hooks_and_signing_helper_are_never_used() {
         decoy.to_string_lossy()
     );
     // neither the pre-push hook nor the key command ran
-    assert!(!w.dir.join("marker-hook").exists());
+    assert!(
+        !w.dir.join("marker-hook").exists(),
+        "the pre-push hook ran: {}\n{}",
+        std::fs::read_to_string(w.dir.join("marker-hook")).unwrap_or_default(),
+        all(&o)
+    );
     assert!(!w.dir.join("marker-key").exists());
 }
 

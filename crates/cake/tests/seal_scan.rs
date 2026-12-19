@@ -50,7 +50,15 @@ fn non_test(src: &str) -> String {
             .iter()
             .map(|l| l.trim())
             .find(|l| !l.starts_with("#[") && !l.is_empty());
-        if next.is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub mod ")) {
+        // `mod`, `pub mod`, `pub(crate) mod`, `pub(super) mod`: any visibility, then `mod `
+        let is_mod = |l: &str| {
+            let rest = l.strip_prefix("pub").map_or(l, |r| match r.strip_prefix('(') {
+                Some(r) => r.split_once(')').map_or(r, |(_, after)| after),
+                None => r,
+            });
+            rest.trim_start().starts_with("mod ")
+        };
+        if next.is_some_and(is_mod) {
             cut = i;
             break;
         }
