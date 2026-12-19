@@ -30,6 +30,7 @@ mod signed_plan;
 mod ui;
 mod release;
 mod runs;
+mod stand_base;
 mod standing;
 mod stood;
 mod timing;
@@ -3737,6 +3738,8 @@ fn main() -> Result<()> {
             let text = plan_text()?;
             let cut = cut_of(&text)?;
             let base = base_of(&cut);
+            // only a cake stood on origin's trunk tip as it is now is baked (stand_base.rs)
+            stand_base::require_stood(&repo, &wip, &base, cut.meta.trunk.as_deref(), "gh", "baked")?;
             let iced = match lock::ice(&repo, &base, &wip, &text, &cut) {
                 Ok(l) => l,
                 Err(why) => {
@@ -4014,6 +4017,15 @@ fn main() -> Result<()> {
                     "serve pr needs --dry-run (print the requests), --github gh (send them to GitHub through the GitHub CLI) or --github http://127.0.0.1:PORT (a local fakehub)"
                 );
             }
+            // only a cake stood on origin's trunk tip as it is now is served (stand_base.rs)
+            stand_base::require_stood(
+                &repo,
+                &wip,
+                &base_of(&cut),
+                cut.meta.trunk.as_deref(),
+                if url.is_empty() { "gh" } else { url.as_str() },
+                "sent",
+            )?;
             // titles and bodies are derived from the repo, never taken from the plan
             let (mut ws, unrendered) =
                 derived_wants(&repo, &base_of(&cut), &wip, &cut, &iced, &args)?;

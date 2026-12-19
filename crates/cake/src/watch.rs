@@ -241,6 +241,13 @@ fn stand(cake: &str, w: &Wip, state: &Path) -> crate::standing::Outcome {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let prev = crate::standing::read_record(w);
+    // nothing moved on origin since the recorded stand: no stand and no event, so one upstream
+    // move is stood once (stand_base.rs)
+    if let Some(o) = crate::stand_base::unmoved(w, prev.as_ref(), "gh", now) {
+        let _ = crate::standing::record(w, &o);
+        return o;
+    }
     let audit = state.join(crate::standing::AUDIT);
     let mut o = crate::standing::stand_target(
         w,
@@ -257,7 +264,6 @@ fn stand(cake: &str, w: &Wip, state: &Path) -> crate::standing::Outcome {
     // a skipped stand (the lock held, origin not reached) keeps the last real record, so a stand
     // that failed or conflicted before stays the one the page reads; only its skip count moves.
     // After SKIPS_BEFORE_ATTENTION passes in a row the skip is a failure of its own
-    let prev = crate::standing::read_record(w);
     let mut keep = None;
     if o.transient.is_some() {
         o.skips = prev.as_ref().and_then(|p| p["skips"].as_u64()).unwrap_or(0) + 1;
@@ -267,7 +273,7 @@ fn stand(cake: &str, w: &Wip, state: &Path) -> crate::standing::Outcome {
                 "{}; the stand was skipped {} passes in a row, so this is not a blip",
                 o.reason, o.skips
             );
-        } else if let Some(mut p) = prev {
+        } else if let Some(mut p) = prev.clone() {
             p["skips"] = o.skips.into();
             p["last_skip"] = o.reason.clone().into();
             keep = Some(p);
@@ -279,6 +285,13 @@ fn stand(cake: &str, w: &Wip, state: &Path) -> crate::standing::Outcome {
     };
     if let Err(e) = written {
         o.reason = format!("{} (the stand record was not written: {e:#})", o.reason);
+    }
+    // a stand that moved the wip onto a new base, or stopped on a conflict, is said once
+    if keep.is_none()
+        && let Some(ev) = crate::stand_base::event(w, prev.as_ref(), &o)
+        && let Err(e) = crate::stand_base::emit(state, &ev)
+    {
+        o.reason = format!("{} (the stand event was not written: {e:#})", o.reason);
     }
     o
 }
