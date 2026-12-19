@@ -4,6 +4,12 @@
 //! logs each signature. No test reaches GitHub or a real key: git's global configuration is
 //! replaced for every command here, and cake is told the throwaway key is the pinned one
 //! (`CAKE_TEST_GIT_SIGNER`, read only by a `test-signers` build: hence the feature).
+//!
+//! cake runs git and gh by one exact path each, the store paths the nix build compiled in, in an
+//! environment it builds itself. Here the test root is the world's home (`CAKE_TEST_HOME`, again
+//! read only by a `test-signers` build), and the tools are `<root>/bin/{git,gh}`: its git is a wrapper that refuses, and logs as a leak, any
+//! variable of the caller's that reaches it, then runs the real git; its gh is the stand-in,
+//! which does the same.
 #![cfg(feature = "test-signers")]
 
 use std::os::unix::fs::PermissionsExt;
@@ -21,11 +27,31 @@ use serde_json::{Value, json};
 const GH: &str = r#"#!/bin/sh
 D='@D@'
 O='@O@'
-echo "$*" >> "$D/gh.log"
-# the repository read is asked of github.com (`api --hostname github.com ...`): drop the host
+if [ -z "${CAKE_TEST_WRAPPED+x}" ]; then
+  leak() { echo "LEAK gh $1" >> "$D/leaks"; echo "cake passed $1 to gh" >&2; exit 99; }
+  [ "$HOME" = '@H@' ] || leak HOME
+  [ "$PATH" = '/usr/bin:/bin' ] || leak PATH
+  [ "$GH_HOST" = github.com ] || leak GH_HOST
+  [ "$2" = --hostname ] && [ "$3" = github.com ] || leak "a call without --hostname github.com"
+  for v in @HOSTILE@; do eval "[ -z \"\${$v+x}\" ]" || leak "$v"; done
+fi
+PATH='@P@'; export PATH
+# every call is asked of github.com (`api --hostname github.com ...`): drop the host
 if [ "$2" = --hostname ]; then a=$1; shift 3; set -- "$a" "$@"; fi
+echo "$*" >> "$D/gh.log"
 body=$(cat)
 reply() { printf 'HTTP/2.0 %s\n\n' "$1"; }
+# one unrelated commit on main, by another writer
+move_main() {
+  t=$(git -C "$O" rev-parse refs/heads/main)
+  i="$D/index.move.$$"
+  GIT_INDEX_FILE=$i git -C "$O" read-tree "$t"
+  b=$(printf 'elsewhere\n' | git -C "$O" hash-object -w --stdin)
+  GIT_INDEX_FILE=$i git -C "$O" update-index --add --cacheinfo "100644,$b,elsewhere.txt"
+  m=$(GIT_INDEX_FILE=$i git -C "$O" write-tree); rm -f "$i"
+  c=$(git -C "$O" -c user.name=Other -c user.email=other@example.com commit-tree -p "$t" -m "another writer" "$m")
+  git -C "$O" update-ref refs/heads/main "$c"
+}
 # GitHub makes a commit itself (`--signer github`): on the branch named, whose head must be the one
 # named, signed with GitHub's own web-flow key (a throwaway here, never the pinned one); a
 # modified file keeps its mode and a new one is 100644. Needs jq.
@@ -81,6 +107,8 @@ case "$method $path" in
     reply '200 OK'; cat "$D/rules.json" ;;
   'GET repos/o/r/commits/'*'/check-runs')
     if [ -f "$D/checks-403" ]; then reply '403 Forbidden'; printf '{"message":"API rate limit exceeded"}'; exit 0; fi
+    # another writer lands on main while the checks run (once)
+    if [ -f "$D/move-main-on-checks" ]; then rm -f "$D/move-main-on-checks"; move_main; fi
     reply '200 OK'; cat "$D/checks.json" ;;
   'GET repos/o/r/commits/'*)
     sha=${path##*/}
@@ -94,8 +122,18 @@ case "$method $path" in
     if [ "$sha" != "$(git -C "$O" rev-parse -q --verify "refs/heads/$branch")" ]; then
       reply '409 Conflict'; printf '{"message":"Head branch was modified. Review and try the merge again."}'; exit 0
     fi
+    # GitHub lands it on a main that moved under the merge (another writer got there first)
+    if [ -f "$D/merge-moves-main" ]; then move_main; fi
     tip=$(git -C "$O" rev-parse refs/heads/main)
     tree=$(git -C "$O" merge-tree --write-tree --merge-base="$(git -C "$O" merge-base "$tip" "$sha")" "$tip" "$sha" | head -n 1)
+    # GitHub's squash holds one more file than the head's change
+    if [ -f "$D/squash-adds" ]; then
+      i="$D/index.sq.$$"
+      GIT_INDEX_FILE=$i git -C "$O" read-tree "$tree"
+      b=$(printf 'extra\n' | git -C "$O" hash-object -w --stdin)
+      GIT_INDEX_FILE=$i git -C "$O" update-index --add --cacheinfo "100644,$b,extra.txt"
+      tree=$(GIT_INDEX_FILE=$i git -C "$O" write-tree); rm -f "$i"
+    fi
     new=$(git -C "$O" -c user.name=GitHub -c user.email=noreply@github.com commit-tree -p "$tip" -m "squash of #$n" "$tree")
     git -C "$O" update-ref refs/heads/main "$new"
     echo merged > "$d/state"; echo "$sha" > "$d/head"; echo "$new" > "$d/merge_commit"
@@ -120,6 +158,58 @@ case "$method $path" in
     reply '404 Not Found'; printf '{"message":"Not Found"}' ;;
 esac
 "#;
+
+/// The test root's git (`<root>/bin/git`, standing in for the pinned one): refuses, and logs as a leak, any variable
+/// of the caller's that reached it (git's own children, which carry `CAKE_TEST_WRAPPED`, are not
+/// checked), then runs the real git.
+const GIT: &str = r#"#!/bin/sh
+if [ -z "${CAKE_TEST_WRAPPED+x}" ]; then
+  leak() { echo "LEAK git $1" >> '@D@/leaks'; echo "cake passed $1 to git" >&2; exit 99; }
+  [ "$HOME" = '@H@' ] || leak HOME
+  [ "$PATH" = '/usr/bin:/bin' ] || leak PATH
+  case "${GIT_CONFIG_GLOBAL-unset}" in /dev/null|unset) ;; *) leak GIT_CONFIG_GLOBAL ;; esac
+  [ "${GIT_CONFIG_NOSYSTEM-}" = 1 ] || leak GIT_CONFIG_NOSYSTEM
+  for v in @HOSTILE@ GH_HOST; do eval "[ -z \"\${$v+x}\" ]" || leak "$v"; done
+fi
+CAKE_TEST_WRAPPED=1; export CAKE_TEST_WRAPPED
+exec '@G@' "$@"
+"#;
+
+/// Variables of the caller's that must reach neither git nor gh: each one a row of
+/// `no_variable_of_the_caller_s_reaches_git_or_gh`, and checked by both stand-ins on every call.
+const HOSTILE: &[&str] = &[
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_EXEC_PATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_TRACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "XDG_CONFIG_HOME",
+    "BASH_ENV",
+    "ENV",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GH_CONFIG_DIR",
+    "GH_ACCOUNT",
+    "CAKE_GH",
+    "CAKE_GITHUB",
+    "CAKE_TEST_GIT_SIGNER",
+    "RUNS_DIR",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+];
 
 /// The user's ssh signing program (git's `gpg.ssh.program`): the real ssh-keygen, and a `SIGN`
 /// line in the log for each signature, in order with gh's calls.
@@ -158,6 +248,9 @@ struct World {
     /// a checkout the test writes pull request branches in
     seed: PathBuf,
     gh: PathBuf,
+    /// the account's home cake is given (`CAKE_TEST_HOME`): its `.gitconfig` and its nix
+    /// profile's git and gh
+    home: PathBuf,
     config: PathBuf,
     /// the absolute ssh-keygen (never by PATH)
     ssh_keygen: PathBuf,
@@ -184,13 +277,25 @@ fn ssh_key(ssh_keygen: &Path, file: &Path, principal: &str) -> String {
     format!("{principal} {} {} {fp}", w[0], w[1])
 }
 
+/// The program `name` on this process's PATH, by its absolute path.
+fn which(name: &str) -> PathBuf {
+    std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join(name))
+                .find(|f| f.is_file())
+        })
+        .unwrap_or_else(|| panic!("no {name} on PATH"))
+}
+
 /// An executable script, safe to run at once: running a script this thread just wrote fails with
 /// ETXTBSY while another test's fork still holds a copy of the write descriptor, so wait that out.
+/// (Run here as one of git's own children would be, so the stand-ins check nothing.)
 fn script(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     for _ in 0..200 {
-        match Command::new(path).output() {
+        match Command::new(path).env("CAKE_TEST_WRAPPED", "1").output() {
             Err(e) if e.raw_os_error() == Some(26) => {
                 std::thread::sleep(std::time::Duration::from_millis(10))
             }
@@ -225,7 +330,10 @@ fn world() -> World {
     let dir = d.path().to_path_buf();
     let (data, origin, seed) = (dir.join("github"), dir.join("origin.git"), dir.join("seed"));
     std::fs::create_dir_all(data.join("pr")).unwrap();
-    let (gh, signer, config) = (dir.join("gh"), dir.join("signer"), dir.join("gitconfig"));
+    let home = dir.join("home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let (gh, signer, config) = (bin.join("gh"), dir.join("signer"), home.join(".gitconfig"));
     let ssh_keygen = std::path::PathBuf::from(cake_core::signed_by::SSH_KEYGEN);
     let key = dir.join("signing-key");
     let pinned = ssh_key(&ssh_keygen, &key, "signer@example.com");
@@ -241,10 +349,16 @@ fn world() -> World {
         text.replace("@D@", &data.to_string_lossy())
             .replace("@O@", &origin.to_string_lossy())
             .replace("@K@", &ssh_keygen.to_string_lossy())
+            .replace("@H@", &home.to_string_lossy())
+            .replace("@G@", &which("git").to_string_lossy())
+            .replace("@P@", &std::env::var("PATH").unwrap())
+            .replace("@HOSTILE@", &HOSTILE.join(" "))
     };
     script(&gh, &place(GH));
+    script(&bin.join("git"), &place(GIT));
     script(&signer, &place(SIGNER));
     let _ = std::fs::remove_file(data.join("gh.log"));
+    let _ = std::fs::remove_file(data.join("leaks"));
     std::fs::write(
         &config,
         format!(
@@ -278,6 +392,7 @@ fn world() -> World {
         origin,
         seed,
         gh,
+        home,
         config,
         ssh_keygen,
         pinned,
@@ -360,7 +475,7 @@ impl World {
     fn cake(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
         c.current_dir(&self.dir)
-            .env("CAKE_GH", &self.gh)
+            .env("CAKE_TEST_HOME", &self.home)
             .env("CAKE_LAND_REMOTE", &self.origin)
             .env("CAKE_LAND_POLL_MS", "0")
             // the run record goes in the world, not in the user's own runs directory
@@ -377,12 +492,34 @@ impl World {
 
     /// `cake land --github gh --state <state> <args>`.
     fn land(&self, args: &[&str]) -> Output {
-        self.cake()
+        let o = self
+            .cake()
             .arg("--state")
             .arg(self.state())
             .args(args)
             .output()
-            .unwrap()
+            .unwrap();
+        self.no_leaks(&o);
+        o
+    }
+
+    /// No variable of the caller's reached git or gh (the stand-ins log each one that did).
+    fn no_leaks(&self, o: &Output) {
+        let leaks = std::fs::read_to_string(self.data.join("leaks")).unwrap_or_default();
+        assert!(leaks.is_empty(), "{leaks}\n{}", all(o));
+    }
+
+    /// The landing records: (pull request, signed head, landing commit).
+    fn landed(&self) -> Vec<(u64, String, String)> {
+        std::fs::read_to_string(self.state().join("landed"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                assert_eq!(w[0], "o/r", "{l}");
+                (w[1].parse().unwrap(), w[2].to_string(), w[3].to_string())
+            })
+            .collect()
     }
 
     /// The log: gh's calls and the signer's `SIGN` lines, in order.
@@ -417,7 +554,8 @@ impl World {
             .lines()
             .map(|l| {
                 let w: Vec<&str> = l.split_whitespace().collect();
-                (w[0].parse().unwrap(), w[1].to_string(), w[2].to_string())
+                assert_eq!(w[0], "o/r", "{l}");
+                (w[1].parse().unwrap(), w[2].to_string(), w[3].to_string())
             })
             .collect()
     }
@@ -539,7 +677,13 @@ fn a_dry_run_writes_a_run_record_that_ends_done() {
         .collect();
     assert_eq!(names.len(), 1, "{names:?}");
     let name = &names[0];
-    assert!(name.ends_with("Z-cake-land.json") && name.len() == "20261210T120000Z-cake-land.json".len(), "{name}");
+    // `<stamp>-cake-land-<pid>-<8 hex>.json`: two runs started in the same second never share one
+    let id = name.trim_end_matches(".json");
+    let (stamp, rest) = id.split_once("Z-cake-land-").unwrap_or_else(|| panic!("{name}"));
+    let (pid, unique) = rest.split_once('-').unwrap_or_else(|| panic!("{name}"));
+    assert_eq!(stamp.len(), "20261210T120000".len(), "{name}");
+    assert!(pid.parse::<u32>().is_ok(), "{name}");
+    assert!(unique.len() == 8 && unique.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
     let path = w.dir.join("runs").join(name);
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(v["version"], 1);
@@ -1105,9 +1249,11 @@ fn a_gh_host_that_is_not_github_com_is_refused() {
 
 /// 7 was landed by the old script: it is merged on GitHub, its change is on main, and this
 /// state directory has no record of it. 8 was stacked on it. With the script's heads file
-/// (`<pr> <original head>`) 8 is seen as stacked on 7 and merged against 7's original head.
+/// (`<owner>/<name> <pr> <original head>`) 8 is seen as stacked on 7; but only a landing record
+/// of this state directory makes 7 landed (never GitHub's `merged`), so 8 stops instead of being
+/// built on a base nobody proved. A heads file whose lines name no repository is refused.
 #[test]
-fn a_heads_file_from_the_script_makes_a_child_of_a_script_landed_parent_stacked() {
+fn a_heads_file_from_the_script_says_what_a_child_stands_on_never_that_its_parent_landed() {
     let w = world();
     let one = w.branch("stack/one", "main", &[("one.txt", "1\n")], "add one");
     w.branch("stack/two", "stack/one", &[("two.txt", "2\n")], "add two");
@@ -1120,6 +1266,17 @@ fn a_heads_file_from_the_script_makes_a_child_of_a_script_landed_parent_stacked(
     w.pr(8, "Add two", "stack/two", "main", false);
     let heads = w.dir.join("landed-heads");
     std::fs::write(&heads, format!("7 {one}\n")).unwrap();
+    let o = w.land(&[
+        "--github-repo",
+        "o/r",
+        "--prs",
+        "8",
+        "--heads-from",
+        &heads.to_string_lossy(),
+    ]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(all(&o).contains("is not `<owner>/<name> <pr> <original head>`"), "{}", all(&o));
+    std::fs::write(&heads, format!("x/y 7 {one}\no/r 7 {one}\n")).unwrap();
 
     let o = w.land(&["--github-repo", "o/r", "--prs", "8", "--json"]);
     assert!(o.status.success(), "{}", all(&o));
@@ -1135,11 +1292,15 @@ fn a_heads_file_from_the_script_makes_a_child_of_a_script_landed_parent_stacked(
         "--heads-from",
         &heads.to_string_lossy(),
     ]);
-    assert!(o.status.success(), "{}", all(&o));
+    assert!(!o.status.success(), "{}", all(&o));
     let v: Value = serde_json::from_str(&out(&o)).unwrap();
-    assert_eq!(v["prs"][0]["stacked_on"], 7, "{v}");
-    assert_eq!(v["prs"][0]["state"], "would-sign");
-    assert_eq!(v["prs"][0]["detail"], "1 file, +1 -0; signed at the start");
+    assert_eq!(v["prs"][0]["state"], "stopped", "{v}");
+    assert_eq!(
+        v["prs"][0]["detail"],
+        "it stands on pull request 7, which has not landed on main: land 7 first (put it earlier in the queue)",
+        "{v}"
+    );
+    assert!(!w.state().join("landed").exists());
 }
 
 /// GitHub answers the re-point with a 200 and does not do it (the stand-in ignores the PATCH).
@@ -1718,7 +1879,7 @@ fn a_recorded_head_github_calls_verified_but_another_key_signed_is_signed_again(
     if !heads.ends_with('\n') {
         heads.push('\n');
     }
-    heads.push_str(&format!("8 {two} {forged}\n"));
+    heads.push_str(&format!("o/r 8 {two} {forged}\n"));
     std::fs::write(w.state().join("heads"), heads).unwrap();
 
     w.set(8, "mergeable", "clean");
@@ -1780,20 +1941,25 @@ fn a_signed_commit_with_another_tree_or_parent_than_asked_is_never_pushed() {
         let w = world();
         let head = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
         w.pr(7, "Shout the second line", "fix/one", "main", false);
-        let real = Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
-        let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
-        assert!(real.starts_with('/'), "git on PATH: {real:?}");
-        let fake = w.dir.join("fake-bin");
-        std::fs::create_dir_all(&fake).unwrap();
+        // cake runs git only by its one pinned path, under an environment it builds itself, so the
+        // swap goes behind that path: the world's git wrapper now runs the swapping git, which
+        // runs the real one
+        let real = which("git");
+        let fake = w.dir.join("swapping-git");
         script(
-            &fake.join("git"),
-            &SWAPPING_GIT.replace("@G@", &real).replace("@D@", &w.data.to_string_lossy()),
+            &fake,
+            &SWAPPING_GIT
+                .replace("@G@", &real.to_string_lossy())
+                .replace("@D@", &w.data.to_string_lossy()),
         );
+        let wrapper = w.gh.with_file_name("git");
+        let text = std::fs::read_to_string(&wrapper).unwrap();
+        let from = format!("exec '{}' \"$@\"", real.display());
+        assert!(text.contains(&from), "the world's git wrapper runs {}", real.display());
+        script(&wrapper, &text.replace(&from, &format!("exec '{}' \"$@\"", fake.display())));
         std::fs::write(w.data.join("swap"), mode).unwrap();
-        let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap_or_default());
         let o = w
             .cake()
-            .env("PATH", path)
             .arg("--state")
             .arg(w.state())
             .args(["--github-repo", "o/r", "--prs", "7", "--apply"])
@@ -1848,4 +2014,362 @@ fn a_github_made_head_recorded_by_an_earlier_run_is_made_again() {
     assert_eq!(again.len(), 2, "made again, not taken from the record: {}", all(&o));
     assert_eq!(w.merge_body(7)["sha"].as_str().unwrap(), again[1]);
     assert_eq!(w.signatures(), 0, "no key of the user's signed");
+}
+
+// ---------------------------------------------------------------- the base and the head, pinned together
+
+/// Another writer lands on main while 7's checks run: the trunk is read again just before the
+/// merge, it is no longer the tip 7 was built and checked on, and nothing is merged.
+#[test]
+fn a_trunk_that_moves_while_the_checks_run_stops_before_the_merge() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(w.data.join("move-main-on-checks"), "").unwrap();
+    let base = w.at("main");
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(!w.data.join("move-main-on-checks").exists(), "main never moved");
+    let text = out(&o);
+    assert!(
+        text.lines().any(|l| l.starts_with("stopped: 7 main moved from ") && l.contains("it is not merged")),
+        "{}",
+        all(&o)
+    );
+    assert_ne!(w.at("main"), base);
+    assert!(!w.log().iter().any(|l| l.contains("-X PUT")), "{:?}", w.log());
+    assert!(w.landed().is_empty());
+}
+
+/// GitHub takes the merge but lands it on a main that moved under it: the commit it became does
+/// not stand on the tip 7 was checked on, so 7 is not recorded or reported as landed.
+#[test]
+fn a_merge_that_lands_on_another_base_is_not_recorded_as_landed() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(w.data.join("merge-moves-main"), "").unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(
+        text.lines().any(|l| l.starts_with("stopped: 7 GitHub merged it, but ")
+            && l.contains("does not stand on")
+            && l.contains("not recorded as landed")),
+        "{}",
+        all(&o)
+    );
+    assert!(!text.contains("landed: 7"), "{text}");
+    assert!(w.landed().is_empty());
+    let events: Vec<String> = std::fs::read_to_string(w.state().join("land.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["event"].as_str().unwrap().to_string())
+        .collect();
+    assert!(events.contains(&"merged-differs".to_string()), "{events:?}");
+    assert!(!events.contains(&"merged".to_string()), "{events:?}");
+}
+
+/// GitHub's squash holds a file the approved head does not: the tree is not the one built, so it
+/// is not recorded or reported as landed.
+#[test]
+fn a_merge_whose_tree_is_not_the_built_tree_is_not_recorded_as_landed() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(w.data.join("squash-adds"), "").unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        out(&o).lines().any(|l| l.starts_with("stopped: 7 GitHub merged it, but ")
+            && l.contains("not the tree")),
+        "{}",
+        all(&o)
+    );
+    assert!(w.landed().is_empty());
+}
+
+/// A landing that goes as it should is recorded: the signed head, and the commit it became,
+/// whose one parent is the tip it was checked on.
+#[test]
+fn a_landing_is_recorded_with_its_signed_head_and_the_commit_it_became() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let base = w.at("main");
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    let signed = w.heads()[0].2.clone();
+    assert_eq!(w.landed(), [(7, signed, w.at("main"))]);
+    assert_eq!(w.at("main^"), base);
+}
+
+// ---------------------------------------------------------------- landed means the approved head landed
+
+/// 7 signed (its checks failed, so it was not merged): (its original head, its signed head).
+fn signed_not_landed(w: &World) -> (String, String) {
+    let original = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let green = std::fs::read_to_string(w.data.join("checks.json")).unwrap();
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("failure"))]),
+    )
+    .unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    std::fs::write(w.data.join("checks.json"), green).unwrap();
+    let signed = w.at("fix/one");
+    assert_eq!(w.heads(), [(7, original.clone(), signed.clone())]);
+    (original, signed)
+}
+
+/// GitHub says 7 was merged at `head`, as a commit of `tree` on main (made here, as another
+/// writer would): that commit.
+fn github_says_merged(w: &World, head: &str, tree: &str) -> String {
+    let main = w.at("main");
+    let commit = w.git(&w.origin, &["commit-tree", "-p", &main, "-m", "squash of #7", tree]);
+    w.git(&w.origin, &["update-ref", "refs/heads/main", &commit]);
+    w.set(7, "state", "merged");
+    w.set(7, "head", head);
+    w.set(7, "merge_commit", &commit);
+    commit
+}
+
+fn tree(w: &World, commit: &str) -> String {
+    w.git(&w.origin, &["rev-parse", &format!("{commit}^{{tree}}")])
+}
+
+/// Merged by another writer, at a head this landing never signed: not landed.
+#[test]
+fn a_pull_request_merged_by_another_writer_is_not_landed() {
+    let w = world();
+    let original = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    github_says_merged(&w, &original, &tree(&w, &original));
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(
+        text.lines().any(|l| l.starts_with("stopped: 7 GitHub says it was merged at ")
+            && l.contains("not a commit this landing signed")),
+        "{}",
+        all(&o)
+    );
+    assert!(!text.contains("already landed"), "{text}");
+    assert!(w.landed().is_empty());
+}
+
+/// cake signed 7, and GitHub says it was merged at another head (the original, or the signed
+/// one when the queue named another): not landed.
+#[test]
+fn a_pull_request_merged_at_another_head_than_the_signed_one_is_not_landed() {
+    let w = world();
+    let (original, signed) = signed_not_landed(&w);
+    github_says_merged(&w, &original, &tree(&w, &signed));
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("not a commit this landing signed"), "{}", all(&o));
+    assert!(w.landed().is_empty());
+
+    // merged at the signed head, but the queue approved another head
+    w.set(7, "head", &signed);
+    let other = w.at("main");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &format!("7@{other}")]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("was not signed in place of the queued"), "{}", all(&o));
+    assert!(w.landed().is_empty());
+}
+
+/// Merged at the signed head, as a commit whose tree is not that head's change: not landed. The
+/// same merge with the right tree is landed, and recorded.
+#[test]
+fn a_pull_request_merged_as_a_commit_with_another_tree_is_not_landed() {
+    let w = world();
+    let (_, signed) = signed_not_landed(&w);
+    // the signed tree plus one file
+    w.git(&w.seed, &["fetch", "-q", &w.origin.to_string_lossy(), "refs/heads/fix/one"]);
+    let more = w.branch("more", "FETCH_HEAD", &[("extra.txt", "extra\n")], "extra");
+    let main = w.at("main");
+    github_says_merged(&w, &signed, &tree(&w, &more));
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        out(&o).contains("that commit's tree is not the signed head's change on its parent"),
+        "{}",
+        all(&o)
+    );
+    assert!(w.landed().is_empty());
+
+    // the control: the same merge, holding exactly the signed tree, is landed
+    w.git(&w.origin, &["update-ref", "refs/heads/main", &main]);
+    let commit = github_says_merged(&w, &signed, &tree(&w, &signed));
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).lines().any(|l| l.starts_with("already landed: 7")), "{}", all(&o));
+    assert_eq!(w.landed(), [(7, signed, commit)]);
+}
+
+// ---------------------------------------------------------------- records keyed by repository
+
+/// A heads line of another repository, or an older one that names none, is not read as this
+/// repository's: it is said, and the head is signed as if it were not there.
+#[test]
+fn a_heads_line_of_another_repository_or_none_is_not_trusted() {
+    let w = world();
+    let original = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::create_dir_all(w.state()).unwrap();
+    std::fs::write(
+        w.state().join("heads"),
+        format!("x/r 7 {original} {original}\n7 {original} {original}\n"),
+    )
+    .unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("2 line(s) name another repository or none"),
+        "{}",
+        all(&o)
+    );
+    assert!(out(&o).lines().any(|l| l.starts_with("would sign: 7")), "{}", all(&o));
+}
+
+// ---------------------------------------------------------------- git and gh, sealed
+
+/// One row per variable of the caller's that must not reach git or gh: each is set, a dry run
+/// reads every pull request through gh and builds each with git, and both stand-ins refuse (and
+/// log) any variable that reached them. Then all of them at once, on a run that signs, pushes
+/// and merges.
+#[test]
+fn no_variable_of_the_caller_s_reaches_git_or_gh() {
+    let w = world();
+    two_independent(&w);
+    let evil = w.dir.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    // (written, not run: a run of one would log a leak)
+    for name in ["git", "gh"] {
+        let f = evil.join(name);
+        std::fs::write(
+            &f,
+            format!("#!/bin/sh\necho 'LEAK PATH {name}' >> '{}'\nexit 99\n", w.data.join("leaks").display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(evil.join(".gitconfig"), "[core]\n\tfsmonitor = /nonexistent\n").unwrap();
+    let mut rows: Vec<(String, String)> = HOSTILE
+        .iter()
+        .filter(|v| !matches!(**v, "RUNS_DIR" | "CAKE_TEST_GIT_SIGNER" | "LD_PRELOAD" | "DYLD_INSERT_LIBRARIES"))
+        .map(|v| (v.to_string(), "/nonexistent-hostile".to_string()))
+        .collect();
+    for (k, v) in [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+        ("GIT_CONFIG_VALUE_0", "/nonexistent-hostile"),
+        ("GIT_CONFIG_PARAMETERS", "'core.fsmonitor'='/nonexistent-hostile'"),
+    ] {
+        rows.retain(|(r, _)| r != k);
+        rows.push((k.to_string(), v.to_string()));
+    }
+    rows.push(("GIT_CONFIG_GLOBAL".to_string(), evil.join(".gitconfig").to_string_lossy().to_string()));
+    rows.push(("HOME".to_string(), evil.to_string_lossy().to_string()));
+    rows.push((
+        "PATH".to_string(),
+        format!("{}:{}", evil.display(), std::env::var("PATH").unwrap()),
+    ));
+    rows.push(("LD_PRELOAD".to_string(), String::new()));
+    if cfg!(target_os = "linux") {
+        rows.push(("DYLD_INSERT_LIBRARIES".to_string(), String::new()));
+    }
+    let queue = two_queue(&w);
+    for (k, v) in &rows {
+        let o = w
+            .cake()
+            .env(k, v)
+            .arg("--state")
+            .arg(w.state())
+            .args(["--queue", &queue])
+            .output()
+            .unwrap();
+        w.no_leaks(&o);
+        assert!(o.status.success(), "{k}={v}: {}", all(&o));
+        assert!(out(&o).lines().any(|l| l.starts_with("would sign: 8")), "{k}={v}: {}", all(&o));
+    }
+    let mut c = w.cake();
+    for (k, v) in &rows {
+        c.env(k, v);
+    }
+    let o = c
+        .arg("--state")
+        .arg(w.state())
+        .args(["--queue", &queue, "--apply"])
+        .output()
+        .unwrap();
+    w.no_leaks(&o);
+    assert!(o.status.success(), "{}", all(&o));
+    assert_eq!(w.landed().len(), 2);
+}
+
+/// cake land talks to GitHub through gh only: another `--github` is refused, and `CAKE_GITHUB`
+/// and `CAKE_GH` redirect nothing (the stand-in gh still answers).
+#[test]
+fn another_github_base_is_refused_and_no_variable_redirects_gh() {
+    let w = world();
+    two_independent(&w);
+    let o = w
+        .cake()
+        .args(["--github", "http://127.0.0.1:9", "--state"])
+        .arg(w.state())
+        .args(["--github-repo", "o/r", "--prs", "7"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(all(&o).contains("only through gh"), "{}", all(&o));
+    let o = w
+        .cake()
+        .env("CAKE_GITHUB", "http://127.0.0.1:9")
+        .env("CAKE_GH", "/nonexistent-gh")
+        .arg("--state")
+        .arg(w.state())
+        .args(["--github-repo", "o/r", "--prs", "7"])
+        .output()
+        .unwrap();
+    w.no_leaks(&o);
+    assert!(o.status.success(), "{}", all(&o));
+}
+
+/// No caller-set variable steers a landing or a signing: the land and signing paths' sources
+/// (land_prs, runs, doorbell, approvers, signed_commits) read the environment only through
+/// `crate::test_env` (compiled to nothing without `test-signers`), except `GH_HOST`
+/// (read only to refuse another host), `SSH_AUTH_SOCK` (passed to the signing step alone; the
+/// signature is held to the pinned key), the detached run's own id and log (taken only when
+/// they name a record this run's parent claimed) and `USER` (`cake runs`' owner name, when `id`
+/// says none).
+#[test]
+fn the_land_path_reads_no_variable_but_the_named_ones() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let allowed = [
+        "std::env::var(\"GH_HOST\")",
+        "std::env::var_os(\"SSH_AUTH_SOCK\")",
+        "std::env::var(ENV_ID)",
+        "std::env::var(ENV_LOG)",
+        "std::env::var(\"USER\")",
+    ];
+    for file in ["land_prs.rs", "runs.rs", "doorbell.rs", "approvers.rs", "signed_commits.rs"] {
+        let text = std::fs::read_to_string(src.join(file)).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            for at in ["env::var(", "env::var_os(", "env::vars("] {
+                if let Some(p) = line.find(at) {
+                    let rest = &line[p.saturating_sub(5)..];
+                    assert!(
+                        allowed.iter().any(|a| rest.contains(a)),
+                        "{file}:{}: {}",
+                        i + 1,
+                        line.trim()
+                    );
+                }
+            }
+        }
+    }
 }

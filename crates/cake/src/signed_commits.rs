@@ -18,15 +18,53 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use cake_core::signed_by::{self, Verifier};
 
+/// The pinned git in `repo`, sealed as a landing's is: the caller's environment cleared, then
+/// only `cake_core::pinned_tools::git_env` (the account's `HOME` from the password database,
+/// `PATH=/usr/bin:/bin`, the C locale, no system or global configuration, no prompt, no
+/// replacement objects). The repository's own configuration is the only one git reads.
+fn sealed(repo: &Path) -> Result<std::process::Command> {
+    let mut c = cake_core::pinned_tools::git_command()?;
+    c.env_clear()
+        .envs(cake_core::pinned_tools::git_env(&crate::land_home()?))
+        .current_dir(repo);
+    Ok(c)
+}
+
+/// The user's own signing key (`user.signingkey`), the one setting the signing step takes from
+/// outside the repository: read alone, by the sealed git with only `GIT_CONFIG_GLOBAL` lifted
+/// (so `<home>/.gitconfig`, `<home>/.config/git/config` and the repository's own configuration
+/// are read, the repository's winning, as git itself would pick it), and handed back for
+/// `-c user.signingkey=…`. Nothing else in the global configuration is used: the signing call
+/// itself runs with `GIT_CONFIG_GLOBAL=/dev/null`. (Not `--global` alone: a clone that names
+/// its own key, as cake's tests' serving clones do, must sign with that one, as before.) What
+/// the key signs is still held to the pinned key afterwards, so the value can make nothing else
+/// pass.
+fn signing_key(repo: &Path) -> Result<String> {
+    let mut c = sealed(repo)?;
+    c.env_remove("GIT_CONFIG_GLOBAL")
+        .args(["config", "--get", "user.signingkey"])
+        .stdin(Stdio::null());
+    let o = c.output().context("run git config --get user.signingkey")?;
+    let v = String::from_utf8(o.stdout)
+        .context("user.signingkey is not text; nothing was signed")?;
+    let v = v.strip_suffix('\n').unwrap_or(&v);
+    if !o.status.success() || v.is_empty() {
+        bail!("git names no signing key (user.signingkey); nothing was signed");
+    }
+    if v.chars().any(char::is_control) || v.len() > 4096 {
+        bail!("user.signingkey holds a control character or is too long; nothing was signed");
+    }
+    Ok(v.to_string())
+}
+
 fn git(repo: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&str>) -> Result<String> {
-    let mut c = Command::new("git");
-    c.current_dir(repo)
-        .args(args)
+    let mut c = sealed(repo)?;
+    c.args(args)
         .envs(env.iter().copied())
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -152,7 +190,13 @@ fn parts(repo: &Path, commit: &str) -> Result<Parts> {
 pub fn sign(check: &Verifier, repo: &Path, tip: &str, base: &str) -> Result<String> {
     let mut made: HashMap<String, String> = HashMap::new();
     let mut last = tip.to_string();
-    let signing = crate::approvers::git_signing_args();
+    // the format and program are fixed (`git_signing_args`); the key is the user's own, read
+    // alone (`signing_key`); the global configuration plays no other part
+    let mut signing = crate::approvers::git_signing_args();
+    signing.extend(["-c".to_string(), format!("user.signingkey={}", signing_key(repo)?)]);
+    // the agent, if any, reaches the signing call alone
+    let sock = std::env::var_os("SSH_AUTH_SOCK");
+    let sock = sock.as_deref().and_then(|s| s.to_str());
     for c in added(repo, tip, base)? {
         let p = parts(repo, &c)?;
         let parents: Vec<String> = p
@@ -169,7 +213,7 @@ pub fn sign(check: &Verifier, repo: &Path, tip: &str, base: &str) -> Result<Stri
                 args.extend(["-p", x.as_str()]);
             }
             args.extend(["-F", "-"]);
-            let env = [
+            let mut env = vec![
                 ("GIT_AUTHOR_NAME", p.author.0.as_str()),
                 ("GIT_AUTHOR_EMAIL", p.author.1.as_str()),
                 ("GIT_AUTHOR_DATE", p.author.2.as_str()),
@@ -177,6 +221,9 @@ pub fn sign(check: &Verifier, repo: &Path, tip: &str, base: &str) -> Result<Stri
                 ("GIT_COMMITTER_EMAIL", p.committer.1.as_str()),
                 ("GIT_COMMITTER_DATE", p.committer.2.as_str()),
             ];
+            if let Some(sock) = sock {
+                env.push(("SSH_AUTH_SOCK", sock));
+            }
             let new = git(repo, &args, &env, Some(&p.message))
                 .with_context(|| format!("sign {c}"))?
                 .trim()
@@ -259,7 +306,7 @@ mod tests {
 
     /// A throwaway ed25519 key at `key` (its `.pub` beside it), and the check that pins it.
     fn keyed(dir: &Path, key: &Path) -> Verifier {
-        let ok = Command::new(signed_by::SSH_KEYGEN)
+        let ok = std::process::Command::new(signed_by::SSH_KEYGEN)
             .args(["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f"])
             .arg(key)
             .status()
@@ -349,7 +396,7 @@ mod tests {
         std::fs::write(r.join(".git/info/grafts"), format!("{one} {base}\n")).unwrap();
         let raw = String::from_utf8(signed_by::raw(&r, &one).unwrap()).unwrap();
         let copy = raw.replacen(&format!("parent {hidden}"), &format!("parent {base}"), 1);
-        let mut c = Command::new("git");
+        let mut c = cake_core::pinned_tools::git_command().unwrap();
         c.current_dir(&r)
             .args(["hash-object", "-w", "-t", "commit", "--literally", "--stdin"])
             .stdin(Stdio::piped())

@@ -4,12 +4,11 @@
 //! `carry_out_stand`). It reads; it sends nothing.
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Result, bail};
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(repo).args(args).output()?;
+    let o = cake_core::pinned_tools::git_command()?.arg("-C").arg(repo).args(args).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",

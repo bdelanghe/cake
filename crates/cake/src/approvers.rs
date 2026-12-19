@@ -39,8 +39,9 @@ pub const BOBBY_GIT_FINGERPRINT: &str = "SHA256:UjassJ0X7kOsmZ5KH0+0GjjbSmJ4iB5A
 /// `test-signers` feature (tests only) takes `CAKE_TEST_GIT_SIGNER` instead when it is set:
 /// `<principal> <key type> <base64> <SHA256 fingerprint>`, a throwaway key's.
 pub fn git_signer() -> Result<cake_core::signed_by::Key> {
-    #[cfg(feature = "test-signers")]
-    if let Ok(line) = std::env::var("CAKE_TEST_GIT_SIGNER") {
+    // read only through `crate::test_env`, which a build without `test-signers` compiles to None
+    if let Some(line) = crate::test_env("CAKE_TEST_GIT_SIGNER") {
+        let line = line.to_string_lossy();
         let w: Vec<&str> = line.split_whitespace().collect();
         if w.len() != 4 {
             bail!("CAKE_TEST_GIT_SIGNER is not `<principal> <type> <base64> <fingerprint>`");
@@ -63,7 +64,7 @@ pub fn git_signer() -> Result<cake_core::signed_by::Key> {
 /// `gpg.ssh.program` or one found on `PATH`. The key is still the user's own (`user.signingkey`),
 /// and what was signed is held to cake's own check afterwards ([`git_signer`]), which has the
 /// final word. A `test-signers` build alone may name another program through
-/// `CAKE_TEST_GIT_SIGNING_PROGRAM` (the tests' wrapper of the same ssh-keygen, which logs each
+/// `CAKE_TEST_GIT_SIGNING_PROGRAM` (read through `crate::test_env`) (the tests' wrapper of the same ssh-keygen, which logs each
 /// signature).
 pub fn git_signing_args() -> Vec<String> {
     let args = |program: &str| {
@@ -74,9 +75,9 @@ pub fn git_signing_args() -> Vec<String> {
             format!("gpg.ssh.program={program}"),
         ]
     };
-    #[cfg(feature = "test-signers")]
-    if let Ok(program) = std::env::var("CAKE_TEST_GIT_SIGNING_PROGRAM") {
-        return args(&program);
+    // read only through `crate::test_env`, which a build without `test-signers` compiles to None
+    if let Some(program) = crate::test_env("CAKE_TEST_GIT_SIGNING_PROGRAM") {
+        return args(&*program.to_string_lossy());
     }
     args(cake_core::signed_by::SSH_KEYGEN)
 }
@@ -729,7 +730,7 @@ pub fn classify_all(p: &Policy, changes: &[Change], clk: Clock) -> Vec<Hit> {
 /// file's text at both ends.
 pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Change>> {
     let git = |a: &[&str]| -> Result<std::process::Output> {
-        Ok(std::process::Command::new("git")
+        Ok(cake_core::pinned_tools::git_command()?
             .arg("-C")
             .arg(repo)
             .args(a)

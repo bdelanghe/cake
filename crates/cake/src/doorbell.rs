@@ -16,16 +16,18 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// `CAKE_CI_DOORBELL`, else hooks-edge's socket under `$HOME`; none under `CAKE_LAND_POLL_MS`
-/// (tests) unless named, so a test never waits on a real edge.
-pub fn path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("CAKE_CI_DOORBELL") {
+/// hooks-edge's socket under `home` (the account's, from the password database: never `$HOME`).
+/// A `test-signers` build may name another (`CAKE_CI_DOORBELL`), and has none under
+/// `CAKE_LAND_POLL_MS` unless named, so a test never waits on a real edge; the packaged build
+/// reads neither.
+pub fn path(home: &std::path::Path) -> Option<PathBuf> {
+    if let Some(p) = crate::test_env("CAKE_CI_DOORBELL") {
         return Some(PathBuf::from(p));
     }
-    if std::env::var_os("CAKE_LAND_POLL_MS").is_some() {
+    if crate::test_env("CAKE_LAND_POLL_MS").is_some() {
         return None;
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/hooks-edge/ci.sock"))
+    Some(home.join(".local/state/hooks-edge/ci.sock"))
 }
 
 pub struct Doorbell {

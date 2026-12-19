@@ -103,6 +103,8 @@ pub struct Client {
     base: String,
     token: Option<Token>,
     require_fresh: bool,
+    /// `gh` is the pinned gh (`cake_core::pinned_tools`), never one on PATH or in `CAKE_GH`
+    pinned_gh: bool,
 }
 
 impl Client {
@@ -112,6 +114,7 @@ impl Client {
             base: base.to_string(),
             token: None,
             require_fresh: false,
+            pinned_gh: false,
         }
     }
 
@@ -125,7 +128,15 @@ impl Client {
             base: base.to_string(),
             token: Some(token),
             require_fresh: false,
+            pinned_gh: true,
         })
+    }
+
+    /// Run gh (when `base` is `gh`) only by the path the nix build pinned: for a signed verb. A
+    /// token always goes that way.
+    pub fn pinned_gh(mut self) -> Self {
+        self.pinned_gh = true;
+        self
     }
 
     /// Reject stale fallback replies while still accepting replies revalidated by the hub.
@@ -143,13 +154,15 @@ impl Client {
     /// `GH_HOST` says, token or not.
     pub(crate) fn send_to(&self, req: &Request, on_github: bool) -> Result<(u16, Value)> {
         if self.base == "gh" {
-            // `CAKE_GH` (a stand-in gh) is honoured only without a token: a token goes to the gh
-            // on PATH, never to whatever program an environment variable names
-            let gh = match self.token {
-                Some(_) => "gh".to_string(),
-                None => std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
+            // a token, or a signed verb, goes to the gh the nix build pinned
+            // (`cake_core::pinned_tools`), never to one on PATH or one `CAKE_GH` names; `CAKE_GH`
+            // (a stand-in gh) is honoured only for an unsigned, tokenless read
+            let gh = if self.token.is_some() || self.pinned_gh {
+                cake_core::pinned_tools::gh()?.to_string_lossy().into_owned()
+            } else {
+                std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into())
             };
-            return send_gh_on(&gh, req, self.token.as_ref(), on_github, self.require_fresh);
+            return send_gh_on(&gh, req, self.token.as_ref(), on_github, self.require_fresh, None);
         }
         if self.token.is_some() {
             bail!("{}: a token is sent to {TOKEN_HOST} only", self.base);
@@ -410,7 +423,21 @@ pub fn send_gh(gh: &str, req: &Request) -> Result<(u16, Value)> {
 /// `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`, and a path that is not a plain API path
 /// (a URL, `//host/…`) is refused before gh is started. With `None` it is [`send_gh`] unchanged.
 pub fn send_gh_as(gh: &str, req: &Request, token: Option<&Token>) -> Result<(u16, Value)> {
-    send_gh_on(gh, req, token, false, false)
+    send_gh_on(gh, req, token, false, false, None)
+}
+
+/// One request through the gh at `gh` (an exact path, never a name looked up on PATH), asked of
+/// github.com (`--hostname github.com`, `GH_HOST=github.com`), in a child whose environment is
+/// `env` and nothing else: the caller's environment is cleared first, so no `GH_TOKEN`,
+/// `GITHUB_TOKEN`, `GH_CONFIG_DIR`, `GH_HOST`, `BASH_ENV` or other variable of the caller's
+/// reaches gh. gh then finds its own credential under the `HOME` that `env` names. `CAKE_GH`
+/// is not read.
+pub fn send_gh_sealed(
+    gh: &std::path::Path,
+    env: &[(String, std::ffi::OsString)],
+    req: &Request,
+) -> Result<(u16, Value)> {
+    send_gh_on(&gh.to_string_lossy(), req, None, true, false, Some(env))
 }
 
 /// [`send_gh_as`]; with `on_github` gh is pointed at github.com (`--hostname github.com` and
@@ -422,6 +449,7 @@ fn send_gh_on(
     token: Option<&Token>,
     on_github: bool,
     require_fresh: bool,
+    sealed: Option<&[(String, std::ffi::OsString)]>,
 ) -> Result<(u16, Value)> {
     use std::process::{Command, Stdio};
     let on_github = on_github || token.is_some();
@@ -434,6 +462,10 @@ fn send_gh_on(
         );
     }
     let mut c = Command::new(gh);
+    if let Some(env) = sealed {
+        c.env_clear()
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_os_str())));
+    }
     if let Some(t) = token {
         c.env("GH_TOKEN", &t.0)
             .env_remove("GITHUB_TOKEN")

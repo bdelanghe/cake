@@ -147,7 +147,7 @@ impl Sources for Stores {
 
     fn keyring(&self, account: &str) -> Result<Option<String>> {
         // the keyring alone: no token or host of the caller's decides which one gh answers with
-        let out = std::process::Command::new("gh")
+        let out = std::process::Command::new(cake_core::pinned_tools::gh()?)
             .args(["auth", "token", "--hostname", TOKEN_HOST, "--user", account])
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")

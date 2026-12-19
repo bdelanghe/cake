@@ -58,7 +58,6 @@
 //! The inbox is chitin's (`chitin inbox serve --as <title>` keeps it; `chitin inbox --json` reads it).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use cake_sign::delegation::Act;
@@ -413,7 +412,11 @@ fn reason_first(e: &anyhow::Error) -> String {
 }
 
 fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
-    let o = Command::new(prog)
+    let mut c = match prog {
+        "git" => cake_core::pinned_tools::git_command()?,
+        _ => bail!("signed serve runs git only, by its pinned path; not {prog}"),
+    };
+    let o = c
         .current_dir(dir)
         .args(args)
         .output()
@@ -1735,7 +1738,7 @@ fn carry_out_stand_push(
     let raw = commit_object(&t.clone, tip)?;
     let parts = cake_gh::git_data::parse_commit(&raw)
         .with_context(|| format!("{tip} in {} could not be read as a commit; nothing was sent", t.clone.display()))?;
-    let client = cake_gh::client::Client::ambient(hub);
+    let client = cake_gh::client::Client::ambient(hub).pinned_gh();
     let pushed = cake_gh::git_data::push_commit(&client, repo, branch, lease, tip, &parts)?;
     Ok(format!(
         "{repo} {branch}: pushed {lease} -> {tip} over GitHub's API, one commit on the default branch with the same tree ({lease} is kept on {})",

@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Tests only, never the packaged binary: with no pinned git, gh or ssh baked in, run the bare name
+# (`pinned_tools`), so the offline tests run their stand-ins. cake's `test-signers` turns it on.
+test-tools = []
+
 [dependencies]
 anyhow.workspace = true
 gix = { workspace = true, features = ["blocking-http-transport-curl-openssl"] }

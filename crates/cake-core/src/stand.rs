@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -247,7 +247,7 @@ struct Out {
 }
 
 fn run_env(repo: &Path, args: &[&str], envs: &[(&str, &str)], stdin: Option<&[u8]>) -> Result<Out> {
-    let mut c = Command::new("git");
+    let mut c = crate::pinned_tools::git_command()?;
     c.arg("-C").arg(repo).args(args);
     c.env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
