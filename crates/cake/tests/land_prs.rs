@@ -2012,8 +2012,9 @@ fn an_interrupted_land_resumes_the_exact_recorded_restack() {
 }
 
 /// An interrupted land resumes only as it began. Under another sign, with another lander or none
-/// named, or after the trunk moved, the resume is refused: nothing is signed, pushed, written to
-/// GitHub or to land.jsonl, and the branch keeps the restack the dead attempt pushed.
+/// named, or after the trunk moved, the resume is refused: nothing is signed, pushed or written
+/// to GitHub, no attempt is begun or ended, and the branch keeps the restack the dead attempt
+/// pushed.
 #[test]
 fn an_interrupted_land_refuses_changed_terms_and_a_moved_trunk() {
     let w = world();
@@ -2039,7 +2040,15 @@ fn an_interrupted_land_refuses_changed_terms_and_a_moved_trunk() {
         assert_eq!(w.heads().len(), 1);
         assert_eq!(w.writes(), writes);
         assert_eq!(w.at("fix/one"), signed);
-        assert_eq!(std::fs::read_to_string(&audit).unwrap(), journal);
+        // the journal keeps every line it had; a refusal adds at most its `stopped` line,
+        // which begins and ends no attempt
+        let after = std::fs::read_to_string(&audit).unwrap();
+        let added = after.strip_prefix(journal.as_str()).unwrap_or_else(|| panic!("{after}"));
+        for line in added.lines() {
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["event"], "stopped", "{after}");
+            assert!(v.get("order").is_none(), "{after}");
+        }
         assert!(attempts(w, &order).is_empty());
     };
     let other_hash = "b".repeat(64);
