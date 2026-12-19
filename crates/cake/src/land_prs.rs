@@ -2044,7 +2044,8 @@ pub fn last_attempt(audit: &str, order: &str) -> Option<Value> {
 /// verdict makes its attempt the first that signed; an `attempt-signed` or `attempt-begun` before
 /// one does not: a run that died before its push left the pin on the branch, and the attempt that
 /// resumes it signs under the same sign ([`Land::admit`]). Once one signed, every later line that
-/// names a signed commit or `onto` must name its. `last`: the attempt with the latest verdict.
+/// names a signed commit or `onto` must name its. `last`: the attempt with the latest verdict,
+/// and `last_outcome` what that verdict says.
 pub fn order_history(audit: &str, order: &str) -> std::result::Result<Option<Value>, String> {
     let mut begun: BTreeSet<u64> = BTreeSet::new();
     let mut ended: BTreeSet<u64> = BTreeSet::new();
@@ -2052,6 +2053,7 @@ pub fn order_history(audit: &str, order: &str) -> std::result::Result<Option<Val
     let mut fin: Option<u64> = None;
     let mut first_verdict: Option<u64> = None;
     let mut last_verdict = 0u64;
+    let mut last_outcome = Value::Null;
     // (attempt, the words recorded with it)
     let mut terms: Option<(u64, Value)> = None;
     // (attempt, signed commit, onto)
@@ -2101,6 +2103,7 @@ pub fn order_history(audit: &str, order: &str) -> std::result::Result<Option<Val
                 }
                 first_verdict.get_or_insert(n);
                 last_verdict = n;
+                last_outcome = v["outcome"].clone();
             }
             Some(e @ ("attempt-signed" | "attempt-merging")) => {
                 if !begun.contains(&n) || ended.contains(&n) {
@@ -2159,6 +2162,7 @@ pub fn order_history(audit: &str, order: &str) -> std::result::Result<Option<Val
     let (attempt, head, onto) = signed.unwrap_or((first, String::new(), String::new()));
     let mut held = json!({
         "attempt": attempt, "signed_head": head, "onto": onto, "last": last_verdict,
+        "last_outcome": last_outcome,
     });
     if let Some((_, t)) = terms {
         held["terms"] = t;
@@ -2214,6 +2218,36 @@ pub fn resumes(
             Some(_) => {}
         }
     }
+    if differ.is_empty() {
+        Ok(())
+    } else {
+        Err(differ.join("; "))
+    }
+}
+
+/// The words an unsigned order was begun with (`held`, from [`order_history`]) are `terms`, each
+/// one a resume is held to ([`Land::check_resume`]): repo, pins, trunk, signer, approval, the
+/// lander's hash and the required checks. `Err` names each difference; none recorded is one.
+pub fn same_words(held: &Value, terms: &Value) -> std::result::Result<(), String> {
+    let Some(was) = held["terms"].as_object() else {
+        return Err("the words it was begun with were not recorded".to_string());
+    };
+    let differ: Vec<String> = [
+        "repo",
+        "prs",
+        "trunk",
+        "signer",
+        "approved",
+        "lander_sha256",
+        "required",
+    ]
+    .iter()
+    .filter_map(|k| {
+        let then = was.get(*k).cloned().unwrap_or(Value::Null);
+        let now = &terms[*k];
+        (&then != now).then(|| format!("{k} was {then} and is {now}"))
+    })
+    .collect();
     if differ.is_empty() {
         Ok(())
     } else {
@@ -2650,12 +2684,14 @@ impl Land {
                 )))?;
                 o.resumes = prior["attempt"].as_u64();
             } else if let Some(prior) = &held
-                && let Err(why) = resumes(prior, &self.terms, &view.head, tip)
+                && let Err(why) = same_words(prior, &self.terms)
             {
-                // any other verdict that did not spend the order holds the next run to its words
+                // any other verdict that did not spend the order holds the next run to every word
+                // it was begun with, as a resume is held ([`Land::check_resume`])
                 return Err(stopped(format!(
-                    "attempt {} at its order {order} parked, and this run does not resume it as it parked: {why}; nothing was done",
-                    prior["attempt"]
+                    "attempt {} at its order {order} {} with no signed commit, and this run is not under the words it was begun with: {why}; this needs a new sign; nothing was done",
+                    prior["last"],
+                    prior["last_outcome"].as_str().unwrap_or("ended")
                 )));
             } else if Some(view.head.as_str()) != o.queued_head.as_deref()
                 && audit

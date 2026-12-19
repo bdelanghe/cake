@@ -2120,6 +2120,60 @@ fn a_record_of_attempts_that_contradicts_itself_refuses_the_land_and_names_the_l
     );
 }
 
+/// An order that never signed, whose last verdict stopped without spending it, holds the next run
+/// to every word it was begun with, as a resume is held: run again under another
+/// `--lander-sha256`, it is refused (it needs a new sign), naming the verdict's outcome and the
+/// difference, and nothing is signed or sent.
+#[test]
+fn an_unsigned_stopped_order_is_not_run_again_under_another_lander() {
+    let w = world();
+    let h = w.branch(
+        "fix/one",
+        "main",
+        &[("a.txt", "one\nTWO\nthree\n")],
+        "shout two",
+    );
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("success"))]),
+    )
+    .unwrap();
+    let pin = format!("7@{h}");
+    let order = format!("idem.is/land/o/r/7@{h}/{APPROVAL}");
+    let other = "b".repeat(64);
+    let terms = json!({
+        "repo": "o/r", "prs": [pin], "trunk": "main", "signer": "git", "approved": APPROVAL,
+        "lander_sha256": other, "required": [],
+    });
+    std::fs::create_dir_all(w.state()).unwrap();
+    let begun = json!({"event": "attempt-begun", "order": order, "attempt": 1, "terms": terms});
+    let stopped = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "stopped", "final": false, "signed_head": "", "onto": "", "terms": terms});
+    std::fs::write(
+        w.state().join("land.jsonl"),
+        format!("{begun}\n{stopped}\n"),
+    )
+    .unwrap();
+    let o = w.apply_prs(&pin, &["--lander-sha256", LANDER]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(
+        text.starts_with("stopped: 7 attempt 1 at its order"),
+        "{text}"
+    );
+    assert!(text.contains("stopped with no signed commit"), "{text}");
+    assert!(
+        text.contains(&format!("lander_sha256 was \"{other}\"")),
+        "{text}"
+    );
+    assert!(text.contains("this needs a new sign"), "{text}");
+    assert!(!text.contains("as it parked"), "{text}");
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(w.writes(), Vec::<String>::new());
+    assert_eq!(w.at("fix/one"), h);
+    assert_eq!(attempts(&w, &order), [(1, "stopped".to_string(), false)]);
+}
+
 /// A record of attempts with a line that cannot be read whole (half a line, as a disk that filled
 /// mid-write leaves; or a verdict without the field that says whether it was final) is not read
 /// around: skipping it could let a spent order be signed again. The land is refused, naming the
