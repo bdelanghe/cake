@@ -2,26 +2,30 @@
 //! that branch" was a rule in briefs; this makes it a check every push in cake makes before it
 //! sends anything (git and gh go through cake, Bobby 2026-12-19).
 //!
-//! The sign executor writes one record per sign into the pins directory (`CAKE_SIGN_PINS`, else
-//! `~/.local/state/chitin/pins`), each `<sign id>.json`:
+//! chitin writes one record per sign (tmp and rename, so it is never half written) into the pins
+//! directory: `CAKE_SIGN_PINS`, else `$CHITIN_STATE_DIR/pins`, else `~/.local/state/chitin/pins`,
+//! each `<sign id>.json` (the shape agreed with the sign executor, 2026-12-19):
 //!
 //! ```json
-//! {"v":1, "sign":"3f687855f859", "state":"pending", "repo":"bdelanghe/home",
-//!  "branch":"fix/x", "head":"<40 hex>", "pr":2467, "at":"…"}
+//! {"v":1, "sign":"3f687855f859", "state":"pending",
+//!  "pins":[{"repo":"bdelanghe/home", "pr":2467, "head":"<40 hex>", "branch":"fix/x"}],
+//!  "at":"2026-12-19T05:00:00Z", "expires_at":"2026-12-20T05:00:00Z"}
 //! ```
 //!
-//! or, for a sign that pins several branches, `"pins": [{"repo", "branch", "head", "pr"}, …]` in
-//! place of the top-level `repo`, `branch` and `head`. A sign is live while its state is
-//! `pending`, `approved` or `running`, and while its state is a word this module does not know
-//! (a new state locks until cake learns it). `ran`, `refused` (the executor's final state, an
-//! expiry included), `withdrawn`, `expired`, `declined` and `void` lock nothing.
+//! `pins` is always a list; `branch` is null when GitHub could not be read at queue time. A sign
+//! is live while its state is `pending`, `approved` or `running` (or a word this module does not
+//! know: a new state locks until cake learns it) AND the time is before `expires_at`, so a crash
+//! or a missed mark locks a branch for at most a day. `ran`, `refused`, `withdrawn`, `expired`
+//! and `declined` lock nothing.
 //!
-//! A push to a branch a live sign pins is refused, naming the sign and how to go on (withdraw
-//! it, or wait for it to run). The one writer allowed is that sign's own lander: a push that names
-//! the sign (`cake land --prs … --under-sign <id>`) and leases exactly the head the sign pins, so
-//! it replaces the pinned commit and nothing that came after it. A record that cannot be read
+//! A live pin refuses a push to its branch, and also any update in its repo whose old value is
+//! the pinned head (which holds when `branch` is null or stale: the head is what the pin
+//! protects). The refusal names the sign and how to go on (withdraw it, or wait for it to run).
+//! The one writer allowed is that sign's own lander: a push that names the sign
+//! (`cake land --prs … --under-sign <id>`) and leases exactly the head the sign pins, so it
+//! replaces the pinned commit and nothing that came after it. A record that cannot be read
 //! refuses every push until it is fixed or removed: a lock that cannot be read is not open. No
-//! pins directory at all locks nothing (no executor writes one yet).
+//! pins directory at all locks nothing.
 
 use std::path::{Path, PathBuf};
 
@@ -36,7 +40,7 @@ pub const ENV: &str = "CAKE_SIGN_PINS";
 pub const UNDER_ENV: &str = "CAKE_UNDER_SIGN";
 
 /// The states in which a sign locks nothing.
-const INERT: [&str; 6] = ["ran", "refused", "withdrawn", "expired", "declined", "void"];
+const INERT: [&str; 5] = ["ran", "refused", "withdrawn", "expired", "declined"];
 
 /// One branch one live sign pins.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,21 +49,71 @@ pub struct Pin {
     pub state: String,
     /// `owner/name`, lowercased
     pub repo: String,
-    /// the branch name, without `refs/heads/`
-    pub branch: String,
+    /// the branch name, without `refs/heads/`; `None` when chitin could not read it
+    pub branch: Option<String>,
     pub head: String,
 }
 
-/// The pins directory: `CAKE_SIGN_PINS`, else `~/.local/state/chitin/pins`; `None` when neither
-/// it nor `HOME` is set.
+/// The pins directory: `CAKE_SIGN_PINS`, else `$CHITIN_STATE_DIR/pins`, else
+/// `~/.local/state/chitin/pins`; `None` when none of them nor `HOME` is set.
 pub fn dir() -> Option<PathBuf> {
-    match std::env::var(ENV) {
-        Ok(d) if !d.trim().is_empty() => Some(PathBuf::from(d)),
-        _ => std::env::var("HOME")
-            .ok()
-            .filter(|h| !h.is_empty())
-            .map(|h| Path::new(&h).join(".local/state/chitin/pins")),
+    let set = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    set(ENV)
+        .map(PathBuf::from)
+        .or_else(|| set("CHITIN_STATE_DIR").map(|d| Path::new(&d).join("pins")))
+        .or_else(|| set("HOME").map(|h| Path::new(&h).join(".local/state/chitin/pins")))
+}
+
+/// Seconds since the epoch of an RFC 3339 time (`2026-12-19T05:00:00Z`, fractions and offsets
+/// allowed), or `None` when it is not one.
+fn unix(t: &str) -> Option<i64> {
+    let t = t.trim();
+    let b = t.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
     }
+    let n = |r: std::ops::Range<usize>| -> Option<i64> {
+        let s = t.get(r)?;
+        s.bytes().all(|c| c.is_ascii_digit()).then(|| s.parse().ok())?
+    };
+    let (y, mo, d, h, mi, se) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    let mut rest = &t[19..];
+    if let Some(f) = rest.strip_prefix('.') {
+        let digits = f.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &f[digits..];
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        _ => {
+            let o = rest.as_bytes();
+            if o.len() != 6 || !matches!(o[0], b'+' | b'-') || o[3] != b':' {
+                return None;
+            }
+            let (oh, om) = (rest[1..3].parse::<i64>().ok()?, rest[4..6].parse::<i64>().ok()?);
+            let s = (oh * 60 + om) * 60;
+            if o[0] == b'-' { -s } else { s }
+        }
+    };
+    // days from 1970-01-01 (Howard Hinnant's days_from_civil)
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + se - offset)
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// `owner/name`, lowercased, from `owner/name`, a GitHub URL or an ssh remote.
@@ -73,9 +127,9 @@ fn branch_key(branch: &str) -> &str {
     branch.trim().trim_start_matches("refs/heads/")
 }
 
-/// Every branch a live sign pins, read from `dir`. A record that cannot be read is an error that
-/// names its file.
-pub fn live(dir: &Path) -> Result<Vec<Pin>> {
+/// Every branch a live sign pins, read from `dir`, at `now` (seconds since the epoch). A record
+/// that cannot be read is an error that names its file.
+pub fn live(dir: &Path, now: i64) -> Result<Vec<Pin>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -90,7 +144,7 @@ pub fn live(dir: &Path) -> Result<Vec<Pin>> {
         .collect();
     files.sort();
     for f in files {
-        out.extend(record(&f).with_context(|| {
+        out.extend(record(&f, now).with_context(|| {
             format!(
                 "the sign pin {} cannot be read, so no push is sent until it is fixed or removed",
                 f.display()
@@ -100,7 +154,7 @@ pub fn live(dir: &Path) -> Result<Vec<Pin>> {
     Ok(out)
 }
 
-fn record(f: &Path) -> Result<Vec<Pin>> {
+fn record(f: &Path, now: i64) -> Result<Vec<Pin>> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(f)?)?;
     let text = |v: &Value, k: &str| -> Result<String> {
         match v[k].as_str().map(str::trim) {
@@ -113,6 +167,12 @@ fn record(f: &Path) -> Result<Vec<Pin>> {
     if INERT.contains(&state.as_str()) {
         return Ok(vec![]);
     }
+    let expires = text(&v, "expires_at")?;
+    match unix(&expires) {
+        Some(e) if now >= e => return Ok(vec![]),
+        Some(_) => {}
+        None => bail!("its `expires_at` `{expires}` is not an RFC 3339 time"),
+    }
     let one = |p: &Value| -> Result<Pin> {
         let head = text(p, "head")?;
         if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -122,20 +182,23 @@ fn record(f: &Path) -> Result<Vec<Pin>> {
             sign: sign.clone(),
             state: state.clone(),
             repo: repo_key(&text(p, "repo")?),
-            branch: branch_key(&text(p, "branch")?).to_string(),
+            branch: match &p["branch"] {
+                Value::Null => None,
+                Value::String(b) if !b.trim().is_empty() => Some(branch_key(b).to_string()),
+                _ => bail!("its `branch` is neither a name nor null"),
+            },
             head: head.to_ascii_lowercase(),
         })
     };
     match v.get("pins") {
         Some(Value::Array(l)) if !l.is_empty() => l.iter().map(one).collect(),
-        Some(_) => bail!("its `pins` is not a list of branches"),
-        None => Ok(vec![one(&v)?]),
+        _ => bail!("it has no `pins` list"),
     }
 }
 
 /// Refuses `what` (a few words, for the message) moving `branch` of `repo` from `lease` while a
-/// live sign pins that branch, unless the push is that sign's own (`under`) and leases exactly
-/// the pinned head. Reads the pins in [`dir`].
+/// live sign pins that branch or that head (`lease` is the branch's old value), unless the push
+/// is that sign's own (`under`) and leases exactly the pinned head. Reads the pins in [`dir`].
 pub fn refuse(what: &str, repo: &str, branch: &str, lease: &str, under: Option<&str>) -> Result<()> {
     match dir() {
         Some(d) => refuse_in(&d, what, repo, branch, lease, under),
@@ -152,10 +215,24 @@ pub fn refuse_in(
     lease: &str,
     under: Option<&str>,
 ) -> Result<()> {
+    refuse_at(dir, now(), what, repo, branch, lease, under)
+}
+
+fn refuse_at(
+    dir: &Path,
+    now: i64,
+    what: &str,
+    repo: &str,
+    branch: &str,
+    lease: &str,
+    under: Option<&str>,
+) -> Result<()> {
     let (repo, branch) = (repo_key(repo), branch_key(branch));
     let lease = lease.trim().to_ascii_lowercase();
-    for p in live(dir)? {
-        if p.repo != repo || p.branch != branch {
+    for p in live(dir, now)? {
+        let on_branch = p.branch.as_deref() == Some(branch);
+        let on_head = !lease.is_empty() && lease == p.head;
+        if p.repo != repo || !(on_branch || on_head) {
             continue;
         }
         if under == Some(p.sign.as_str()) {
@@ -170,7 +247,7 @@ pub fn refuse_in(
             );
         }
         bail!(
-            "{what}: {repo} {branch} is pinned by sign {} ({}) at {}, and no push moves a branch a live sign pins. Withdraw the sign, or wait for it to run (its lander is the one writer, with --under-sign {}); nothing was sent",
+            "{what}: {repo} {branch} is pinned by sign {} ({}) at {}, and no push moves a branch or head a live sign pins. Withdraw the sign, or wait for it to run (its lander is the one writer, with --under-sign {}); nothing was sent",
             p.sign,
             p.state,
             p.head,
@@ -186,6 +263,7 @@ mod tests {
 
     const H: &str = "0123456789abcdef0123456789abcdef01234567";
     const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const LATER: &str = "2099-01-01T00:00:00Z";
 
     fn pins(records: &[(&str, &str)]) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
@@ -195,17 +273,34 @@ mod tests {
         d
     }
 
+    fn rec(sign: &str, state: &str, branch: Value, expires: &str) -> String {
+        serde_json::json!({"v": 1, "sign": sign, "state": state,
+            "pins": [{"repo": "bdelanghe/home", "pr": 7, "head": H, "branch": branch}],
+            "at": "2026-12-19T05:00:00Z", "expires_at": expires})
+        .to_string()
+    }
+
     fn one(sign: &str, state: &str) -> String {
-        format!(
-            r#"{{"v":1,"sign":"{sign}","state":"{state}","repo":"bdelanghe/home","branch":"fix/x","head":"{H}","pr":7}}"#
-        )
+        rec(sign, state, "fix/x".into(), LATER)
+    }
+
+    #[test]
+    fn rfc3339_times_are_read_as_seconds() {
+        assert_eq!(unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix("2026-12-19T05:00:00Z"), Some(1_797_656_400));
+        assert_eq!(unix("2026-12-19T05:00:00.123Z"), Some(1_797_656_400));
+        assert_eq!(unix("2026-12-19T06:00:00+01:00"), Some(1_797_656_400));
+        assert_eq!(unix("2000-03-01T00:00:00Z"), Some(951_868_800));
+        for bad in ["", "tomorrow", "2026-12-19", "2026-13-01T00:00:00Z", "2026-12-19T05:00:00"] {
+            assert_eq!(unix(bad), None, "{bad}");
+        }
     }
 
     #[test]
     fn a_live_sign_locks_its_branch_and_names_how_to_go_on() {
         for state in ["pending", "approved", "running", "someday-new"] {
             let d = pins(&[("s1.json", &one("s1", state))]);
-            let e = refuse_in(d.path(), "cake serve", "bdelanghe/home", "fix/x", H, None)
+            let e = refuse_in(d.path(), "cake serve", "bdelanghe/home", "fix/x", "", None)
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("pinned by sign s1"), "{state}: {e}");
@@ -215,20 +310,40 @@ mod tests {
     }
 
     #[test]
-    fn an_inert_sign_another_branch_or_another_repo_locks_nothing() {
+    fn an_inert_or_expired_sign_another_branch_or_another_repo_locks_nothing() {
         for state in INERT {
             let d = pins(&[("s1.json", &one("s1", state))]);
             refuse_in(d.path(), "push", "bdelanghe/home", "fix/x", H, None).unwrap();
         }
+        let d = pins(&[("s1.json", &rec("s1", "approved", "fix/x".into(), "2000-01-01T00:00:00Z"))]);
+        refuse_in(d.path(), "push", "bdelanghe/home", "fix/x", H, None).unwrap();
+        // expiry is read against the time it is now
+        let d = pins(&[("s1.json", &rec("s1", "approved", "fix/x".into(), "2026-12-20T05:00:00Z"))]);
+        let at = unix("2026-12-20T05:00:00Z").unwrap();
+        assert!(refuse_at(d.path(), at - 1, "push", "bdelanghe/home", "fix/x", "", None).is_err());
+        refuse_at(d.path(), at, "push", "bdelanghe/home", "fix/x", "", None).unwrap();
         let d = pins(&[("s1.json", &one("s1", "pending"))]);
-        refuse_in(d.path(), "push", "bdelanghe/home", "fix/y", H, None).unwrap();
+        refuse_in(d.path(), "push", "bdelanghe/home", "fix/y", OTHER, None).unwrap();
         refuse_in(d.path(), "push", "bdelanghe/cake", "fix/x", H, None).unwrap();
         // the repo and the branch are matched however they are written
         for (repo, branch) in [
             ("https://github.com/BDelanghe/home.git", "refs/heads/fix/x"),
             ("git@github.com:bdelanghe/home", "fix/x"),
         ] {
-            assert!(refuse_in(d.path(), "push", repo, branch, H, None).is_err(), "{repo}");
+            assert!(refuse_in(d.path(), "push", repo, branch, OTHER, None).is_err(), "{repo}");
+        }
+    }
+
+    #[test]
+    fn the_pinned_head_is_locked_on_any_branch_even_when_the_branch_is_unknown() {
+        for branch in [Value::Null, "renamed".into()] {
+            let d = pins(&[("s1.json", &rec("s1", "pending", branch.clone(), LATER))]);
+            let e = refuse_in(d.path(), "push", "bdelanghe/home", "fix/x", H, None)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("pinned by sign s1"), "{branch}: {e}");
+            refuse_in(d.path(), "push", "bdelanghe/home", "fix/x", OTHER, None).unwrap();
+            refuse_in(d.path(), "push", "bdelanghe/home", "fix/x", H, Some("s1")).unwrap();
         }
     }
 
@@ -246,22 +361,28 @@ mod tests {
 
     #[test]
     fn a_sign_may_pin_several_branches() {
-        let body = format!(
-            r#"{{"v":1,"sign":"b1","state":"pending","pins":[{{"repo":"bdelanghe/cake","branch":"a","head":"{H}"}},{{"repo":"bdelanghe/cake","branch":"b","head":"{OTHER}"}}]}}"#
-        );
+        let body = serde_json::json!({"v": 1, "sign": "b1", "state": "pending", "expires_at": LATER,
+            "pins": [{"repo": "bdelanghe/cake", "pr": 1, "branch": "a", "head": H},
+                     {"repo": "bdelanghe/cake", "pr": 2, "branch": "b", "head": OTHER}]})
+        .to_string();
         let d = pins(&[("b1.json", &body)]);
-        assert_eq!(live(d.path()).unwrap().len(), 2);
+        assert_eq!(live(d.path(), 0).unwrap().len(), 2);
         assert!(refuse_in(d.path(), "push", "bdelanghe/cake", "b", OTHER, None).is_err());
         refuse_in(d.path(), "push", "bdelanghe/cake", "b", OTHER, Some("b1")).unwrap();
     }
 
     #[test]
     fn an_unreadable_record_refuses_every_push_and_no_directory_refuses_none() {
+        let pin = format!(r#"[{{"repo":"o/r","pr":1,"branch":"x","head":"{H}"}}]"#);
         for bad in [
             "not json".to_string(),
-            r#"{"v":1,"state":"pending","repo":"o/r","branch":"x","head":"0123456789abcdef0123456789abcdef01234567"}"#.to_string(),
-            r#"{"v":1,"sign":"s","state":"pending","repo":"o/r","branch":"x","head":"abc"}"#.to_string(),
-            r#"{"v":1,"sign":"s","state":"pending","pins":"x"}"#.to_string(),
+            format!(r#"{{"v":1,"state":"pending","expires_at":"{LATER}","pins":{pin}}}"#),
+            format!(r#"{{"v":1,"sign":"s","state":"pending","expires_at":"{LATER}","pins":[{{"repo":"o/r","branch":"x","head":"abc"}}]}}"#),
+            format!(r#"{{"v":1,"sign":"s","state":"pending","expires_at":"{LATER}","pins":"x"}}"#),
+            format!(r#"{{"v":1,"sign":"s","state":"pending","expires_at":"{LATER}","repo":"o/r","branch":"x","head":"{H}"}}"#),
+            format!(r#"{{"v":1,"sign":"s","state":"pending","pins":{pin}}}"#),
+            format!(r#"{{"v":1,"sign":"s","state":"pending","expires_at":"soon","pins":{pin}}}"#),
+            format!(r#"{{"v":1,"sign":"s","state":"pending","expires_at":"{LATER}","pins":[{{"repo":"o/r","branch":7,"head":"{H}"}}]}}"#),
         ] {
             let d = pins(&[("s.json", &bad)]);
             let e = refuse_in(d.path(), "push", "a/b", "z", H, None).unwrap_err();

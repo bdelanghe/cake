@@ -699,8 +699,9 @@ fn a_branch_a_live_sign_pins_moves_only_under_that_sign() {
     std::fs::create_dir_all(w.dir.join("pins")).unwrap();
     std::fs::write(
         w.dir.join("pins/s1.json"),
-        json!({"v": 1, "sign": "s1", "state": "approved", "repo": "o/r", "branch": "fix/one", "head": head, "pr": 7})
-            .to_string(),
+        json!({"v": 1, "sign": "s1", "state": "approved", "expires_at": "2099-01-01T00:00:00Z",
+            "pins": [{"repo": "o/r", "pr": 7, "branch": "fix/one", "head": head}]})
+        .to_string(),
     )
     .unwrap();
     let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
