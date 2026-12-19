@@ -149,6 +149,54 @@ fn a_background_read_at_the_reserve_is_refused_and_sends_nothing() {
     assert_eq!(code, Some(0), "a key run reads inside the reserve: {err}");
 }
 
+/// The most REST requests one pass may send: the check runs, a job and a log read for each of at
+/// most 10 jobs, the runners (`gh_checks::WORST_CASE`).
+const WORST_CASE: u64 = 22;
+
+#[test]
+fn a_background_read_whose_worst_case_reaches_the_reserve_is_refused_and_sends_nothing() {
+    let runs = json!({"total_count": 2, "check_runs": [
+        run(11, "unit", "completed", json!("failure")), run(12, "lint", "completed", json!("failure"))]});
+    let w = World::new(1500 + 1, runs.clone(), LOG, json!({}), json!({}));
+    let (code, out, err) = w.cake(&["--github-repo", "o/r", "--head", HEAD]);
+    assert_eq!((code, out.as_str()), (Some(75), ""), "{err}");
+    assert!(err.contains("may send up to 22 REST requests") && err.contains("nothing was sent"), "{err}");
+    assert_eq!(w.calls().len(), 1, "only the rate limit was read: {:?}", w.calls());
+    let w = World::new(1500 + WORST_CASE, runs, LOG, json!({}), json!({}));
+    let (code, _, err) = w.cake(&["--github-repo", "o/r", "--head", HEAD]);
+    assert_eq!(code, Some(0), "the reserve plus the worst case is enough: {err}");
+    let calls = w.calls();
+    assert_eq!(calls.len(), 4, "the rate limit, the check runs, two logs: {calls:?}");
+}
+
+#[test]
+fn a_secret_in_a_failed_jobs_log_is_redacted_in_the_text_and_the_json() {
+    // built at run time, so no whole token sits in the source
+    let token = format!("gh{}_{}", "s", "Zx9".repeat(10));
+    let log = format!(
+        "2026-12-19T04:25:00.1000000Z Run deploy\n\
+         2026-12-19T04:25:01.0000000Z GITHUB_TOKEN: {token}\n\
+         2026-12-19T04:25:01.0000000Z   DB_PASSWORD=hunter2-not-real\n\
+         2026-12-19T04:25:01.0000000Z fatal: could not read from https://deploy:s3cretpass@example.com/r.git\n\
+         2026-12-19T04:25:02.0000000Z         FAIL [   0.004s] cake::deploy uses_{token}\n"
+    );
+    let runs = json!({"total_count": 1, "check_runs": [run(11, "deploy", "completed", json!("failure"))]});
+    let w = World::new(4000, runs, &log, json!({}), json!({}));
+    let (code, out, err) = w.cake(&["--github-repo", "o/r", "--head", HEAD]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, json_out, err) = w.cake(&["--github-repo", "o/r", "--head", HEAD, "--json"]);
+    assert_eq!(code, Some(0), "{err}");
+    for o in [&out, &json_out] {
+        assert!(!o.contains(&token) && !o.contains("hunter2") && !o.contains("s3cretpass"), "{o}");
+        assert!(o.contains("GITHUB_TOKEN: [redacted]") && o.contains("DB_PASSWORD=[redacted]"), "{o}");
+        assert!(o.contains("https://[redacted]@example.com/r.git"), "{o}");
+        assert!(o.contains("redacted, best effort"), "{o}");
+    }
+    assert!(out.contains("failed tests: cake::deploy uses_[redacted]"), "{out}");
+    let a: Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(a["checks"][0]["failed_tests"], json!(["cake::deploy uses_[redacted]"]));
+}
+
 #[test]
 fn a_head_that_is_not_a_full_sha_sends_nothing() {
     let w = World::new(4000, json!({}), "", json!({}), json!({}));

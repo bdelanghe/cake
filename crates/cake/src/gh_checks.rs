@@ -9,8 +9,14 @@
 //! registered runners carry them, are online and are idle.
 //!
 //! It reads only, through REST, and spends only under `cake budget`'s rule, as `cake gh read`
-//! does (gh_read.rs): `GET /rate_limit` first, and a background read that would cut into the REST
-//! pool's reserve is refused before anything is sent, exit 75.
+//! does (gh_read.rs): `GET /rate_limit` first, and a read is cleared only when the REST pool
+//! covers its worst case, [`WORST_CASE`] requests, with every one of them passing that rule; a
+//! background read that would cut into the reserve is refused before anything is sent, exit 75.
+//! The pass never sends more than it was cleared for: past that it stops and says what it read.
+//!
+//! Every log line and failing test name is passed through [`redact`] before it is printed or put
+//! in JSON: tokens, keys, passwords and URL userinfo are masked as `[redacted]`. This is best
+//! effort, by pattern; it is not a guarantee that a log holds no secret.
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -22,6 +28,16 @@ use crate::gh_read::{REFUSED, may_spend, owner_name};
 pub const MAX_LOG_LINES: usize = 60;
 /// At most this many job reads (a failed job's log, a queued job's labels) in one pass.
 pub const MAX_JOB_READS: usize = 10;
+/// The most REST requests one pass may send, cleared before the first: the check runs, a job
+/// read and a log read for each of at most [`MAX_JOB_READS`] jobs, and the runners.
+pub const WORST_CASE: u64 = 1 + 2 * MAX_JOB_READS as u64 + 1;
+/// What a masked secret reads as.
+const REDACTED: &str = "[redacted]";
+/// A `key=value` or `key: value` whose key has one of these (case aside) has its value masked.
+const SECRET_KEYS: [&str; 9] =
+    ["token", "secret", "password", "passwd", "api_key", "apikey", "private", "credential", "auth"];
+/// Said with every excerpt, in the text and the JSON.
+const REDACTION: &str = "log excerpts and test names are redacted, best effort";
 /// A log line with one of these is kept, with a few lines around it.
 const MARKS: [&str; 5] = ["panicked", "FAILED", "error", "left:", "right:"];
 /// Lines kept before and after a marked line.
@@ -109,9 +125,11 @@ fn failing_test(line: &str) -> Option<String> {
 
 /// What to show of a failed job's log: its failing tests, each named once, and at most
 /// [`MAX_LOG_LINES`] lines (1-based number, text) from around the marked lines, the last ones
-/// when there are more. A log with no marked line gives its last lines.
+/// when there are more. A log with no marked line gives its last lines. Every line is redacted
+/// first, so the test names are too.
 pub fn excerpt(log: &str) -> (Vec<String>, Vec<(usize, String)>) {
-    let lines: Vec<String> = log.lines().map(plain).collect();
+    let mut pem = false;
+    let lines: Vec<String> = log.lines().map(|l| redact(&plain(l), &mut pem)).collect();
     let mut keep = vec![false; lines.len()];
     let mut tests: Vec<String> = vec![];
     for (i, l) in lines.iter().enumerate() {
@@ -139,6 +157,278 @@ pub fn excerpt(log: &str) -> (Vec<String>, Vec<(usize, String)>) {
         kept.drain(..kept.len() - MAX_LOG_LINES);
     }
     (tests, kept)
+}
+
+/// One log line, or a test name, with what looks like a secret masked as `[redacted]`, the key
+/// name kept: GitHub, AWS and Stripe keys; `Bearer` and `Authorization:` values; the values of
+/// `KEY=value`, `key: value` and `"key": "value"` pairs whose key names a token, secret, password,
+/// private key, credential or auth; the userinfo of a `scheme://user:pass@host` URL; and a run of
+/// 32 or more base64 or hex characters right after `=` or `:`. A line of a PEM private key block
+/// is masked whole; `pem` carries whether the line before was inside one. Best effort, by
+/// pattern: it masks what it recognises, no more.
+pub fn redact(line: &str, pem: &mut bool) -> String {
+    if *pem || (line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----")) {
+        *pem = !(line.contains("-----END ") && line.contains("PRIVATE KEY-----"));
+        return REDACTED.to_string();
+    }
+    let line = userinfo(line);
+    let line = known_tokens(&line);
+    let line = after_word(&line, "bearer ", |c| c.is_ascii_whitespace() || c == b'"' || c == b'\'');
+    let line = after_word(&line, "authorization:", |c| c == b'"' || c == b'\'');
+    let line = key_values(&line);
+    high_entropy(&line)
+}
+
+/// `line` with each byte range of `spans` (in order, not overlapping) replaced by `[redacted]`.
+fn mask(line: &str, spans: &[(usize, usize)]) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    for &(from, to) in spans {
+        out.push_str(&line[at..from]);
+        out.push_str(REDACTED);
+        at = to;
+    }
+    out.push_str(&line[at..]);
+    out
+}
+
+fn is_word(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// The userinfo of each `scheme://userinfo@host` masked.
+fn userinfo(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut spans = vec![];
+    let mut from = 0;
+    while let Some(at) = line[from..].find("://") {
+        let start = from + at + 3;
+        let end = start
+            + b[start..]
+                .iter()
+                .take_while(|&&c| !c.is_ascii_whitespace() && !b"/?#\"'<>".contains(&c))
+                .count();
+        if let Some(a) = line[start..end].rfind('@')
+            && a > 0
+        {
+            spans.push((start, start + a));
+        }
+        from = end;
+    }
+    mask(line, &spans)
+}
+
+/// GitHub tokens (`gh[pousr]_` and `github_pat_`), AWS access keys (`AKIA`) and Stripe secret and
+/// restricted keys (`sk_` and `rk_`, live or test) masked.
+fn known_tokens(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut spans = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        match token_at(b, i) {
+            Some(end) => {
+                spans.push((i, end));
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    mask(line, &spans)
+}
+
+/// The end of a known kind of token that starts at `i`, if one does.
+fn token_at(b: &[u8], i: usize) -> Option<usize> {
+    let rest = &b[i..];
+    let run = |from: usize, ok: fn(u8) -> bool| {
+        from + rest[from..].iter().take_while(|&&c| ok(c)).count()
+    };
+    if rest.len() > 4 && rest.starts_with(b"gh") && b"pousr".contains(&rest[2]) && rest[3] == b'_' {
+        let end = run(4, |c| c.is_ascii_alphanumeric());
+        if end - 4 >= 20 {
+            return Some(i + end);
+        }
+    }
+    if rest.starts_with(b"github_pat_") {
+        let end = run(11, is_word);
+        if end - 11 >= 20 {
+            return Some(i + end);
+        }
+    }
+    if rest.starts_with(b"AKIA") {
+        let end = run(4, |c| c.is_ascii_digit() || c.is_ascii_uppercase());
+        if end - 4 >= 16 {
+            return Some(i + end);
+        }
+    }
+    // a word boundary before a Stripe key, so a test named `disk_test_x` keeps its name
+    let stripe = ["sk_live_", "sk_test_", "rk_live_", "rk_test_"];
+    if (i == 0 || !is_word(b[i - 1])) && stripe.iter().any(|p| rest.starts_with(p.as_bytes())) {
+        let end = run(8, is_word);
+        if end > 8 {
+            return Some(i + end);
+        }
+    }
+    None
+}
+
+/// The value after each `word` (lower case; matched case aside, then any spaces) masked, up to
+/// the first byte `stop` says ends it.
+fn after_word(line: &str, word: &str, stop: fn(u8) -> bool) -> String {
+    let lower = line.to_ascii_lowercase();
+    let b = line.as_bytes();
+    let mut spans = vec![];
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(word) {
+        let start = from + at + word.len();
+        let start = start + b[start..].iter().take_while(|&&c| c == b' ').count();
+        let end = start + b[start..].iter().take_while(|&&c| !stop(c)).count();
+        if end > start {
+            spans.push((start, end));
+        }
+        from = end;
+    }
+    mask(line, &spans)
+}
+
+/// The values of `KEY=value`, `key: value` and `"key": "value"` pairs whose key has one of
+/// [`SECRET_KEYS`] masked. A quoted value is masked to its closing quote; a bare one to the next
+/// space, comma, semicolon, quote or closing bracket. `==`, `!=`, `::` and `://` are not pairs.
+fn key_values(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut spans = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let next = b.get(i + 1).copied();
+        let prev = if i > 0 { Some(b[i - 1]) } else { None };
+        let pair = match c {
+            b'=' => next != Some(b'=') && !prev.is_some_and(|p| b"=!<>".contains(&p)),
+            b':' => !matches!(next, Some(b':' | b'/')) && prev != Some(b':'),
+            _ => false,
+        };
+        if !pair {
+            i += 1;
+            continue;
+        }
+        let mut k = i;
+        while k > 0 && b[k - 1] == b' ' {
+            k -= 1;
+        }
+        if k > 0 && (b[k - 1] == b'"' || b[k - 1] == b'\'') {
+            k -= 1;
+        }
+        let key_end = k;
+        while k > 0 && (is_word(b[k - 1]) || b[k - 1] == b'.' || b[k - 1] == b'-') {
+            k -= 1;
+        }
+        let key = line[k..key_end].to_ascii_lowercase();
+        if !SECRET_KEYS.iter().any(|s| key.contains(s)) {
+            i += 1;
+            continue;
+        }
+        let mut v = i + 1;
+        while v < b.len() && b[v] == b' ' {
+            v += 1;
+        }
+        let (start, end) = match b.get(v) {
+            Some(&(q @ (b'"' | b'\''))) => {
+                let close = b[v + 1..].iter().position(|&c| c == q).map_or(b.len(), |p| v + 1 + p);
+                (v + 1, close)
+            }
+            _ => {
+                let bare = b[v..]
+                    .iter()
+                    .take_while(|&&c| !c.is_ascii_whitespace() && !b",;})]\"'".contains(&c))
+                    .count();
+                (v, v + bare)
+            }
+        };
+        if end > start && !line[start..].starts_with(REDACTED) {
+            spans.push((start, end));
+        }
+        i = end.max(i + 1);
+    }
+    mask(line, &spans)
+}
+
+/// A run of 32 or more base64 or hex characters, with a digit and a letter in it, right after
+/// `=` or `:` (and any spaces and an opening quote) masked.
+fn high_entropy(line: &str) -> String {
+    let b = line.as_bytes();
+    let b64 = |c: u8| c.is_ascii_alphanumeric() || b"+/_-".contains(&c);
+    let mut spans = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'=' && b[i] != b':' {
+            i += 1;
+            continue;
+        }
+        let mut s = i + 1;
+        while s < b.len() && b[s] == b' ' {
+            s += 1;
+        }
+        if s < b.len() && (b[s] == b'"' || b[s] == b'\'') {
+            s += 1;
+        }
+        let run = b[s..].iter().take_while(|&&c| b64(c)).count();
+        let pad = b[s + run..].iter().take_while(|&&c| c == b'=').count();
+        let r = &b[s..s + run];
+        if run >= 32 && r.iter().any(u8::is_ascii_digit) && r.iter().any(u8::is_ascii_alphabetic) {
+            spans.push((s, s + run + pad));
+            i = s + run + pad;
+        } else {
+            i += 1;
+        }
+    }
+    mask(line, &spans)
+}
+
+/// Whether `who` may send up to `n` REST requests now: each of them must pass [`may_spend`]'s
+/// rule, so the REST pool, less the first `n - 1`, must still allow one more.
+pub fn may_spend_up_to(
+    pools: &[budget::Pool],
+    n: u64,
+    who: budget::Caller,
+    now: u64,
+) -> Result<(), String> {
+    may_spend(pools, "rest", who, now)?;
+    let Some(pool) = pools.iter().find(|p| p.name == "rest") else {
+        return Err("GitHub's rate limit names no REST pool; nothing was sent".into());
+    };
+    let before_last = n.saturating_sub(1);
+    let last = budget::Pool { remaining: pool.remaining.saturating_sub(before_last), ..pool.clone() };
+    match budget::verdict(&last, who) {
+        budget::Verdict::Go => Ok(()),
+        budget::Verdict::Wait { .. } => {
+            let floor = match who {
+                budget::Caller::KeyRun => 0,
+                budget::Caller::Background => budget::reserve_of(pool),
+            };
+            Err(format!(
+                "the shared GitHub budget cannot cover this read: it may send up to {n} REST \
+                 requests, and rest has {} of {} left, the last {floor} kept for runs under the \
+                 owner's key; nothing was sent",
+                pool.remaining, pool.limit
+            ))
+        }
+    }
+}
+
+/// The REST requests a pass was cleared to send, and how many it has sent.
+struct Spend {
+    cleared: u64,
+    sent: u64,
+}
+
+impl Spend {
+    /// Count one more request, or `false` when it would go beyond what was cleared.
+    fn take(&mut self) -> bool {
+        if self.sent >= self.cleared {
+            return false;
+        }
+        self.sent += 1;
+        true
+    }
 }
 
 /// The repository's runners (a `GET .../actions/runners` answer) that carry every label in
@@ -184,11 +474,21 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
     let pools = budget::read(&url).map_err(|e| {
         anyhow!("cake gh checks: could not read GitHub's rate limit ({e}); nothing was sent")
     })?;
-    if let Err(why) = may_spend(&pools, "rest", who, now) {
+    // cleared once, for the worst case, before the first request; never more is sent
+    if let Err(why) = may_spend_up_to(&pools, WORST_CASE, who, now) {
         eprintln!("cake gh checks: {why}");
         return Ok(REFUSED);
     }
+    let mut spend = Spend { cleared: WORST_CASE, sent: 0 };
+    let mut stopped = None;
+    let stop = |left: &str| {
+        format!(
+            "stopped before {left}: it would send more than the {WORST_CASE} REST requests the \
+             budget was cleared for; what was read is above"
+        )
+    };
     let client = cake_gh::client::Client::ambient(&url);
+    spend.take();
     let runs = crate::gh_get(
         &client,
         &format!("/repos/{repo}/commits/{head}/check-runs?per_page=100"),
@@ -200,6 +500,10 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
         let Some(id) = c["id"].as_u64() else { continue };
         if (!failed(c) && !queued(c)) || reads == MAX_JOB_READS {
             continue;
+        }
+        if !spend.take() {
+            stopped = Some(stop("the rest of the jobs"));
+            break;
         }
         reads += 1;
         if failed(c) {
@@ -223,7 +527,9 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
             waiting = true;
         }
     }
-    if waiting {
+    if waiting && !spend.take() {
+        stopped.get_or_insert_with(|| stop("the runners"));
+    } else if waiting {
         let path = format!("/repos/{repo}/actions/runners?per_page=100");
         let runners = crate::gh_get(&client, &path);
         for c in out.iter_mut().filter(|c| c["labels"].is_array()) {
@@ -241,12 +547,17 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
             };
         }
     }
-    let a = json!({
+    let excerpts = out.iter().any(|c| c["log"].is_array() || c["failed_tests"].is_array());
+    let mut a = json!({
         "repo": repo,
         "head": head,
         "total_count": runs["total_count"],
         "checks": out,
+        "redaction": REDACTION,
     });
+    if let Some(s) = &stopped {
+        a["stopped"] = json!(s);
+    }
     if as_json {
         println!("{a}");
         return Ok(0);
@@ -288,6 +599,12 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
             };
             println!("  asks for: {}; {runners}", asks.join(", "));
         }
+    }
+    if excerpts {
+        println!("({REDACTION}: `{REDACTED}` marks what looked like a secret)");
+    }
+    if let Some(s) = &stopped {
+        println!("{s}");
     }
     Ok(0)
 }
@@ -384,5 +701,128 @@ mod tests {
         assert_eq!(runners_for(&asks, &runners), json!({"registered": 3, "online": 2, "idle": ["b"]}));
         let hosted = vec!["ubuntu-latest".to_string()];
         assert_eq!(runners_for(&hosted, &runners), json!({"registered": 0, "online": 0, "idle": []}));
+    }
+
+    #[test]
+    fn a_read_is_cleared_only_when_its_worst_case_keeps_the_reserve() {
+        let pools = |rest: u64| {
+            vec![Pool { name: "rest".into(), limit: 5000, remaining: rest, reset: 1_797_002_411 }]
+        };
+        assert_eq!(WORST_CASE, 22, "the check runs, a job and a log read for 10 jobs, the runners");
+        let bg = |rest: u64| may_spend_up_to(&pools(rest), WORST_CASE, Caller::Background, NOW);
+        let key = |rest: u64| may_spend_up_to(&pools(rest), WORST_CASE, Caller::KeyRun, NOW);
+        assert!(bg(1500 + WORST_CASE).is_ok());
+        let why = bg(1500 + WORST_CASE - 1).unwrap_err();
+        assert!(why.contains("may send up to 22 REST requests"), "{why}");
+        assert!(why.ends_with("nothing was sent"), "{why}");
+        assert!(bg(1501).is_err());
+        assert!(bg(1500).unwrap_err().contains("the shared GitHub budget is spent"));
+        assert!(key(WORST_CASE).is_ok() && key(WORST_CASE - 1).is_err());
+    }
+
+    #[test]
+    fn a_pass_never_sends_more_than_it_was_cleared_for() {
+        let mut spend = Spend { cleared: 2, sent: 0 };
+        assert!(spend.take() && spend.take());
+        assert!(!spend.take() && !spend.take());
+        assert_eq!(spend.sent, 2);
+    }
+
+    /// `redact` on one line, outside a PEM block.
+    fn r(line: &str) -> String {
+        redact(line, &mut false)
+    }
+
+    #[test]
+    fn redact_masks_github_aws_and_stripe_keys() {
+        // built at run time, so no whole key sits in the source
+        let gh = format!("gh{}_{}", "p", "A1b2C3d4".repeat(3));
+        let gho = format!("gh{}_{}", "o", "Zz9".repeat(7));
+        let pat = format!("github_{}_{}", "pat", "11AB_cd".repeat(4));
+        let akia = format!("AK{}{}", "IA", "ABCDEFGH23456789");
+        let sk = format!("sk_{}_{}", "live", "abc123");
+        let rk = format!("rk_{}_{}", "test", "xyz");
+        assert_eq!(r(&format!("using {gh} to fetch")), "using [redacted] to fetch");
+        assert_eq!(r(&format!("({gho})")), "([redacted])");
+        assert_eq!(r(&format!("pat {pat} end")), "pat [redacted] end");
+        assert_eq!(r(&format!("aws {akia} ok")), "aws [redacted] ok");
+        assert_eq!(r(&format!("stripe {sk}, {rk}")), "stripe [redacted], [redacted]");
+        assert_eq!(r("ghp_short and a_disk_test_name"), "ghp_short and a_disk_test_name");
+    }
+
+    #[test]
+    fn redact_masks_bearer_and_authorization_values() {
+        assert_eq!(
+            r("curl -H \"Authorization: token abc123\" https://api.github.com"),
+            "curl -H \"Authorization: [redacted]\" https://api.github.com"
+        );
+        assert_eq!(r("Bearer eyJhbGciOi.payload.sig rest"), "Bearer [redacted] rest");
+        assert_eq!(r("authorization: Bearer abc"), "authorization: [redacted]");
+    }
+
+    #[test]
+    fn redact_masks_the_values_of_secret_keys_and_keeps_the_keys() {
+        assert_eq!(r("DB_PASSWORD=hunter2 next"), "DB_PASSWORD=[redacted] next");
+        assert_eq!(r("Auth_Token = abc"), "Auth_Token = [redacted]");
+        assert_eq!(r("  api_key: abc"), "  api_key: [redacted]");
+        assert_eq!(
+            r(r#"{"client_secret": "x y", "name": "n"}"#),
+            r#"{"client_secret": "[redacted]", "name": "n"}"#
+        );
+        assert_eq!(r("PRIVATE_KEY_PATH='/k'"), "PRIVATE_KEY_PATH='[redacted]'");
+        for kept in ["cake::auth::a_test", "if token == other", "name=n", "error: bad"] {
+            assert_eq!(r(kept), kept);
+        }
+    }
+
+    #[test]
+    fn redact_masks_url_userinfo() {
+        assert_eq!(
+            r("fetching https://deploy:s3cret@example.com/r.git"),
+            "fetching https://[redacted]@example.com/r.git"
+        );
+        let kept = "git@github.com:o/r and https://example.com/a@b";
+        assert_eq!(r(kept), kept, "no userinfo: an scp-style remote, an @ in the path");
+    }
+
+    #[test]
+    fn redact_masks_a_long_random_run_after_a_separator() {
+        let hex = "0123456789abcdef".repeat(2) + "01234567";
+        assert_eq!(r(&format!("sha: {hex}")), "sha: [redacted]");
+        assert_eq!(r(&format!("x=\"{hex}==\"")), "x=\"[redacted]\"");
+        let path = "PATH=/home/runner/work/cake/cake/target/debug";
+        assert_eq!(r(path), path, "a path has no digit");
+        assert_eq!(r("x=short1"), "x=short1");
+    }
+
+    #[test]
+    fn redact_drops_every_line_of_a_private_key_block() {
+        let mut pem = false;
+        let lines = [
+            "before",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEA",
+            "-----END RSA PRIVATE KEY-----",
+            "after",
+        ];
+        let out: Vec<String> = lines.iter().map(|l| redact(l, &mut pem)).collect();
+        assert_eq!(out, ["before", "[redacted]", "[redacted]", "[redacted]", "after"]);
+        assert!(!pem);
+    }
+
+    #[test]
+    fn redact_is_idempotent_and_reaches_the_test_names() {
+        for line in [
+            "curl -H \"Authorization: token abc123\" https://api.github.com",
+            "DB_PASSWORD=hunter2 next",
+            "fetching https://deploy:s3cret@example.com/r.git",
+        ] {
+            assert_eq!(r(&r(line)), r(line), "{line}");
+        }
+        let gh = format!("gh{}_{}", "s", "Zx9".repeat(10));
+        let log = format!("        FAIL [   0.004s] cake::deploy uses_{gh}\n");
+        let (tests, lines) = excerpt(&log);
+        assert_eq!(tests, ["cake::deploy uses_[redacted]"]);
+        assert!(!lines.iter().any(|(_, t)| t.contains(&gh)), "{lines:?}");
     }
 }
