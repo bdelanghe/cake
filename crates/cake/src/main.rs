@@ -31,6 +31,7 @@ mod release;
 mod runs;
 mod standing;
 mod stood;
+mod timing;
 mod watch;
 mod wip_push;
 
