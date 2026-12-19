@@ -1670,8 +1670,9 @@ fn a_branch_a_live_sign_pins_moves_only_under_that_sign() {
     assert!(!o.status.success(), "{}", all(&o));
     let said = out(&o);
     assert!(
+        // the proof taken before the first write refuses it: nothing is signed or sent
         said.starts_with(&format!(
-            "stopped: 7 cake land: o/r fix/one is pinned by sign {APPROVAL} (approved)"
+            "stopped: 7 cake land (before the signature): o/r fix/one is pinned by sign {APPROVAL} (approved)"
         )),
         "{said}"
     );
