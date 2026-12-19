@@ -14,14 +14,15 @@
 //! branch = "wip/dana"
 //! ```
 //!
-//! A run with `gh_user` is started through `sh`, which sets `GH_TOKEN` from `gh auth token --user
-//! <gh_user>` for that run alone: cake itself never reads, holds or prints the token, and the
+//! A run with `gh_user` reads `gh auth token --user <gh_user>` through the pinned gh and sets
+//! `GH_TOKEN` for that one child alone: cake itself never reads, holds or prints the token, and the
 //! active gh account is never switched. The wip branch and the PR author stay the active login's
 //! (`--as`), whichever token reads.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use cake_core::pinned_tools::{account_home, cake_self, sealed_gh};
 use serde::Deserialize;
 
 #[derive(Debug, Default, Deserialize)]
@@ -112,15 +113,29 @@ pub fn shop_args(b: &Bakehouse, login: &str, out: &Path, github: &str) -> Vec<St
     a
 }
 
-/// The `sh` script that runs `"$@"` with `GH_TOKEN` from `gh auth token --user "$0"` (`$CAKE_GH`,
-/// default `gh`, as the client runs); a failed token lookup fails the run without starting it.
-pub const WITH_TOKEN: &str = "t=$(\"${CAKE_GH:-gh}\" auth token --user \"$0\") || exit 1; GH_TOKEN=$t; export GH_TOKEN; exec \"$@\"";
+/// What a `cake shop` child gets from this process (everything else is cleared, see
+/// `pinned_tools::cake_self`): `HOME` for the child's own lookups, `CAKE_GITHUB` (the API base),
+/// `CAKE_GH` (a stand-in gh, honoured by test builds only), and the hub key variables. `GH_TOKEN`
+/// is set explicitly, for a `gh_user` run alone, never passed through.
+const SHOP_PASS: &[&str] = &["HOME", "CAKE_GITHUB", "CAKE_GH", "CAKE_HUB_KEY_FILE", "CAKE_HUB_KEY"];
+
+/// The token of `gh auth token --hostname github.com --user <user>`, read through the given
+/// (sealed) gh; `None` when the lookup fails or prints nothing, so the run is not started.
+fn user_token(mut gh: std::process::Command, user: &str) -> Option<String> {
+    let out = gh
+        .args(["auth", "token", "--hostname", "github.com", "--user", user])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !t.is_empty()).then_some(t)
+}
 
 /// Runs one `cake shop` per bakehouse of `targets` into `out` (default: the targets file's
 /// directory, where `cake serve ui` looks). Every bakehouse is tried; the ones that failed are
 /// named in the error.
 pub fn run(
-    cake: &Path,
     targets: &Path,
     out: Option<PathBuf>,
     login: &str,
@@ -133,18 +148,19 @@ pub fn run(
     let mut failed = vec![];
     for b in bakehouses(&f) {
         let args = shop_args(&b, login, &dir, github);
+        // The child is this cake (`cake_self`), passed `SHOP_PASS` only.
         let status = match &b.gh_user {
-            Some(u) => std::process::Command::new("sh")
-                .arg("-c")
-                .arg(WITH_TOKEN)
-                .arg(u)
-                .arg(cake)
-                .args(&args)
-                .status(),
-            None => std::process::Command::new(cake).args(&args).status(),
+            Some(u) => match sealed_gh(&account_home()?)
+                .ok()
+                .and_then(|gh| user_token(gh, u))
+            {
+                Some(t) => cake_self(SHOP_PASS)?.env("GH_TOKEN", t).args(&args).status().ok(),
+                None => None,
+            },
+            None => cake_self(SHOP_PASS)?.args(&args).status().ok(),
         };
         match status {
-            Ok(s) if s.success() => done.push(b.owner),
+            Some(s) if s.success() => done.push(b.owner),
             _ => failed.push(b.owner),
         }
     }
@@ -248,35 +264,20 @@ recent_days = 21
     }
 
     #[test]
-    fn the_token_wrapper_runs_the_command_with_the_named_users_token_and_stops_when_there_is_none()
-    {
+    fn the_token_lookup_names_the_user_and_yields_nothing_when_there_is_none() {
         let dir = tempfile::tempdir().unwrap();
         let gh = dir.path().join("gh");
         std::fs::write(
             &gh,
-            "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"auth token --user acme-reader\" ] && echo tok-$4\n",
+            "#!/bin/sh\n[ \"$1 $2 $3 $4 $5 $6\" = \"auth token --hostname github.com --user acme-reader\" ] && echo tok-$6\n",
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let run = |user: &str| {
-            std::process::Command::new("sh")
-                .args([
-                    "-c",
-                    WITH_TOKEN,
-                    user,
-                    "sh",
-                    "-c",
-                    "printf %s \"$GH_TOKEN\"",
-                ])
-                .env("CAKE_GH", &gh)
-                .env_remove("GH_TOKEN")
-                .output()
-                .unwrap()
-        };
-        let ok = run("acme-reader");
-        assert!(ok.status.success());
-        assert_eq!(String::from_utf8_lossy(&ok.stdout), "tok-acme-reader");
-        assert!(!run("someone-else").status.success());
+        assert_eq!(
+            user_token(std::process::Command::new(&gh), "acme-reader").as_deref(),
+            Some("tok-acme-reader")
+        );
+        assert_eq!(user_token(std::process::Command::new(&gh), "someone-else"), None);
     }
 }

@@ -44,7 +44,6 @@
 //! `stand = true`, and keeps the outcome as the target's [`RECORD`].
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -101,6 +100,13 @@ pub fn write_record(w: &Wip, v: &serde_json::Value) -> Result<()> {
     std::fs::rename(&tmp, &at).with_context(|| format!("write {}", at.display()))?;
     Ok(())
 }
+
+/// Variables the re-iced child cake gets back (see `cake_self`).
+const STAND_PASS: &[&str] = &[
+    "HOME", "USER", "XDG_STATE_HOME", "RUNS_DIR", "SSH_AUTH_SOCK", "CHITIN_STATE_DIR", "CAKE_CHITIN", "CAKE_GH",
+    "CAKE_GITHUB", "CAKE_LAND_REMOTE", "CAKE_TARGETS", "CAKE_MIRRORS", "CAKE_NAMES_DIR", "CAKE_HEAD_BAKERS",
+    "CAKE_VOID_APPROVALS", "CAKE_HUB_KEY_FILE", "CAKE_HUB_KEY",
+];
 
 pub struct Opts<'a> {
     /// the cake binary, for the re-ice
@@ -245,7 +251,7 @@ impl Outcome {
 }
 
 fn git(dir: &Path, a: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(dir).args(a).output()?;
+    let o = cake_core::pinned_tools::account_git_for(a)?.arg("-C").arg(dir).args(a).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -424,7 +430,9 @@ fn reice(w: &Wip, o: &Opts, stand: &str, tip: &str) -> Result<bool> {
         tip.to_string(),
     ];
     let call = |verb: &[&str]| -> Result<()> {
-        let out = Command::new(o.cake)
+        // cake re-running itself (`cake_self`; `o.cake` only matters in a test build). Passed back:
+        // STAND_PASS, the same state and stand-in variables a detached run gets; no token, no GIT_*.
+        let out = cake_core::pinned_tools::cake_self_or_stand_in(o.cake, STAND_PASS)?
             .current_dir(&w.clone)
             .args(verb)
             .args(&common)

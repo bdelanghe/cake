@@ -147,13 +147,9 @@ impl Sources for Stores {
 
     fn keyring(&self, account: &str) -> Result<Option<String>> {
         // the keyring alone: no token or host of the caller's decides which one gh answers with
-        let out = std::process::Command::new("gh")
+        // sealed gh: its environment is cleared, so no GH_TOKEN, GITHUB_TOKEN or GH_HOST gets in
+        let out = cake_core::pinned_tools::sealed_gh(&cake_core::pinned_tools::account_home()?)?
             .args(["auth", "token", "--hostname", TOKEN_HOST, "--user", account])
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN")
-            .env_remove("GH_ENTERPRISE_TOKEN")
-            .env_remove("GITHUB_ENTERPRISE_TOKEN")
-            .env_remove("GH_HOST")
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()

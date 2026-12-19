@@ -8,7 +8,6 @@
 //! `$XDG_STATE_HOME/cake-serve/ui/targets.toml` (`~/.local/state` without the variable) when it exists.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -58,7 +57,8 @@ pub struct Report {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
-    let o = Command::new("git")
+    let o = cake_core::pinned_tools::account_git()
+        .ok()?
         .arg("-C")
         .arg(repo)
         .args(args)

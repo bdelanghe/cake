@@ -17,7 +17,6 @@
 //!   request it would make.
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -52,7 +51,7 @@ pub struct Outcome {
 }
 
 fn git(repo: &Path, a: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(repo).args(a).output()?;
+    let o = cake_core::pinned_tools::account_git_for(a)?.arg("-C").arg(repo).args(a).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -140,7 +139,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         Some(there) if there == local => None,
         lease => {
             if let Some(there) = lease {
-                let ff = Command::new("git")
+                let ff = cake_core::pinned_tools::account_git()?
                     .arg("-C")
                     .arg(o.repo)
                     .args(["merge-base", "--is-ancestor", there, &local])
