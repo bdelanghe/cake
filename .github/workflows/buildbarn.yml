@@ -1,0 +1,115 @@
+name: buildbarn
+# cake's smallest Bazel test, //:cake_sign (cargo test -p cake-sign), in two jobs. It widens to //... once the path is
+# proven end to end.
+#
+# pr: every pull request, on cake's PR runner (pr-untrusted). It has NO credential and no Buildbarn cache: the job
+#     names no environment and reads no secret, so PR-controlled Bazel code has nothing to read and cannot write the
+#     shared cache. --config=cargo lets Bazel download the pinned Rust and vendor the crates.
+#
+# cache: push to main only, on a main-only runner (main-trusted: its own user, and a job gate that refuses any
+#     pull_request or any workflow file that is not main's). It names the environment "buildbarn", whose deployment
+#     branch rule allows main alone (GitHub enforces it), so it alone gets BUILDBARN_TOKEN, and uploads to Alex's
+#     Buildbarn cache (the Planar box bb-cache) come only from main. No local fallback: an unreachable cache fails the
+#     job, and a second run after `bazel clean` must report remote cache hits, or the job fails.
+#     cake has no main-trusted runner yet, so this job waits in the queue until one is registered.
+#
+# The token goes only into an rc file in the runner's temp dir (mode 600), never onto a command line, and the file is
+# deleted at the end. Bobby's signed runner set-buildbarn-cache-ci-token puts the secret and the variables there.
+# Not --config=remote: whether remote execution works over a URL token is still open with Alex.
+on:
+  pull_request:
+  push:
+    branches: [ main ]
+
+concurrency:
+  group: buildbarn-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  BAZELISK_URL: https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64
+  BAZELISK_SHA256: 37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1
+
+jobs:
+  pr:
+    # This repository's own branches only: cake is public, and a fork's pull request never reaches a self-hosted runner.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [ self-hosted, linux-x64, pr-untrusted ]
+    timeout-minutes: 45
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch bazelisk v1.31.0 (pinned)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/bazel" "$BAZELISK_URL"
+          echo "$BAZELISK_SHA256  $RUNNER_TEMP/bin/bazel" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/bazel"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: bazel test --config=cargo //:cake_sign (no cache, no credential)
+        run: bazel test --config=cargo //:cake_sign
+
+  cache:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: [ self-hosted, linux-x64, main-trusted ]
+    timeout-minutes: 60
+    environment: buildbarn
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch bazelisk v1.31.0 (pinned)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/bazel" "$BAZELISK_URL"
+          echo "$BAZELISK_SHA256  $RUNNER_TEMP/bin/bazel" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/bazel"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Write the Buildbarn rc file
+        env:
+          BUILDBARN_TOKEN: ${{ secrets.BUILDBARN_TOKEN }}
+          BUILDBARN_CACHE_URL: ${{ vars.BUILDBARN_CACHE_URL }}
+          BUILDBARN_INSTANCE: ${{ vars.BUILDBARN_INSTANCE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BUILDBARN_TOKEN" ] || [ -z "$BUILDBARN_CACHE_URL" ] || [ -z "$BUILDBARN_INSTANCE" ]; then
+            echo "::error::the buildbarn environment lacks BUILDBARN_TOKEN, BUILDBARN_CACHE_URL or BUILDBARN_INSTANCE"
+            exit 1
+          fi
+          rc="$RUNNER_TEMP/buildbarn.bazelrc"
+          umask 077
+          # Read after the workspace's .bazelrc, so these replace barnburner's tunnel address and instance name.
+          # The last two lines take back #428's local fallback: an unreachable cache fails the build.
+          {
+            printf 'build:cache --remote_cache=%s\n' "$BUILDBARN_CACHE_URL"
+            printf 'build:cache --remote_instance_name=%s\n' "$BUILDBARN_INSTANCE"
+            # Quoted: an rc line is split on spaces. The token is [A-Za-z0-9_-] only (planar_url_...).
+            printf 'build:cache "--remote_header=Authorization=Bearer %s"\n' "$BUILDBARN_TOKEN"
+            printf 'build:cache --noremote_local_fallback\n'
+            printf 'build:cache --noincompatible_remote_local_fallback_for_remote_cache\n'
+          } > "$rc"
+          echo "BUILDBARN_RC=$rc" >> "$GITHUB_ENV"
+      - name: bazel test --config=cargo --config=cache //:cake_sign (uploads)
+        run: bazel --bazelrc="$BUILDBARN_RC" test --config=cargo --config=cache //:cake_sign
+      - name: Prove the cache served it (clean, run again, require remote cache hits)
+        run: |
+          set -euo pipefail
+          bazel --bazelrc="$BUILDBARN_RC" clean
+          out="$RUNNER_TEMP/second-run.log"
+          bazel --bazelrc="$BUILDBARN_RC" test --config=cargo --config=cache //:cake_sign 2>&1 | tee "$out"
+          hits=$(grep -Eo '[0-9]+ remote cache hit' "$out" | tail -n 1 | grep -Eo '^[0-9]+' || true)
+          if [ -z "$hits" ] || [ "$hits" -eq 0 ]; then
+            echo "::error::the second run after bazel clean reported no remote cache hits"
+            exit 1
+          fi
+          echo "remote cache hits on the second run: $hits"
+      - name: Remove the rc file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/buildbarn.bazelrc"
