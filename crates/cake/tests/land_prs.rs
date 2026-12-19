@@ -1512,7 +1512,7 @@ fn a_check_the_runner_killed_parks_twice_then_is_final() {
         [
             (1, "parked".to_string(), false),
             (2, "parked".to_string(), false),
-            (3, "stopped".to_string(), true)
+            (3, "spent".to_string(), true)
         ]
     );
     // the spent order is refused before anything is read further
@@ -1580,7 +1580,10 @@ fn a_head_that_moves_just_before_the_merge_is_refused_by_github_and_spends_the_o
     assert!(out(&o).starts_with("stopped: 7 the head moved since it was queued"), "{}", all(&o));
     assert_eq!(
         attempts(&w, &format!("idem.is/land/o/r/7@{h}/{APPROVAL}")),
-        [(1, "stopped".to_string(), false), (2, "stopped".to_string(), true)]
+        [
+            (1, "stopped".to_string(), false),
+            (2, "spent".to_string(), true)
+        ]
     );
     assert_eq!(w.at("main"), base);
 }
@@ -1607,7 +1610,7 @@ fn a_recorded_head_that_is_not_derived_from_the_pinned_head_is_not_resumed() {
     assert_eq!(w.writes(), Vec::<String>::new());
     assert_eq!(
         attempts(&w, &format!("idem.is/land/o/r/7@{h}/{APPROVAL}")),
-        [(1, "stopped".to_string(), true)]
+        [(1, "spent".to_string(), true)]
     );
 }
 
@@ -1645,8 +1648,12 @@ fn a_new_approval_of_an_unchanged_head_is_a_new_order_and_the_spent_one_stays_sp
     );
     let o = w.land_as(&pin, APPROVAL, &["--apply"]);
     assert!(!o.status.success(), "{}", all(&o));
-    assert!(out(&o).starts_with("stopped: 7 a check failed: test=failure"), "{}", all(&o));
-    assert_eq!(attempts(&w, &first), [(1, "stopped".to_string(), true)]);
+    assert!(
+        out(&o).starts_with("stopped: 7 a check failed: test=failure"),
+        "{}",
+        all(&o)
+    );
+    assert_eq!(attempts(&w, &first), [(1, "spent".to_string(), true)]);
     let signed = w.at("fix/one");
     let writes = w.writes();
     // green now; the same approval is spent all the same
@@ -2010,7 +2017,9 @@ fn a_record_of_attempts_that_contradicts_itself_refuses_the_land_and_names_the_l
     let mut other = terms.clone();
     other["signer"] = json!("github");
     let begun = |n: u64| json!({"event": "attempt-begun", "order": order, "attempt": n});
-    let verdict = |n: u64, fin: bool, head: &str, onto: &str, terms: &Value| json!({"event": "attempt", "order": order, "attempt": n, "outcome": "parked", "final": fin, "signed_head": head, "onto": onto, "terms": terms});
+    // a final verdict is a spent one, and no commit is null: what cake itself writes
+    let commit = |c: &str| Some(c.to_string()).filter(|c| !c.is_empty());
+    let verdict = |n: u64, fin: bool, head: &str, onto: &str, terms: &Value| json!({"event": "attempt", "order": order, "attempt": n, "outcome": if fin { "spent" } else { "parked" }, "final": fin, "signed_head": commit(head), "onto": commit(onto), "terms": terms});
     let cases = [
         (
             vec![verdict(1, false, "", "", &terms)],
@@ -2148,7 +2157,7 @@ fn an_unsigned_stopped_order_is_not_run_again_under_another_lander() {
     });
     std::fs::create_dir_all(w.state()).unwrap();
     let begun = json!({"event": "attempt-begun", "order": order, "attempt": 1, "terms": terms});
-    let stopped = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "stopped", "final": false, "signed_head": "", "onto": "", "terms": terms});
+    let stopped = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "stopped", "final": false, "signed_head": null, "onto": null, "terms": terms});
     std::fs::write(
         w.state().join("land.jsonl"),
         format!("{begun}\n{stopped}\n"),
@@ -2193,14 +2202,34 @@ fn a_record_of_attempts_with_a_line_that_cannot_be_read_refuses_the_land() {
     let audit = w.state().join("land.jsonl");
     std::fs::create_dir_all(w.state()).unwrap();
     let begun = json!({"event": "attempt-begun", "order": order, "attempt": 1}).to_string();
-    let spent = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "stopped", "final": true, "signed_head": ""}).to_string();
-    let no_final = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "stopped", "signed_head": ""});
+    let spent = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "spent", "final": true, "signed_head": null}).to_string();
+    let no_final = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "stopped", "signed_head": null});
+    let empty_head = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "parked", "final": false, "signed_head": ""});
+    let bad_onto = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "parked", "final": false, "signed_head": "1".repeat(40), "onto": "2".repeat(39)});
+    let merged_not_final = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "landed", "final": false, "signed_head": "1".repeat(40)});
     for (text, says) in [
         (
             format!("{begun}\n{}\n", &spent[..spent.len() / 2]),
             "land.jsonl: line 2 is not a JSON line",
         ),
-        (format!("{begun}\n{no_final}\n"), "land.jsonl: line 2 (`attempt`) has no `final`"),
+        (
+            format!("{begun}\n{no_final}\n"),
+            "land.jsonl: line 2 (`attempt`) has no `final`",
+        ),
+        // a hand-edited verdict: an empty signed commit is not "none"
+        (
+            format!("{begun}\n{empty_head}\n"),
+            "land.jsonl: line 2 (`attempt`) has a `signed_head` that is not a commit id",
+        ),
+        (
+            format!("{begun}\n{bad_onto}\n"),
+            "land.jsonl: line 2 (`attempt`) has a `onto` that is not a commit id",
+        ),
+        // a landed verdict edited to say it was not final: the outcome says it was
+        (
+            format!("{begun}\n{merged_not_final}\n"),
+            "land.jsonl: line 2 (`attempt`) records `final` false with the outcome `landed`, which is final",
+        ),
     ] {
         std::fs::write(&audit, &text).unwrap();
         let o = w.apply_prs(&pin, &["--lander-sha256", LANDER]);
@@ -2208,6 +2237,9 @@ fn a_record_of_attempts_with_a_line_that_cannot_be_read_refuses_the_land() {
         let said = out(&o);
         assert!(said.starts_with("stopped: 7 "), "{said}");
         assert!(said.contains(says), "{said}");
+        // each would otherwise read as an attempt to resume (an unsigned parked one, or a
+        // landed one not final): an edited record is not resumed, and needs a new sign
+        assert!(said.contains("this needs a new sign"), "{said}");
         assert_eq!(w.signatures(), 0);
         assert_eq!(w.writes(), Vec::<String>::new());
         assert_eq!(w.at("fix/one"), h);
@@ -2226,7 +2258,7 @@ fn a_record_of_attempts_with_a_line_that_cannot_be_read_refuses_the_land() {
     // whole lines of another order, and empty lines: read, and the land goes on
     let other = format!("{order}/a0");
     let begun = json!({"event": "attempt-begun", "order": other, "attempt": 1}).to_string();
-    let spent = json!({"event": "attempt", "order": other, "attempt": 1, "outcome": "stopped", "final": true, "signed_head": ""}).to_string();
+    let spent = json!({"event": "attempt", "order": other, "attempt": 1, "outcome": "spent", "final": true, "signed_head": null}).to_string();
     std::fs::write(&audit, format!("{begun}\n{spent}\n\n\n")).unwrap();
     let o = w.apply_prs(&pin, &["--lander-sha256", LANDER]);
     assert!(o.status.success(), "{}", all(&o));

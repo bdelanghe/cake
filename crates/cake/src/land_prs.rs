@@ -64,6 +64,20 @@ pub const NOT_REACHED: &str = "not-reached";
 /// did not finish in time, checks that could not be read): the order stands, and the same command
 /// resumes it at the wait for checks, on the commit it already signed and pushed.
 pub const PARKED: &str = "parked";
+/// The outcome a final stop is recorded with in `land.jsonl` (a check failed on the change, the
+/// head moved, a stop a person must read): it spends its order.
+pub const SPENT: &str = "spent";
+
+/// Whether a verdict recorded with `outcome` is final, read from the outcome and never from the
+/// record's own `final`: [`LANDED`] and [`SPENT`] are, any other is not.
+pub fn is_final(outcome: &str) -> bool {
+    outcome == LANDED || outcome == SPENT
+}
+
+/// A commit id as a `land.jsonl` records it: exactly 40 lowercase hex digits.
+pub fn recorded_commit(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 const USAGE: &str = "usage: cake land --queue <file.toml> [--approval ID] [--lander-sha256 SHA256] [--check-ceiling N[s|m|h]] [--chitin PATH] [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--approval ID] [--lander-sha256 SHA256] [--check-ceiling N[s|m|h]] [--chitin PATH] [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]";
 
@@ -1995,7 +2009,11 @@ pub fn spent_by(audit: &str, order: &str) -> Option<u64> {
     audit
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .find(|v| v["event"] == "attempt" && v["order"] == order && v["final"] == true)
+        .find(|v| {
+            v["event"] == "attempt"
+                && v["order"] == order
+                && v["outcome"].as_str().is_some_and(is_final)
+        })
         .and_then(|v| v["attempt"].as_u64())
 }
 
@@ -2040,12 +2058,14 @@ pub fn last_attempt(audit: &str, order: &str) -> Option<Value> {
 /// one after the attempt begun before it (the first is 1); any record of the order after its
 /// final verdict (a refusal's own `stopped` line names no order); a signed commit or `onto` that
 /// is not the first signed attempt's; words that are not those recorded with an earlier attempt;
-/// an `attempt-signed` or `attempt-merging` of an attempt not begun, or already ended. Only a
-/// verdict makes its attempt the first that signed; an `attempt-signed` or `attempt-begun` before
-/// one does not: a run that died before its push left the pin on the branch, and the attempt that
-/// resumes it signs under the same sign ([`Land::admit`]). Once one signed, every later line that
-/// names a signed commit or `onto` must name its. `last`: the attempt with the latest verdict,
-/// and `last_outcome` what that verdict says.
+/// an `attempt-signed` or `attempt-merging` of an attempt not begun, or already ended. Whether a
+/// verdict is final is read from its outcome ([`is_final`]). Only a verdict makes its attempt the
+/// first that signed; an `attempt-signed` or `attempt-begun` before one does not: a run that died
+/// before its push left the pin on the branch, and the attempt that resumes it signs under the
+/// same sign ([`Land::admit`]). Once one signed, every later line that names a signed commit or
+/// `onto` must name its. `last`: the attempt with the latest verdict, and `last_outcome` what
+/// that verdict says. `land.jsonl` is local state: a record that cannot be read as consistent
+/// is not resumed, and needs a new sign.
 pub fn order_history(audit: &str, order: &str) -> std::result::Result<Option<Value>, String> {
     let mut begun: BTreeSet<u64> = BTreeSet::new();
     let mut ended: BTreeSet<u64> = BTreeSet::new();
@@ -2098,7 +2118,7 @@ pub fn order_history(audit: &str, order: &str) -> std::result::Result<Option<Val
                         "line {at}: a second verdict of attempt {n} at its order"
                     ));
                 }
-                if v["final"] == true {
+                if v["outcome"].as_str().is_some_and(is_final) {
                     fin = Some(n);
                 }
                 first_verdict.get_or_insert(n);
@@ -2271,21 +2291,20 @@ pub fn audit_lines(audit: &str) -> std::result::Result<(), String> {
         let Some(event) = v["event"].as_str() else {
             return Err(format!("line {at} names no event"));
         };
-        // what each field must be: "text", "count" (a number of 0 or more), "id" or "yes/no"
+        // what each field must be: "text", "words" (text, not empty), "number" (1 or more),
+        // "count" (a number of 0 or more), "id" or "yes/no"
         let need: &[(&str, &str)] = match event {
-            "attempt-begun" => &[("order", "text"), ("attempt", "count")],
+            "attempt-begun" | "attempt-merging" => &[("order", "words"), ("attempt", "number")],
             "attempt-signed" => &[
-                ("order", "text"),
-                ("attempt", "count"),
+                ("order", "words"),
+                ("attempt", "number"),
                 ("signed_head", "text"),
             ],
-            "attempt-merging" => &[("order", "text"), ("attempt", "count")],
             "attempt" => &[
-                ("order", "text"),
-                ("attempt", "count"),
-                ("outcome", "text"),
+                ("order", "words"),
+                ("attempt", "number"),
+                ("outcome", "words"),
                 ("final", "yes/no"),
-                ("signed_head", "text"),
             ],
             "infra-ended" => &[("head", "text"), ("run", "id")],
             "signed" | "pushed" | "merged" | "stopped" => &[("head", "text")],
@@ -2301,6 +2320,8 @@ pub fn audit_lines(audit: &str) -> std::result::Result<(), String> {
         for (field, kind) in need {
             let fits = v.get(*field).is_some_and(|f| match *kind {
                 "text" => f.is_string(),
+                "words" => f.as_str().is_some_and(|t| !t.is_empty()),
+                "number" => f.as_u64().is_some_and(|n| n >= 1),
                 "count" => f.is_u64(),
                 "id" => f.is_i64(),
                 _ => f.is_boolean(),
@@ -2310,6 +2331,40 @@ pub fn audit_lines(audit: &str) -> std::result::Result<(), String> {
                     "line {at} (`{event}`) has no `{field}` of the kind it needs ({kind})"
                 ));
             }
+        }
+        if !matches!(
+            event,
+            "attempt" | "attempt-begun" | "attempt-signed" | "attempt-merging"
+        ) {
+            continue;
+        }
+        // an attempt's commits are absent or whole; an empty one is not "none"
+        for field in ["signed_head", "onto"] {
+            match v.get(field) {
+                None | Some(Value::Null) => {}
+                Some(f) if f.as_str().is_some_and(recorded_commit) => {}
+                Some(f) => {
+                    return Err(format!(
+                        "line {at} (`{event}`) has a `{field}` that is not a commit id (40 lowercase hex digits) nor null: {f}"
+                    ));
+                }
+            }
+        }
+        if event != "attempt" {
+            continue;
+        }
+        // whether it is final is read from its outcome; a record that says otherwise is refused
+        let outcome = v["outcome"].as_str().unwrap_or_default();
+        if v["final"] != is_final(outcome) {
+            return Err(format!(
+                "line {at} (`{event}`) records `final` {} with the outcome `{outcome}`, which is {}",
+                v["final"],
+                if is_final(outcome) {
+                    "final"
+                } else {
+                    "not final"
+                }
+            ));
         }
     }
     Ok(())
@@ -2346,7 +2401,7 @@ impl Land {
                     text.lines().count()
                 ),
                 Err(why) => bail!(
-                    "{}: {why}: a record that cannot be read whole is not known, so this order is refused; nothing was done",
+                    "{}: {why}: a record that cannot be read whole is not known, so this order is refused: this needs a new sign; nothing was done",
                     file.display()
                 ),
             },
@@ -2422,8 +2477,8 @@ impl Land {
             "attempt": number,
             "resumes": o.resumes,
             "head": o.head,
-            "signed_head": o.signed_head.as_deref().unwrap_or(""),
-            "onto": onto,
+            "signed_head": o.signed_head,
+            "onto": Some(onto).filter(|t| !t.is_empty()),
             "terms": terms,
         });
         crate::wip_push::append_line(&file, &line).map_err(|e| {
@@ -2441,10 +2496,11 @@ impl Land {
     }
 
     /// [`order_history`] of `order`, its contradiction a stop that names the file and the line.
+    /// A record that is not whole is refused before this, by [`audit_lines`].
     fn history_of(&self, audit: &str, order: &str) -> std::result::Result<Option<Value>, Stop> {
         order_history(audit, order).map_err(|why| {
             stopped(format!(
-                "{}: {why}: the record of its order {order} contradicts itself, so it is refused (it fails closed); nothing was done",
+                "{}: {why}: the record of its order {order} contradicts itself, so it is refused (it fails closed): this needs a new sign; nothing was done",
                 self.state.join("land.jsonl").display()
             ))
         })
@@ -2460,9 +2516,10 @@ impl Land {
         self.attempt_as(o, &o.state, fin)
     }
 
-    /// [`Land::attempt`], recorded with `outcome` in place of the line's state. With the signed
-    /// commit it records `onto`, the trunk commit that commit stands on (its one parent, empty
-    /// when that cannot be read): a parked attempt resumes only while the trunk is still there.
+    /// [`Land::attempt`], recorded with `outcome` in place of the line's state ([`SPENT`] for a
+    /// final stop). With the signed commit it records `onto`, the trunk commit that commit stands
+    /// on (its one parent; null when that cannot be read, as is a signed commit there is none of): a
+    /// parked attempt resumes only while the trunk is still there.
     fn attempt_as(&self, o: &Outcome, outcome: &str, fin: bool) -> Result<()> {
         let Some(head) = &o.queued_head else { return Ok(()) };
         let order = self.order_of(o.number, head);
@@ -2484,6 +2541,13 @@ impl Land {
                 _ => String::new(),
             },
         };
+        let onto = Some(onto).filter(|t| !t.is_empty());
+        // a final stop is recorded as spent: whether a verdict is final is read from its outcome
+        let outcome = if fin && outcome != LANDED {
+            SPENT
+        } else {
+            outcome
+        };
         let line = json!({
             "time": utc(now()),
             "repo": self.hub.repo,
@@ -2497,7 +2561,7 @@ impl Land {
             "check_waits": o.check_waits,
             "final": fin,
             "head": o.head,
-            "signed_head": signed,
+            "signed_head": o.signed_head,
             "onto": onto,
             "detail": o.detail,
             "terms": terms,
@@ -2729,7 +2793,7 @@ impl Land {
         if prior["onto"].as_str().filter(|o| !o.is_empty()) != Some(tip) {
             return Err("trunk moved or was not recorded; this needs a new sign".to_string());
         }
-        if prior["signed_head"] == "" && prior["head"] != head {
+        if prior["signed_head"].as_str().is_none_or(str::is_empty) && prior["head"] != head {
             return Err("the branch no longer holds the recorded head".to_string());
         }
         if self.under.is_none() || prior["terms"]["approved"] != self.terms["approved"] {
@@ -5001,7 +5065,8 @@ mod tests {
                 .join("\n")
         };
         let begun = |n: u64| json!({"event": "attempt-begun", "order": "x", "attempt": n});
-        let verdict = |n: u64, outcome: &str, fin: bool, head: &str, onto: &str, terms: &Value| json!({"event": "attempt", "order": "x", "attempt": n, "outcome": outcome, "final": fin, "signed_head": head, "onto": onto, "terms": terms});
+        let commit = |c: &str| Some(c.to_string()).filter(|c| !c.is_empty());
+        let verdict = |n: u64, outcome: &str, fin: bool, head: &str, onto: &str, terms: &Value| json!({"event": "attempt", "order": "x", "attempt": n, "outcome": outcome, "final": fin, "signed_head": commit(head), "onto": commit(onto), "terms": terms});
         assert_eq!(order_history("", "x"), Ok(None));
         // begun and not ended: no verdict holds it yet
         assert_eq!(order_history(&lines(&[begun(1)]), "x"), Ok(None));
@@ -5054,7 +5119,7 @@ mod tests {
         // a final verdict, then a refusal's own `stopped` line: whole
         let spent = [
             begun(1),
-            verdict(1, STOPPED, true, "", "", &terms),
+            verdict(1, SPENT, true, "", "", &terms),
             json!({"event": "stopped", "head": A}),
         ];
         assert!(order_history(&lines(&spent), "x").is_ok());
@@ -5091,7 +5156,9 @@ mod tests {
                 .join("\n")
         };
         let begun = |n: u64| json!({"event": "attempt-begun", "order": "x", "attempt": n});
-        let verdict = |n: u64, fin: bool, head: &str, onto: &str, terms: &Value| json!({"event": "attempt", "order": "x", "attempt": n, "outcome": PARKED, "final": fin, "signed_head": head, "onto": onto, "terms": terms});
+        let commit = |c: &str| Some(c.to_string()).filter(|c| !c.is_empty());
+        // a final verdict is a spent one: finality is read from the outcome
+        let verdict = |n: u64, fin: bool, head: &str, onto: &str, terms: &Value| json!({"event": "attempt", "order": "x", "attempt": n, "outcome": if fin { SPENT } else { PARKED }, "final": fin, "signed_head": commit(head), "onto": commit(onto), "terms": terms});
         let signed = |n: u64, head: &str| json!({"event": "attempt-signed", "order": "x", "attempt": n, "signed_head": head});
         for (history, says) in [
             (
@@ -5203,6 +5270,38 @@ mod tests {
                 json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": "no", "signed_head": B}).to_string(),
                 "line 1 (`attempt`) has no `final`",
             ),
+            (
+                json!({"event": "attempt-begun", "order": "", "attempt": 1}).to_string(),
+                "line 1 (`attempt-begun`) has no `order`",
+            ),
+            (
+                json!({"event": "attempt-begun", "order": "x", "attempt": 0}).to_string(),
+                "line 1 (`attempt-begun`) has no `attempt`",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": "", "final": false}).to_string(),
+                "line 1 (`attempt`) has no `outcome`",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": ""}).to_string(),
+                "line 1 (`attempt`) has a `signed_head` that is not a commit id",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": B.to_uppercase()}).to_string(),
+                "line 1 (`attempt`) has a `signed_head` that is not a commit id",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": B, "onto": "main"}).to_string(),
+                "line 1 (`attempt`) has a `onto` that is not a commit id",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": LANDED, "final": false, "signed_head": B}).to_string(),
+                "line 1 (`attempt`) records `final` false with the outcome `landed`, which is final",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": STOPPED, "final": true, "signed_head": null}).to_string(),
+                "line 1 (`attempt`) records `final` true with the outcome `stopped`, which is not final",
+            ),
         ] {
             let e = audit_lines(&text).unwrap_err();
             assert!(e.starts_with(says), "{e}");
@@ -5251,7 +5350,16 @@ mod tests {
         .join("\n");
         // no final attempt: the order stands; the first final one spends it
         assert_eq!(spent_by(&audit, &order), None);
-        let audit = format!("{audit}\n{}", json!({"event": "attempt", "order": order, "attempt": 3, "final": true}));
+        let audit = format!(
+            "{audit}\n{}",
+            json!({"event": "attempt", "order": order, "attempt": 3, "outcome": SPENT, "final": true})
+        );
+        // a `final` that says so is not read: the outcome is
+        let edited = format!(
+            "{audit}\n{}",
+            json!({"event": "attempt", "order": other, "attempt": 1, "outcome": STOPPED, "final": true})
+        );
+        assert_eq!(spent_by(&edited, &other), None);
         assert_eq!(spent_by(&audit, &order), Some(3));
         assert_eq!(spent_by(&audit, &other), None);
         assert_eq!(spent_by(&audit, &signed_again), None);
