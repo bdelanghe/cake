@@ -1075,6 +1075,51 @@ fn a_verdict_that_cannot_be_written_fails_the_run_and_the_next_run_refuses_the_o
     assert_eq!(w.at("main"), base);
 }
 
+/// After a park, the dry run is pinned to the restack S the first run signed (`--prs 7@S`). Its
+/// command to act keeps that pin (`--at 7@S`), not the head the chain starts at, which would
+/// conflict with `--prs 7@S`; the command runs, under the same order as the first run.
+#[test]
+fn a_dry_run_pinned_at_a_restack_names_a_command_that_keeps_the_pin() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("cancelled"))]),
+    )
+    .unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", &format!("7@{h}"), "--apply"]);
+    assert!(out(&o).starts_with("parked: 7 "), "{}", all(&o));
+    let s = w.at("fix/one");
+    assert_ne!(s, h);
+    let pin = format!("7@{s}");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin]);
+    let text = out(&o);
+    let act = text
+        .lines()
+        .find_map(|l| l.strip_prefix("dry run: nothing was signed, pushed or merged; to act: "))
+        .unwrap_or_else(|| panic!("{}", all(&o)));
+    assert!(act.contains(&format!("--prs {pin}")), "{act}");
+    assert!(act.contains(&format!("--at {pin}")), "{act}");
+    assert!(!act.contains(&h), "{act}");
+    // the command it names runs, and lands under the first run's order
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[
+            (1, "test", "completed", Some("cancelled")),
+            (2, "test", "completed", Some("success")),
+        ]),
+    )
+    .unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--at", &pin, "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+    assert_eq!(
+        attempts(&w, &format!("idem.is/land/o/r/7@{h}")),
+        [(1, "parked".to_string(), false), (2, "landed".to_string(), true)]
+    );
+}
+
 /// The first run lands 7 and stops at 8, which GitHub will not merge yet; both were signed at
 /// the start. The second run skips 7 and lands 8 on the signature it already has, although the
 /// trunk has moved under it since.

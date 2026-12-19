@@ -3199,15 +3199,15 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         crate::out(&format!("{}\n", serde_json::to_value(&report)?));
     } else if !apply {
         // each pull request's line was printed when it was known; the last line of a dry run
-        // names the exact command that acts, pinned to the heads this dry run read
+        // names the exact command that acts, pinned to the heads this dry run read. A head the
+        // words pinned (`--prs N@S`, a queue's head, `--at`) is kept as pinned, even when it is a
+        // restack of an earlier head: the order is looked up by the head its chain starts at
+        // (`root_of`, in `order_of`), never by rewriting the pin, which would conflict with it
         let read: Vec<(u64, String)> = report
             .prs
             .iter()
             .filter(|o| o.state != LANDED && o.state != ALREADY_LANDED)
-            .map(|o| {
-                let read = o.queued_head.as_deref().unwrap_or(&o.head);
-                (o.number, root_of(&land.records, o.number, read))
-            })
+            .map(|o| (o.number, o.queued_head.clone().unwrap_or_else(|| o.head.clone())))
             .collect();
         crate::out(&format!(
             "dry run: nothing was signed, pushed or merged; to act: {}\n",
