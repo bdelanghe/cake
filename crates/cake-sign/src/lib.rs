@@ -297,8 +297,8 @@ fn nonce() -> Result<String> {
 /// Ask the Secure Enclave signer for Bobby's signature over `text` and verify it. The signer is
 /// any program with `chitin-se`'s interface; it is not trusted, its answer is checked against
 /// `root`. An answer that does not verify is an error, not a fall-through to another path.
-pub fn touch_id(signer: &str, root: &str, text: &str) -> Result<Touch> {
-    Ok(match se_sign(signer, SE_RECIPIENT, text)? {
+pub fn touch_id(spawn: SignerCommand, signer: &str, root: &str, text: &str) -> Result<Touch> {
+    Ok(match se_sign(spawn, signer, SE_RECIPIENT, text)? {
         Se::Signed { nonce, sig } => {
             let p = verify_touch_id(root, text, &nonce, &sig)
                 .context("the Touch ID signer answered, but not with Bobby's signature over this text")?;
@@ -316,24 +316,16 @@ enum Se {
     Unavailable(String),
 }
 
-/// A test build only may run the signer by the name it was given; a release build has no pinned
-/// chitin yet (chitin#273) and refuses before any process starts.
-const SIGNER_TEST_BUILD: bool = cfg!(any(test, feature = "test-signers"));
-
-/// The signer command, or the refusal (`needs pinned chitin`); `test_build` is a parameter so the
-/// gate is testable.
-fn signer_command(signer: &str, test_build: bool) -> Result<std::process::Command> {
-    if !test_build {
-        bail!("the Touch ID signer needs pinned chitin, and this build has none compiled in; nothing was run");
-    }
-    Ok(std::process::Command::new(signer))
-}
+/// How the caller starts the signer named `signer`. cake-sign starts no program itself: the
+/// caller (crate cake) builds the command from its pinned tools, and refuses before any process
+/// starts when its build has no pinned chitin (chitin#273). An `Err` from it is passed on whole.
+pub type SignerCommand<'a> = &'a dyn Fn(&str) -> Result<std::process::Command>;
 
 /// Run the signer once for a `say` to `recipient` whose one field is `text`.
-fn se_sign(signer: &str, recipient: &str, text: &str) -> Result<Se> {
+fn se_sign(spawn: SignerCommand, signer: &str, recipient: &str, text: &str) -> Result<Se> {
     let n = nonce()?;
     let (bytes, fields) = se_input_to(recipient, text, &n);
-    let mut cmd = signer_command(signer, SIGNER_TEST_BUILD)?;
+    let mut cmd = spawn(signer)?;
     let mut child = match cmd
         .args(["sign", BOBBY])
         .env("CHITIN_SIGN_FIELDS", &fields)
@@ -1018,8 +1010,8 @@ pub fn propose_grant(rp: &Rp, choice: &Choice, now: u64, days: u64) -> Result<Gr
 
 /// Ask Touch ID to sign `g` (ONE prompt for the whole list) and check the answer. Only Touch ID
 /// grants: a passkey cannot grant itself or another.
-pub fn sign_grant(signer: &str, root: &str, rp: &Rp, mut g: Grant) -> Result<Grant> {
-    match se_sign(signer, GRANT_RECIPIENT, &g.text())? {
+pub fn sign_grant(spawn: SignerCommand, signer: &str, root: &str, rp: &Rp, mut g: Grant) -> Result<Grant> {
+    match se_sign(spawn, signer, GRANT_RECIPIENT, &g.text())? {
         Se::Signed { nonce, sig } => {
             g.nonce = nonce;
             g.sig = sig;
@@ -1421,6 +1413,7 @@ pub fn obtain(
     st: &Statement,
     state: &Path,
     cfg: &Config,
+    spawn: SignerCommand,
     root: &str,
     mode: Mode,
     wait: u64,
@@ -1475,7 +1468,7 @@ pub fn obtain(
     if mode != Mode::Passkey {
         match &cfg.signer {
             None => why = "no Touch ID signer on this machine".into(),
-            Some(s) => match touch_id(s, root, &text)? {
+            Some(s) => match touch_id(spawn, s, root, &text)? {
                 Touch::Signed(p) => {
                     writeln!(say, "signed with Touch ID ({})", p.reference)?;
                     return Ok(p);
@@ -1643,11 +1636,10 @@ pub mod testkey {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_touch_id_signer_refuses_in_a_release_build() {
-        let e = signer_command("chitin-se", false).unwrap_err().to_string();
-        assert!(e.contains("needs pinned chitin"), "{e}");
-        assert!(signer_command("chitin-se", true).is_ok());
+    /// What the tests hand in as the caller's command builder: the program by the name given.
+    /// (The release refusal lives in the caller, crate cake, and is tested there.)
+    pub(crate) fn by_name(signer: &str) -> Result<std::process::Command> {
+        Ok(std::process::Command::new(signer))
     }
 
     const ROOT: [u8; 32] = [7; 32];
@@ -1973,7 +1965,7 @@ mod tests {
         write_proof(d.path(), &s.id(), &proof).unwrap();
         for mode in [Mode::Auto, Mode::TouchId, Mode::Passkey] {
             let mut out = Vec::new();
-            let e = obtain(&s, d.path(), &c, &root, mode, 900, &mut out).unwrap_err().to_string();
+            let e = obtain(&s, d.path(), &c, &by_name, &root, mode, 900, &mut out).unwrap_err().to_string();
             let out = String::from_utf8(out).unwrap();
             assert!(e.contains("not signed") && e.contains("nothing was sent"), "{mode:?}: {e}");
             assert!(!out.contains("https://"), "{mode:?}: {out}");
@@ -1988,7 +1980,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = st("empathic/toolpath", 360, HEAD);
         let mut out = Vec::new();
-        let e = obtain(&s, d.path(), &cfg(d.path(), None), &testkey::spki(&ROOT), Mode::Auto, 0, &mut out)
+        let e = obtain(&s, d.path(), &cfg(d.path(), None), &by_name, &testkey::spki(&ROOT), Mode::Auto, 0, &mut out)
             .unwrap_err();
         assert!(e.to_string().contains("not signed yet"), "{e}");
         let out = String::from_utf8(out).unwrap();
@@ -2004,19 +1996,19 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (s, c, root) = (st("empathic/toolpath", 360, HEAD), cfg(d.path(), None), testkey::spki(&ROOT));
         write_proof(d.path(), &s.id(), &pass_proof(&s.text(), now(), 5)).unwrap();
-        let p = obtain(&s, d.path(), &c, &root, Mode::Auto, 0, &mut Vec::new()).unwrap();
+        let p = obtain(&s, d.path(), &c, &by_name, &root, Mode::Auto, 0, &mut Vec::new()).unwrap();
         assert_eq!(p.by, "passkey");
         // used: a second landing needs a second signature
-        assert!(obtain(&s, d.path(), &c, &root, Mode::Auto, 0, &mut Vec::new()).is_err());
+        assert!(obtain(&s, d.path(), &c, &by_name, &root, Mode::Auto, 0, &mut Vec::new()).is_err());
         // a signature for another head filed under this statement's id is refused, and set aside
         let other = st("empathic/toolpath", 360, OTHER);
         write_proof(d.path(), &s.id(), &pass_proof(&other.text(), now(), 5)).unwrap();
-        let e = obtain(&s, d.path(), &c, &root, Mode::Auto, 0, &mut Vec::new()).unwrap_err();
+        let e = obtain(&s, d.path(), &c, &by_name, &root, Mode::Auto, 0, &mut Vec::new()).unwrap_err();
         assert!(format!("{e:#}").contains("refused"), "{e:#}");
         assert!(read_proof(d.path(), &s.id()).is_none());
         // a file an agent wrote without any passkey
         std::fs::write(proof_path(d.path(), &s.id()), br#"{"iat":1,"assertion":{"id":"cred-1","ad":"","cd":"","s":""}}"#).unwrap();
-        assert!(obtain(&s, d.path(), &c, &root, Mode::Auto, 0, &mut Vec::new()).is_err());
+        assert!(obtain(&s, d.path(), &c, &by_name, &root, Mode::Auto, 0, &mut Vec::new()).is_err());
     }
 
     #[test]
@@ -2448,7 +2440,7 @@ mod tests {
         for mode in [Mode::Auto, Mode::Passkey, Mode::TouchId] {
             write_proof(d.path(), &s.id(), &pass_proof(&s.text(), now(), 5)).unwrap();
             let mut out = Vec::new();
-            let e = obtain(&s, d.path(), &c, &root, mode, 0, &mut out).unwrap_err().to_string();
+            let e = obtain(&s, d.path(), &c, &by_name, &root, mode, 0, &mut out).unwrap_err().to_string();
             let out = String::from_utf8(out).unwrap();
             assert!(e.contains("Touch ID") && e.contains("nothing was sent"), "{mode:?}: {e}");
             assert_eq!(out.matches("https://").count(), 0, "{mode:?}: {out}");
@@ -2459,7 +2451,7 @@ mod tests {
         if PASSKEY {
             let plain = st("empathic/toolpath", 360, HEAD);
             write_proof(d.path(), &plain.id(), &pass_proof(&plain.text(), now(), 5)).unwrap();
-            assert_eq!(obtain(&plain, d.path(), &c, &root, Mode::Auto, 0, &mut Vec::new()).unwrap().by, "passkey");
+            assert_eq!(obtain(&plain, d.path(), &c, &by_name, &root, Mode::Auto, 0, &mut Vec::new()).unwrap().by, "passkey");
         }
     }
 
@@ -2473,7 +2465,7 @@ mod tests {
         let c = cfg(d.path(), None);
         std::fs::remove_file(&c.grant).unwrap();
         let mut out = Vec::new();
-        let e = obtain(&s, d.path(), &c, &testkey::spki(&ROOT), Mode::Auto, 0, &mut out).unwrap_err().to_string();
+        let e = obtain(&s, d.path(), &c, &by_name, &testkey::spki(&ROOT), Mode::Auto, 0, &mut out).unwrap_err().to_string();
         assert!(e.contains("no passkey grant") && e.contains("cake passkeys grant"), "{e}");
         assert_eq!(String::from_utf8(out).unwrap().matches("https://").count(), 0);
     }
