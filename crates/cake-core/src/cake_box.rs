@@ -1249,7 +1249,7 @@ exit 0
             // the box holds the three commits' objects (as a box that was pushed to before does),
             // under no branch, so `box_at` can point the pay branch at any of them
             let bare = root.join("box.git");
-            git(&work, &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/seed/all"]);
+            git(&bare, &["fetch", "-q", work.to_str().unwrap(), "HEAD:refs/seed/all"]);
             git(&bare, &["update-ref", "-d", "refs/seed/all"]);
             let cd = root.join("chitin");
             fs::create_dir_all(cd.join("state/approved")).unwrap();
