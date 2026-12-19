@@ -1410,7 +1410,8 @@ fn a_page_is_cached_until_its_plan_changes() {
     let t = std::time::Instant::now();
     let again = get(&s, "/t/0/s/one");
     let cached = t.elapsed();
-    assert_eq!(first, again);
+    // the page, not the reply: Server-Timing's durations differ on every reply
+    assert_eq!(body_of(&first), body_of(&again));
     // a cached page is file reads and one `git rev-parse`; a fresh one (another slice, never
     // cached) also runs two cake verbs. Compared with each other, so no absolute time matters.
     let t = std::time::Instant::now();

@@ -941,6 +941,7 @@ impl Ui {
     /// the plan in `dir`, a working tree, was cut against), else origin/<branch>. Never `HEAD`:
     /// as the sha of the commit, so the pages and the cache say exactly which one.
     fn rev(&self, w: &Wip) -> Result<String> {
+        let _stage = crate::timing::Stage::new("git");
         for cand in [w.branch.clone(), format!("origin/{}", w.branch)] {
             let o = Command::new("git")
                 .current_dir(&w.clone)
@@ -980,6 +981,7 @@ impl Ui {
     /// As [`Ui::verb`], with whether the answer is a run of what is wanted now (`true`) or an
     /// earlier one's (`false`).
     fn shared(&self, w: &Wip, verb: &[&str]) -> Result<(Value, bool)> {
+        let _stage = crate::timing::Stage::new("cake");
         let args = self.verb_args(w, verb)?;
         let rd = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
         let d = &w.dir;
@@ -2644,6 +2646,7 @@ impl Ui {
     /// and hunks: `(path, added, removed, hunks)`. `None` when git cannot compare them (a commit
     /// the clone does not hold).
     fn diff_files(&self, w: &Wip, from: &str, to: &str) -> Option<Vec<(String, u64, u64, u64)>> {
+        let _stage = crate::timing::Stage::new("git");
         let o = Command::new("git")
             .current_dir(&w.clone)
             .args(["diff", "--no-renames", "--no-color", "--no-ext-diff", from, to])
@@ -3111,6 +3114,7 @@ impl Ui {
             Err(status) => return refuse(&mut s, status),
         };
         self.begin_request();
+        crate::timing::begin();
         let mut it = line.split_whitespace();
         let (method, target) = (it.next().unwrap_or(""), it.next().unwrap_or("/"));
         let target = target.split('#').next().unwrap_or("/");
@@ -3177,8 +3181,9 @@ impl Ui {
             }
         };
         let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
-            body.len()
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nAllow: GET, HEAD\r\n{}\r\n",
+            body.len(),
+            crate::timing::header_line()
         );
         s.write_all(head.as_bytes())?;
         if method != "HEAD" {
@@ -3298,8 +3303,9 @@ fn reply(
     body: &str,
 ) -> Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: GET, HEAD\r\n{}\r\n",
+        body.len(),
+        crate::timing::header_line()
     );
     s.write_all(head.as_bytes())?;
     if method != "HEAD" {
@@ -3428,6 +3434,25 @@ mod tests {
         assert_eq!(ui.shared(w, &["show"]).unwrap(), (serde_json::json!({"run": 2}), true));
         assert_eq!(runs(&t), 2);
         assert!(ui.settled(w));
+    }
+
+    #[test]
+    fn every_page_and_api_reply_carries_server_timing() {
+        let (_t, ui) = world();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let ui = std::sync::Arc::new(ui);
+        std::thread::spawn(move || ui.serve(l));
+        for path in ["/", "/api", "/no-such-page"] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+            let mut got = String::new();
+            s.read_to_string(&mut got).unwrap();
+            let head = got.split("\r\n\r\n").next().unwrap();
+            let st = head.lines().find(|l| l.starts_with("Server-Timing: ")).unwrap_or_else(|| panic!("{path}: {head}"));
+            assert!(st.contains("render;dur="), "{path}: {st}");
+            assert!(st.rsplit(", ").next().unwrap().starts_with("total;dur="), "{path}: {st}");
+        }
     }
 
     #[test]
