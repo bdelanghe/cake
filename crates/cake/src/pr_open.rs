@@ -154,7 +154,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
                     );
                 }
             }
-            Some(cake_core::trunk::push_args(
+            Some(cake_core::trunk::named_push_args(
                 "pr open",
                 &cake_core::trunk::Push {
                     remote: o.remote,

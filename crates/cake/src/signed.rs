@@ -1850,7 +1850,7 @@ fn send_slice(
     crate::signed_commits::require_signed(&check, &t.clone, &signed, &base)?;
     // what the push expects origin to hold, and what it pushes
     let (lease, source) = (k.was.as_deref().unwrap_or(""), &signed);
-    let push = cake_core::trunk::push_args(
+    let push = cake_core::trunk::named_push_args(
         "signed-serve",
         &cake_core::trunk::Push {
             remote: "origin",

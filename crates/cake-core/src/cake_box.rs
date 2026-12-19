@@ -135,7 +135,7 @@ fn push_plan(dest: &str, reference: &str, lease: &str, apply: bool) -> Result<Pl
         source: "HEAD",
     };
     let mut argv = vec!["git".into(), "-c".into(), "push.gpgSign=false".into()];
-    argv.extend(trunk::push_args("cake box push", &push, trunk::ALWAYS)?);
+    argv.extend(trunk::named_push_args("cake box push", &push, trunk::ALWAYS)?);
     Ok(Plan { argv, apply })
 }
 
