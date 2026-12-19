@@ -72,7 +72,17 @@ Error: not iced: 1 problem(s) (see `cake crumbs`)
 
 The cake-box answers **can**. Cake provides the CLI Interface with three Operations.
 `push` sends the current worktree's `HEAD` to `absorb-wip` or `scratch/<name>` in the box's bare repository.
-One `pr/` branch is allowed, and only for the pay lane: `push pr/pay-sandbox-fold6 --expect <sha> --commit <sha>` moves that branch on the default box from exactly the commit `--expect` names (forty zeroes: it does not exist yet) to exactly the commit `--commit` names. `--expect` is the lease, so the push fails unless the box holds that commit; the new commit need not descend from it, since the fold is rebased. There is no deletion. Any other `pr/` name, another box, `HEAD` or `--lease` for it is refused.
+One `pr/` branch is allowed, and only for the pay lane: `push pr/pay-sandbox-fold6 --expect <sha> --commit <sha> --approval <id> --apply` moves that branch on the default box from the commit `--expect` names (forty zeroes: it does not exist yet) to the commit `--commit` names, under one cake-box-push/v1 sign. Without `--apply` it prints the push and reads no sign; `--apply` without `--approval` is refused. With both, cake checks in this order, and any refusal before the spend leaves the sign unspent:
+- the void list, read now, does not name the id;
+- `chitin intent verify <id> --subject git:<commit> --json` is ok for that id, signed by bobby, and its `text_sha256` is the sha256 of the text in chitin's `approved/<id>.json`; that text ends in a strict cake-box-push/v1 block naming this box, this ref, this expect, this commit and this id, not yet expired; and this read-only verify does not say it authorizes;
+- no local ref is named like the commit, and `rev-parse <commit>^{commit}` gives exactly the commit;
+- `git ls-remote` shows the box holding `--expect` there (nothing, for zeroes). A box that already holds `--commit`, or holds anything else, is refused;
+- the spend, `--consume cake-box-push`, exits 0 with `ok`, `authorizes: true`, `consumed.executor` cake-box-push, and the same id, signer and text digest. A second use is refused here. From here on any failure leaves the sign spent;
+- the void list, read again;
+- one push of `<commit>^{commit}` with `--expect` as the lease;
+- `git ls-remote` shows the box holding `--commit`.
+
+The new commit need not descend from the old one, since the fold is rebased. There is no deletion. Any other `pr/` name, another box, `HEAD` or `--lease` for it is refused. No flag or variable changes the remote, the box, the ref or the chitin program.
 Pass the full expected remote SHA as the lease. Forty zeroes require a new ref.
 `run` starts a detached Planar session with a fresh job name.
 `status` shows the recorded exit code and log tail. The job log records **did** with the exact commit used by that Activity.

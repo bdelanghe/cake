@@ -706,6 +706,33 @@ fn derived_wants(
     Ok((ws, held))
 }
 
+/// The void list read now, with its path (`CAKE_VOID_APPROVALS`, default
+/// `~/.lobby/ops/cake-home/VOID_APPROVALS`); one that cannot be read refuses (`accept::void_list`).
+fn approval_void_list() -> Result<(String, String)> {
+    let named = std::env::var("CAKE_VOID_APPROVALS").ok();
+    let path = named.clone().unwrap_or_else(|| {
+        format!(
+            "{}/.lobby/ops/cake-home/VOID_APPROVALS",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let void = accept::void_list(&path, named.is_some())?;
+    Ok((path, void))
+}
+
+/// chitin's state directory, by chitin's own rules (chitin/src/paths.ts): `CHITIN_STATE_DIR`,
+/// else `$XDG_STATE_HOME/chitin`, else `~/.local/state/chitin`.
+fn chitin_state_dir() -> Option<PathBuf> {
+    let env = |key| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    env("CHITIN_STATE_DIR")
+        .or_else(|| env("XDG_STATE_HOME").map(|p| p.join("chitin")))
+        .or_else(|| env("HOME").map(|p| p.join(".local/state/chitin")))
+}
+
 /// The approval `id`, refused when it is in the void list (`CAKE_VOID_APPROVALS`, default
 /// `~/.lobby/ops/cake-home/VOID_APPROVALS`: one id prefix per line, `#` comments) before and after
 /// it resolves: an approval given by mistake or superseded lands nothing, though its signature verifies.
@@ -716,14 +743,7 @@ fn approval(
     id: &str,
     signers: &[&str],
 ) -> Result<accept::Approval> {
-    let named = std::env::var("CAKE_VOID_APPROVALS").ok();
-    let path = named.clone().unwrap_or_else(|| {
-        format!(
-            "{}/.lobby/ops/cake-home/VOID_APPROVALS",
-            std::env::var("HOME").unwrap_or_default()
-        )
-    });
-    let void = accept::void_list(&path, named.is_some())?;
+    let (path, void) = approval_void_list()?;
     accept::not_void(&void, &path, id)?;
     let ap = accept::approval(chitin, state, id, signers)?;
     accept::not_void(&void, &path, &ap.msg_id)?;
@@ -1014,6 +1034,27 @@ fn box_command(args: &[String]) -> Result<()> {
     let plan = cake_box::plan(&words)?;
     if plan.is_dry_run() {
         println!("{}", serde_json::to_string(plan.argv())?);
+    }
+    if plan.pay().is_some() && !plan.is_dry_run() {
+        // fixed: this directory, the cake-box, `chitin` on PATH, Bobby; no flag or variable
+        // changes the remote, the box, the ref or the chitin program
+        let state = chitin_state_dir().context("cannot locate chitin's approval records")?;
+        let env = cake_box::PayEnv {
+            repo: std::path::Path::new("."),
+            remote: &cake_box::pay_remote(),
+            chitin: std::path::Path::new("chitin"),
+            chitin_state: &state,
+            signer: approvers::BOBBY,
+            now: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+        };
+        let not_void = |id: &str| -> Result<()> {
+            let (path, void) = approval_void_list()?;
+            accept::not_void(&void, &path, id)
+        };
+        println!("{}", cake_box::apply_pay_push(&plan, &env, &not_void)?);
+        return Ok(());
     }
     plan.execute(|argv| {
         let status = std::process::Command::new(&argv[0])
