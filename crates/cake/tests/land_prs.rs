@@ -1914,8 +1914,17 @@ fn a_record_of_attempts_with_a_line_that_cannot_be_read_refuses_the_land() {
         assert_eq!(w.signatures(), 0);
         assert_eq!(w.writes(), Vec::<String>::new());
         assert_eq!(w.at("fix/one"), h);
-        // the record is left as it was: nothing is written on a record that is not known
-        assert_eq!(std::fs::read_to_string(&audit).unwrap(), text);
+        // the record keeps every line it had; the run only adds its `stopped` line, which
+        // begins and ends no attempt
+        let after = std::fs::read_to_string(&audit).unwrap();
+        let added = after.strip_prefix(text.as_str()).unwrap_or_else(|| panic!("{after}"));
+        let added: Vec<Value> = added
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(added.len(), 1, "{after}");
+        assert_eq!(added[0]["event"], "stopped", "{after}");
+        assert!(added[0].get("order").is_none(), "{after}");
     }
     // whole lines of another order, and empty lines: read, and the land goes on
     let other = format!("{order}/a0");
