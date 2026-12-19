@@ -190,8 +190,8 @@
   "selectedYankedVersions": {},
   "moduleExtensions": {
     "//tools/cargo:extensions.bzl%cargo": {
-      "general": {
-        "bzlTransitiveDigest": "u0mRRb633AU3x4SkX7x1H9yJPxe0OgUkYlbWDW4nJb4=",
+      "os:osx,arch:aarch64": {
+        "bzlTransitiveDigest": "YfSaOUQup3h1hBMuxzW6dKOcyLJpbmob9eVsrKwE9kM=",
         "usagesDigest": "XM3mYnD9VlpUZqnT2Wif5JdbHY3wQaGZmSHfuGB0Dak=",
         "recordedInputs": [],
         "generatedRepoSpecs": {

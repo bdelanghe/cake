@@ -133,4 +133,11 @@ def _cargo_impl(mctx):
     cargo_vendor(name = "cargo_vendor", host_toolchain = _REPOS[_host_triple(mctx.os)], manifests = manifests)
     return mctx.extension_metadata(reproducible = False)
 
-cargo = module_extension(implementation = _cargo_impl, tag_classes = {"vendor": _vendor})
+# The vendor repo runs the host's cargo, so the result depends on the host OS and arch:
+# without these, the lockfile would replay one platform's result on another.
+cargo = module_extension(
+    implementation = _cargo_impl,
+    tag_classes = {"vendor": _vendor},
+    os_dependent = True,
+    arch_dependent = True,
+)
