@@ -23,6 +23,7 @@ pub mod red;
 pub mod resolve;
 pub mod selector;
 pub mod shelf;
+pub mod sign_lock;
 pub mod stand;
 pub mod sync;
 pub mod tree;

@@ -302,6 +302,8 @@ impl World {
             .env("CAKE_LAND_POLL_MS", "0")
             // the run record goes in the world, not in the user's own runs directory
             .env("RUNS_DIR", self.dir.join("runs"))
+            // and the sign pins are the world's: none, unless a test writes one
+            .env("CAKE_SIGN_PINS", self.dir.join("pins"))
             .env("GIT_CONFIG_GLOBAL", &self.config)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GH_HOST")
@@ -685,6 +687,39 @@ fn apply_signs_one_commit_pushes_it_with_a_lease_and_merges_exactly_that_head() 
         assert_eq!(a["signed_head"], signed.as_str());
         assert!(a["time"].as_str().unwrap().ends_with('Z'), "{a}");
     }
+}
+
+/// A live sign pins the pull request's branch: no run moves it, except one carried out under
+/// that sign (`--under-sign`), and that one only from the head the sign pins.
+#[test]
+fn a_branch_a_live_sign_pins_moves_only_under_that_sign() {
+    let w = world();
+    let head = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", true);
+    std::fs::create_dir_all(w.dir.join("pins")).unwrap();
+    std::fs::write(
+        w.dir.join("pins/s1.json"),
+        json!({"v": 1, "sign": "s1", "state": "approved", "repo": "o/r", "branch": "fix/one", "head": head, "pr": 7})
+            .to_string(),
+    )
+    .unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let said = out(&o);
+    assert!(said.starts_with("stopped: 7 cake land: o/r fix/one is pinned by sign s1 (approved)"), "{said}");
+    assert!(said.contains("Withdraw the sign, or wait for it to run"), "{said}");
+    // nothing signed, nothing sent
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(w.at("fix/one"), head);
+    // another sign is no key
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply", "--under-sign", "s2"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert_eq!(w.at("fix/one"), head);
+    // the sign's own lander lands it
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply", "--under-sign", "s1"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert_eq!(w.signatures(), 1);
+    assert_ne!(w.at("fix/one"), head);
 }
 
 /// GitHub's pull request still shows the head it had; meanwhile someone pushed to the branch.

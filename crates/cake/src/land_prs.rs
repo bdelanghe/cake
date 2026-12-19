@@ -1487,6 +1487,9 @@ struct Land {
     merged_as: BTreeMap<u64, String>,
     /// the run's record (`cake runs` reads it)
     rec: std::rc::Rc<Recorder>,
+    /// the sign this run carries out (`--under-sign`): the one writer allowed on a branch it
+    /// pins (`cake_core::sign_lock`)
+    under: Option<String>,
     /// who signs (`--signer`)
     signer: Signer,
     /// the account gh acts as, with `--signer github` (GitHub signs as it)
@@ -1805,6 +1808,16 @@ impl Land {
         // a branch the guard would refuse costs no signature
         trunk::refuse("cake land", &view.branch, &self.trunks)
             .map_err(|e| acting(format!("{e:#}")))?;
+        // nor a branch a live sign pins: it moves only under that sign (`--under-sign`), from
+        // exactly the head the sign pins (cake_core::sign_lock)
+        cake_core::sign_lock::refuse(
+            "cake land",
+            &self.hub.repo,
+            &view.branch,
+            head,
+            self.under.as_deref(),
+        )
+        .map_err(|e| acting(format!("{e:#}")))?;
         let text = self
             .message_for(n, &view.title, head, onto, &built.base)
             .map_err(|e| acting(format!("{e:#}")))?;
@@ -2599,6 +2612,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         "--state",
         "--heads-from",
         "--signer",
+        "--under-sign",
     ] {
         crate::valued(args, f)?;
     }
@@ -2742,6 +2756,9 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         lines: !as_json,
         merged_as: BTreeMap::new(),
         rec: rec.clone(),
+        under: Some(crate::arg(args, "--under-sign", ""))
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string()),
         signer,
         viewer,
     };
