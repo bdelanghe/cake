@@ -1744,11 +1744,20 @@ impl Land {
                 "merged outside cake, not recorded as a landing: {why}"
             ))
         };
-        let Some(queued) = &o.queued_head else {
+        // `--prs N` names no head, so the head to compare with is the one this state directory
+        // recorded signing for N: the merged head must be that signed commit, and it must still
+        // verify below. A merged head no record of ours stands behind has no head to compare.
+        let from_record = self
+            .records
+            .iter()
+            .find(|r| r.pr == o.number && r.signed == view.head)
+            .map(|r| r.original.clone());
+        let Some(queued) = o.queued_head.clone().or(from_record) else {
             return Err(outside(
                 "the queue names no head to compare its merged head with".to_string(),
             ));
         };
+        let queued = &queued;
         if !is_queued_head(&self.records, o.number, &view.head, queued) {
             return Err(outside(format!(
                 "it merged at {}, and the queue names {}",
@@ -1813,20 +1822,40 @@ impl Land {
                 self.trunk
             )));
         }
-        if self.git.tree_of(became)? != self.git.tree_of(sha)? {
-            return Err(bad(format!(
-                "the tree of {} is not the tree of the signed {}",
-                short(became),
-                short(sha)
-            )));
-        }
+        // The trunk may have moved since the commit was signed: a pull request signed at the start
+        // of a run lands after the ones queued before it. Its merge commit then stands on the tip
+        // those left, not on the base tip it was built on, and its tree is the signed change
+        // merged onto that tip. Where the trunk did not move the tree is the signed tree itself.
         let built_on = signed_by::parts(&self.git.0, sha)?.parents;
         let landed_on = signed_by::parts(&self.git.0, became)?.parents;
-        if built_on.len() != 1 || landed_on != built_on {
+        if built_on.len() != 1 || landed_on.len() != 1 {
             return Err(bad(format!(
                 "{} does not stand on {}, the base tip the signed commit was built on",
                 short(became),
                 built_on.first().map(|p| short(p)).unwrap_or_default()
+            )));
+        }
+        let (base, under) = (&built_on[0], &landed_on[0]);
+        if base != under && !self.git.is_ancestor(base, under)? {
+            return Err(bad(format!(
+                "{} does not stand on {}, the base tip the signed commit was built on",
+                short(became),
+                short(base)
+            )));
+        }
+        let expected = if base == under {
+            self.git.tree_of(sha)?
+        } else {
+            match self.git.merge_tree(base, under, sha)? {
+                Merged::Clean(t) => t,
+                Merged::Conflict(_) => String::new(),
+            }
+        };
+        if expected.is_empty() || self.git.tree_of(became)? != expected {
+            return Err(bad(format!(
+                "the tree of {} is not the tree of the signed {} on the trunk it merged onto",
+                short(became),
+                short(sha)
             )));
         }
         let _ = n;
