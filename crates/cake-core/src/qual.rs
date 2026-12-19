@@ -418,6 +418,62 @@ pub fn for_slice<'a>(
     (intents, claims)
 }
 
+/// What an intent claims about its change, read from the record alone, before any diff (Bobby,
+/// 2026-12-18: cake derives from the qual before the implementation). The type is the record's
+/// `change:<type>` tag; `change:breaking` is a flag beside it, not a type. `title:` and `target:`
+/// are detail lines, like `check:`. The diff never fills any of them in: [`crate::change`] only
+/// proves the diff against them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Claim {
+    /// the intent record's id
+    pub intent: String,
+    /// the intent's subject: a dotted name in the registry, or a path
+    pub subject: String,
+    /// the claimed type (`docs`, `test`, `refactor` ...), `None` when the intent claims none. Of
+    /// two `change:` types the first is read.
+    pub change: Option<String>,
+    pub breaking: bool,
+    pub title: Option<String>,
+    pub target: Option<String>,
+}
+
+/// `intent`'s [`Claim`].
+pub fn claim(intent: &Record) -> Claim {
+    let detail = |key: &str| {
+        intent
+            .detail
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let changes: Vec<&str> = intent
+        .tags
+        .iter()
+        .filter_map(|t| t.strip_prefix("change:"))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    Claim {
+        intent: intent.id.clone(),
+        subject: intent.subject.clone(),
+        change: changes
+            .iter()
+            .find(|t| **t != "breaking")
+            .map(|t| t.to_string()),
+        breaking: changes.contains(&"breaking"),
+        title: detail("title:"),
+        target: detail("target:"),
+    }
+}
+
+/// The claim of `slice`'s first intent (the one [`render`] titles the PR from), `None` when the
+/// slice has no intent. `files` are the paths the slice changes, as [`for_slice`] takes them.
+pub fn slice_claim(slice: &str, files: &[String], records: &[Record]) -> Option<Claim> {
+    for_slice(slice, files, records).0.first().map(|r| claim(r))
+}
+
 /// A slice's PR fields.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Fields {
@@ -952,5 +1008,41 @@ mod tests {
         );
         assert!(render("u", &["a.rs".into()], &none(), &facts(&["a.rs"]), &place(), &rs).is_none());
         assert_eq!(from_cycle_map(MAP, "").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_change_claim_title_and_target_come_from_the_intent_alone() {
+        let rs = parse(
+            &[
+                line(
+                    "int1",
+                    "pay.docs",
+                    "intent",
+                    "Say how pay refunds",
+                    r#","detail":"title: document refunds\ntarget: pay.refund\ncheck: none","tags":["slice:s","change:docs","change:breaking"]"#,
+                ),
+                line("int22", "b.rs", "intent", "Another", r#","tags":["slice:t"]"#),
+            ]
+            .join("\n"),
+        );
+        let c = slice_claim("s", &["docs/pay.md".into()], &rs).unwrap();
+        assert_eq!(
+            c,
+            Claim {
+                intent: "int1".into(),
+                subject: "pay.docs".into(),
+                change: Some("docs".into()),
+                breaking: true,
+                title: Some("document refunds".into()),
+                target: Some("pay.refund".into()),
+            }
+        );
+        // no change: tag is no claim; the diff never fills one in
+        let t = slice_claim("t", &["b.rs".into()], &rs).unwrap();
+        assert_eq!((t.change, t.breaking, t.title, t.target), (None, false, None, None));
+        // breaking alone is a flag, not a type
+        let b = parse(&line("int1", "a.rs", "intent", "x", r#","tags":["slice:s","change:breaking"]"#));
+        assert_eq!(slice_claim("s", &[], &b).unwrap().change, None);
+        assert!(slice_claim("u", &[], &rs).is_none(), "a slice with no intent has no claim");
     }
 }

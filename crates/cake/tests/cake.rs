@@ -1540,6 +1540,97 @@ fn cake_slice_passes_a_head_only_when_its_tree_is_the_slice_the_plan_bakes() {
     assert!(out.contains("names slice pr/9, which the plan at wip"), "{out}");
 }
 
+/// One intent record for slice `slice`, about registry name `subject`, tagged with `tags`.
+fn claimed_intent(id: &str, slice: &str, subject: &str, tags: &str) -> String {
+    format!(
+        r#"{{"metabox":"1","type":"annotation","subject":"{subject}","issuer":"seat:t","created_at":"2026-12-18T00:00:00Z","id":"{id}","body":{{"kind":"intent","summary":"Slice {slice}","tags":["slice:{slice}"{tags}]}}}}"#
+    )
+}
+
+#[test]
+fn cake_type_proves_a_docs_claim_from_the_intent_against_the_slice_diff() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    git(p, &["init", "-q", "-b", "main"]);
+    git(p, &["config", "user.email", "t@t"]);
+    git(p, &["config", "user.name", "t"]);
+    std::fs::create_dir_all(p.join("docs")).unwrap();
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    std::fs::write(p.join("docs/guide.md"), "# Guide\nold\n").unwrap();
+    std::fs::write(p.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+    std::fs::write(p.join("src/other.rs"), "pub fn b() {}\n").unwrap();
+    // the domains and the subjects are the repo's own names
+    std::fs::write(
+        p.join(".qualifier-names.json"),
+        r#"{"change":{"docs":{"$value":[{"type":"file","path":"docs/guide.md"}]},"test":{"$value":[{"type":"file","path":"src/other.rs"}]}},
+            "guide":{"$value":[{"type":"file","path":"docs/guide.md"}]},
+            "code":{"$value":[{"type":"file","path":"src/lib.rs"}]},
+            "other":{"$value":[{"type":"file","path":"src/other.rs"}]}}"#,
+    )
+    .unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "base"]);
+    git(p, &["checkout", "-q", "-b", "wip"]);
+    std::fs::write(p.join("docs/guide.md"), "# Guide\nnew\n").unwrap();
+    std::fs::write(p.join("src/lib.rs"), "pub fn a() { }\n").unwrap();
+    std::fs::write(p.join("src/other.rs"), "pub fn b() { }\n").unwrap();
+    std::fs::write(
+        p.join(".qual"),
+        [
+            claimed_intent("i-docs", "pr/docs", "guide", r#","change:docs""#),
+            // a code line claimed as docs: the claim is the intent's, so the diff fails it
+            claimed_intent("i-code", "pr/code", "code", r#","change:docs""#),
+            claimed_intent("i-other", "pr/other", "other", r#","change:refactor""#),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "wip"]);
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid='pr/docs'\ntake=['docs/guide.md']\n[[slice]]\nid='pr/code'\ntake=['src/lib.rs']\n[[slice]]\nid='pr/other'\ntake=['src/other.rs']\n[fridge]\ntake=[]\nnever=['.qual']\n",
+    )
+    .unwrap();
+    let o = cake_bin()
+        .current_dir(p)
+        .args(["bake", "--json", "--wip", "wip", "--plan", "plan.toml"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let baked: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let tree = |slice: &str| {
+        baked["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["slice"] == slice)
+            .unwrap_or_else(|| panic!("{slice} in {baked}"))["tree"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let (ok, out) = prove_against(p, "pr/docs", &tree("pr/docs"));
+    assert!(ok, "{out}");
+    assert!(out.contains("cake/slice success: tree is slice pr/docs at wip"), "{out}");
+    assert!(out.contains("cake/type success: claimed docs holds (not posted (dry run))"), "{out}");
+
+    let (ok, out) = prove_against(p, "pr/code", &tree("pr/code"));
+    assert!(!ok, "a broken claim fails the proof: {out}");
+    assert!(out.contains("cake/slice success"), "{out}");
+    assert!(
+        out.contains("cake/type failure: claimed docs, but 2 lines are outside change.docs: src/lib.rs:-1, src/lib.rs:+1"),
+        "{out}"
+    );
+
+    // a type proven by runs is pending, and pending is not a failure
+    let (ok, out) = prove_against(p, "pr/other", &tree("pr/other"));
+    assert!(ok, "{out}");
+    assert!(out.contains("cake/type pending: claimed refactor; runs not built yet"), "{out}");
+}
+
 #[test]
 fn serve_pr_stops_when_a_slice_branch_requires_signed_commits() {
     let d = intended();
