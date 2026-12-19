@@ -442,7 +442,7 @@ fn a_slice_whose_commits_do_not_verify_as_signed_is_never_pushed() {
     let calls = std::fs::read_to_string(&w.log).unwrap();
     assert!(
         calls.contains("chitin say --as cake-serve bobby pr/1: nothing was sent: ")
-            && calls.contains("not every commit is signed by the approver"),
+            && calls.contains("which the pinned key did not sign"),
         "{calls}"
     );
     assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
