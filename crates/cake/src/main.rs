@@ -365,9 +365,8 @@ impl Bakes {
     /// The paths that differ between the baked tree and the head's. The head may not be in this
     /// clone yet: it is fetched from origin (a read). Empty when it cannot be.
     fn paths(&self, want: &str, tree: &str, head: &str) -> Vec<String> {
-        let git = |a: &[&str]| {
-            cake_core::pinned_tools::account_git_for(a)
-                .ok()?
+        let run = |cmd: anyhow::Result<std::process::Command>, a: &[&str]| {
+            cmd.ok()?
                 .arg("-C")
                 .arg(&self.repo)
                 .args(a)
@@ -375,8 +374,12 @@ impl Bakes {
                 .ok()
                 .filter(|o| o.status.success())
         };
+        let git = |a: &[&str]| run(cake_core::pinned_tools::account_git(), a);
         if git(&["cat-file", "-e", &format!("{tree}^{{tree}}")]).is_none() {
-            let _ = git(&["fetch", "-q", "--no-tags", "origin", head]);
+            let _ = run(
+                cake_core::pinned_tools::account_transport_git(),
+                &["fetch", "-q", "--no-tags", "origin", head],
+            );
         }
         git(&["diff-tree", "-r", "--name-only", want, tree])
             .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect())
@@ -3648,7 +3651,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             if args.iter().any(|a| a == "--fetch") {
-                let st = cake_core::pinned_tools::account_git_for(&["fetch"])?
+                let st = cake_core::pinned_tools::account_transport_git()?
                     .arg("-C")
                     .arg(&repo)
                     .args(["fetch", "--quiet", "--", &remote])
