@@ -25,15 +25,17 @@ pub const MAX_PER_READ: usize = 100;
 
 const PR_FIELDS: &str = "number url state merged isDraft reviewDecision headRefName headRefOid reviews(first: 100) { nodes { author { login } url } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
 
+/// `--github-repo`'s owner and name; anything but `owner/name` is an error.
+pub fn owner_name(repo: &str) -> Result<(&str, &str)> {
+    repo.split_once('/')
+        .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/'))
+        .ok_or_else(|| anyhow!("--github-repo is owner/name, got {repo:?}"))
+}
+
 /// The one GraphQL query that reads every pull request in `prs` and the open pull requests of every
 /// branch in `heads`, with GitHub's `rateLimit`. The repository and branches go in as variables.
 pub fn query(repo: &str, prs: &[u64], heads: &[String]) -> Result<Value> {
-    let Some((owner, name)) = repo
-        .split_once('/')
-        .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/'))
-    else {
-        bail!("--github-repo is owner/name, got {repo:?}");
-    };
+    let (owner, name) = owner_name(repo)?;
     if prs.is_empty() && heads.is_empty() {
         bail!("cake gh read needs --pr N or --head BRANCH (repeatable)");
     }
@@ -97,8 +99,20 @@ pub fn answer(repo: &str, data: &Value, prs: &[u64], heads: &[String]) -> Value 
 /// May `who` spend a read now? `cake budget`'s rule on the GraphQL pool; when not, the refusal,
 /// which says what is left and when it resets.
 pub fn may_read(pools: &[budget::Pool], who: budget::Caller, now: u64) -> Result<(), String> {
-    let Some(pool) = pools.iter().find(|p| p.name == "graphql") else {
-        return Err("GitHub's rate limit names no GraphQL pool; nothing was sent".into());
+    may_spend(pools, "graphql", who, now)
+}
+
+/// May `who` spend from the pool named `name` (`rest` or `graphql`) now? `cake budget`'s rule;
+/// when not, the refusal, which says what is left and when it resets.
+pub fn may_spend(
+    pools: &[budget::Pool],
+    name: &str,
+    who: budget::Caller,
+    now: u64,
+) -> Result<(), String> {
+    let Some(pool) = pools.iter().find(|p| p.name == name) else {
+        let label = if name == "graphql" { "GraphQL" } else { "REST" };
+        return Err(format!("GitHub's rate limit names no {label} pool; nothing was sent"));
     };
     match budget::verdict(pool, who) {
         budget::Verdict::Go => Ok(()),
@@ -113,7 +127,7 @@ pub fn may_read(pools: &[budget::Pool], who: budget::Caller, now: u64) -> Result
 pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
     if args.get(1).map(String::as_str) != Some("read") {
         bail!(
-            "usage: cake gh read --github-repo o/r [--pr N]... [--head BRANCH]... [--for background|key-run] [--github gh] [--json] (there is no `cake gh {}`: a job writes through cake's own verbs)",
+            "usage: cake gh read --github-repo o/r [--pr N]... [--head BRANCH]... [--for background|key-run] [--github gh] [--json], or cake gh checks --github-repo o/r --head SHA [--for background|key-run] [--json] (there is no `cake gh {}`: a job writes through cake's own verbs)",
             args.get(1).map(String::as_str).unwrap_or("")
         );
     }

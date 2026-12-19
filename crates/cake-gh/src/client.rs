@@ -139,9 +139,20 @@ impl Client {
         self.send_to(req, false)
     }
 
+    /// [`Client::send`], with the body as the text it came as, for an answer that is not JSON
+    /// (a job's log).
+    pub fn send_text(&self, req: &Request) -> Result<(u16, String)> {
+        self.send_text_to(req, false)
+    }
+
     /// [`Client::send`]; with `on_github`, gh is asked about github.com whatever the caller's
     /// `GH_HOST` says, token or not.
     pub(crate) fn send_to(&self, req: &Request, on_github: bool) -> Result<(u16, Value)> {
+        let (status, body) = self.send_text_to(req, on_github)?;
+        Ok((status, json_or_null(&body)))
+    }
+
+    fn send_text_to(&self, req: &Request, on_github: bool) -> Result<(u16, String)> {
         if self.base == "gh" {
             // `CAKE_GH` (a stand-in gh) is honoured only without a token: a token goes to the gh
             // on PATH, never to whatever program an environment variable names
@@ -237,7 +248,7 @@ fn http_head(addr: &str, req: &Request, len: usize, key: Option<&str>) -> String
 /// One request to a loopback fakehub, or to a cake hub's loopback listener with its key
 /// ([`HUB_KEY_FILE_ENV`], [`HUB_KEY_ENV`]). The key goes to loopback alone: `loopback_authority`
 /// refuses every other address before the key is read.
-fn send_http(base: &str, req: &Request, require_fresh: bool) -> Result<(u16, Value)> {
+fn send_http(base: &str, req: &Request, require_fresh: bool) -> Result<(u16, String)> {
     let addr = loopback_authority(base)?;
     let key = hub_key_from(
         std::env::var(HUB_KEY_FILE_ENV).ok().as_deref(),
@@ -258,7 +269,7 @@ fn send_http_on(
     req: &Request,
     key: Option<&str>,
     require_fresh: bool,
-) -> Result<(u16, Value)> {
+) -> Result<(u16, String)> {
     if !req.path.starts_with('/')
         || req
             .path
@@ -299,7 +310,12 @@ fn send_http_on(
     } else {
         body.to_string()
     };
-    Ok((status, serde_json::from_str(&body).unwrap_or(Value::Null)))
+    Ok((status, body))
+}
+
+/// A body read as JSON: `Null` when it is empty or not JSON.
+fn json_or_null(body: &str) -> Value {
+    serde_json::from_str(body).unwrap_or(Value::Null)
 }
 
 /// The default branch of `repo` (`owner/name`) as GitHub says it now (`GET /repos/{repo}`): the
@@ -410,7 +426,8 @@ pub fn send_gh(gh: &str, req: &Request) -> Result<(u16, Value)> {
 /// `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`, and a path that is not a plain API path
 /// (a URL, `//host/…`) is refused before gh is started. With `None` it is [`send_gh`] unchanged.
 pub fn send_gh_as(gh: &str, req: &Request, token: Option<&Token>) -> Result<(u16, Value)> {
-    send_gh_on(gh, req, token, false, false)
+    let (status, body) = send_gh_on(gh, req, token, false, false)?;
+    Ok((status, json_or_null(&body)))
 }
 
 /// [`send_gh_as`]; with `on_github` gh is pointed at github.com (`--hostname github.com` and
@@ -422,7 +439,7 @@ fn send_gh_on(
     token: Option<&Token>,
     on_github: bool,
     require_fresh: bool,
-) -> Result<(u16, Value)> {
+) -> Result<(u16, String)> {
     use std::process::{Command, Stdio};
     let on_github = on_github || token.is_some();
     if token.is_some()
@@ -504,7 +521,7 @@ fn send_gh_on(
         );
     }
     let body = text.split_once("\n\n").map(|(_, b)| b).unwrap_or("");
-    Ok((status, serde_json::from_str(body).unwrap_or(Value::Null)))
+    Ok((status, body.to_string()))
 }
 
 #[cfg(test)]
