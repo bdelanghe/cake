@@ -1013,6 +1013,15 @@ fn box_command(args: &[String]) -> Result<()> {
     if matches!(words.as_slice(), ["report", ..] | ["--box", _, "report", ..]) {
         let report = cake_box::report(&words)?;
         let argv = report.status.argv();
+        if !report.apply {
+            // a dry run reads nothing from the box: no ssh without --apply
+            println!("{}", serde_json::to_string(argv)?);
+            println!(
+                "dry run: nothing was read from the box; with --apply cake reads that job's status and posts eval/planar to {} at {}",
+                report.repo, report.sha
+            );
+            return Ok(());
+        }
         let output = std::process::Command::new(&argv[0])
             .args(&argv[1..])
             .output()
@@ -1029,13 +1038,8 @@ fn box_command(args: &[String]) -> Result<()> {
         let req = cake_gh::proof::status_eval_planar(
             &report.repo, &report.sha, state, &description,
         );
-        if report.apply {
-            let (code, reply) = cake_gh::client::send(&github_base(args), &req)?;
-            anyhow::ensure!(code < 300, "posting eval/planar answered {code}: {reply}");
-        } else {
-            println!("{}", serde_json::to_string(&req)?);
-            println!("dry run: add --apply to post");
-        }
+        let (code, reply) = cake_gh::client::send(&github_base(args), &req)?;
+        anyhow::ensure!(code < 300, "posting eval/planar answered {code}: {reply}");
         return Ok(());
     }
     let plan = cake_box::plan(&words)?;

@@ -296,6 +296,10 @@ pub fn worker(out: &Path, args: &[&str]) -> Result<Option<String>> {
 
 pub const REPORT_USAGE: &str = "cake box [--box <box>] report <name> --github-repo <owner/name> --sha <40-hex> [--apply]";
 
+/// The repositories `cake box report` may post `eval/planar` to. Box jobs are home's evals;
+/// another repository is a widening, added here by a reviewed change, never by an argument.
+pub const REPORT_REPOS: [&str; 1] = ["bdelanghe/home"];
+
 #[derive(Debug)]
 pub struct Report {
     pub status: Plan,
@@ -328,6 +332,11 @@ pub fn report(args: &[&str]) -> Result<Report> {
         repo.split_once('/')
             .is_some_and(|(owner, name)| valid_component(owner) && valid_component(name)),
         "--github-repo requires owner/name"
+    );
+    ensure!(
+        REPORT_REPOS.iter().any(|r| r.eq_ignore_ascii_case(repo)),
+        "cake box report posts only to {}; {repo} is not one of them",
+        REPORT_REPOS.join(", ")
     );
     ensure!(
         sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -580,13 +589,13 @@ mod report_tests {
 
     #[test]
     fn report_uses_status_transport_and_posts_only_on_apply() -> Result<()> {
-        let dry = report(&["report", "job", "--github-repo", "o/r", "--sha", SHA])?;
+        let dry = report(&["report", "job", "--github-repo", "bdelanghe/home", "--sha", SHA])?;
         assert!(!dry.apply);
-        assert_eq!(dry.repo, "o/r");
+        assert_eq!(dry.repo, "bdelanghe/home");
         assert_eq!(dry.sha, SHA);
         assert_eq!(dry.status.argv(), plan(&["status", "job", "--apply"])?.argv());
         let apply = report(&[
-            "--box", "seats-vqw7", "report", "job", "--github-repo", "o/r", "--sha", SHA, "--apply",
+            "--box", "seats-vqw7", "report", "job", "--github-repo", "bdelanghe/home", "--sha", SHA, "--apply",
         ])?;
         assert!(apply.apply);
         assert_eq!(
@@ -598,13 +607,15 @@ mod report_tests {
 
     #[test]
     fn report_refuses_invalid_inputs() {
-        assert!(report(&["--box", "shared-build", "report", "job", "--github-repo", "o/r", "--sha", SHA]).is_err());
-        for repo in ["o", "o/", "/r", "o/r/s", "o/..", "o/.", "o/r?x", "o/x..y"] {
-            assert!(report(&["report", "job", "--github-repo", repo, "--sha", SHA]).is_err());
+        const R: &str = "bdelanghe/home";
+        assert!(report(&["--box", "shared-build", "report", "job", "--github-repo", R, "--sha", SHA]).is_err());
+        for repo in ["o", "o/", "/r", "o/r/s", "o/..", "o/.", "o/r?x", "o/x..y", "o/r", "bdelanghe/cake"] {
+            assert!(report(&["report", "job", "--github-repo", repo, "--sha", SHA]).is_err(), "{repo}");
         }
-        assert!(report(&["report", "job", "--github-repo", "o/r", "--sha", "HEAD"]).is_err());
-        assert!(report(&["report", "job", "--github-repo", "o/r"]).is_err());
+        assert!(report(&["report", "job", "--github-repo", "BDelanghe/Home", "--sha", SHA]).is_ok());
+        assert!(report(&["report", "job", "--github-repo", R, "--sha", "HEAD"]).is_err());
+        assert!(report(&["report", "job", "--github-repo", R]).is_err());
         assert!(report(&["report", "job", "--sha", SHA]).is_err());
-        assert!(report(&["report", "../job", "--github-repo", "o/r", "--sha", SHA]).is_err());
+        assert!(report(&["report", "../job", "--github-repo", R, "--sha", SHA]).is_err());
     }
 }

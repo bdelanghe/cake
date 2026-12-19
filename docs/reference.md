@@ -293,9 +293,11 @@ cake is the one reader of GitHub in the workflow; both verbs go through cake-gh 
 ## Reporting box jobs (`cake box report`)
 
 `cake box [--box <box>] report <name> --github-repo <owner/name> --sha <40-hex> [--apply]`
-reads a box job's status via the existing jump host. The default dry run prints the
-commit status request. With `--apply`, cake posts `eval/planar` from the Mac to the
-given commit: success for exit 0, failure for a nonzero exit, pending while no exit
+reports a box job as a commit status. The default dry run reads nothing (no ssh): it
+prints the status command it would run and where it would post. With `--apply`, cake
+reads the job's status via the existing jump host and posts `eval/planar` from the Mac to the
+given commit, and only in a repository in `cake_box::REPORT_REPOS` (bdelanghe/home; another is a
+reviewed change, never an argument): success for exit 0, failure for a nonzero exit, pending while no exit
 code is recorded, or error for an unreadable status. Home's required `eval` check is
 still supplied by GitHub Actions.
 
