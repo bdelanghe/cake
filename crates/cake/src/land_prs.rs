@@ -60,6 +60,10 @@ pub const SIGNED_WAITING: &str = "signed-waiting";
 pub const CONFLICT: &str = "conflict";
 pub const STOPPED: &str = "stopped";
 pub const NOT_REACHED: &str = "not-reached";
+/// Not landed, and not a verdict on the change (a check cancelled and not run again, checks that
+/// did not finish in time, checks that could not be read): the order stands, and the same command
+/// resumes it at the wait for checks, on the commit it already signed and pushed.
+pub const PARKED: &str = "parked";
 
 const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]";
 
@@ -661,7 +665,10 @@ pub enum Reading {
     /// calm on two readings in a row: every required check reported, nothing queued or running
     Passed(String),
     Wait,
+    /// a check concluded on the change: a real failure, final
     Failed(String),
+    /// no verdict on the change (cancelled and not run again, or not finished in time): not final
+    Parked(String),
 }
 
 /// The wait for the checks of one commit, judged on the seconds waited so far (`elapsed`, set by
@@ -732,7 +739,7 @@ impl Watch {
         } else {
             let since = *self.cancelled_since.get_or_insert(self.elapsed);
             if self.elapsed - since > CANCELLED_SECS {
-                return Reading::Failed(format!(
+                return Reading::Parked(format!(
                     "a check was cancelled and not run again: {}",
                     gone.join(" ")
                 ));
@@ -761,7 +768,7 @@ impl Watch {
                 .filter(|r| r.conclusion == TIMEOUT_CANCELLED)
                 .map(|r| r.name.as_str())
                 .collect();
-            return Reading::Failed(format!(
+            return Reading::Parked(format!(
                 "its checks did not finish in 30 minutes (not reported: {}; still running: {}; cancelled by their job timeout and not re-run: {})",
                 or_none(&missing),
                 or_none(&pending),
@@ -789,11 +796,20 @@ impl Watch {
 /// Wait until every check of one commit has passed: `read` gives the newest run of each name,
 /// `sleep` waits at most that many seconds (less when a CI event comes) and gives the seconds it
 /// waited. `Ok` with a summary, or `Err` with why the landing stops.
+/// Why the wait for the checks ended without a pass, and whether that is final: `fin` only when a
+/// check concluded on the change ([`Reading::Failed`]); a cancel, a deadline or checks that could
+/// not be read leave the order standing ([`Reading::Parked`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotPassed {
+    pub why: String,
+    pub fin: bool,
+}
+
 pub fn wait_checks(
     read: &mut dyn FnMut() -> std::result::Result<Vec<Run>, String>,
     required: &[String],
     sleep: &mut dyn FnMut(u64) -> u64,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, NotPassed> {
     wait_checks_noting(read, required, sleep, &mut |_| {})
 }
 
@@ -805,7 +821,7 @@ pub fn wait_checks_noting(
     required: &[String],
     sleep: &mut dyn FnMut(u64) -> u64,
     note: &mut dyn FnMut(String),
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, NotPassed> {
     let mut watch = Watch::default();
     // a read that fails is not "nothing has reported": after three in a row the wait stops
     // with what the read said (a rate limit, a token that expired)
@@ -821,9 +837,10 @@ pub fn wait_checks_noting(
                     "the checks could not be read ({e}); read {unread} of 3 in a row"
                 ));
                 if unread >= 3 {
-                    return Err(format!(
-                        "its checks could not be read, three times in a row ({e})"
-                    ));
+                    return Err(NotPassed {
+                        why: format!("its checks could not be read, three times in a row ({e})"),
+                        fin: false,
+                    });
                 }
                 waited += sleep(SETTLE_SECS);
             }
@@ -832,7 +849,8 @@ pub fn wait_checks_noting(
                 watch.elapsed = waited;
                 match watch.read(&runs, required) {
                     Reading::Passed(s) => return Ok(s),
-                    Reading::Failed(s) => return Err(s),
+                    Reading::Failed(why) => return Err(NotPassed { why, fin: true }),
+                    Reading::Parked(why) => return Err(NotPassed { why, fin: false }),
                     Reading::Wait => {
                         waited += sleep(watch.next_wait());
                         if waited / 60 > said {
@@ -1030,7 +1048,7 @@ impl Outcome {
     pub fn line(&self) -> String {
         let label = self.state.replace('-', " ");
         let mut s = format!("{label}: {}", self.number);
-        if matches!(self.state.as_str(), STOPPED | CONFLICT) {
+        if matches!(self.state.as_str(), STOPPED | CONFLICT | PARKED) {
             if !self.detail.is_empty() {
                 s.push(' ');
                 s.push_str(&self.detail);
@@ -1404,6 +1422,11 @@ struct Stop {
     detail: String,
     /// it happened while signing or sending, not while reading: no later pull request is tried
     acting: bool,
+    /// it spends the order (Bobby's rule: an order stands until it lands, a check fails on the
+    /// change, the head moves, or the approval expires): only [`spent`] stops and a conflict are
+    /// final. Any other stop leaves the order standing; a run of it again can land only the head
+    /// that was pinned, restacked as [`Land::derived`] proves, after its checks pass.
+    fin: bool,
 }
 
 fn stopped(detail: impl Into<String>) -> Stop {
@@ -1411,6 +1434,7 @@ fn stopped(detail: impl Into<String>) -> Stop {
         state: STOPPED,
         detail: detail.into(),
         acting: false,
+        fin: false,
     }
 }
 
@@ -1419,6 +1443,28 @@ fn acting(detail: impl Into<String>) -> Stop {
         state: STOPPED,
         detail: detail.into(),
         acting: true,
+        fin: false,
+    }
+}
+
+/// A stop that spends the order: a check failed on the change, the head moved, the pull request
+/// was merged elsewhere, or a recorded head is not derived from the pinned one.
+fn spent(detail: impl Into<String>) -> Stop {
+    Stop {
+        state: STOPPED,
+        detail: detail.into(),
+        acting: false,
+        fin: true,
+    }
+}
+
+/// [`PARKED`]: not final; the order stands.
+fn parked(detail: impl Into<String>) -> Stop {
+    Stop {
+        state: PARKED,
+        detail: detail.into(),
+        acting: false,
+        fin: false,
     }
 }
 
@@ -1493,7 +1539,74 @@ struct Land {
     viewer: String,
 }
 
+/// The order a landing carries out: pull request `pr` of `repo` at `head`, the head the queue
+/// pinned (`--prs N@HEAD`, `head = "…"`), which is what was signed for. Derived from that natural key,
+/// never minted, so every run of the same order names it alike.
+pub fn order_id(repo: &str, pr: u64, head: &str) -> String {
+    format!("idem.is/land/{repo}/{pr}@{head}")
+}
+
+/// The head a chain of the heads record starts at: from `head`, each commit this state directory
+/// signed is replaced by the head it was signed for, back to one it did not sign. The order is
+/// named by that head, so pinning the queued head or its restack names the same order.
+pub fn root_of(records: &[Record], pr: u64, head: &str) -> String {
+    let mut at = head;
+    for _ in 0..=records.len() {
+        match records.iter().find(|r| r.pr == pr && r.signed == at) {
+            Some(r) => at = r.original.as_str(),
+            None => break,
+        }
+    }
+    at.to_string()
+}
+
+/// The first final attempt at `order` in a `land.jsonl`, by number: the order is spent.
+pub fn spent_by(audit: &str, order: &str) -> Option<u64> {
+    audit
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["event"] == "attempt" && v["order"] == order && v["final"] == true)
+        .and_then(|v| v["attempt"].as_u64())
+}
+
+/// How many attempts at `order` the lines of a `land.jsonl` record.
+pub fn attempts_of(audit: &str, order: &str) -> usize {
+    audit
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["event"] == "attempt" && v["order"] == order)
+        .count()
+}
+
 impl Land {
+    /// The did-record of one attempt at an order, in `land.jsonl`: an Activity (this run, an
+    /// instance of `cake land`) that used the order, numbered among the attempts at it, with what
+    /// came of it and whether that is final. A final attempt spends the order: it landed, a check
+    /// failed on the change, the head moved, or a stop a person must read. A parked one leaves it
+    /// standing. A pull request the queue pins no head for carries no order, and gets no line.
+    fn attempt(&self, o: &Outcome, fin: bool) {
+        let Some(head) = &o.queued_head else { return };
+        let order = order_id(&self.hub.repo, o.number, &root_of(&self.records, o.number, head));
+        let file = self.state.join("land.jsonl");
+        let before = attempts_of(&std::fs::read_to_string(&file).unwrap_or_default(), &order);
+        let line = json!({
+            "time": utc(now()),
+            "repo": self.hub.repo,
+            "pr": o.number,
+            "event": "attempt",
+            "order": order,
+            "attempt": before + 1,
+            "outcome": o.state,
+            "final": fin,
+            "head": o.head,
+            "signed_head": o.signed_head.clone().unwrap_or_default(),
+            "detail": o.detail,
+        });
+        if let Err(e) = crate::wip_push::append_line(&file, &line) {
+            eprintln!("{}: the attempt line was not written: {e:#}", o.number);
+        }
+    }
+
     fn audit(&self, pr: u64, event: &str, head: &str, signed: &str, detail: &str) -> Result<()> {
         crate::wip_push::append_line(
             &self.state.join("land.jsonl"),
@@ -1537,7 +1650,7 @@ impl Land {
     fn admit(&self, o: &Outcome, view: &View) -> std::result::Result<bool, Stop> {
         if view.merged {
             if view.base != self.trunk {
-                return Err(stopped(format!(
+                return Err(spent(format!(
                     "it was merged into {}, not into {}",
                     view.base, self.trunk
                 )));
@@ -1548,11 +1661,20 @@ impl Land {
         if let Some(queued) = &o.queued_head
             && !is_queued_head(&self.records, o.number, &view.head, queued)
         {
-            return Err(stopped(format!(
+            return Err(spent(format!(
                 "the head moved since it was queued: it is {} now, and the queue names {}",
                 short(&view.head),
                 short(queued)
             )));
+        }
+        if let Some(queued) = &o.queued_head {
+            let order = order_id(&self.hub.repo, o.number, &root_of(&self.records, o.number, queued));
+            let audit = std::fs::read_to_string(self.state.join("land.jsonl")).unwrap_or_default();
+            if let Some(last) = spent_by(&audit, &order) {
+                return Err(spent(format!(
+                    "its order {order} was spent by attempt {last}, which was final: it takes a new approval; nothing was done"
+                )));
+            }
         }
         Ok(false)
     }
@@ -1690,6 +1812,65 @@ impl Land {
         })
     }
 
+    /// The proof that a head the heads record names as signed is what this landing makes of the head
+    /// it replaced, and so of the head the queue pinned: the record says only which head to
+    /// replay. For each recorded link (original O, signed S), back to a head no record names as
+    /// signed: S has exactly one parent P, P is on the trunk (`onto` contains it), and the tree
+    /// [`Land::build`] makes of O on P, the same step that made S, is S's tree. Message and author
+    /// are not part of the claim; tree and parent are. Anything else stops, final, and nothing is
+    /// resumed or signed. The head the replay ends at is what the queue's pin is checked against
+    /// ([`is_queued_head`], in `admit`).
+    fn proven(&self, n: u64, head: &str, onto: &str) -> std::result::Result<(), Stop> {
+        self.derived(n, head, onto)
+            .map(|_| ())
+            .map_err(|e| spent(format!("{e:#}")))
+    }
+
+    fn derived(&self, n: u64, head: &str, onto: &str) -> Result<String> {
+        let mut at = head.to_string();
+        for _ in 0..=self.records.len() {
+            let Some(r) = self.records.iter().find(|r| r.pr == n && r.signed == at) else {
+                return Ok(at);
+            };
+            let parents = self.git.parents(&at)?;
+            let [p] = parents.as_slice() else {
+                bail!(
+                    "{} is recorded as signed for {}, but it has {} parents, not one: it is not resumed, and nothing is signed",
+                    short(&at),
+                    short(&r.original),
+                    parents.len()
+                );
+            };
+            if !self.git.is_ancestor(p, onto)? {
+                bail!(
+                    "{} is recorded as signed for {}, but its parent {} is not on {}: it is not resumed, and nothing is signed",
+                    short(&at),
+                    short(&r.original),
+                    short(p),
+                    self.trunk
+                );
+            }
+            if !self.git.has(&r.original) {
+                self.git.fetch_commit(&r.original)?;
+            }
+            let made = self
+                .build(n, &r.original, p, &|m: u64| self.landed_on_trunk(m, p))
+                .map_err(|s| anyhow::anyhow!("{}", s.detail))
+                .with_context(|| format!("replaying {} on {}", short(&r.original), short(p)))?;
+            if made.tree != self.git.tree_of(&at)? {
+                bail!(
+                    "{} is recorded as signed for {}, but its tree is not what this landing makes of {} on {}: it is not resumed, and nothing is signed",
+                    short(&at),
+                    short(&r.original),
+                    short(&r.original),
+                    short(p)
+                );
+            }
+            at = r.original.clone();
+        }
+        bail!("the heads record for {n} goes round in a loop: it is not resumed, and nothing is signed")
+    }
+
     /// Step 4: the tree of ONE commit on `onto` that carries the change of `head`. `landed` says
     /// whether a pull request the head stands on has landed (for real, or in the simulation).
     fn build(
@@ -1746,6 +1927,7 @@ impl Land {
                         files.join(", ")
                     ),
                     acting: false,
+                    fin: true,
                 });
             }
         };
@@ -2087,8 +2269,12 @@ impl Land {
                 eprintln!("{n}: {summary}");
                 Ok(())
             }
-            Err(why) => Err(stopped(format!(
+            Err(NotPassed { why, fin: true }) => Err(spent(format!(
                 "{why}. It is not merged; the signed commit stays on its branch"
+            ))),
+            Err(NotPassed { why, fin: false }) => Err(parked(format!(
+                "{why}. No verdict on the change: it is not merged, the signed commit {} stays on its branch, and the order stands; the same command resumes at the wait for checks",
+                short(sha)
             ))),
         }
     }
@@ -2125,6 +2311,7 @@ impl Land {
                             state: CONFLICT,
                             detail: format!("GitHub says it conflicts with {}", self.trunk),
                             acting: false,
+                            fin: true,
                         });
                     }
                     Mergeable::NotYet(why) => last = why,
@@ -2280,6 +2467,7 @@ impl Land {
         }
         self.git.fetch_commit(&view.head)?;
         // step 3, on the simulated trunk
+        self.proven(n, &view.head, sim)?;
         let stood = self.stood(n, &view.head, sim)?;
         match stood.standing {
             Standing::Current => {
@@ -2413,6 +2601,7 @@ impl Land {
             None => view.head.clone(),
         };
         self.git.fetch_commit(&candidate)?;
+        self.proven(n, &candidate, &tip)?;
         let stood = self.stood(n, &candidate, &tip)?;
         let new = match stood.standing {
             Standing::Current => {
@@ -2494,12 +2683,17 @@ impl Land {
                     o.state = NOT_REACHED.to_string();
                     o.detail.clear();
                 }
-            } else if o.state != ALREADY_LANDED
-                && let Err(stop) = self.land_one(o, ahead.map(String::as_str))
-            {
-                o.state = stop.state.to_string();
-                o.detail = stop.detail;
-                halted = true;
+            } else if o.state != ALREADY_LANDED {
+                let fin = match self.land_one(o, ahead.map(String::as_str)) {
+                    Ok(()) => true,
+                    Err(stop) => {
+                        o.state = stop.state.to_string();
+                        o.detail = stop.detail;
+                        halted = true;
+                        stop.fin
+                    }
+                };
+                self.attempt(o, fin);
             }
             // its line is known now: said at once, not at the end of an hour of waiting
             self.tell(o);
@@ -2762,7 +2956,10 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
             .prs
             .iter()
             .filter(|o| o.state != LANDED && o.state != ALREADY_LANDED)
-            .map(|o| (o.number, o.head.clone()))
+            .map(|o| {
+                let read = o.queued_head.as_deref().unwrap_or(&o.head);
+                (o.number, root_of(&land.records, o.number, read))
+            })
             .collect();
         crate::out(&format!(
             "dry run: nothing was signed, pushed or merged; to act: {}\n",
@@ -3104,7 +3301,7 @@ mod tests {
         w.elapsed = 121;
         assert_eq!(
             w.read(&gone, &need(&["test"])),
-            Reading::Failed("a check was cancelled and not run again: test".to_string())
+            Reading::Parked("a check was cancelled and not run again: test".to_string())
         );
         // replaced in time: the count starts again
         let mut w = Watch::default();
@@ -3128,14 +3325,76 @@ mod tests {
         let rerun = [run_of("eval", "completed", "success"), run_of("draft-gate", "completed", "success")];
         assert_eq!(w.read(&rerun, &need(&["draft-gate"])), Reading::Wait);
         assert!(matches!(w.read(&rerun, &need(&["draft-gate"])), Reading::Passed(_)));
-        // never re-run: the deadline says so by name
+        // never re-run: the deadline says so by name, and it is not final
         let mut w = Watch::default();
         w.elapsed = CHECK_SECS;
-        let Reading::Failed(e) = w.read(&timed, &need(&["draft-gate"])) else { panic!() };
+        let Reading::Parked(e) = w.read(&timed, &need(&["draft-gate"])) else { panic!() };
         assert!(e.contains("cancelled by their job timeout and not re-run: draft-gate"), "{e}");
         // a re-run that fails is a failure
         let red = [run_of("draft-gate", "completed", "failure")];
         assert!(matches!(Watch::default().read(&red, &[]), Reading::Failed(_)));
+    }
+
+    #[test]
+    fn only_a_check_that_concluded_on_the_change_ends_the_wait_final() {
+        let ask = |runs: Vec<Run>| {
+            wait_checks(&mut || Ok(runs.clone()), &need(&["test"]), &mut |s| s).unwrap_err()
+        };
+        // a real failure: final, the order is spent
+        let e = ask(vec![run_of("test", "completed", "failure")]);
+        assert_eq!((e.fin, e.why.as_str()), (true, "a check failed: test=failure"));
+        // cancelled and never run again: no verdict on the change
+        let e = ask(vec![run_of("test", "completed", "cancelled")]);
+        assert_eq!((e.fin, e.why.as_str()), (false, "a check was cancelled and not run again: test"));
+        // cancelled by its job's timeout, never re-run: parked at the deadline
+        let e = ask(vec![run_of("test", "completed", TIMEOUT_CANCELLED)]);
+        assert!(!e.fin && e.why.contains("not re-run: test"), "{e:?}");
+        // re-run after the timeout, and the re-run fails: the newest run is the verdict, final
+        let e = ask(vec![run_of("test", "completed", "failure")]);
+        assert!(e.fin, "{e:?}");
+    }
+
+    #[test]
+    fn the_order_is_named_by_its_natural_key_and_its_attempts_are_counted_from_the_record() {
+        let h = "e91524f32b7eab07fd3fa1598dfbb3acd171e551";
+        let order = order_id("bdelanghe/home", 2467, h);
+        assert_eq!(order, format!("idem.is/land/bdelanghe/home/2467@{h}"));
+        let other = order_id("bdelanghe/home", 2468, h);
+        let audit = [
+            json!({"event": "signed", "order": order}),
+            json!({"event": "attempt", "order": order, "final": false}),
+            json!({"event": "attempt", "order": other, "final": false}),
+            json!({"event": "attempt", "order": order, "final": false}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert_eq!(attempts_of(&audit, &order), 2);
+        assert_eq!(attempts_of(&audit, &other), 1);
+        assert_eq!(attempts_of("not json\n", &order), 0);
+        // no final attempt: the order stands; the first final one spends it
+        assert_eq!(spent_by(&audit, &order), None);
+        let audit = format!("{audit}\n{}", json!({"event": "attempt", "order": order, "attempt": 3, "final": true}));
+        assert_eq!(spent_by(&audit, &order), Some(3));
+        assert_eq!(spent_by(&audit, &other), None);
+        // the order is named by the head the chain of signatures starts at
+        let (s1, s2) = ("1".repeat(40), "2".repeat(40));
+        let records = [
+            Record { pr: 2467, original: h.to_string(), signed: s1.clone() },
+            Record { pr: 2467, original: s1.clone(), signed: s2.clone() },
+        ];
+        assert_eq!(root_of(&records, 2467, &s2), h);
+        assert_eq!(root_of(&records, 2467, h), h);
+        assert_eq!(root_of(&records, 2468, &s2), s2);
+    }
+
+    #[test]
+    fn a_parked_line_says_why_as_a_stop_does() {
+        let mut o = Outcome::new(&Entry { number: 7, why: Some("w".to_string()), head: None });
+        o.state = PARKED.to_string();
+        o.detail = "a check was cancelled and not run again: test".to_string();
+        assert_eq!(o.line(), "parked: 7 a check was cancelled and not run again: test");
     }
 
     #[test]
@@ -3164,6 +3423,8 @@ mod tests {
             s
         })
         .unwrap_err();
+        assert!(!e.fin, "{e:?}");
+        let e = e.why;
         assert!(e.contains("did not finish in 30 minutes"), "{e}");
         assert!(e.contains("still running: test"), "{e}");
         assert_eq!(slept, [CHECK_SECS]);
@@ -3240,6 +3501,8 @@ mod tests {
             },
         )
         .unwrap_err();
+        assert!(!e.fin, "{e:?}");
+        let e = e.why;
         assert!(e.contains("could not be read"), "{e}");
         assert!(e.contains("API rate limit exceeded"), "{e}");
         assert_eq!(slept, [20, 20]);

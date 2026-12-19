@@ -736,7 +736,7 @@ fn a_check_that_fails_stops_the_run_and_later_pull_requests_are_not_reached() {
 
 /// `test` has two runs: an older green one and a newer one still going (marking a pull request
 /// ready can start a second run). The newer one is the check's state, so the wait never ends
-/// green; with every sleep cut to nothing it runs out its 30 minutes of readings and stops.
+/// green; with every sleep cut to nothing it runs out its 30 minutes of readings and parks.
 #[test]
 fn a_newer_run_still_going_is_not_hidden_by_an_older_green_one() {
     let w = world();
@@ -753,9 +753,103 @@ fn a_newer_run_still_going_is_not_hidden_by_an_older_green_one() {
     let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
     assert!(!o.status.success(), "{}", all(&o));
     let text = out(&o);
-    assert!(text.starts_with("stopped: 7 its checks did not finish in 30 minutes"), "{text}");
+    assert!(text.starts_with("parked: 7 its checks did not finish in 30 minutes"), "{text}");
     assert!(text.contains("still running: test"), "{text}");
     assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// The audit's attempt lines for one order, as (attempt, outcome, final).
+fn attempts(w: &World, order: &str) -> Vec<(u64, String, bool)> {
+    std::fs::read_to_string(w.state().join("land.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|a| a["event"] == "attempt" && a["order"] == order)
+        .map(|a| {
+            (
+                a["attempt"].as_u64().unwrap(),
+                a["outcome"].as_str().unwrap().to_string(),
+                a["final"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// home#2467's night: the order is 7 at its head H. The first run signs and pushes the restack,
+/// then its only required check is cancelled and never run again: no verdict on the change, so
+/// it parks, and the order stands. The check is re-run and passes; the same command resumes at the
+/// wait for checks, signs nothing and pushes nothing, and merges exactly the commit it signed.
+/// Each run is one attempt under the same order id.
+#[test]
+fn a_parked_land_resumes_under_its_order_without_signing_or_pushing_again() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("cancelled"))]),
+    )
+    .unwrap();
+    let pin = format!("7@{h}");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(text.starts_with("parked: 7 a check was cancelled and not run again: test"), "{text}");
+    assert!(text.contains("the order stands"), "{text}");
+    assert_eq!(w.signatures(), 1);
+    let signed = w.at("fix/one");
+    assert_ne!(signed, h);
+    let order = format!("idem.is/land/o/r/7@{h}");
+    assert_eq!(attempts(&w, &order), [(1, "parked".to_string(), false)]);
+
+    // re-run on the same commit, green
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[
+            (1, "test", "completed", Some("cancelled")),
+            (2, "test", "completed", Some("success")),
+        ]),
+    )
+    .unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+    assert!(all(&o).contains("already one signed commit on main; not signing again"), "{}", all(&o));
+    assert_eq!(w.signatures(), 1);
+    // nothing pushed: the branch is still the commit the first run signed
+    assert_eq!(w.at("fix/one"), signed);
+    assert_eq!(w.heads().len(), 1);
+    assert_eq!(w.merge_body(7)["sha"], signed.as_str());
+    assert_eq!(
+        attempts(&w, &order),
+        [(1, "parked".to_string(), false), (2, "landed".to_string(), true)]
+    );
+}
+
+/// A heads record that names, as signed for the pinned head, a commit that is not what this
+/// landing makes of it (here: another change on the trunk's tip) is refused: the replay of the
+/// recorded link does not give its tree. Nothing is signed or merged, and the attempt is final.
+#[test]
+fn a_recorded_head_that_is_not_derived_from_the_pinned_head_is_not_resumed() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let other = w.branch("other", "main", &[("a.txt", "something else\n")], "not the change");
+    w.git(&w.origin, &["update-ref", "refs/heads/fix/one", &other]);
+    std::fs::create_dir_all(w.state()).unwrap();
+    std::fs::write(w.state().join("heads"), format!("7 {h} {other}\n")).unwrap();
+    let pin = format!("7@{h}");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(text.starts_with("stopped: 7 "), "{text}");
+    assert!(text.contains("its tree is not what this landing makes of"), "{text}");
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(w.writes(), Vec::<String>::new());
+    assert_eq!(
+        attempts(&w, &format!("idem.is/land/o/r/7@{h}")),
+        [(1, "stopped".to_string(), true)]
+    );
 }
 
 /// The first run lands 7 and stops at 8, which GitHub will not merge yet; both were signed at
@@ -1000,7 +1094,7 @@ fn no_push_right_stops_before_a_signature_and_an_unverified_first_commit_stops_t
 }
 
 /// A check-runs read that GitHub refuses is not "nothing has reported yet": after three in a
-/// row the run stops with what GitHub said, instead of waiting out its 30 minutes.
+/// row the run parks with what GitHub said, instead of waiting out its 30 minutes.
 #[test]
 fn a_checks_read_that_fails_stops_with_what_github_said() {
     let w = world();
@@ -1010,7 +1104,7 @@ fn a_checks_read_that_fails_stops_with_what_github_said() {
     let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
     assert!(!o.status.success(), "{}", all(&o));
     let text = out(&o);
-    assert!(text.starts_with("stopped: 7 its checks could not be read"), "{text}");
+    assert!(text.starts_with("parked: 7 its checks could not be read"), "{text}");
     assert!(text.contains("API rate limit exceeded"), "{text}");
     let reads = w.log().iter().filter(|l| l.contains("/check-runs")).count();
     assert_eq!(reads, 3);
