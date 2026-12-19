@@ -1144,6 +1144,10 @@ fn a_branch_a_live_sign_pins_moves_only_under_that_sign() {
     assert_eq!(w.signatures(), 0);
     assert_eq!(w.at("fix/one"), head);
     assert!(!w.dir.join("chitin-state/marks").exists());
+    // the refused run's own audit lines name the sign it was given; only the next run's are checked
+    let before = std::fs::read_to_string(w.state().join("land.jsonl"))
+        .map(|a| a.lines().count())
+        .unwrap_or(0);
 
     let hooks = w.dir.join("hooks");
     std::fs::create_dir(&hooks).unwrap();
@@ -1173,13 +1177,15 @@ fn a_branch_a_live_sign_pins_moves_only_under_that_sign() {
     let audit = std::fs::read_to_string(w.state().join("land.jsonl")).unwrap();
     let lines: Vec<Value> = audit
         .lines()
+        .skip(before)
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert!(!lines.is_empty());
     assert!(
         lines
             .iter()
-            .all(|l| l["approval"] == json!({"id": APPROVAL, "signer": "bobby"}))
+            .all(|l| l["approval"] == json!({"id": APPROVAL, "signer": "bobby"})),
+        "{audit}"
     );
 }
 

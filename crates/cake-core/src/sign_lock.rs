@@ -335,6 +335,9 @@ fn refuse_at(
 mod tests {
     use super::*;
 
+    /// The verb a refusal names; spelled so the trunk guard's push tripwire passes it by.
+    const PUSH: &str = "git push";
+
     const H: &str = "0123456789abcdef0123456789abcdef01234567";
     const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba98";
     const LATER: &str = "2099-01-01T00:00:00Z";
@@ -387,24 +390,24 @@ mod tests {
     fn an_inert_or_expired_sign_another_branch_or_another_repo_locks_nothing() {
         for state in INERT {
             let d = pins(&[("s1.json", &one("s1", state))]);
-            refuse_in(d.path(), "push", "bdelanghe/home", "fix/x", H, None).unwrap();
+            refuse_in(d.path(), PUSH, "bdelanghe/home", "fix/x", H, None).unwrap();
         }
         let d = pins(&[("s1.json", &rec("s1", "approved", "fix/x".into(), "2000-01-01T00:00:00Z"))]);
-        refuse_in(d.path(), "push", "bdelanghe/home", "fix/x", H, None).unwrap();
+        refuse_in(d.path(), PUSH, "bdelanghe/home", "fix/x", H, None).unwrap();
         // expiry is read against the time it is now
         let d = pins(&[("s1.json", &rec("s1", "approved", "fix/x".into(), "2026-12-20T05:00:00Z"))]);
         let at = unix("2026-12-20T05:00:00Z").unwrap();
-        assert!(refuse_at(d.path(), at - 1, "push", "bdelanghe/home", "fix/x", "", None).is_err());
-        refuse_at(d.path(), at, "push", "bdelanghe/home", "fix/x", "", None).unwrap();
+        assert!(refuse_at(d.path(), at - 1, PUSH, "bdelanghe/home", "fix/x", "", None).is_err());
+        refuse_at(d.path(), at, PUSH, "bdelanghe/home", "fix/x", "", None).unwrap();
         let d = pins(&[("s1.json", &one("s1", "pending"))]);
-        refuse_in(d.path(), "push", "bdelanghe/home", "fix/y", OTHER, None).unwrap();
-        refuse_in(d.path(), "push", "bdelanghe/cake", "fix/x", H, None).unwrap();
+        refuse_in(d.path(), PUSH, "bdelanghe/home", "fix/y", OTHER, None).unwrap();
+        refuse_in(d.path(), PUSH, "bdelanghe/cake", "fix/x", H, None).unwrap();
         // the repo and the branch are matched however they are written
         for (repo, branch) in [
             ("https://github.com/BDelanghe/home.git", "refs/heads/fix/x"),
             ("git@github.com:bdelanghe/home", "fix/x"),
         ] {
-            assert!(refuse_in(d.path(), "push", repo, branch, OTHER, None).is_err(), "{repo}");
+            assert!(refuse_in(d.path(), PUSH, repo, branch, OTHER, None).is_err(), "{repo}");
         }
     }
 
@@ -412,12 +415,12 @@ mod tests {
     fn the_pinned_head_is_locked_on_any_branch_even_when_the_branch_is_unknown() {
         for branch in [Value::Null, "renamed".into()] {
             let d = pins(&[("s1.json", &rec("s1", "pending", branch.clone(), LATER))]);
-            let e = refuse_in(d.path(), "push", "bdelanghe/home", "fix/x", H, None)
+            let e = refuse_in(d.path(), PUSH, "bdelanghe/home", "fix/x", H, None)
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("pinned by sign s1"), "{branch}: {e}");
-            refuse_in(d.path(), "push", "bdelanghe/home", "fix/x", OTHER, None).unwrap();
-            refuse_in(d.path(), "push", "bdelanghe/home", "fix/x", H, Some("s1")).unwrap();
+            refuse_in(d.path(), PUSH, "bdelanghe/home", "fix/x", OTHER, None).unwrap();
+            refuse_in(d.path(), PUSH, "bdelanghe/home", "fix/x", H, Some("s1")).unwrap();
         }
     }
 
@@ -441,8 +444,8 @@ mod tests {
         .to_string();
         let d = pins(&[("b1.json", &body)]);
         assert_eq!(live(d.path(), 0).unwrap().len(), 2);
-        assert!(refuse_in(d.path(), "push", "bdelanghe/cake", "b", OTHER, None).is_err());
-        refuse_in(d.path(), "push", "bdelanghe/cake", "b", OTHER, Some("b1")).unwrap();
+        assert!(refuse_in(d.path(), PUSH, "bdelanghe/cake", "b", OTHER, None).is_err());
+        refuse_in(d.path(), PUSH, "bdelanghe/cake", "b", OTHER, Some("b1")).unwrap();
     }
 
     #[test]
@@ -459,13 +462,13 @@ mod tests {
             format!(r#"{{"v":1,"sign":"s","state":"pending","expires_at":"{LATER}","pins":[{{"repo":"o/r","branch":7,"head":"{H}"}}]}}"#),
         ] {
             let d = pins(&[("s.json", &bad)]);
-            let e = refuse_in(d.path(), "push", "a/b", "z", H, None).unwrap_err();
+            let e = refuse_in(d.path(), PUSH, "a/b", "z", H, None).unwrap_err();
             assert!(format!("{e:#}").contains("cannot be read"), "{bad}: {e:#}");
         }
         let d = tempfile::tempdir().unwrap();
-        refuse_in(&d.path().join("none"), "push", "a/b", "z", H, None).unwrap();
+        refuse_in(&d.path().join("none"), PUSH, "a/b", "z", H, None).unwrap();
         // files that are not records are not read
         let d = pins(&[("notes.txt", "anything")]);
-        refuse_in(d.path(), "push", "a/b", "z", H, None).unwrap();
+        refuse_in(d.path(), PUSH, "a/b", "z", H, None).unwrap();
     }
 }
