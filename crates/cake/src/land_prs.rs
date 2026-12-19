@@ -1625,6 +1625,9 @@ struct Land {
     approved: Option<String>,
     /// the orders this run began an attempt at (`attempt-begun` written): order -> attempt
     begun: BTreeMap<String, u64>,
+    /// the words that define this land, recorded with each attempt: a resumed parked attempt
+    /// must be run with the same ones ([`resumes`])
+    terms: Value,
 }
 
 /// The order a landing carries out: pull request `pr` of `repo` at `head`, the head the queue
@@ -1698,6 +1701,54 @@ pub fn unended(audit: &str, order: &str) -> Option<u64> {
         .filter(|v| v["event"] == "attempt-begun")
         .filter_map(|v| v["attempt"].as_u64())
         .find(|n| !ended.contains(n))
+}
+
+/// The last attempt at `order` a `land.jsonl` records that got as far as a signed commit (its
+/// `attempt` line, `signed_head` not empty). An attempt refused before that (as a resume with
+/// other words is) does not replace it.
+pub fn last_attempt(audit: &str, order: &str) -> Option<Value> {
+    audit
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| {
+            v["event"] == "attempt"
+                && v["order"] == order
+                && v["signed_head"].as_str().is_some_and(|h| !h.is_empty())
+        })
+        .last()
+}
+
+/// What a resumed attempt must hold to of the parked one it resumes: the words that define the
+/// land (`terms`: repo, pull requests with their pins, trunk, signer, approval) must be the ones
+/// recorded with it, and the branch must still hold exactly the commit it signed and parked on.
+/// `Err` names each difference. An attempt that is not parked, or was recorded without terms,
+/// asks nothing.
+pub fn resumes(parked: &Value, terms: &Value, head: &str) -> std::result::Result<(), String> {
+    if parked["outcome"] != PARKED || parked["final"] == true {
+        return Ok(());
+    }
+    let mut differ = vec![];
+    if let Some(was) = parked["terms"].as_object() {
+        for k in ["repo", "prs", "trunk", "signer", "approved"] {
+            let (then, now) = (&was.get(k).cloned().unwrap_or(Value::Null), &terms[k]);
+            if then != now {
+                differ.push(format!("{k} was {then} and is {now}"));
+            }
+        }
+    }
+    let signed = parked["signed_head"].as_str().unwrap_or("");
+    if !signed.is_empty() && signed != head {
+        differ.push(format!(
+            "the branch holds {}, not the commit it parked on, {}",
+            short(head),
+            short(signed)
+        ));
+    }
+    if differ.is_empty() {
+        Ok(())
+    } else {
+        Err(differ.join("; "))
+    }
 }
 
 /// How many attempts at `order` the lines of a `land.jsonl` record.
@@ -1814,6 +1865,7 @@ impl Land {
             "head": o.head,
             "signed_head": o.signed_head.clone().unwrap_or_default(),
             "detail": o.detail,
+            "terms": self.terms,
         });
         crate::wip_push::append_line(&file, &line).with_context(|| {
             format!(
@@ -1900,6 +1952,15 @@ impl Land {
             if let Some(last) = spent_by(&audit, &order) {
                 return Err(spent(format!(
                     "its order {order} was spent by attempt {last}, which was final: it takes a new approval (--approved with its id); nothing was done"
+                )));
+            }
+            // a parked attempt resumes only as it parked: the same words, the same signed commit
+            if let Some(parked) = last_attempt(&audit, &order)
+                && let Err(why) = resumes(&parked, &self.terms, &view.head)
+            {
+                return Err(stopped(format!(
+                    "attempt {} at its order {order} parked, and this run does not resume it as it parked: {why}; run it with the words it parked with; nothing was done",
+                    parked["attempt"]
                 )));
             }
         }
@@ -3223,6 +3284,23 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         records.iter().map(|r| (r.pr, r.original.clone())).collect();
     heads.extend(script_heads);
     let as_json = has("--json");
+    // the words that define this land, each pin named by the head its chain starts at (so a pin
+    // at a restack is the pin it restacks)
+    let pins: Vec<String> = queue
+        .prs
+        .iter()
+        .map(|e| match &e.head {
+            Some(h) => format!("{}@{}", e.number, root_of(&records, e.number, h)),
+            None => e.number.to_string(),
+        })
+        .collect();
+    let terms = json!({
+        "repo": queue.repo,
+        "prs": pins,
+        "trunk": trunk_name,
+        "signer": crate::arg(args, "--signer", "git"),
+        "approved": approved.as_deref(),
+    });
     let mut land = Land {
         hub,
         git,
@@ -3241,6 +3319,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         viewer,
         approved,
         begun: BTreeMap::new(),
+        terms,
     };
     let prs = land.go(&queue, apply, has("--one-at-a-time"))?;
     let report = Report {
@@ -3713,6 +3792,40 @@ mod tests {
         // re-run after the timeout, and the re-run fails: the newest run is the verdict, final
         let e = ask(vec![run_of("test", "completed", "failure")]);
         assert!(e.fin, "{e:?}");
+    }
+
+    #[test]
+    fn a_parked_attempt_resumes_only_with_its_words_and_on_its_signed_commit() {
+        let terms = json!({"repo": "o/r", "prs": [format!("7@{A}")], "trunk": "main", "signer": "git", "approved": null});
+        let parked = json!({"event": "attempt", "outcome": PARKED, "final": false, "signed_head": B, "terms": terms});
+        assert_eq!(resumes(&parked, &terms, B), Ok(()));
+        // another commit on the branch
+        let e = resumes(&parked, &terms, C).unwrap_err();
+        assert!(e.contains("not the commit it parked on"), "{e}");
+        // other words: each difference is named
+        let mut other = terms.clone();
+        other["signer"] = json!("github");
+        other["approved"] = json!("sign-2");
+        let e = resumes(&parked, &other, B).unwrap_err();
+        assert!(e.contains("signer was \"git\" and is \"github\""), "{e}");
+        assert!(e.contains("approved was null"), "{e}");
+        assert!(!e.contains("repo"), "{e}");
+        // not parked, or recorded without words or a signed commit: nothing asked
+        let stopped = json!({"outcome": STOPPED, "final": false, "signed_head": B, "terms": terms});
+        assert_eq!(resumes(&stopped, &other, C), Ok(()));
+        let bare = json!({"outcome": PARKED, "final": false, "signed_head": ""});
+        assert_eq!(resumes(&bare, &other, C), Ok(()));
+        let audit = [
+            parked.clone(),
+            json!({"event": "attempt", "order": "x", "attempt": 2, "signed_head": B}),
+            json!({"event": "attempt", "order": "x", "attempt": 3, "signed_head": ""}),
+        ]
+        .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(last_attempt(&audit, "x").unwrap()["attempt"], 2);
+        assert_eq!(last_attempt(&audit, "y"), None);
     }
 
     #[test]

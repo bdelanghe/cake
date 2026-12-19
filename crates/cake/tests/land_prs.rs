@@ -1202,6 +1202,63 @@ fn evidence_the_replay_cannot_read_parks_and_does_not_spend_the_order() {
     assert_eq!(w.at("fix/one"), restack);
 }
 
+/// A parked land resumes only as it parked. Its words (repo, pull requests with their pins,
+/// trunk, signer, approval) are recorded with the attempt: a run with other words is refused,
+/// naming the difference. The branch must hold exactly the commit it signed and parked on: the
+/// pinned head itself, put back on the branch, is refused too. With both as they were, it lands.
+#[test]
+fn a_parked_land_resumes_only_with_its_words_on_its_parked_commit() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.branch("fix/two", "main", &[("b.txt", "new\n")], "add b");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    w.pr(8, "Add b", "fix/two", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("cancelled"))]),
+    )
+    .unwrap();
+    let pin = format!("7@{h}");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "a1", "--apply"]);
+    assert!(out(&o).starts_with("parked: 7 "), "{}", all(&o));
+    let signed = w.at("fix/one");
+    let order = format!("idem.is/land/o/r/7@{h}/a1");
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[
+            (1, "test", "completed", Some("cancelled")),
+            (2, "test", "completed", Some("success")),
+        ]),
+    )
+    .unwrap();
+    let writes = w.writes();
+    // another queue
+    let more = format!("{pin},8");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &more, "--approved", "a1", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(text.starts_with("stopped: 7 attempt 1 at its order"), "{text}");
+    assert!(text.contains("does not resume it as it parked: prs was"), "{text}");
+    assert!(!text.contains("signer was"), "{text}");
+    // the pinned head put back on the branch: derived, but not the commit it parked on
+    w.git(&w.origin, &["update-ref", "refs/heads/fix/one", &h]);
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "a1", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("not the commit it parked on"), "{}", all(&o));
+    assert_eq!(w.writes(), writes);
+    assert_eq!(w.signatures(), 1);
+    // as it parked: it lands, on the commit it signed
+    w.git(&w.origin, &["update-ref", "refs/heads/fix/one", &signed]);
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "a1", "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+    assert_eq!(w.merge_body(7)["sha"], signed.as_str());
+    assert_eq!(w.signatures(), 1);
+    let outcomes: Vec<(String, bool)> = attempts(&w, &order).into_iter().map(|(_, o, f)| (o, f)).collect();
+    assert_eq!(outcomes.first(), Some(&("parked".to_string(), false)));
+    assert_eq!(outcomes.last(), Some(&("landed".to_string(), true)));
+}
+
 /// The first run lands 7 and stops at 8, which GitHub will not merge yet; both were signed at
 /// the start. The second run skips 7 and lands 8 on the signature it already has, although the
 /// trunk has moved under it since.
