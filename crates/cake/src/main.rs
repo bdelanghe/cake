@@ -240,6 +240,29 @@ fn arg(args: &[String], flag: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+/// The flags of `cake land` that take Bobby's approval or ruling from chitin
+/// (`accept::approval`): his word read from `CHITIN_STATE_DIR`'s inbox files and checked by
+/// running `chitin flow` from `CAKE_CHITIN`, both chosen by whoever starts cake.
+const CHITIN_WORD_FLAGS: [&str; 3] = ["--approval", "--accept-failed", "--signatures-ruling"];
+
+/// Whether this build may read Bobby's word from chitin. A `test-signers` build keeps it (its
+/// tests stand in for chitin); every other build refuses the flags until a pinned chitin and
+/// state dir are compiled in (a later flake change, after chitin#273).
+const CHITIN_PINNED: bool = cfg!(feature = "test-signers");
+
+/// Refuse every [`CHITIN_WORD_FLAGS`] flag, before anything is read, unless `pinned`.
+fn chitin_word_pinned(args: &[String], pinned: bool) -> Result<()> {
+    if pinned {
+        return Ok(());
+    }
+    for f in CHITIN_WORD_FLAGS {
+        if args.iter().any(|a| a == f || a.starts_with(&format!("{f}="))) {
+            bail!("cake land {f} needs a pinned chitin and state dir; not in this build. Nothing was read or done");
+        }
+    }
+    Ok(())
+}
+
 /// Refuse `flag` given with nothing after it, or with an empty value (`--expect-plan "$SHA"`
 /// with SHA unset). For a flag that gates or narrows a send, [`arg`]'s default is the open
 /// position: no `--expect-plan` is "no gate", no `--only` is "every slice". A flag that is there
@@ -1094,6 +1117,9 @@ fn main() -> Result<()> {
     // or derived, the restack) is the pinned git, sealed (pinned_tools)
     if args.first().map(String::as_str) == Some("land") {
         cake_core::tree::seal_every_call();
+        // Bobby's word from chitin is read only where chitin and its state dir are pinned; before
+        // anything else is read
+        chitin_word_pinned(&args, CHITIN_PINNED)?;
     }
     if matches!(args.first().map(String::as_str), Some("box" | "__box-worker")) {
         return box_command(&args);
@@ -4772,4 +4798,48 @@ fn main() -> Result<()> {
         _ => bail!("{USAGE}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod chitin_word_tests {
+    use super::*;
+
+    fn land(flag: &str) -> Vec<String> {
+        ["land", "--github-repo", "o/r", flag, "257512d8", "--apply"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    fn refused(flag: &str) {
+        for args in [land(flag), vec!["land".into(), format!("{flag}=257512d8")]] {
+            let e = chitin_word_pinned(&args, false).unwrap_err().to_string();
+            assert!(
+                e.contains("needs a pinned chitin and state dir; not in this build"),
+                "{args:?}: {e}"
+            );
+        }
+        // a test-signers build keeps today's path
+        assert!(chitin_word_pinned(&land(flag), true).is_ok());
+    }
+
+    #[test]
+    fn approval_is_refused_where_chitin_is_not_pinned() {
+        refused("--approval");
+    }
+
+    #[test]
+    fn accept_failed_is_refused_where_chitin_is_not_pinned() {
+        refused("--accept-failed");
+    }
+
+    #[test]
+    fn signatures_ruling_is_refused_where_chitin_is_not_pinned() {
+        refused("--signatures-ruling");
+    }
+
+    #[test]
+    fn a_landing_without_the_flags_is_not_refused() {
+        let args: Vec<String> = ["land", "--github-repo", "o/r", "--apply"].map(String::from).to_vec();
+        assert!(chitin_word_pinned(&args, false).is_ok());
+    }
 }
