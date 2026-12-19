@@ -70,17 +70,22 @@ Error: not iced: 1 problem(s) (see `cake crumbs`)
 
 ## Run Clax checks on the cake-box
 
-The cake-box answers **can**. Cake provides the CLI Interface with three Operations.
+The cake-box answers **can**. Cake provides the CLI Interface with four Operations.
 `push` sends the current worktree's `HEAD` to `absorb-wip` or `scratch/<name>` in the box's bare repository.
+`fetch` lets the box read a GitHub branch with no GitHub credential of its own. The box reaches GitHub only through cake, as a proxy, never directly: it has no github.com remote and makes no GitHub request, not even an anonymous read. Cake updates its mirror of the repository
+on this side (from the bare mirror at `$BARE_MIRROR_ROOT/<owner>/<repo>.git`, default `~/.local/share/bare-mirror`), then
+pushes the branch to `refs/remotes/cake/<branch>` in the box's bare repository. A fetch never moves a branch of the box's
+own. Only `empathic/clax` has a bare repository on the box.
 Pass the full expected remote SHA as the lease. Forty zeroes require a new ref.
 `run` starts a detached Planar session with a fresh job name.
 `status` shows the recorded exit code and log tail. The job log records **did** with the exact commit used by that Activity.
 
-All three Operations print their argument vector as JSON by default. Add `--apply` to execute it.
+All four Operations print their argument vector as JSON by default. Add `--apply` to execute it.
 Cake uses the configured `planar-jump` SSH alias. The same version of `cake` must be on the box's PATH for run and status.
 
 ```sh
 cake box push absorb-wip --lease "$EXPECTED_SHA"
+cake box fetch empathic/clax wip/bdelanghe
 cake box run clax-check-1 -- clax-check
 cake box status clax-check-1
 ```
