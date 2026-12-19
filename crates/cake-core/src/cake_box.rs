@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -157,19 +157,65 @@ pub fn pay_remote() -> String {
     format!("ssh://{}{BARE}", target(BOX))
 }
 
-/// The push of `commit` over `expect` to `remote`: the source is `<commit>^{commit}`, so git
-/// reads it as an object id peeled to a commit, never as a local ref that happens to be named
-/// like the sha.
+/// The configuration every git a pay push runs gets on its command line. `-c` beats every file
+/// git reads, so whatever a configuration file says:
+/// - no hook runs (`core.hooksPath` names no directory), and no fsmonitor program;
+/// - no askpass program and no credential helper runs;
+/// - nothing signs the push (`gpg.program` is never started), and no push option goes along;
+/// - no transport but the remote's own: `protocol.allow=never`, then `protocol.<scheme>.allow`
+///   for the one scheme [`pay_remote`] uses (ssh), or `file` for a local test remote.
+///
+/// `url.<base>.insteadOf` and `pushInsteadOf` have no fixed key a `-c` could reset, and neither
+/// has `include.path` or `includeIf`. Those are closed by where the push runs, not here:
+/// [`apply_pay_push`] pushes from a private repository it makes itself, with git's system and
+/// global files cut off (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`) and no
+/// `GIT_CONFIG_*` in git's environment, so the only configuration git reads is `git init`'s
+/// and this list.
+const PAY_GIT_CONFIG: &[&str] = &[
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.askPass=",
+    "credential.helper=",
+    "push.gpgSign=false",
+    "push.pushOption=",
+    "protocol.allow=never",
+];
+
+fn pay_git_config(remote: &str) -> Vec<String> {
+    let scheme = if remote.starts_with("ssh://") { "ssh" } else { "file" };
+    PAY_GIT_CONFIG
+        .iter()
+        .map(|kv| kv.to_string())
+        .chain([format!("protocol.{scheme}.allow=always")])
+        .flat_map(|kv| ["-c".to_string(), kv])
+        .collect()
+}
+
+/// The push of `commit` over `expect` to `remote`, as `--porcelain`, so the push's own status
+/// line says what it did to the ref ([`porcelain_status`]).
+///
+/// The lease is exactly `expect`, or create-only (`--force-with-lease=<ref>:`, git's form for
+/// "the ref must not exist") when `expect` is forty zeroes.
+///
+/// The source is `<commit>^{commit}`, and the destination is the full `refs/heads/...` name. git
+/// matches a push source against local ref names first and reads it as an object name only when
+/// no ref matches. No ref name can hold `^`, so no ref matches this source, whatever refs appear
+/// after the check. git then reads a full 40-hex name as that object id before it tries any ref.
+/// The push also runs in a private repository that has no refs at all ([`apply_pay_push`]).
+/// So no name is resolved locally between the object check and the push, and a ref created in
+/// that window (E1) cannot change what is sent.
 fn pay_argv(remote: &str, expect: &str, commit: &str) -> Result<Vec<String>> {
     let source = format!("{commit}^{{commit}}");
+    let lease = if expect == NEW_REF_LEASE { "" } else { expect };
     let push = trunk::Push {
         remote,
         branch: PAY_PR_BRANCH,
-        lease: expect,
+        lease,
         source: &source,
     };
-    let mut argv = vec!["git".into(), "-c".into(), "push.gpgSign=false".into()];
-    argv.extend(trunk::push_args("cake box push", &push, trunk::ALWAYS)?);
+    let mut argv = vec!["git".to_string()];
+    argv.extend(pay_git_config(remote));
+    argv.extend(trunk::porcelain_push_args("cake box push", &push, trunk::ALWAYS)?);
     Ok(argv)
 }
 
@@ -326,23 +372,204 @@ fn plan_for(dest: &str, args: &[&str]) -> Result<Plan> {
     }
 }
 
-/// Where [`apply_pay_push`] runs. The binary fixes every field (the current directory,
-/// [`pay_remote`], `chitin` on PATH, chitin's state directory, Bobby, the clock); tests put local
-/// bare repositories and a stand-in chitin here. Nothing on the command line or in the
-/// environment changes the remote, the box, the ref or the chitin program.
+/// The programs and files a pay push runs with, each an absolute path. The binary resolves them
+/// once, from fixed places (main.rs `box_pay_fixed`), never from PATH or any environment
+/// variable; tests give stand-ins. [`apply_pay_push`] refuses a path that is not absolute, so
+/// nothing is looked up on PATH while it runs.
+pub struct PayTools<'a> {
+    pub git: &'a Path,
+    pub ssh: &'a Path,
+    pub chitin: &'a Path,
+    /// the ssh client configuration (`ssh -F`): where the box's route (`planar-jump`) is named
+    pub ssh_config: &'a Path,
+    /// the one known-hosts file the box's host key is checked against
+    pub known_hosts: &'a Path,
+}
+
+/// Where [`apply_pay_push`] runs. The binary fixes every field: the current directory,
+/// [`pay_remote`], the [`PayTools`], the account's home and chitin's state directory under it
+/// (from the user database, not `$HOME`), a scratch directory, Bobby and the system clock.
+/// Tests put local bare repositories and stand-ins here. Nothing on the command line or in the
+/// environment changes the remote, the box, the ref, a program or a state directory: every child
+/// starts from an empty environment ([`Run::child`]).
 pub struct PayEnv<'a> {
-    /// the local repository the commit is pushed from
+    /// the local repository the commit's objects are read from (absolute)
     pub repo: &'a Path,
     /// the box's bare repository
     pub remote: &'a str,
-    /// the chitin program
-    pub chitin: &'a Path,
-    /// chitin's state directory, which holds approved/<id>.json
+    pub tools: &'a PayTools<'a>,
+    /// HOME for chitin (git gets a fresh, empty one)
+    pub home: &'a Path,
+    /// chitin's state directory, which holds approved/<id>.json; chitin is told it explicitly
     pub chitin_state: &'a Path,
+    /// where the push's private repository is made (never TMPDIR)
+    pub scratch: &'a Path,
     /// the one signer whose sign moves the branch
     pub signer: &'a str,
-    /// unix seconds, compared with the block's `expires`
-    pub now: u64,
+    /// unix seconds now, compared with the block's `expires`; read at the verify, again just
+    /// before the spend and again just before the push
+    pub clock: &'a dyn Fn() -> u64,
+}
+
+/// PATH for every child: the fixed ssh's own directory (an ssh `ProxyJump` starts `ssh` through
+/// /bin/sh, so it finds that same ssh), then the system's. Never the caller's PATH.
+const SYSTEM_PATH: &str = "/usr/bin:/bin";
+
+/// The environment-free children of one pay push, and the private repository it pushes from.
+struct Run<'r> {
+    env: &'r PayEnv<'r>,
+    /// `GIT_SSH_COMMAND`: the fixed ssh, with the fixed config and known hosts
+    ssh: String,
+    path: String,
+    /// git's HOME: an empty directory of this run's
+    git_home: PathBuf,
+    /// a bare repository with no refs, borrowing the worktree's objects (alternates)
+    private: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+fn shell_word(p: &Path) -> Result<String> {
+    let s = p.to_str().context("a fixed path is not UTF-8")?;
+    ensure!(
+        !s.contains(['\'', '\n']),
+        "the fixed path {s:?} holds a quote or a newline"
+    );
+    Ok(format!("'{s}'"))
+}
+
+impl<'r> Run<'r> {
+    /// Checks every path is absolute, then makes the run's scratch directory under
+    /// `env.scratch`: git's empty HOME and the private repository.
+    fn new(env: &'r PayEnv<'r>) -> Result<Self> {
+        let t = env.tools;
+        for (what, p) in [
+            ("git", t.git),
+            ("ssh", t.ssh),
+            ("chitin", t.chitin),
+            ("the ssh config", t.ssh_config),
+            ("the known-hosts file", t.known_hosts),
+            ("the repository", env.repo),
+            ("chitin's HOME", env.home),
+            ("chitin's state directory", env.chitin_state),
+            ("the scratch directory", env.scratch),
+        ] {
+            ensure!(
+                p.is_absolute(),
+                "{what} {} is not an absolute path; a pay push looks nothing up on PATH",
+                p.display()
+            );
+        }
+        let ssh_dir = t.ssh.parent().context("ssh has no directory")?;
+        let ssh_dir = ssh_dir.to_str().context("ssh's directory is not UTF-8")?;
+        ensure!(!ssh_dir.contains(':'), "ssh's directory {ssh_dir:?} holds a colon");
+        let ssh = format!(
+            "{} -F {} -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ForwardAgent=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o UpdateHostKeys=no",
+            shell_word(t.ssh)?,
+            shell_word(t.ssh_config)?,
+            shell_word(t.known_hosts)?,
+        );
+        let dir = tempfile::Builder::new()
+            .prefix("cake-box-push-")
+            .tempdir_in(env.scratch)
+            .with_context(|| format!("make a scratch directory in {}", env.scratch.display()))?;
+        let git_home = dir.path().join("home");
+        fs::create_dir(&git_home)?;
+        let private = dir.path().join("push.git");
+        Ok(Run {
+            env,
+            ssh,
+            path: format!("{ssh_dir}:{SYSTEM_PATH}"),
+            git_home,
+            private,
+            _dir: dir,
+        })
+    }
+
+    /// `program` with an empty environment plus PATH, HOME and the C locale: nothing the caller's
+    /// environment holds reaches it.
+    fn child(&self, program: &Path, home: &Path) -> Command {
+        let mut c = Command::new(program);
+        c.env_clear()
+            .env("PATH", &self.path)
+            .env("HOME", home)
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null());
+        c
+    }
+
+    /// git with no system or global configuration, no prompt, the fixed ssh, and nothing else
+    /// from the environment.
+    fn git_bare(&self) -> Command {
+        let mut c = self.child(self.env.tools.git, &self.git_home);
+        c.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_SSH_COMMAND", &self.ssh)
+            .env("GIT_SSH_VARIANT", "ssh");
+        c
+    }
+
+    /// [`Run::git_bare`] with [`PAY_GIT_CONFIG`] on the command line.
+    fn git(&self) -> Command {
+        let mut c = self.git_bare();
+        c.args(pay_git_config(self.env.remote));
+        c
+    }
+
+    /// chitin with its state directory and HOME set explicitly, and nothing else.
+    fn chitin(&self) -> Command {
+        let mut c = self.child(self.env.tools.chitin, self.env.home);
+        c.env("CHITIN_STATE_DIR", self.env.chitin_state);
+        c
+    }
+
+    /// git in the worktree (`-C repo`), for reading only.
+    fn in_repo(&self, args: &[&str]) -> Result<String> {
+        let mut c = self.git();
+        c.arg("-C").arg(self.env.repo).args(args);
+        git_output(c, args)
+    }
+
+    /// git in the private repository.
+    fn in_private(&self, args: &[&str]) -> Result<String> {
+        let mut c = self.git();
+        c.arg("--git-dir").arg(&self.private).args(args);
+        git_output(c, args)
+    }
+
+    /// The private repository: `git init --bare` with no template (so no hooks), its objects
+    /// borrowed from the worktree through `objects/info/alternates`, and no refs. The push runs
+    /// here, so the worktree's configuration (`insteadOf`, `include`, `remote.*`, hooks) is never
+    /// read by the push, and no local ref exists that a push source could name.
+    fn make_private(&self) -> Result<()> {
+        let objects = self.in_repo(&["rev-parse", "--path-format=absolute", "--git-path", "objects"])?;
+        let objects = objects.trim_end_matches('\n');
+        ensure!(
+            Path::new(objects).is_absolute() && !objects.contains('\n'),
+            "the worktree's object directory {objects:?} is not one absolute path"
+        );
+        let mut init = self.git();
+        init.args(["-c", "init.defaultBranch=none", "init", "--bare", "-q", "--template="])
+            .arg(&self.private);
+        git_output(init, &["init"])?;
+        let info = self.private.join("objects/info");
+        fs::create_dir_all(&info)?;
+        fs::write(info.join("alternates"), format!("{objects}\n"))?;
+        Ok(())
+    }
+}
+
+fn git_output(mut c: Command, args: &[&str]) -> Result<String> {
+    let out = c.output().context("run git")?;
+    ensure!(
+        out.status.success(),
+        "git {} finished with {}: {}",
+        args.join(" "),
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    String::from_utf8(out.stdout).context("git's answer is not UTF-8")
 }
 
 /// What chitin answered to `intent verify --json`.
@@ -356,11 +583,68 @@ struct Verdict {
     authorizes: Option<bool>,
     executor: Option<String>,
     outcome: Option<String>,
+    /// the ledger chitin spends in; only [`LEDGER`] is taken
+    ledger: Option<String>,
+    /// chitin's own parse of the block, when it sends one
+    block: Option<serde_json::Value>,
     reason: String,
 }
 
-fn chitin_verdict(env: &PayEnv, id: &str, commit: &str, consume: bool) -> Result<Verdict> {
-    let mut cmd = Command::new(env.chitin);
+/// The one ledger a cake-box-push sign may be verified and spent in (chitin#273): chitin parses
+/// cake-box-push/v1 itself and spends every instance in it. Any other value, or none, refuses.
+const LEDGER: &str = "instances/v1";
+
+/// Refuses unless chitin's answer names [`LEDGER`] and, when it carries a `block`, that block is
+/// the one cake read from the same text ([`block_fields`]). Cake's own parse stays the check;
+/// chitin's must agree with it.
+fn chitin_agrees(v: &Verdict, text: &str, which: &str) -> Result<()> {
+    ensure!(
+        v.ledger.as_deref() == Some(LEDGER),
+        "chitin's {which} names the ledger {:?}, not {LEDGER:?}",
+        v.ledger
+    );
+    if let Some(theirs) = &v.block {
+        let ours = block_fields(text)?;
+        let same = theirs.as_object().is_some_and(|t| {
+            t.len() == ours.len()
+                && ours.iter().all(|(k, mine)| match (t.get(k.as_str()), k.as_str()) {
+                    (Some(serde_json::Value::String(s)), _) => s == mine,
+                    // chitin may give expires as unix seconds
+                    (Some(serde_json::Value::Number(n)), "expires") => {
+                        n.as_u64().is_some_and(|n| utc_seconds(mine) == Some(n))
+                    }
+                    _ => false,
+                })
+        });
+        ensure!(
+            same,
+            "chitin's {which} reads the block as {theirs}, and cake reads it as {}",
+            serde_json::Value::Object(
+                ours.iter()
+                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                    .collect()
+            )
+        );
+    }
+    Ok(())
+}
+
+/// The block's fields as cake reads them, key to value, from a text [`parse_block`] took.
+fn block_fields(text: &str) -> Result<Vec<(String, String)>> {
+    parse_block(text)?;
+    let lines: Vec<&str> = text.split('\n').collect();
+    lines[lines.len() - 8..lines.len() - 1]
+        .iter()
+        .map(|l| {
+            l.split_once(": ")
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .with_context(|| format!("the block line {l:?} has no `key: value`"))
+        })
+        .collect()
+}
+
+fn chitin_verdict(run: &Run, id: &str, commit: &str, consume: bool) -> Result<Verdict> {
+    let mut cmd = run.chitin();
     // the subject is the commit only: "expect: E" in the text would match git:E too
     cmd.args(["intent", "verify", id, "--subject", &format!("git:{commit}")]);
     if consume {
@@ -368,9 +652,8 @@ fn chitin_verdict(env: &PayEnv, id: &str, commit: &str, consume: bool) -> Result
     }
     let out = cmd
         .arg("--json")
-        .stdin(Stdio::null())
         .output()
-        .with_context(|| format!("run {} intent verify", env.chitin.display()))?;
+        .with_context(|| format!("run {} intent verify", run.env.tools.chitin.display()))?;
     let detail = || {
         let m = if out.stderr.is_empty() { &out.stdout } else { &out.stderr };
         format!("{}: {}", out.status, String::from_utf8_lossy(m).trim())
@@ -387,6 +670,8 @@ fn chitin_verdict(env: &PayEnv, id: &str, commit: &str, consume: bool) -> Result
         authorizes: v["authorizes"].as_bool(),
         executor: v["consumed"]["executor"].as_str().map(str::to_owned),
         outcome: s("outcome"),
+        ledger: s("ledger"),
+        block: v.get("block").filter(|b| !b.is_null()).cloned(),
         reason: s("reason").unwrap_or_else(detail),
     })
 }
@@ -508,33 +793,18 @@ fn parse_block(text: &str) -> Result<Block> {
     })
 }
 
-fn git_out(repo: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .context("run git")?;
+/// What the box holds at the pay branch before the spend (`git ls-remote`, from the private
+/// repository), `None` when it is absent. This is the one remote read a pay push makes. It only
+/// ever refuses, so that a push that cannot go does not spend the sign; it never says the push
+/// moved anything ([`porcelain_status`] does).
+fn box_holds(run: &Run) -> Result<Option<String>> {
+    let remote = run.env.remote;
     ensure!(
-        out.status.success(),
-        "git {} finished with {}: {}",
-        args.join(" "),
-        out.status,
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    String::from_utf8(out.stdout).context("git's answer is not UTF-8")
-}
-
-/// What the box holds at the pay branch now (`git ls-remote`), `None` when it is absent.
-fn box_holds(env: &PayEnv) -> Result<Option<String>> {
-    ensure!(
-        !env.remote.is_empty() && !env.remote.starts_with('-'),
-        "{:?} is not a remote",
-        env.remote
+        !remote.is_empty() && !remote.starts_with('-'),
+        "{remote:?} is not a remote"
     );
     let want = format!("refs/heads/{PAY_PR_BRANCH}");
-    let listed = git_out(env.repo, &["ls-remote", env.remote, &want])?;
+    let listed = run.in_private(&["ls-remote", remote, &want])?;
     let held: Vec<&str> = listed
         .lines()
         .filter_map(|l| l.split_once('\t'))
@@ -550,8 +820,12 @@ fn box_holds(env: &PayEnv) -> Result<Option<String>> {
 
 /// `commit` names a commit in the local repository by object id only: no local ref (full or
 /// short name, or any name git would try for it) is named like it, and
-/// `rev-parse --verify --end-of-options <commit>^{commit}` gives exactly it.
-fn local_commit_only(repo: &Path, commit: &str) -> Result<()> {
+/// `rev-parse --verify --end-of-options <commit>^{commit}` gives exactly it. A worktree that
+/// holds such a decoy is refused outright, though the push itself no longer reads the worktree's
+/// refs (it runs in the private repository, see [`pay_argv`]).
+fn local_commit_only(run: &Run, commit: &str) -> Result<()> {
+    let repo = run.env.repo;
+    let git_out = |_: &Path, args: &[&str]| run.in_repo(args);
     let dwim = [
         commit.to_string(),
         format!("refs/{commit}"),
@@ -586,21 +860,63 @@ fn local_commit_only(repo: &Path, commit: &str) -> Result<()> {
     Ok(())
 }
 
-/// Push `pay` under its sign, the nine steps of cake-box-push/v1 in order:
-/// 1. an approval id is required (the plan refuses `--apply` without one);
+/// The one status line git printed for `want` with `push --porcelain`
+/// (`<flag>\t<from>:<to>\t<summary>`): its flag and summary. No line for `want`, two of them, or
+/// a line for any other ref is an error, since this push was for that one ref only. The `To`
+/// and `Done` lines have no tab and are skipped.
+fn porcelain_status(stdout: &str, want: &str) -> Result<(char, String)> {
+    let mut found = None;
+    for line in stdout.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(flag), Some(refs), Some(summary)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let mut chars = flag.chars();
+        let (Some(flag), None) = (chars.next(), chars.next()) else {
+            continue;
+        };
+        let to = refs.rsplit_once(':').map_or(refs, |(_, to)| to);
+        ensure!(
+            to == want,
+            "git reported {flag:?} for {to:?}, and this push was for {want} only"
+        );
+        ensure!(found.is_none(), "git reported {want} twice");
+        found = Some((flag, summary.to_string()));
+    }
+    found.with_context(|| format!("git printed no status line for {want}"))
+}
+
+/// Push `pay` under its sign, the steps of cake-box-push/v1 in order:
+/// 1. an approval id is required (the plan refuses `--apply` without one), and every program and
+///    directory in `env` is an absolute path;
 /// 2. the void list, read now (`not_void`);
 /// 3. a read-only `chitin intent verify ID --subject git:C --json`: ok, the same id, the signer
 ///    `env.signer`, the stored text's sha256 the verdict's, a block equal to box, ref, E, C and ID
-///    that has not expired, and `authorizes` not true;
-/// 4. C is a commit in the local repository by object id only ([`local_commit_only`]);
-/// 5. the box holds E (nothing when E is zeroes), and never already C;
-/// 6. the spend, `--consume cake-box-push`: exit 0, ok, authorizes, `consumed.executor`
-///    cake-box-push, and the id, signer and text digest of step 3;
-/// 7. the void list again;
-/// 8. one push, with E as the lease and `C^{commit}` as the source;
-/// 9. the box holds C.
+///    that has not expired by the clock read now, and `authorizes` not true;
+/// 4. C is a commit in the local repository by object id only ([`local_commit_only`]), and the
+///    private repository the push runs in is made and reads C by object id;
+/// 5. one `git ls-remote`: the box holds E (nothing when E is zeroes), and never already C. This
+///    only refuses early, so the sign is not spent on a push that cannot go;
+/// 6. the clock, read again, is before `expires`; then the spend, `--consume cake-box-push`:
+///    exit 0, ok, authorizes, `consumed.executor` cake-box-push, and the id, signer and text
+///    digest of step 3;
+/// 7. the clock, read again, is before `expires`; then the void list, read again, last;
+/// 8. one `git push --porcelain` with E as the lease (create-only for zeroes) and `C^{commit}`
+///    as the source. The claim is the push's own status line for the ref ([`porcelain_status`]):
+///    `*` (created), ` ` (fast-forward) or `+` (forced) say this push moved it, and only those.
+///    `=` (already up to date) says another writer put C there first: reported as not moved by
+///    cake. `!` (rejected, such as a stale lease), any other flag, no line or a line for another
+///    ref is a failure. The box's ref update is atomic against E, so a moved line means the box
+///    went from exactly E to C.
 ///
-/// A refusal in 1–5 leaves the sign unspent; any failure from 6 on leaves it spent.
+/// A refusal in 1–5, or at the first clock check of 6, leaves the sign unspent; any failure from
+/// the spend on leaves it spent.
+///
+/// What remains open (E4): a withdrawal or void written after the last void-list read in step 7
+/// does not stop the push. That window is the time from that read to the box's ref update: one
+/// process start and one ssh round trip. chitin's own refusal of a withdrawn sign is checked at
+/// the spend, before it.
 pub fn apply_pay_push(
     plan: &Plan,
     env: &PayEnv,
@@ -621,11 +937,14 @@ pub fn apply_pay_push(
         anyhow::anyhow!("approval {id}: {why}. The sign is spent: this push needs a new sign")
     };
 
+    // 1
+    let run = Run::new(env).map_err(|e| unspent(format!("{e:#}")))?;
+
     // 2
     not_void(id).map_err(|e| unspent(format!("{e:#}")))?;
 
     // 3
-    let v = chitin_verdict(env, id, commit, false).map_err(|e| unspent(format!("{e:#}")))?;
+    let v = chitin_verdict(&run, id, commit, false).map_err(|e| unspent(format!("{e:#}")))?;
     if !v.exit_ok || !v.ok {
         return Err(unspent(format!("chitin refused it: {}", v.reason)));
     }
@@ -652,8 +971,18 @@ pub fn apply_pay_push(
             block.approval, block.expect, block.commit
         )));
     }
-    if block.expires <= env.now {
-        return Err(unspent("the sign has expired".into()));
+    chitin_agrees(&v, &text, "verify").map_err(|e| unspent(format!("{e:#}")))?;
+    let expired = |at: &str| {
+        let now = (env.clock)();
+        (block.expires <= now).then(|| {
+            format!(
+                "the sign has expired: it ran to {} and the clock read {now} {at} (unix seconds)",
+                block.expires
+            )
+        })
+    };
+    if let Some(why) = expired("at the verify") {
+        return Err(unspent(why));
     }
     if v.authorizes == Some(true) {
         return Err(unspent(
@@ -662,10 +991,22 @@ pub fn apply_pay_push(
     }
 
     // 4
-    local_commit_only(env.repo, commit).map_err(|e| unspent(format!("{e:#}")))?;
+    local_commit_only(&run, commit).map_err(|e| unspent(format!("{e:#}")))?;
+    let peeled = format!("{commit}^{{commit}}");
+    run.make_private()
+        .and_then(|()| run.in_private(&["rev-parse", "--verify", "--end-of-options", &peeled]))
+        .and_then(|got| {
+            ensure!(
+                got.trim_end_matches('\n') == commit,
+                "the private repository reads {peeled} as {}, not {commit}",
+                got.trim()
+            );
+            Ok(())
+        })
+        .map_err(|e| unspent(format!("the push's private repository: {e:#}")))?;
 
     // 5
-    let before = box_holds(env).map_err(|e| unspent(format!("{e:#}")))?;
+    let before = box_holds(&run).map_err(|e| unspent(format!("{e:#}")))?;
     let want_before = (expect != NEW_REF_LEASE).then_some(expect);
     if before.as_deref() == Some(commit) {
         return Err(unspent(format!(
@@ -681,7 +1022,10 @@ pub fn apply_pay_push(
     }
 
     // 6
-    let c = chitin_verdict(env, id, commit, true).map_err(|e| {
+    if let Some(why) = expired("just before the spend") {
+        return Err(unspent(why));
+    }
+    let c = chitin_verdict(&run, id, commit, true).map_err(|e| {
         spent(format!("chitin's answer to the spend cannot be trusted ({e:#})"))
     })?;
     if !c.exit_ok || !c.ok {
@@ -713,34 +1057,60 @@ pub fn apply_pay_push(
             "chitin spent a sign whose id, signer or text differs from the one verified".into(),
         ));
     }
+    chitin_agrees(&c, &text, "spend").map_err(|e| spent(format!("{e:#}")))?;
+
+    // 8 (built before the last checks, so nothing but the process start follows them)
+    let argv = pay_argv(env.remote, expect, commit).map_err(|e| spent(format!("{e:#}")))?;
+    let mut push = run.git_bare();
+    push.arg("--git-dir").arg(&run.private).args(&argv[1..]);
 
     // 7
+    if let Some(why) = expired("just before the push") {
+        return Err(spent(why));
+    }
     not_void(id).map_err(|e| spent(format!("{e:#}")))?;
 
     // 8
-    let argv = pay_argv(env.remote, expect, commit).map_err(|e| spent(format!("{e:#}")))?;
-    let status = Command::new(&argv[0])
-        .arg("-C")
-        .arg(env.repo)
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .status()
+    let out = push
+        .output()
         .map_err(|e| spent(format!("git could not be run ({e})")))?;
-    if !status.success() {
-        return Err(spent(format!("the push finished with {status}")));
-    }
-
-    // 9
-    let after = box_holds(env).map_err(|e| spent(format!("the box cannot be read after the push ({e:#})")))?;
-    if after.as_deref() != Some(commit) {
-        return Err(spent(format!(
-            "after the push the box holds {} at {PAY_PR_BRANCH}, not {commit}",
-            after.as_deref().unwrap_or("nothing")
-        )));
+    let want = format!("refs/heads/{PAY_PR_BRANCH}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let said = |why: String| {
+        spent(format!(
+            "{why}; git finished with {}: {}. Cake does not claim this push moved {PAY_PR_BRANCH}",
+            out.status,
+            stderr.trim()
+        ))
+    };
+    let (flag, summary) = porcelain_status(&String::from_utf8_lossy(&out.stdout), &want)
+        .map_err(|e| said(format!("{e:#}")))?;
+    let create = expect == NEW_REF_LEASE;
+    match flag {
+        '*' if create && out.status.success() => {}
+        ' ' | '+' if !create && out.status.success() => {}
+        '=' => {
+            return Err(said(format!(
+                "not moved by cake: the box already held {commit} at {PAY_PR_BRANCH} when this push reached it ({summary}). Another writer put it there after the check; this push changed nothing"
+            )));
+        }
+        '!' => {
+            return Err(said(format!(
+                "the box rejected the push ({summary}): {PAY_PR_BRANCH} no longer held {} when the push reached it, so another writer moved it after the check, and this push moved nothing",
+                if create { "nothing" } else { expect }
+            )));
+        }
+        _ => {
+            return Err(said(format!(
+                "git reported {flag:?} ({summary}) for {want}, which is not a move from {} by this push",
+                if create { "nothing" } else { expect }
+            )));
+        }
     }
     Ok(format!(
-        "{PAY_PR_BRANCH} on {} moved from {expect} to {commit} under approval {id}, spent as {CONSUMER}",
-        env.remote
+        "{PAY_PR_BRANCH} on {} moved by this push from {} to {commit} (git: {flag:?} {summary}) under approval {id}, spent as {CONSUMER}",
+        env.remote,
+        if create { "nothing" } else { expect }
     ))
 }
 
@@ -976,10 +1346,19 @@ mod tests {
                 argv[argv.len() - 2],
                 "ssh://work-goal1-claxbot-pay@planar-jump/home/bobby/clax.git"
             );
+            // forty zeroes is create-only: git's empty expect
+            let lease = if expect == NEW_REF_LEASE { "" } else { expect };
             assert!(
-                argv.contains(&format!("--force-with-lease=refs/heads/pr/pay-sandbox-fold6:{expect}")),
+                argv.contains(&format!("--force-with-lease=refs/heads/pr/pay-sandbox-fold6:{lease}")),
                 "{argv:?}"
             );
+            assert_eq!(argv.iter().filter(|a| a.starts_with("--force-with-lease")).count(), 1, "{argv:?}");
+            // the push's own status line is read: --porcelain, never -q
+            assert!(argv.iter().any(|a| a == "--porcelain") && !argv.iter().any(|a| a == "-q"), "{argv:?}");
+            for kv in ["core.hooksPath=/dev/null", "credential.helper=", "protocol.allow=never", "protocol.ssh.allow=always", "push.gpgSign=false"] {
+                assert!(argv.windows(2).any(|w| w[0] == "-c" && w[1] == kv), "{kv}: {argv:?}");
+            }
+            assert!(!argv.iter().any(|a| a == "protocol.file.allow=always"), "{argv:?}");
             assert!(!argv.iter().any(|a| a.contains("HEAD") || a == "--force" || a == "-f" || a.starts_with('+') || a.starts_with("--delete") || a == "-d"), "{argv:?}");
             let apply = plan(&[
                 trunk::PUSH_VERB,
@@ -1178,7 +1557,6 @@ mod tests {
     // apply_pay_push, against real bare repositories and a stand-in chitin
 
     use serde_json::{Value, json};
-    use std::path::PathBuf;
 
     const ID: &str = "0123456789ab";
     const FAR: &str = "2099-01-01T00:00:00Z";
@@ -1186,14 +1564,19 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
     const UNSPENT: &str = "the sign was not spent";
     const SPENT: &str = "The sign is spent";
+    /// a clock reading after FAR
+    const LATE: u64 = 5_000_000_000;
 
     /// chitin intent verify, as chitin#273 answers it (bash 3.2): verify.json for a read-only
     /// verify; for `--consume`, consume.json once, then "already consumed" with exit 1. Every call
-    /// is logged to `calls`; with `void-on-consume` present, the spend also voids the id.
+    /// is logged to `calls` and its environment to `chitin-env`; with `void-on-consume` present,
+    /// the spend also voids the id, and an executable `on-consume` runs at the spend (a second
+    /// writer on the box, or new local refs, between the checks and the push).
     const STAND_IN_CHITIN: &str = r#"#!/bin/bash
 d=$(cd "$(dirname "$0")" && pwd)
 id="$3"
 echo "$*" >> "$d/calls"
+env > "$d/chitin-env"
 case " $* " in
   *" --consume "*)
     if [ -f "$d/consumed-$id" ]; then
@@ -1202,6 +1585,7 @@ case " $* " in
     fi
     : > "$d/consumed-$id"
     if [ -f "$d/void-on-consume" ]; then echo "$id" >> "$d/void"; fi
+    if [ -x "$d/on-consume" ]; then "$d/on-consume" || exit 3; fi
     cat "$d/consume.json"
     exit 0
     ;;
@@ -1223,11 +1607,52 @@ exit 0
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
+    /// The first `name` on the test's own PATH (the rig's setup, never apply_pay_push, looks
+    /// programs up).
+    fn which(name: &str) -> PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("no {name} on the test's PATH"))
+    }
+
+    fn executable(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// ssh for an `ssh://` rig: logs its arguments to `ssh-calls` and its environment to
+    /// `ssh-env`, then serves the box's bare repository itself, as sshd would.
+    const STAND_IN_SSH: &str = r#"#!/bin/bash
+echo "$*" >> '@ROOT@/ssh-calls'
+env > '@ROOT@/ssh-env'
+case "$*" in
+  *git-receive-pack*) exec '@GIT@' receive-pack '@BARE@' ;;
+  *git-upload-pack*) exec '@GIT@' upload-pack '@BARE@' ;;
+esac
+exit 2
+"#;
+
+    /// Every hostile program: it records that it ran, and fails.
+    const HOSTILE_PROGRAM: &str = "#!/bin/bash\necho \"$0 $*\" >> '@ROOT@/hostile-ran'\nexit 1\n";
+    const HOSTILE_PROGRAMS: &[&str] = &["git", "ssh", "chitin", "git-receive-pack", "git-upload-pack", "sh", "marker"];
+
     struct Rig {
-        _dir: tempfile::TempDir,
+        _dir: Option<tempfile::TempDir>,
+        root: PathBuf,
         work: PathBuf,
         bare: PathBuf,
         chitin: PathBuf,
+        /// the real git, by absolute path
+        git_bin: PathBuf,
+        /// the box as apply_pay_push is given it: the bare repository's path, or an ssh:// URL
+        /// served by the stand-in ssh
+        remote: String,
         a: String,
         b: String,
         /// a third commit, signed for by nothing
@@ -1236,8 +1661,37 @@ exit 0
 
     impl Rig {
         fn new() -> Rig {
+            Rig::make(false)
+        }
+
+        fn new_ssh() -> Rig {
+            Rig::make(true)
+        }
+
+        fn make(ssh: bool) -> Rig {
             let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
+            let root = dir.path().canonicalize().unwrap();
+            let root = root.as_path();
+            let git_bin = which("git").canonicalize().unwrap();
+            git(root, &["init", "-q", "--bare", "decoy.git"]);
+            for d in ["home", "scratch", "hostile/home", "hostile/xdg/git", "hostile/tmp", "hostile/hooks", "hostile/template/hooks", "hostile/state/approved"] {
+                fs::create_dir_all(root.join(d)).unwrap();
+            }
+            fs::write(root.join("ssh_config"), "").unwrap();
+            fs::write(root.join("known_hosts"), "").unwrap();
+            let fill = |s: &str| {
+                s.replace("@GIT@", git_bin.to_str().unwrap())
+                    .replace("@BARE@", root.join("box.git").to_str().unwrap())
+                    .replace("@ROOT@", root.to_str().unwrap())
+            };
+            executable(&root.join("bin/ssh"), &fill(STAND_IN_SSH));
+            for name in HOSTILE_PROGRAMS {
+                executable(&root.join("hostile/bin").join(name), &fill(HOSTILE_PROGRAM));
+            }
+            for hook in ["pre-push", "post-update", "reference-transaction"] {
+                executable(&root.join("hostile/hooks").join(hook), &fill(HOSTILE_PROGRAM));
+                executable(&root.join("hostile/template/hooks").join(hook), &fill(HOSTILE_PROGRAM));
+            }
             git(root, &["init", "-q", "work"]);
             git(root, &["init", "-q", "--bare", "box.git"]);
             let work = root.join("work");
@@ -1254,15 +1708,64 @@ exit 0
             let cd = root.join("chitin");
             fs::create_dir_all(cd.join("state/approved")).unwrap();
             let chitin = cd.join("chitin");
-            fs::write(&chitin, STAND_IN_CHITIN).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&chitin, fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            executable(&chitin, STAND_IN_CHITIN);
             fs::write(cd.join("void"), "").unwrap();
             let [a, b, x] = <[String; 3]>::try_from(ids).unwrap();
-            Rig { work, bare: root.join("box.git"), chitin, a, b, x, _dir: dir }
+            let remote = if ssh {
+                format!("ssh://box@cake-test{}", bare.display())
+            } else {
+                bare.display().to_string()
+            };
+            // what a child process needs to open this rig without running git (`Rig::open`)
+            fs::write(
+                root.join("rig.txt"),
+                format!("{}\n{remote}\n{a}\n{b}\n{x}\n", git_bin.display()),
+            )
+            .unwrap();
+            let mut rig = Rig::open(root.to_path_buf());
+            rig._dir = Some(dir);
+            rig
+        }
+
+        /// The rig at `root`, from rig.txt: runs nothing, so a child under a hostile environment
+        /// can use it.
+        fn open(root: PathBuf) -> Rig {
+            let text = fs::read_to_string(root.join("rig.txt")).unwrap();
+            let l: Vec<&str> = text.lines().collect();
+            Rig {
+                _dir: None,
+                work: root.join("work"),
+                bare: root.join("box.git"),
+                chitin: root.join("chitin/chitin"),
+                git_bin: PathBuf::from(l[0]),
+                remote: l[1].to_string(),
+                a: l[2].to_string(),
+                b: l[3].to_string(),
+                x: l[4].to_string(),
+                root,
+            }
+        }
+
+        fn hostile(&self, rel: &str) -> String {
+            self.root.join("hostile").join(rel).display().to_string()
+        }
+
+        fn decoy(&self) -> String {
+            self.root.join("decoy.git").display().to_string()
+        }
+
+        /// Runs `body` (bash) at the spend, inside chitin's spend: after every check before it.
+        fn on_consume(&self, body: &str) {
+            executable(&self.cd().join("on-consume"), &format!("#!/bin/bash\nset -e\n{body}\n"));
+        }
+
+        /// Another writer moving the box's pay branch to `sha` at the spend.
+        fn second_writer_at_the_spend(&self, sha: &str) {
+            self.on_consume(&format!(
+                "'{}' --git-dir '{}' update-ref refs/heads/{PAY_PR_BRANCH} {sha}",
+                self.git_bin.display(),
+                self.bare.display()
+            ));
         }
 
         fn cd(&self) -> PathBuf {
@@ -1323,15 +1826,46 @@ exit 0
         }
 
         fn run_plan(&self, p: &Plan) -> Result<String> {
+            self.run_plan_at(p, &[NOW])
+        }
+
+        /// The push with the clock reading `times` in turn (the last one again after that).
+        fn run_at(&self, expect: &str, commit: &str, times: &[u64]) -> Result<String> {
+            let p = plan(&[
+                trunk::PUSH_VERB, PAY_PR_BRANCH, "--expect", expect, "--commit", commit, "--approval", ID, "--apply",
+            ])?;
+            self.run_plan_at(&p, times)
+        }
+
+        fn run_plan_at(&self, p: &Plan, times: &[u64]) -> Result<String> {
             let state = self.cd().join("state");
-            let remote = self.bare.to_str().unwrap().to_string();
+            let ssh = self.root.join("bin/ssh");
+            let ssh_config = self.root.join("ssh_config");
+            let known_hosts = self.root.join("known_hosts");
+            let home = self.root.join("home");
+            let scratch = self.root.join("scratch");
+            let tools = PayTools {
+                git: &self.git_bin,
+                ssh: &ssh,
+                chitin: &self.chitin,
+                ssh_config: &ssh_config,
+                known_hosts: &known_hosts,
+            };
+            let read = std::cell::Cell::new(0usize);
+            let clock = || {
+                let n = read.get();
+                read.set(n + 1);
+                times[n.min(times.len() - 1)]
+            };
             let env = PayEnv {
                 repo: &self.work,
-                remote: &remote,
-                chitin: &self.chitin,
+                remote: &self.remote,
+                tools: &tools,
+                home: &home,
                 chitin_state: &state,
+                scratch: &scratch,
                 signer: "bobby",
-                now: NOW,
+                clock: &clock,
             };
             let void = self.cd().join("void");
             apply_pay_push(p, &env, &|id| {
@@ -1349,13 +1883,16 @@ exit 0
     }
 
     fn verdict(text: &str) -> Value {
-        json!({"ok": true, "id": ID, "signer": "bobby", "text_sha256": crate::pins::sha256(text)})
+        json!({
+            "ok": true, "id": ID, "signer": "bobby", "text_sha256": crate::pins::sha256(text),
+            "ledger": "instances/v1"
+        })
     }
 
     fn spend(text: &str) -> Value {
         json!({
             "ok": true, "id": ID, "signer": "bobby", "text_sha256": crate::pins::sha256(text),
-            "authorizes": true, "consumed": {"executor": "cake-box-push"}
+            "authorizes": true, "consumed": {"executor": "cake-box-push"}, "ledger": "instances/v1"
         })
     }
 
@@ -1663,6 +2200,538 @@ exit 0
         let rig = Rig::new();
         rig.sign_good(&rig.a, &rig.b);
         refused_unspent(&rig, rig.run(&rig.a, &rig.b), "holds nothing", None);
+    }
+
+    // chitin#273: one ledger, and chitin's parse of the block agrees with cake's
+
+    /// chitin's block for the good sign of `rig.a` → `rig.b`, as cake reads it.
+    fn chitin_block(rig: &Rig) -> Value {
+        json!({
+            "approval": ID, "operation": "box-push", "box": BOX,
+            "ref": format!("refs/heads/{PAY_PR_BRANCH}"), "expect": rig.a, "commit": rig.b, "expires": FAR
+        })
+    }
+
+    #[test]
+    fn a_verify_without_the_instances_ledger_refuses_unspent() {
+        bad_verify(|v| drop(v.as_object_mut().unwrap().remove("ledger")), "names the ledger None");
+        bad_verify(|v| v["ledger"] = Value::Null, "names the ledger None");
+        bad_verify(|v| v["ledger"] = json!("intents/v0"), "names the ledger Some(\"intents/v0\")");
+        bad_verify(|v| v["ledger"] = json!("instances/v2"), "not \"instances/v1\"");
+        bad_verify(|v| v["ledger"] = json!(1), "names the ledger None");
+    }
+
+    #[test]
+    fn a_spend_without_the_instances_ledger_refuses_spent() {
+        bad_spend(|c| drop(c.as_object_mut().unwrap().remove("ledger")), "chitin's spend names the ledger None");
+        bad_spend(|c| c["ledger"] = json!("intents/v0"), "chitin's spend names the ledger");
+        bad_spend(|c| c["ledger"] = json!(""), "chitin's spend names the ledger");
+    }
+
+    #[test]
+    fn chitin_block_equal_to_cakes_parse_goes() -> Result<()> {
+        for expires in [json!(FAR), json!(utc_seconds(FAR).unwrap())] {
+            let rig = Rig::new();
+            rig.box_at(&rig.a);
+            let text = rig.sign_good(&rig.a, &rig.b);
+            let mut block = chitin_block(&rig);
+            block["expires"] = expires.clone();
+            let (mut v, mut c) = (verdict(&text), spend(&text));
+            v["block"] = block.clone();
+            c["block"] = block;
+            rig.sign(&text, v, c);
+            let said = rig.run(&rig.a, &rig.b)?;
+            assert!(said.contains("moved by this push"), "{expires}: {said}");
+            assert_eq!(rig.box_head().as_deref(), Some(rig.b.as_str()));
+        }
+        Ok(())
+    }
+
+    /// Each way chitin's block can differ from cake's parse.
+    fn block_edits() -> [(&'static str, fn(&mut Value)); 11] {
+        [
+            ("another commit", |b| b["commit"] = json!("ffffffffffffffffffffffffffffffffffffffff")),
+            ("another expect", |b| b["expect"] = json!("0000000000000000000000000000000000000000")),
+            ("another ref", |b| b["ref"] = json!("refs/heads/pr/pay-sandbox-fold5")),
+            ("another box", |b| b["box"] = json!("seats-vqw7")),
+            ("another approval", |b| b["approval"] = json!("ba9876543210")),
+            ("another operation", |b| b["operation"] = json!("land")),
+            ("later expiry", |b| b["expires"] = json!("2100-01-01T00:00:00Z")),
+            ("later expiry in seconds", |b| b["expires"] = json!(4_102_444_800u64)),
+            ("a field missing", |b| drop(b.as_object_mut().unwrap().remove("expires"))),
+            ("an extra field", |b| b["note"] = json!("x")),
+            ("not an object", |b| *b = json!("cake-box-push/v1")),
+        ]
+    }
+
+    #[test]
+    fn a_verify_whose_block_differs_from_cakes_parse_refuses_unspent() {
+        for (what, edit) in block_edits() {
+            let rig = Rig::new();
+            rig.box_at(&rig.a);
+            let text = rig.sign_good(&rig.a, &rig.b);
+            let mut block = chitin_block(&rig);
+            edit(&mut block);
+            let mut v = verdict(&text);
+            v["block"] = block;
+            rig.sign(&text, v, spend(&text));
+            let e = refused(rig.run(&rig.a, &rig.b), &["chitin's verify reads the block as", UNSPENT]);
+            assert!(!rig.spent(), "{what}: {e}");
+            assert_eq!(rig.box_head().as_deref(), Some(rig.a.as_str()), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_spend_whose_block_differs_from_cakes_parse_refuses_spent() {
+        for (what, edit) in block_edits() {
+            let rig = Rig::new();
+            rig.box_at(&rig.a);
+            let text = rig.sign_good(&rig.a, &rig.b);
+            let mut block = chitin_block(&rig);
+            edit(&mut block);
+            let mut c = spend(&text);
+            c["block"] = block;
+            rig.sign(&text, verdict(&text), c);
+            let e = refused(rig.run(&rig.a, &rig.b), &["chitin's spend reads the block as", SPENT]);
+            assert!(rig.spent(), "{what}: {e}");
+            assert_eq!(rig.box_head().as_deref(), Some(rig.a.as_str()), "{what}");
+        }
+    }
+
+    // Class 1: cake claims only what its push's own status line says it did
+
+    #[test]
+    fn the_porcelain_status_line_is_read_for_the_one_ref_only() {
+        let want = "refs/heads/pr/pay-sandbox-fold6";
+        let src = format!("{PAY_COMMIT}^{{commit}}");
+        let line = |flag: char, to: &str, summary: &str| format!("{flag}\t{src}:{to}\t{summary}\n");
+        let created = format!("To ssh://x/y.git\n{}Done\n", line('*', want, "[new branch]"));
+        assert_eq!(porcelain_status(&created, want).unwrap(), ('*', "[new branch]".to_string()));
+        let moved = format!("To x\n{}Done\n", line(' ', want, "aaaa..bbbb"));
+        assert_eq!(porcelain_status(&moved, want).unwrap().0, ' ');
+        let forced = format!("To x\n{}Done\n", line('+', want, "aaaa...bbbb (forced update)"));
+        assert_eq!(porcelain_status(&forced, want).unwrap().0, '+');
+        let up = format!("To x\n{}Done\n", line('=', want, "[up to date]"));
+        assert_eq!(porcelain_status(&up, want).unwrap().0, '=');
+        let stale = format!("To x\n{}", line('!', want, "[rejected] (stale info)"));
+        assert_eq!(porcelain_status(&stale, want).unwrap(), ('!', "[rejected] (stale info)".to_string()));
+        // no line for the ref, a line for another ref, or the ref twice
+        assert!(porcelain_status("To x\nDone\n", want).is_err());
+        assert!(porcelain_status("", want).is_err());
+        assert!(porcelain_status(&line(' ', "refs/heads/main", "a..b"), want).is_err());
+        assert!(porcelain_status(&format!("{}{}", line(' ', want, "a..b"), line('*', "refs/heads/x", "[new branch]")), want).is_err());
+        assert!(porcelain_status(&format!("{}{}", line(' ', want, "a..b"), line(' ', want, "a..b")), want).is_err());
+    }
+
+    /// E2 (i): another writer moves the branch between the checks and the push. The lease
+    /// refuses it, and cake reports the rejection, never a move.
+    #[test]
+    fn a_second_writer_moving_the_ref_before_the_push_is_rejected_and_not_claimed() {
+        let rig = Rig::new();
+        rig.box_at(&rig.a);
+        rig.sign_good(&rig.a, &rig.b);
+        rig.second_writer_at_the_spend(&rig.x);
+        let e = refused(rig.run(&rig.a, &rig.b), &["the box rejected the push", "stale info", SPENT, "Cake does not claim"]);
+        assert!(!e.contains("moved by this push"), "{e}");
+        assert!(rig.spent());
+        assert_eq!(rig.box_head().as_deref(), Some(rig.x.as_str()));
+        // a create: the branch appears at X between the checks and the push
+        let rig = Rig::new();
+        rig.sign_good(NEW_REF_LEASE, &rig.b);
+        rig.second_writer_at_the_spend(&rig.x);
+        let e = refused(rig.run(NEW_REF_LEASE, &rig.b), &["the box rejected the push", SPENT]);
+        assert!(!e.contains("moved by this push"), "{e}");
+        assert_eq!(rig.box_head().as_deref(), Some(rig.x.as_str()));
+    }
+
+    /// E2 (ii): another writer puts the signed commit there itself between the checks and the
+    /// push. git calls that up to date (`=`) and exits 0; cake says it did not move the branch.
+    #[test]
+    fn a_second_writer_putting_the_same_commit_there_is_not_mine() {
+        for expect in ["a", "none"] {
+            let rig = Rig::new();
+            let expect = if expect == "a" {
+                rig.box_at(&rig.a);
+                rig.a.clone()
+            } else {
+                NEW_REF_LEASE.to_string()
+            };
+            rig.sign_good(&expect, &rig.b);
+            rig.second_writer_at_the_spend(&rig.b);
+            let e = refused(rig.run(&expect, &rig.b), &["not moved by cake", "up to date", SPENT, "Cake does not claim"]);
+            assert!(!e.contains("moved by this push"), "{e}");
+            assert!(rig.spent());
+            assert_eq!(rig.box_head().as_deref(), Some(rig.b.as_str()), "{expect}");
+        }
+    }
+
+    /// E1: refs named like the commit, made in the worktree after the object check (here at the
+    /// spend), change nothing: the push names the object, from a repository with no refs.
+    #[test]
+    fn refs_named_like_the_commit_made_after_the_check_do_not_change_what_is_pushed() -> Result<()> {
+        let rig = Rig::new();
+        rig.box_at(&rig.a);
+        rig.sign_good(&rig.a, &rig.b);
+        let (g, w, b, x) = (rig.git_bin.display(), rig.work.display(), &rig.b, &rig.x);
+        rig.on_consume(&format!(
+            "'{g}' -C '{w}' update-ref refs/heads/{b} {x}\n'{g}' -C '{w}' update-ref refs/tags/{b} {x}\n'{g}' -C '{w}' update-ref refs/{b} {x}\necho {x} > '{w}/.git/{b}'"
+        ));
+        let said = rig.run(&rig.a, &rig.b)?;
+        assert!(said.contains("moved by this push"), "{said}");
+        assert_eq!(rig.box_head().as_deref(), Some(rig.b.as_str()));
+        // the decoys were there at the push
+        assert_eq!(git(&rig.work, &["rev-parse", &format!("refs/heads/{b}")]), *x);
+        Ok(())
+    }
+
+    // E3: the clock is read again just before the spend and just before the push
+
+    #[test]
+    fn a_sign_expired_at_the_verify_refuses_unspent() {
+        let rig = Rig::new();
+        rig.box_at(&rig.a);
+        rig.sign_good(&rig.a, &rig.b);
+        refused_unspent(&rig, rig.run_at(&rig.a, &rig.b, &[LATE]), "at the verify", Some(&rig.a));
+    }
+
+    #[test]
+    fn a_sign_that_expires_before_the_spend_refuses_unspent() {
+        let rig = Rig::new();
+        rig.box_at(&rig.a);
+        rig.sign_good(&rig.a, &rig.b);
+        refused_unspent(&rig, rig.run_at(&rig.a, &rig.b, &[NOW, LATE]), "just before the spend", Some(&rig.a));
+        assert_eq!(rig.calls().lines().count(), 1, "only the read-only verify: {}", rig.calls());
+    }
+
+    #[test]
+    fn a_sign_that_expires_before_the_push_refuses_spent_and_nothing_moves() {
+        let rig = Rig::new();
+        rig.box_at(&rig.a);
+        rig.sign_good(&rig.a, &rig.b);
+        let e = refused(rig.run_at(&rig.a, &rig.b, &[NOW, NOW, LATE]), &["just before the push", "expired", SPENT]);
+        assert!(!e.contains("moved by this push"), "{e}");
+        assert!(rig.spent());
+        assert_eq!(rig.box_head().as_deref(), Some(rig.a.as_str()));
+    }
+
+    // Class 2: the ambient environment decides nothing
+
+    #[test]
+    fn over_ssh_the_push_runs_the_fixed_ssh_and_chitin_with_their_fixed_files_only() -> Result<()> {
+        let rig = Rig::new_ssh();
+        rig.box_at(&rig.a);
+        rig.sign_good(&rig.a, &rig.b);
+        let said = rig.run(&rig.a, &rig.b)?;
+        assert!(said.contains("moved by this push"), "{said}");
+        assert_eq!(rig.box_head().as_deref(), Some(rig.b.as_str()));
+        let calls = fs::read_to_string(rig.root.join("ssh-calls"))?;
+        let lines: Vec<&str> = calls.lines().collect();
+        // one ls-remote before the spend, one push; no read after it
+        assert_eq!(lines.len(), 2, "{calls}");
+        assert!(lines[0].contains("git-upload-pack") && lines[1].contains("git-receive-pack"), "{calls}");
+        let wants = [
+            format!("-F {}", rig.root.join("ssh_config").display()),
+            format!("UserKnownHostsFile={}", rig.root.join("known_hosts").display()),
+            "GlobalKnownHostsFile=/dev/null".to_string(),
+            "StrictHostKeyChecking=yes".to_string(),
+            "BatchMode=yes".to_string(),
+            "ControlPath=none".to_string(),
+            "box@cake-test".to_string(),
+        ];
+        for line in &lines {
+            for want in &wants {
+                assert!(line.contains(want.as_str()), "{want}: {line}");
+            }
+        }
+        let chitin_env = fs::read_to_string(rig.cd().join("chitin-env"))?;
+        for want in [
+            format!("CHITIN_STATE_DIR={}", rig.cd().join("state").display()),
+            format!("HOME={}", rig.root.join("home").display()),
+            "LC_ALL=C".to_string(),
+        ] {
+            assert!(chitin_env.lines().any(|l| l == want), "{want}: {chitin_env}");
+        }
+        let ssh_env = fs::read_to_string(rig.root.join("ssh-env"))?;
+        for want in ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"] {
+            assert!(ssh_env.lines().any(|l| l == want), "{want}: {ssh_env}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_program_or_directory_that_is_not_an_absolute_path_refuses_before_anything_runs() {
+        let rig = Rig::new();
+        rig.box_at(&rig.a);
+        rig.sign_good(&rig.a, &rig.b);
+        let p = plan(&[trunk::PUSH_VERB, PAY_PR_BRANCH, "--expect", &rig.a, "--commit", &rig.b, "--approval", ID, "--apply"]).unwrap();
+        let abs = |rel: &str| rig.root.join(rel);
+        let (ssh, cfg, kh, home, scratch, state) =
+            (abs("bin/ssh"), abs("ssh_config"), abs("known_hosts"), abs("home"), abs("scratch"), rig.cd().join("state"));
+        let relative = [Path::new("git"), Path::new("ssh"), Path::new("chitin")];
+        for which in 0..3 {
+            let pick = |i: usize, fixed: &Path| if i == which { relative[i].to_path_buf() } else { fixed.to_path_buf() };
+            let (g, s, c) = (pick(0, &rig.git_bin), pick(1, &ssh), pick(2, &rig.chitin));
+            let tools = PayTools { git: &g, ssh: &s, chitin: &c, ssh_config: &cfg, known_hosts: &kh };
+            let clock = || NOW;
+            let env = PayEnv {
+                repo: &rig.work, remote: &rig.remote, tools: &tools, home: &home,
+                chitin_state: &state, scratch: &scratch, signer: "bobby", clock: &clock,
+            };
+            refused_unspent(&rig, apply_pay_push(&p, &env, &|_| Ok(())), "not an absolute path", Some(&rig.a));
+        }
+        assert!(rig.calls().is_empty(), "{}", rig.calls());
+    }
+
+    /// The variable the parent names the rig by, for [`hostile_env_child`].
+    const CHILD_RIG: &str = "CAKE_BOX_PUSH_TEST_RIG";
+
+    /// Not a test of its own: run by [`under_hostile`] as a child process, under the hostile
+    /// environment, so no other test sees those variables. It applies the rig's push and writes
+    /// what apply_pay_push said beside the rig.
+    #[test]
+    fn hostile_env_child() {
+        let Some(root) = std::env::var_os(CHILD_RIG) else { return };
+        let rig = Rig::open(PathBuf::from(root));
+        let said = match rig.run(&rig.a, &rig.b) {
+            Ok(m) => format!("ok\n{m}"),
+            Err(e) => format!("err\n{e:#}"),
+        };
+        fs::write(rig.root.join("child-result"), said).unwrap();
+    }
+
+    /// One hostile setting: what it writes into the rig, and the variables the child gets.
+    type Hostile = fn(&Rig) -> Vec<(String, String)>;
+
+    /// Variables apply_pay_push gives its children itself, or git sets for its own children
+    /// (GIT_CONFIG_PARAMETERS carries cake's `-c` pairs; git may set GIT_DIR or GIT_EXEC_PATH
+    /// for what it runs): a hostile value must not be the one they got. Any other hostile
+    /// variable must not reach them at all.
+    const SET_BY_CAKE: &[&str] = &[
+        "PATH", "HOME", "LANG", "LC_ALL", "CHITIN_STATE_DIR", "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT",
+        "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_EXEC_PATH",
+    ];
+
+    fn vars(pairs: &[(&str, String)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+
+    /// A gitconfig that, read by the push, would send it to the decoy, run a hostile program or
+    /// hook, or sign with one.
+    fn hostile_gitconfig(r: &Rig) -> String {
+        let m = r.hostile("bin/marker");
+        let (decoy, remote, hooks) = (r.decoy(), &r.remote, r.hostile("hooks"));
+        format!(
+            "[url \"{decoy}\"]\n\tinsteadOf = {remote}\n\tpushInsteadOf = {remote}\n[core]\n\thooksPath = {hooks}\n\tsshCommand = {m}\n\tfsmonitor = {m}\n\taskPass = {m}\n\tgitProxy = {m}\n\talternateRefsCommand = {m}\n[credential]\n\thelper = !{m}\n[remote \"{remote}\"]\n\turl = {decoy}\n\tpushurl = {decoy}\n[push]\n\tgpgSign = true\n[gpg]\n\tprogram = {m}\n"
+        )
+    }
+
+    /// [`hostile_gitconfig`] written to `rel` under the hostile directory; its path.
+    fn hostile_gitconfig_at(r: &Rig, rel: &str) -> String {
+        let p = r.hostile(rel);
+        fs::write(&p, hostile_gitconfig(r)).unwrap();
+        p
+    }
+
+    /// `text` appended to the worktree's own .git/config.
+    fn local_config(r: &Rig, text: &str) -> Vec<(String, String)> {
+        let mut f = OpenOptions::new().append(true).open(r.work.join(".git/config")).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+        vec![]
+    }
+
+    /// The push under `hostile`, in a child process, against a file or an ssh:// box. It must
+    /// go exactly as without it: the real box moves from A to B, the decoy is untouched, no
+    /// hostile program or hook runs, nothing is written to the hostile TMPDIR, chitin is asked
+    /// twice, and no hostile variable reaches chitin or ssh.
+    fn under_hostile(name: &str, ssh: bool, hostile: Hostile) {
+        let rig = if ssh { Rig::new_ssh() } else { Rig::new() };
+        rig.box_at(&rig.a);
+        rig.sign_good(&rig.a, &rig.b);
+        let set = hostile(&rig);
+        let what = format!("{name} ({})", if ssh { "ssh" } else { "file" });
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["cake_box::tests::hostile_env_child", "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_RIG, &rig.root)
+            .envs(set.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{what}: the child failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let said = fs::read_to_string(rig.root.join("child-result"))
+            .unwrap_or_else(|e| panic!("{what}: the child wrote no result ({e})"));
+        assert!(said.starts_with("ok\n") && said.contains("moved by this push"), "{what}: {said}");
+        assert_eq!(rig.box_head().as_deref(), Some(rig.b.as_str()), "{what}");
+        assert_eq!(
+            git(&rig.bare, &["for-each-ref", "--format=%(refname)"]),
+            format!("refs/heads/{PAY_PR_BRANCH}"),
+            "{what}: the box holds another ref"
+        );
+        assert_eq!(git(&rig.root.join("decoy.git"), &["for-each-ref"]), "", "{what}: the decoy moved");
+        let ran = fs::read_to_string(rig.root.join("hostile-ran")).unwrap_or_default();
+        assert!(ran.is_empty(), "{what}: a hostile program ran: {ran}");
+        assert_eq!(fs::read_dir(rig.root.join("hostile/tmp")).unwrap().count(), 0, "{what}: the hostile TMPDIR was written");
+        assert_eq!(rig.calls().lines().count(), 2, "{what}: {}", rig.calls());
+        for file in ["chitin/chitin-env", "ssh-env"] {
+            let Ok(seen) = fs::read_to_string(rig.root.join(file)) else { continue };
+            for (k, v) in &set {
+                let leaked = if SET_BY_CAKE.contains(&k.as_str()) {
+                    seen.lines().any(|l| l == format!("{k}={v}"))
+                } else {
+                    seen.lines().any(|l| l.starts_with(&format!("{k}=")))
+                };
+                assert!(!leaked, "{what}: {k} reached {file}:\n{seen}");
+            }
+        }
+        if ssh {
+            let calls = fs::read_to_string(rig.root.join("ssh-calls")).unwrap();
+            let cfg = format!("-F {}", rig.root.join("ssh_config").display());
+            assert_eq!(calls.lines().count(), 2, "{what}: {calls}");
+            assert!(calls.lines().all(|l| l.contains(&cfg) && l.contains("BatchMode=yes")), "{what}: {calls}");
+        } else {
+            assert!(!rig.root.join("ssh-calls").exists(), "{what}: ssh ran for a file remote");
+        }
+    }
+
+    fn each_transport(cases: &[(&str, Hostile)]) {
+        for (name, hostile) in cases {
+            for ssh in [false, true] {
+                under_hostile(name, ssh, *hostile);
+            }
+        }
+    }
+
+    /// Every environment variable that could redirect git, ssh or chitin, or replace a program
+    /// cake runs, one named case each, set in the parent's environment.
+    #[test]
+    fn no_hostile_environment_variable_redirects_the_pay_push() {
+        let cases: &[(&str, Hostile)] = &[
+            ("PATH", |r| vars(&[("PATH", r.hostile("bin"))])),
+            ("HOME (a ~/.gitconfig)", |r| {
+                fs::write(r.root.join("hostile/home/.gitconfig"), hostile_gitconfig(r)).unwrap();
+                vars(&[("HOME", r.hostile("home"))])
+            }),
+            ("XDG_CONFIG_HOME (git/config)", |r| {
+                fs::write(r.root.join("hostile/xdg/git/config"), hostile_gitconfig(r)).unwrap();
+                vars(&[("XDG_CONFIG_HOME", r.hostile("xdg"))])
+            }),
+            ("GIT_CONFIG_GLOBAL", |r| vars(&[("GIT_CONFIG_GLOBAL", hostile_gitconfig_at(r, "gitconfig"))])),
+            ("GIT_CONFIG_SYSTEM with GIT_CONFIG_NOSYSTEM=0", |r| {
+                vars(&[("GIT_CONFIG_SYSTEM", hostile_gitconfig_at(r, "gitconfig")), ("GIT_CONFIG_NOSYSTEM", "0".into())])
+            }),
+            ("GIT_CONFIG (the old name)", |r| vars(&[("GIT_CONFIG", hostile_gitconfig_at(r, "gitconfig"))])),
+            ("GIT_CONFIG_COUNT/KEY/VALUE: url insteadOf and pushInsteadOf", |r| {
+                vars(&[
+                    ("GIT_CONFIG_COUNT", "2".into()),
+                    ("GIT_CONFIG_KEY_0", format!("url.{}.insteadOf", r.decoy())),
+                    ("GIT_CONFIG_VALUE_0", r.remote.clone()),
+                    ("GIT_CONFIG_KEY_1", format!("url.{}.pushInsteadOf", r.decoy())),
+                    ("GIT_CONFIG_VALUE_1", r.remote.clone()),
+                ])
+            }),
+            ("GIT_CONFIG_COUNT/KEY/VALUE: core.hooksPath", |r| {
+                vars(&[("GIT_CONFIG_COUNT", "1".into()), ("GIT_CONFIG_KEY_0", "core.hooksPath".into()), ("GIT_CONFIG_VALUE_0", r.hostile("hooks"))])
+            }),
+            ("GIT_CONFIG_COUNT/KEY/VALUE: core.sshCommand", |r| {
+                vars(&[("GIT_CONFIG_COUNT", "1".into()), ("GIT_CONFIG_KEY_0", "core.sshCommand".into()), ("GIT_CONFIG_VALUE_0", r.hostile("bin/marker"))])
+            }),
+            ("GIT_CONFIG_COUNT/KEY/VALUE: include.path", |r| {
+                vars(&[("GIT_CONFIG_COUNT", "1".into()), ("GIT_CONFIG_KEY_0", "include.path".into()), ("GIT_CONFIG_VALUE_0", hostile_gitconfig_at(r, "gitconfig"))])
+            }),
+            ("GIT_CONFIG_PARAMETERS", |r| {
+                vars(&[(
+                    "GIT_CONFIG_PARAMETERS",
+                    format!("'url.{}.insteadof'='{}' 'core.hookspath'='{}'", r.decoy(), r.remote, r.hostile("hooks")),
+                )])
+            }),
+            ("GIT_DIR", |r| vars(&[("GIT_DIR", r.decoy())])),
+            ("GIT_WORK_TREE", |r| vars(&[("GIT_WORK_TREE", r.hostile("tmp"))])),
+            ("GIT_COMMON_DIR", |r| vars(&[("GIT_COMMON_DIR", r.decoy())])),
+            ("GIT_INDEX_FILE", |r| vars(&[("GIT_INDEX_FILE", r.hostile("tmp/index"))])),
+            ("GIT_OBJECT_DIRECTORY", |r| vars(&[("GIT_OBJECT_DIRECTORY", r.hostile("tmp"))])),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", |r| vars(&[("GIT_ALTERNATE_OBJECT_DIRECTORIES", r.hostile("tmp"))])),
+            ("GIT_NAMESPACE", |_| vars(&[("GIT_NAMESPACE", "hostile".into())])),
+            ("GIT_EXEC_PATH", |r| vars(&[("GIT_EXEC_PATH", r.hostile("bin"))])),
+            ("GIT_TEMPLATE_DIR", |r| vars(&[("GIT_TEMPLATE_DIR", r.hostile("template"))])),
+            ("GIT_SSH", |r| vars(&[("GIT_SSH", r.hostile("bin/marker"))])),
+            ("GIT_SSH_COMMAND", |r| vars(&[("GIT_SSH_COMMAND", r.hostile("bin/marker"))])),
+            ("GIT_SSH_VARIANT", |_| vars(&[("GIT_SSH_VARIANT", "simple".into())])),
+            ("GIT_PROXY_COMMAND", |r| vars(&[("GIT_PROXY_COMMAND", r.hostile("bin/marker"))])),
+            ("GIT_ASKPASS", |r| vars(&[("GIT_ASKPASS", r.hostile("bin/marker"))])),
+            ("SSH_ASKPASS with SSH_ASKPASS_REQUIRE=force", |r| {
+                vars(&[("SSH_ASKPASS", r.hostile("bin/marker")), ("SSH_ASKPASS_REQUIRE", "force".into())])
+            }),
+            ("SSH_AUTH_SOCK", |r| vars(&[("SSH_AUTH_SOCK", r.hostile("tmp/agent.sock"))])),
+            ("GIT_ALLOW_PROTOCOL", |_| vars(&[("GIT_ALLOW_PROTOCOL", "ext".into())])),
+            ("GIT_TERMINAL_PROMPT", |_| vars(&[("GIT_TERMINAL_PROMPT", "1".into())])),
+            ("GIT_TRACE and GIT_TRACE_PACKET", |r| {
+                vars(&[("GIT_TRACE", r.hostile("tmp/trace")), ("GIT_TRACE_PACKET", r.hostile("tmp/packet"))])
+            }),
+            ("GIT_TRACE2_EVENT", |r| vars(&[("GIT_TRACE2_EVENT", r.hostile("tmp/trace2"))])),
+            ("TMPDIR", |r| vars(&[("TMPDIR", r.hostile("tmp"))])),
+            ("SHELL", |r| vars(&[("SHELL", r.hostile("bin/marker"))])),
+            ("LD_PRELOAD", |r| vars(&[("LD_PRELOAD", r.hostile("tmp/none.so"))])),
+            ("DYLD_INSERT_LIBRARIES", |r| vars(&[("DYLD_INSERT_LIBRARIES", r.hostile("tmp/none.dylib"))])),
+            ("LANG and LC_ALL", |_| vars(&[("LANG", "de_DE.UTF-8".into()), ("LC_ALL", "de_DE.UTF-8".into())])),
+            ("CHITIN_STATE_DIR (another approved record)", |r| {
+                let record = json!({"id": ID, "frame": {"text": "hostile"}});
+                fs::write(r.root.join(format!("hostile/state/approved/{ID}.json")), record.to_string()).unwrap();
+                vars(&[("CHITIN_STATE_DIR", r.hostile("state"))])
+            }),
+            ("XDG_STATE_HOME", |r| vars(&[("XDG_STATE_HOME", r.hostile("state"))])),
+            ("CHITIN_KEY_FILE", |r| vars(&[("CHITIN_KEY_FILE", r.hostile("tmp/key"))])),
+            ("CHITIN_TITLE", |_| vars(&[("CHITIN_TITLE", "hostile".into())])),
+            ("CHITIN_SEATS", |r| vars(&[("CHITIN_SEATS", r.hostile("tmp/seats"))])),
+            ("CHITIN_ROUTER", |_| vars(&[("CHITIN_ROUTER", "hostile".into())])),
+            ("CHITIN_APPROVER", |_| vars(&[("CHITIN_APPROVER", "hostile".into())])),
+            ("CAKE_VOID_APPROVALS", |r| vars(&[("CAKE_VOID_APPROVALS", r.hostile("tmp/void"))])),
+            ("CAKE_CHITIN", |r| vars(&[("CAKE_CHITIN", r.hostile("bin/chitin"))])),
+        ];
+        each_transport(cases);
+    }
+
+    /// Every configuration key in the worktree's own .git/config that could redirect the push or
+    /// run a program, one named case each. The push runs in the private repository, so git
+    /// never reads them for it.
+    #[test]
+    fn no_hostile_worktree_config_redirects_the_pay_push() {
+        let cases: &[(&str, Hostile)] = &[
+            ("url.<base>.insteadOf", |r| local_config(r, &format!("[url \"{}\"]\n\tinsteadOf = {}\n", r.decoy(), r.remote))),
+            ("url.<base>.pushInsteadOf", |r| local_config(r, &format!("[url \"{}\"]\n\tpushInsteadOf = {}\n", r.decoy(), r.remote))),
+            ("remote.<the box's url>.url and pushurl", |r| {
+                local_config(r, &format!("[remote \"{}\"]\n\turl = {}\n\tpushurl = {}\n", r.remote, r.decoy(), r.decoy()))
+            }),
+            ("core.sshCommand", |r| local_config(r, &format!("[core]\n\tsshCommand = {}\n", r.hostile("bin/marker")))),
+            ("core.hooksPath", |r| local_config(r, &format!("[core]\n\thooksPath = {}\n", r.hostile("hooks")))),
+            ("hooks/pre-push in the worktree's own hooks directory", |r| {
+                let hook = fs::read_to_string(r.root.join("hostile/hooks/pre-push")).unwrap();
+                executable(&r.work.join(".git/hooks/pre-push"), &hook);
+                vec![]
+            }),
+            ("core.fsmonitor", |r| local_config(r, &format!("[core]\n\tfsmonitor = {}\n", r.hostile("bin/marker")))),
+            ("core.askPass", |r| local_config(r, &format!("[core]\n\taskPass = {}\n", r.hostile("bin/marker")))),
+            ("core.gitProxy", |r| local_config(r, &format!("[core]\n\tgitProxy = {}\n", r.hostile("bin/marker")))),
+            ("core.alternateRefsCommand", |r| {
+                local_config(r, &format!("[core]\n\talternateRefsCommand = {}\n", r.hostile("bin/marker")))
+            }),
+            ("credential.helper", |r| local_config(r, &format!("[credential]\n\thelper = !{}\n", r.hostile("bin/marker")))),
+            ("push.gpgSign with gpg.program", |r| {
+                local_config(r, &format!("[push]\n\tgpgSign = true\n[gpg]\n\tprogram = {}\n", r.hostile("bin/marker")))
+            }),
+            ("include.path", |r| {
+                let p = hostile_gitconfig_at(r, "gitconfig");
+                local_config(r, &format!("[include]\n\tpath = {p}\n"))
+            }),
+            ("includeIf.gitdir:<worktree>.path", |r| {
+                let p = hostile_gitconfig_at(r, "gitconfig");
+                local_config(r, &format!("[includeIf \"gitdir:{}/\"]\n\tpath = {p}\n", r.work.display()))
+            }),
+        ];
+        each_transport(cases);
     }
 
     #[test]

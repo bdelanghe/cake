@@ -180,6 +180,19 @@ pub fn push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Ve
     ])
 }
 
+/// [`push_args`] with `--porcelain` in place of `-q`: git then prints, on stdout, one status line
+/// for the ref it was asked to update (`<flag>\t<from>:<to>\t<summary>`), whether the push went
+/// or not, so the caller reads what this push did to that ref instead of guessing it from a later
+/// read. `-q` would hide those lines: git prints them only when not quiet, or on an error.
+pub fn porcelain_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
+    let mut args = push_args(what, p, trunks)?;
+    match args.iter().position(|a| a == "-q") {
+        Some(i) => args[i] = "--porcelain".to_string(),
+        None => bail!("{what}: the push has no -q to turn into --porcelain; nothing was sent"),
+    }
+    Ok(args)
+}
+
 /// The configuration [`token_push_args`] puts before the push: an empty `http.extraHeader`
 /// empties the list of extra headers, and the same for `https://github.com/` (a URL-specific key
 /// beats a plain one, so the plain reset alone would leave actions/checkout's header in place).
