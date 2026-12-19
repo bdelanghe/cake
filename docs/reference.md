@@ -468,6 +468,8 @@ What it never does: push to a trunk (the push is built by `cake_core::trunk::com
 
 **`--approval <id>`: one land per sign.** `--apply` needs the 12-hex chitin intent id of Bobby's sign (`--chitin <path>` names the verifier; chitin by default). Each check below is made by equality, never as a subset. The dry run with `--approval` makes every one of them except the spend.
 
+**The ledger: chitin#273 or nothing.** Both of chitin's answers, the read-only verify and the spend, must name `"ledger": "instances/v1"` (`cake_core::chitin_ledger`, the one check every cake executor of a block sign calls). That ledger exists only in chitin#273 and later, which parses every cake block kind, binds one sign to one kind and spends it once across every verifier. An answer with no ledger field, `null` or any other value is refused: at the verify nothing is spent, and at the spend the sign is spent and nothing is signed. cake never falls back to an older chitin's ledger, so this cake lands after chitin#273 is deployed on the host that runs it.
+
 The signed text must end in exactly one `cake-land/v1` block (read by `crates/cake/src/land_block.rs`; chitin#273's `src/land-block.ts` reads it by the same rules):
 
 ```

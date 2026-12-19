@@ -477,6 +477,9 @@ struct IntentVerdict {
     authorizes: Option<bool>,
     /// chitin#273: the `cake-land/v1` block as chitin read it from the signed text
     block: Option<VerdictBlock>,
+    /// chitin#273: the ledger the sign is verified and spent in; only
+    /// [`cake_core::chitin_ledger::LEDGER`] is taken, never a fallback
+    ledger: Option<String>,
 }
 
 /// chitin's reading of the block (chitin#273, src/land-block.ts), in its field order.
@@ -737,6 +740,9 @@ fn verify_approval(
     if verdict.id != id {
         bail!("chitin verified intent {}, expected {id}", verdict.id);
     }
+    // chitin#273's one ledger, or nothing: an older chitin reads the block as prose
+    cake_core::chitin_ledger::require(verdict.ledger.as_deref(), "read-only verify")
+        .map_err(|e| anyhow::anyhow!("approval {id}: {e:#}; nothing was spent"))?;
     match verdict.signer.as_deref() {
         Some(signer) if signer == crate::approvers::BOBBY => {}
         Some(signer) => bail!("approval {id} is from {signer}; cake land needs Bobby's approval"),
@@ -913,6 +919,10 @@ fn spend_approval(
                 .authorizes
                 .map_or("missing".to_string(), |a| a.to_string())
         )));
+    }
+    // spent, but in which ledger: only chitin#273's one ledger is taken, never a fallback
+    if let Err(e) = cake_core::chitin_ledger::require(verdict.ledger.as_deref(), "spend") {
+        return Err(refuse(format!("spent at chitin, but {e:#}")));
     }
     if let Err(e) = block_agrees(id, verdict.block.as_ref(), &verified.block) {
         return Err(refuse(format!("spent at chitin, but {e:#}")));

@@ -207,13 +207,16 @@ const OTHER_APPROVAL: &str = "abcdef012346";
 ///   verdict carries the block as chitin read it (`block`); a malformed block, or one for another
 ///   approval id, is refused by chitin itself ([`chitin_reads`]).
 /// Files in the state dir inject failures: `fail-consume`, `fail-mark-<state>`,
-/// `no-authorizes` (a spend that leaves `authorizes` out), `consume-verdict` (the spend answers
+/// `no-authorizes` (a spend that leaves `authorizes` out), `no-ledger-verify` and
+/// `no-ledger-consume` (that answer names no ledger), `ledger` (its text is the ledger both
+/// answers name, `instances/v1` without it), `consume-verdict` (the spend answers
 /// this verdict instead),
 /// `ignore-mark-<state>` (answers ok and writes nothing), `mutate-pins` (copied over the pins
 /// record when the consume succeeds: changed between cake's verify and its spend) and
 /// `void-at-consume` (the sign is voided as the consume succeeds).
 const CHITIN: &str = r#"#!/bin/sh
 S=$CHITIN_STATE_DIR
+L=$(cat "$S/ledger" 2> /dev/null || echo instances/v1)
 sha() { if command -v sha256sum > /dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
 field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$2"; }
 instance() {
@@ -239,7 +242,11 @@ case "$1 $2" in
                         fi ;;
                 esac
             fi
-            sed 's/^{/{"authorizes":false,/' "$S/$id-verdict.json"
+            if [ -e "$S/no-ledger-verify" ]; then
+                sed 's/^{/{"authorizes":false,/' "$S/$id-verdict.json"
+            else
+                sed "s|^{|{\"authorizes\":false,\"ledger\":\"$L\",|" "$S/$id-verdict.json"
+            fi
             exit "$(cat "$S/$id-exit")"
         fi
         printf '%s\n' "$@" > "$S/consume-args"
@@ -261,9 +268,11 @@ case "$1 $2" in
         if [ -e "$S/old-chitin" ]; then
             cat "$v"
         elif [ -e "$S/no-authorizes" ]; then
-            sed 's/^{/{"outcome":"consumed-by-you",/' "$v"
-        else
+            sed "s|^{|{\"outcome\":\"consumed-by-you\",\"ledger\":\"$L\",|" "$v"
+        elif [ -e "$S/no-ledger-consume" ]; then
             sed 's/^{/{"outcome":"consumed-by-you","authorizes":true,/' "$v"
+        else
+            sed "s|^{|{\"outcome\":\"consumed-by-you\",\"authorizes\":true,\"ledger\":\"$L\",|" "$v"
         fi
         ;;
     'withdraw '*)
@@ -2797,8 +2806,8 @@ fn yes_chitin(w: &World, id: &str, block_id: &str, text: &str) -> PathBuf {
 case "$1 $2" in
     'intent verify')
         case "$*" in
-            *--consume*) sed 's/^{{/{{"outcome":"consumed-by-you","authorizes":true,/' "{v}/$3.json" ;;
-            *) sed 's/^{{/{{"authorizes":false,/' "{v}/$3.json" ;;
+            *--consume*) sed 's/^{{/{{"outcome":"consumed-by-you","authorizes":true,"ledger":"instances\/v1",/' "{v}/$3.json" ;;
+            *) sed 's/^{{/{{"authorizes":false,"ledger":"instances\/v1",/' "{v}/$3.json" ;;
         esac ;;
     'pins mark') echo "$3 $4" ;;
     *) exit 2 ;;
@@ -3209,6 +3218,55 @@ fn a_verifier_that_says_yes_to_everything_still_meets_cakes_own_checks() {
     let o = apply_with(&w, APPROVAL, &yes, &format!("7@{one}"), &[]);
     assert!(!o.status.success() && all(&o).contains("pin moved"), "{}", all(&o));
     nothing_done(&w);
+}
+
+/// chitin#273's one ledger: a read-only verify or a spend that names no ledger, or another one,
+/// lands nothing. cake never falls back to an older chitin's ledger.
+#[test]
+fn a_verdict_from_another_ledger_lands_nothing() {
+    let w = world();
+    two_independent(&w);
+    let state = w.dir.join("chitin-state");
+
+    // the read-only verify names no ledger: refused before anything is spent
+    std::fs::write(state.join("no-ledger-verify"), "").unwrap();
+    let o = w.apply_prs("7", &[]);
+    assert!(
+        !o.status.success() && all(&o).contains("read-only verify names no ledger"),
+        "{}",
+        all(&o)
+    );
+    std::fs::remove_file(state.join("no-ledger-verify")).unwrap();
+
+    // both answers name another ledger: refused at the read-only verify, nothing spent
+    w.sign_again();
+    w.approve_prs("7");
+    let id = w.sign();
+    std::fs::write(state.join("ledger"), "instances/v0").unwrap();
+    let o = apply_under(&w, &id, &format!("7@{}", w.heads_of(7)));
+    assert!(
+        !o.status.success()
+            && all(&o).contains(r#"read-only verify names the ledger "instances/v0""#),
+        "{}",
+        all(&o)
+    );
+    assert!(!w.instance(&id).exists());
+    std::fs::remove_file(state.join("ledger")).unwrap();
+
+    // the verify names it, the spend does not: spent at chitin, and nothing is signed
+    w.sign_again();
+    w.approve_prs("7");
+    let id = w.sign();
+    std::fs::write(state.join("no-ledger-consume"), "").unwrap();
+    let o = apply_under(&w, &id, &format!("7@{}", w.heads_of(7)));
+    assert!(
+        !o.status.success() && all(&o).contains("spend names no ledger"),
+        "{}",
+        all(&o)
+    );
+    assert!(w.instance(&id).exists());
+    std::fs::remove_file(state.join("no-ledger-consume")).unwrap();
+    assert_eq!(w.signatures(), 0);
 }
 
 /// chitin#273: a spend must say it authorizes, and chitin's reading of the block must equal
