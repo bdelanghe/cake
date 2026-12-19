@@ -754,17 +754,26 @@ pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Cha
     let mut f = raw.split('\0').filter(|s| !s.is_empty());
     let mut out = vec![];
     while let Some(st) = f.next() {
-        let status = st.chars().next().unwrap_or('?');
+        let Some(status) = st.chars().next() else {
+            bail!("git diff {base} {head}: an empty status; nothing lands unclassified");
+        };
         let (old, path) = if matches!(status, 'R' | 'C') {
             let o = f.next().unwrap_or("").to_string();
             (Some(o), f.next().unwrap_or("").to_string())
         } else {
             (None, f.next().unwrap_or("").to_string())
         };
+        if path.is_empty() || old.as_deref() == Some("") {
+            bail!("git diff {base} {head}: status {st:?} without a path (output cut short?); nothing lands unclassified");
+        }
         let base_path = old.clone().unwrap_or_else(|| path.clone());
+        let base_text = if status == 'A' { None } else { show(base, &base_path) };
+        if status != 'A' && base_text.is_none() {
+            bail!("cannot read {base_path} at {base}; nothing lands unclassified");
+        }
         out.push(Change {
             status,
-            base: if status == 'A' { None } else { show(base, &base_path) },
+            base: base_text,
             head: if status == 'D' { None } else { show(head, &path) },
             old_path: old,
             path,
@@ -940,6 +949,26 @@ mod tests {
         assert!(!may(&p, &m("flake.nix", b, fork), CLK, BG));
         let code = "{\n  inputs.cake.url = \"github:bdelanghe/cake\";\n  outputs = x: builtins.exec x;\n}\n";
         assert!(!may(&p, &m("flake.nix", b, code), CLK, BG));
+    }
+
+    #[test]
+    fn a_malformed_pin_line_is_refused_naming_the_line_not_ignored() {
+        let p = pol(&[BG]);
+        let nix = |h: &str| format!("{{\n  FOLD_CORE_WASM_SHA256 = \"{h}\";\n}}\n");
+        let lk = |rev: &str, lm: u64| {
+            lock(serde_json::json!({"root": root(serde_json::json!({"fold-core": "fold-core"})), "fold-core": gh("bdelanghe", "fold-core", rev, lm)}))
+        };
+        // the own node moves, so a well-formed replacement would be delegable; a bad hash is not
+        let v = vec![
+            m("flake.nix", &nix(&"1".repeat(64)), &nix("not-a-hash")),
+            m("flake.lock", &lk("a", 1), &lk("b", 2)),
+        ];
+        let h = classify_all(&p, &v, FRESH);
+        assert!(!p.required(&h).contains(BG), "{h:?}");
+        assert!(
+            h.iter().any(|x| x.class == Class::BobbyOnly && x.why.contains("not-a-hash")),
+            "the refusal names the line: {h:?}"
+        );
     }
 
     #[test]
