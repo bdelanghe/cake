@@ -155,7 +155,9 @@ fn restacked_may_push(
 /// pushes. Where a signature is required, `restacked_may_push` runs here, before the push, so no
 /// caller can push a restacked head without it. The push uses the trunk guard and lease of
 /// `trunk::push_args`, and runs on the pinned git, sealed, with the pinned gh and ssh
-/// (`transport_git`).
+/// (`transport_git`), in a scratch repository (`cake_core::seal`) that holds the head and no
+/// other ref. `push.remote` is not used: the URL comes from `gh_repo`. The push is read back
+/// with `ls-remote`.
 #[allow(clippy::too_many_arguments)]
 pub fn restack_push<S: AsRef<str>>(
     repo: &Path,
@@ -169,20 +171,49 @@ pub fn restack_push<S: AsRef<str>>(
     verify: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     restacked_may_push(policy, gh_repo, url, push.source, verify)?;
-    let args = trunk::push_args(&format!("restack #{number}"), push, trunks)?;
-    let st = cake_core::pinned_tools::transport_git(home)?
-        .arg("-C")
-        .arg(repo)
+    let target = cake_core::seal::remote_url(gh_repo)?;
+    restack_push_to(repo, home, &target, push, trunks, number)
+}
+
+/// The push of `restack_push`, to an explicit target (the tests send it to a local path).
+fn restack_push_to<S: AsRef<str>>(
+    repo: &Path,
+    home: &Path,
+    target: &str,
+    push: &trunk::Push,
+    trunks: &[S],
+    number: u64,
+) -> Result<()> {
+    // The head goes into a fresh scratch repository by its full id, and is pushed from there to
+    // a URL built from the repository's name (cake_core::seal): nothing in `repo`'s own
+    // configuration or refs can send, or stand in for, another commit or another place.
+    let sealed = cake_core::seal::Scratch::new(home)?.adopt(repo, push.source)?;
+    let args = trunk::push_args(
+        &format!("restack #{number}"),
+        &sealed,
+        target,
+        push.branch,
+        push.lease,
+        trunks,
+    )?;
+    let out = sealed
+        .transport()?
         .args(&args)
         .stdin(Stdio::null())
-        .status()?;
-    if !st.success() {
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !out.status.success() {
         bail!(
-            "restack #{number}: git could not send {} to {}; nothing else was pushed",
+            "restack #{number}: git could not send {} to {}; nothing else was pushed ({})",
             push.source,
-            push.branch
+            push.branch,
+            cake_core::seal::redact(String::from_utf8_lossy(&out.stderr).trim())
         );
     }
+    sealed.confirm(target, push.branch).with_context(|| {
+        format!("restack #{number}: the remote does not hold {} after the push", push.source)
+    })?;
     Ok(())
 }
 
@@ -1288,8 +1319,10 @@ impl Git {
             let have = g.ok(&["remote", "get-url", "origin"])?;
             if have != url {
                 bail!(
-                    "{} is a clone of {have}, not of {url}: give another --state, or remove that directory; nothing was done",
-                    dir.display()
+                    "{} is a clone of {}, not of {}: give another --state, or remove that directory; nothing was done",
+                    dir.display(),
+                    cake_core::seal::redact(&have),
+                    cake_core::seal::redact(url)
                 );
             }
         } else {
@@ -1324,8 +1357,8 @@ impl Git {
         if !o.status.success() {
             bail!(
                 "git {}: {}",
-                a.join(" "),
-                String::from_utf8_lossy(&o.stderr).trim()
+                cake_core::seal::redact(&a.join(" ")),
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             );
         }
         Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -1431,46 +1464,9 @@ impl Git {
         Ok(sha)
     }
 
-    /// THE signature: `git commit-tree -S` of `tree` on `parent`, with the user's own signing key
-    /// (`user.signingkey`, never passed here) and the touch it asks for. The format and the
-    /// program are fixed (`approvers::git_signing_args`: ssh, by `signed_by::SSH_KEYGEN`), never
-    /// the ambient `gpg.ssh.program` or `PATH`. git's prompts go to the terminal (stdin and
-    /// stderr are the caller's). An error unless the commit git made is exactly what was asked
-    /// for, by cake's own reading of its rehashed bytes: Bobby's pinned key signed it, its tree
-    /// is `tree` and its one parent is `parent`. Anything else is never recorded or pushed.
-    fn sign(
-        &self,
-        tree: &str,
-        parent: &str,
-        message_file: &Path,
-        check: &signed_by::Verifier,
-    ) -> Result<String> {
-        let o = self.cmd()?
-            .args(crate::approvers::git_signing_args())
-            // the key and identity are the user's own, read alone; nothing else of the global
-            // configuration is used
-            .args(cake_core::pinned_tools::signing_identity_args(&self.0, &self.1)?)
-            .args(["commit-tree", "-S", "-p", parent, "-F"])
-            .arg(message_file)
-            .arg(tree)
-            .stdin(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .output()
-            .context("run git commit-tree -S")?;
-        let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        if !o.status.success() || !trunk::is_commit_id(&sha) {
-            bail!("git made no signed commit");
-        }
-        let made = check
-            .verify(&self.0, &sha)
-            .context("the commit git made is not signed by the pinned key")?;
-        let made = signed_by::Parts {
-            tree: made.tree,
-            parents: made.parents,
-        };
-        held_to(&made, &sha, tree, parent)?;
-        Ok(sha)
-    }
+    // THE signature is made in a scratch repository, not here: `cake_core::seal::Scratch::sign`
+    // (`git commit-tree -S`, the user's own key, checked by cake's own reading of the rehashed
+    // bytes, then `held_to` below).
 }
 
 /// A commit made on request is the one asked for: its tree is `tree` and its one parent is
@@ -1993,18 +1989,28 @@ impl Land {
         let text = self
             .message_for(n, &view.title, head, onto, &built.base)
             .map_err(|e| acting(format!("{e:#}")))?;
-        let file = self.state.join(format!("message-{n}.txt"));
-        std::fs::write(&file, &text)
-            .map_err(|e| acting(format!("cannot write {}: {e}", file.display())))?;
+        // the commit is made in, and pushed from, a scratch repository of cake's own that holds
+        // it under `refs/cake/out` alone: no name in the state clone can stand in for it
+        let scratch = cake_core::seal::Scratch::new(&self.git.1)
+            .map_err(|e| acting(format!("{e:#}; nothing was pushed")))?;
         self.rec.at(n, runs::SIGNING);
-        let signed = match self.signer {
+        let sealed = match self.signer {
             Signer::Git => {
                 eprintln!("{n}: signing one commit (your own git signing key)");
-                self.git.sign(&built.tree, onto, &file, &self.verifier)
+                scratch.sign(
+                    &self.git.0,
+                    &built.tree,
+                    onto,
+                    text.as_bytes(),
+                    &crate::approvers::git_signing_args(),
+                    &self.verifier,
+                    |parts, sha| held_to(parts, sha, &built.tree, onto),
+                )
             }
             Signer::GitHub => {
                 eprintln!("{n}: GitHub makes and signs one commit (as {})", self.viewer);
                 self.github_commit(n, &built.tree, onto, &text)
+                    .and_then(|made| scratch.adopt(&self.git.0, &made))
             }
         }
         .map_err(|e| {
@@ -2012,6 +2018,7 @@ impl Land {
                 "the commit was not signed ({e:#}); nothing was pushed"
             ))
         })?;
+        let signed = sealed.commit().to_string();
         self.made_here.insert(signed.clone());
         // on disk before the push: a run that dies here knows the commit as its own
         self.git
@@ -2034,21 +2041,28 @@ impl Land {
             signed: signed.clone(),
         });
         self.note(n, head);
+        let url = cake_core::seal::remote_url(&self.hub.repo)
+            .map_err(|e| acting(format!("{e:#}")))?;
         let args = trunk::commit_push_args(
             "cake land",
-            &trunk::Push {
-                remote: "origin",
-                branch: &view.branch,
-                lease: head,
-                source: &signed,
-            },
+            &sealed,
+            &url,
+            &view.branch,
+            head,
             &self.trunks,
         )
         .map_err(|e| acting(format!("{e:#}")))?;
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        let o = self.git.raw(&argv).map_err(|e| acting(format!("{e:#}")))?;
+        let o = sealed
+            .transport()
+            .and_then(|mut c| {
+                c.args(&args)
+                    .stdin(Stdio::null())
+                    .output()
+                    .context("run git push")
+            })
+            .map_err(|e| acting(format!("{}", cake_core::seal::redact(&format!("{e:#}")))))?;
         if !o.status.success() {
-            let err = String::from_utf8_lossy(&o.stderr);
+            let err = cake_core::seal::redact(&String::from_utf8_lossy(&o.stderr));
             // why it was refused is read from the remote, not from git's words: the lease was on
             // `head`, so a branch that is anywhere else by now (or gone) has moved
             let moved = self.git.branch_moved(&self.hub.base, &view.branch, head);
@@ -2062,6 +2076,11 @@ impl Land {
                 )
             }));
         }
+        // what the remote now holds under the branch is read back; anything but the sealed
+        // commit stops here, before "pushed" is recorded and before any merge
+        sealed
+            .confirm(&url, &view.branch)
+            .map_err(|e| acting(format!("{e:#}")))?;
         self.audit_after(n, "pushed", head, &signed, &view.branch);
         self.rec.phase(runs::PUSHED);
         eprintln!("{n}: sent {} to {}", short(&signed), view.branch);
@@ -2873,13 +2892,10 @@ fn run_recorded(
             );
         }
     }
-    // CAKE_LAND_REMOTE (a `test-signers` build alone): the URL the clone fetches from and pushes
-    // to. The packaged binary reads no variable for it: the remote is GitHub's.
-    #[cfg(feature = "test-signers")]
-    let remote = std::env::var("CAKE_LAND_REMOTE").ok().filter(|u| !u.is_empty());
-    #[cfg(not(feature = "test-signers"))]
-    let remote: Option<String> = None;
-    let url = remote.unwrap_or_else(|| format!("https://github.com/{}.git", queue.repo));
+    // the one constructor of the remote's URL (`cake_core::seal::remote_url`): the clone fetches
+    // from it and the sealed push goes to it. Only a test build reads CAKE_LAND_REMOTE there;
+    // the packaged binary's remote is GitHub's.
+    let url = cake_core::seal::remote_url(&queue.repo)?;
     // GitHub signs as the account gh acts as, never with Bobby's pinned key: where his
     // signature is required, --signer github is refused before anything is signed
     if signer == Signer::GitHub {
@@ -3698,10 +3714,11 @@ mod tests {
             assert!(e.contains("signature required from bobby") && e.contains("nothing was pushed"), "{e}");
             assert_eq!(at(), was, "{repo}: an unsigned restacked head reached the remote");
         }
-        restack_push(&clone, d.path(), &p, "o/r", &url, &push, &["main"], 3, || {
+        restacked_may_push(&p, "o/r", &url, &new, || {
             panic!("the Verifier is asked only where a signature is required")
         })
         .unwrap();
+        restack_push_to(&clone, d.path(), &url, &push, &["main"], 3).unwrap();
         assert_eq!(at(), new);
     }
 

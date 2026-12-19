@@ -1,0 +1,450 @@
+//! The one place a commit cake is about to send is made, held and named: a fresh bare repository
+//! that cake alone made, with nothing in it but what cake put there.
+//!
+//! git resolves `<sha>:refs/heads/b` by looking for a ref named `<sha>` first (a local
+//! `refs/heads/<sha>` wins over the object). A state clone is a repository other things write to,
+//! so a branch named with the full id of the signed commit, pointing at an unsigned one, makes
+//! `git push <sha>:refs/heads/b` send the unsigned commit. So the commit is not pushed from the
+//! state clone, or from any repository a caller names:
+//!
+//! 1. [`Scratch::new`] makes the repository in a `0700` directory cake owns (never under `--state`
+//!    or anything the caller picks), with `git init --bare` of the pinned git. Its configuration is
+//!    the file `init` wrote and nothing else: no remote, no `pushurl`, no `pushInsteadOf`, no hooks
+//!    path and no signing helper. Every call also passes `-c core.hooksPath=/dev/null` and
+//!    `-c gpg.ssh.defaultKeyCommand=`, whatever the file says.
+//! 2. Objects come in by full object id ([`Scratch::bring`]), never by name, from the state clone.
+//! 3. The commit is either made here ([`Scratch::sign`], `commit-tree -S`, the message file in the
+//!    scratch directory) or adopted ([`Scratch::adopt`]: fetched by id and rehashed with
+//!    [`signed_by::raw`]). Either way it ends as `refs/cake/out`, set from the all-zero id (so it
+//!    was absent) and read back, and it is the only ref in the repository.
+//! 4. The result is a [`SealedRepo`]: the only value [`crate::trunk::push_args`] and
+//!    [`crate::trunk::commit_push_args`] take, and only this module can make one.
+//! 5. After the push, [`SealedRepo::confirm`] asks the remote what the branch is now, and anything
+//!    but the commit is a refusal.
+//!
+//! The scratch repository cannot be fed a different object under the commit's name: the objects
+//! that come in are read back by [`signed_by::raw`], which hashes the bytes it read again and
+//! refuses them unless they hash to the id asked for, and the `refs/cake/out` that is pushed is the
+//! one name in a repository that has no other.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+
+use crate::{pinned_tools, signed_by};
+
+/// The one ref of a scratch repository, and the source of the push.
+pub const OUT_REF: &str = "refs/cake/out";
+
+/// An id that no object has: `update-ref <ref> <new> <ZERO>` makes the ref only if it is absent.
+const ZERO: &str = "0000000000000000000000000000000000000000";
+
+/// Two options every git call here carries, over whatever the repository's file says.
+const HARDEN: [&str; 4] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "gpg.ssh.defaultKeyCommand=",
+];
+
+/// A full object id: forty lowercase hex digits.
+pub fn is_full_id(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn full_id(what: &str, s: &str) -> Result<()> {
+    if !is_full_id(s) {
+        bail!("{what} `{s}` is not a full object id");
+    }
+    Ok(())
+}
+
+/// `text` without the userinfo of any URL in it (`https://user:secret@host/x` becomes
+/// `https://host/x`): for every URL or git's stderr cake prints.
+pub fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>')
+            })
+            .unwrap_or(tail.len());
+        let (authority, after) = tail.split_at(end);
+        match authority.rfind('@') {
+            Some(at) => out.push_str(&authority[at + 1..]),
+            None => out.push_str(authority),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The URL a branch of `gh_repo` (`owner/name`) is pushed to and read from: built from the repo
+/// name alone, never from a remote name or from any repository's configuration.
+///
+/// A release build builds `https://github.com/<owner>/<name>.git` and nothing else. A test build
+/// (cake-core's own tests, or feature `test-tools`) names a local path instead when
+/// `CAKE_LAND_REMOTE` is set.
+pub fn remote_url(gh_repo: &str) -> Result<String> {
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    match gh_repo.split_once('/') {
+        Some((o, r)) if ok(o) && ok(r) => {}
+        _ => bail!("`{gh_repo}` is not an owner/name repository"),
+    }
+    #[cfg(any(test, feature = "test-tools"))]
+    if let Some(v) = std::env::var_os("CAKE_LAND_REMOTE").filter(|v| !v.is_empty()) {
+        return v
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("CAKE_LAND_REMOTE is not text"));
+    }
+    Ok(format!("https://github.com/{gh_repo}.git"))
+}
+
+/// A bare repository cake made for one land, empty of everything but what cake puts in it.
+#[derive(Debug)]
+pub struct Scratch {
+    /// the `0700` directory, removed with this value
+    dir: tempfile::TempDir,
+    repo: PathBuf,
+    home: PathBuf,
+}
+
+impl Scratch {
+    /// Make the repository: a `0700` directory of cake's own (the system's temporary directory,
+    /// not `--state`), `git init --bare` of the pinned git in it.
+    pub fn new(home: &Path) -> Result<Scratch> {
+        let dir = tempfile::Builder::new()
+            .prefix("cake-seal-")
+            .tempdir()
+            .context("make the scratch directory")?;
+        let repo = dir.path().join("repo.git");
+        let s = Scratch {
+            dir,
+            repo,
+            home: home.to_path_buf(),
+        };
+        let mut c = pinned_tools::sealed_git(home)?;
+        c.args(HARDEN).args(["init", "-q", "--bare"]).arg(&s.repo);
+        run(c, "init the scratch repository")?;
+        Ok(s)
+    }
+
+    /// The repository's path.
+    pub fn repo(&self) -> &Path {
+        &self.repo
+    }
+
+    /// The directory the scratch repository lives in (for files a call writes, such as a message).
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn git(&self) -> Result<Command> {
+        let mut c = pinned_tools::sealed_git(&self.home)?;
+        c.args(HARDEN).arg("-C").arg(&self.repo);
+        Ok(c)
+    }
+
+    fn transport(&self) -> Result<Command> {
+        let mut c = pinned_tools::transport_git(&self.home)?;
+        c.args(HARDEN).arg("-C").arg(&self.repo);
+        Ok(c)
+    }
+
+    /// Bring objects in from `from` by full id (a tree and a parent, or a commit): each is asked
+    /// for by its id and by nothing else, so no name in `from` can stand for it. Whatever comes is
+    /// read again by whoever uses it ([`signed_by::raw`] rehashes).
+    pub fn bring(&self, from: &Path, ids: &[&str]) -> Result<()> {
+        for id in ids {
+            full_id("object", id)?;
+        }
+        let mut c = self.git()?;
+        // `-c` reaches the upload-pack the fetch starts (GIT_CONFIG_PARAMETERS)
+        c.args(["-c", "protocol.version=2", "-c", "uploadpack.allowAnySHA1InWant=true"])
+            .args(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--"])
+            .arg(from)
+            .args(ids);
+        run(c, "bring objects into the scratch repository by id")?;
+        Ok(())
+    }
+
+    fn set_out(&self, commit: &str) -> Result<()> {
+        let mut c = self.git()?;
+        c.args(["update-ref", OUT_REF, commit, ZERO]);
+        run(c, "set refs/cake/out")?;
+        let mut c = self.git()?;
+        c.args(["rev-parse", "--verify", &format!("{OUT_REF}^{{commit}}")]);
+        let read = run(c, "read refs/cake/out back")?;
+        if read.trim() != commit {
+            bail!(
+                "refs/cake/out reads back as {}, not as {commit}; nothing was sent",
+                read.trim()
+            );
+        }
+        Ok(())
+    }
+
+    /// Take commit `commit` of `from` (made elsewhere, such as through the API) into the
+    /// repository: fetched by its full id, hashed again, and made `refs/cake/out`.
+    pub fn adopt(self, from: &Path, commit: &str) -> Result<SealedRepo> {
+        full_id("commit", commit)?;
+        self.bring(from, &[commit])?;
+        signed_by::raw(&self.repo, commit)
+            .with_context(|| format!("the commit read for {commit} is not {commit}"))?;
+        self.set_out(commit)?;
+        Ok(SealedRepo {
+            scratch: self,
+            commit: commit.to_string(),
+        })
+    }
+
+    /// Make the signed commit here: the tree and the parent come from `from` by id, the message
+    /// file is written in the scratch directory, and `commit-tree -S` runs in the scratch
+    /// repository (`signing_args` name the signing program; the user's name, email and signing key
+    /// are read from `from`'s configuration and home).
+    ///
+    /// The commit is then verified by `verifier`, read from its rehashed bytes, and held to what
+    /// was asked for: the tree, the one parent and the message bytes, exactly. `held` is called
+    /// with the commit's parts and id for the caller's own checks; a refusal there leaves no
+    /// `refs/cake/out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        self,
+        from: &Path,
+        tree: &str,
+        parent: &str,
+        message: &[u8],
+        signing_args: &[String],
+        verifier: &signed_by::Verifier,
+        held: impl FnOnce(&signed_by::Parts, &str) -> Result<()>,
+    ) -> Result<SealedRepo> {
+        full_id("tree", tree)?;
+        full_id("parent", parent)?;
+        self.bring(from, &[tree, parent])?;
+        let file = self.dir.path().join("message.txt");
+        std::fs::write(&file, message).context("write the commit message")?;
+        let mut c = self.transport()?;
+        c.args(signing_args)
+            .args(pinned_tools::signing_identity_args(from, &self.home)?)
+            .args(["commit-tree", "-S", "-p", parent, "-F"])
+            .arg(&file)
+            .arg(tree)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let o = c.output().context("run git commit-tree -S")?;
+        if !o.status.success() {
+            bail!("git commit-tree -S failed ({})", o.status);
+        }
+        let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        full_id("signed commit", &sha)?;
+        verifier
+            .verify(&self.repo, &sha)
+            .with_context(|| format!("the commit {sha} made for the land did not verify"))?;
+        let commit = signed_by::parse(&signed_by::raw(&self.repo, &sha)?)
+            .map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))?;
+        if commit.message != message {
+            bail!("{sha} carries a message other than the one cake composed; nothing was sent");
+        }
+        held(
+            &signed_by::Parts {
+                tree: commit.tree,
+                parents: commit.parents,
+            },
+            &sha,
+        )?;
+        self.set_out(&sha)?;
+        Ok(SealedRepo {
+            scratch: self,
+            commit: sha,
+        })
+    }
+}
+
+/// A scratch repository whose one ref, [`OUT_REF`], is `commit`, and nothing else: the only
+/// thing [`crate::trunk::push_args`] sends from. Only [`Scratch::adopt`] and [`Scratch::sign`]
+/// make one.
+#[derive(Debug)]
+pub struct SealedRepo {
+    scratch: Scratch,
+    commit: String,
+}
+
+impl SealedRepo {
+    /// The commit's full id.
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+
+    /// The repository's path.
+    pub fn repo(&self) -> &Path {
+        self.scratch.repo()
+    }
+
+    /// A pinned, sealed git for the push (credential helper, ssh and agent), set to this
+    /// repository and carrying the two hardening options; the push arguments come from
+    /// [`crate::trunk::push_args`].
+    pub fn transport(&self) -> Result<Command> {
+        self.scratch.transport()
+    }
+
+    /// After a push: ask the remote at `url` what `refs/heads/<branch>` is, and refuse unless it is
+    /// this commit. The one line asked for, by its full name, and nothing but the commit passes.
+    pub fn confirm(&self, url: &str, branch: &str) -> Result<()> {
+        if url.starts_with('-') || url.chars().any(char::is_whitespace) {
+            bail!("`{}` is not a URL to read", redact(url));
+        }
+        let want = format!("refs/heads/{branch}");
+        let mut c = self.transport()?;
+        c.args(["ls-remote", "--", url, &want]);
+        let out = run(c, "ask the remote what the branch is")?;
+        let mut lines = out.lines().filter(|l| !l.trim().is_empty());
+        let (Some(line), None) = (lines.next(), lines.next()) else {
+            bail!("the remote does not answer with exactly one line for {want}; {} is not confirmed", self.commit);
+        };
+        match line.split_once('\t') {
+            Some((id, name)) if name == want && id == self.commit => Ok(()),
+            _ => bail!(
+                "the remote answers `{}` for {want}, not {}",
+                redact(line),
+                self.commit
+            ),
+        }
+    }
+
+    /// A handle with no repository behind it, for the tests of the code that takes one.
+    #[cfg(test)]
+    pub(crate) fn fake(commit: &str) -> SealedRepo {
+        let dir = tempfile::tempdir().expect("tempdir");
+        SealedRepo {
+            scratch: Scratch {
+                repo: dir.path().join("repo.git"),
+                dir,
+                home: PathBuf::from("/nonexistent"),
+            },
+            commit: commit.to_string(),
+        }
+    }
+}
+
+/// Run `c` (no stdin), its stdout back; a failure names `what` and git's stderr with userinfo
+/// removed ([`redact`]).
+fn run(mut c: Command, what: &str) -> Result<String> {
+    let o = c
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("{what}: run git"))?;
+    if !o.status.success() {
+        bail!(
+            "{what}: git failed ({}): {}",
+            o.status,
+            redact(String::from_utf8_lossy(&o.stderr).trim())
+        );
+    }
+    String::from_utf8(o.stdout).map_err(|_| anyhow::anyhow!("{what}: git printed non-text"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn redact_removes_userinfo_and_only_that() {
+        assert_eq!(
+            redact("fatal: unable to access 'https://x-access-token:s3cret@github.com/o/r.git/': 403"),
+            "fatal: unable to access 'https://github.com/o/r.git/': 403"
+        );
+        assert_eq!(redact("https://user@host/p"), "https://host/p");
+        assert_eq!(redact("https://github.com/o/r.git"), "https://github.com/o/r.git");
+        assert_eq!(redact("no url, a@b"), "no url, a@b");
+        assert_eq!(redact("a://u:p@h b://v@i"), "a://h b://i");
+    }
+
+    #[test]
+    fn a_remote_url_is_built_from_the_repo_name_alone() {
+        // (no CAKE_LAND_REMOTE in the unit tests' environment)
+        if std::env::var_os("CAKE_LAND_REMOTE").is_none() {
+            assert_eq!(remote_url("o/r").unwrap(), "https://github.com/o/r.git");
+        }
+        for bad in ["", "o", "o/", "/r", "o/r/x", "o/..", "-o/r", "o r/x", "o/r@evil"] {
+            assert!(remote_url(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_scratch_repository_is_private_and_has_no_other_refs_or_remotes() {
+        let home = tempfile::tempdir().unwrap();
+        let s = Scratch::new(home.path()).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(s.dir()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(!s.repo().starts_with(home.path()));
+        assert_eq!(git(s.repo(), &["for-each-ref"]), "");
+        assert_eq!(git(s.repo(), &["remote"]), "");
+    }
+
+    #[test]
+    fn the_scratch_repository_cannot_be_fed_a_different_object_under_a_commits_name() {
+        let home = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        git(src.path(), &["init", "-q", "--bare"]);
+        let tree = git(src.path(), &["hash-object", "-t", "tree", "-w", "--stdin"]);
+        let a = git(src.path(), &["commit-tree", "-m", "a", &tree]);
+        let b = git(src.path(), &["commit-tree", "-m", "b", &tree]);
+        assert_ne!(a, b);
+        // an honest adoption works and reads back
+        let sealed = Scratch::new(home.path())
+            .unwrap()
+            .adopt(src.path(), &a)
+            .unwrap();
+        assert_eq!(sealed.commit(), a);
+        // the bytes of `b` placed under the name of `a` (a swapped loose file) are refused
+        let s = Scratch::new(home.path()).unwrap();
+        s.bring(src.path(), &[&a, &b]).unwrap();
+        let loose = |id: &str| s.repo().join("objects").join(&id[..2]).join(&id[2..]);
+        if loose(&a).exists() && loose(&b).exists() {
+            let bytes = std::fs::read(loose(&b)).unwrap();
+            let mut perm = std::fs::metadata(loose(&a)).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o644);
+            std::fs::set_permissions(loose(&a), perm).unwrap();
+            std::fs::write(loose(&a), bytes).unwrap();
+            assert!(signed_by::raw(s.repo(), &a).is_err());
+        }
+        // a name is not an id: nothing but a full id is asked for
+        for name in ["main", "HEAD", "refs/heads/main", "abc123", &a.to_uppercase()] {
+            assert!(Scratch::new(home.path()).unwrap().adopt(src.path(), name).is_err());
+        }
+    }
+}

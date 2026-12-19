@@ -1,6 +1,7 @@
 //! The trunk guard: cake never pushes to a trunk.
 //!
-//! Every `git push` cake runs is built by [`push_args`], and [`push_args`] refuses a trunk. A
+//! Every `git push` cake runs is built by [`push_args`] (a land's, from a [`SealedRepo`]) or
+//! [`named_push_args`] (the others), and both refuse a trunk. A
 //! trunk moves only by a pull request merging, which `cake land` asks GitHub for and, where the
 //! repository is gated, only with a signature. A slice's branch is checked with the same
 //! [`refuse`] when a plan is read for serving, so no pull request is opened from a trunk either.
@@ -23,7 +24,11 @@
 //!   somewhere other than the remote's name suggests;
 //! - a server-side rule or hook is GitHub's, and is not read here.
 //!
-//! What git runs on the way: every push is `git -c core.fsmonitor=false push …`, so no
+//! A land's push ([`push_args`], [`commit_push_args`]) goes further: it runs in a fresh scratch
+//! repository ([`crate::seal`]) with no hooks, no signing-key command and no remote, to an
+//! explicit URL, so none of the clone's configuration below applies to it.
+//!
+//! What git runs on the way: every other push is `git -c core.fsmonitor=false push …`, so no
 //! fsmonitor program from the clone's configuration is started by it. The clone's hooks still
 //! run, on purpose: signed-serve pushes through the repository's pre-push hook (signed.rs,
 //! docs/signing.md). Ambient credentials are left alone too (a credential helper, or the
@@ -43,6 +48,7 @@
 //! text either: it is the plan's trunk or the branch of the slice below (`cake_gh::wants`, held
 //! by a test there).
 
+use crate::seal::SealedRepo;
 use anyhow::{bail, Result};
 use std::path::Path;
 
@@ -139,12 +145,89 @@ pub struct Push<'a> {
     pub source: &'a str,
 }
 
-/// The arguments git runs with to push `p` (`-c core.fsmonitor=false push …`): with a lease, to exactly one branch. The only place in
-/// cake that writes the word `push` for git to run (a tripwire test looks for another), and it
-/// refuses a trunk before it returns anything to run. The remote and the source follow a `--`,
-/// and neither may look like an option or carry a refspec of its own, so nothing a caller passes
-/// is read by git as a flag or a second target.
-pub fn push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
+/// The arguments git runs with to push a commit cake made and sealed ([`SealedRepo`]) to `url`:
+/// `-c core.fsmonitor=false push -q --atomic --no-verify --force-with-lease=refs/heads/<b>:<lease>`
+/// of `refs/cake/out` to `refs/heads/<b>`, to exactly one branch. The caller runs them with
+/// [`SealedRepo::transport`] (the scratch repository, `core.hooksPath=/dev/null`, no signing key
+/// command). `url` is built from the repository's name by [`crate::seal::remote_url`], never a
+/// remote's name, and the source is the one ref the scratch repository has, so no `pushurl`,
+/// `pushInsteadOf`, hook or ref of the state clone is in the way, and no name can stand for the
+/// commit. It refuses a trunk before it returns anything to run.
+pub fn push_args<S: AsRef<str>>(
+    what: &str,
+    sealed: &SealedRepo,
+    url: &str,
+    branch: &str,
+    lease: &str,
+    trunks: &[S],
+) -> Result<Vec<String>> {
+    refuse(what, branch, trunks)?;
+    if short(branch).starts_with("wip/") && !is_commit_id(lease) {
+        bail!(
+            "{what}: the wip `{}` is pushed only with a lease on the full commit id origin holds for it, and `{lease}` is not one; nothing was sent",
+            short(branch)
+        );
+    }
+    if url.is_empty() || url.starts_with('-') || url.contains(char::is_whitespace) {
+        bail!(
+            "{what}: `{}` is not a URL to push to; nothing was sent",
+            crate::seal::redact(url)
+        );
+    }
+    if lease.starts_with('-') || lease.contains(|c: char| c == ':' || c.is_whitespace()) {
+        bail!("{what}: `{lease}` is not a commit to lease on; nothing was sent");
+    }
+    if short(branch).is_empty() || branch.contains(|c: char| c == ':' || c.is_whitespace()) {
+        bail!("{what}: `{branch}` is not a branch to push to; nothing was sent");
+    }
+    let _ = sealed.commit();
+    let b = short(branch);
+    Ok(vec![
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
+        PUSH_VERB.to_string(),
+        "-q".to_string(),
+        // all or nothing, and no pre-push hook whatever a configuration says
+        "--atomic".to_string(),
+        "--no-verify".to_string(),
+        format!("--force-with-lease=refs/heads/{b}:{lease}"),
+        "--no-recurse-submodules".to_string(),
+        "--no-follow-tags".to_string(),
+        "--".to_string(),
+        url.to_string(),
+        format!("{}:refs/heads/{b}", crate::seal::OUT_REF),
+    ])
+}
+
+/// [`push_args`] for the push of one exact commit over one exact commit (`cake land --queue`: the
+/// signed commit onto a pull request's branch): the lease must be a full commit id, never "no
+/// branch". The source needs no check: a [`SealedRepo`] holds one full commit id, made or
+/// rehashed by cake.
+pub fn commit_push_args<S: AsRef<str>>(
+    what: &str,
+    sealed: &SealedRepo,
+    url: &str,
+    branch: &str,
+    lease: &str,
+    trunks: &[S],
+) -> Result<Vec<String>> {
+    if !is_commit_id(lease) {
+        bail!(
+            "{what}: `{}` is moved only with a lease on the full commit id it was read at, and `{lease}` is not one; nothing was sent",
+            short(branch)
+        );
+    }
+    push_args(what, sealed, url, branch, lease, trunks)
+}
+
+/// The arguments git runs with to push `p` to the remote it names (`-c core.fsmonitor=false push
+/// …`): with a lease, to exactly one branch, for the pushes that are not a land's (a slice, a
+/// stand, a wip, a pull request's opening). It refuses a trunk before it returns anything to
+/// run. The remote and the source follow a `--`, and neither may look like an option or carry a
+/// refspec of its own, so nothing a caller passes is read by git as a flag or a second target.
+/// It names a remote and a source by name: a land does not use it, because a name can be
+/// resolved by the repository it runs in ([`push_args`] takes a [`SealedRepo`]).
+pub fn named_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
     refuse(what, p.branch, trunks)?;
     // a wip is someone's work: it moves only over the exact commit origin was seen to hold, never
     // with "expect no branch" (an empty lease) and never with a name git would resolve
@@ -205,7 +288,7 @@ pub const NO_EXTRA_HEADERS: [&str; 4] = [
 /// that token or instead of it. Not for an ambient push: it would drop the header that push
 /// authenticates with.
 pub fn token_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
-    let push = push_args(what, p, trunks)?;
+    let push = named_push_args(what, p, trunks)?;
     Ok(NO_EXTRA_HEADERS
         .iter()
         .map(|s| s.to_string())
@@ -260,15 +343,14 @@ pub fn wip_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Resul
             p.source
         );
     }
-    push_args(what, p, trunks)
+    named_push_args(what, p, trunks)
 }
 
-/// The push of one exact commit over one exact commit, to a branch that is no trunk
-/// (`cake land --queue`: the signed commit onto a pull request's branch): [`push_args`], after
-/// checking that both the lease and what is pushed are full commit ids. So the branch moves only
-/// from the commit its caller read to the commit its caller made, never from "no branch", never
-/// from or to a name git would resolve when it runs, and never on a trunk.
-pub fn commit_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
+/// The push of one exact commit over one exact commit, to a branch that is no trunk, by name
+/// (`cake stand --merge`): [`named_push_args`], after checking that both the lease and what is
+/// pushed are full commit ids. A land's push is [`commit_push_args`], which takes a
+/// [`SealedRepo`].
+fn named_commit_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
     if !is_commit_id(p.lease) {
         bail!(
             "{what}: `{}` is moved only with a lease on the full commit id it was read at, and `{}` is not one; nothing was sent",
@@ -283,11 +365,11 @@ pub fn commit_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Re
             short(p.branch)
         );
     }
-    push_args(what, p, trunks)
+    named_push_args(what, p, trunks)
 }
 
 /// The push of a pull request's branch that `cake stand --merge` stood (no `wip/*`: a wip has
-/// [`wip_push_args`]): [`commit_push_args`], one exact commit over the exact commit origin was
+/// [`wip_push_args`]): [`named_commit_push_args`], one exact commit over the exact commit origin was
 /// seen to hold, never to a trunk. Whether it is a fast-forward (the lease an ancestor of what is
 /// pushed) is the caller's to check before it asks: this sees names, not history.
 pub fn stood_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Result<Vec<String>> {
@@ -297,12 +379,14 @@ pub fn stood_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Res
             p.branch
         );
     }
-    commit_push_args(what, p, trunks)
+    named_commit_push_args(what, p, trunks)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // the tests below are about the named form
+    use super::{named_commit_push_args as commit_push_args, named_push_args as push_args};
 
     #[test]
     fn a_pin_push_creates_one_pin_ref_and_never_moves_one() {
@@ -721,6 +805,42 @@ mod tests {
     /// does not see the word built some other way (`concat!`, a format string, a shell line),
     /// a push made by a program cake runs, or `hook.rs`, which is skipped by name. A reviewer
     /// still reads a change that runs git.
+    const SEALED: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn a_sealed_push_sends_the_one_sealed_ref_to_an_explicit_url_with_a_lease() {
+        let s = SealedRepo::fake(SEALED);
+        let a = commit_push_args_sealed(&s, "https://github.com/o/r.git", "feat/x", SEALED);
+        let a = a.unwrap();
+        assert!(a.contains(&"--atomic".to_string()));
+        assert!(a.contains(&"--no-verify".to_string()));
+        assert!(a.contains(&format!("--force-with-lease=refs/heads/feat/x:{SEALED}")));
+        let n = a.len();
+        assert_eq!(a[n - 3], "--");
+        assert_eq!(a[n - 2], "https://github.com/o/r.git");
+        assert_eq!(a[n - 1], "refs/cake/out:refs/heads/feat/x");
+    }
+
+    fn commit_push_args_sealed(
+        s: &SealedRepo,
+        url: &str,
+        branch: &str,
+        lease: &str,
+    ) -> Result<Vec<String>> {
+        super::commit_push_args("cake land", s, url, branch, lease, &["main"])
+    }
+
+    #[test]
+    fn a_sealed_push_refuses_a_trunk_a_short_lease_and_an_option_for_a_url() {
+        let s = SealedRepo::fake(SEALED);
+        assert!(commit_push_args_sealed(&s, "https://github.com/o/r.git", "main", SEALED).is_err());
+        assert!(commit_push_args_sealed(&s, "https://github.com/o/r.git", "feat/x", "abc").is_err());
+        assert!(commit_push_args_sealed(&s, "--upload-pack=x", "feat/x", SEALED).is_err());
+        assert!(commit_push_args_sealed(&s, "origin x", "feat/x", SEALED).is_err());
+        assert!(commit_push_args_sealed(&s, "", "feat/x", SEALED).is_err());
+        assert!(commit_push_args_sealed(&s, "u", "feat/x:y", SEALED).is_err());
+    }
+
     #[test]
     fn no_other_source_file_runs_a_push() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

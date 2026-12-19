@@ -563,7 +563,7 @@ fn serve_pass(
         }
         // absent then: the push must not find one now
         let lease = leases.get(branch).map(String::as_str).unwrap_or("");
-        let push = cake_core::trunk::push_args(
+        let push = cake_core::trunk::named_push_args(
             "watch",
             &cake_core::trunk::Push {
                 remote: "origin",

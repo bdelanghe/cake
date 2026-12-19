@@ -22,6 +22,7 @@ pub mod qual;
 pub mod records;
 pub mod red;
 pub mod resolve;
+pub mod seal;
 pub mod selector;
 pub mod shelf;
 pub mod signed_by;
