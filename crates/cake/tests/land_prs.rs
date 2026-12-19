@@ -776,6 +776,64 @@ fn a_newer_run_still_going_is_not_hidden_by_an_older_green_one() {
 }
 
 /// The audit's attempt lines for one order, as (attempt, outcome, final).
+/// `v` with the fields of every object in key order: how cake writes a `land.jsonl` record.
+fn sorted(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let keys: std::collections::BTreeMap<&String, &Value> = m.iter().collect();
+            Value::Object(
+                keys.into_iter()
+                    .map(|(k, v)| (k.clone(), sorted(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
+        other => other.clone(),
+    }
+}
+
+/// A `land.jsonl` line as cake writes it.
+fn record(v: &Value) -> String {
+    sorted(v).to_string()
+}
+
+/// The order of pull request 7 of o/r pinned at `root`, under `approved`.
+fn order_at(root: &str, approved: Option<&str>) -> String {
+    match approved {
+        Some(a) => format!("idem.is/land/o/r/7@{root}/{a}"),
+        None => format!("idem.is/land/o/r/7@{root}"),
+    }
+}
+
+/// An `attempt-begun` record of attempt `n` at the order of pull request 7 at `root`, with every
+/// field its order is derived from.
+fn begun_record(root: &str, approved: Option<&str>, n: u64) -> Value {
+    json!({
+        "time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "attempt-begun",
+        "order": order_at(root, approved), "root": root, "approved": approved, "attempt": n,
+    })
+}
+
+/// The verdict of attempt `n` at the order of pull request 7 at `root`: `final` read from the
+/// outcome, as cake writes it.
+fn verdict_record(root: &str, approved: Option<&str>, n: u64, outcome: &str) -> Value {
+    json!({
+        "time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "attempt",
+        "order": order_at(root, approved), "root": root, "approved": approved, "attempt": n,
+        "outcome": outcome, "final": outcome == "landed" || outcome == "spent", "head": root,
+        "signed_head": null, "onto": null, "detail": "",
+        "terms": {"repo": "o/r", "prs": [format!("7@{root}")], "trunk": "main", "signer": "git", "approved": approved},
+    })
+}
+
+/// A refusal's own `stopped` record, which names no order.
+fn stopped_record(head: &str) -> Value {
+    json!({
+        "time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "stopped",
+        "head": head, "signed_head": "", "detail": "",
+    })
+}
+
 fn attempts(w: &World, order: &str) -> Vec<(u64, String, bool)> {
     std::fs::read_to_string(w.state().join("land.jsonl"))
         .unwrap_or_default()
@@ -1083,8 +1141,12 @@ fn a_record_of_attempts_that_contradicts_itself_refuses_the_land_and_names_the_l
     let order = format!("idem.is/land/o/r/7@{h}");
     let audit = w.state().join("land.jsonl");
     std::fs::create_dir_all(w.state()).unwrap();
-    let begun = |n: u64| json!({"event": "attempt-begun", "order": order, "attempt": n});
-    let verdict = |n: u64, outcome: &str, fin: bool| json!({"event": "attempt", "order": order, "attempt": n, "outcome": outcome, "final": fin, "signed_head": null});
+    let begun = |n: u64| begun_record(&h, None, n);
+    let verdict = |n: u64, outcome: &str, fin: bool| {
+        assert_eq!(fin, outcome == "landed" || outcome == "spent");
+        verdict_record(&h, None, n, outcome)
+    };
+    assert_eq!(order_at(&h, None), order);
     let cases = [
         (
             vec![verdict(1, "parked", false)],
@@ -1113,7 +1175,7 @@ fn a_record_of_attempts_that_contradicts_itself_refuses_the_land_and_names_the_l
         ),
     ];
     for (lines, says) in cases {
-        let text: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        let text: String = lines.iter().map(|v| format!("{}\n", record(v))).collect();
         std::fs::write(&audit, &text).unwrap();
         let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
         assert!(!o.status.success(), "{says}: {}", all(&o));
@@ -1140,8 +1202,12 @@ fn a_record_of_attempts_that_contradicts_itself_refuses_the_land_and_names_the_l
         assert!(added[0].get("order").is_none(), "{says}: {after}");
     }
     // a final verdict, then a refusal's own `stopped` line: whole, and the order is spent
-    let stop = json!({"event": "stopped", "head": h});
-    let text = format!("{}\n{}\n{stop}\n", begun(1), verdict(1, "spent", true));
+    let stop = record(&stopped_record(&h));
+    let text = format!(
+        "{}\n{}\n{stop}\n",
+        record(&begun(1)),
+        record(&verdict(1, "spent", true))
+    );
     std::fs::write(&audit, &text).unwrap();
     let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
     assert!(!o.status.success(), "{}", all(&o));
@@ -1181,12 +1247,22 @@ fn a_record_of_attempts_with_a_line_that_cannot_be_read_refuses_the_land() {
     let order = format!("idem.is/land/o/r/7@{h}");
     let audit = w.state().join("land.jsonl");
     std::fs::create_dir_all(w.state()).unwrap();
-    let begun = json!({"event": "attempt-begun", "order": order, "attempt": 1}).to_string();
-    let spent = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "spent", "final": true, "signed_head": null}).to_string();
-    let no_final = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "stopped", "signed_head": null});
-    let empty_head = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "parked", "final": false, "signed_head": ""});
-    let bad_onto = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "parked", "final": false, "signed_head": "1".repeat(40), "onto": "2".repeat(39)});
-    let merged_not_final = json!({"event": "attempt", "order": order, "attempt": 1, "outcome": "landed", "final": false, "signed_head": "1".repeat(40)});
+    assert_eq!(order_at(&h, None), order);
+    let begun = record(&begun_record(&h, None, 1));
+    let spent = record(&verdict_record(&h, None, 1, "spent"));
+    let edit = |outcome: &str, field: &str, to: Value| {
+        let mut v = verdict_record(&h, None, 1, outcome);
+        if to.is_null() && field == "final" {
+            v.as_object_mut().unwrap().remove(field);
+        } else {
+            v[field] = to;
+        }
+        record(&v)
+    };
+    let no_final = edit("stopped", "final", Value::Null);
+    let empty_head = edit("parked", "signed_head", json!(""));
+    let bad_onto = edit("parked", "onto", json!("2".repeat(39)));
+    let merged_not_final = edit("landed", "final", json!(false));
     for (text, says) in [
         (
             format!("{begun}\n{}\n", &spent[..spent.len() / 2]),
@@ -1233,13 +1309,333 @@ fn a_record_of_attempts_with_a_line_that_cannot_be_read_refuses_the_land() {
         assert!(added[0].get("order").is_none(), "{after}");
     }
     // whole lines of another order, and empty lines: read, and the land goes on
-    let other = format!("{order}/a0");
-    let begun = json!({"event": "attempt-begun", "order": other, "attempt": 1}).to_string();
-    let spent = json!({"event": "attempt", "order": other, "attempt": 1, "outcome": "spent", "final": true, "signed_head": null}).to_string();
+    let begun = record(&begun_record(&h, Some("a0"), 1));
+    let spent = record(&verdict_record(&h, Some("a0"), 1, "spent"));
     std::fs::write(&audit, format!("{begun}\n{spent}\n\n\n")).unwrap();
     let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
     assert!(o.status.success(), "{}", all(&o));
     assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+}
+
+/// Codex's refusal at 90c98c3e, and its whole class: any record of `land.jsonl` that is not
+/// exactly as cake writes it refuses the land and names its line, and nothing is signed or sent.
+/// The lines edited here are the ones a real run wrote: the attempt begun when the key was asked
+/// (an interrupted attempt), and the parked verdict the run then wrote. An order is derived from
+/// its line's own repo, pr, root and approval, so no edit of `order` alone takes a line out of
+/// its order, which would leave the order looking unused. What a file alone cannot show (whole
+/// lines removed, or the file) is the sign gate's (#432), and is not tested here.
+#[test]
+fn a_record_cake_did_not_write_as_it_writes_refuses_the_land_and_names_its_line() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("cancelled"))]),
+    )
+    .unwrap();
+    let pin = format!("7@{h}");
+    let order = order_at(&h, Some("sign-1"));
+    let run = || {
+        w.land(&[
+            "--github-repo",
+            "o/r",
+            "--prs",
+            &pin,
+            "--approval",
+            "sign-1",
+            "--apply",
+        ])
+    };
+    let o = run();
+    assert!(out(&o).starts_with("parked: 7 "), "{}", all(&o));
+    let audit = w.state().join("land.jsonl");
+    // the lines cake wrote: the attempt begun when the key was asked, and the parked verdict
+    let then = std::fs::read_to_string(w.data.join("audit-at-sign")).unwrap();
+    let begun = then.trim_end().to_string();
+    assert!(!begun.contains('\n'), "{then}");
+    let full = std::fs::read_to_string(&audit).unwrap();
+    let verdict = full
+        .lines()
+        .find(|l| l.contains("\"event\":\"attempt\""))
+        .unwrap_or_else(|| panic!("{full}"))
+        .to_string();
+    for line in [&begun, &verdict] {
+        assert_eq!(&record(&serde_json::from_str(line).unwrap()), line);
+    }
+    let v: Value = serde_json::from_str(&verdict).unwrap();
+    let (head, signed, onto) = (
+        v["head"].as_str().unwrap().to_string(),
+        v["signed_head"].as_str().unwrap().to_string(),
+        v["onto"].as_str().unwrap().to_string(),
+    );
+    assert_ne!(h, h.to_uppercase(), "the head has letters to raise");
+    // the record as cake wrote it is read whole: the order is refused for its verdict, not its line
+    std::fs::write(&audit, &full).unwrap();
+    w.git(&w.origin, &["update-ref", "refs/heads/fix/one", &h]);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("success"))]),
+    )
+    .unwrap();
+    let (signatures, writes) = (w.signatures(), w.writes());
+    let o = run();
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("an order is not resumed"), "{}", all(&o));
+    assert!(!out(&o).contains("land.jsonl: line"), "{}", all(&o));
+    let edit = |line: &str, from: &str, to: &str| {
+        assert!(line.contains(from), "{from} in {line}");
+        line.replacen(from, to, 1)
+    };
+    let at_order = format!("\"order\":\"{order}\"");
+    let time = "\"time\":\"";
+    let moved = {
+        // the record's last field, `time`, put first: another key order
+        let i = begun.find(&format!(",{time}")).unwrap();
+        format!("{{{},{}", &begun[i + 1..begun.len() - 1], &begun[1..i]) + "}"
+    };
+    let infra = record(&json!({
+        "time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "infra-ended",
+        "head": h, "check": "test", "run": 1, "why": "killed-by-runner", "over": false,
+    }));
+    let names_order = "names the order";
+    let not_canonical = "is not written as cake writes it";
+    // (what, the edited record, its line, what the refusal says of it)
+    let mut cases: Vec<(&str, String, usize, String)> = vec![];
+    let mut case = |what: &'static str, text: String, line: usize, says: &str| {
+        cases.push((what, text, line, says.to_string()));
+    };
+    for (what, to) in [
+        ("whitespace order", "\" \"".to_string()),
+        ("padded order", format!("\" {order}\"")),
+        (
+            "order in another case",
+            format!("\"{}\"", order.to_uppercase()),
+        ),
+        (
+            "a look-alike letter in order",
+            format!("\"{}\"", order.replace("o/r", "\u{43e}/r")),
+        ),
+        (
+            "order of another pull request",
+            format!("\"{}\"", order.replace("/7@", "/8@")),
+        ),
+        (
+            "order under another approval",
+            format!("\"{}\"", order.replace("sign-1", "sign-2")),
+        ),
+        ("order with a trailing slash", format!("\"{order}/\"")),
+    ] {
+        case(
+            what,
+            edit(&begun, &at_order, &format!("\"order\":{to}")),
+            1,
+            names_order,
+        );
+        case(
+            what,
+            format!(
+                "{begun}\n{}",
+                edit(&verdict, &at_order, &format!("\"order\":{to}"))
+            ),
+            2,
+            names_order,
+        );
+    }
+    case(
+        "pr that is not its order's",
+        edit(&begun, "\"pr\":7", "\"pr\":8"),
+        1,
+        names_order,
+    );
+    case(
+        "pr as text",
+        edit(&begun, "\"pr\":7", "\"pr\":\"7\""),
+        1,
+        "has a `pr` that is not of its form (number)",
+    );
+    case(
+        "a line of no order",
+        edit(&begun, &format!("{at_order},"), ""),
+        1,
+        "has no `order`",
+    );
+    case(
+        "a repeated field",
+        edit(&begun, "{", "{\"attempt\":1,"),
+        1,
+        not_canonical,
+    );
+    case("another key order", moved, 1, not_canonical);
+    case(
+        "spacing",
+        edit(&begun, ",\"pr\"", ", \"pr\""),
+        1,
+        not_canonical,
+    );
+    case(
+        "an escape cake does not write",
+        edit(&begun, "attempt-begun", "attempt\\u002dbegun"),
+        1,
+        not_canonical,
+    );
+    case(
+        "an unknown field",
+        edit(&begun, "{", "{\"a\":1,"),
+        1,
+        "has a field cake does not write, `a`",
+    );
+    case(
+        "attempt 0",
+        edit(&begun, "\"attempt\":1", "\"attempt\":0"),
+        1,
+        "has a `attempt` that is not of its form (number)",
+    );
+    case(
+        "a padded approval",
+        edit(
+            &begun,
+            "\"approved\":\"sign-1\"",
+            "\"approved\":\"sign-1 \"",
+        ),
+        1,
+        "has a `approved` that is not of its form (approval or null)",
+    );
+    case(
+        "a time cake does not write",
+        edit(&begun, time, &format!("{time} ")),
+        1,
+        "has a `time` that is not of its form (time)",
+    );
+    for (field, was) in [
+        ("root", h.as_str()),
+        ("head", head.as_str()),
+        ("signed_head", signed.as_str()),
+        ("onto", onto.as_str()),
+    ] {
+        let from = format!("\"{field}\":\"{was}\"");
+        let says = format!("has a `{field}` that is not a commit id");
+        for to in [was.to_uppercase(), was[..39].to_string(), format!(" {was}")] {
+            let to = format!("\"{field}\":\"{to}\"");
+            if field == "root" {
+                cases.push((
+                    "a root that is not a commit id",
+                    edit(&begun, &from, &to),
+                    1,
+                    says.clone(),
+                ));
+            }
+            cases.push((
+                "a commit field that is not a commit id",
+                format!("{begun}\n{}", edit(&verdict, &from, &to)),
+                2,
+                says.clone(),
+            ));
+        }
+    }
+    let mut case = |what: &'static str, text: String, line: usize, says: &str| {
+        cases.push((what, text, line, says.to_string()));
+    };
+    case(
+        "an outcome outside the set",
+        format!(
+            "{begun}\n{}",
+            edit(&verdict, "\"outcome\":\"parked\"", "\"outcome\":\"merged\"")
+        ),
+        2,
+        "has a `outcome` that is not of its form (outcome)",
+    );
+    case(
+        "final that the outcome does not say",
+        format!(
+            "{begun}\n{}",
+            edit(&verdict, "\"final\":false", "\"final\":true")
+        ),
+        2,
+        "records `final` true with the outcome `parked`, which is not final",
+    );
+    case(
+        "a landed verdict not final",
+        format!(
+            "{begun}\n{}",
+            edit(&verdict, "\"outcome\":\"parked\"", "\"outcome\":\"landed\"")
+        ),
+        2,
+        "records `final` false with the outcome `landed`, which is final",
+    );
+    let infra_head = format!("\"head\":\"{h}\"");
+    case(
+        "infra-ended head padded",
+        format!(
+            "{begun}\n{}",
+            edit(&infra, &infra_head, &format!("\"head\":\" {h}\""))
+        ),
+        2,
+        "has a `head` that is not a commit id",
+    );
+    case(
+        "infra-ended head in another case",
+        format!(
+            "{begun}\n{}",
+            edit(
+                &infra,
+                &infra_head,
+                &format!("\"head\":\"{}\"", h.to_uppercase())
+            )
+        ),
+        2,
+        "has a `head` that is not a commit id",
+    );
+    case(
+        "infra-ended over as text",
+        format!(
+            "{begun}\n{}",
+            edit(&infra, "\"over\":false", "\"over\":\"no\"")
+        ),
+        2,
+        "has a `over` that is not of its form (yes/no)",
+    );
+    case(
+        "infra-ended why outside the set",
+        format!("{begun}\n{}", edit(&infra, "killed-by-runner", "flaky")),
+        2,
+        "has a `why` that is not of its form (infrastructure end)",
+    );
+    case(
+        "infra-ended run 0",
+        format!("{begun}\n{}", edit(&infra, "\"run\":1", "\"run\":0")),
+        2,
+        "has a `run` that is not of its form (number)",
+    );
+    case(
+        "infra-ended unknown field",
+        format!("{begun}\n{}", edit(&infra, "{", "{\"a\":1,")),
+        2,
+        "has a field cake does not write, `a`",
+    );
+    for (what, text, line, says) in cases {
+        let text = format!("{text}\n");
+        std::fs::write(&audit, &text).unwrap();
+        let o = run();
+        assert!(!o.status.success(), "{what}: {}", all(&o));
+        let said = out(&o);
+        assert!(said.starts_with("stopped: 7 "), "{what}: {said}");
+        assert!(
+            said.contains(&format!("land.jsonl: line {line} (`")),
+            "{what}: {said}"
+        );
+        assert!(said.contains(&says), "{what}: {said}");
+        assert_eq!(w.signatures(), signatures, "{what}");
+        assert_eq!(w.writes(), writes, "{what}");
+        assert_eq!(w.at("fix/one"), h, "{what}");
+        // the record keeps every line it had, and the run begins no attempt
+        let after = std::fs::read_to_string(&audit).unwrap();
+        let added = after
+            .strip_prefix(text.as_str())
+            .unwrap_or_else(|| panic!("{what}: {after}"));
+        assert!(!added.contains("\"event\":\"attempt"), "{what}: {after}");
+    }
+    assert!(!w.data.join("merge-7.json").exists());
 }
 
 /// The attempt at an order is begun on disk before the key is asked, for a commit signed ahead
