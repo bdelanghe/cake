@@ -252,7 +252,8 @@ fn nothing_land_prs_reaches_can_use_a_caller_named_program_or_a_chitin_gate() {
         for (k, id) in next {
             let n: Node = if module_files(&src_of(&k), &id).is_empty() {
                 // not a module: an item of the crate root file
-                (k, if src_of_has_main(&src_of(&k)) { "main".into() } else { "lib".into() })
+                let root = if src_of_has_main(&src_of(&k)) { "main" } else { "lib" };
+                (k, root.into())
             } else {
                 (k, id)
             };
