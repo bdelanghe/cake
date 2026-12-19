@@ -1,0 +1,7 @@
+# barnburner's shared Buildbarn cache and Linux workers: --config=cache, --config=remote and --config=local.
+# tools/barnburner/ is barnburner's bazelrc and platforms, copied unchanged (as in changeling). They're off by
+# default: a build uses them only when it names one. A machine's own ~/.config/barnburner/bazelrc sets the address
+# and instance; a Planar seat's ~/.bazelrc imports it.
+try-import %workspace%/tools/barnburner/bazelrc
+
+try-import %workspace%/user.bazelrc
