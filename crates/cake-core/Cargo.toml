@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 gix = { workspace = true, features = ["blocking-http-transport-curl-openssl"] }
+libc = "0.2"
 thiserror = "2"
 ast-grep-core.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }

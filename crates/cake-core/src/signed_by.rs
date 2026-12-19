@@ -1,35 +1,47 @@
 //! Did ONE pinned SSH key sign this commit? cake's own answer, made from the commit object in a
 //! local repository, never from GitHub's `verified` (which says only that some key GitHub knows
-//! for some account signed it, and is GitHub's word).
+//! for some account signed it, and is GitHub's word) nor from git's `%G?` (which trusts whatever
+//! allowed-signers file the ambient configuration names).
 //!
 //! The check, for a full commit id in a repository:
 //! 1. the raw object, read in-process with gix from the repository's object database (opened
 //!    isolated: no system, global or user config, no environment; read with no replacement
-//!    objects), hashed again with gix and refused unless it hashes to that id: the bytes checked
-//!    are the commit named, whatever any ref, config or environment says. No git program runs;
+//!    objects and no grafts), hashed again with gix and refused unless it hashes to that id: the
+//!    bytes checked are the commit named, whatever any ref, config, alternate or environment
+//!    says. No git program runs;
 //! 2. split as git splits it: the ONE `gpgsig` header is the signature, everything else is the
 //!    payload. No signature, two, a `gpgsig-sha256` header or one that is not an SSH signature
 //!    (a GPG one, GitHub's web-flow one) is refused;
 //! 3. `ssh-keygen -Y verify -n git` over the payload, run by its one exact path [`SSH_KEYGEN`]
-//!    (no list, no fallback, never `PATH`), against an allowed-signers file this verifier wrote
-//!    itself, holding the pinned key alone under its principal. Its answer must be exactly
-//!    `Good "git" signature for <principal> with <TYPE> key <fingerprint>`, with the pinned
-//!    fingerprint; anything else is refused.
+//!    (no list, no fallback, never `PATH`). Nothing is written to any file: the allowed-signers
+//!    line (the pinned key alone, under its principal) and the signature reach ssh-keygen through
+//!    pipes it inherits (`-f /dev/fd/N`, `-s /dev/fd/M`) and the payload on its stdin, so there is
+//!    no scratch directory to choose (`TMPDIR` plays no part) or to swap a file in. Its answer must
+//!    be exactly `Good "git" signature for <principal> with ED25519 key <fingerprint>`, with the
+//!    pinned fingerprint; anything else is refused.
 //!
 //! ssh-keygen runs with the environment cleared and only `HOME` (the account's, from the password
-//! database, given by the caller) and `LANG`/`LC_ALL=C` set, and the key's fingerprint is checked
-//! against the pinned one when the verifier is made.
+//! database, given by the caller) and `LANG`/`LC_ALL=C` set, in `/`. The pinned key's fingerprint
+//! is computed here, in-process, from the key itself, and must be the pinned one.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 
 /// The one ssh-keygen the check runs: OpenSSH's own, on the sealed system volume on macOS and
 /// from the openssh-client package on Linux. There is no list and no fallback: if it is not
 /// there, no commit verifies.
 pub const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
+
+/// The key type ssh-keygen names for the one kind of key pinned (`ssh-ed25519`).
+const KIND: &str = "ED25519";
+
+/// The most a pipe to ssh-keygen is given, all written before it starts: far below any pipe's
+/// capacity, so the write never waits on a reader. An ed25519 signature's armor is ~300 bytes.
+const PIPE_MAX: usize = 4096;
 
 /// One pinned signing key: who it is (`principal`), the public key line (`ssh-ed25519 AAAA…`,
 /// two words, no comment) and its SHA256 fingerprint (`SHA256:…`).
@@ -40,24 +52,33 @@ pub struct Key {
     pub fingerprint: String,
 }
 
-/// A commit that verified: the principal and the fingerprint of the key that signed it.
+/// A commit that verified: the principal and the fingerprint of the key that signed it, and the
+/// tree and parents its verified bytes name (for a caller to hold against what it asked for).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signed {
     pub principal: String,
     pub fingerprint: String,
+    pub tree: String,
+    pub parents: Vec<String>,
 }
 
-/// The check, with its pinned key and its own directory (the allowed-signers file, the signature).
+/// The tree and parents of a commit, read from its rehashed bytes ([`raw`]), never from git's
+/// view of it (which grafts and replace refs can change).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parts {
+    pub tree: String,
+    pub parents: Vec<String>,
+}
+
+/// The check, with its pinned key. It holds no file and no directory.
 #[derive(Debug)]
 pub struct Verifier {
     /// the account's home directory (from the password database, never `$HOME`): the only
     /// `HOME` ssh-keygen sees
     home: PathBuf,
     key: Key,
-    /// the key type ssh-keygen names (`ED25519`)
-    kind: String,
-    dir: tempfile::TempDir,
-    allowed: PathBuf,
+    /// `<principal> ssh-ed25519 <base64>`: the allowed-signers file ssh-keygen reads, whole
+    allowed: String,
 }
 
 /// A principal ssh-keygen reads as itself: no space, no pattern character, no list.
@@ -67,10 +88,83 @@ fn plain_principal(p: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b'*' | b'?' | b'!' | b'"' | b'#'))
 }
 
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with its padding, canonical (no stray bits), or nothing.
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.as_bytes();
+    if s.is_empty() || s.len() % 4 != 0 {
+        return None;
+    }
+    let pad = s.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &c in &s[..s.len() - pad] {
+        let v = B64.iter().position(|&x| x == c)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    (acc == 0).then_some(out)
+}
+
+/// Base64 without padding, as OpenSSH writes a SHA256 fingerprint.
+fn b64_unpadded(d: &[u8]) -> String {
+    let mut out = String::with_capacity(d.len().div_ceil(3) * 4);
+    for ch in d.chunks(3) {
+        let b = [ch[0], *ch.get(1).unwrap_or(&0), *ch.get(2).unwrap_or(&0)];
+        let v = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..=ch.len() {
+            out.push(B64[((v >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// The SHA256 fingerprint of an `ssh-ed25519` public key (its base64 blob), as OpenSSH computes
+/// it: the hash of the decoded blob, base64 without padding. The blob must be exactly an ed25519
+/// key: the string `ssh-ed25519` and 32 bytes, each length-prefixed, and nothing more.
+pub fn fingerprint(blob_b64: &str) -> Result<String> {
+    let blob = b64_decode(blob_b64).context("the pinned key is not base64")?;
+    let mut want = Vec::with_capacity(51);
+    want.extend_from_slice(&11u32.to_be_bytes());
+    want.extend_from_slice(b"ssh-ed25519");
+    want.extend_from_slice(&32u32.to_be_bytes());
+    if blob.len() != want.len() + 32 || !blob.starts_with(&want) {
+        bail!("the pinned key is not one ssh-ed25519 key");
+    }
+    Ok(format!("SHA256:{}", b64_unpadded(&Sha256::digest(&blob))))
+}
+
+/// Is ssh-keygen's stdout exactly the good answer for `principal` and `fingerprint`? One line,
+/// nothing else, the pinned fingerprint word for word.
+fn good(stdout: &[u8], principal: &str, fingerprint: &str) -> bool {
+    let want = format!("Good \"git\" signature for {principal} with {KIND} key {fingerprint}\n");
+    stdout == want.as_bytes()
+}
+
+/// A pipe holding `content` and closed for writing: the read end, for a child to inherit.
+fn pipe_of(content: &[u8]) -> Result<std::io::PipeReader> {
+    if content.len() > PIPE_MAX {
+        bail!("{} bytes is more than the check passes to ssh-keygen", content.len());
+    }
+    let (r, mut w) = std::io::pipe().context("make a pipe")?;
+    w.write_all(content).context("write a pipe")?;
+    drop(w);
+    Ok(r)
+}
+
 impl Verifier {
-    /// Write the allowed-signers file of `key` alone, and refuse unless [`SSH_KEYGEN`] gives the
-    /// key the pinned fingerprint. `home` is the account's home directory, from the password
-    /// database.
+    /// The check of `key`, refused unless `key` is one plain principal and one ssh-ed25519 key
+    /// whose fingerprint, computed here, is the pinned one, and [`SSH_KEYGEN`] is there. `home`
+    /// is the account's home directory, from the password database.
     pub fn new(home: PathBuf, key: Key) -> Result<Verifier> {
         if !home.is_absolute() {
             bail!("the home directory {} is not an absolute path", home.display());
@@ -82,92 +176,101 @@ impl Verifier {
             bail!("the pinned principal `{}` is not one plain name", key.principal);
         }
         let words: Vec<&str> = key.public.split_whitespace().collect();
-        if words.len() != 2 || !words[0].starts_with("ssh-") || key.public.contains('\n') {
-            bail!("the pinned key is not one `ssh-<type> <base64>` line");
+        if words.len() != 2 || words[0] != "ssh-ed25519" || key.public.contains('\n') {
+            bail!("the pinned key is not one `ssh-ed25519 <base64>` line");
         }
-        if !key.fingerprint.starts_with("SHA256:") {
-            bail!("the pinned fingerprint is not a SHA256 one");
-        }
-        let dir = tempfile::Builder::new()
-            .prefix("cake-signed-by.")
-            .tempdir()
-            .context("make the signature check's directory")?;
-        let public = dir.path().join("key.pub");
-        std::fs::write(&public, format!("{} {}\n", words[0], words[1]))?;
-        let allowed = dir.path().join("allowed_signers");
-        std::fs::write(
-            &allowed,
-            format!("{} {} {}\n", key.principal, words[0], words[1]),
-        )?;
-        let mut v = Verifier {
-            home,
-            key,
-            kind: String::new(),
-            dir,
-            allowed,
-        };
-        // `256 SHA256:… no comment (ED25519)`
-        let o = v
-            .sealed()
-            .args(["-l", "-E", "sha256", "-f"])
-            .arg(&public)
-            .output()
-            .context("run ssh-keygen -l")?;
-        let line = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if !o.status.success() || f.len() < 3 || f[1] != v.key.fingerprint {
+        let computed = fingerprint(words[1])?;
+        if computed != key.fingerprint {
             bail!(
-                "the pinned key's fingerprint is not the pinned fingerprint {} (ssh-keygen: {line}); nothing is trusted",
-                v.key.fingerprint
+                "the pinned key's fingerprint is {computed}, not the pinned fingerprint {}; nothing is trusted",
+                key.fingerprint
             );
         }
-        let last = f[f.len() - 1];
-        let kind = last
-            .strip_prefix('(')
-            .and_then(|k| k.strip_suffix(')'))
-            .filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-            .ok_or_else(|| anyhow::anyhow!("ssh-keygen named no key type: {line}"))?;
-        v.kind = kind.to_string();
-        Ok(v)
+        let allowed = format!("{} {} {}\n", key.principal, words[0], words[1]);
+        Ok(Verifier { home, key, allowed })
     }
 
     pub fn key(&self) -> &Key {
         &self.key
     }
 
-    /// [`SSH_KEYGEN`], with nothing of the caller's environment.
+    /// [`SSH_KEYGEN`], with nothing of the caller's environment, in `/`.
     fn sealed(&self) -> Command {
         let mut c = Command::new(SSH_KEYGEN);
         c.env_clear()
             .env("HOME", &self.home)
             .env("LANG", "C")
             .env("LC_ALL", "C")
-            .current_dir(self.dir.path())
+            .current_dir("/")
             .stdin(Stdio::null());
         c
     }
 
-    fn piped(&self, mut c: Command, input: &[u8]) -> Result<std::process::Output> {
-        let mut child = c
+    /// Did the pinned key sign commit `sha` of `repo`? `Ok` only when it did, with the tree and
+    /// parents its verified bytes name; the error says why not.
+    pub fn verify(&self, repo: &Path, sha: &str) -> Result<Signed> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let raw = raw(repo, sha)?;
+        let parts = parts_of(&raw).map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))?;
+        let (payload, signature) = split(&raw).map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))?;
+        let allowed = pipe_of(self.allowed.as_bytes())?;
+        let sig = pipe_of(signature.as_bytes())?;
+        let (a, s) = (allowed.as_raw_fd(), sig.as_raw_fd());
+        let mut c = self.sealed();
+        c.args(["-Y", "verify", "-n", "git", "-f"])
+            .arg(format!("/dev/fd/{a}"))
+            .arg("-I")
+            .arg(&self.key.principal)
+            .arg("-s")
+            .arg(format!("/dev/fd/{s}"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        // SAFETY: between fork and exec only fcntl runs, which is async-signal-safe. The two read
+        // ends are close-on-exec in this process (std makes every pipe so); in the child alone
+        // that flag is cleared on exactly these two, so ssh-keygen inherits them and nothing else.
+        unsafe {
+            c.pre_exec(move || {
+                for fd in [a, s] {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut child = c.spawn().context("run ssh-keygen -Y verify")?;
+        drop((allowed, sig));
         let mut stdin = child.stdin.take().context("no stdin")?;
         // a child that stops reading early must not leave this write blocked
-        let input = input.to_vec();
-        let writer = std::thread::spawn(move || stdin.write_all(&input));
-        let o = child.wait_with_output()?;
+        let writer = std::thread::spawn(move || stdin.write_all(&payload));
+        let o = child.wait_with_output().context("run ssh-keygen -Y verify")?;
         let _ = writer.join();
-        Ok(o)
+        if !o.status.success() || !good(&o.stdout, &self.key.principal, &self.key.fingerprint) {
+            bail!(
+                "{sha} is not signed by {} ({}): ssh-keygen said `{}` `{}`",
+                self.key.principal,
+                self.key.fingerprint,
+                String::from_utf8_lossy(&o.stdout).trim(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        Ok(Signed {
+            principal: self.key.principal.clone(),
+            fingerprint: self.key.fingerprint.clone(),
+            tree: parts.tree,
+            parents: parts.parents,
+        })
     }
 }
 
 /// The raw commit object `sha` in `repo`, read in-process, refused unless its bytes hash to `sha`.
 ///
 /// The repository is opened isolated (no system, global or user config, no environment), and the
-/// object is read from its object database directly, which knows no replacement objects. The
-/// bytes are hashed again in any case, so whatever is read stands for `sha` only if it is `sha`.
+/// object is read from its object database directly, which knows no replacement objects and no
+/// grafts. The bytes are hashed again in any case, so whatever is read (from a pack, a loose
+/// file or an alternate) stands for `sha` only if it is `sha`.
 pub fn raw(repo: &Path, sha: &str) -> Result<Vec<u8>> {
     if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         bail!("`{sha}` is not a full commit id");
@@ -189,51 +292,47 @@ pub fn raw(repo: &Path, sha: &str) -> Result<Vec<u8>> {
         bail!("{sha} is a {}, not a commit", data.kind);
     }
     let bytes = data.data.to_vec();
-    let hashed =
-        gix::objs::compute_hash(hash, gix::objs::Kind::Commit, &bytes).map_err(|e| e.into_error())?;
-    if hashed != id {
+    let hashed = commit_id(&bytes)?;
+    if hashed != sha {
         bail!("the object read for {sha} hashes to `{hashed}`, not to {sha}");
     }
     Ok(bytes)
 }
 
-impl Verifier {
-    /// Did the pinned key sign commit `sha` of `repo`? `Ok` only when it did; the error says why
-    /// not.
-    pub fn verify(&self, repo: &Path, sha: &str) -> Result<Signed> {
-        let raw = raw(repo, sha)?;
-        let (payload, signature) = split(&raw).map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))?;
-        let sig = self.dir.path().join(format!("{sha}.sig"));
-        std::fs::write(&sig, &signature)?;
-        let mut c = self.sealed();
-        c.args(["-Y", "verify", "-n", "git", "-f"])
-            .arg(&self.allowed)
-            .arg("-I")
-            .arg(&self.key.principal)
-            .arg("-s")
-            .arg(&sig);
-        let o = self.piped(c, &payload).context("run ssh-keygen -Y verify");
-        let _ = std::fs::remove_file(&sig);
-        let o = o?;
-        let said = String::from_utf8_lossy(&o.stdout);
-        let want = format!(
-            "Good \"git\" signature for {} with {} key {}",
-            self.key.principal, self.kind, self.key.fingerprint
-        );
-        if !o.status.success() || said.strip_suffix('\n').unwrap_or(&said) != want {
-            bail!(
-                "{sha} is not signed by {} ({}): ssh-keygen said `{}` `{}`",
-                self.key.principal,
-                self.key.fingerprint,
-                said.trim(),
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
+/// The id of a commit object of these bytes (sha1, as the repositories cake reads are).
+pub fn commit_id(bytes: &[u8]) -> Result<String> {
+    Ok(
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Commit, bytes)
+            .map_err(|e| e.into_error())?
+            .to_string(),
+    )
+}
+
+/// The tree and parents of commit `sha` in `repo`, from its rehashed bytes ([`raw`]).
+pub fn parts(repo: &Path, sha: &str) -> Result<Parts> {
+    parts_of(&raw(repo, sha)?).map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))
+}
+
+/// A commit's `tree` line (the first) and the `parent` lines straight after it, each a full id.
+fn parts_of(raw: &[u8]) -> Result<Parts> {
+    let id = |v: &[u8]| -> Option<String> {
+        (v.len() == 40 && v.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| String::from_utf8_lossy(v).into_owned())
+    };
+    let mut lines = raw.split(|&b| b == b'\n');
+    let tree = lines
+        .next()
+        .and_then(|l| l.strip_prefix(b"tree "))
+        .and_then(id)
+        .context("its first line is not `tree <id>`")?;
+    let mut parents = vec![];
+    for l in lines {
+        match l.strip_prefix(b"parent ") {
+            Some(p) => parents.push(id(p).context("a parent line is not `parent <id>`")?),
+            None => break,
         }
-        Ok(Signed {
-            principal: self.key.principal.clone(),
-            fingerprint: self.key.fingerprint.clone(),
-        })
     }
+    Ok(Parts { tree, parents })
 }
 
 /// A raw commit object, split as git splits a signed one: (the payload, the signature). The
@@ -361,5 +460,59 @@ mod tests {
         for bad in ["", "a b", "a,b", "*", "a?", "!a", "\"a\""] {
             assert!(!plain_principal(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_fingerprint_is_openssh_s_and_only_an_ed25519_key_has_one() {
+        // Bobby's git signing key, as approvers.rs pins it: `ssh-keygen -l -E sha256` says this
+        assert_eq!(
+            fingerprint("AAAAC3NzaC1lZDI1NTE5AAAAIPTkNpBbmLH/sBG4oNFWP0VTCLxtLaPRxh+OrXTIQVbk")
+                .unwrap(),
+            "SHA256:UjassJ0X7kOsmZ5KH0+0GjjbSmJ4iB5Alv+NvimyxPU"
+        );
+        for bad in [
+            "AAAAC3NzaC1lZDI1NTE5AAAAIPTkNpBbmLH/sBG4oNFWP0VTCLxtLaPRxh+OrXTIQVb",
+            "AAAAC3NzaC1lZDI1NTE5AAAAIPTkNpBbmLH/sBG4oNFWP0VTCLxtLaPRxh+OrXTIQVbkAA==",
+            "AAAAB3NzaC1yc2EAAAADAQABAAABAQ==",
+            "",
+        ] {
+            assert!(fingerprint(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_exact_good_line_for_the_pinned_fingerprint_is_good() {
+        let (p, fp) = ("b@example.com", "SHA256:UjassJ0X7kOsmZ5KH0+0GjjbSmJ4iB5Alv+NvimyxPU");
+        let line = |p: &str, fp: &str| format!("Good \"git\" signature for {p} with ED25519 key {fp}\n");
+        assert!(good(line(p, fp).as_bytes(), p, fp));
+        // ssh-keygen answering Good for any other key, principal or with anything more is not good
+        let other = "SHA256:i0DbDAYzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(!good(line(p, other).as_bytes(), p, fp));
+        assert!(!good(line("x@example.com", fp).as_bytes(), p, fp));
+        assert!(!good(format!("{}{}", line(p, fp), line(p, other)).as_bytes(), p, fp));
+        assert!(!good(line(p, fp).trim_end().as_bytes(), p, fp));
+        assert!(!good(b"", p, fp));
+    }
+
+    #[test]
+    fn the_tree_and_parents_are_the_lines_the_object_starts_with() {
+        let t = "a".repeat(40);
+        let (p1, p2) = ("b".repeat(40), "c".repeat(40));
+        let raw = format!("tree {t}\nparent {p1}\nparent {p2}\nauthor a\n\nparent {t}\n");
+        let parts = parts_of(raw.as_bytes()).unwrap();
+        assert_eq!(parts, Parts { tree: t.clone(), parents: vec![p1, p2] });
+        assert!(parts_of(format!("parent {t}\ntree {t}\n").as_bytes()).is_err());
+        assert!(parts_of(b"tree abc\n").is_err());
+        assert!(parts_of(format!("tree {t}\nparent xyz\n").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn base64_is_canonical() {
+        assert_eq!(b64_decode("YWJj").unwrap(), b"abc");
+        assert_eq!(b64_decode("YWI=").unwrap(), b"ab");
+        assert!(b64_decode("YWJ=").is_none(), "stray bits");
+        assert!(b64_decode("YW=I").is_none());
+        assert_eq!(b64_unpadded(b"ab"), "YWI");
+        assert_eq!(b64_unpadded(b"abc"), "YWJj");
     }
 }

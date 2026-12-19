@@ -942,7 +942,13 @@ fn branch_of(t: &Target, slice: &str, baked: &Value, own: Own) -> Result<Branch>
     let base = plan_base(t)?;
     let was_signed = was
         .as_deref()
-        .is_some_and(|w| crate::signed_commits::is_signed_copy(&t.clone, w, &commit, &base));
+        .is_some_and(|w| {
+            // cake's own check (Bobby's pinned key, the rehashed object); a check that cannot be
+            // made counts nothing as signed
+            crate::signature_check().is_ok_and(|check| {
+                crate::signed_commits::is_signed_copy(&check, &t.clone, w, &commit, &base)
+            })
+        });
     let (requests_sha256, effects, acts) = own;
     Ok(Branch {
         slice: slice.into(),
@@ -1827,10 +1833,12 @@ fn send_slice(
     let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     // the kept commit, signed now (this is Bobby's order), and every commit it adds on the plan's
-    // base verified as signed before anything is pushed: never an unsigned fallback
+    // base verified by cake's own check (Bobby's pinned key) before anything is pushed: never an
+    // unsigned fallback
     let base = plan_base(t)?;
-    let signed = crate::signed_commits::sign(&t.clone, &k.commit, &base)?;
-    crate::signed_commits::require_signed(&t.clone, &signed, &base)?;
+    let check = crate::signature_check()?;
+    let signed = crate::signed_commits::sign(&check, &t.clone, &k.commit, &base)?;
+    crate::signed_commits::require_signed(&check, &t.clone, &signed, &base)?;
     // what the push expects origin to hold, and what it pushes
     let (lease, source) = (k.was.as_deref().unwrap_or(""), &signed);
     let push = cake_core::trunk::push_args(

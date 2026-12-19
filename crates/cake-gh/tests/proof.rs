@@ -5,8 +5,8 @@ use cake_gh::proof::{
 };
 use serde_json::json;
 
-fn commit(oid: &str, message: &str, verified: bool) -> Commit {
-    Commit { oid: oid.into(), message: message.into(), verified, tree: format!("t-{oid}") }
+fn commit(oid: &str, message: &str, github_reports_signed: bool) -> Commit {
+    Commit { oid: oid.into(), message: message.into(), github_reports_signed, tree: format!("t-{oid}") }
 }
 
 fn pull(commits: Vec<Commit>) -> PullCommits {
@@ -31,20 +31,20 @@ fn a_slice_is_named_by_one_trailer_in_the_last_paragraph() {
 fn it_passes_when_every_commit_names_its_slice_signed_or_not() {
     let good = "a\n\nCake-Slice: s";
     let (st, d) = verdict(&pull(vec![commit("aaaaaaaa1", good, true)]));
-    assert_eq!((st, d.as_str()), ("success", "its commit names its slice (signed)"));
+    assert_eq!((st, d.as_str()), ("success", "its commit names its slice (GitHub reports it signed)"));
     let (st, d) = verdict(&pull(vec![commit("aaaaaaaa1", good, true), commit("bbbbbbbb2", good, true)]));
-    assert_eq!((st, d.as_str()), ("success", "all 2 commits name their slice (all signed)"));
+    assert_eq!((st, d.as_str()), ("success", "all 2 commits name their slice (GitHub reports all signed)"));
 
     // a slice's commits are unsigned on purpose (docs/signing.md): that alone passes
     let (st, d) = verdict(&pull(vec![commit("aaaaaaaa1", good, false)]));
     assert_eq!(
         (st, d.as_str()),
-        ("success", "its commit names its slice (unsigned; signed when it lands)")
+        ("success", "its commit names its slice (GitHub reports it unsigned; signed when it lands)")
     );
     let (st, d) = verdict(&pull(vec![commit("aaaaaaaa1", good, true), commit("bbbbbbbb2", good, false)]));
     assert_eq!(
         (st, d.as_str()),
-        ("success", "all 2 commits name their slice (1 signed; signed when it lands)")
+        ("success", "all 2 commits name their slice (GitHub reports 1 signed; signed when it lands)")
     );
 
     let (st, d) = verdict(&pull(vec![commit("aaaaaaaa1", "a", true)]));
@@ -92,7 +92,7 @@ fn a_reply_is_read_and_proven_against_its_head() {
     }}}});
     let p = read(&reply).unwrap();
     assert_eq!((p.head.as_str(), p.total, p.commits.len()), ("f00d", 2, 2));
-    assert!(!p.commits[1].verified, "no signature is not verified");
+    assert!(!p.commits[1].github_reports_signed, "no signature is not reported signed");
 
     let mut sent = vec![];
     let (_, r) = prove(

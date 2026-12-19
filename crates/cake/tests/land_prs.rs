@@ -13,8 +13,11 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 
 /// The stand-in gh. cake calls `gh api -X METHOD path -i [--input -]`, or `gh api graphql -i
-/// --input -`. Every call is a line of the log; "verified" is whether the commit origin holds
-/// carries a signature; a merge is a squash made in origin, refused unless it names the head.
+/// --input -`. Every call is a line of the log; "verified" is what GitHub would say: git verifies
+/// the commit's signature against the keys GitHub knows (`github-signers`: the test's signing key
+/// and GitHub's own web-flow key), so a commit GitHub makes is verified by GitHub's key and no
+/// other, and an unsigned one never is; a merge is a squash made in origin, refused unless it
+/// names the head.
 const GH: &str = r#"#!/bin/sh
 D='@D@'
 O='@O@'
@@ -24,7 +27,8 @@ if [ "$2" = --hostname ]; then a=$1; shift 3; set -- "$a" "$@"; fi
 body=$(cat)
 reply() { printf 'HTTP/2.0 %s\n\n' "$1"; }
 # GitHub makes a commit itself (`--signer github`): on the branch named, whose head must be the one
-# named; a modified file keeps its mode and a new one is 100644. Needs jq.
+# named, signed with GitHub's own web-flow key (a throwaway here, never the pinned one); a
+# modified file keeps its mode and a new one is 100644. Needs jq.
 if [ "$2" = graphql ] && printf '%s' "$body" | grep -q createCommitOnBranch; then
   v=$(printf '%s' "$body" | jq -c .variables)
   b=$(printf '%s' "$v" | jq -r .branch); head=$(printf '%s' "$v" | jq -r .head)
@@ -43,7 +47,7 @@ if [ "$2" = graphql ] && printf '%s' "$body" | grep -q createCommitOnBranch; the
   done
   tree=$(GIT_INDEX_FILE=$idx git -C "$O" write-tree); rm -f "$idx"
   msg=$(printf '%s\n\n%s' "$(printf '%s' "$v" | jq -r .headline)" "$(printf '%s' "$v" | jq -r .body)")
-  new=$(git -C "$O" -c user.name=GitHub -c user.email=noreply@github.com commit-tree -p "$head" -m "$msg" "$tree")
+  new=$(git -C "$O" -c user.name=GitHub -c user.email=noreply@github.com -c gpg.format=ssh -c user.signingkey="$D/web-flow-key" -c gpg.ssh.program='@K@' commit-tree -S -p "$head" -m "$msg" "$tree")
   git -C "$O" update-ref "refs/heads/$b" "$new"
   echo "$new" >> "$D/github-made"
   reply '200 OK'; printf '{"data":{"createCommitOnBranch":{"commit":{"oid":"%s"}}}}' "$new"; exit 0
@@ -80,7 +84,7 @@ case "$method $path" in
     reply '200 OK'; cat "$D/checks.json" ;;
   'GET repos/o/r/commits/'*)
     sha=${path##*/}
-    if [ ! -f "$D/unverified" ] && { git -C "$O" cat-file commit "$sha" 2>/dev/null | sed '/^$/q' | grep -q '^gpgsig ' || grep -qx "$sha" "$D/github-made" 2>/dev/null; }; then v=true; why=valid; else v=false; why=unsigned; fi
+    if [ ! -f "$D/unverified" ] && git -C "$O" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$D/github-signers" -c gpg.ssh.program='@K@' verify-commit "$sha" > /dev/null 2>&1; then v=true; why=valid; else v=false; why=unsigned; fi
     reply '200 OK'; printf '{"sha":"%s","commit":{"verification":{"verified":%s,"reason":"%s"}}}' "$sha" "$v" "$why" ;;
   'PUT repos/o/r/pulls/'*'/merge')
     n=${path%/merge}; n=${n##*/}; d="$D/pr/$n"
@@ -122,6 +126,26 @@ esac
 const SIGNER: &str = r#"#!/bin/sh
 case " $* " in *" -Y sign "*) echo SIGN >> '@D@/gh.log' ;; esac
 exec '@K@' "$@"
+"#;
+
+/// A git that makes a different commit than the one asked for when `@D@/swap` says so (`tree`:
+/// the empty tree instead of the one named; `parent`: no parent instead of the one named), and is
+/// the real git otherwise. It signs with the same key, so only cake's own reading of what was
+/// made can catch it.
+const SWAPPING_GIT: &str = r#"#!/bin/sh
+real='@G@'
+case " $* " in *" commit-tree -S "*) ;; *) exec "$real" "$@" ;; esac
+[ -f '@D@/swap' ] || exec "$real" "$@"
+mode=$(cat '@D@/swap')
+n=$#; i=0; drop=0
+for a do
+  shift; i=$((i+1))
+  if [ "$drop" = 1 ]; then drop=0; continue; fi
+  if [ "$mode" = parent ] && [ "$a" = -p ]; then drop=1; continue; fi
+  if [ "$mode" = tree ] && [ "$i" = "$n" ]; then a=4b825dc642cb6eb9a060e54bf8d69288fbee4904; fi
+  set -- "$@" "$a"
+done
+exec "$real" "$@"
 "#;
 
 struct World {
@@ -205,6 +229,14 @@ fn world() -> World {
     let ssh_keygen = std::path::PathBuf::from(cake_core::signed_by::SSH_KEYGEN);
     let key = dir.join("signing-key");
     let pinned = ssh_key(&ssh_keygen, &key, "signer@example.com");
+    // GitHub's own web-flow key, and the keys GitHub would verify a signature by
+    let web_flow = ssh_key(&ssh_keygen, &data.join("web-flow-key"), "noreply@github.com");
+    let known = |line: &str| line.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+    std::fs::write(
+        data.join("github-signers"),
+        format!("{}\n{}\n", known(&pinned), known(&web_flow)),
+    )
+    .unwrap();
     let place = |text: &str| {
         text.replace("@D@", &data.to_string_lossy())
             .replace("@O@", &origin.to_string_lossy())
@@ -336,6 +368,8 @@ impl World {
             .env("GIT_CONFIG_GLOBAL", &self.config)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("CAKE_TEST_GIT_SIGNER", &self.pinned)
+            // the program cake has git sign with: the logging wrapper of the same ssh-keygen
+            .env("CAKE_TEST_GIT_SIGNING_PROGRAM", self.dir.join("signer"))
             .env_remove("GH_HOST")
             .args(["land", "--github", "gh"]);
         c
@@ -1654,7 +1688,12 @@ fn a_recorded_head_github_calls_verified_but_another_key_signed_is_signed_again(
     // the same tree on the same parent, signed by another key (not through the logging signer),
     // put on the branch and recorded as this landing's own
     let other = w.dir.join("other-key");
-    ssh_key(&w.ssh_keygen, &other, "signer@example.com");
+    let other_line = ssh_key(&w.ssh_keygen, &other, "signer@example.com");
+    // GitHub knows that key too (registered on the account), so GitHub calls the commit verified
+    let mut known = std::fs::read_to_string(w.data.join("github-signers")).unwrap();
+    known.push_str(&other_line.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
+    known.push('\n');
+    std::fs::write(w.data.join("github-signers"), known).unwrap();
     let tree = w.git(&w.origin, &["rev-parse", &format!("{ours}^{{tree}}")]);
     let parent = w.at(&format!("{ours}^"));
     let forged = w.git(
@@ -1730,4 +1769,83 @@ fn a_commit_signed_by_another_key_than_the_pinned_one_is_never_pushed() {
     assert_eq!(w.at("fix/one"), head);
     assert!(w.heads().is_empty());
     assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// git makes a commit with another tree, or on another parent, than the one cake asked for, and
+/// signs it with the pinned key all the same: cake's reading of the made commit's own bytes
+/// refuses it, so nothing is recorded, pushed or merged.
+#[test]
+fn a_signed_commit_with_another_tree_or_parent_than_asked_is_never_pushed() {
+    for (mode, says) in [("tree", "not the tree asked for"), ("parent", "stands on no parent, not on")] {
+        let w = world();
+        let head = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+        w.pr(7, "Shout the second line", "fix/one", "main", false);
+        let real = Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
+        let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+        assert!(real.starts_with('/'), "git on PATH: {real:?}");
+        let fake = w.dir.join("fake-bin");
+        std::fs::create_dir_all(&fake).unwrap();
+        script(
+            &fake.join("git"),
+            &SWAPPING_GIT.replace("@G@", &real).replace("@D@", &w.data.to_string_lossy()),
+        );
+        std::fs::write(w.data.join("swap"), mode).unwrap();
+        let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap_or_default());
+        let o = w
+            .cake()
+            .env("PATH", path)
+            .arg("--state")
+            .arg(w.state())
+            .args(["--github-repo", "o/r", "--prs", "7", "--apply"])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{mode}: {}", all(&o));
+        assert!(
+            out(&o).lines().any(|l| l.starts_with("stopped: 7 the commit was not signed (")
+                && l.contains(says)),
+            "{mode}: {}",
+            all(&o)
+        );
+        // the key did sign it; nothing of it went anywhere
+        assert_eq!(w.signatures(), 1, "{mode}");
+        assert_eq!(w.at("fix/one"), head, "{mode}");
+        assert!(w.heads().is_empty(), "{mode}");
+        assert_eq!(w.writes(), Vec::<String>::new(), "{mode}");
+    }
+}
+
+/// `--signer github`: a head an earlier run had GitHub make is recorded, but it carries GitHub's
+/// signature, not Bobby's, so a later run never takes it as this landing's own commit: GitHub
+/// makes the commit again, and the merge names the new one.
+#[test]
+fn a_github_made_head_recorded_by_an_earlier_run_is_made_again() {
+    if !has_jq() {
+        return;
+    }
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    w.set(7, "mergeable", "blocked");
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--signer", "github", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let made = |w: &World| {
+        std::fs::read_to_string(w.data.join("github-made"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(made(&w).len(), 1, "{}", all(&o));
+    let first = made(&w)[0].clone();
+    assert_eq!(w.heads().last().unwrap().2, first);
+    assert_eq!(w.at("fix/one"), first);
+
+    w.set(7, "mergeable", "clean");
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--signer", "github", "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 Shout the second line"), "{}", all(&o));
+    let again = made(&w);
+    assert_eq!(again.len(), 2, "made again, not taken from the record: {}", all(&o));
+    assert_eq!(w.merge_body(7)["sha"].as_str().unwrap(), again[1]);
+    assert_eq!(w.signatures(), 0, "no key of the user's signed");
 }

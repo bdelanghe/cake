@@ -367,3 +367,108 @@ fn a_malformed_or_truncated_armor_block_fails() {
     let e = v.verify(&w.repo, &made).unwrap_err().to_string();
     assert!(e.contains("not base64"), "{e}");
 }
+
+impl World {
+    /// The loose file object `sha` is kept in, in `objects`.
+    fn loose(objects: &Path, sha: &str) -> PathBuf {
+        objects.join(&sha[..2]).join(&sha[2..])
+    }
+
+    /// Put `with`'s loose file where `sha`'s is: whoever reads the file for `sha` gets `with`.
+    fn substitute(objects: &Path, sha: &str, with: &str) {
+        let at = World::loose(objects, sha);
+        let bytes = std::fs::read(World::loose(objects, with)).unwrap();
+        std::fs::remove_file(&at).unwrap();
+        std::fs::write(&at, bytes).unwrap();
+    }
+}
+
+#[test]
+fn an_object_whose_bytes_are_another_commits_is_refused() {
+    let w = world();
+    let (file, bobby) = w.key("bobby", "bobby@example.com");
+    let v = w.verifier(bobby);
+    let good = w.signed(&file, "one");
+    let plain = w.unsigned("two");
+    v.verify(&w.repo, &good).unwrap();
+    // the file for `plain` now holds the good signed commit: read alone, it would pass
+    World::substitute(&w.repo.join("objects"), &plain, &good);
+    let e = v.verify(&w.repo, &plain).unwrap_err().to_string();
+    assert!(e.contains("hashes to"), "{e}");
+    assert!(cake_core::signed_by::parts(&w.repo, &plain).is_err());
+    v.verify(&w.repo, &good).unwrap();
+}
+
+#[test]
+fn an_object_from_an_alternate_is_held_to_its_id_too() {
+    let w = world();
+    let (file, bobby) = w.key("bobby", "bobby@example.com");
+    let v = w.verifier(bobby);
+    let good = w.signed(&file, "one");
+    let plain = w.unsigned("two");
+    // a repository that has no object of its own and borrows the first one's
+    w.git_in(&w.dir, &["init", "-q", "--bare", "borrower.git"], None);
+    let borrower = w.dir.join("borrower.git");
+    std::fs::write(
+        borrower.join("objects/info/alternates"),
+        format!("{}\n", w.repo.join("objects").display()),
+    )
+    .unwrap();
+    let s = v.verify(&borrower, &good).unwrap();
+    assert_eq!(s.tree, w.tree);
+    assert!(v.verify(&borrower, &plain).is_err(), "unsigned in the alternate");
+    World::substitute(&w.repo.join("objects"), &plain, &good);
+    let e = v.verify(&borrower, &plain).unwrap_err().to_string();
+    assert!(e.contains("hashes to"), "{e}");
+}
+
+#[test]
+fn grafts_and_replace_refs_change_neither_the_verdict_nor_the_parents() {
+    let w = world();
+    let (file, bobby) = w.key("bobby", "bobby@example.com");
+    let v = w.verifier(bobby);
+    let good = w.signed(&file, "one");
+    let plain = w.unsigned("two");
+    // git is told `good` stands on `plain`, and that `plain` is `good`
+    std::fs::create_dir_all(w.repo.join("info")).unwrap();
+    std::fs::write(w.repo.join("info/grafts"), format!("{good} {plain}\n")).unwrap();
+    w.git(&["replace", &plain, &good], None);
+    let s = v.verify(&w.repo, &good).unwrap();
+    assert!(s.parents.is_empty(), "{:?}", s.parents);
+    assert!(cake_core::signed_by::parts(&w.repo, &good).unwrap().parents.is_empty());
+    let e = v.verify(&w.repo, &plain).unwrap_err().to_string();
+    assert!(e.contains("carries no signature"), "{e}");
+}
+
+/// A merge of a signed tag keeps the tag in a `mergetag` header, and the tag's own SSH signature
+/// sits in that header's continuation lines. That signature is part of what the commit's own
+/// signature covers; it is never taken as the commit's signature.
+#[test]
+fn a_mergetag_header_is_payload_and_its_signature_is_not_the_commits() {
+    let w = world();
+    let (file, bobby) = w.key("bobby", "bobby@example.com");
+    let v = w.verifier(bobby);
+    let tagged = w.unsigned("tagged");
+    let tag = format!(
+        "object {tagged}\ntype commit\ntag v1\ntagger a <a@example.com> 1700000000 +0000\n\nv1\n"
+    );
+    let tag_sig = w.sign_payload(&file, "git", tag.as_bytes());
+    let mergetag = format!(
+        "mergetag {}",
+        format!("{tag}{}", tag_sig.trim_end()).trim_end().replace('\n', "\n ")
+    );
+    // a mergetag whose tag Bobby's key signed, and no gpgsig of the commit's own
+    let merge = w.with_header(&w.unsigned("merge"), &mergetag);
+    assert!(w.raw(&merge).contains("\n -----BEGIN SSH SIGNATURE-----\n"));
+    let e = v.verify(&w.repo, &merge).unwrap_err().to_string();
+    assert!(e.contains("carries no signature"), "{e}");
+    // the same commit signed by the pinned key over its whole header, the mergetag included
+    let armor = w.sign_payload(&file, "git", w.raw(&merge).as_bytes());
+    let signed = w.with_header(&merge, gpgsig(&armor).trim_end_matches('\n'));
+    v.verify(&w.repo, &signed).unwrap();
+    // and a signature over the commit without its mergetag does not cover the one with it
+    let bare = w.unsigned("merge");
+    let armor = w.sign_payload(&file, "git", w.raw(&bare).as_bytes());
+    let moved = w.with_header(&merge, gpgsig(&armor).trim_end_matches('\n'));
+    assert!(v.verify(&w.repo, &moved).is_err());
+}
