@@ -251,7 +251,16 @@ impl Outcome {
 }
 
 fn git(dir: &Path, a: &[&str]) -> Result<String> {
-    let o = cake_core::pinned_tools::account_git_for(a)?.arg("-C").arg(dir).args(a).output()?;
+    run_git(cake_core::pinned_tools::account_git()?, dir, a)
+}
+
+/// [`git`] for a call that reaches the remote (fetch, push, ls-remote): the transport git.
+fn git_remote(dir: &Path, a: &[&str]) -> Result<String> {
+    run_git(cake_core::pinned_tools::account_transport_git()?, dir, a)
+}
+
+fn run_git(mut cmd: std::process::Command, dir: &Path, a: &[&str]) -> Result<String> {
+    let o = cmd.arg("-C").arg(dir).args(a).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -580,7 +589,7 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
         bail!("`{wip}` is not a wip branch (wip/*): only a wip is stood");
     }
     let plan = w.dir.join("plan.toml");
-    let refs = crate::remote_refs::RemoteRefs::new("origin", o.github, |args| git(c, args));
+    let refs = crate::remote_refs::RemoteRefs::new("origin", o.github, |args| git_remote(c, args));
     let trunk = stand_branch(c, &plan, &refs)?;
     out.stand = format!("origin/{trunk}");
     // 0. origin is asked which of the two it has. Not reaching it at all (the network, or a
@@ -602,7 +611,7 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
     }
     // 1. one fetch, of the stand and origin's wip only, by explicit refspecs: origin's wip is the
     // lease of the push below
-    let fetched = git(
+    let fetched = git_remote(
         c,
         &[
             "fetch",

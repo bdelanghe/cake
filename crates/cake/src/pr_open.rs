@@ -51,7 +51,16 @@ pub struct Outcome {
 }
 
 fn git(repo: &Path, a: &[&str]) -> Result<String> {
-    let o = cake_core::pinned_tools::account_git_for(a)?.arg("-C").arg(repo).args(a).output()?;
+    run_git(cake_core::pinned_tools::account_git()?, repo, a)
+}
+
+/// [`git`] for a call that reaches the remote (fetch, push, ls-remote): the transport git.
+fn git_remote(repo: &Path, a: &[&str]) -> Result<String> {
+    run_git(cake_core::pinned_tools::account_transport_git()?, repo, a)
+}
+
+fn run_git(mut cmd: std::process::Command, repo: &Path, a: &[&str]) -> Result<String> {
+    let o = cmd.arg("-C").arg(repo).args(a).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -125,7 +134,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     }
     let trunks = cake_core::trunk::trunks(o.repo, o.remote, o.base, &r.default_branch)?;
     cake_core::trunk::refuse("pr open", o.head, &trunks)?;
-    let refs = crate::remote_refs::RemoteRefs::new(o.remote, o.github, |args| git(o.repo, args));
+    let refs = crate::remote_refs::RemoteRefs::new(o.remote, o.github, |args| git_remote(o.repo, args));
     if refs.branch(o.base)?.is_none() {
         bail!("{} has no branch {}; nothing was sent", o.remote, o.base);
     }
@@ -194,7 +203,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     }
     if let Some(a) = &push {
         let args: Vec<&str> = a.iter().map(String::as_str).collect();
-        git(o.repo, &args)?;
+        git_remote(o.repo, &args)?;
         if refs.branch(o.head)?.as_deref() != Some(local.as_str()) {
             bail!(
                 "{} does not hold {local} on {} after the push; no pull request was opened",

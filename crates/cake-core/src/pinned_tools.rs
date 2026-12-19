@@ -597,27 +597,10 @@ pub fn transport_git(home: &Path) -> Result<Command> {
     Ok(c)
 }
 
-/// The git subcommand of `args`: the first word that is not an option, skipping `-c key=value`.
-fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if *a == "-c" {
-            it.next();
-        } else if !a.starts_with('-') {
-            return Some(a);
-        }
-    }
-    None
-}
-
-/// The account's sealed git for `args`: [`transport_git`] when the subcommand reaches a remote
-/// (`push`, `fetch`, `pull`, `ls-remote`, `clone`), else [`account_git`].
-pub fn account_git_for(args: &[&str]) -> Result<Command> {
-    let home = account_home()?;
-    match git_subcommand(args) {
-        Some("push" | "fetch" | "pull" | "ls-remote" | "clone") => transport_git(&home),
-        _ => sealed_git(&home),
-    }
+/// The account's [`transport_git`]: the one git a caller that reaches a remote asks for, by name.
+/// A caller that does not reach one asks for [`account_git`]; no word of the arguments decides.
+pub fn account_transport_git() -> Result<Command> {
+    transport_git(&account_home()?)
 }
 
 /// git's `GIT_SSH_COMMAND` for the pinned ssh, with `options` after it: git runs that ssh and
