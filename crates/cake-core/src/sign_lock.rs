@@ -3,8 +3,9 @@
 //! sends anything (git and gh go through cake, Bobby 2026-12-19).
 //!
 //! chitin writes one record per sign (tmp and rename, so it is never half written) into the pins
-//! directory: `CAKE_SIGN_PINS`, else `$CHITIN_STATE_DIR/pins`, else `~/.local/state/chitin/pins`,
-//! each `<sign id>.json` (the shape agreed with the sign executor, 2026-12-19):
+//! directory: `CAKE_SIGN_PINS`, else chitin's own (`$CHITIN_STATE_DIR/pins`, else
+//! `$XDG_STATE_HOME/chitin/pins`, else `~/.local/state/chitin/pins`, as chitin's `stateDir()` in
+//! src/paths.ts and `pinsDir` in src/pin-records.ts name it), each `<sign id>.json` (the shape agreed with the sign executor, 2026-12-19):
 //!
 //! ```json
 //! {"v":1, "sign":"3f687855f859", "state":"pending",
@@ -56,13 +57,27 @@ pub struct Pin {
     pub pr: Option<u64>,
 }
 
-/// The pins directory: `CAKE_SIGN_PINS`, else `$CHITIN_STATE_DIR/pins`, else
-/// `~/.local/state/chitin/pins`; `None` when none of them nor `HOME` is set.
+/// The pins directory, first set (and not blank) wins:
+/// 1. `CAKE_SIGN_PINS` (cake's own, for a test or another chitin);
+/// 2. `$CHITIN_STATE_DIR/pins`;
+/// 3. `$XDG_STATE_HOME/chitin/pins`;
+/// 4. `$HOME/.local/state/chitin/pins`.
+///
+/// 2 to 4 are where chitin writes them: `stateDir()` in chitin's src/paths.ts is
+/// `CHITIN_STATE_DIR`, else `join(XDG_STATE_HOME || join(homedir(), ".local/state"), "chitin")`,
+/// and src/pin-records.ts puts the pins in `join(stateDir(), "pins")`. `None` when none of
+/// them nor `HOME` is set.
 pub fn dir() -> Option<PathBuf> {
-    let set = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    dir_from(|k| std::env::var(k).ok())
+}
+
+/// [`dir`], with the environment read through `get`.
+fn dir_from(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let set = |k: &str| get(k).filter(|v| !v.trim().is_empty());
     set(ENV)
         .map(PathBuf::from)
         .or_else(|| set("CHITIN_STATE_DIR").map(|d| Path::new(&d).join("pins")))
+        .or_else(|| set("XDG_STATE_HOME").map(|d| Path::new(&d).join("chitin/pins")))
         .or_else(|| set("HOME").map(|h| Path::new(&h).join(".local/state/chitin/pins")))
 }
 
@@ -342,6 +357,33 @@ mod tests {
     const H: &str = "0123456789abcdef0123456789abcdef01234567";
     const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba98";
     const LATER: &str = "2099-01-01T00:00:00Z";
+
+    /// The pins directory is found where chitin writes it (chitin src/paths.ts `stateDir()`,
+    /// src/pin-records.ts `pinsDir`), with cake's own override first.
+    #[test]
+    fn the_pins_dir_follows_chitins_precedence() {
+        let at = |env: &[(&str, &str)]| {
+            let env: Vec<(String, String)> =
+                env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            dir_from(move |k| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+        };
+        let all = [
+            ("CAKE_SIGN_PINS", "/c"),
+            ("CHITIN_STATE_DIR", "/s"),
+            ("XDG_STATE_HOME", "/x"),
+            ("HOME", "/h"),
+        ];
+        assert_eq!(at(&all), Some(PathBuf::from("/c")));
+        assert_eq!(at(&all[1..]), Some(PathBuf::from("/s/pins")));
+        assert_eq!(at(&all[2..]), Some(PathBuf::from("/x/chitin/pins")));
+        assert_eq!(at(&all[3..]), Some(PathBuf::from("/h/.local/state/chitin/pins")));
+        // a blank one is not set
+        assert_eq!(
+            at(&[("CHITIN_STATE_DIR", " "), ("XDG_STATE_HOME", ""), ("HOME", "/h")]),
+            Some(PathBuf::from("/h/.local/state/chitin/pins"))
+        );
+        assert_eq!(at(&[]), None);
+    }
 
     fn pins(records: &[(&str, &str)]) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();

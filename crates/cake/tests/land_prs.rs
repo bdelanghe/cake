@@ -20,6 +20,9 @@ echo "$*" >> "$D/gh.log"
 if [ "$2" = --hostname ]; then a=$1; shift 3; set -- "$a" "$@"; fi
 body=$(cat)
 reply() { printf 'HTTP/2.0 %s\n\n' "$1"; }
+# after-<step> in the data dir: once that step is done, its text is appended to the file
+# after-<step>-to names (a pin on the scratch branch, or a line of the void list), once
+after() { if [ -f "$D/after-$1" ]; then cat "$D/after-$1" >> "$(cat "$D/after-$1-to")"; rm -f "$D/after-$1"; fi; }
 # GitHub makes a commit itself (`--signer github`): on the branch named, whose head must be the one
 # named; a modified file keeps its mode and a new one is 100644. Needs jq.
 if [ "$2" = graphql ] && printf '%s' "$body" | grep -q createCommitOnBranch; then
@@ -43,6 +46,7 @@ if [ "$2" = graphql ] && printf '%s' "$body" | grep -q createCommitOnBranch; the
   new=$(git -C "$O" -c user.name=GitHub -c user.email=noreply@github.com commit-tree -p "$head" -m "$msg" "$tree")
   git -C "$O" update-ref "refs/heads/$b" "$new"
   echo "$new" >> "$D/github-made"
+  after commit
   reply '200 OK'; printf '{"data":{"createCommitOnBranch":{"commit":{"oid":"%s"}}}}' "$new"; exit 0
 fi
 if [ "$2" = graphql ]; then
@@ -61,9 +65,11 @@ case "$method $path" in
     ref=$(printf '%s' "$body" | jq -r .ref); sha=$(printf '%s' "$body" | jq -r .sha)
     if git -C "$O" rev-parse -q --verify "$ref" > /dev/null; then reply '422 Unprocessable Entity'; printf '{"message":"Reference already exists"}'; exit 0; fi
     git -C "$O" update-ref "$ref" "$sha"; echo "$ref" >> "$D/refs-made"
+    after ref
     reply '201 Created'; printf '{"ref":"%s"}' "$ref" ;;
   'DELETE repos/o/r/git/refs/'*)
     ref=${path#repos/o/r/git/}
+    after delete
     if ! git -C "$O" rev-parse -q --verify "$ref" > /dev/null; then reply '422 Unprocessable Entity'; printf '{"message":"Reference does not exist"}'; exit 0; fi
     git -C "$O" update-ref -d "$ref"
     reply '204 No Content' ;;
@@ -74,9 +80,23 @@ case "$method $path" in
     reply '200 OK'; cat "$D/rules.json" ;;
   'GET repos/o/r/commits/'*'/check-runs')
     if [ -f "$D/checks-403" ]; then reply '403 Forbidden'; printf '{"message":"API rate limit exceeded"}'; exit 0; fi
+    # void-on-checks: the sign is voided once the checks of a commit other than the one named in
+    # void-on-checks-not (the pushed one, not the queued head) are read
+    c=${path#repos/o/r/commits/}; c=${c%/check-runs}
+    if [ -f "$D/void-on-checks" ] && [ "$c" != "$(cat "$D/void-on-checks-not")" ]; then
+      cat "$D/void-on-checks" >> "$D/../void"; rm -f "$D/void-on-checks"
+    fi
     reply '200 OK'; cat "$D/checks.json" ;;
   'GET repos/o/r/commits/'*)
     sha=${path##*/}
+    # void-at-verify-of `<branch> <queued head>`: the sign is voided once the commit read is that
+    # branch's new tip (the commit just pushed to it)
+    if [ -f "$D/void-at-verify-of" ]; then
+      read -r vb vo < "$D/void-at-verify-of"
+      if [ "$sha" != "$vo" ] && [ "$sha" = "$(git -C "$O" rev-parse -q --verify "refs/heads/$vb")" ]; then
+        cat "$D/void-line" >> "$D/../void"; rm -f "$D/void-at-verify-of"
+      fi
+    fi
     if [ ! -f "$D/unverified" ] && { git -C "$O" cat-file commit "$sha" 2>/dev/null | sed '/^$/q' | grep -q '^gpgsig ' || grep -qx "$sha" "$D/github-made" 2>/dev/null; }; then v=true; why=valid; else v=false; why=unsigned; fi
     reply '200 OK'; printf '{"sha":"%s","commit":{"verification":{"verified":%s,"reason":"%s"}}}' "$sha" "$v" "$why" ;;
   'PUT repos/o/r/pulls/'*'/merge')
@@ -108,6 +128,11 @@ case "$method $path" in
     if [ ! -d "$d" ]; then reply '404 Not Found'; printf '{"message":"Not Found"}'; exit 0; fi
     branch=$(cat "$d/branch")
     if [ -f "$d/head" ]; then head=$(cat "$d/head"); else head=$(git -C "$O" rev-parse -q --verify "refs/heads/$branch"); fi
+    # moved-after K: from the K+1th read of this pull request on, GitHub shows moved-head
+    if [ -f "$d/moved-after" ]; then
+      reads=$(( $(cat "$d/reads" 2> /dev/null || echo 0) + 1 )); echo "$reads" > "$d/reads"
+      if [ "$reads" -gt "$(cat "$d/moved-after")" ]; then head=$(cat "$d/moved-head"); fi
+    fi
     state=open; merged=false
     case "$(cat "$d/state")" in merged) state=closed; merged=true ;; closed) state=closed ;; esac
     reply '200 OK'
@@ -122,10 +147,14 @@ esac
 /// it looks for and a signature, and the log gets a `SIGN` line, in order with gh's calls.
 /// `sign-fails` in the data dir: no signature (git's commit fails, nothing is pushed). `hold` in
 /// the data dir: after the signature is logged, wait until `release` is there (a test kills cake
-/// meanwhile).
+/// meanwhile). While it signs, `void-while-signing` is appended to the void list and
+/// `pins-while-signing` replaces sign abcdef012345's pins record (a withdrawal or a lapse that
+/// comes while the signer waits).
 const SIGNER: &str = r#"#!/bin/sh
 cat > /dev/null
 [ -f '@D@/sign-fails' ] && exit 1
+if [ -f '@D@/void-while-signing' ]; then cat '@D@/void-while-signing' >> '@D@/../void'; rm -f '@D@/void-while-signing'; fi
+if [ -f '@D@/pins-while-signing' ]; then mv '@D@/pins-while-signing' '@D@/../pins/abcdef012345.json'; fi
 echo SIGN >> '@D@/gh.log'
 if [ -f '@D@/hold' ]; then
   : > '@D@/holding'
@@ -3349,4 +3378,211 @@ fn a_new_sign_after_a_parked_run_pinning_the_old_head_is_refused() {
     let o = apply_under(&w, &w.sign(), &prs);
     assert!(!o.status.success() && all(&o).contains("pin moved"), "{}", all(&o));
     assert_eq!(w.signatures(), signed);
+}
+
+/// The class "a push or a merge after the approval went stale", Codex's member: the signature
+/// may wait on a person or a key, so the void list and the sign's pins record are read again
+/// after it. A sign withdrawn, voided or lapsed while the signer waits pushes nothing.
+#[test]
+fn a_withdrawal_while_the_signer_waits_pushes_nothing() {
+    for case in ["void list", "withdrawn record", "lapsed record"] {
+        let w = world();
+        let (one, _) = two_independent(&w);
+        let record = |state: &str, expires: &str| {
+            json!({"v": 1, "sign": APPROVAL, "state": state, "pins": pins_json(&[(7, one.clone())]), "expires_at": expires})
+                .to_string()
+        };
+        let said = match case {
+            "void list" => {
+                std::fs::write(
+                    w.data.join("void-while-signing"),
+                    format!("{APPROVAL}  # withdrawn while the signer waited\n"),
+                )
+                .unwrap();
+                "voided during the run".to_string()
+            }
+            "withdrawn record" => {
+                std::fs::write(w.data.join("pins-while-signing"), record("withdrawn", "2099-01-01T00:00:00Z")).unwrap();
+                "its pins record reads withdrawn before the push".to_string()
+            }
+            _ => {
+                std::fs::write(w.data.join("pins-while-signing"), record("running", "2020-01-01T00:00:00Z")).unwrap();
+                "its pins record reads running (expired) before the push".to_string()
+            }
+        };
+        let o = w.apply_prs("7", &[]);
+        assert!(!o.status.success() && all(&o).contains(&said), "{case}: {}", all(&o));
+        assert!(all(&o).contains("was not pushed"), "{case}: {}", all(&o));
+        assert_eq!(w.signatures(), 1, "{case}");
+        assert_eq!(w.at("fix/one"), one, "{case}: nothing pushed");
+        assert!(!w.data.join("merge-7.json").exists(), "{case}");
+        assert!(w.writes().is_empty(), "{case}: {:?}", w.writes());
+        assert_eq!(w.marks()[0], format!("pins mark {APPROVAL} running"), "{case}");
+    }
+}
+
+/// The same class, at the PATCH that points a pull request at the trunk: a sign voided after a
+/// push (here, while GitHub's verification of the pushed commit is read) repoints nothing.
+#[test]
+fn a_sign_voided_after_a_push_points_nothing_at_the_trunk() {
+    let w = world();
+    w.branch("stack/one", "main", &[("one.txt", "1\n")], "add one");
+    let two = w.branch("stack/two", "stack/one", &[("two.txt", "2\n")], "add two");
+    w.pr(7, "Add one", "stack/one", "main", false);
+    w.pr(8, "Add two", "stack/two", "stack/one", false);
+    std::fs::write(w.data.join("void-line"), format!("{APPROVAL}  # withdrawn after the push\n")).unwrap();
+    std::fs::write(w.data.join("void-at-verify-of"), format!("stack/two {two}\n")).unwrap();
+    let o = w.apply_prs("7,8", &[]);
+    assert!(
+        !o.status.success()
+            && all(&o).contains("voided during the run")
+            && all(&o).contains("before pointing it at the trunk"),
+        "{}",
+        all(&o)
+    );
+    assert!(w.data.join("merge-7.json").exists());
+    assert!(!w.data.join("merge-8.json").exists());
+    assert_ne!(w.at("stack/two"), two, "8 was pushed before the void");
+    assert!(!w.log().iter().any(|l| l.contains("-X PATCH repos/o/r/pulls/8")), "{:?}", w.log());
+    assert_eq!(std::fs::read_to_string(w.data.join("pr/8/base")).unwrap().trim(), "stack/one");
+}
+
+/// The same class, at `markPullRequestReadyForReview`: a sign voided during the check wait marks
+/// nothing ready and merges nothing.
+#[test]
+fn a_sign_voided_during_the_check_wait_marks_nothing_ready() {
+    let w = world();
+    let one = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", true);
+    std::fs::write(w.data.join("void-on-checks"), format!("{APPROVAL}  # withdrawn during the check wait\n")).unwrap();
+    std::fs::write(w.data.join("void-on-checks-not"), &one).unwrap();
+    let o = w.apply_prs("7", &[]);
+    assert!(
+        !o.status.success()
+            && all(&o).contains("voided during the run")
+            && all(&o).contains("before marking it ready"),
+        "{}",
+        all(&o)
+    );
+    assert_ne!(w.at("fix/one"), one, "7 was pushed before the void");
+    assert_eq!(std::fs::read_to_string(w.data.join("pr/7/draft")).unwrap().trim(), "true");
+    assert!(w.writes().is_empty(), "{:?}", w.writes());
+    assert!(!w.data.join("merge-7.json").exists());
+}
+
+/// F1: the record read back after the spend is compared whole, branch included, and the land
+/// goes by it: a pins record whose branch changed between the verify and the spend is refused.
+#[test]
+fn a_pins_record_whose_branch_changed_at_the_spend_is_refused_on_the_read_back() {
+    let w = world();
+    let (one, _) = two_independent(&w);
+    let state = w.dir.join("chitin-state");
+    for branch in ["other", "fix/one"] {
+        let prs = w.approve_prs(&format!("7@{one}"));
+        let id = w.sign();
+        std::fs::write(
+            state.join("mutate-pins"),
+            json!({"v": 1, "sign": id, "state": "approved",
+                   "pins": [{"repo": "o/r", "pr": 7, "branch": branch, "head": one}],
+                   "expires_at": "2099-01-01T00:00:00Z"})
+            .to_string(),
+        )
+        .unwrap();
+        let o = apply_under(&w, &id, &prs);
+        assert!(
+            !o.status.success()
+                && all(&o).contains("spent at chitin, but")
+                && all(&o).contains("head and branch must all be the same"),
+            "{branch}: {}",
+            all(&o)
+        );
+        assert_eq!(
+            w.marks()[w.marks().len() - 2..],
+            [format!("pins mark {id} running"), format!("pins mark {id} refused")]
+        );
+        w.sign_again();
+    }
+    nothing_done(&w);
+}
+
+/// F3: under `--approval` a head is the pin, or a commit this run signed. A heads record left in
+/// the state directory by an earlier run is not this sign's: a pull request that moved to the
+/// commit that record names, after the pins were read, is refused, with nothing signed or merged.
+#[test]
+fn a_heads_record_from_an_earlier_run_is_not_this_signs() {
+    let w = world();
+    let (one, _) = two_independent(&w);
+    let other = w.branch("fix/three", "main", &[("c.txt", "c\n")], "add c");
+    std::fs::create_dir_all(w.state()).unwrap();
+    std::fs::write(w.state().join("heads"), format!("7 {one} {other}\n")).unwrap();
+    // the two pin reads (before and after the spend) see the pin; every later read, the other
+    w.set(7, "moved-after", "2");
+    w.set(7, "moved-head", &other);
+    let prs = w.approve_prs(&format!("7@{one}"));
+    let o = apply_under(&w, &w.sign(), &prs);
+    assert!(
+        !o.status.success() && all(&o).contains("the head moved since it was queued"),
+        "{}",
+        all(&o)
+    );
+    nothing_done(&w);
+    assert!(!w.data.join("merge-7.json").exists());
+    assert!(w.git(&w.origin, &["ls-tree", "--name-only", "main"]).lines().all(|f| f != "c.txt"));
+}
+
+/// F4: `--signer github` writes a scratch branch. Before each write to it (the stale DELETE, the
+/// POST of the ref, `createCommitOnBranch`, the cleanup DELETE) a live pin on that branch, by
+/// name, at any head, refuses, read fresh each time; so does a sign voided meanwhile. A cleanup
+/// refused leaves the branch as it is, and nothing is pushed.
+#[test]
+fn signer_github_checks_the_scratch_branch_before_each_write() {
+    if !has_jq() {
+        return;
+    }
+    for step in ["start", "delete", "ref", "commit", "void-after-ref"] {
+        let w = world();
+        let base = w.at("main");
+        let one = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+        w.pr(7, "Shout the second line", "fix/one", "main", false);
+        let scratch = format!("cake-land/github-sign/7-{}", &base[..12]);
+        let pin = json!({"v": 1, "sign": "abcdef01aaaa", "state": "approved",
+                         "pins": [{"repo": "o/r", "pr": null, "branch": scratch, "head": "1".repeat(40)}],
+                         "expires_at": "2099-01-01T00:00:00Z"})
+        .to_string();
+        std::fs::create_dir_all(w.dir.join("pins")).unwrap();
+        let pin_at = w.dir.join("pins/abcdef01aaaa.json");
+        let then = |s: &str, text: &str, to: &Path| {
+            std::fs::write(w.data.join(format!("after-{s}")), text).unwrap();
+            std::fs::write(w.data.join(format!("after-{s}-to")), to.to_string_lossy().as_bytes()).unwrap();
+        };
+        match step {
+            "start" => std::fs::write(&pin_at, &pin).unwrap(),
+            "void-after-ref" => then("ref", &format!("{APPROVAL}  # withdrawn mid-commit\n"), &w.dir.join("void")),
+            s => then(s, &pin, &pin_at),
+        }
+        let o = w.apply_prs("7", &["--signer", "github"]);
+        let log = w.log();
+        let deletes = log
+            .iter()
+            .filter(|l| l.contains("DELETE repos/o/r/git/refs/heads/cake-land"))
+            .count();
+        let posts = log.iter().filter(|l| l.contains("POST repos/o/r/git/refs")).count();
+        let made = w.data.join("github-made").exists();
+        let left = !w.git(&w.origin, &["for-each-ref", "refs/heads/cake-land"]).is_empty();
+        let said = if step == "void-after-ref" {
+            "voided during the run"
+        } else {
+            "is pinned by sign abcdef01aaaa"
+        };
+        assert!(!o.status.success() && all(&o).contains(said), "{step}: {}", all(&o));
+        let want = match step {
+            "start" => (0, 0, false, false),
+            "delete" => (1, 0, false, false),
+            "ref" | "void-after-ref" => (1, 1, false, true),
+            _ => (1, 1, true, true),
+        };
+        assert_eq!((deletes, posts, made, left), want, "{step}: {log:?}");
+        assert_eq!(w.at("fix/one"), one, "{step}: nothing pushed");
+        assert!(!w.data.join("merge-7.json").exists(), "{step}");
+    }
 }

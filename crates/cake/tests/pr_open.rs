@@ -224,3 +224,39 @@ fn a_branch_a_live_sign_pins_is_not_pushed() {
     assert_eq!(w.origin_has("bump"), None);
     assert!(w.posted().is_none());
 }
+
+/// The pins are found where chitin writes them: with neither `CAKE_SIGN_PINS` nor
+/// `CHITIN_STATE_DIR` set, in `$XDG_STATE_HOME/chitin/pins` (chitin src/paths.ts `stateDir()`,
+/// src/pin-records.ts `pinsDir`), not under `$HOME`.
+#[test]
+fn a_pin_chitin_wrote_under_xdg_state_home_is_honoured() {
+    let w = world();
+    let xdg = w.t.path().join("xdg");
+    let pins = xdg.join("chitin/pins");
+    std::fs::create_dir_all(&pins).unwrap();
+    std::fs::write(
+        pins.join("abcdef012345.json"),
+        r#"{"v":1,"sign":"abcdef012345","state":"approved","pins":[{"repo":"o/r","pr":1,"branch":"bump","head":"0123456789abcdef0123456789abcdef01234567"}],"at":"2026-12-19T05:00:00Z","expires_at":"2099-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    // a HOME with no pins at all: the lock must come from XDG_STATE_HOME
+    let home = w.t.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let body = w.t.path().join("body.md");
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.work)
+        .args(["pr", "open", "--github-repo", "o/r", "--head", "bump", "--apply"])
+        .args(["--title", "bump the lock", "--body-file", body.to_str().unwrap()])
+        .env("CAKE_GH", &w.gh)
+        .envs(ENV)
+        .env_remove("CAKE_SIGN_PINS")
+        .env_remove("CHITIN_STATE_DIR")
+        .env("XDG_STATE_HOME", &xdg)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("is pinned by sign abcdef012345"), "{}", text(&o));
+    assert_eq!(w.origin_has("bump"), None);
+    assert!(w.posted().is_none());
+}
