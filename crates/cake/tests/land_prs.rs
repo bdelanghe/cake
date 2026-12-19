@@ -398,6 +398,7 @@ impl World {
         let heads = self.heads();
         let mut text = String::new();
         let mut pinned = Vec::new();
+        let mut pins = Vec::new();
         for pr in prs.split(',') {
             let (number, head) = match pr.split_once('@') {
                 Some((n, h)) => (n.parse::<u64>().unwrap(), h.to_string()),
@@ -417,9 +418,11 @@ impl World {
                 }
             };
             text.push_str(&format!("pin: o/r#{number}@{head}\n"));
+            pins.push(json!({"repo": "o/r", "pr": number, "branch": null, "head": head}));
             pinned.push(format!("{number}@{head}"));
         }
         self.approval_record(APPROVAL, &text, "bobby", true, "", 0);
+        self.pins_record(APPROVAL, "approved", Value::Array(pins), "2099-01-01T00:00:00Z");
         pinned.join(",")
     }
 
@@ -901,6 +904,20 @@ fn only_a_verified_non_void_bobby_intent_can_land() {
         let o = apply();
         assert!(!o.status.success() && all(&o).contains(said), "{}", all(&o));
     }
+    // a verdict that names no signer is not Bobby's
+    w.approval_record(APPROVAL, &text, "bobby", true, "", 0);
+    std::fs::write(
+        w.dir.join(format!("chitin-state/{APPROVAL}-verdict.json")),
+        json!({"id": APPROVAL, "ok": true, "text_sha256": cake_core::pins::sha256(&text)})
+            .to_string(),
+    )
+    .unwrap();
+    let o = apply();
+    assert!(
+        !o.status.success() && all(&o).contains("names no signer"),
+        "{}",
+        all(&o)
+    );
     w.approval_record(APPROVAL, &text, "bobby", true, "", 0);
     std::fs::write(w.dir.join("void"), format!("{APPROVAL} # superseded\n")).unwrap();
     let o = apply();
@@ -926,6 +943,15 @@ fn approval_binds_every_queued_pr_to_its_full_head() {
     };
     let pr7 = format!("7@{one}");
     let pr8 = format!("8@{two}");
+    w.pins_record(
+        APPROVAL,
+        "approved",
+        json!([
+            {"repo": "o/r", "pr": 7, "branch": null, "head": one},
+            {"repo": "o/r", "pr": 8, "branch": null, "head": two},
+        ]),
+        "2099-01-01T00:00:00Z",
+    );
     for (text, prs, said) in [
         (
             format!("pin: o/r#{pr7}\n{two}"),
@@ -977,6 +1003,15 @@ fn only_live_pins_records_cover_the_queued_pr() {
             .output()
             .unwrap()
     };
+    // no record at all: cake cannot see that the sign is live
+    std::fs::remove_file(w.dir.join(format!("pins/{APPROVAL}.json"))).unwrap();
+    let o = apply();
+    assert!(
+        !o.status.success() && all(&o).contains("no pins record for this sign"),
+        "{}",
+        all(&o)
+    );
+    assert_eq!(w.signatures(), 0);
     for (state, expires, said) in [
         ("pending", "2099-01-01T00:00:00Z", "not approved yet"),
         ("ran", "2099-01-01T00:00:00Z", "spent or withdrawn"),
@@ -1124,6 +1159,13 @@ fn a_branch_a_live_sign_pins_moves_only_under_that_sign() {
         true,
         "",
         0,
+    );
+    // another live sign over the same head: it passes the gate, and the lock still refuses it
+    w.pins_record(
+        OTHER_APPROVAL,
+        "approved",
+        json!([{"repo": "o/r", "pr": 7, "branch": null, "head": head}]),
+        "2099-01-01T00:00:00Z",
     );
     let mut c = w.cake();
     w.with_approval(&mut c, OTHER_APPROVAL);

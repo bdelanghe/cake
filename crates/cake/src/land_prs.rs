@@ -592,10 +592,10 @@ fn verify_approval(chitin: &str, id: &str, queue: &Queue) -> Result<VerifiedAppr
     if verdict.id != id {
         bail!("chitin verified intent {}, expected {id}", verdict.id);
     }
-    if let Some(signer) = &verdict.signer
-        && signer != crate::approvers::BOBBY
-    {
-        bail!("approval {id} is from {signer}; cake land needs Bobby's approval");
+    match verdict.signer.as_deref() {
+        Some(signer) if signer == crate::approvers::BOBBY => {}
+        Some(signer) => bail!("approval {id} is from {signer}; cake land needs Bobby's approval"),
+        None => bail!("approval {id}: chitin's verdict names no signer; cake land needs Bobby's approval"),
     }
 
     let text = approval_text(id).with_context(|| format!("read signed text for approval {id}"))?;
@@ -603,16 +603,21 @@ fn verify_approval(chitin: &str, id: &str, queue: &Queue) -> Result<VerifiedAppr
         bail!("approval {id}: the stored text does not match the text verified by chitin");
     }
 
-    let record = sign_lock::read(id)?;
-    if let Some(r) = &record {
-        match r.state.as_str() {
-            "approved" | "running" => {}
-            "pending" => bail!("approval {id}: not approved yet"),
-            _ => bail!("approval {id}: spent or withdrawn ({})", r.state),
-        }
-        if r.expired {
-            bail!("approval {id}: expired");
-        }
+    // The sign executor writes a pins record when it queues a sign; a sign cake cannot see is
+    // live is not one it lands under.
+    let Some(r) = sign_lock::read(id)? else {
+        bail!(
+            "approval {id}: no pins record for this sign, so cake cannot see that it is live; \
+             the sign executor writes one when it queues the sign"
+        );
+    };
+    match r.state.as_str() {
+        "approved" | "running" => {}
+        "pending" => bail!("approval {id}: not approved yet"),
+        _ => bail!("approval {id}: spent or withdrawn ({})", r.state),
+    }
+    if r.expired {
+        bail!("approval {id}: expired");
     }
 
     for (number, head) in subjects {
@@ -622,13 +627,9 @@ fn verify_approval(chitin: &str, id: &str, queue: &Queue) -> Result<VerifiedAppr
                 queue.repo
             );
         }
-        if let Some(r) = &record
-            && !r.pins.iter().any(|p| {
-                p.repo == sign_lock::repo_key(&queue.repo)
-                    && p.pr == Some(number)
-                    && p.head == head
-            })
-        {
+        if !r.pins.iter().any(|p| {
+            p.repo == sign_lock::repo_key(&queue.repo) && p.pr == Some(number) && p.head == head
+        }) {
             bail!(
                 "approval {id}: pins record does not pin {}#{number} at {head}",
                 queue.repo
@@ -641,7 +642,7 @@ fn verify_approval(chitin: &str, id: &str, queue: &Queue) -> Result<VerifiedAppr
             id: id.to_string(),
             signer: verdict.signer,
         },
-        pins: record.map(|r| r.pins),
+        pins: Some(r.pins),
     })
 }
 
