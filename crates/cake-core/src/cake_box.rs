@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn home_push_targets_home_bare_repo() -> Result<()> {
-        let push = plan(&["push", "--repo", "home", "scratch/home-1", "--lease", LEASE])?;
+        let push = plan(&[trunk::PUSH_VERB, "--repo", "home", "scratch/home-1", "--lease", LEASE])?;
         assert_eq!(
             push.argv().iter().rev().nth(1).map(String::as_str),
             Some("ssh://work-goal1-claxbot-pay@planar-jump/home/bobby/home.git")
@@ -437,11 +437,11 @@ mod tests {
             push.argv().last().map(String::as_str),
             Some("HEAD:refs/heads/scratch/home-1")
         );
-        assert!(plan(&["push", "--repo", "home", "absorb-wip", "--lease", LEASE]).is_err());
-        assert!(plan(&["push", "--repo", "other", "scratch/home-1", "--lease", LEASE]).is_err());
+        assert!(plan(&[trunk::PUSH_VERB, "--repo", "home", "absorb-wip", "--lease", LEASE]).is_err());
+        assert!(plan(&[trunk::PUSH_VERB, "--repo", "other", "scratch/home-1", "--lease", LEASE]).is_err());
         assert_eq!(
-            plan(&["push", "--repo", "clax", "absorb-wip", "--lease", LEASE])?.argv(),
-            plan(&["push", "absorb-wip", "--lease", LEASE])?.argv(),
+            plan(&[trunk::PUSH_VERB, "--repo", "clax", "absorb-wip", "--lease", LEASE])?.argv(),
+            plan(&[trunk::PUSH_VERB, "absorb-wip", "--lease", LEASE])?.argv(),
         );
         Ok(())
     }
