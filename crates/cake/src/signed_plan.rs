@@ -423,9 +423,59 @@ fn fetch(t: &Target, from: &str, what: &str, branch: &str, kept: &str) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::run_within;
+    use super::{committed_pins, run_within};
+    use crate::signed::Target;
+    use std::path::Path;
     use std::process::Command;
     use std::time::{Duration, Instant};
+
+    fn plain_git(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    }
+
+    fn target(clone: &Path, wip: &str) -> Target {
+        toml::from_str(&format!(
+            "repo = \"o/r\"\nclone = \"{}\"\nwip = \"{wip}\"\nplan = \"cake/live/pr.toml\"\n",
+            clone.display()
+        ))
+        .unwrap()
+    }
+
+    /// A wip with no pins file reads as no pins; a wip git cannot read (a commit that is not
+    /// there, a branch that does not resolve, a commit whose tree object is gone) is refused, never
+    /// read as "no pins", so an order is not served as if the wip pinned nothing.
+    #[test]
+    fn a_wip_git_cannot_read_is_refused_not_read_as_no_pins() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        plain_git(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("cake/live")).unwrap();
+        std::fs::write(r.join("cake/live/pr.toml"), "x\n").unwrap();
+        plain_git(r, &["add", "-A"]);
+        plain_git(r, &["commit", "-q", "-m", "wip"]);
+        let head = plain_git(r, &["rev-parse", "HEAD"]);
+        assert_eq!(committed_pins(&target(r, &head)).unwrap(), None);
+
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        let e = format!("{:#}", committed_pins(&target(r, missing)).unwrap_err());
+        assert!(e.contains("cannot tell whether the pinned wip"), "{e}");
+        let e = format!("{:#}", committed_pins(&target(r, "wip/not-there")).unwrap_err());
+        assert!(e.contains("cannot tell whether the pinned wip"), "{e}");
+
+        // the tree object of the wip commit removed: the commit is there, its tree is not
+        let tree = plain_git(r, &["rev-parse", "HEAD^{tree}"]);
+        std::fs::remove_file(r.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+        let e = format!("{:#}", committed_pins(&target(r, &head)).unwrap_err());
+        assert!(e.contains("cannot tell whether the pinned wip"), "{e}");
+    }
 
     /// A command that ends within the deadline gives back its exit status and its stderr.
     #[test]

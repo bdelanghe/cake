@@ -782,16 +782,38 @@ fn restack_after(
     if above.is_empty() {
         return Ok(0);
     }
+    // the pinned git, sealed, with the pinned gh and ssh for transport (pinned_tools)
+    let home = account_home()?;
     let git = |a: &[&str]| -> Result<()> {
-        let st = std::process::Command::new("git")
+        let st = cake_core::pinned_tools::transport_git(&home)?
             .arg("-C")
             .arg(repo)
             .args(a)
+            .stdin(std::process::Stdio::null())
             .status()?;
         if !st.success() {
             bail!("git {}", a.join(" "));
         }
         Ok(())
+    };
+    // where the push policy requires a signature (by --github-repo or by the remote's URL), a
+    // restacked head is pushed only if the Verifier passes it (land_prs::restacked_may_push)
+    let gh_repo = arg(args, "--github-repo", "");
+    let policy = push_policy::Policy::compiled()?;
+    let url = {
+        let o = cake_core::pinned_tools::sealed_git(&home)?
+            .arg("-C")
+            .arg(repo)
+            .args(["remote", "get-url", remote.as_str()])
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        if !o.status.success() {
+            bail!(
+                "restack: the URL of {remote} cannot be read: {}; nothing was pushed",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
     };
     let mut refs = vec![format!("+refs/heads/{trunk}:refs/remotes/{remote}/{trunk}")];
     refs.extend(
@@ -819,6 +841,9 @@ fn restack_after(
             );
             break;
         };
+        land_prs::restacked_may_push(&policy, &gh_repo, &url, &new, || {
+            signature_check()?.verify(repo, &new).map(|_| ())
+        })?;
         let push = cake_core::trunk::push_args(
             &format!("restack #{}", p.number),
             &cake_core::trunk::Push {
@@ -3159,21 +3184,14 @@ fn main() -> Result<()> {
                 (true, Some(_)) => Some(get(format!("/repos/{gh_repo}/pulls/{landing_pr}"))),
                 _ => None,
             };
-            let empathic = |r: &str| {
-                r.split('/')
-                    .next()
-                    .is_some_and(|o| o.eq_ignore_ascii_case("empathic"))
-            };
             // a read that failed, or that does not say whose repository this is, is held to the
-            // gate too: not knowing is not a way around it
-            let gated = empathic(&gh_repo)
-                || cake_sign::repo_name(&gh_repo).is_err()
-                || seen.as_ref().is_some_and(|s| {
-                    s.as_ref()
-                        .ok()
-                        .and_then(|p| p["base"]["repo"]["full_name"].as_str())
-                        .is_none_or(empathic)
-                });
+            // gate too: not knowing is not a way around it. Every repository the push policy
+            // requires a signature for is gated, not only `empathic` (land_prs.rs)
+            let gated = land_prs::merge_needs_bobbys_signature(
+                &push_policy::Policy::compiled()?,
+                &gh_repo,
+                seen.as_ref().map(|s| s.as_ref()),
+            );
             if let (Some(seen), Some(req), true) = (seen, landing.request.as_mut(), gated) {
                 use anyhow::Context;
                 let no = format!(
@@ -3394,7 +3412,8 @@ fn main() -> Result<()> {
             let mut restacked = 0;
             if apply && result["status"] == "merged" {
                 restacked =
-                    restack_after(&repo, &args, &client, &trunk, &open, &landing.steps, landed_to)?;
+                    restack_after(&repo, &args, &client, &trunk, &open, &landing.steps, landed_to)
+                        .context("the landing merged; the pull requests above it were not restacked")?;
             }
             let more = landing
                 .steps
