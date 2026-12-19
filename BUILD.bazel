@@ -1,0 +1,35 @@
+load("//tools/cargo:defs.bzl", "cargo_test")
+
+# The workspace as the tests see it: every file but the build outputs and git's own.
+filegroup(
+    name = "workspace_srcs",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            ".git/**",
+            "bazel-*/**",
+            "target/**",
+            "cake-out/**",
+            "site/out/**",
+            "**/node_modules/**",
+        ],
+    ),
+    visibility = ["//tools/cargo:__subpackages__"],
+)
+
+# The same cargo runs as .github/workflows/check.yml's test jobs, one Bazel test each. On Buildbarn:
+#   bazel test //... --config=remote
+cargo_test(name = "cake_sign", args = ["-p", "cake-sign"])
+cargo_test(name = "cake_sign_test_signers", args = ["-p", "cake-sign", "--features", "test-signers"])
+cargo_test(name = "cake_sign_passkey", args = ["-p", "cake-sign", "--features", "test-signers,passkey"])
+cargo_test(name = "land_sign", args = ["-p", "cake", "--test", "land_sign"])
+cargo_test(name = "land_sign_test_signers", args = ["-p", "cake", "--test", "land_sign", "--features", "test-signers"])
+cargo_test(name = "land_sign_passkey", args = ["-p", "cake", "--test", "land_sign", "--features", "test-signers,passkey"])
+cargo_test(
+    name = "standing",
+    args = ["-p", "cake", "--test", "stand_all", "--test", "stand_push", "--test", "stand", "--test", "watch", "--test", "ui"],
+)
+cargo_test(name = "standing_unit", args = ["-p", "cake", "--bin", "cake", "--", "wip_push::", "standing::"])
+
+# Every test of every crate: not in CI today, so not in //... until it is green.
+cargo_test(name = "workspace", args = ["--workspace"], tags = ["manual"])

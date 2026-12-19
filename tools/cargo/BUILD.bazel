@@ -1,0 +1,20 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["cargo_test.sh"])
+
+# The toolchain for the platform the test runs on: Linux on Buildbarn's workers, macOS on a Mac.
+alias(
+    name = "toolchain_root",
+    actual = select({
+        "@platforms//os:linux": "@rust_linux_x86_64//:ROOT",
+        "@platforms//os:macos": "@rust_darwin_aarch64//:ROOT",
+    }),
+)
+
+alias(
+    name = "toolchain",
+    actual = select({
+        "@platforms//os:linux": "@rust_linux_x86_64//:files",
+        "@platforms//os:macos": "@rust_darwin_aarch64//:files",
+    }),
+)

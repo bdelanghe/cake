@@ -1,0 +1,18 @@
+"cake: its cargo tests as Bazel tests, so they can run on Buildbarn's workers (tools/cargo)"
+
+module(name = "cake")
+
+bazel_dep(name = "rules_shell", version = "0.10.0")
+bazel_dep(name = "platforms", version = "1.0.0")
+
+cargo = use_extension("//tools/cargo:extensions.bzl", "cargo")
+cargo.vendor(manifests = [
+    "//:Cargo.toml",
+    "//:crates/cake/Cargo.toml",
+    "//:crates/cake-core/Cargo.toml",
+    "//:crates/cake-gh/Cargo.toml",
+    "//:crates/cake-gh-gen/Cargo.toml",
+    "//:crates/cake-sign/Cargo.toml",
+    "//:crates/jj-verbs/Cargo.toml",
+])
+use_repo(cargo, "cargo_vendor", "rust_darwin_aarch64", "rust_linux_x86_64")

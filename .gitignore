@@ -1,3 +1,5 @@
 target
 cake-out
 site/out
+/bazel-*
+/user.bazelrc
