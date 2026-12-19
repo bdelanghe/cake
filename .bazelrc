@@ -6,6 +6,9 @@ try-import %workspace%/tools/barnburner/bazelrc
 
 # cake's cargo tests: --config=cargo is the only thing that lets Bazel download the pinned Rust
 # toolchain (static.rust-lang.org) and vendor crates (crates.io). Without it those repos are stubs.
+# The default pins it to 0, so a CAKE_CARGO_FETCH=1 inherited from the shell can't turn downloads on
+# (--repo_env beats the inherited environment); --config=cargo expands later on the line and wins.
+common --repo_env=CAKE_CARGO_FETCH=0
 common:cargo --repo_env=CAKE_CARGO_FETCH=1
 
 try-import %workspace%/user.bazelrc

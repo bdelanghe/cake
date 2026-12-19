@@ -35,6 +35,7 @@ _REPOS = {
 # Network is opt-in: these repos download only when the build names --config=cargo
 # (which sets --repo_env=CAKE_CARGO_FETCH=1). Without it they are stubs whose ROOT
 # fails to build with a message, so plain Bazel resolution never fetches Rust or crates.
+# .bazelrc pins the value to 0 by default, so an inherited shell value cannot enable it.
 _GATE = "CAKE_CARGO_FETCH"
 
 def _stub(rctx, what):

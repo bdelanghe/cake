@@ -191,7 +191,7 @@
   "moduleExtensions": {
     "//tools/cargo:extensions.bzl%cargo": {
       "general": {
-        "bzlTransitiveDigest": "F4GN9QIe27umXIbJQS8dqjqboD8tK98ALM709Kg9m6w=",
+        "bzlTransitiveDigest": "u0mRRb633AU3x4SkX7x1H9yJPxe0OgUkYlbWDW4nJb4=",
         "usagesDigest": "XM3mYnD9VlpUZqnT2Wif5JdbHY3wQaGZmSHfuGB0Dak=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
