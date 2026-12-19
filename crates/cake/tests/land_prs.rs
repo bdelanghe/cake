@@ -323,12 +323,29 @@ impl World {
     /// A branch on origin: `from` (a branch of the seed checkout) plus one unsigned commit that
     /// writes `files`. The commit.
     fn branch(&self, name: &str, from: &str, files: &[(&str, &str)], subject: &str) -> String {
+        self.branch_as(name, from, files, subject, false)
+    }
+
+    /// [`Self::branch`], with the commit signed by the pinned key.
+    fn signed_branch(&self, name: &str, from: &str, files: &[(&str, &str)], subject: &str) -> String {
+        self.branch_as(name, from, files, subject, true)
+    }
+
+    fn branch_as(
+        &self,
+        name: &str,
+        from: &str,
+        files: &[(&str, &str)],
+        subject: &str,
+        signed: bool,
+    ) -> String {
         self.git(&self.seed, &["checkout", "-q", "-B", name, from]);
         for (file, text) in files {
             std::fs::write(self.seed.join(file), text).unwrap();
         }
         self.git(&self.seed, &["add", "-A"]);
-        self.git(&self.seed, &["commit", "-q", "-m", subject]);
+        let sign = if signed { "-S" } else { "--no-gpg-sign" };
+        self.git(&self.seed, &["commit", "-q", sign, "-m", subject]);
         self.git(
             &self.seed,
             &[
@@ -1219,7 +1236,8 @@ fn a_gh_host_that_is_not_github_com_is_refused() {
 #[test]
 fn a_heads_file_from_the_script_makes_a_child_of_a_script_landed_parent_stacked() {
     let w = world();
-    let one = w.branch("stack/one", "main", &[("one.txt", "1\n")], "add one");
+    // 7's head is signed by the pinned key: a parent merged at any other head has not landed
+    let one = w.signed_branch("stack/one", "main", &[("one.txt", "1\n")], "add one");
     w.branch("stack/two", "stack/one", &[("two.txt", "2\n")], "add two");
     // the script's landing of 7: its change on main as one commit, and the pull request merged
     let landed = w.branch("main", "main", &[("one.txt", "1\n")], "Add one (#7)");
@@ -1250,6 +1268,39 @@ fn a_heads_file_from_the_script_makes_a_child_of_a_script_landed_parent_stacked(
     assert_eq!(v["prs"][0]["stacked_on"], 7, "{v}");
     assert_eq!(v["prs"][0]["state"], "would-sign");
     assert_eq!(v["prs"][0]["detail"], "1 file, +1 -0; signed at the start");
+}
+
+/// The same state, but 7's merged head is not signed by the pinned key. A parent merged at a
+/// head nobody verified has not landed: 8 stops and nothing is signed or written.
+#[test]
+fn a_script_landed_parent_whose_head_is_not_signed_has_not_landed() {
+    let w = world();
+    let one = w.branch("stack/one", "main", &[("one.txt", "1\n")], "add one");
+    w.branch("stack/two", "stack/one", &[("two.txt", "2\n")], "add two");
+    let landed = w.branch("main", "main", &[("one.txt", "1\n")], "Add one (#7)");
+    w.pr(7, "Add one", "stack/one", "main", false);
+    w.set(7, "state", "merged");
+    w.set(7, "head", &one);
+    w.set(7, "merge_commit", &landed);
+    w.pr(8, "Add two", "stack/two", "main", false);
+    let heads = w.dir.join("landed-heads");
+    std::fs::write(&heads, format!("7 {one}\n")).unwrap();
+
+    let o = w.land(&[
+        "--github-repo",
+        "o/r",
+        "--prs",
+        "8",
+        "--heads-from",
+        &heads.to_string_lossy(),
+    ]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        all(&o).contains("pull request 7, which has not landed on main"),
+        "{}",
+        all(&o)
+    );
+    assert!(w.writes().is_empty(), "{:?}", w.writes());
 }
 
 /// GitHub answers the re-point with a 200 and does not do it (the stand-in ignores the PATCH).
