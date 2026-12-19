@@ -47,10 +47,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use cake_core::trunk;
+use cake_core::{sign_lock, trunk};
 use cake_gh::land::Run;
 
-use crate::runs::{self, Recorder};
+use crate::runs::{self, LandApproval, Recorder};
 
 pub const LANDED: &str = "landed";
 pub const ALREADY_LANDED: &str = "already-landed";
@@ -65,7 +65,7 @@ pub const NOT_REACHED: &str = "not-reached";
 /// resumes it at the wait for checks, on the commit it already signed and pushed.
 pub const PARKED: &str = "parked";
 
-const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--approval ID] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--approval ID] [--signer git|github] [--github gh]";
+const USAGE: &str = "usage: cake land --queue <file.toml> [--approval ID] [--chitin PATH] [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--approval ID] [--chitin PATH] [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]";
 
 // ---------------------------------------------------------------- who signs
 
@@ -446,6 +446,227 @@ pub fn is_queued_head(records: &[Record], pr: u64, head: &str, queued: &str) -> 
         }
     }
     false
+}
+
+/// The exact pending intent id, never a delivered message id or an abbreviation.
+fn approval_id(args: &[String], apply: bool) -> Result<Option<&str>> {
+    if args.iter().any(|a| a == "--under-sign") {
+        bail!("--under-sign was replaced by --approval <intent id>; nothing was done");
+    }
+    let mut flags = args.iter().enumerate().filter(|(_, a)| *a == "--approval");
+    let Some((i, _)) = flags.next() else {
+        if apply {
+            bail!("cake land --apply needs --approval <the sign it carries out>; nothing was done");
+        }
+        return Ok(None);
+    };
+    let id = args.get(i + 1).map(String::as_str).unwrap_or_default();
+    if id.len() != 12
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        bail!("--approval takes the full 12-hex chitin intent id in lowercase; nothing was done");
+    }
+    if flags.next().is_some() {
+        bail!("give --approval once; nothing was done");
+    }
+    Ok(Some(id))
+}
+
+#[derive(Deserialize)]
+struct IntentVerdict {
+    id: String,
+    ok: bool,
+    reason: Option<String>,
+    signer: Option<String>,
+    text_sha256: Option<String>,
+}
+
+struct VerifiedApproval {
+    identity: LandApproval,
+    pins: Option<Vec<sign_lock::Pin>>,
+}
+
+/// From chitin/src/paths.ts. The text is used only if its digest matches the verifier's verdict.
+fn approval_text(id: &str) -> Result<String> {
+    let env = |key| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let state = env("CHITIN_STATE_DIR")
+        .or_else(|| env("XDG_STATE_HOME").map(|p| p.join("chitin")))
+        .or_else(|| env("HOME").map(|p| p.join(".local/state/chitin")))
+        .context("cannot locate chitin's approval records")?;
+    let path = state.join("approved").join(format!("{id}.json"));
+    let record: Value = serde_json::from_slice(&std::fs::read(&path)?)
+        .with_context(|| format!("parse {}", path.display()))?;
+    if record["id"].as_str() != Some(id) {
+        bail!(
+            "the approval record at {} does not name {id}",
+            path.display()
+        );
+    }
+    record["frame"]["text"]
+        .as_str()
+        .map(str::to_string)
+        .with_context(|| format!("no signed text in {}", path.display()))
+}
+
+/// Match pin lines with the sign executor's grammar. The repo must equal the validated queue
+/// repo (case insensitive), the PR number is canonical decimal, and the SHA is lowercase.
+fn binds_pr(text: &str, repo: &str, pr: u64, head: &str) -> bool {
+    let suffix = format!("#{pr}");
+    let mut matched = false;
+    for line in text.split('\n') {
+        let Some((name, sha)) = line.strip_prefix("pin: ").and_then(|s| s.split_once('@')) else {
+            continue;
+        };
+        if sha.len() != 40
+            || !sha
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            continue;
+        }
+        if name
+            .strip_suffix(&suffix)
+            .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+        {
+            if sha != head {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
+}
+
+fn command_detail(output: &std::process::Output) -> String {
+    let message = if output.stderr.is_empty() {
+        &output.stdout
+    } else {
+        &output.stderr
+    };
+    format!(
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(message).trim()
+    )
+}
+
+fn verify_approval(chitin: &str, id: &str, queue: &Queue) -> Result<VerifiedApproval> {
+    let (path, void) = crate::approval_void_list()?;
+    crate::accept::not_void(&void, &path, id)?;
+
+    let mut verify = Command::new(chitin);
+    verify.args(["intent", "verify", id]);
+    let mut subjects = Vec::with_capacity(queue.prs.len());
+    for e in &queue.prs {
+        let Some(head) = e.head.as_deref().filter(|h| h.len() == 40) else {
+            bail!(
+                "{}#{}: --approval needs a pinned 40-hex head",
+                queue.repo,
+                e.number
+            );
+        };
+        subjects.push((e.number, head));
+        verify.args(["--subject", &format!("git:{head}")]);
+    }
+    let output = verify
+        .arg("--json")
+        .stdin(Stdio::null())
+        .output()
+        .context("run chitin intent verify")?;
+    let verdict: IntentVerdict = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "invalid verdict from chitin intent verify ({})",
+            command_detail(&output)
+        )
+    })?;
+    if !output.status.success() || !verdict.ok {
+        let reason = verdict.reason.unwrap_or_else(|| command_detail(&output));
+        let prs: Vec<String> = subjects
+            .iter()
+            .filter(|(_, head)| reason.contains(&format!("git:{head}")))
+            .map(|(number, _)| format!("{}#{number}", queue.repo))
+            .collect();
+        if prs.is_empty() {
+            bail!("approval {id} refused by chitin: {reason}");
+        }
+        bail!(
+            "approval {id} refused by chitin for {}: {reason}",
+            prs.join(", ")
+        );
+    }
+    if verdict.id != id {
+        bail!("chitin verified intent {}, expected {id}", verdict.id);
+    }
+    match verdict.signer.as_deref() {
+        Some(signer) if signer == crate::approvers::BOBBY => {}
+        Some(signer) => bail!("approval {id} is from {signer}; cake land needs Bobby's approval"),
+        None => bail!("approval {id}: chitin's verdict names no signer; cake land needs Bobby's approval"),
+    }
+
+    let text = approval_text(id).with_context(|| format!("read signed text for approval {id}"))?;
+    if verdict.text_sha256.as_deref() != Some(cake_core::pins::sha256(&text).as_str()) {
+        bail!("approval {id}: the stored text does not match the text verified by chitin");
+    }
+
+    // The sign executor writes a pins record when it queues a sign; a sign cake cannot see is
+    // live is not one it lands under.
+    let Some(r) = sign_lock::read(id)? else {
+        bail!(
+            "approval {id}: no pins record for this sign, so cake cannot see that it is live; \
+             the sign executor writes one when it queues the sign"
+        );
+    };
+    match r.state.as_str() {
+        "approved" | "running" => {}
+        "pending" => bail!("approval {id}: not approved yet"),
+        _ => bail!("approval {id}: spent or withdrawn ({})", r.state),
+    }
+    if r.expired {
+        bail!("approval {id}: expired");
+    }
+
+    for (number, head) in subjects {
+        if !binds_pr(&text, &queue.repo, number, head) {
+            bail!(
+                "approval {id}: signed text does not pin {}#{number} at {head}",
+                queue.repo
+            );
+        }
+        if !r.pins.iter().any(|p| {
+            p.repo == sign_lock::repo_key(&queue.repo) && p.pr == Some(number) && p.head == head
+        }) {
+            bail!(
+                "approval {id}: pins record does not pin {}#{number} at {head}",
+                queue.repo
+            );
+        }
+    }
+
+    Ok(VerifiedApproval {
+        identity: LandApproval {
+            id: id.to_string(),
+            signer: verdict.signer,
+        },
+        pins: Some(r.pins),
+    })
+}
+
+fn mark_ran(chitin: &str, id: &str) -> Result<()> {
+    let output = Command::new(chitin)
+        .args(["pins", "mark", id, "ran"])
+        .stdin(Stdio::null())
+        .output()
+        .context("run chitin pins mark")?;
+    if !output.status.success() {
+        bail!("{}", command_detail(&output));
+    }
+    Ok(())
 }
 
 /// The newest run of each check name in a check-runs list (`{check_runs: [...]}`; run ids grow,
@@ -1151,6 +1372,8 @@ pub struct Report {
     pub why: Option<String>,
     pub apply: bool,
     pub prs: Vec<Outcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<LandApproval>,
 }
 
 impl Report {
@@ -1629,6 +1852,11 @@ struct Land {
     merged_as: BTreeMap<u64, String>,
     /// the run's record (`cake runs` reads it)
     rec: std::rc::Rc<Recorder>,
+    /// the verified sign this run carries out (`--approval`): the one writer allowed on a branch it
+    /// pins (`cake_core::sign_lock`)
+    under: Option<String>,
+    approval_signer: Option<String>,
+    approval_pins: Option<Vec<sign_lock::Pin>>,
     /// who signs (`--signer`)
     signer: Signer,
     /// the account gh acts as, with `--signer github` (GitHub signs as it)
@@ -2001,6 +2229,9 @@ impl Land {
                 "head": head,
                 "signed_head": signed,
                 "detail": detail,
+                "approval": self.under.as_ref().map(|id| json!({
+                    "id": id, "signer": self.approval_signer,
+                })),
             }),
         )
     }
@@ -2041,6 +2272,7 @@ impl Land {
             }
             return Ok(true);
         }
+        self.approved_branch(o, view)?;
         self.landable(view)?;
         if let Some(queued) = &o.queued_head
             && !is_queued_head(&self.records, o.number, &view.head, queued)
@@ -2079,6 +2311,28 @@ impl Land {
             }
         }
         Ok(false)
+    }
+
+    fn approved_branch(&self, o: &Outcome, view: &View) -> std::result::Result<(), Stop> {
+        if let Some(pins) = &self.approval_pins
+            && !pins.iter().any(|p| {
+                p.repo == sign_lock::repo_key(&self.hub.repo)
+                    && p.pr == Some(o.number)
+                    && Some(p.head.as_str()) == o.queued_head.as_deref()
+                    && p.branch
+                        .as_deref()
+                        .is_none_or(|b| b == sign_lock::branch_key(&view.branch))
+            })
+        {
+            return Err(stopped(format!(
+                "approval {}: pins record does not cover {}#{} on branch {}",
+                self.under.as_deref().unwrap_or_default(),
+                self.hub.repo,
+                o.number,
+                view.branch
+            )));
+        }
+        Ok(())
     }
 
     /// Has pull request `m` landed on the trunk as `onto` has it? Merged is not enough: its base
@@ -2407,6 +2661,16 @@ impl Land {
         // a branch the guard would refuse costs no signature
         trunk::refuse("cake land", &view.branch, &self.trunks)
             .map_err(|e| acting(format!("{e:#}")))?;
+        // nor a branch a live sign pins: it moves only under that sign (`--approval`), from
+        // exactly the head the sign pins (cake_core::sign_lock)
+        cake_core::sign_lock::refuse(
+            "cake land",
+            &self.hub.repo,
+            &view.branch,
+            head,
+            self.under.as_deref(),
+        )
+        .map_err(|e| acting(format!("{e:#}")))?;
         let text = self
             .message_for(n, &view.title, head, onto, &built.base)
             .map_err(|e| acting(format!("{e:#}")))?;
@@ -2462,7 +2726,17 @@ impl Land {
         )
         .map_err(|e| acting(format!("{e:#}")))?;
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        let o = self.git.raw(&argv).map_err(|e| acting(format!("{e:#}")))?;
+        // the fleet pre-push hook reads the same pins: it lets this push through only as the sign's
+        // own (CAKE_UNDER_SIGN), from the head the sign pins
+        let mut push = self.git.cmd();
+        push.args(&argv).stdin(Stdio::null());
+        if let Some(sign) = &self.under {
+            push.env(cake_core::sign_lock::UNDER_ENV, sign);
+        }
+        let o = push
+            .output()
+            .with_context(|| format!("run git {}", argv.join(" ")))
+            .map_err(|e| acting(format!("{e:#}")))?;
         if !o.status.success() {
             let err = String::from_utf8_lossy(&o.stderr);
             // why it was refused is read from the remote, not from git's words: the lease was on
@@ -3102,6 +3376,7 @@ impl Land {
         self.repoint(n, &view)?;
         self.wait_for_checks(n, &new)?;
         let again = self.hub.view(n)?;
+        self.approved_branch(o, &again)?;
         if again.draft {
             self.mark_ready(n, &again)?;
             eprintln!("{n}: waiting 15 seconds for GitHub to start the checks of the ready pull request");
@@ -3113,6 +3388,7 @@ impl Land {
         self.wait_for_checks(n, &new)?;
         // the merge goes where the pull request points: read that once more
         let last = self.hub.view(n)?;
+        self.approved_branch(o, &last)?;
         if last.base != self.trunk {
             return Err(stopped(format!(
                 "its base is {} just before the merge, not {}. It is not merged; the signed commit stays on its branch",
@@ -3264,7 +3540,8 @@ pub fn detach(args: &[String]) -> Result<()> {
             "--detach needs --apply: a dry run is quick and stays in the foreground; nothing was done"
         );
     }
-    for f in ["--queue", "--prs", "--github-repo"] {
+    approval_id(args, true)?;
+    for f in ["--queue", "--prs", "--github-repo", "--chitin"] {
         crate::valued(args, f)?;
     }
     let queue = load_queue(args)?;
@@ -3276,6 +3553,9 @@ pub fn detach(args: &[String]) -> Result<()> {
 
 fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     let has = |f: &str| args.iter().any(|a| a == f);
+    let apply = has("--apply");
+    let id = approval_id(args, apply)?;
+    let chitin = crate::chitin_binary(args)?;
     for f in [
         "--queue",
         "--prs",
@@ -3314,7 +3594,6 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     if has("--at") {
         pin_heads(&mut queue, &crate::arg(args, "--at", ""))?;
     }
-    let apply = has("--apply");
     // one live run per repo, whoever started it: refused before the run has a record. The
     // repo's lock is held for the whole run, until its end is written (the record holds it), so
     // two runs that start together cannot both get past the record check (neither has written
@@ -3325,6 +3604,24 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     }
     // the queue is known: from here the run has a record (`cake runs`)
     rec.begin(&queue.repo, queue.prs.len());
+    let approval = id
+        .map(|id| verify_approval(&chitin, id, &queue))
+        .transpose()?;
+    if let Some(verified) = &approval {
+        rec.approval(verified.identity.clone());
+        if !apply && !has("--json") {
+            eprintln!(
+                "approval {} verified by chitin{}",
+                verified.identity.id,
+                verified
+                    .identity
+                    .signer
+                    .as_ref()
+                    .map_or_else(String::new, |s| format!(" (signed by {s})"))
+            );
+        }
+    }
+    let (identity, pins) = approval.map_or((None, None), |a| (Some(a.identity), a.pins));
     let github = crate::github_base(args);
     let state = if has("--state") {
         PathBuf::from(crate::arg(args, "--state", ""))
@@ -3450,6 +3747,9 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         lines: !as_json,
         merged_as: BTreeMap::new(),
         rec: rec.clone(),
+        under: id.map(str::to_string),
+        approval_signer: identity.as_ref().and_then(|a| a.signer.clone()),
+        approval_pins: pins,
         signer,
         viewer,
         approved,
@@ -3463,7 +3763,19 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         why: queue.why.clone(),
         apply,
         prs,
+        approval: identity,
     };
+    // Mark the sign once the queue has completed, so a partially landed queue can resume.
+    if apply
+        && report.ok()
+        && report.prs.iter().any(|o| o.state == LANDED)
+        && let Some(id) = id
+        && let Err(e) = mark_ran(&chitin, id)
+    {
+        let warning = format!("landed under approval {id}, but could not mark it ran: {e:#}");
+        eprintln!("{warning}");
+        rec.approval_mark_error(warning);
+    }
     if as_json {
         crate::out(&format!("{}\n", serde_json::to_value(&report)?));
     } else if !apply {
@@ -3478,9 +3790,13 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
             .filter(|o| o.state != LANDED && o.state != ALREADY_LANDED)
             .map(|o| (o.number, o.queued_head.clone().unwrap_or_else(|| o.head.clone())))
             .collect();
+        let mut command_args = args.to_vec();
+        if id.is_none() {
+            command_args.extend(["--approval".to_string(), "<intent id>".to_string()]);
+        }
         crate::out(&format!(
             "dry run: nothing was signed, pushed or merged; to act: {}\n",
-            apply_command(args, &read)
+            apply_command(&command_args, &read)
         ));
     }
     if let Some(o) = report.first_not_ok() {
@@ -4279,6 +4595,7 @@ mod tests {
             why: None,
             apply: false,
             prs: vec![o],
+            approval: None,
         };
         assert!(!report.ok());
         let v = serde_json::to_value(&report).unwrap();
@@ -4314,6 +4631,7 @@ mod tests {
             trunk: "main".to_string(),
             why: None,
             apply,
+            approval: None,
             prs: states
                 .iter()
                 .map(|s| {

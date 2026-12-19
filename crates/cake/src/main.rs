@@ -106,7 +106,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   passkeys [status] | passkeys grant [--days 1..90] [--all] [--add NAME]... [--drop NAME]...   only in a build with the `passkey` feature (the packaged cake refuses): which passkeys may approve a landing: a passkey chitin registered approves none until a grant names it. grant asks Touch ID ONCE and writes the grant (CAKE_SIGN_GRANT, default ~/.local/state/cake/land-sign/passkeys.grant.json), good for at most 90 days. With nothing after it, it renews the passkeys of the grant in that file and no other (the text names that grant by its start, since an older one could have been put back); --add and --drop each name one passkey by its short hash ('#1a2b3c4d'), its id, or its whole label when only one has it, never by the shortened label shown (after a revocation use the hash); --all names every registered, endorsed one (the first grant needs --all or --add). Two passkeys whose labels would read the same in the prompt are never granted together. The prompt gives the count, each label with a short hash, start (always now) and end in UTC, and which grant it renews or changes: read it in the Touch ID prompt, not in the terminal, and cancel if the start is not this minute. A grant that starts before the time compiled into cake (GRANT_NOT_BEFORE) counts for nothing; raising that time ends every grant that has started, not one signed with a later start. With no word, passkeys reads who may approve and until when. A landing that bypasses branch rules takes Touch ID, never a passkey; every passkey landing prints a NOTICE line and carries it in the audit record and the squash commit message (docs/landing.md)
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) one PR at a time from the bottom, each with one squash merge-async (expected head sha); a dry run unless --apply
-  land --queue FILE | land --github-repo o/r --prs N,N@HEAD,... [--apply [--detach]] [--one-at-a-time] [--json] [--state D] [--heads-from FILE]... [--github gh]   land ordinary pull requests (not a plan's slices) in the order given, where the default branch requires signed commits and squash merges: each one's change becomes ONE commit on the default branch's tip, signed by your own git signing configuration (git commit-tree -S; cake passes no key and signs no other way), pushed to the pull request's branch with a lease on the head it was read at, then its checks are waited for (every check of exactly that commit, each check the rules require), it is marked ready, and GitHub squash-merges exactly that commit; never a push to the default branch, never bypass_rules. FILE is TOML: repo = 'o/r', an optional why, and [[pr]] tables of number, an optional why and an optional head (the full commit id it was queued at; N@HEAD with --prs): a head that moved since stops that pull request before a signature. A pull request whose base is not the default branch lands only as the child of one that landed or is earlier in the queue. With --apply every pull request that can be is signed at the start, back to back (--one-at-a-time: each when it is reached); the first failure stops the run and a second run skips what landed. --heads-from FILE (repeatable) reads the old landing script's '<pr> <original head>' lines, so a child of a pull request the script landed is seen as stacked. One line per pull request, result first, printed when it is known; state in D (default $XDG_STATE_HOME/cake-land/<owner>-<name>), one run at a time (D/lock); a dry run unless --apply, and the dry run's last line names the exact --apply command. Each such run also writes a record, $RUNS_DIR (default ~/.local/state/runs)/<UTC stamp>-cake-land.json, rewritten at each step; a record, or a repo lock, that cannot be written is said once and never stops the run; a wait says what it waits for at least once a minute; a second live --apply run on the same repo is refused with the live run's id and pid (an --apply run holds $RUNS_DIR/<owner>+<name>.lock until its end is written); --detach (needs --apply) claims the record and $RUNS_DIR/logs/<id>.out under one id, starts the same run again in a session of its own, writing its record and output there, waits up to two seconds for it to get past its locks and prints one line (exit 1 when the run ended without a record, or its record says it stopped)
+  land --queue FILE | land --github-repo o/r --prs N,N@HEAD,... [--approval ID] [--chitin PATH] [--apply [--detach]] [--one-at-a-time] [--json] [--state D] [--heads-from FILE]... [--github gh]   land ordinary pull requests (not a plan's slices) in the order given, where the default branch requires signed commits and squash merges: each one's change becomes ONE commit on the default branch's tip, signed by your own git signing configuration (git commit-tree -S; cake passes no key and signs no other way), pushed to the pull request's branch with a lease on the head it was read at, then its checks are waited for (every check of exactly that commit, each check the rules require), it is marked ready, and GitHub squash-merges exactly that commit; never a push to the default branch, never bypass_rules. Apply requires --approval with the full 12-hex chitin intent id and a queued head for every PR. A branch a live sign pins (the sign executor's pins, CAKE_SIGN_PINS, default ~/.local/state/chitin/pins) is refused unless --approval uses the same exact id as the pins file and the head read is the one it pins: the sign's lander is the one writer, and every other cake push (serve, stand, restack) is refused there. FILE is TOML: repo = 'o/r', an optional why, and [[pr]] tables of number, an optional why and an optional head (the full commit id it was queued at; N@HEAD with --prs): a head that moved since stops that pull request before a signature. A pull request whose base is not the default branch lands only as the child of one that landed or is earlier in the queue. With --apply every pull request that can be is signed at the start, back to back (--one-at-a-time: each when it is reached); the first failure stops the run and a second run skips what landed. --heads-from FILE (repeatable) reads the old landing script's '<pr> <original head>' lines, so a child of a pull request the script landed is seen as stacked. One line per pull request, result first, printed when it is known; state in D (default $XDG_STATE_HOME/cake-land/<owner>-<name>), one run at a time (D/lock); a dry run unless --apply, and the dry run's last line names the exact --apply command. Each such run also writes a record, $RUNS_DIR (default ~/.local/state/runs)/<UTC stamp>-cake-land.json, rewritten at each step; a record, or a repo lock, that cannot be written is said once and never stops the run; a wait says what it waits for at least once a minute; a second live --apply run on the same repo is refused with the live run's id and pid (an --apply run holds $RUNS_DIR/<owner>+<name>.lock until its end is written); --detach (needs --apply) claims the record and $RUNS_DIR/logs/<id>.out under one id, starts the same run again in a session of its own, writing its record and output there, waits up to two seconds for it to get past its locks and prints one line (exit 1 when the run ended without a record, or its record says it stopped)
   runs [tail ID | stop ID]   list the run records `land --queue` / `--prs` wrote in $RUNS_DIR (default ~/.local/state/runs), one plain line per run, newest first: id, state, mode, the pull request it is at, landed and skipped of the total, last update, and the last line of its log when it has one; a run whose state is still running but whose pid is gone, or is another process now (its start time is not the recorded one), is marked stale; read-only, no GitHub call; tail ID prints one run's line and the last 40 lines of its log; stop ID sends SIGTERM to a live run's process group, only for the run's owner
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes (that is stand --push, below), never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
   stand [--merge|--rebase] [--repo R] [--wip B] [--onto REF] [--apply]   a branch that is not wip/* (a pull request's) is stood by a merge, not a rebase, so its signed commits stay as they are: one merge commit of the stand into it, the merge GitHub will see (no .gitattributes merge driver); a conflicted file both sides declare merge=union keeps both sides' records (the stand's, then the branch's additions), any other conflict is refused, and so is a local branch behind its remote copy; --apply moves only the local branch (a fast-forward), sends nothing. --merge or --rebase picks either way on any branch
@@ -706,16 +706,17 @@ fn derived_wants(
     Ok((ws, held))
 }
 
-/// The approval `id`, refused when it is in the void list (`CAKE_VOID_APPROVALS`, default
-/// `~/.lobby/ops/cake-home/VOID_APPROVALS`: one id prefix per line, `#` comments) before and after
-/// it resolves: an approval given by mistake or superseded lands nothing, though its signature verifies.
-/// A list that cannot be read refuses every approval (`accept::void_list`).
-fn approval(
-    chitin: &str,
-    state: &std::path::Path,
-    id: &str,
-    signers: &[&str],
-) -> Result<accept::Approval> {
+fn chitin_binary(args: &[String]) -> Result<String> {
+    valued(args, "--chitin")?;
+    Ok(arg(
+        args,
+        "--chitin",
+        &std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into()),
+    ))
+}
+
+/// The void list can take back an approval even when its signature still verifies.
+fn approval_void_list() -> Result<(String, String)> {
     let named = std::env::var("CAKE_VOID_APPROVALS").ok();
     let path = named.clone().unwrap_or_else(|| {
         format!(
@@ -724,6 +725,17 @@ fn approval(
         )
     });
     let void = accept::void_list(&path, named.is_some())?;
+    Ok((path, void))
+}
+
+/// Resolve a plan approval only if neither its supplied id nor its full message id is void.
+fn approval(
+    chitin: &str,
+    state: &std::path::Path,
+    id: &str,
+    signers: &[&str],
+) -> Result<accept::Approval> {
+    let (path, void) = approval_void_list()?;
     accept::not_void(&void, &path, id)?;
     let ap = accept::approval(chitin, state, id, signers)?;
     accept::not_void(&void, &path, &ap.msg_id)?;
@@ -794,6 +806,14 @@ fn restack_after(
             );
             break;
         };
+        // a pull request a live sign pins is not restacked under it (cake_core::sign_lock)
+        cake_core::sign_lock::refuse(
+            &format!("restack #{}", p.number),
+            &arg(args, "--github-repo", ""),
+            &p.head,
+            &p.head_sha,
+            None,
+        )?;
         let push = cake_core::trunk::push_args(
             &format!("restack #{}", p.number),
             &cake_core::trunk::Push {
@@ -2807,7 +2827,7 @@ fn main() -> Result<()> {
                 }
                 (_, "") => bail!("--accept-failed needs --approval <chitin msg id>"),
                 (_, id) => {
-                    let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
+                    let chitin = chitin_binary(&args)?;
                     let chitin_state = std::env::var("CHITIN_STATE_DIR")
                         .map(PathBuf::from)
                         .unwrap_or_else(|_| {
@@ -3072,7 +3092,7 @@ fn main() -> Result<()> {
                 // 774b3a0e); it covers no other
                 // with --accept-failed too: the approval covers a failed check, the ruling the
                 // unsigned commits of slices whose checks are all green
-                let chitin = std::env::var("CAKE_CHITIN").unwrap_or_else(|_| "chitin".into());
+                let chitin = chitin_binary(&args)?;
                 let chitin_state = std::env::var("CHITIN_STATE_DIR")
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| {
