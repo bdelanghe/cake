@@ -624,9 +624,13 @@ impl StackRequests {
     }
 }
 
+/// The prefixes of the only branch names cake ever pushes as slices: `quality/<slug>` is the
+/// fleet's name for a slice derived from a qual (`quality:<slug>`), the others are cake's own.
+pub(crate) const SLICE_BRANCH_PREFIXES: [&str; 4] = ["pr/", "stack/", "cake/", "quality/"];
+
 /// Only these branch names are ever pushed.
-fn is_slice_branch(branch: &str) -> bool {
-    branch.starts_with("pr/") || branch.starts_with("stack/") || branch.starts_with("cake/")
+pub(crate) fn is_slice_branch(branch: &str) -> bool {
+    SLICE_BRANCH_PREFIXES.iter().any(|p| branch.starts_with(p))
 }
 
 /// One slice of a plan order: everything about it that the order's hash covers. Computed once,
@@ -927,7 +931,7 @@ fn branch_of(t: &Target, slice: &str, baked: &Value, own: Own) -> Result<Branch>
     let branch = b["branch"].as_str().unwrap_or("").to_string();
     if !is_slice_branch(&branch) {
         bail!(
-            "{slice}: its branch `{branch}` is not a slice branch (pr/*, stack/*, cake/*) and would not be pushed, so there is no order"
+            "{slice}: its branch `{branch}` is not a slice branch (pr/*, stack/*, cake/*, quality/*) and would not be pushed, so there is no order"
         );
     }
     let commit = b["commit"].as_str().unwrap_or("").to_string();
@@ -1800,7 +1804,7 @@ fn send_slice(
     }
     let mut serve = t.serve_args(repo);
     serve.extend(["--only", slice, "--json"].map(String::from));
-    // 1. the slice's branch, baked from the pinned wip, pushed (pr/*, stack/*, cake/* only)
+    // 1. the slice's branch, baked from the pinned wip, pushed (pr/*, stack/*, cake/*, quality/* only)
     // a target's `checks` run on the slice's tree first (bake's gate); a failure bails before
     // --apply writes the branch, so nothing of the slice is pushed
     let mut bake = common(&["bake", "--apply"]);
@@ -1814,7 +1818,7 @@ fn send_slice(
         .ok_or_else(|| anyhow::anyhow!("{slice}: bake made no branch"))?;
     let branch = b["branch"].as_str().unwrap_or("");
     if !is_slice_branch(branch) {
-        bail!("{branch}: not a slice branch (pr/*, stack/*, cake/*); not pushed");
+        bail!("{branch}: not a slice branch (pr/*, stack/*, cake/*, quality/*); not pushed");
     }
     let commit = b["commit"].as_str().unwrap_or("");
     if k.branch != branch || k.commit != commit {
@@ -2067,6 +2071,16 @@ pub fn serve_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_branches_are_slice_branches_and_trunks_and_wips_are_not() {
+        for b in ["pr/1", "stack/pay", "cake/buildbarn-remote", "quality/buildbarn-remote"] {
+            assert!(is_slice_branch(b), "{b}");
+        }
+        for b in ["main", "wip/bdelanghe", "quality", "qualityx/a", "backup/wip-origin-1"] {
+            assert!(!is_slice_branch(b), "{b}");
+        }
+    }
 
     fn sha() -> String {
         "a".repeat(64)
