@@ -28,7 +28,7 @@ pub struct Ask<'a> {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let o = std::process::Command::new("git").arg("-C").arg(repo).args(args).output()?;
+    let o = cake_core::pinned_tools::account_git()?.arg("-C").arg(repo).args(args).output()?;
     if !o.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim());
     }

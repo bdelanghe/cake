@@ -54,7 +54,6 @@
 //! docs/signing.md "Pushing a stood pull request branch in Empathic").
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -162,7 +161,7 @@ impl Outcome {
 }
 
 fn git(repo: &Path, a: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(repo).args(a).output()?;
+    let o = cake_core::pinned_tools::account_git_for(a)?.arg("-C").arg(repo).args(a).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",

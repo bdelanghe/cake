@@ -26,7 +26,7 @@ use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -54,6 +54,34 @@ pub fn runs_dir() -> Option<PathBuf> {
 /// How a detached run is told its id and its log file by the process that started it, which
 /// claimed both the record's name and the log's under that id.
 const ENV_ID: &str = "CAKE_RUN_ID";
+
+/// What a `--detach`ed re-run of cake takes from the invoking process: where state lives (`HOME`,
+/// `XDG_STATE_HOME`, `USER`, `RUNS_DIR`), the settings cake itself reads (`CAKE_*`, `CHITIN_STATE_DIR`,
+/// `SSH_AUTH_SOCK`) and `PATH` (read by test builds' tool lookup only; the packaged binary uses
+/// baked store paths). `CAKE_RUN_ID` and `CAKE_RUN_LOG` are set after, not passed.
+const DETACH_PASS: &[&str] = &[
+    "HOME",
+    "PATH",
+    "USER",
+    "XDG_STATE_HOME",
+    "RUNS_DIR",
+    "SSH_AUTH_SOCK",
+    "CHITIN_STATE_DIR",
+    "CAKE_CHITIN",
+    "CAKE_GH",
+    "CAKE_GITHUB",
+    "CAKE_LAND_REMOTE",
+    "CAKE_LAND_POLL_MS",
+    "CAKE_GATE_TIMEOUT",
+    "CAKE_TARGETS",
+    "CAKE_MIRRORS",
+    "CAKE_NAMES_DIR",
+    "CAKE_HEAD_BAKERS",
+    "CAKE_VOID_APPROVALS",
+    "CAKE_PAGE_BUDGET_PRINT",
+    "CAKE_CAST_GALLERY",
+    "CAKE_CI_DOORBELL",
+];
 const ENV_LOG: &str = "CAKE_RUN_LOG";
 
 /// `<UTC stamp YYYYMMDDTHHMMSSZ>-cake-land`: the id of a run that starts now.
@@ -232,7 +260,8 @@ fn command_of(pid: u32) -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 fn command_of(pid: u32) -> Option<String> {
-    let o = Command::new("/bin/ps")
+    let o = cake_core::pinned_tools::sealed_ps()
+        .ok()?
         .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
         .output()
         .ok()?;
@@ -828,7 +857,9 @@ pub fn start_detached() -> Result<()> {
         .skip(1)
         .filter(|a| a != "--detach")
         .collect();
-    let mut cmd = Command::new(&exe);
+    // The detached run is this cake again (`cake_self`), its environment cleared and only
+    // `DETACH_PASS` copied in; `GH_TOKEN` and the rest of the caller's environment stay behind.
+    let mut cmd = cake_core::pinned_tools::cake_self(DETACH_PASS)?;
     cmd.args(&args)
         .env(ENV_ID, &id)
         .env(ENV_LOG, &out)

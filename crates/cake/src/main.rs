@@ -287,7 +287,7 @@ struct Bakes {
 impl Bakes {
     /// Bake (in the object store only) every slice of the iced plan at `wip`.
     fn new(repo: &std::path::Path, base: &str, wip: &str, cut: &Cut, iced: &lock::Lock) -> Result<Bakes> {
-        let o = std::process::Command::new("git")
+        let o = cake_core::pinned_tools::account_git()?
             .arg("-C")
             .arg(repo)
             .args(["rev-parse", "--verify", &format!("{wip}^{{commit}}")])
@@ -366,7 +366,14 @@ impl Bakes {
     /// clone yet: it is fetched from origin (a read). Empty when it cannot be.
     fn paths(&self, want: &str, tree: &str, head: &str) -> Vec<String> {
         let git = |a: &[&str]| {
-            std::process::Command::new("git").arg("-C").arg(&self.repo).args(a).output().ok().filter(|o| o.status.success())
+            cake_core::pinned_tools::account_git_for(a)
+                .ok()?
+                .arg("-C")
+                .arg(&self.repo)
+                .args(a)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
         };
         if git(&["cat-file", "-e", &format!("{tree}^{{tree}}")]).is_none() {
             let _ = git(&["fetch", "-q", "--no-tags", "origin", head]);
@@ -453,7 +460,8 @@ fn plan_repo(args: &[String], repo: &std::path::Path) -> Option<String> {
     if !given.is_empty() {
         return Some(given);
     }
-    let o = std::process::Command::new("git")
+    let o = cake_core::pinned_tools::account_git()
+        .ok()?
         .arg("-C")
         .arg(repo)
         .args(["remote", "get-url", "origin"])
@@ -1101,7 +1109,16 @@ fn box_command(args: &[String]) -> Result<()> {
         println!("{}", serde_json::to_string(plan.argv())?);
     }
     plan.execute(|argv| {
-        let status = std::process::Command::new(&argv[0])
+        // the plan's argv[0] is `git` (a push) or `ssh` (run, status): git is the pinned transport
+        // git, ssh the pinned ssh; any other name is a caller-named program (`caller_program`),
+        // passed back BOX_PASS only (HOME, USER, SSH_AUTH_SOCK)
+        const BOX_PASS: &[&str] = &["HOME", "USER", "SSH_AUTH_SOCK"];
+        let mut cmd = match argv[0].as_str() {
+            "git" => cake_core::pinned_tools::transport_git(&cake_core::pinned_tools::account_home()?)?,
+            "ssh" => cake_core::pinned_tools::caller_named(&cake_core::pinned_tools::ssh()?, BOX_PASS)?,
+            other => cake_core::pinned_tools::caller_program(other, BOX_PASS)?,
+        };
+        let status = cmd
             .args(&argv[1..])
             .status()
             .with_context(|| format!("start {}", argv[0]))?;
@@ -1109,6 +1126,22 @@ fn box_command(args: &[String]) -> Result<()> {
         Ok(())
     })
 }
+
+/// Variables a child cake of this process gets back (`cake_self`): where the account's state
+/// lives and which stand-ins and targets this run was started with. No token, no `GIT_*`, no `PATH`.
+const MAIN_CHILD_PASS: &[&str] = &[
+    "HOME", "USER", "XDG_STATE_HOME", "RUNS_DIR", "SSH_AUTH_SOCK", "CHITIN_STATE_DIR", "CAKE_CHITIN", "CAKE_GH",
+    "CAKE_GITHUB", "CAKE_LAND_REMOTE", "CAKE_LAND_POLL_MS", "CAKE_GATE_TIMEOUT", "CAKE_TARGETS", "CAKE_MIRRORS",
+    "CAKE_NAMES_DIR", "CAKE_HEAD_BAKERS", "CAKE_VOID_APPROVALS", "CAKE_HUB_KEY_FILE", "CAKE_HUB_KEY",
+];
+
+/// `MAIN_CHILD_PASS` plus the token and host the landing was given, for landing the rest of a run.
+const MAIN_LAND_PASS: &[&str] = &[
+    "HOME", "USER", "XDG_STATE_HOME", "RUNS_DIR", "SSH_AUTH_SOCK", "CHITIN_STATE_DIR", "CAKE_CHITIN", "CAKE_GH",
+    "CAKE_GITHUB", "CAKE_LAND_REMOTE", "CAKE_LAND_POLL_MS", "CAKE_GATE_TIMEOUT", "CAKE_TARGETS", "CAKE_MIRRORS",
+    "CAKE_NAMES_DIR", "CAKE_HEAD_BAKERS", "CAKE_VOID_APPROVALS", "CAKE_HUB_KEY_FILE", "CAKE_HUB_KEY", "GH_TOKEN",
+    "GH_HOST",
+];
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2430,7 +2463,6 @@ fn main() -> Result<()> {
             let login = cake_gh::shop::login(&mut |p: &str| gh_get(&client, p))?;
             let out_dir = Some(arg(&args, "--out-dir", "")).filter(|d| !d.is_empty()).map(PathBuf::from);
             let done = bakehouses::run(
-                &std::env::current_exe()?,
                 std::path::Path::new(&arg(&args, "--targets", "")),
                 out_dir,
                 &login,
@@ -2926,8 +2958,9 @@ fn main() -> Result<()> {
                     // a pins file that does not exist reads as no pins
                     let no_pins =
                         std::env::temp_dir().join(format!("cake-no-pins-{}", std::process::id()));
-                    let me = std::env::current_exe()?;
-                    let o = std::process::Command::new(me)
+                    // cake re-running itself (`cake_self`), passed back MAIN_CHILD_PASS: the state,
+                    // stand-in and target variables, no token, no GIT_*, no PATH
+                    let o = cake_core::pinned_tools::cake_self(MAIN_CHILD_PASS)?
                         .args([
                             "serve",
                             "pr",
@@ -3474,7 +3507,9 @@ fn main() -> Result<()> {
                     .collect();
                 // GitHub retargets the next PR onto the trunk after the merge: give it a moment
                 std::thread::sleep(std::time::Duration::from_secs(5));
-                let st = std::process::Command::new(std::env::current_exe()?)
+                // the same landing again for the rest of the run (`cake_self`): MAIN_CHILD_PASS
+                // and GH_TOKEN and GH_HOST, which this landing itself was given
+                let st = cake_core::pinned_tools::cake_self(MAIN_LAND_PASS)?
                     .args(&args)
                     .args(now_landed.iter().flat_map(|s| ["--landed", s.as_str()]))
                     .status()?;
@@ -3578,7 +3613,7 @@ fn main() -> Result<()> {
                 let wip = match wip_arg {
                     Some(w) => w,
                     None => {
-                        let o = std::process::Command::new("git")
+                        let o = cake_core::pinned_tools::account_git()?
                             .arg("-C")
                             .arg(&repo)
                             .args(["symbolic-ref", "-q", "--short", "HEAD"])
@@ -3613,7 +3648,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             if args.iter().any(|a| a == "--fetch") {
-                let st = std::process::Command::new("git")
+                let st = cake_core::pinned_tools::account_git_for(&["fetch"])?
                     .arg("-C")
                     .arg(&repo)
                     .args(["fetch", "--quiet", "--", &remote])
@@ -3650,7 +3685,7 @@ fn main() -> Result<()> {
             let branch = match &opts.wip {
                 Some(b) => b.strip_prefix("refs/heads/").unwrap_or(b).to_string(),
                 None => {
-                    let o = std::process::Command::new("git")
+                    let o = cake_core::pinned_tools::account_git()?
                         .arg("-C")
                         .arg(&repo)
                         .args(["symbolic-ref", "-q", "--short", "HEAD"])

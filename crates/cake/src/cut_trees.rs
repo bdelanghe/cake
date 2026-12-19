@@ -23,13 +23,12 @@
 //! `report.json`, `fridge`, `base-tree` (the tree id it stands on), `changes` and `files/`.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 fn git(repo: &Path, when: &str, args: &[&str]) -> Result<String> {
-    let o = Command::new("git")
+    let o = cake_core::pinned_tools::account_git()?
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -79,7 +78,7 @@ fn write_changes(r: &Path, when: &str, from: &str, to: &str, out: &Path) -> Resu
         if mode != "100644" && mode != "100755" {
             bail!("{path} has mode {mode}; only plain files are written");
         }
-        let blob = Command::new("git")
+        let blob = cake_core::pinned_tools::account_git()?
             .arg("-C")
             .arg(r)
             .args(["cat-file", "blob", &format!("{to}:{path}")])
@@ -353,8 +352,8 @@ pub fn tidy(args: &[String]) -> Result<()> {
     let copy = |from: &str, to: &Path| -> Result<()> {
         let _ = std::fs::remove_dir_all(to);
         std::fs::create_dir_all(to)?;
-        let st = Command::new("cp").arg("-R").arg(format!("{from}/.")).arg(to).status()?;
-        let st2 = Command::new("chmod").args(["-R", "u+w"]).arg(to).status()?;
+        let st = cake_core::pinned_tools::sealed_cp()?.arg("-R").arg(format!("{from}/.")).arg(to).status()?;
+        let st2 = cake_core::pinned_tools::sealed_chmod()?.args(["-R", "u+w"]).arg(to).status()?;
         if !st.success() || !st2.success() {
             bail!("copy {from} to {}", to.display());
         }
@@ -366,7 +365,7 @@ pub fn tidy(args: &[String]) -> Result<()> {
             if paths.is_empty() {
                 continue;
             }
-            let o = Command::new("sh")
+            let o = cake_core::pinned_tools::plan_sh()?
                 .arg("-c")
                 .arg(format!("{cmd} \"$@\""))
                 .arg("cake-tidy")

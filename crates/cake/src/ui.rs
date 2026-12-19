@@ -47,7 +47,6 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -943,7 +942,7 @@ impl Ui {
     fn rev(&self, w: &Wip) -> Result<String> {
         let _stage = crate::timing::Stage::new("git");
         for cand in [w.branch.clone(), format!("origin/{}", w.branch)] {
-            let o = Command::new("git")
+            let o = cake_core::pinned_tools::account_git()?
                 .current_dir(&w.clone)
                 .args(["rev-parse", "-q", "--verify", &format!("{cand}^{{commit}}")])
                 .output()?;
@@ -2647,7 +2646,8 @@ impl Ui {
     /// the clone does not hold).
     fn diff_files(&self, w: &Wip, from: &str, to: &str) -> Option<Vec<(String, u64, u64, u64)>> {
         let _stage = crate::timing::Stage::new("git");
-        let o = Command::new("git")
+        let o = cake_core::pinned_tools::account_git()
+            .ok()?
             .current_dir(&w.clone)
             .args(["diff", "--no-renames", "--no-color", "--no-ext-diff", from, to])
             .output()
@@ -3281,10 +3281,20 @@ fn sitemap(host: &str) -> String {
     x
 }
 
-/// Run `cake <args>` (a verb with `--json`); its stdout as a JSON value, else what it said.
+/// Variables the UI's child cake gets back: where the account's state lives and which stand-ins
+/// and targets the server was started with. No token, no `GIT_*`, no `PATH`.
+const UI_CHILD_PASS: &[&str] = &[
+    "HOME", "USER", "XDG_STATE_HOME", "RUNS_DIR", "SSH_AUTH_SOCK", "CHITIN_STATE_DIR", "CAKE_CHITIN", "CAKE_GH",
+    "CAKE_GITHUB", "CAKE_LAND_REMOTE", "CAKE_TARGETS", "CAKE_MIRRORS", "CAKE_NAMES_DIR", "CAKE_HEAD_BAKERS",
+    "CAKE_VOID_APPROVALS", "CAKE_HUB_KEY_FILE", "CAKE_HUB_KEY",
+];
+
+/// Run `cake <args>` (a verb with `--json`) as this executable (`cake_self`, passing
+/// `UI_CHILD_PASS`; `cake` is only honoured in a test build); its stdout as a JSON value, else what it said.
 fn run_json(cake: &str, args: &[String]) -> std::result::Result<Value, String> {
     let verb = args.iter().take_while(|a| *a != "--json").cloned().collect::<Vec<_>>().join(" ");
-    let o = Command::new(cake).args(args).output().map_err(|e| format!("cake {verb}: {e}"))?;
+    let mut c = cake_core::pinned_tools::cake_self_or_stand_in(cake, UI_CHILD_PASS).map_err(|e| format!("cake {verb}: {e}"))?;
+    let o = c.args(args).output().map_err(|e| format!("cake {verb}: {e}"))?;
     serde_json::from_str(String::from_utf8_lossy(&o.stdout).trim())
         .map_err(|_| format!("cake {verb}: {}", String::from_utf8_lossy(&o.stderr).trim()))
 }
@@ -3368,6 +3378,7 @@ fn planned_title(sl: &cake_core::cut::Slice, records: &[cake_core::qual::Record]
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
     use super::*;
 
     /// A wip in a fresh repo, and a stand-in `cake` that counts its runs and takes a second each.

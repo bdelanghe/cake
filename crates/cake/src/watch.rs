@@ -39,7 +39,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -113,12 +112,28 @@ pub struct Outcome {
     pub stand: Option<crate::standing::Outcome>,
 }
 
+/// Variables a cake this watch starts gets back: where the account's state lives and the stand-ins
+/// and targets this watch was started with. No token, no `GIT_*`, no `PATH`.
+const WATCH_PASS: &[&str] = &[
+    "HOME", "USER", "XDG_STATE_HOME", "RUNS_DIR", "SSH_AUTH_SOCK", "CHITIN_STATE_DIR", "CAKE_CHITIN", "CAKE_GH",
+    "CAKE_GITHUB", "CAKE_LAND_REMOTE", "CAKE_TARGETS", "CAKE_MIRRORS", "CAKE_NAMES_DIR", "CAKE_HEAD_BAKERS",
+    "CAKE_VOID_APPROVALS", "CAKE_HUB_KEY_FILE", "CAKE_HUB_KEY",
+];
+
 fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
     run_env(dir, prog, args, &[])
 }
 
 fn run_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
-    let o = Command::new(prog)
+    // `git` is the pinned git (transport for fetch, push and ls-remote); anything else is this
+    // cake run again (`cake_self_or_stand_in`: the stand-in named is honoured in test builds only),
+    // given WATCH_PASS back
+    let mut cmd = if prog == "git" {
+        cake_core::pinned_tools::account_git_for(args)?
+    } else {
+        cake_core::pinned_tools::cake_self_or_stand_in(prog, WATCH_PASS)?
+    };
+    let o = cmd
         .current_dir(dir)
         .args(args)
         .envs(env.iter().copied())
@@ -389,12 +404,15 @@ fn stale_stand(c: &Path, b: &str) -> Result<Option<String>> {
         return Ok(None);
     };
     let ancestor = |x: &str, y: &str| {
-        Command::new("git")
-            .arg("-C")
-            .arg(c)
-            .args(["merge-base", "--is-ancestor", x, y])
-            .stderr(std::process::Stdio::null())
-            .status()
+        cake_core::pinned_tools::account_git()
+            .and_then(|mut g| {
+                g.arg("-C")
+                    .arg(c)
+                    .args(["merge-base", "--is-ancestor", x, y])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map_err(Into::into)
+            })
             .is_ok_and(|s| s.success())
     };
     if now != seen {

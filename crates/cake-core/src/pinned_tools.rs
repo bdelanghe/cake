@@ -311,6 +311,18 @@ pub fn cake_self(pass: &[&str]) -> Result<Command> {
     Ok(c)
 }
 
+/// `cake_self`, except that a test build runs `stand_in` (a script standing for cake) when one is
+/// given. A release build ignores `stand_in` and always runs this executable.
+pub fn cake_self_or_stand_in(stand_in: &str, pass: &[&str]) -> Result<Command> {
+    if STAND_INS && !stand_in.is_empty() {
+        let mut c = Command::new(stand_in);
+        c.env_clear();
+        pass_env(&mut c, pass);
+        return Ok(c);
+    }
+    cake_self(pass)
+}
+
 /// A program the caller names by design (a flag, a configured command), run by the absolute path
 /// the caller gave: a relative path or a bare name is refused, naming it, and no lookup happens.
 /// The environment is cleared, then only the variables of `pass` are copied in from this process;
@@ -583,6 +595,29 @@ pub fn transport_git(home: &Path) -> Result<Command> {
         c.env(k, v);
     }
     Ok(c)
+}
+
+/// The git subcommand of `args`: the first word that is not an option, skipping `-c key=value`.
+fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if *a == "-c" {
+            it.next();
+        } else if !a.starts_with('-') {
+            return Some(a);
+        }
+    }
+    None
+}
+
+/// The account's sealed git for `args`: [`transport_git`] when the subcommand reaches a remote
+/// (`push`, `fetch`, `pull`, `ls-remote`, `clone`), else [`account_git`].
+pub fn account_git_for(args: &[&str]) -> Result<Command> {
+    let home = account_home()?;
+    match git_subcommand(args) {
+        Some("push" | "fetch" | "pull" | "ls-remote" | "clone") => transport_git(&home),
+        _ => sealed_git(&home),
+    }
 }
 
 /// git's `GIT_SSH_COMMAND` for the pinned ssh, with `options` after it: git runs that ssh and
