@@ -1,9 +1,8 @@
 //! Source scans that keep the seal by construction (DESIGN-cake-land-seal, section 3).
 //!
 //! (a) Outside `cake-core/src/pinned_tools.rs`, no non-test code starts a program with
-//!     `Command::new`. The one other site, in cake-sign, is the Touch ID signer gate, and the
-//!     scan proves its shape: the spawn sits in a function that bails before it unless the build
-//!     is a test build.
+//!     `Command::new`. cake-sign takes its signer command from its caller (crate cake), which builds
+//!     it through `cake_core::pinned_tools`, so there is no exception.
 //! (b) From `cake/src/land_prs.rs`, follow every module it can reach (`crate::m`, `super::m`,
 //!     `cake_core::m`, `cake_gh::m`, `cake_sign::m`, also inside `{..}` groups) and assert that no
 //!     reachable module's non-test code names an escape (`caller_named`, `caller_program`, a
@@ -89,7 +88,7 @@ fn line_of(text: &str, at: usize) -> usize {
 }
 
 #[test]
-fn only_pinned_tools_and_the_signer_gate_start_programs() {
+fn only_pinned_tools_start_programs() {
     let root = root();
     let mut files = Vec::new();
     for c in ["cake", "cake-core", "cake-gh", "cake-sign"] {
@@ -118,45 +117,10 @@ fn only_pinned_tools_and_the_signer_gate_start_programs() {
         }
     }
 
-    // Only the signer gate may remain, and it must be the release-refusing one.
-    let others: Vec<String> = sites
-        .iter()
-        .filter(|(rel, ..)| !rel.ends_with("crates/cake-sign/src/lib.rs"))
-        .map(|(rel, line, ..)| format!("{rel}:{line}"))
-        .collect();
+    let others: Vec<String> = sites.iter().map(|(rel, line, ..)| format!("{rel}:{line}")).collect();
     assert!(
         others.is_empty(),
         "Command::new outside pinned_tools in non-test code: {others:?}"
-    );
-
-    let signer: Vec<_> = sites
-        .iter()
-        .filter(|(rel, ..)| rel.ends_with("crates/cake-sign/src/lib.rs"))
-        .collect();
-    assert_eq!(signer.len(), 1, "cake-sign must have exactly one spawn: {signer:?}");
-    let (_, _, text, at) = signer[0];
-    let head = &text[..*at];
-    let fn_at = head.rfind("fn ").expect("the spawn sits in a function");
-    let body = &text[fn_at..*at];
-    assert!(
-        body.starts_with("fn signer_command("),
-        "the cake-sign spawn must sit in signer_command, found: {}",
-        &body[..body.len().min(60)]
-    );
-    let bail_at = body.find("bail!(").expect("signer_command must bail before it spawns");
-    let guard = &body[..bail_at];
-    assert!(
-        guard.contains("if !test_build"),
-        "signer_command must refuse unless test_build before it spawns"
-    );
-    // The only caller outside tests hands in the compile-time flag.
-    assert!(
-        text.contains("signer_command(signer, SIGNER_TEST_BUILD)"),
-        "signer_command must be called with SIGNER_TEST_BUILD"
-    );
-    assert!(
-        text.contains("const SIGNER_TEST_BUILD: bool = cfg!(any(test, feature = \"test-signers\"));"),
-        "SIGNER_TEST_BUILD must be false in a build that is not a test build"
     );
 }
 

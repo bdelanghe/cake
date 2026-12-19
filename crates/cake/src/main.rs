@@ -1099,6 +1099,20 @@ const MAIN_LAND_PASS: &[&str] = &[
     "GH_HOST",
 ];
 
+/// The command that runs the Touch ID signer, built here (cake-sign never starts a process itself).
+/// A release build refuses before anything starts; a test build (`STAND_INS`) takes the program as named.
+fn signer_command_for(signer: &str, test_build: bool) -> Result<std::process::Command> {
+    cake_core::pinned_tools::chitin_for_tests(signer, test_build).map_err(|_| {
+        anyhow::anyhow!(
+            "the Touch ID signer needs pinned chitin, and this build has none compiled in; nothing was run"
+        )
+    })
+}
+
+fn signer_command(signer: &str) -> Result<std::process::Command> {
+    signer_command_for(signer, cake_core::pinned_tools::STAND_INS)
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `cake land`, every form: every git cake-core's tree.rs runs in this process (the plan read
@@ -1813,7 +1827,7 @@ fn main() -> Result<()> {
                             &cake_sign::stamp(d.issued)[..16],
                             d.text()
                         );
-                        let d = dl::sign(&signer, &root, d)?;
+                        let d = dl::sign(&signer_command, &signer, &root, d)?;
                         dl::write(&file, &d)?;
                         println!(
                             "Delegated as {} until {} UTC: {} Revoke it with `cake delegation revoke {} --state {} --apply`, or the chitin text `cake revoke delegation {}` to cake-serve.",
@@ -2653,7 +2667,7 @@ fn main() -> Result<()> {
                         &cake_sign::stamp(g.issued)[..16],
                         g.text()
                     );
-                    let g = cake_sign::sign_grant(signer, &root, &rp, g)?;
+                    let g = cake_sign::sign_grant(&signer_command, signer, &root, &rp, g)?;
                     cake_sign::write_grant(&cfg.grant, &g)?;
                     println!(
                         "Granted: {} passkey(s) may approve a landing until {} UTC: {}. {} Next: `cake passkeys grant` again before then.",
@@ -3248,6 +3262,7 @@ fn main() -> Result<()> {
                         &st,
                         &state_dir,
                         &cake_sign::Config::load(),
+                        &signer_command,
                         &cake_sign::root_spki(),
                         mode,
                         wait,
@@ -4810,6 +4825,13 @@ mod chitin_word_tests {
         }
         // a test-signers build keeps today's path
         assert!(chitin_word_pinned(&land(flag), true).is_ok());
+    }
+
+    #[test]
+    fn the_touch_id_signer_refuses_in_a_release_build_before_anything_starts() {
+        let e = signer_command_for("/bin/true", false).unwrap_err().to_string();
+        assert!(e.contains("needs pinned chitin") && e.contains("nothing was run"), "{e}");
+        assert!(signer_command_for("/bin/true", true).is_ok());
     }
 
     #[test]
