@@ -3531,7 +3531,17 @@ mod tests {
             let e = format!("{:#}", parse_queue(text).unwrap_err());
             assert!(e.contains(says), "{text:?}: {e}");
         }
-        for (list, says) in [("1,1", "in the queue twice"), ("1,x", "is not one"), ("", "is not one")] {
+        // no word of a list is expanded: a glob, a range or a path is refused, never matched
+        for (list, says) in [
+            ("1,1", "in the queue twice"),
+            ("1,x", "is not one"),
+            ("", "is not one"),
+            ("*", "is not one"),
+            ("1,2*", "is not one"),
+            ("[12]", "is not one"),
+            ("1-3", "is not one"),
+            ("~/prs", "is not one"),
+        ] {
             let e = format!("{:#}", parse_prs("o/r", list).unwrap_err());
             assert!(e.contains(says), "{list:?}: {e}");
         }
