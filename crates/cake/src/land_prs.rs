@@ -3226,6 +3226,19 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_check_run_without_an_id_fails_the_read_not_drops_the_run() {
+        let v = serde_json::json!({ "check_runs": [
+            { "id": 1, "name": "eval", "status": "completed", "conclusion": "success" },
+            { "name": "test", "status": "completed", "conclusion": "failure" },
+        ]});
+        assert!(newest_runs(&v).is_err());
+        let null_id = serde_json::json!({ "check_runs": [
+            { "id": null, "name": "test", "status": "completed", "conclusion": "failure" },
+        ]});
+        assert!(newest_runs(&null_id).is_err());
+    }
+
+    #[test]
     fn only_a_cancelled_run_with_annotations_is_asked_why_and_only_the_timeout_text_counts() {
         let v = serde_json::json!({ "check_runs": [
             { "id": 1, "name": "draft-gate", "conclusion": "cancelled", "output": { "annotations_count": 1 } },
