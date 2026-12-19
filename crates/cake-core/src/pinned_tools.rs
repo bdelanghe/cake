@@ -472,6 +472,41 @@ pub fn sealed_gh(home: &Path) -> Result<Command> {
     Ok(c)
 }
 
+/// [`sealed_gh`] for a caller that was handed the gh program as a path (`cake-gh`'s client takes
+/// it as a parameter). In a release build (neither `test` nor the `test-tools` feature) the path
+/// must be the pinned [`gh`] one, or this refuses; a test build lets a test name its stand-in.
+pub fn sealed_gh_at(gh_path: &Path, home: &Path) -> Result<Command> {
+    #[cfg(not(any(test, feature = "test-tools")))]
+    {
+        let pinned = gh()?;
+        if gh_path != pinned {
+            bail!(
+                "gh: {} is not the pinned {}; the sealed gh runs by its pinned path only",
+                gh_path.display(),
+                pinned.display()
+            );
+        }
+    }
+    let mut c = Command::new(gh_path);
+    c.env_clear().envs(gh_env(home));
+    Ok(c)
+}
+
+/// The ssh-keygen the signature check runs, as a bare [`Command`] (the caller seals its
+/// environment). In a release build `program` must be [`crate::signed_by::SSH_KEYGEN`], the one
+/// exact path, or this refuses; a test build lets a test name a stand-in.
+pub fn ssh_keygen_command(program: &Path) -> Result<Command> {
+    #[cfg(not(any(test, feature = "test-tools")))]
+    if program != Path::new(crate::signed_by::SSH_KEYGEN) {
+        bail!(
+            "ssh-keygen: {} is not {}; the signature check runs that one path only",
+            program.display(),
+            crate::signed_by::SSH_KEYGEN
+        );
+    }
+    Ok(Command::new(program))
+}
+
 /// The home directory of the account cake runs as, from the password database (`getpwuid_r`),
 /// never `$HOME`.
 pub fn account_home() -> Result<PathBuf> {
