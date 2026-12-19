@@ -470,12 +470,18 @@ struct IntentVerdict {
     reason: Option<String>,
     signer: Option<String>,
     text_sha256: Option<String>,
+    /// chitin#271's typed outcome: `verified`, `consumed-by-you` or `refused:<check>`
+    outcome: Option<String>,
 }
 
 struct VerifiedApproval {
     identity: LandApproval,
     pins: Option<Vec<sign_lock::Pin>>,
+    text_sha256: String,
 }
+
+/// The executor name cake spends a sign under (`chitin intent verify --consume`).
+const CONSUMER: &str = "cake-land";
 
 /// From chitin/src/paths.ts. The text is used only if its digest matches the verifier's verdict.
 fn approval_text(id: &str) -> Result<String> {
@@ -599,7 +605,8 @@ fn verify_approval(chitin: &str, id: &str, queue: &Queue) -> Result<VerifiedAppr
     }
 
     let text = approval_text(id).with_context(|| format!("read signed text for approval {id}"))?;
-    if verdict.text_sha256.as_deref() != Some(cake_core::pins::sha256(&text).as_str()) {
+    let text_sha256 = cake_core::pins::sha256(&text);
+    if verdict.text_sha256.as_deref() != Some(text_sha256.as_str()) {
         bail!("approval {id}: the stored text does not match the text verified by chitin");
     }
 
@@ -611,9 +618,14 @@ fn verify_approval(chitin: &str, id: &str, queue: &Queue) -> Result<VerifiedAppr
              the sign executor writes one when it queues the sign"
         );
     };
+    // Only an approved sign that no land has begun under: a land spends its sign when it begins
+    // (`spend_approval`), so `running` means one already began, and a rerun needs a new sign.
     match r.state.as_str() {
-        "approved" | "running" => {}
+        "approved" => {}
         "pending" => bail!("approval {id}: not approved yet"),
+        "running" => bail!(
+            "approval {id}: a land already began under this sign (running); a land spends its sign when it begins, so this needs a new sign"
+        ),
         _ => bail!("approval {id}: spent or withdrawn ({})", r.state),
     }
     if r.expired {
@@ -643,12 +655,99 @@ fn verify_approval(chitin: &str, id: &str, queue: &Queue) -> Result<VerifiedAppr
             signer: verdict.signer,
         },
         pins: Some(r.pins),
+        text_sha256,
     })
 }
 
-fn mark_ran(chitin: &str, id: &str) -> Result<()> {
+/// Spend the sign at chitin before anything is signed: one land per sign, whatever happens to
+/// the land afterwards. A land that is interrupted, fails, parks or crashes after this point
+/// needs a new sign; nothing cake keeps locally can start a second land under this one.
+///
+/// 1. `chitin intent verify <id> --subject ... --consume cake-land`: chitin re-checks the
+///    signature, subjects, expiry, withdrawal and a fresh read of the pins, then creates the
+///    consume marker exclusively under its per-id lock. A second consume, by anyone, refuses.
+///    This is the step that makes the spend once-only; only the outcome `consumed-by-you` passes.
+/// 2. `chitin pins mark <id> running`, then read the record back: it must say `running`. chitin
+///    accepts pending→running and running→running too, so the "only approved" rule is cake's read
+///    in [`verify_approval`] just before, not an atomic step at chitin; the consume in 1 is what
+///    a racing second land loses on.
+///
+/// Any failure refuses the land with nothing signed or sent. A failure after 1 leaves the sign
+/// spent: it needs a new sign, which is the point.
+fn spend_approval(
+    chitin: &str,
+    id: &str,
+    queue: &Queue,
+    verified: &VerifiedApproval,
+) -> Result<()> {
+    let refuse = |why: String| {
+        anyhow::anyhow!(
+            "approval {id}: {why}; a land spends its sign when it begins, so this needs a new sign. Nothing was signed"
+        )
+    };
+    let mut consume = Command::new(chitin);
+    consume.args(["intent", "verify", id]);
+    for e in &queue.prs {
+        let head = e.head.as_deref().unwrap_or_default();
+        consume.args(["--subject", &format!("git:{head}")]);
+    }
+    let output = consume
+        .args(["--consume", CONSUMER, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| refuse(format!("chitin could not be run to spend it ({e})")))?;
+    let verdict: IntentVerdict = serde_json::from_slice(&output.stdout).map_err(|_| {
+        refuse(format!(
+            "chitin's answer to the spend cannot be read ({})",
+            command_detail(&output)
+        ))
+    })?;
+    if !output.status.success() || !verdict.ok {
+        let reason = verdict.reason.unwrap_or_else(|| command_detail(&output));
+        return Err(refuse(format!("chitin did not spend it: {reason}")));
+    }
+    if verdict.outcome.as_deref() != Some("consumed-by-you") {
+        return Err(refuse(format!(
+            "chitin's outcome is {}, not consumed-by-you (a chitin without the typed outcome, chitin#271, cannot spend a sign for cake)",
+            verdict.outcome.as_deref().unwrap_or("missing")
+        )));
+    }
+    if verdict.id != id
+        || verdict.signer != verified.identity.signer
+        || verdict.text_sha256.as_deref() != Some(verified.text_sha256.as_str())
+    {
+        return Err(refuse(
+            "chitin spent a sign whose id, signer or text differs from the one verified".into(),
+        ));
+    }
+    mark(chitin, id, "running", "cake land began")
+        .map_err(|e| refuse(format!("spent at chitin, but not marked running: {e:#}")))?;
+    match sign_lock::read(id) {
+        Ok(Some(r)) if r.state == "running" && !r.expired => Ok(()),
+        Ok(Some(r)) => Err(refuse(format!(
+            "spent at chitin, but its pins record reads {}{}",
+            r.state,
+            if r.expired { " (expired)" } else { "" }
+        ))),
+        Ok(None) => Err(refuse("spent at chitin, but its pins record is gone".into())),
+        Err(e) => Err(refuse(format!("spent at chitin, but {e:#}"))),
+    }
+}
+
+/// Mark how a land that spent its sign ended. A mark that fails is said and recorded, and changes
+/// nothing else: the sign is already spent at chitin, and the record expires on its own.
+fn settle(chitin: &str, id: &str, state: &str, why: &str, rec: &Recorder) {
+    if let Err(e) = mark(chitin, id, state, why) {
+        let warning = format!("approval {id} was spent, but could not be marked {state}: {e:#}");
+        eprintln!("{warning}");
+        rec.approval_mark_error(warning);
+    }
+}
+
+/// `chitin pins mark <id> <state> --why <why>`: forward only at chitin.
+fn mark(chitin: &str, id: &str, state: &str, why: &str) -> Result<()> {
     let output = Command::new(chitin)
-        .args(["pins", "mark", id, "ran"])
+        .args(["pins", "mark", id, state, "--why", why])
         .stdin(Stdio::null())
         .output()
         .context("run chitin pins mark")?;
@@ -2930,7 +3029,9 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
             );
         }
     }
-    let (identity, pins) = approval.map_or((None, None), |a| (Some(a.identity), a.pins));
+    let (identity, pins) = approval
+        .as_ref()
+        .map_or((None, None), |a| (Some(a.identity.clone()), a.pins.clone()));
     let github = crate::github_base(args);
     let state = if has("--state") {
         PathBuf::from(crate::arg(args, "--state", ""))
@@ -3044,7 +3145,21 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         signer,
         viewer,
     };
-    let prs = land.go(&queue, apply, has("--one-at-a-time"))?;
+    // The last step before the first signature: spend the sign at chitin. What was read so far
+    // changed nothing, so a refusal before here leaves the sign unspent; from here on, whatever
+    // happens, a land under this sign has begun and a rerun needs a new sign.
+    if apply && let (Some(id), Some(verified)) = (id, &approval) {
+        spend_approval(&chitin, id, &queue, verified)?;
+    }
+    let prs = match land.go(&queue, apply, has("--one-at-a-time")) {
+        Ok(prs) => prs,
+        Err(e) => {
+            if apply && let Some(id) = id {
+                settle(&chitin, id, "refused", "cake land stopped with an error", &rec);
+            }
+            return Err(e);
+        }
+    };
     let report = Report {
         repo: queue.repo.clone(),
         trunk: trunk_name,
@@ -3053,16 +3168,20 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         prs,
         approval: identity,
     };
-    // Mark the sign once the queue has completed, so a partially landed queue can resume.
-    if apply
-        && report.ok()
-        && report.prs.iter().any(|o| o.state == LANDED)
-        && let Some(id) = id
-        && let Err(e) = mark_ran(&chitin, id)
-    {
-        let warning = format!("landed under approval {id}, but could not mark it ran: {e:#}");
-        eprintln!("{warning}");
-        rec.approval_mark_error(warning);
+    // The sign was spent when the land began; its record now says how the land ended, which also
+    // lets go of the branch lock. `ran` when anything landed, `refused` when nothing did. Either
+    // is final at chitin, and a rerun needs a new sign whatever this mark says.
+    if apply && let Some(id) = id {
+        if report.prs.iter().any(|o| o.state == LANDED) {
+            let why = if report.ok() {
+                "cake land completed"
+            } else {
+                "cake land stopped after landing part of its queue"
+            };
+            settle(&chitin, id, "ran", why, &rec);
+        } else {
+            settle(&chitin, id, "refused", "cake land stopped before landing anything", &rec);
+        }
     }
     if as_json {
         crate::out(&format!("{}\n", serde_json::to_value(&report)?));

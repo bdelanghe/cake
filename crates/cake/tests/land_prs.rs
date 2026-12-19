@@ -126,21 +126,59 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nc3RhbmQtaW4=\n-----END PGP SIGNATURE
 const APPROVAL: &str = "abcdef012345";
 const OTHER_APPROVAL: &str = "abcdef012346";
 
+/// The stand-in chitin, as far as cake relies on it. `intent verify` without `--consume` answers
+/// the test's verdict. With `--consume` it spends the sign the way chitin does: one exclusive
+/// marker per id (mkdir is atomic), and a second consume, by anyone, is refused; only then does
+/// it answer `consumed-by-you` (chitin#271's typed outcome; an `old-chitin` file leaves it out).
+/// `pins mark` moves the record in CAKE_SIGN_PINS forward only, as chitin's markPinsHeld does: a
+/// final record never moves, and pending→running and running→running are accepted as at chitin.
+/// Files in the state dir inject failures: `fail-consume`, `fail-mark-<state>`,
+/// `ignore-mark-<state>` (answers ok and writes nothing).
 const CHITIN: &str = r#"#!/bin/sh
+S=$CHITIN_STATE_DIR
 case "$1 $2" in
     'intent verify')
         id=$3
         shift 3
-        printf '%s\n' "$@" > "$CHITIN_STATE_DIR/verify-args"
-        cat "$CHITIN_STATE_DIR/$id-verdict.json"
-        exit "$(cat "$CHITIN_STATE_DIR/$id-exit")"
+        consume=; prev=
+        for a in "$@"; do [ "$prev" = --consume ] && consume=$a; prev=$a; done
+        if [ -z "$consume" ]; then
+            printf '%s\n' "$@" > "$S/verify-args"
+            cat "$S/$id-verdict.json"
+            exit "$(cat "$S/$id-exit")"
+        fi
+        printf '%s\n' "$@" > "$S/consume-args"
+        if [ -e "$S/fail-consume" ]; then
+            printf '{"id":"%s","ok":false,"outcome":"refused:pins","reason":"the pins could not be read fresh"}\n' "$id"
+            exit 1
+        fi
+        if ! mkdir "$S/approved/$id.consumed" 2> /dev/null; then
+            printf '{"id":"%s","ok":false,"outcome":"refused:consume","reason":"already consumed by %s"}\n' "$id" "$(cat "$S/approved/$id.consumed/by")"
+            exit 1
+        fi
+        echo "$consume" > "$S/approved/$id.consumed/by"
+        if [ -e "$S/old-chitin" ]; then
+            cat "$S/$id-verdict.json"
+        else
+            sed 's/^{/{"outcome":"consumed-by-you",/' "$S/$id-verdict.json"
+        fi
         ;;
     'pins mark')
-        printf '%s\n' "$*" >> "$CHITIN_STATE_DIR/marks"
-        if [ -e "$CHITIN_STATE_DIR/fail-mark" ]; then
+        echo "$1 $2 $3 $4" >> "$S/marks"
+        if [ -e "$S/fail-mark-$4" ]; then
             echo "cannot update the pins record" >&2
             exit 1
         fi
+        if [ -e "$S/ignore-mark-$4" ]; then echo "$3 $4"; exit 0; fi
+        f="$CAKE_SIGN_PINS/$3.json"
+        [ -f "$f" ] || { echo "no pins record for $3" >&2; exit 1; }
+        cur=$(sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' "$f")
+        case "$cur" in
+            pending|approved|running) ;;
+            *) echo "$3 is already $cur: final, never moved again" >&2; exit 1 ;;
+        esac
+        sed "s/\"state\":\"$cur\"/\"state\":\"$4\"/" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+        echo "$3 $4"
         ;;
     *) exit 2 ;;
 esac
@@ -157,6 +195,9 @@ struct World {
     seed: PathBuf,
     gh: PathBuf,
     config: PathBuf,
+    /// the sign `approve_prs` gives and `apply_prs` lands under; [`World::sign_again`] is Bobby
+    /// signing again, a new id (chitin never gives the same id twice)
+    sign: std::cell::RefCell<String>,
 }
 
 /// An executable script, safe to run at once: running a script this thread just wrote fails with
@@ -244,6 +285,7 @@ fn world() -> World {
         seed,
         gh,
         config,
+        sign: std::cell::RefCell::new(APPROVAL.to_string()),
     };
     w.git(&w.dir, &["init", "-q", "--bare", "origin.git"]);
     w.git(&w.dir, &["init", "-q", "seed"]);
@@ -392,10 +434,43 @@ impl World {
             .arg(self.dir.join("chitin"));
     }
 
+    fn sign(&self) -> String {
+        self.sign.borrow().clone()
+    }
+
+    /// A new sign: a land spends its sign when it begins, so a rerun needs one.
+    fn sign_again(&self) {
+        let n = u32::from_str_radix(&self.sign()[8..], 16).unwrap();
+        *self.sign.borrow_mut() = format!("abcdef01{:04x}", n.max(0x23ff) + 1);
+    }
+
+    /// The head `approve_prs` pins for pull request `n` (its original head).
+    fn heads_of(&self, n: u64) -> String {
+        let heads = self.heads();
+        heads
+            .iter()
+            .find(|(pr, _, _)| *pr == n)
+            .map(|(_, original, _)| original.clone())
+            .unwrap_or_else(|| {
+                let f = self.data.join("pr").join(n.to_string());
+                std::fs::read_to_string(f.join("head")).unwrap_or_else(|_| {
+                    self.at(&std::fs::read_to_string(f.join("branch")).unwrap())
+                })
+            })
+    }
+
+    /// The `chitin pins mark` calls so far, one `pins mark <id> <state>` per line.
+    fn marks(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("chitin-state/marks"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
     /// Give older apply scenarios a sign for the fixture's original heads. A retry keeps the
     /// original head even after the first run signs and pushes a replacement.
     fn approve_prs(&self, prs: &str) -> String {
-        let heads = self.heads();
         let mut text = String::new();
         let mut pinned = Vec::new();
         let mut pins = Vec::new();
@@ -404,32 +479,23 @@ impl World {
                 Some((n, h)) => (n.parse::<u64>().unwrap(), h.to_string()),
                 None => {
                     let n: u64 = pr.parse().unwrap();
-                    let head = heads
-                        .iter()
-                        .find(|(pr, _, _)| *pr == n)
-                        .map(|(_, original, _)| original.clone())
-                        .unwrap_or_else(|| {
-                            let f = self.data.join("pr").join(pr);
-                            std::fs::read_to_string(f.join("head")).unwrap_or_else(|_| {
-                                self.at(&std::fs::read_to_string(f.join("branch")).unwrap())
-                            })
-                        });
-                    (n, head)
+                    (n, self.heads_of(n))
                 }
             };
             text.push_str(&format!("pin: o/r#{number}@{head}\n"));
             pins.push(json!({"repo": "o/r", "pr": number, "branch": null, "head": head}));
             pinned.push(format!("{number}@{head}"));
         }
-        self.approval_record(APPROVAL, &text, "bobby", true, "", 0);
-        self.pins_record(APPROVAL, "approved", Value::Array(pins), "2099-01-01T00:00:00Z");
+        let id = self.sign();
+        self.approval_record(&id, &text, "bobby", true, "", 0);
+        self.pins_record(&id, "approved", Value::Array(pins), "2099-01-01T00:00:00Z");
         pinned.join(",")
     }
 
     fn apply_prs(&self, prs: &str, extra: &[&str]) -> Output {
         let pinned = self.approve_prs(prs);
         let mut c = self.cake();
-        self.with_approval(&mut c, APPROVAL);
+        self.with_approval(&mut c, &self.sign());
         c.arg("--state")
             .arg(self.state())
             .args(["--github-repo", "o/r", "--prs", &pinned, "--apply"])
@@ -440,7 +506,7 @@ impl World {
 
     fn apply_two_queue(&self, queue: &str) -> Command {
         let mut c = self.cake();
-        self.with_approval(&mut c, APPROVAL);
+        self.with_approval(&mut c, &self.sign());
         c.arg("--state").arg(self.state()).args([
             "--queue",
             queue,
@@ -1014,6 +1080,8 @@ fn only_live_pins_records_cover_the_queued_pr() {
     assert_eq!(w.signatures(), 0);
     for (state, expires, said) in [
         ("pending", "2099-01-01T00:00:00Z", "not approved yet"),
+        ("running", "2099-01-01T00:00:00Z", "a land already began under this sign"),
+        ("refused", "2099-01-01T00:00:00Z", "spent or withdrawn"),
         ("ran", "2099-01-01T00:00:00Z", "spent or withdrawn"),
         ("withdrawn", "2099-01-01T00:00:00Z", "spent or withdrawn"),
         ("unrecognized", "2099-01-01T00:00:00Z", "spent or withdrawn"),
@@ -1025,7 +1093,7 @@ fn only_live_pins_records_cover_the_queued_pr() {
     }
     w.pins_record(
         APPROVAL,
-        "running",
+        "approved",
         json!([{"repo": "o/r", "pr": 8, "branch": null, "head": one}]),
         "2099-01-01T00:00:00Z",
     );
@@ -1047,7 +1115,7 @@ fn only_live_pins_records_cover_the_queued_pr() {
 
     w.pins_record(
         APPROVAL,
-        "running",
+        "approved",
         json!([{"repo": "o/r", "pr": 7, "branch": "other", "head": one}]),
         "2099-01-01T00:00:00Z",
     );
@@ -1108,6 +1176,8 @@ fn dry_run_checks_and_reports_the_approval_without_signing_or_spending() {
         format!("--subject\ngit:{one}\n--subject\ngit:{two}\n--json\n")
     );
     assert!(!state.join("marks").exists());
+    assert!(!state.join("consume-args").exists());
+    assert!(!state.join(format!("approved/{APPROVAL}.consumed")).exists());
     assert!(w.writes().is_empty());
     assert_eq!(w.signatures(), 0);
 }
@@ -1116,7 +1186,7 @@ fn dry_run_checks_and_reports_the_approval_without_signing_or_spending() {
 fn failure_to_mark_ran_is_recorded_after_the_merge() {
     let w = world();
     two_independent(&w);
-    std::fs::write(w.dir.join("chitin-state/fail-mark"), "").unwrap();
+    std::fs::write(w.dir.join("chitin-state/fail-mark-ran"), "").unwrap();
     let o = w.apply_prs("7,8", &[]);
     assert!(
         o.status.success() && all(&o).contains("cannot update the pins record"),
@@ -1140,6 +1210,177 @@ fn failure_to_mark_ran_is_recorded_after_the_merge() {
             .as_str()
             .unwrap()
             .contains("cannot update the pins record")
+    );
+}
+
+/// The whole class of ways one sign could start two lands (the class list in cake#432's body):
+/// a land spends its sign at chitin before its first signature, so every way a land can end, or
+/// fail to end, leaves the sign spent, and a rerun under it refuses with nothing signed.
+
+/// `--apply --prs <prs>` under sign `id`, without writing any record first.
+fn apply_under(w: &World, id: &str, prs: &str) -> Output {
+    let mut c = w.cake();
+    w.with_approval(&mut c, id);
+    c.arg("--state")
+        .arg(w.state())
+        .args(["--github-repo", "o/r", "--prs", prs, "--apply"])
+        .output()
+        .unwrap()
+}
+
+/// A crash after the spend (before or after signing): chitin holds the consume marker and the
+/// record still says running, since nothing marked how the land ended. Neither is cake's to undo.
+/// Put back to approved (by hand, or a second land racing between the spend and the mark), the
+/// record is no way round: chitin's marker refuses the spend.
+#[test]
+fn a_crash_after_the_spend_leaves_the_sign_spent_and_a_rerun_refuses() {
+    let w = world();
+    two_independent(&w);
+    let prs = w.approve_prs("7");
+    let id = w.sign();
+    let head = prs.split_once('@').unwrap().1.to_string();
+    let consumed = w.dir.join(format!("chitin-state/approved/{id}.consumed"));
+    std::fs::create_dir(&consumed).unwrap();
+    std::fs::write(consumed.join("by"), "cake-land\n").unwrap();
+    let pins = json!([{"repo": "o/r", "pr": 7, "branch": null, "head": head}]);
+    w.pins_record(&id, "running", pins.clone(), "2099-01-01T00:00:00Z");
+    let o = apply_under(&w, &id, &prs);
+    assert!(
+        !o.status.success() && all(&o).contains("a land already began under this sign"),
+        "{}",
+        all(&o)
+    );
+    w.pins_record(&id, "approved", pins, "2099-01-01T00:00:00Z");
+    let o = apply_under(&w, &id, &prs);
+    assert!(
+        !o.status.success() && all(&o).contains("already consumed by cake-land"),
+        "{}",
+        all(&o)
+    );
+    assert!(all(&o).contains("this needs a new sign"), "{}", all(&o));
+    assert!(w.writes().is_empty(), "{:?}", w.writes());
+    assert_eq!(w.signatures(), 0);
+    assert!(w.marks().is_empty());
+}
+
+/// Every way the spend itself can fail refuses the land before anything is signed or sent.
+#[test]
+fn a_spend_chitin_does_not_make_refuses_before_any_signature() {
+    let w = world();
+    two_independent(&w);
+    let state = w.dir.join("chitin-state");
+    let consumed = |id: &str| state.join(format!("approved/{id}.consumed")).exists();
+
+    // chitin refuses the consume (here: the pins cannot be read fresh): nothing spent
+    std::fs::write(state.join("fail-consume"), "").unwrap();
+    let o = w.apply_prs("7", &[]);
+    let said = all(&o);
+    assert!(
+        !o.status.success() && said.contains("chitin did not spend it: the pins could not be read fresh"),
+        "{said}"
+    );
+    assert!(!consumed(&w.sign()));
+    std::fs::remove_file(state.join("fail-consume")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(state.join("consume-args")).unwrap(),
+        format!("--subject\ngit:{}\n--consume\ncake-land\n--json\n", w.heads_of(7))
+    );
+
+    // a chitin without the typed outcome (before chitin#271) spends it but is not believed
+    std::fs::write(state.join("old-chitin"), "").unwrap();
+    let o = w.apply_prs("7", &[]);
+    assert!(
+        !o.status.success() && all(&o).contains("not consumed-by-you"),
+        "{}",
+        all(&o)
+    );
+    assert!(consumed(&w.sign()));
+    std::fs::remove_file(state.join("old-chitin")).unwrap();
+    let o = w.apply_prs("7", &[]);
+    assert!(all(&o).contains("already consumed by cake-land"), "{}", all(&o));
+
+    // spent, but the record cannot be marked running: refused, and the sign stays spent
+    w.sign_again();
+    std::fs::write(state.join("fail-mark-running"), "").unwrap();
+    let o = w.apply_prs("7", &[]);
+    assert!(
+        !o.status.success() && all(&o).contains("spent at chitin, but not marked running"),
+        "{}",
+        all(&o)
+    );
+    std::fs::remove_file(state.join("fail-mark-running")).unwrap();
+    let o = w.apply_prs("7", &[]);
+    assert!(all(&o).contains("already consumed by cake-land"), "{}", all(&o));
+
+    // chitin says marked, and the record does not say running: cake reads it back and refuses
+    w.sign_again();
+    std::fs::write(state.join("ignore-mark-running"), "").unwrap();
+    let o = w.apply_prs("7", &[]);
+    assert!(
+        !o.status.success() && all(&o).contains("its pins record reads approved"),
+        "{}",
+        all(&o)
+    );
+
+    assert!(w.writes().is_empty(), "{:?}", w.writes());
+    assert_eq!(w.signatures(), 0);
+}
+
+/// A land that stops with nothing landed (a failed check, a parked pull request) is marked
+/// refused; one that landed is marked ran. Either way the sign is spent and a rerun refuses.
+#[test]
+fn a_land_is_marked_how_it_ended_and_its_sign_never_lands_again() {
+    let w = world();
+    two_independent(&w);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("failure"))]),
+    )
+    .unwrap();
+    let o = w.apply_prs("7", &[]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let first = w.sign();
+    assert_eq!(
+        w.marks(),
+        [
+            format!("pins mark {first} running"),
+            format!("pins mark {first} refused")
+        ]
+    );
+    let signed = w.signatures();
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(2, "test", "completed", Some("success"))]),
+    )
+    .unwrap();
+    // as chitin left it: refused, final
+    let o = apply_under(&w, &first, &format!("7@{}", w.heads_of(7)));
+    assert!(
+        !o.status.success() && all(&o).contains("spent or withdrawn (refused)"),
+        "{}",
+        all(&o)
+    );
+    // put back to approved: the consume marker still refuses
+    let o = w.apply_prs("7", &[]);
+    assert!(all(&o).contains("already consumed by cake-land"), "{}", all(&o));
+    assert_eq!(w.signatures(), signed);
+
+    w.sign_again();
+    let o = w.apply_prs("7", &[]);
+    assert!(o.status.success(), "{}", all(&o));
+    let second = w.sign();
+    assert_eq!(
+        w.marks()[2..],
+        [
+            format!("pins mark {second} running"),
+            format!("pins mark {second} ran")
+        ]
+    );
+    let o = w.apply_prs("7", &[]);
+    assert!(
+        !o.status.success() && all(&o).contains("already consumed by cake-land"),
+        "{}",
+        all(&o)
     );
 }
 
@@ -1185,7 +1426,14 @@ fn a_branch_a_live_sign_pins_moves_only_under_that_sign() {
     );
     assert_eq!(w.signatures(), 0);
     assert_eq!(w.at("fix/one"), head);
-    assert!(!w.dir.join("chitin-state/marks").exists());
+    // the other sign got past the gate, so its land began and spent it; nothing landed: refused
+    assert_eq!(
+        w.marks(),
+        [
+            format!("pins mark {OTHER_APPROVAL} running"),
+            format!("pins mark {OTHER_APPROVAL} refused")
+        ]
+    );
     // the refused run's own audit lines name the sign it was given; only the next run's are checked
     let before = std::fs::read_to_string(w.state().join("land.jsonl"))
         .map(|a| a.lines().count())
@@ -1221,8 +1469,11 @@ fn a_branch_a_live_sign_pins_moves_only_under_that_sign() {
     assert_eq!(w.signatures(), 1);
     assert_ne!(w.at("fix/one"), head);
     assert_eq!(
-        std::fs::read_to_string(w.dir.join("chitin-state/marks")).unwrap(),
-        format!("pins mark {APPROVAL} ran\n")
+        w.marks()[2..],
+        [
+            format!("pins mark {APPROVAL} running"),
+            format!("pins mark {APPROVAL} ran")
+        ]
     );
     let audit = std::fs::read_to_string(w.state().join("land.jsonl")).unwrap();
     let lines: Vec<Value> = audit
@@ -1332,8 +1583,24 @@ fn a_run_again_skips_what_landed_and_does_not_sign_a_current_head_twice() {
     assert_eq!(w.signatures(), 2);
     let signed = w.at("fix/two");
 
-    assert!(!w.dir.join("chitin-state/marks").exists());
+    // part of the queue landed: the sign is spent and marked ran
+    assert_eq!(
+        w.marks(),
+        [
+            format!("pins mark {APPROVAL} running"),
+            format!("pins mark {APPROVAL} ran")
+        ]
+    );
     w.set(8, "mergeable", "clean");
+    // the same sign again, even with its pins record put back to approved: chitin's consume refuses
+    let o = w.apply_prs("7,8", &[]);
+    assert!(
+        !o.status.success() && all(&o).contains("already consumed by cake-land"),
+        "{}",
+        all(&o)
+    );
+    assert_eq!(w.signatures(), 2);
+    w.sign_again();
     let o = w.apply_prs("7,8", &[]);
     assert!(o.status.success(), "{}", all(&o));
     let text = out(&o);
@@ -1524,6 +1791,8 @@ fn a_head_that_moved_since_it_was_queued_stops_before_any_signature() {
     assert_eq!(w.signatures(), 0);
     assert_eq!(w.at("fix/one"), now);
 
+    // a sign for the new head
+    w.sign_again();
     let o = w.apply_prs(&format!("7@{now}"), &[]);
     assert!(o.status.success(), "{}", all(&o));
     assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
@@ -1788,6 +2057,7 @@ fn signer_github_refuses_another_accounts_pr_and_what_it_cannot_make() {
         "{}",
         all(&o)
     );
+    w.sign_again();
 
     std::fs::create_dir_all(w.seed.join(".github")).unwrap();
     w.branch("ci/change", "main", &[(".github/ci.yml", "on: push\n")], "change the checks");
@@ -1799,7 +2069,8 @@ fn signer_github_refuses_another_accounts_pr_and_what_it_cannot_make() {
     assert!(w.writes().is_empty(), "{:?}", w.writes());
     assert!(!w.data.join("refs-made").exists());
     assert_eq!(w.signatures(), 0);
-    // the same pull request lands with the user's own key
+    // the same pull request lands with the user's own key, under a new sign
+    w.sign_again();
     let o = w.apply_prs("8", &[]);
     assert!(o.status.success(), "{}", all(&o));
     assert_eq!(w.signatures(), 1);
