@@ -1885,6 +1885,241 @@ fn a_parked_land_is_not_resumed_after_the_trunk_moved() {
     assert!(!w.data.join("merge-7.json").exists());
 }
 
+/// The Codex finding on cake#424: a parked land, resumed, stops again short of the merge on a
+/// stop that is not final (GitHub does not say it can merge in time). That stop is the order's
+/// last verdict, and it does not loosen what the order is held to: the trunk moves, and the next
+/// run is refused (it needs a new sign), with no signature and no push. Each verdict carries the
+/// words and the trunk commit of the first signed attempt forward. With the trunk where it was,
+/// the same order still resumes and lands on the commit signed first, with no second signature.
+#[test]
+fn a_resume_that_stops_short_of_the_merge_is_still_held_to_the_trunk_it_parked_on() {
+    let w = world();
+    let h = w.branch(
+        "fix/one",
+        "main",
+        &[("a.txt", "one\nTWO\nthree\n")],
+        "shout two",
+    );
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("cancelled"))]),
+    )
+    .unwrap();
+    let pin = format!("7@{h}");
+    let order = format!("idem.is/land/o/r/7@{h}/{APPROVAL}");
+    let o = w.apply_prs(&pin, &["--lander-sha256", LANDER]);
+    assert!(out(&o).starts_with("parked: 7 "), "{}", all(&o));
+    let signed = w.at("fix/one");
+    let base = w.at("main");
+    assert_eq!(w.signatures(), 1);
+    // green now, and GitHub never says it can merge: the resume stops, not final
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[
+            (1, "test", "completed", Some("cancelled")),
+            (2, "test", "completed", Some("success")),
+        ]),
+    )
+    .unwrap();
+    w.set(7, "mergeable", "blocked");
+    let o = w.apply_prs(&pin, &["--lander-sha256", LANDER]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        out(&o).starts_with("parked: 7 GitHub still says blocked after 40 seconds"),
+        "{}",
+        all(&o)
+    );
+    assert_eq!(w.signatures(), 1);
+    assert_eq!(
+        attempts(&w, &order),
+        [
+            (1, "parked".to_string(), false),
+            (2, "parked".to_string(), false)
+        ]
+    );
+    // another change lands on main
+    let moved = w.branch("fix/other", "main", &[("c.txt", "c\n")], "add c");
+    w.git(&w.origin, &["update-ref", "refs/heads/main", &moved]);
+    w.set(7, "mergeable", "clean");
+    let writes = w.writes();
+    let o = w.apply_prs(&pin, &["--lander-sha256", LANDER]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(
+        text.starts_with("stopped: 7 attempt 1 at its order"),
+        "{text}"
+    );
+    assert!(text.contains("trunk moved since the land parked"), "{text}");
+    assert!(text.contains("this needs a new sign"), "{text}");
+    assert_eq!(w.signatures(), 1);
+    assert_eq!(w.writes(), writes);
+    assert_eq!(w.at("fix/one"), signed);
+    assert_eq!(w.at("main"), moved);
+    assert!(!w.data.join("merge-7.json").exists());
+    // the refusal began no attempt; every verdict carries the first signed attempt's words and
+    // trunk commit forward
+    let verdicts: Vec<Value> = std::fs::read_to_string(w.state().join("land.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["event"] == "attempt" && v["order"] == order.as_str())
+        .collect();
+    assert_eq!(verdicts.len(), 2);
+    for v in &verdicts {
+        assert_eq!(v["onto"], base.as_str(), "{v}");
+        assert_eq!(v["terms"], verdicts[0]["terms"], "{v}");
+    }
+    // the trunk back where it parked: the order resumes on the commit it signed, and lands
+    w.git(&w.origin, &["update-ref", "refs/heads/main", &base]);
+    let o = w.apply_prs(&pin, &["--lander-sha256", LANDER]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+    assert_eq!(w.signatures(), 1);
+    assert_eq!(w.merge_body(7)["sha"], signed.as_str());
+}
+
+/// A record of attempts at an order that contradicts itself is refused, naming the file and the
+/// line, before anything is signed or sent: each line is whole, but read together they cannot all
+/// be so. The record keeps every line it had, and gains only the run's `stopped` line. A final
+/// verdict followed by a refusal's own `stopped` line (which names no order) is no contradiction:
+/// the order is spent.
+#[test]
+fn a_record_of_attempts_that_contradicts_itself_refuses_the_land_and_names_the_line() {
+    let w = world();
+    let h = w.branch(
+        "fix/one",
+        "main",
+        &[("a.txt", "one\nTWO\nthree\n")],
+        "shout two",
+    );
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("success"))]),
+    )
+    .unwrap();
+    let pin = format!("7@{h}");
+    let order = format!("idem.is/land/o/r/7@{h}/{APPROVAL}");
+    let audit = w.state().join("land.jsonl");
+    std::fs::create_dir_all(w.state()).unwrap();
+    let main = w.at("main");
+    let (s1, s2) = ("1".repeat(40), "2".repeat(40));
+    let terms =
+        json!({"repo": "o/r", "prs": [pin], "trunk": "main", "signer": "git", "approved": null});
+    let mut other = terms.clone();
+    other["signer"] = json!("github");
+    let begun = |n: u64| json!({"event": "attempt-begun", "order": order, "attempt": n});
+    let verdict = |n: u64, fin: bool, head: &str, onto: &str, terms: &Value| json!({"event": "attempt", "order": order, "attempt": n, "outcome": "parked", "final": fin, "signed_head": head, "onto": onto, "terms": terms});
+    let cases = [
+        (
+            vec![verdict(1, false, "", "", &terms)],
+            "line 1: a verdict of attempt 1 at its order, and no `attempt-begun`",
+        ),
+        (
+            vec![begun(1), begun(1)],
+            "line 2: attempt 1 at its order is begun a second time",
+        ),
+        (
+            vec![begun(1), verdict(1, false, "", "", &terms), begun(3)],
+            "line 3: attempt 3 at its order is begun after attempt 1",
+        ),
+        (
+            vec![begun(1), verdict(1, true, "", "", &terms), begun(2)],
+            "line 3: a record of its order after its final verdict (attempt 1)",
+        ),
+        (
+            vec![
+                begun(1),
+                verdict(1, false, &s1, &main, &terms),
+                begun(2),
+                verdict(2, false, &s2, &main, &terms),
+            ],
+            "line 4: attempt 2 records the signed commit 222222222222",
+        ),
+        (
+            vec![
+                begun(1),
+                verdict(1, false, &s1, &main, &terms),
+                begun(2),
+                verdict(2, false, &s1, &s2, &terms),
+            ],
+            "line 4: attempt 2 records `onto` 222222222222",
+        ),
+        (
+            vec![
+                begun(1),
+                verdict(1, false, "", "", &terms),
+                begun(2),
+                verdict(2, false, "", "", &other),
+            ],
+            "line 4: the words recorded with attempt 2 are not those recorded with attempt 1",
+        ),
+        (
+            vec![
+                begun(1),
+                verdict(1, false, &s1, &main, &terms),
+                begun(2),
+                json!({"event": "attempt-signed", "order": order, "attempt": 2, "signed_head": s2}),
+            ],
+            "line 4: attempt 2 records the signed commit 222222222222",
+        ),
+    ];
+    for (lines, says) in cases {
+        let text: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        std::fs::write(&audit, &text).unwrap();
+        let o = w.apply_prs(&pin, &["--lander-sha256", LANDER]);
+        assert!(!o.status.success(), "{says}: {}", all(&o));
+        let said = out(&o);
+        assert!(said.starts_with("stopped: 7 "), "{says}: {said}");
+        assert!(
+            said.contains(&format!("land.jsonl: {says}")),
+            "{says}: {said}"
+        );
+        assert!(said.contains("contradicts itself"), "{says}: {said}");
+        assert_eq!(w.signatures(), 0, "{says}");
+        assert_eq!(w.writes(), Vec::<String>::new(), "{says}");
+        assert_eq!(w.at("fix/one"), h, "{says}");
+        let after = std::fs::read_to_string(&audit).unwrap();
+        let added = after
+            .strip_prefix(text.as_str())
+            .unwrap_or_else(|| panic!("{after}"));
+        let added: Vec<Value> = added
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(added.len(), 1, "{says}: {after}");
+        assert_eq!(added[0]["event"], "stopped", "{says}: {after}");
+        assert!(added[0].get("order").is_none(), "{says}: {after}");
+    }
+    // a final verdict, then a refusal's own `stopped` line: whole, and the order is spent
+    let stop = json!({"event": "stopped", "head": h});
+    let text = format!(
+        "{}\n{}\n{stop}\n",
+        begun(1),
+        verdict(1, true, "", "", &terms)
+    );
+    std::fs::write(&audit, &text).unwrap();
+    let o = w.apply_prs(&pin, &["--lander-sha256", LANDER]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let said = out(&o);
+    assert!(said.contains("was spent by attempt 1"), "{said}");
+    assert!(!said.contains("contradicts itself"), "{said}");
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(w.writes(), Vec::<String>::new());
+    let after = std::fs::read_to_string(&audit).unwrap();
+    assert!(after.starts_with(text.as_str()), "{after}");
+    assert!(
+        after[text.len()..]
+            .lines()
+            .all(|l| serde_json::from_str::<Value>(l)
+                .unwrap()
+                .get("order")
+                .is_none()),
+        "{after}"
+    );
+}
+
 /// A record of attempts with a line that cannot be read whole (half a line, as a disk that filled
 /// mid-write leaves; or a verdict without the field that says whether it was final) is not read
 /// around: skipping it could let a spent order be signed again. The land is refused, naming the
