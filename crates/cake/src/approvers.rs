@@ -25,6 +25,39 @@ use serde_json::Value;
 pub const POLICY: &str = include_str!("../policy/approvers.toml");
 pub const BOBBY: &str = "bobby";
 
+/// Bobby's git signing key (gpg.format=ssh, user.signingkey), compiled in: the one key whose
+/// signature `cake land --queue / --prs` and `cake verify-signed` count as his. Taken once, when
+/// this was written, from the public line in his git allowed-signers file and checked to hash to
+/// [`BOBBY_GIT_FINGERPRINT`]; no file is read for it at run time. A second key in that file is
+/// not his signing key and is not trusted here.
+pub const BOBBY_GIT_PRINCIPAL: &str = "1240090+bdelanghe@users.noreply.github.com";
+pub const BOBBY_GIT_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPTkNpBbmLH/sBG4oNFWP0VTCLxtLaPRxh+OrXTIQVbk";
+pub const BOBBY_GIT_FINGERPRINT: &str = "SHA256:UjassJ0X7kOsmZ5KH0+0GjjbSmJ4iB5Alv+NvimyxPU";
+
+/// The pinned git signing key: always Bobby's in a packaged build. A build with the
+/// `test-signers` feature (tests only) takes `CAKE_TEST_GIT_SIGNER` instead when it is set:
+/// `<principal> <key type> <base64> <SHA256 fingerprint>`, a throwaway key's.
+pub fn git_signer() -> Result<cake_core::signed_by::Key> {
+    #[cfg(feature = "test-signers")]
+    if let Ok(line) = std::env::var("CAKE_TEST_GIT_SIGNER") {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if w.len() != 4 {
+            bail!("CAKE_TEST_GIT_SIGNER is not `<principal> <type> <base64> <fingerprint>`");
+        }
+        return Ok(cake_core::signed_by::Key {
+            principal: w[0].to_string(),
+            public: format!("{} {}", w[1], w[2]),
+            fingerprint: w[3].to_string(),
+        });
+    }
+    Ok(cake_core::signed_by::Key {
+        principal: BOBBY_GIT_PRINCIPAL.to_string(),
+        public: BOBBY_GIT_KEY.to_string(),
+        fingerprint: BOBBY_GIT_FINGERPRINT.to_string(),
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Class {

@@ -12,6 +12,12 @@
 //! else signs), delete a branch, or touch the user's checkout (it works in its own bare clone,
 //! `<state>/clone`).
 //!
+//! Whose signature a commit carries is cake's own finding, never GitHub's: a head counts as
+//! signed (and is not signed again) only when `cake_core::signed_by` verifies, on the commit
+//! object in the clone, that Bobby's key compiled into cake signed it (approvers.rs), and every
+//! commit `--signer git` makes must verify the same way before it is pushed. GitHub's
+//! `verified` is still read, and can only refuse: its rules require a verified commit to merge.
+//!
 //! `--signer github` is the one other way: GitHub makes the commit itself (GraphQL
 //! `createCommitOnBranch`, on a scratch branch at the trunk's tip) and signs it as the account gh
 //! acts as, so no key is used at all. It signs only pull requests that account opened, and never a
@@ -47,7 +53,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use cake_core::trunk;
+use cake_core::{signed_by, trunk};
 use cake_gh::land::Run;
 
 use crate::runs::{self, Recorder};
@@ -600,7 +606,12 @@ pub struct Facts {
     pub parent_is_tip: bool,
     /// merged into the trunk against its parent, it is clean and changes something
     pub merges_clean: bool,
-    /// GitHub says the commit is verified
+    /// cake's own check passed on the commit object itself: Bobby's pinned key signed it
+    /// (`--signer git`), or GitHub made it for this run and its tree and parent were checked
+    /// here (`--signer github`). Nothing GitHub says sets it.
+    pub own_signature: bool,
+    /// GitHub says the commit is verified: it can only refuse, never stand in for
+    /// `own_signature`
     pub verified: bool,
 }
 
@@ -608,8 +619,9 @@ pub struct Facts {
 pub enum Standing {
     /// signed and current: no new signature
     Current,
-    /// it is this landing's own signed commit and still fits, but GitHub does not show it as
-    /// verified: a new signature by the same key would fare no better
+    /// it is this landing's own signed commit, cake verified its signature, and it still fits,
+    /// but GitHub does not show it as verified: a new signature by the same key would fare no
+    /// better
     Unverified,
     /// anything else: one commit is built and signed
     NotCurrent,
@@ -623,6 +635,7 @@ pub fn standing(f: &Facts, strict: bool) -> Standing {
         || !f.parent_on_trunk
         || (strict && !f.parent_is_tip)
         || !f.merges_clean
+        || !f.own_signature
     {
         return Standing::NotCurrent;
     }
@@ -948,13 +961,6 @@ pub fn message(title: &str, bullets: &str) -> String {
         m.push('\n');
     }
     m
-}
-
-/// Whether a raw commit (`git cat-file commit`) carries a signature header.
-pub fn has_signature(raw: &str) -> bool {
-    raw.lines()
-        .take_while(|l| !l.is_empty())
-        .any(|l| l.starts_with("gpgsig ") || l.starts_with("gpgsig-sha256 "))
 }
 
 /// What `git merge-tree --write-tree --name-only --no-messages` said.
@@ -1326,8 +1332,15 @@ impl Git {
     /// THE signature: `git commit-tree -S` of `tree` on `parent`, under the user's own git
     /// configuration. No key and no option is passed, so the key, the format and the program are
     /// the user's, and so is the touch. git's prompts go to the terminal (stdin and stderr are
-    /// the caller's). An error unless git made a commit that carries a signature.
-    fn sign(&self, tree: &str, parent: &str, message_file: &Path) -> Result<String> {
+    /// the caller's). An error unless git made a commit that `check` verifies as signed by
+    /// Bobby's pinned key: a signature by any other key, or none, is never pushed.
+    fn sign(
+        &self,
+        tree: &str,
+        parent: &str,
+        message_file: &Path,
+        check: &signed_by::Verifier,
+    ) -> Result<String> {
         let o = self.cmd()
             .args(["commit-tree", "-S", "-p", parent, "-F"])
             .arg(message_file)
@@ -1340,9 +1353,9 @@ impl Git {
         if !o.status.success() || !trunk::is_commit_id(&sha) {
             bail!("git made no signed commit");
         }
-        if !has_signature(&self.ok(&["cat-file", "commit", &sha])?) {
-            bail!("the commit git made carries no signature");
-        }
+        check
+            .verify(&self.0, &sha)
+            .context("the commit git made is not signed by the pinned key")?;
         Ok(sha)
     }
 }
@@ -1491,6 +1504,11 @@ struct Land {
     signer: Signer,
     /// the account gh acts as, with `--signer github` (GitHub signs as it)
     viewer: String,
+    /// cake's own signature check, with Bobby's key pinned (main.rs)
+    verifier: signed_by::Verifier,
+    /// the commits this run made and checked itself (signed and verified, or made by GitHub and
+    /// held to the built tree and parent)
+    made_here: BTreeSet<String>,
 }
 
 impl Land {
@@ -1645,6 +1663,26 @@ impl Land {
         (false, reason)
     }
 
+    /// Is `head` signed as this landing signs, by cake's own finding? `--signer git`: Bobby's
+    /// pinned key signed the commit object in the clone (GitHub's `verified` plays no part).
+    /// `--signer github`: this run made it (GitHub signs as the account gh acts as, so there is no
+    /// key of Bobby's to check; one made by an earlier run is made again).
+    fn own_signature(&self, n: u64, head: &str) -> bool {
+        match self.signer {
+            Signer::Git => match self.verifier.verify(&self.git.0, head) {
+                Ok(_) => true,
+                Err(e) => {
+                    eprintln!(
+                        "{n}: its head {} is recorded as signed here, but {e:#}; it is signed again",
+                        short(head)
+                    );
+                    false
+                }
+            },
+            Signer::GitHub => self.made_here.contains(head),
+        }
+    }
+
     /// Step 3: is `head` already this landing's signed commit, and current on `onto`? A head
     /// this state directory did not record costs no read at all.
     fn stood(&self, n: u64, head: &str, onto: &str) -> Result<Stood> {
@@ -1675,8 +1713,14 @@ impl Land {
             parent_on_trunk: on_trunk,
             parent_is_tip: parent == onto,
             merges_clean: tree.is_some(),
+            own_signature: true,
             verified: true,
         };
+        // the signature is checked here, on the object, only for a head that fits otherwise
+        if standing(&facts, self.strict) != Standing::Current {
+            return Ok(not(""));
+        }
+        facts.own_signature = self.own_signature(n, head);
         // GitHub is asked only about a head everything else holds for
         if standing(&facts, self.strict) != Standing::Current {
             return Ok(not(""));
@@ -1815,7 +1859,7 @@ impl Land {
         let signed = match self.signer {
             Signer::Git => {
                 eprintln!("{n}: signing one commit (your own git signing key)");
-                self.git.sign(&built.tree, onto, &file)
+                self.git.sign(&built.tree, onto, &file, &self.verifier)
             }
             Signer::GitHub => {
                 eprintln!("{n}: GitHub makes and signs one commit (as {})", self.viewer);
@@ -1827,6 +1871,7 @@ impl Land {
                 "the commit was not signed ({e:#}); nothing was pushed"
             ))
         })?;
+        self.made_here.insert(signed.clone());
         // on disk before the push: a run that dies here knows the commit as its own
         self.git
             .keep("signed", &signed)
@@ -1902,8 +1947,10 @@ impl Land {
     /// Step 5 with `--signer github`: GitHub makes the commit of `tree` on `parent` and signs it
     /// as the account gh acts as. It is made on a scratch branch at `parent` (a pull request's
     /// branch cannot pass through the trunk's tip: GitHub closes a pull request with no commits),
-    /// fetched, and held to the built tree, its one parent and GitHub's word that it is verified,
-    /// all before the scratch branch is deleted again, whatever happened. The commit.
+    /// fetched, and held to the built tree and its one parent (checked here, on the object), all
+    /// before the scratch branch is deleted again, whatever happened. GitHub's `verified` is read
+    /// too, and can only refuse: the signature is GitHub's own, not a key of Bobby's, and the
+    /// commit counts as this run's only because this run made it and checked it. The commit.
     fn github_commit(&self, n: u64, tree: &str, parent: &str, message: &str) -> Result<String> {
         let changes = github_changes(
             &self
@@ -2521,11 +2568,11 @@ impl Land {
 
 /// `cake land --queue` / `--prs`. Prints the lines (or `--json`'s one object); `Ok(false)` when a
 /// pull request stopped, conflicts or was not reached.
-pub fn run(args: &[String]) -> Result<bool> {
+pub fn run(args: &[String], verifier: signed_by::Verifier) -> Result<bool> {
     let rec = std::rc::Rc::new(Recorder::new(args.iter().any(|a| a == "--apply")));
     // a panic still ends the record ("stopped"), then goes on as a panic
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_recorded(args, &rec)
+        run_recorded(args, &rec, verifier)
     })) {
         Ok(result) => result,
         Err(panic) => {
@@ -2589,7 +2636,11 @@ pub fn detach(args: &[String]) -> Result<()> {
     runs::start_detached()
 }
 
-fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
+fn run_recorded(
+    args: &[String],
+    rec: &std::rc::Rc<Recorder>,
+    verifier: signed_by::Verifier,
+) -> Result<bool> {
     let has = |f: &str| args.iter().any(|a| a == f);
     for f in [
         "--queue",
@@ -2744,6 +2795,8 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         rec: rec.clone(),
         signer,
         viewer,
+        verifier,
+        made_here: BTreeSet::new(),
     };
     let prs = land.go(&queue, apply, has("--one-at-a-time"))?;
     let report = Report {
@@ -3008,6 +3061,7 @@ mod tests {
             parent_on_trunk: true,
             parent_is_tip: false,
             merges_clean: true,
+            own_signature: true,
             verified: true,
         };
         // signed earlier, and another pull request landed since: still current
@@ -3034,6 +3088,12 @@ mod tests {
             },
             Facts {
                 merges_clean: false,
+                ..good.clone()
+            },
+            // GitHub calls it verified, but cake's own check did not find Bobby's key on it:
+            // GitHub's word never makes a head current
+            Facts {
+                own_signature: false,
                 ..good.clone()
             },
         ] {
@@ -3377,8 +3437,6 @@ mod tests {
         // no `(#7)`: GitHub's squash adds the number to this subject itself
         assert_eq!(message("Fix it", "- one\n- two\n"), "Fix it\n\n- one\n- two\n");
         assert_eq!(message("Fix it", ""), "Fix it\n");
-        assert!(has_signature("tree x\nparent y\ngpgsig -----BEGIN\n more\n\nmessage\n"));
-        assert!(!has_signature("tree x\nparent y\n\ngpgsig in the message\n"));
         assert_eq!(merged_of(Some(0), &format!("{A}\n")), Some(Merged::Clean(A.to_string())));
         assert_eq!(
             merged_of(Some(1), &format!("{A}\na.txt\nb.txt\n")),

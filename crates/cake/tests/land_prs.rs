@@ -1,7 +1,10 @@
 //! `cake land --queue` / `--prs` lands ordinary pull requests, end to end and offline: a bare
 //! origin on disk, a stand-in gh that answers from it and from a few files and squash-merges in
-//! it, and a stand-in signing program that git runs for `commit-tree -S`. No test reaches GitHub
-//! or a real key: git's global configuration is replaced for every command here.
+//! it, and git signing with a throwaway SSH key made here, through a stand-in ssh program that
+//! logs each signature. No test reaches GitHub or a real key: git's global configuration is
+//! replaced for every command here, and cake is told the throwaway key is the pinned one
+//! (`CAKE_TEST_GIT_SIGNER`, read only by a `test-signers` build: hence the feature).
+#![cfg(feature = "test-signers")]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -114,13 +117,11 @@ case "$method $path" in
 esac
 "#;
 
-/// The stand-in for the user's signing program (git's `gpg.program`): git gets the status line
-/// it looks for and a signature, and the log gets a `SIGN` line, in order with gh's calls.
+/// The user's ssh signing program (git's `gpg.ssh.program`): the real ssh-keygen, and a `SIGN`
+/// line in the log for each signature, in order with gh's calls.
 const SIGNER: &str = r#"#!/bin/sh
-cat > /dev/null
-echo SIGN >> '@D@/gh.log'
-printf '[GNUPG:] BEGIN_SIGNING H8\n[GNUPG:] SIG_CREATED D 1 8 00 1 STANDIN\n' >&2
-printf -- '-----BEGIN PGP SIGNATURE-----\n\nc3RhbmQtaW4=\n-----END PGP SIGNATURE-----\n'
+case " $* " in *" -Y sign "*) echo SIGN >> '@D@/gh.log' ;; esac
+exec '@K@' "$@"
 "#;
 
 struct World {
@@ -134,6 +135,29 @@ struct World {
     seed: PathBuf,
     gh: PathBuf,
     config: PathBuf,
+    /// the absolute ssh-keygen (never by PATH)
+    ssh_keygen: PathBuf,
+    /// `CAKE_TEST_GIT_SIGNER`: the throwaway key git signs with, pinned for cake
+    pinned: String,
+}
+
+/// A throwaway ed25519 key at `file`: `<principal> <type> <base64> <fingerprint>`.
+fn ssh_key(ssh_keygen: &Path, file: &Path, principal: &str) -> String {
+    let ok = Command::new(ssh_keygen)
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "throwaway", "-f"])
+        .arg(file)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let line = std::fs::read_to_string(file.with_extension("pub")).unwrap();
+    let w: Vec<&str> = line.split_whitespace().collect();
+    let o = Command::new(ssh_keygen)
+        .args(["-l", "-E", "sha256", "-f"])
+        .arg(file.with_extension("pub"))
+        .output()
+        .unwrap();
+    let fp = String::from_utf8_lossy(&o.stdout).split_whitespace().nth(1).unwrap().to_string();
+    format!("{principal} {} {} {fp}", w[0], w[1])
 }
 
 /// An executable script, safe to run at once: running a script this thread just wrote fails with
@@ -178,9 +202,13 @@ fn world() -> World {
     let (data, origin, seed) = (dir.join("github"), dir.join("origin.git"), dir.join("seed"));
     std::fs::create_dir_all(data.join("pr")).unwrap();
     let (gh, signer, config) = (dir.join("gh"), dir.join("signer"), dir.join("gitconfig"));
+    let ssh_keygen = cake_core::signed_by::Tools::resolve(&dir, "nobody").unwrap().ssh_keygen;
+    let key = dir.join("signing-key");
+    let pinned = ssh_key(&ssh_keygen, &key, "signer@example.com");
     let place = |text: &str| {
         text.replace("@D@", &data.to_string_lossy())
             .replace("@O@", &origin.to_string_lossy())
+            .replace("@K@", &ssh_keygen.to_string_lossy())
     };
     script(&gh, &place(GH));
     script(&signer, &place(SIGNER));
@@ -188,7 +216,8 @@ fn world() -> World {
     std::fs::write(
         &config,
         format!(
-            "[user]\n\tname = Test Signer\n\temail = signer@example.com\n[gpg]\n\tprogram = \"{}\"\n[init]\n\tdefaultBranch = main\n",
+            "[user]\n\tname = Test Signer\n\temail = signer@example.com\n\tsigningkey = {}\n[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tprogram = \"{}\"\n[init]\n\tdefaultBranch = main\n",
+            key.display(),
             signer.display()
         ),
     )
@@ -218,6 +247,8 @@ fn world() -> World {
         seed,
         gh,
         config,
+        ssh_keygen,
+        pinned,
     };
     w.git(&w.dir, &["init", "-q", "--bare", "origin.git"]);
     w.git(&w.dir, &["init", "-q", "seed"]);
@@ -304,6 +335,7 @@ impl World {
             .env("RUNS_DIR", self.dir.join("runs"))
             .env("GIT_CONFIG_GLOBAL", &self.config)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("CAKE_TEST_GIT_SIGNER", &self.pinned)
             .env_remove("GH_HOST")
             .args(["land", "--github", "gh"]);
         c
@@ -1602,4 +1634,100 @@ fn cake_runs_stop_refuses_a_dead_pid_and_another_owner() {
     )
     .unwrap();
     assert_eq!(v["state"], "running");
+}
+
+/// GitHub calls 8's head verified, and the heads record names it as this landing's own signed
+/// commit, current on the trunk; but another key signed it. cake's own check finds no pinned key
+/// on the commit object, so it is signed again rather than skipped: the new commit is one cake
+/// verifies before the push, and nothing GitHub says or the record says stands in for that.
+/// (Signing again, not stopping: the pull request is otherwise fine, and a stop would leave it
+/// with no way forward but a hand edit of the record.)
+#[test]
+fn a_recorded_head_github_calls_verified_but_another_key_signed_is_signed_again() {
+    let w = world();
+    let (_, two) = two_independent(&w);
+    w.set(8, "mergeable", "blocked");
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert_eq!(w.signatures(), 2);
+    let ours = w.at("fix/two");
+    // the same tree on the same parent, signed by another key (not through the logging signer),
+    // put on the branch and recorded as this landing's own
+    let other = w.dir.join("other-key");
+    ssh_key(&w.ssh_keygen, &other, "signer@example.com");
+    let tree = w.git(&w.origin, &["rev-parse", &format!("{ours}^{{tree}}")]);
+    let parent = w.at(&format!("{ours}^"));
+    let forged = w.git(
+        &w.origin,
+        &[
+            "-c",
+            &format!("user.signingkey={}", other.display()),
+            "-c",
+            &format!("gpg.ssh.program={}", w.ssh_keygen.display()),
+            "commit-tree",
+            "-S",
+            "-p",
+            &parent,
+            "-m",
+            "Add b",
+            &tree,
+        ],
+    );
+    assert!(w.git(&w.origin, &["cat-file", "commit", &forged]).contains("\ngpgsig "));
+    w.git(&w.origin, &["update-ref", "refs/heads/fix/two", &forged]);
+    let mut heads = std::fs::read_to_string(w.state().join("heads")).unwrap();
+    if !heads.ends_with('\n') {
+        heads.push('\n');
+    }
+    heads.push_str(&format!("8 {two} {forged}\n"));
+    std::fs::write(w.state().join("heads"), heads).unwrap();
+
+    w.set(8, "mergeable", "clean");
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).lines().any(|l| l.starts_with("landed: 8 Add b")), "{}", all(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("is recorded as signed here, but"),
+        "{}",
+        all(&o)
+    );
+    // one new signature, and the merge named it, not the commit another key signed
+    assert_eq!(w.signatures(), 3);
+    let merged = w.merge_body(8)["sha"].as_str().unwrap().to_string();
+    assert_ne!(merged, forged);
+    assert_ne!(merged, ours);
+    assert_eq!(w.heads().last().unwrap().2, merged);
+}
+
+/// git signs with the key its configuration names, and that is not the pinned key: the commit is
+/// made, but cake's check after signing refuses it, so nothing is recorded, pushed or merged.
+#[test]
+fn a_commit_signed_by_another_key_than_the_pinned_one_is_never_pushed() {
+    let w = world();
+    let head = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let other = w.dir.join("other-key");
+    let other_pinned = ssh_key(&w.ssh_keygen, &other, "signer@example.com");
+    let o = w
+        .cake()
+        .env("CAKE_TEST_GIT_SIGNER", &other_pinned)
+        .arg("--state")
+        .arg(w.state())
+        .args(["--github-repo", "o/r", "--prs", "7", "--apply"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("stopped: 7 the commit was not signed (")
+                && l.contains("not signed by the pinned key")),
+        "{}",
+        all(&o)
+    );
+    // git signed once; nothing of it went anywhere
+    assert_eq!(w.signatures(), 1);
+    assert_eq!(w.at("fix/one"), head);
+    assert!(w.heads().is_empty());
+    assert_eq!(w.writes(), Vec::<String>::new());
 }
