@@ -793,7 +793,7 @@ fn sorted(v: &Value) -> Value {
 }
 
 /// A `land.jsonl` line as cake writes it.
-fn record(v: &Value) -> String {
+fn as_written(v: &Value) -> String {
     sorted(v).to_string()
 }
 
@@ -1175,7 +1175,7 @@ fn a_record_of_attempts_that_contradicts_itself_refuses_the_land_and_names_the_l
         ),
     ];
     for (lines, says) in cases {
-        let text: String = lines.iter().map(|v| format!("{}\n", record(v))).collect();
+        let text: String = lines.iter().map(|v| format!("{}\n", as_written(v))).collect();
         std::fs::write(&audit, &text).unwrap();
         let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
         assert!(!o.status.success(), "{says}: {}", all(&o));
@@ -1202,11 +1202,11 @@ fn a_record_of_attempts_that_contradicts_itself_refuses_the_land_and_names_the_l
         assert!(added[0].get("order").is_none(), "{says}: {after}");
     }
     // a final verdict, then a refusal's own `stopped` line: whole, and the order is spent
-    let stop = record(&stopped_record(&h));
+    let stop = as_written(&stopped_record(&h));
     let text = format!(
         "{}\n{}\n{stop}\n",
-        record(&begun(1)),
-        record(&verdict(1, "spent", true))
+        as_written(&begun(1)),
+        as_written(&verdict(1, "spent", true))
     );
     std::fs::write(&audit, &text).unwrap();
     let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
@@ -1248,8 +1248,8 @@ fn a_record_of_attempts_with_a_line_that_cannot_be_read_refuses_the_land() {
     let audit = w.state().join("land.jsonl");
     std::fs::create_dir_all(w.state()).unwrap();
     assert_eq!(order_at(&h, None), order);
-    let begun = record(&begun_record(&h, None, 1));
-    let spent = record(&verdict_record(&h, None, 1, "spent"));
+    let begun = as_written(&begun_record(&h, None, 1));
+    let spent = as_written(&verdict_record(&h, None, 1, "spent"));
     let edit = |outcome: &str, field: &str, to: Value| {
         let mut v = verdict_record(&h, None, 1, outcome);
         if to.is_null() && field == "final" {
@@ -1257,7 +1257,7 @@ fn a_record_of_attempts_with_a_line_that_cannot_be_read_refuses_the_land() {
         } else {
             v[field] = to;
         }
-        record(&v)
+        as_written(&v)
     };
     let no_final = edit("stopped", "final", Value::Null);
     let empty_head = edit("parked", "signed_head", json!(""));
@@ -1309,8 +1309,8 @@ fn a_record_of_attempts_with_a_line_that_cannot_be_read_refuses_the_land() {
         assert!(added[0].get("order").is_none(), "{after}");
     }
     // whole lines of another order, and empty lines: read, and the land goes on
-    let begun = record(&begun_record(&h, Some("a0"), 1));
-    let spent = record(&verdict_record(&h, Some("a0"), 1, "spent"));
+    let begun = as_written(&begun_record(&h, Some("a0"), 1));
+    let spent = as_written(&verdict_record(&h, Some("a0"), 1, "spent"));
     std::fs::write(&audit, format!("{begun}\n{spent}\n\n\n")).unwrap();
     let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
     assert!(o.status.success(), "{}", all(&o));
@@ -1361,7 +1361,7 @@ fn a_record_cake_did_not_write_as_it_writes_refuses_the_land_and_names_its_line(
         .unwrap_or_else(|| panic!("{full}"))
         .to_string();
     for line in [&begun, &verdict] {
-        assert_eq!(&record(&serde_json::from_str(line).unwrap()), line);
+        assert_eq!(&as_written(&serde_json::from_str(line).unwrap()), line);
     }
     let v: Value = serde_json::from_str(&verdict).unwrap();
     let (head, signed, onto) = (
@@ -1394,7 +1394,7 @@ fn a_record_cake_did_not_write_as_it_writes_refuses_the_land_and_names_its_line(
         let i = begun.find(&format!(",{time}")).unwrap();
         format!("{{{},{}", &begun[i + 1..begun.len() - 1], &begun[1..i]) + "}"
     };
-    let infra = record(&json!({
+    let infra = as_written(&json!({
         "time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "infra-ended",
         "head": h, "check": "test", "run": 1, "why": "killed-by-runner", "over": false,
     }));
