@@ -84,8 +84,6 @@ case "$method $path" in
     fi
     reply '200 OK'; if [ -f "$D/annotations-$id.json" ]; then cat "$D/annotations-$id.json"; else printf '[]'; fi ;;
   'GET repos/o/r/commits/'*'/check-runs')
-    # the state's record made read-only while the checks are read (a disk that fills mid-run)
-    if [ -f "$D/seal" ]; then chmod 0444 "$(cat "$D/seal")"; fi
     if [ -f "$D/checks-403" ]; then reply '403 Forbidden'; printf '{"message":"API rate limit exceeded"}'; exit 0; fi
     reply '200 OK'; cat "$D/checks.json" ;;
   'GET repos/o/r/commits/'*)
@@ -775,28 +773,6 @@ fn a_newer_run_still_going_is_not_hidden_by_an_older_green_one() {
     assert_eq!(w.writes(), Vec::<String>::new());
 }
 
-/// The audit's attempt lines for one order, as (attempt, outcome, final).
-/// `v` with the fields of every object in key order: how cake writes a `land.jsonl` record.
-fn sorted(v: &Value) -> Value {
-    match v {
-        Value::Object(m) => {
-            let keys: std::collections::BTreeMap<&String, &Value> = m.iter().collect();
-            Value::Object(
-                keys.into_iter()
-                    .map(|(k, v)| (k.clone(), sorted(v)))
-                    .collect(),
-            )
-        }
-        Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
-        other => other.clone(),
-    }
-}
-
-/// A `land.jsonl` line as cake writes it.
-fn as_written(v: &Value) -> String {
-    sorted(v).to_string()
-}
-
 /// The order of pull request 7 of o/r pinned at `root`, under `approved`.
 fn order_at(root: &str, approved: Option<&str>) -> String {
     match approved {
@@ -805,8 +781,7 @@ fn order_at(root: &str, approved: Option<&str>) -> String {
     }
 }
 
-/// An `attempt-begun` record of attempt `n` at the order of pull request 7 at `root`, with every
-/// field its order is derived from.
+/// An `attempt-begun` record of attempt `n` at the order of pull request 7 at `root`.
 fn begun_record(root: &str, approved: Option<&str>, n: u64) -> Value {
     json!({
         "time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "attempt-begun",
@@ -814,8 +789,7 @@ fn begun_record(root: &str, approved: Option<&str>, n: u64) -> Value {
     })
 }
 
-/// The verdict of attempt `n` at the order of pull request 7 at `root`: `final` read from the
-/// outcome, as cake writes it.
+/// The verdict of attempt `n` at the order of pull request 7 at `root`.
 fn verdict_record(root: &str, approved: Option<&str>, n: u64, outcome: &str) -> Value {
     json!({
         "time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "attempt",
@@ -826,19 +800,13 @@ fn verdict_record(root: &str, approved: Option<&str>, n: u64, outcome: &str) -> 
     })
 }
 
-/// A refusal's own `stopped` record, which names no order.
-fn stopped_record(head: &str) -> Value {
-    json!({
-        "time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "stopped",
-        "head": head, "signed_head": "", "detail": "",
-    })
-}
-
+/// The audit's attempt lines for one order, as (attempt, outcome, final); a line that is not a
+/// JSON record is skipped.
 fn attempts(w: &World, order: &str) -> Vec<(u64, String, bool)> {
     std::fs::read_to_string(w.state().join("land.jsonl"))
         .unwrap_or_default()
         .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|a| a["event"] == "attempt" && a["order"] == order)
         .map(|a| {
             (
@@ -863,7 +831,7 @@ fn annotated(runs: &[(i64, &str, &str, Option<&str>)], ids: &[i64]) -> String {
 /// A run the runner killed (exit 137) whose annotations cannot be read at first is not judged on
 /// its own conclusion (`failure`, final): the failed read goes through the count of failed
 /// readings, the next reading reads them, and the land parks. Annotations that are never read
-/// park it too, after three readings in a row. Neither spends the order.
+/// park it too, after three readings in a row. Neither is final.
 #[test]
 fn an_annotation_read_that_fails_is_read_again_before_the_run_is_judged() {
     for (fails, says) in [
@@ -896,9 +864,8 @@ fn an_annotation_read_that_fails_is_read_again_before_the_run_is_judged() {
 
 /// The merge names the signed commit as the head GitHub must merge, so a push to the branch
 /// between the last reading and the merge is refused by GitHub itself (409), and nothing lands.
-/// The next run of the same order is refused: an order is not run again, so it needs a new sign.
 #[test]
-fn a_head_that_moves_just_before_the_merge_is_refused_by_github_and_spends_the_order() {
+fn a_head_that_moves_just_before_the_merge_is_refused_by_github() {
     let w = world();
     let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
     w.pr(7, "Shout the second line", "fix/one", "main", false);
@@ -915,24 +882,10 @@ fn a_head_that_moves_just_before_the_merge_is_refused_by_github_and_spends_the_o
     assert_eq!(w.merge_body(7)["sha"], signed.as_str());
     assert_eq!(w.at("main"), base);
     assert_eq!(w.at("fix/one"), theirs);
-    std::fs::remove_file(w.data.join("pr/7/move-before-merge")).unwrap();
-    let writes = w.writes();
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
-    let text = out(&o);
-    assert!(
-        text.starts_with("stopped: 7 attempt 1 at its order"),
-        "{text}"
-    );
-    assert!(
-        text.contains("an order is not resumed: this needs a new sign"),
-        "{text}"
-    );
     assert_eq!(
         attempts(&w, &format!("idem.is/land/o/r/7@{h}")),
         [(1, "stopped".to_string(), false)]
     );
-    assert_eq!(w.writes(), writes);
-    assert_eq!(w.at("main"), base);
 }
 
 /// A heads record that names, as signed for the pinned head, a commit that is not what this
@@ -961,12 +914,13 @@ fn a_recorded_head_that_is_not_derived_from_the_pinned_head_is_not_resumed() {
     );
 }
 
-/// An order is bound to the approval it carries out (`--approval ID`) as well as to the pull
-/// request and its pinned head: a check that fails on the change spends `sign-1`'s order, and the
-/// same approval is refused after; a new approval of the same, unchanged head is a new order,
-/// whose first attempt resumes on the commit already signed and lands it.
+/// `land.jsonl` records attempts for a person to read; it authorizes nothing and stops nothing.
+/// A check that fails on the change ends the first attempt at `sign-1`'s order, final, and a
+/// second run of the same order (the same pull request, head and approval) is not stopped by
+/// that record: with the checks green it lands the commit already signed, and the record gains
+/// the second attempt. One land per sign is enforced at chitin (#432), not by this record.
 #[test]
-fn a_new_approval_of_an_unchanged_head_is_a_new_order_and_the_spent_one_stays_spent() {
+fn a_prior_attempt_at_the_same_order_does_not_stop_a_land() {
     let w = world();
     let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
     w.pr(7, "Shout the second line", "fix/one", "main", false);
@@ -976,9 +930,8 @@ fn a_new_approval_of_an_unchanged_head_is_a_new_order_and_the_spent_one_stays_sp
     )
     .unwrap();
     let pin = format!("7@{h}");
-    let first = format!("idem.is/land/o/r/7@{h}/sign-1");
-    let second = format!("idem.is/land/o/r/7@{h}/sign-2");
-    let o = w.land(&[
+    let order = order_at(&h, Some("sign-1"));
+    let args: [&str; 7] = [
         "--github-repo",
         "o/r",
         "--prs",
@@ -986,17 +939,16 @@ fn a_new_approval_of_an_unchanged_head_is_a_new_order_and_the_spent_one_stays_sp
         "--approval",
         "sign-1",
         "--apply",
-    ]);
+    ];
+    let o = w.land(&args);
     assert!(!o.status.success(), "{}", all(&o));
     assert!(
         out(&o).starts_with("stopped: 7 a check failed: test=failure"),
         "{}",
         all(&o)
     );
-    assert_eq!(attempts(&w, &first), [(1, "spent".to_string(), true)]);
+    assert_eq!(attempts(&w, &order), [(1, "spent".to_string(), true)]);
     let signed = w.at("fix/one");
-    let writes = w.writes();
-    // green now; the same approval is spent all the same
     std::fs::write(
         w.data.join("checks.json"),
         checks(&[
@@ -1005,327 +957,73 @@ fn a_new_approval_of_an_unchanged_head_is_a_new_order_and_the_spent_one_stays_sp
         ]),
     )
     .unwrap();
-    let o = w.land(&[
-        "--github-repo",
-        "o/r",
-        "--prs",
-        &pin,
-        "--approval",
-        "sign-1",
-        "--apply",
-    ]);
-    assert!(!o.status.success(), "{}", all(&o));
-    assert!(out(&o).contains(&format!("its order {first} was spent by attempt 1")), "{}", all(&o));
-    assert_eq!(w.writes(), writes);
-    // a new approval of the same head: a new order, attempt 1, landed on the commit signed before
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approval", "sign-2", "--apply"]);
+    let o = w.land(&args);
     assert!(o.status.success(), "{}", all(&o));
     assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
     assert_eq!(w.signatures(), 1);
     assert_eq!(w.merge_body(7)["sha"], signed.as_str());
-    assert_eq!(attempts(&w, &second), [(1, "landed".to_string(), true)]);
+    assert_eq!(
+        attempts(&w, &order),
+        [(1, "spent".to_string(), true), (2, "landed".to_string(), true)]
+    );
     // an approval id is one plain path segment
     let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approval", "a/b"]);
     assert!(!o.status.success(), "{}", all(&o));
     assert!(all(&o).contains("--approval takes the id of the approval"), "{}", all(&o));
 }
 
-/// A `land.jsonl` that cannot be read (here: a directory where the file should be) is not an
-/// empty record: the order's attempts are not known, so the landing is refused, naming the file,
-/// before any signature.
+/// A `land.jsonl` that cannot be read or written (here: a directory where the file should be),
+/// or one that holds lines cake did not write (not JSON, a final verdict of the same order, an
+/// attempt begun and never ended), does not stop a land: what cannot be read or written is said
+/// on stderr, and the pull request lands. Lines that can be written are still appended.
 #[test]
-fn an_unreadable_record_of_attempts_refuses_the_land_and_names_it() {
-    let w = world();
-    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
-    w.pr(7, "Shout the second line", "fix/one", "main", false);
-    std::fs::create_dir_all(w.state().join("land.jsonl")).unwrap();
-    let pin = format!("7@{h}");
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
-    assert!(!o.status.success(), "{}", all(&o));
-    let text = out(&o);
-    assert!(text.starts_with("stopped: 7 "), "{text}");
-    assert!(text.contains("land.jsonl could not be read"), "{text}");
-    assert_eq!(w.signatures(), 0);
-    assert_eq!(w.writes(), Vec::<String>::new());
-    assert_eq!(w.at("fix/one"), h);
-}
-
-/// Whether this process may write a file it made read-only (root may): then a read-only record
-/// cannot stand for one that cannot be written.
-fn writes_read_only_files(w: &World) -> bool {
-    let f = w.dir.join("read-only-probe");
-    std::fs::write(&f, "").unwrap();
-    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
-    std::fs::OpenOptions::new().append(true).open(&f).is_ok()
-}
-
-/// The verdict of a final attempt (a check failed on the change) cannot be written: the run
-/// fails, and the next run does not go on without it. Its begun line, written before anything was
-/// done, has no verdict, so the next run spends the order (it takes a new approval) and merges
-/// nothing, though the checks are green by then.
-#[test]
-fn a_verdict_that_cannot_be_written_fails_the_run_and_the_next_run_refuses_the_order() {
-    let w = world();
-    if writes_read_only_files(&w) {
-        eprintln!("skipped: this process writes read-only files (root?)");
-        return;
-    }
-    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
-    w.pr(7, "Shout the second line", "fix/one", "main", false);
-    std::fs::write(
-        w.data.join("checks.json"),
-        checks(&[(1, "test", "completed", Some("failure"))]),
-    )
-    .unwrap();
-    let audit = w.state().join("land.jsonl");
-    std::fs::write(w.data.join("seal"), audit.to_string_lossy().as_bytes()).unwrap();
-    let base = w.at("main");
-    let pin = format!("7@{h}");
-    let order = format!("idem.is/land/o/r/7@{h}");
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
-    assert!(!o.status.success(), "{}", all(&o));
-    assert!(
-        out(&o).starts_with("stopped: 7 a check failed: test=failure"),
-        "{}",
-        all(&o)
-    );
-    assert!(all(&o).contains("was not written to"), "{}", all(&o));
-    // begun, and no verdict
-    assert_eq!(attempts(&w, &order), Vec::<(u64, String, bool)>::new());
-    // the record is writable again and the checks are green: the order is refused all the same
-    std::fs::remove_file(w.data.join("seal")).unwrap();
-    std::fs::set_permissions(&audit, std::fs::Permissions::from_mode(0o644)).unwrap();
-    std::fs::write(
-        w.data.join("checks.json"),
-        checks(&[
-            (1, "test", "completed", Some("failure")),
-            (2, "test", "completed", Some("success")),
-        ]),
-    )
-    .unwrap();
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
-    assert!(!o.status.success(), "{}", all(&o));
-    let text = out(&o);
-    assert!(text.starts_with("stopped: 7 attempt 1 at its order"), "{text}");
-    assert!(text.contains("wrote no verdict"), "{text}");
-    assert!(text.contains("this needs a new sign"), "{text}");
-    assert_eq!(attempts(&w, &order), [(1, "spent".to_string(), true)]);
-    assert_eq!(w.at("main"), base);
-    // and from then on it is spent
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
-    assert!(out(&o).contains("was spent by attempt 1"), "{}", all(&o));
-    assert_eq!(w.at("main"), base);
-}
-
-/// A record of attempts at an order that contradicts itself is refused, naming the file and the
-/// line, before anything is signed or sent: each line is whole, but read together they cannot all
-/// be so. The record keeps every line it had, and gains only the run's `stopped` line. A final
-/// verdict followed by a refusal's own `stopped` line (which names no order) is no contradiction:
-/// the order is spent.
-#[test]
-fn a_record_of_attempts_that_contradicts_itself_refuses_the_land_and_names_the_line() {
-    let w = world();
-    let h = w.branch(
-        "fix/one",
-        "main",
-        &[("a.txt", "one\nTWO\nthree\n")],
-        "shout two",
-    );
-    w.pr(7, "Shout the second line", "fix/one", "main", false);
-    std::fs::write(
-        w.data.join("checks.json"),
-        checks(&[(1, "test", "completed", Some("success"))]),
-    )
-    .unwrap();
-    let pin = format!("7@{h}");
-    let order = format!("idem.is/land/o/r/7@{h}");
-    let audit = w.state().join("land.jsonl");
-    std::fs::create_dir_all(w.state()).unwrap();
-    let begun = |n: u64| begun_record(&h, None, n);
-    let verdict = |n: u64, outcome: &str, fin: bool| {
-        assert_eq!(fin, outcome == "landed" || outcome == "spent");
-        verdict_record(&h, None, n, outcome)
-    };
-    assert_eq!(order_at(&h, None), order);
-    let cases = [
-        (
-            vec![verdict(1, "parked", false)],
-            "line 1: a verdict of attempt 1 at its order, and no `attempt-begun`",
-        ),
-        (
-            vec![begun(1), begun(1)],
-            "line 2: attempt 1 at its order is begun a second time",
-        ),
-        (
-            vec![begun(1), verdict(1, "parked", false), begun(3)],
-            "line 3: attempt 3 at its order is begun after attempt 1",
-        ),
-        (
-            vec![begun(1), verdict(1, "spent", true), begun(2)],
-            "line 3: a record of its order after its final verdict (attempt 1)",
-        ),
-        // a final verdict does not go back to not final for its order
-        (
-            vec![
-                begun(1),
-                verdict(1, "landed", true),
-                verdict(1, "parked", false),
-            ],
-            "line 3: a record of its order after its final verdict (attempt 1)",
-        ),
-    ];
-    for (lines, says) in cases {
-        let text: String = lines.iter().map(|v| format!("{}\n", as_written(v))).collect();
-        std::fs::write(&audit, &text).unwrap();
-        let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
-        assert!(!o.status.success(), "{says}: {}", all(&o));
-        let said = out(&o);
-        assert!(said.starts_with("stopped: 7 "), "{says}: {said}");
-        assert!(
-            said.contains(&format!("land.jsonl: {says}")),
-            "{says}: {said}"
+fn an_unreadable_or_garbage_land_log_does_not_stop_a_land() {
+    for garbage in [false, true] {
+        let w = world();
+        let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+        w.pr(7, "Shout the second line", "fix/one", "main", false);
+        let audit = w.state().join("land.jsonl");
+        let seeded = format!(
+            "not json\n{{\"event\":\n{}\n{}\n{}\n",
+            verdict_record(&h, None, 1, "spent"),
+            begun_record(&h, None, 1),
+            begun_record(&h, None, 2),
         );
-        assert!(said.contains("contradicts itself"), "{says}: {said}");
-        assert_eq!(w.signatures(), 0, "{says}");
-        assert_eq!(w.writes(), Vec::<String>::new(), "{says}");
-        assert_eq!(w.at("fix/one"), h, "{says}");
-        let after = std::fs::read_to_string(&audit).unwrap();
-        let added = after
-            .strip_prefix(text.as_str())
-            .unwrap_or_else(|| panic!("{after}"));
-        let added: Vec<Value> = added
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(added.len(), 1, "{says}: {after}");
-        assert_eq!(added[0]["event"], "stopped", "{says}: {after}");
-        assert!(added[0].get("order").is_none(), "{says}: {after}");
-    }
-    // a final verdict, then a refusal's own `stopped` line: whole, and the order is spent
-    let stop = as_written(&stopped_record(&h));
-    let text = format!(
-        "{}\n{}\n{stop}\n",
-        as_written(&begun(1)),
-        as_written(&verdict(1, "spent", true))
-    );
-    std::fs::write(&audit, &text).unwrap();
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
-    assert!(!o.status.success(), "{}", all(&o));
-    let said = out(&o);
-    assert!(said.contains("was spent by attempt 1"), "{said}");
-    assert!(!said.contains("contradicts itself"), "{said}");
-    assert_eq!(w.signatures(), 0);
-    assert_eq!(w.writes(), Vec::<String>::new());
-    let after = std::fs::read_to_string(&audit).unwrap();
-    assert!(after.starts_with(text.as_str()), "{after}");
-    assert!(
-        after[text.len()..]
-            .lines()
-            .all(|l| serde_json::from_str::<Value>(l)
-                .unwrap()
-                .get("order")
-                .is_none()),
-        "{after}"
-    );
-}
-
-/// A record of attempts with a line that cannot be read whole (half a line, as a disk that filled
-/// mid-write leaves; or a verdict without the field that says whether it was final) is not read
-/// around: skipping it could let a spent order be signed again. The land is refused, naming the
-/// file and the line, and nothing is signed or sent. An empty line is no such line.
-#[test]
-fn a_record_of_attempts_with_a_line_that_cannot_be_read_refuses_the_land() {
-    let w = world();
-    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
-    w.pr(7, "Shout the second line", "fix/one", "main", false);
-    std::fs::write(
-        w.data.join("checks.json"),
-        checks(&[(1, "test", "completed", Some("success"))]),
-    )
-    .unwrap();
-    let pin = format!("7@{h}");
-    let order = format!("idem.is/land/o/r/7@{h}");
-    let audit = w.state().join("land.jsonl");
-    std::fs::create_dir_all(w.state()).unwrap();
-    assert_eq!(order_at(&h, None), order);
-    let begun = as_written(&begun_record(&h, None, 1));
-    let spent = as_written(&verdict_record(&h, None, 1, "spent"));
-    let edit = |outcome: &str, field: &str, to: Value| {
-        let mut v = verdict_record(&h, None, 1, outcome);
-        if to.is_null() && field == "final" {
-            v.as_object_mut().unwrap().remove(field);
+        if garbage {
+            std::fs::create_dir_all(w.state()).unwrap();
+            std::fs::write(&audit, &seeded).unwrap();
         } else {
-            v[field] = to;
+            std::fs::create_dir_all(&audit).unwrap();
         }
-        as_written(&v)
-    };
-    let no_final = edit("stopped", "final", Value::Null);
-    let empty_head = edit("parked", "signed_head", json!(""));
-    let bad_onto = edit("parked", "onto", json!("2".repeat(39)));
-    let merged_not_final = edit("landed", "final", json!(false));
-    for (text, says) in [
-        (
-            format!("{begun}\n{}\n", &spent[..spent.len() / 2]),
-            "land.jsonl: line 2 is not a JSON line",
-        ),
-        (
-            format!("{begun}\n{no_final}\n"),
-            "land.jsonl: line 2 (`attempt`) has no `final`",
-        ),
-        // a hand-edited verdict: an empty signed commit is not "none"
-        (
-            format!("{begun}\n{empty_head}\n"),
-            "land.jsonl: line 2 (`attempt`) has a `signed_head` that is not a commit id",
-        ),
-        (
-            format!("{begun}\n{bad_onto}\n"),
-            "land.jsonl: line 2 (`attempt`) has a `onto` that is not a commit id",
-        ),
-        // a landed verdict edited to say it was not final: the outcome says it was
-        (
-            format!("{begun}\n{merged_not_final}\n"),
-            "land.jsonl: line 2 (`attempt`) records `final` false with the outcome `landed`, which is final",
-        ),
-    ] {
-        std::fs::write(&audit, &text).unwrap();
+        let pin = format!("7@{h}");
         let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
-        assert!(!o.status.success(), "{}", all(&o));
-        let said = out(&o);
-        assert!(said.starts_with("stopped: 7 "), "{said}");
-        assert!(said.contains(says), "{said}");
-        assert_eq!(w.signatures(), 0);
-        assert_eq!(w.writes(), Vec::<String>::new());
-        assert_eq!(w.at("fix/one"), h);
-        // the record keeps every line it had; the run only adds its `stopped` line, which
-        // begins and ends no attempt
-        let after = std::fs::read_to_string(&audit).unwrap();
-        let added = after.strip_prefix(text.as_str()).unwrap_or_else(|| panic!("{after}"));
-        let added: Vec<Value> = added
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(added.len(), 1, "{after}");
-        assert_eq!(added[0]["event"], "stopped", "{after}");
-        assert!(added[0].get("order").is_none(), "{after}");
+        assert!(o.status.success(), "{garbage}: {}", all(&o));
+        assert!(out(&o).starts_with("landed: 7 "), "{garbage}: {}", all(&o));
+        assert_eq!(w.signatures(), 1, "{garbage}");
+        assert!(w.merge_body(7)["sha"].is_string(), "{garbage}");
+        if garbage {
+            let text = std::fs::read_to_string(&audit).unwrap();
+            assert!(text.starts_with(&seeded), "{text}");
+            assert_eq!(
+                attempts(&w, &order_at(&h, None)),
+                [(1, "spent".to_string(), true), (3, "landed".to_string(), true)]
+            );
+        } else {
+            let err = all(&o);
+            assert!(err.contains("land.jsonl could not be read"), "{err}");
+            assert!(err.contains("was not written to"), "{err}");
+            assert!(audit.is_dir());
+        }
     }
-    // whole lines of another order, and empty lines: read, and the land goes on
-    let begun = as_written(&begun_record(&h, Some("a0"), 1));
-    let spent = as_written(&verdict_record(&h, Some("a0"), 1, "spent"));
-    std::fs::write(&audit, format!("{begun}\n{spent}\n\n\n")).unwrap();
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
-    assert!(o.status.success(), "{}", all(&o));
-    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
 }
 
-/// Codex's refusal at 90c98c3e, and its whole class: any record of `land.jsonl` that is not
-/// exactly as cake writes it refuses the land and names its line, and nothing is signed or sent.
-/// The lines edited here are the ones a real run wrote: the attempt begun when the key was asked
-/// (an interrupted attempt), and the parked verdict the run then wrote. An order is derived from
-/// its line's own repo, pr, root and approval, so no edit of `order` alone takes a line out of
-/// its order, which would leave the order looking unused. What a file alone cannot show (whole
-/// lines removed, or the file) is the sign gate's (#432), and is not tested here.
+/// The attempt at an order is recorded as begun before the key is asked, for a commit signed
+/// ahead too: the signer finds the record already holding it, and nothing signed. A run that
+/// dies just after the signature (here: the record put back as the signer found it) leaves the
+/// attempt begun with no verdict, and that stops nothing: the next run under the same approval
+/// lands the commit already signed, as attempt 2, and signs nothing new.
 #[test]
-fn a_record_cake_did_not_write_as_it_writes_refuses_the_land_and_names_its_line() {
+fn an_attempt_is_begun_before_the_key_is_asked_and_one_left_open_stops_nothing() {
     let w = world();
     let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
     w.pr(7, "Shout the second line", "fix/one", "main", false);
@@ -1336,326 +1034,7 @@ fn a_record_cake_did_not_write_as_it_writes_refuses_the_land_and_names_its_line(
     .unwrap();
     let pin = format!("7@{h}");
     let order = order_at(&h, Some("sign-1"));
-    let run = || {
-        w.land(&[
-            "--github-repo",
-            "o/r",
-            "--prs",
-            &pin,
-            "--approval",
-            "sign-1",
-            "--apply",
-        ])
-    };
-    let o = run();
-    assert!(out(&o).starts_with("parked: 7 "), "{}", all(&o));
-    let audit = w.state().join("land.jsonl");
-    // the lines cake wrote: the attempt begun when the key was asked, and the parked verdict
-    let then = std::fs::read_to_string(w.data.join("audit-at-sign")).unwrap();
-    let begun = then.trim_end().to_string();
-    assert!(!begun.contains('\n'), "{then}");
-    let full = std::fs::read_to_string(&audit).unwrap();
-    let verdict = full
-        .lines()
-        .find(|l| l.contains("\"event\":\"attempt\""))
-        .unwrap_or_else(|| panic!("{full}"))
-        .to_string();
-    for line in [&begun, &verdict] {
-        assert_eq!(&as_written(&serde_json::from_str(line).unwrap()), line);
-    }
-    let v: Value = serde_json::from_str(&verdict).unwrap();
-    let (head, signed, onto) = (
-        v["head"].as_str().unwrap().to_string(),
-        v["signed_head"].as_str().unwrap().to_string(),
-        v["onto"].as_str().unwrap().to_string(),
-    );
-    assert_ne!(h, h.to_uppercase(), "the head has letters to raise");
-    // the record as cake wrote it is read whole: the order is refused for its verdict, not its line
-    std::fs::write(&audit, &full).unwrap();
-    w.git(&w.origin, &["update-ref", "refs/heads/fix/one", &h]);
-    std::fs::write(
-        w.data.join("checks.json"),
-        checks(&[(1, "test", "completed", Some("success"))]),
-    )
-    .unwrap();
-    let (signatures, writes) = (w.signatures(), w.writes());
-    let o = run();
-    assert!(!o.status.success(), "{}", all(&o));
-    assert!(out(&o).contains("an order is not resumed"), "{}", all(&o));
-    assert!(!out(&o).contains("land.jsonl: line"), "{}", all(&o));
-    let edit = |line: &str, from: &str, to: &str| {
-        assert!(line.contains(from), "{from} in {line}");
-        line.replacen(from, to, 1)
-    };
-    let at_order = format!("\"order\":\"{order}\"");
-    let time = "\"time\":\"";
-    let moved = {
-        // the record's last field, `time`, put first: another key order
-        let i = begun.find(&format!(",{time}")).unwrap();
-        format!("{{{},{}", &begun[i + 1..begun.len() - 1], &begun[1..i]) + "}"
-    };
-    let infra = as_written(&json!({
-        "time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "infra-ended",
-        "head": h, "check": "test", "run": 1, "why": "killed-by-runner", "over": false,
-    }));
-    let names_order = "names the order";
-    let not_canonical = "is not written as cake writes it";
-    // (what, the edited record, its line, what the refusal says of it)
-    let mut cases: Vec<(&str, String, usize, String)> = vec![];
-    let mut case = |what: &'static str, text: String, line: usize, says: &str| {
-        cases.push((what, text, line, says.to_string()));
-    };
-    for (what, to) in [
-        ("whitespace order", "\" \"".to_string()),
-        ("padded order", format!("\" {order}\"")),
-        (
-            "order in another case",
-            format!("\"{}\"", order.to_uppercase()),
-        ),
-        (
-            "a look-alike letter in order",
-            format!("\"{}\"", order.replace("o/r", "\u{43e}/r")),
-        ),
-        (
-            "order of another pull request",
-            format!("\"{}\"", order.replace("/7@", "/8@")),
-        ),
-        (
-            "order under another approval",
-            format!("\"{}\"", order.replace("sign-1", "sign-2")),
-        ),
-        ("order with a trailing slash", format!("\"{order}/\"")),
-    ] {
-        case(
-            what,
-            edit(&begun, &at_order, &format!("\"order\":{to}")),
-            1,
-            names_order,
-        );
-        case(
-            what,
-            format!(
-                "{begun}\n{}",
-                edit(&verdict, &at_order, &format!("\"order\":{to}"))
-            ),
-            2,
-            names_order,
-        );
-    }
-    case(
-        "pr that is not its order's",
-        edit(&begun, "\"pr\":7", "\"pr\":8"),
-        1,
-        names_order,
-    );
-    case(
-        "pr as text",
-        edit(&begun, "\"pr\":7", "\"pr\":\"7\""),
-        1,
-        "has a `pr` that is not of its form (number)",
-    );
-    case(
-        "a line of no order",
-        edit(&begun, &format!("{at_order},"), ""),
-        1,
-        "has no `order`",
-    );
-    case(
-        "a repeated field",
-        edit(&begun, "{", "{\"attempt\":1,"),
-        1,
-        not_canonical,
-    );
-    case("another key order", moved, 1, not_canonical);
-    case(
-        "spacing",
-        edit(&begun, ",\"pr\"", ", \"pr\""),
-        1,
-        not_canonical,
-    );
-    case(
-        "an escape cake does not write",
-        edit(&begun, "attempt-begun", "attempt\\u002dbegun"),
-        1,
-        not_canonical,
-    );
-    case(
-        "an unknown field",
-        edit(&begun, "{", "{\"a\":1,"),
-        1,
-        "has a field cake does not write, `a`",
-    );
-    case(
-        "attempt 0",
-        edit(&begun, "\"attempt\":1", "\"attempt\":0"),
-        1,
-        "has a `attempt` that is not of its form (number)",
-    );
-    case(
-        "a padded approval",
-        edit(
-            &begun,
-            "\"approved\":\"sign-1\"",
-            "\"approved\":\"sign-1 \"",
-        ),
-        1,
-        "has a `approved` that is not of its form (approval or null)",
-    );
-    case(
-        "a time cake does not write",
-        edit(&begun, time, &format!("{time} ")),
-        1,
-        "has a `time` that is not of its form (time)",
-    );
-    for (field, was) in [
-        ("root", h.as_str()),
-        ("head", head.as_str()),
-        ("signed_head", signed.as_str()),
-        ("onto", onto.as_str()),
-    ] {
-        let from = format!("\"{field}\":\"{was}\"");
-        let says = format!("has a `{field}` that is not a commit id");
-        for to in [was.to_uppercase(), was[..39].to_string(), format!(" {was}")] {
-            let to = format!("\"{field}\":\"{to}\"");
-            if field == "root" {
-                cases.push((
-                    "a root that is not a commit id",
-                    edit(&begun, &from, &to),
-                    1,
-                    says.clone(),
-                ));
-            }
-            cases.push((
-                "a commit field that is not a commit id",
-                format!("{begun}\n{}", edit(&verdict, &from, &to)),
-                2,
-                says.clone(),
-            ));
-        }
-    }
-    let mut case = |what: &'static str, text: String, line: usize, says: &str| {
-        cases.push((what, text, line, says.to_string()));
-    };
-    case(
-        "an outcome outside the set",
-        format!(
-            "{begun}\n{}",
-            edit(&verdict, "\"outcome\":\"parked\"", "\"outcome\":\"merged\"")
-        ),
-        2,
-        "has a `outcome` that is not of its form (outcome)",
-    );
-    case(
-        "final that the outcome does not say",
-        format!(
-            "{begun}\n{}",
-            edit(&verdict, "\"final\":false", "\"final\":true")
-        ),
-        2,
-        "records `final` true with the outcome `parked`, which is not final",
-    );
-    case(
-        "a landed verdict not final",
-        format!(
-            "{begun}\n{}",
-            edit(&verdict, "\"outcome\":\"parked\"", "\"outcome\":\"landed\"")
-        ),
-        2,
-        "records `final` false with the outcome `landed`, which is final",
-    );
-    let infra_head = format!("\"head\":\"{h}\"");
-    case(
-        "infra-ended head padded",
-        format!(
-            "{begun}\n{}",
-            edit(&infra, &infra_head, &format!("\"head\":\" {h}\""))
-        ),
-        2,
-        "has a `head` that is not a commit id",
-    );
-    case(
-        "infra-ended head in another case",
-        format!(
-            "{begun}\n{}",
-            edit(
-                &infra,
-                &infra_head,
-                &format!("\"head\":\"{}\"", h.to_uppercase())
-            )
-        ),
-        2,
-        "has a `head` that is not a commit id",
-    );
-    case(
-        "infra-ended over as text",
-        format!(
-            "{begun}\n{}",
-            edit(&infra, "\"over\":false", "\"over\":\"no\"")
-        ),
-        2,
-        "has a `over` that is not of its form (yes/no)",
-    );
-    case(
-        "infra-ended why outside the set",
-        format!("{begun}\n{}", edit(&infra, "killed-by-runner", "flaky")),
-        2,
-        "has a `why` that is not of its form (infrastructure end)",
-    );
-    case(
-        "infra-ended run 0",
-        format!("{begun}\n{}", edit(&infra, "\"run\":1", "\"run\":0")),
-        2,
-        "has a `run` that is not of its form (number)",
-    );
-    case(
-        "infra-ended unknown field",
-        format!("{begun}\n{}", edit(&infra, "{", "{\"a\":1,")),
-        2,
-        "has a field cake does not write, `a`",
-    );
-    for (what, text, line, says) in cases {
-        let text = format!("{text}\n");
-        std::fs::write(&audit, &text).unwrap();
-        let o = run();
-        assert!(!o.status.success(), "{what}: {}", all(&o));
-        let said = out(&o);
-        assert!(said.starts_with("stopped: 7 "), "{what}: {said}");
-        assert!(
-            said.contains(&format!("land.jsonl: line {line} (`")),
-            "{what}: {said}"
-        );
-        assert!(said.contains(&says), "{what}: {said}");
-        assert_eq!(w.signatures(), signatures, "{what}");
-        assert_eq!(w.writes(), writes, "{what}");
-        assert_eq!(w.at("fix/one"), h, "{what}");
-        // the record keeps every line it had, and the run begins no attempt
-        let after = std::fs::read_to_string(&audit).unwrap();
-        let added = after
-            .strip_prefix(text.as_str())
-            .unwrap_or_else(|| panic!("{what}: {after}"));
-        assert!(!added.contains("\"event\":\"attempt"), "{what}: {after}");
-    }
-    assert!(!w.data.join("merge-7.json").exists());
-}
-
-/// The attempt at an order is begun on disk before the key is asked, for a commit signed ahead
-/// too: the signer finds the record already holding it, and nothing signed. A run that dies just
-/// after the signature (here: the record put back as the signer found it, the branch as it was)
-/// leaves the order begun and not ended, and the next run under the same approval spends it: it
-/// needs a new sign, it signs and sends nothing, and the order is never used again.
-#[test]
-fn a_run_that_dies_after_its_signature_leaves_the_order_spent() {
-    let w = world();
-    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
-    w.pr(7, "Shout the second line", "fix/one", "main", false);
-    std::fs::write(
-        w.data.join("checks.json"),
-        checks(&[(1, "test", "completed", Some("cancelled"))]),
-    )
-    .unwrap();
-    let pin = format!("7@{h}");
-    let order = format!("idem.is/land/o/r/7@{h}/sign-1");
-    let o = w.land(&[
+    let args: [&str; 7] = [
         "--github-repo",
         "o/r",
         "--prs",
@@ -1663,7 +1042,8 @@ fn a_run_that_dies_after_its_signature_leaves_the_order_spent() {
         "--approval",
         "sign-1",
         "--apply",
-    ]);
+    ];
+    let o = w.land(&args);
     assert!(out(&o).starts_with("parked: 7 "), "{}", all(&o));
     assert_eq!(w.signatures(), 1);
     // what the record held when the key was asked: the attempt begun, and nothing signed yet
@@ -1674,56 +1054,26 @@ fn a_run_that_dies_after_its_signature_leaves_the_order_spent() {
     assert_eq!(lines[0]["order"], order.as_str());
     assert_eq!(lines[0]["attempt"], 1);
     // the run dies there
-    let audit = w.state().join("land.jsonl");
-    std::fs::write(&audit, &then).unwrap();
-    w.git(&w.origin, &["update-ref", "refs/heads/fix/one", &h]);
+    std::fs::write(w.state().join("land.jsonl"), &then).unwrap();
+    let signed = w.at("fix/one");
     std::fs::write(
         w.data.join("checks.json"),
         checks(&[(1, "test", "completed", Some("success"))]),
     )
     .unwrap();
-    let writes = w.writes();
-    let o = w.land(&[
-        "--github-repo",
-        "o/r",
-        "--prs",
-        &pin,
-        "--approval",
-        "sign-1",
-        "--apply",
-    ]);
-    assert!(!o.status.success(), "{}", all(&o));
-    let text = out(&o);
-    assert!(text.starts_with("stopped: 7 attempt 1 at its order"), "{text}");
-    assert!(text.contains("wrote no verdict"), "{text}");
-    assert!(text.contains("this needs a new sign"), "{text}");
-    assert_eq!(attempts(&w, &order), [(1, "spent".to_string(), true)]);
+    let o = w.land(&args);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
     assert_eq!(w.signatures(), 1);
-    assert_eq!(w.writes(), writes);
-    assert_eq!(w.at("fix/one"), h);
-    // and from then on it is spent
-    let o = w.land(&[
-        "--github-repo",
-        "o/r",
-        "--prs",
-        &pin,
-        "--approval",
-        "sign-1",
-        "--apply",
-    ]);
-    assert!(!o.status.success(), "{}", all(&o));
-    assert!(out(&o).contains("was spent by attempt 1"), "{}", all(&o));
-    assert_eq!(w.signatures(), 1);
-    assert_eq!(w.at("fix/one"), h);
-    assert!(!w.data.join("merge-7.json").exists());
+    assert_eq!(w.merge_body(7)["sha"], signed.as_str());
+    assert_eq!(attempts(&w, &order), [(2, "landed".to_string(), true)]);
 }
 
 /// The proof that a recorded head is derived from the pinned one needs the pinned head itself:
 /// here it cannot be fetched (origin does not have it). That is evidence unavailable, not a
-/// mismatch: the land parks, not final, and nothing is signed or sent. The order is not run again:
-/// the next run is refused, as it needs a new sign.
+/// mismatch: the land parks, not final, and nothing is signed or sent.
 #[test]
-fn evidence_the_replay_cannot_read_parks_and_does_not_spend_the_order() {
+fn evidence_the_replay_cannot_read_parks_and_signs_nothing() {
     let w = world();
     w.git(&w.seed, &["checkout", "-q", "-B", "local-only", "main"]);
     std::fs::write(w.seed.join("a.txt"), "one\nTWO\nthree\n").unwrap();
@@ -1747,18 +1097,6 @@ fn evidence_the_replay_cannot_read_parks_and_does_not_spend_the_order() {
     assert!(!o.status.success(), "{}", all(&o));
     let text = out(&o);
     assert!(text.starts_with("parked: 7 the proof that "), "{text}");
-    assert!(text.contains("this needs a new sign"), "{text}");
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
-    assert!(!o.status.success(), "{}", all(&o));
-    let text = out(&o);
-    assert!(
-        text.starts_with("stopped: 7 attempt 1 at its order"),
-        "{text}"
-    );
-    assert!(
-        text.contains("parked, and an order is not resumed: this needs a new sign"),
-        "{text}"
-    );
     assert_eq!(attempts(&w, &order), [(1, "parked".to_string(), false)]);
     assert_eq!(w.signatures(), 0);
     assert_eq!(w.writes(), Vec::<String>::new());
