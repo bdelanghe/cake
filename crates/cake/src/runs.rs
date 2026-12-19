@@ -2,10 +2,12 @@
 //! them, so a person can check in on a run without owning it.
 //!
 //! The record is one shape, shared with the shell landing scripts (`runs.sh` reads either):
-//! `$RUNS_DIR` (default `~/.local/state/runs`), a file `<UTC stamp YYYYMMDDTHHMMSSZ>-cake-land.json`,
-//! version 1. The file is claimed when the run starts (a new file only, so a second run in the
-//! same second gets `...-cake-land-2.json`, then `-3`), then rewritten whole and atomically
-//! (`<file>.tmp.<pid>`, then a rename) at each step and when it ends, mode 0644: anyone may read
+//! `<home>/.local/state/runs` (`<home>` from the password database; `$RUNS_DIR` is read only by a
+//! `test-signers` build), a file `<UTC stamp YYYYMMDDTHHMMSSZ>-cake-land-<pid>-<random>.json`,
+//! version 1. The file is claimed when the run starts, as a new file only (`O_EXCL`): two runs
+//! that start in the same second differ by pid and by the random part, and a name that is taken
+//! all the same gets `-2`, then `-3`. It is then rewritten whole and atomically (a new
+//! `<file>.tmp.<pid>.<random>`, then a rename) at each step and when it ends, mode 0644: anyone may read
 //! it, only the run writes it. Beside its pid it holds the pid's start time (`pid_start`), so a
 //! pid the system gave again to another process is never taken for the run.
 //!
@@ -41,14 +43,16 @@ pub const LANDED: &str = "landed";
 pub const SKIPPED: &str = "skipped";
 pub const CHECKED_DRY: &str = "checked (dry)";
 
-/// `$RUNS_DIR`, else `$HOME/.local/state/runs`.
+/// `<home>/.local/state/runs`, `<home>` from the password database, never `$HOME`. `$RUNS_DIR`
+/// is read only by a `test-signers` build (crate::test_env): no caller of the packaged binary
+/// moves the records, or the repo locks kept beside them.
 pub fn runs_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("RUNS_DIR").filter(|d| !d.is_empty()) {
+    if let Some(d) = crate::test_env("RUNS_DIR") {
         return Some(PathBuf::from(d));
     }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".local/state/runs"))
+    crate::account_home()
+        .ok()
+        .map(|h| h.join(".local/state/runs"))
 }
 
 /// How a detached run is told its id and its log file by the process that started it, which
@@ -56,11 +60,53 @@ pub fn runs_dir() -> Option<PathBuf> {
 const ENV_ID: &str = "CAKE_RUN_ID";
 const ENV_LOG: &str = "CAKE_RUN_LOG";
 
-/// `<UTC stamp YYYYMMDDTHHMMSSZ>-cake-land`: the id of a run that starts now.
+/// `<UTC stamp YYYYMMDDTHHMMSSZ>-cake-land-<pid>-<random>`: the id of a run that starts now.
+/// Two runs that start in the same second differ by pid, and by the random part; the name is
+/// still claimed with `O_EXCL` ([`claim`]), so a clash can only add `-2`, never share a file.
 fn new_id() -> String {
     let started = crate::land_prs::utc(crate::land_prs::now());
     let stamp: String = started.chars().filter(|c| *c != '-' && *c != ':').collect();
-    format!("{stamp}-cake-land")
+    format!("{stamp}-cake-land-{}-{}", std::process::id(), unique())
+}
+
+/// Eight hex digits from the system's random source; if it cannot be read, from the clock's
+/// nanoseconds and a counter of this process, which still differ between two calls here.
+fn unique() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let mut b = [0u8; 4];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+    if read.is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        b = (nanos ^ CALLS.fetch_add(1, Ordering::Relaxed).rotate_left(16)).to_be_bytes();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Is `id` the id of a run as [`new_id`] and [`claim_pair`] make it: `<YYYYMMDD>T<HHMMSS>Z-cake-land-`,
+/// then digits, `-`, eight hex digits, and maybe `-<n>`? Nothing else (no `/`, no `..`) can be
+/// the name of a record or a log a detached run is told to write.
+pub fn is_run_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    let stamp = b.len() > 16
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'T'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && b[15] == b'Z';
+    let Some(rest) = id.get(16..).and_then(|r| r.strip_prefix("-cake-land-")) else {
+        return false;
+    };
+    let w: Vec<&str> = rest.split('-').collect();
+    stamp
+        && (w.len() == 2 || w.len() == 3)
+        && !w[0].is_empty()
+        && w[0].bytes().all(|c| c.is_ascii_digit())
+        && w[1].len() == 8
+        && w[1].bytes().all(|c| c.is_ascii_hexdigit())
+        && w.get(2).is_none_or(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
 /// Claim `<dir>/<id><ext>` as a new file (create_new, mode 0644); when another run has it,
@@ -353,6 +399,19 @@ impl Recorder {
         // the record's file and the log under that id: the record is written there, as printed
         let given = std::env::var(ENV_ID).ok().filter(|i| !i.is_empty());
         let log = std::env::var(ENV_LOG).ok().filter(|l| !l.is_empty());
+        // bound to what `start_detached` claimed: an id of the run shape, whose record is the
+        // empty file claimed for it in the runs directory, and whose log is `logs/<id>.out`
+        // there. Anything else is not this run's: it gets an id of its own, and no log.
+        let (given, log) = match (given, log) {
+            (Some(id), log) if told_claimed(&id, log.as_deref()) => (Some(id), log),
+            (Some(id), _) => {
+                eprintln!(
+                    "{ENV_ID}={id} does not name a record claimed for this run in the runs directory; the run takes an id of its own"
+                );
+                (None, None)
+            }
+            (None, _) => (None, None),
+        };
         // and nothing this run starts is told the same: a cake land it ran would write this record
         // SAFETY: this is the start of cake land, which has started no other thread, so no thread
         // reads the environment meanwhile
@@ -527,7 +586,7 @@ impl Recorder {
             return false;
         }
         let Some(file) = self.file.borrow().clone() else {
-            self.warn("neither RUNS_DIR nor HOME is set");
+            self.warn("there is no runs directory (the account has no home in the password database)");
             return false;
         };
         let text = self.f.borrow().json().to_string();
@@ -547,16 +606,31 @@ impl Recorder {
     }
 }
 
-/// `<file>.tmp.<pid>`, then a rename over `file`; mode 0644.
+/// Did the process that started this run (`start_detached`) claim `id` for it? `id` has the
+/// run shape ([`is_run_id`]), `<runs dir>/<id>.json` is a plain, still empty file (a symbolic
+/// link is not), and `log`, when told, is `<runs dir>/logs/<id>.out`.
+fn told_claimed(id: &str, log: Option<&str>) -> bool {
+    let Some(dir) = runs_dir() else {
+        return false;
+    };
+    if !is_run_id(id) {
+        return false;
+    }
+    let record = std::fs::symlink_metadata(dir.join(format!("{id}.json")));
+    let log_ok = log.is_none_or(|l| Path::new(l) == dir.join("logs").join(format!("{id}.out")));
+    record.is_ok_and(|m| m.file_type().is_file() && m.len() == 0) && log_ok
+}
+
+/// A new `<file>.tmp.<pid>.<random>` (`O_EXCL`: never one another writer made), then a rename
+/// over `file`; mode 0644.
 fn write_atomic(file: &Path, text: &str) -> Result<()> {
     let dir = file.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let name = file.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
-    let tmp = dir.join(format!("{name}.tmp.{}", std::process::id()));
+    let tmp = dir.join(format!("{name}.tmp.{}.{}", std::process::id(), unique()));
     let put = || -> Result<()> {
         let mut t = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .mode(0o644)
             .open(&tmp)?;
@@ -635,7 +709,7 @@ pub fn line(v: &Value, alive: &dyn Fn(&Value) -> bool) -> String {
 /// `cake runs`: every record in the runs directory, newest first. Read-only.
 pub fn list() -> Result<()> {
     let Some(dir) = runs_dir() else {
-        anyhow::bail!("neither RUNS_DIR nor HOME is set: there is no runs directory to read");
+        anyhow::bail!("there is no runs directory to read (the account has no home in the password database)");
     };
     let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
         Ok(rd) => rd
@@ -794,7 +868,7 @@ pub fn lock_repo(repo: &str) -> Result<Option<RepoLock>> {
 /// record says it stopped is said with its reason: both exit 1.
 pub fn start_detached() -> Result<()> {
     let Some(dir) = runs_dir() else {
-        anyhow::bail!("neither RUNS_DIR nor HOME is set: a detached run has no place for its log");
+        anyhow::bail!("there is no runs directory (the account has no home in the password database): a detached run has no place for its log");
     };
     let logs = dir.join("logs");
     std::fs::create_dir_all(&logs).with_context(|| format!("create {}", logs.display()))?;
@@ -878,7 +952,7 @@ pub fn start_detached() -> Result<()> {
 /// reused): the running one is taken, then the newest. Returns its path and its contents.
 fn find_record(want: &str) -> Result<(PathBuf, Value)> {
     let Some(dir) = runs_dir() else {
-        anyhow::bail!("neither RUNS_DIR nor HOME is set: there is no runs directory to read");
+        anyhow::bail!("there is no runs directory to read (the account has no home in the password database)");
     };
     // an id names a file in the runs directory, never a path out of it
     if want.is_empty() || want.contains('/') || want.starts_with('.') {
@@ -1019,6 +1093,27 @@ pub fn stop(want: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run's id carries its pid and eight random hex digits, so two runs that start in the same
+    /// second never name one record; only an id of that shape is taken from the environment.
+    #[test]
+    fn a_run_id_is_stamp_pid_and_a_unique_suffix_and_nothing_else_is_one() {
+        let (a, b) = (new_id(), new_id());
+        assert_ne!(a, b);
+        assert!(is_run_id(&a) && is_run_id(&b), "{a} {b}");
+        assert!(a.contains(&format!("-cake-land-{}-", std::process::id())), "{a}");
+        assert!(is_run_id(&format!("{a}-2")));
+        for bad in [
+            "20261210T120000Z-cake-land",
+            "20261210T120000Z-cake-land-12",
+            "20261210T120000Z-cake-land-12-xyzxyzxy",
+            "20261210T120000Z-cake-land-12-0123abcd-",
+            "../20261210T120000Z-cake-land-12-0123abcd",
+            "20261210T120000Z-cake-land-12-0123abcd/x",
+        ] {
+            assert!(!is_run_id(bad), "{bad}");
+        }
+    }
 
     /// A pid is the run only while its start time is the one recorded: the same pid with another
     /// start time (a pid given again, as in a fresh container) is not, whatever it runs.

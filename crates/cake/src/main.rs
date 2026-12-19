@@ -225,6 +225,64 @@ fn account_home() -> Result<PathBuf> {
     Ok(home)
 }
 
+/// A test-only override, read from the environment only by a `test-signers` build (the tests'):
+/// the packaged binary is compiled without it, so no caller of `cake land` can redirect its
+/// state, its runs, its programs or its home with an environment variable. An empty value
+/// counts as not set.
+#[cfg(feature = "test-signers")]
+fn test_env(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
+/// Without `test-signers` there is no override: always `None`.
+#[cfg(not(feature = "test-signers"))]
+fn test_env(_name: &str) -> Option<std::ffi::OsString> {
+    None
+}
+
+/// The home `cake land --queue / --prs` runs under: the password database's (`getpwuid_r`), never
+/// `$HOME`; a `test-signers` build may be given another (`CAKE_TEST_HOME`).
+fn land_home() -> Result<PathBuf> {
+    match test_env("CAKE_TEST_HOME") {
+        Some(h) => Ok(PathBuf::from(h)),
+        None => account_home(),
+    }
+}
+
+/// The programs `cake land --queue / --prs` runs, by one exact path each:
+/// `<home>/.nix-profile/bin/git` and `<home>/.nix-profile/bin/gh`, `<home>` from the password
+/// database ([`land_home`]). No list, no PATH lookup, no fallback: a tool that is not there
+/// stops the run before anything is read. Each path is resolved once, here, to the file it
+/// names now, so a profile switched during the run changes nothing. (/usr/bin/git is never
+/// taken: on macOS it is the Xcode shim, which picks a git at run time.)
+fn land_tools() -> Result<land_prs::Tools> {
+    use std::os::unix::fs::PermissionsExt;
+    let home = land_home()?;
+    let bin = home.join(".nix-profile/bin");
+    let tool = |name: &str| -> Result<PathBuf> {
+        let at = bin.join(name);
+        let exact = at.canonicalize().with_context(|| {
+            format!(
+                "cake land runs {name} only as {} (the account's nix profile), and there is none there; nothing was done",
+                at.display()
+            )
+        })?;
+        let m = std::fs::metadata(&exact)?;
+        if !m.is_file() || m.permissions().mode() & 0o111 == 0 {
+            bail!(
+                "{} is not an executable file; cake land runs {name} only from there; nothing was done",
+                exact.display()
+            );
+        }
+        Ok(exact)
+    };
+    Ok(land_prs::Tools {
+        git: tool("git")?,
+        gh: tool("gh")?,
+        home,
+    })
+}
+
 /// The one signature check (`cake_core::signed_by`): the commit read in-process (no git program),
 /// ssh-keygen by its one exact path (`signed_by::SSH_KEYGEN`, never PATH), the account's home
 /// from the password database, and Bobby's git signing key compiled in (approvers.rs).
@@ -2786,7 +2844,7 @@ fn main() -> Result<()> {
             // ordinary pull requests, not a plan's slices (land_prs.rs): no plan is read. Each is
             // put on the trunk as one commit signed by the user's own git key, pushed to its
             // branch with a lease, and squash-merged once its checks pass. Dry run unless --apply.
-            if !land_prs::run(&args, signature_check()?)? {
+            if !land_prs::run(&args, signature_check()?, land_tools()?)? {
                 std::process::exit(1);
             }
         }

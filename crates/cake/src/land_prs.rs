@@ -32,15 +32,25 @@
 //! [`Watch`], [`mergeable`], the output lines); the effects (git, GitHub, the state directory)
 //! are the methods of `Land`. Every sleep goes through one `Sleeper`.
 //!
-//! State, in `<state>` (default `$XDG_STATE_HOME/cake-land/<owner>-<name>`):
+//! State, in `<state>` (`<home>/.local/state/cake-land/<owner>/<name>`, `<home>` from the
+//! password database; `--state` exists in a `test-signers` build only):
 //! - `clone`: the bare clone, made once and fetched into after;
-//! - `heads`: one line `<pr> <original head> <signed head>` per signature, appended and synced
-//!   BEFORE the push. It is how a second run knows a head as its own signed commit, and how a
-//!   pull request stacked on one that landed is merged against that one's original head;
-//! - `land.jsonl`: one JSON line per event (signed, pushed, merged, stopped);
+//! - `heads`: one line `<owner>/<name> <pr> <original head> <signed head>` per signature,
+//!   appended and synced BEFORE the push. It is how a second run knows a head as its own signed
+//!   commit, and how a pull request stacked on one that landed is merged against that one's
+//!   original head. A line of another repository, or an older line that names none
+//!   (`<pr> <original> <signed>`), is not trusted: it is skipped, and said;
+//! - `landed`: one line `<owner>/<name> <pr> <signed head> <landing commit>` per pull request
+//!   PROVEN landed: the landing commit's one parent is the trunk tip the head was built and
+//!   checked on, and its tree is the tree built from the approved head on that tip. Nothing else
+//!   (GitHub's `merged`, its timeline, another writer's merge) makes a pull request landed;
+//! - `land.jsonl`: one JSON line per event (signed, pushed, merged, merged-differs, stopped);
 //! - `message-<pr>.txt`: the message of the last commit signed for that pull request.
 //!
-//! A run also writes a record, `$RUNS_DIR/<stamp>-cake-land.json`, at each step (runs.rs), which
+//! git and gh run by one exact path each ([`Tools`]), in an environment cleared of the caller's
+//! (git with no system or global configuration), so no variable of the caller's redirects them.
+//!
+//! A run also writes a record, `<runs>/<stamp>-cake-land-<pid>-<unique>.json`, at each step (runs.rs), which
 //! `cake runs` lists; and no wait is silent: each retry, failed GitHub call and wait says so on
 //! stderr, a wait at least once a minute.
 //!
@@ -49,6 +59,7 @@
 //!   reads anything.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -382,24 +393,89 @@ pub struct Record {
     pub signed: String,
 }
 
-/// The lines of `<state>/heads`.
-pub fn parse_heads(text: &str) -> Result<Vec<Record>> {
+/// `<owner>/<name>`, as a record's first word: one slash, neither side empty.
+fn is_repo_word(w: &str) -> bool {
+    w.split_once('/')
+        .is_some_and(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/'))
+}
+
+/// The lines of `<state>/heads` that are `repo`'s, and how many lines were not trusted: a line
+/// of another repository, or an older line that names no repository (`<pr> <original>
+/// <signed>`, written before records were keyed by repository) is skipped, never read as this
+/// repository's; nothing is migrated. A line of neither shape is an error.
+pub fn parse_heads(repo: &str, text: &str) -> Result<(Vec<Record>, usize)> {
+    let mut out = vec![];
+    let mut skipped = 0;
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let w: Vec<&str> = line.split_whitespace().collect();
+        match (w.len(), w.get(1).and_then(|n| n.parse::<u64>().ok())) {
+            (4, Some(pr))
+                if is_repo_word(w[0])
+                    && trunk::is_commit_id(w[2])
+                    && trunk::is_commit_id(w[3]) =>
+            {
+                if w[0] != repo {
+                    skipped += 1;
+                    continue;
+                }
+                out.push(Record {
+                    pr,
+                    original: w[2].to_string(),
+                    signed: w[3].to_string(),
+                })
+            }
+            (3, _)
+                if w[0].parse::<u64>().is_ok()
+                    && trunk::is_commit_id(w[1])
+                    && trunk::is_commit_id(w[2]) =>
+            {
+                skipped += 1;
+            }
+            _ => bail!(
+                "line {} of the heads record is not `<owner>/<name> <pr> <original head> <signed head>`; nothing was done",
+                i + 1
+            ),
+        }
+    }
+    Ok((out, skipped))
+}
+
+/// One pull request proven landed: its signed head, and the commit it became on the trunk.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Landing {
+    pub pr: u64,
+    pub signed: String,
+    pub commit: String,
+}
+
+/// The lines of `<state>/landed` that are `repo`'s (`<owner>/<name> <pr> <signed head> <landing
+/// commit>`); another repository's are not read. A line of another shape is an error.
+pub fn parse_landed(repo: &str, text: &str) -> Result<Vec<Landing>> {
     let mut out = vec![];
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let w: Vec<&str> = line.split_whitespace().collect();
-        match (w.len(), w.first().and_then(|n| n.parse::<u64>().ok())) {
-            (3, Some(pr)) if trunk::is_commit_id(w[1]) && trunk::is_commit_id(w[2]) => {
-                out.push(Record {
-                    pr,
-                    original: w[1].to_string(),
-                    signed: w[2].to_string(),
-                })
+        match (w.len(), w.get(1).and_then(|n| n.parse::<u64>().ok())) {
+            (4, Some(pr))
+                if is_repo_word(w[0])
+                    && trunk::is_commit_id(w[2])
+                    && trunk::is_commit_id(w[3]) =>
+            {
+                if w[0] == repo {
+                    out.push(Landing {
+                        pr,
+                        signed: w[2].to_string(),
+                        commit: w[3].to_string(),
+                    });
+                }
             }
             _ => bail!(
-                "line {} of the heads record is not `<pr> <original head> <signed head>`; nothing was done",
+                "line {} of the landing record is not `<owner>/<name> <pr> <signed head> <landing commit>`; nothing was done",
                 i + 1
             ),
         }
@@ -407,22 +483,27 @@ pub fn parse_heads(text: &str) -> Result<Vec<Record>> {
     Ok(out)
 }
 
-/// The lines of a `--heads-from` file, the landing script's own record: `<pr> <original head>`
-/// (a third word is allowed and ignored). They say only what a later pull request may stand on:
-/// no commit in such a file counts as signed by this state directory.
-pub fn parse_script_heads(text: &str) -> Result<Vec<(u64, String)>> {
+/// The lines of a `--heads-from` file, the landing script's own record, that are `repo`'s:
+/// `<owner>/<name> <pr> <original head>` (a fourth word is allowed and ignored); another
+/// repository's lines are not read, and a line that names no repository is refused. They say
+/// only what a later pull request may stand on: no commit in such a file counts as signed by
+/// this state directory, and none as landed (a pull request stacked on one is landed only once
+/// that one has a landing record here).
+pub fn parse_script_heads(repo: &str, text: &str) -> Result<Vec<(u64, String)>> {
     let mut out = vec![];
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let w: Vec<&str> = line.split_whitespace().collect();
-        match (w.len(), w.first().and_then(|n| n.parse::<u64>().ok())) {
-            (2 | 3, Some(pr)) if trunk::is_commit_id(w[1]) => {
-                out.push((pr, w[1].to_string()));
+        match (w.len(), w.get(1).and_then(|n| n.parse::<u64>().ok())) {
+            (3 | 4, Some(pr)) if is_repo_word(w[0]) && trunk::is_commit_id(w[2]) => {
+                if w[0] == repo {
+                    out.push((pr, w[2].to_string()));
+                }
             }
             _ => bail!(
-                "line {} is not `<pr> <original head>`; nothing was done",
+                "line {} is not `<owner>/<name> <pr> <original head>`; nothing was done",
                 i + 1
             ),
         }
@@ -476,6 +557,18 @@ pub fn newest_runs(v: &Value) -> Result<Vec<Run>> {
         }
     }
     Ok(by.into_values().map(|x| x.1).collect())
+}
+
+/// The names in `squash` (one per line, as `git diff --name-only` prints them) that are not in
+/// `own`, in order: what a squash would change beyond the pull request's own change.
+pub fn files_outside(squash: &str, own: &str) -> Vec<String> {
+    let own: BTreeSet<&str> = own.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    squash
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !own.contains(l))
+        .map(String::from)
+        .collect()
 }
 
 /// The host `GH_HOST` would send gh to, when it is not github.com: the signed commit is pushed
@@ -1092,16 +1185,16 @@ impl Report {
 
 // ---------------------------------------------------------------- effects: time, files
 
-/// Every sleep of a landing. `CAKE_LAND_POLL_MS` (tests only) replaces each sleep's length with
-/// that many milliseconds, so a test does not wait 20 seconds between two readings.
+/// Every sleep of a landing. `CAKE_LAND_POLL_MS` (read by a `test-signers` build only) replaces
+/// each sleep's length with that many milliseconds, so a test does not wait 20 seconds between
+/// two readings.
 struct Sleeper(Option<u64>);
 
 impl Sleeper {
     fn from_env() -> Sleeper {
         Sleeper(
-            std::env::var("CAKE_LAND_POLL_MS")
-                .ok()
-                .and_then(|v| v.parse().ok()),
+            crate::test_env("CAKE_LAND_POLL_MS")
+                .and_then(|v| v.to_str().and_then(|v| v.parse().ok())),
         )
     }
 
@@ -1147,17 +1240,86 @@ fn short(sha: &str) -> String {
     sha.chars().take(12).collect()
 }
 
-/// `--state`'s default: `$XDG_STATE_HOME` (else `$HOME/.local/state`), then
-/// `cake-land/<owner>-<name>`.
-fn default_state(repo: &str) -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
-        Some(x) => PathBuf::from(x),
-        None => match std::env::var_os("HOME").filter(|s| !s.is_empty()) {
-            Some(h) => PathBuf::from(h).join(".local/state"),
-            None => bail!("neither XDG_STATE_HOME nor HOME is set: give --state <dir>"),
-        },
+/// The state directory: `<home>/.local/state/cake-land/<owner>/<name>`, `<home>` the account's
+/// from the password database. No variable of the caller's (`XDG_STATE_HOME`, `HOME`) moves it,
+/// and owner and name are two directories, so `a-b/c` and `a/b-c` never share one.
+fn default_state(home: &Path, repo: &str) -> Result<PathBuf> {
+    let Some((owner, name)) = repo.split_once('/').filter(|_| is_repo_word(repo)) else {
+        bail!("`{repo}` is not owner/name; nothing was done");
     };
-    Ok(base.join("cake-land").join(repo.replace('/', "-")))
+    Ok(home.join(".local/state/cake-land").join(owner).join(name))
+}
+
+// ---------------------------------------------------------------- the programs a landing runs
+
+/// The programs a landing runs and the home they run under, each by one exact path (main.rs's
+/// `land_tools`: `<home>/.nix-profile/bin/git` and `.../gh`, `<home>` from the password
+/// database). Every git and gh child gets [`Tools::git_env`] or [`Tools::gh_env`] and nothing of
+/// the caller's environment.
+#[derive(Debug, Clone)]
+pub struct Tools {
+    pub home: PathBuf,
+    pub git: PathBuf,
+    pub gh: PathBuf,
+}
+
+impl Tools {
+    /// What every child starts from: `HOME` (the account's), a `PATH` of the account's nix
+    /// profile and the system's own directories, and the C locale. The caller's environment is
+    /// cleared first, so none of its variables (`GIT_*`, `GH_*`, `GITHUB_TOKEN`, `XDG_*`,
+    /// `BASH_ENV`, `ENV`, `LD_PRELOAD`, `DYLD_*`, its `PATH`, its `HOME`) reaches one.
+    pub fn base_env(&self) -> Vec<(String, OsString)> {
+        let mut path = OsString::from(self.home.join(".nix-profile/bin"));
+        path.push(":/usr/bin:/bin");
+        vec![
+            ("HOME".to_string(), self.home.clone().into_os_string()),
+            ("PATH".to_string(), path),
+            ("LANG".to_string(), OsString::from("C")),
+            ("LC_ALL".to_string(), OsString::from("C")),
+        ]
+    }
+
+    /// git's: no system and no global configuration (the clone's own is the only one read), no
+    /// prompt, no replacement objects.
+    pub fn git_env(&self) -> Vec<(String, OsString)> {
+        let mut e = self.base_env();
+        for (k, v) in [
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+        ] {
+            e.push((k.to_string(), OsString::from(v)));
+        }
+        e
+    }
+
+    /// gh's: github.com, no prompt, no update check. gh finds its own credential under `HOME`
+    /// (its configuration and the system keychain); no `GH_TOKEN`, `GITHUB_TOKEN` or
+    /// `GH_CONFIG_DIR` is passed.
+    pub fn gh_env(&self) -> Vec<(String, OsString)> {
+        let mut e = self.base_env();
+        for (k, v) in [
+            ("GH_HOST", "github.com"),
+            ("GH_PROMPT_DISABLED", "1"),
+            ("GH_NO_UPDATE_NOTIFIER", "1"),
+        ] {
+            e.push((k.to_string(), OsString::from(v)));
+        }
+        e
+    }
+
+    /// The one credential helper git is given for github.com (the global configuration is not
+    /// read, so the user's is not there): this gh, by its exact path.
+    fn credential_helper(&self) -> Result<String> {
+        let gh = self.gh.to_string_lossy();
+        if gh.contains('\'') {
+            bail!("{gh}: a path with a quote in it is not used as git's credential helper; nothing was done");
+        }
+        Ok(format!(
+            "credential.https://github.com.helper=!'{gh}' auth git-credential"
+        ))
+    }
 }
 
 // ---------------------------------------------------------------- effects: git, in the landing's own clone
@@ -1165,21 +1327,22 @@ fn default_state(repo: &str) -> Result<PathBuf> {
 /// Where the trunk's tip is kept in the clone.
 const TRUNK_REF: &str = "refs/cake-land/trunk";
 
-/// The landing's own bare clone.
-struct Git(PathBuf);
+/// The landing's own bare clone, and the git that runs in it.
+struct Git(PathBuf, Tools);
 
 impl Git {
-    fn branch_moved(&self, github: &str, branch: &str, head: &str) -> bool {
-        let refs = crate::remote_refs::RemoteRefs::new("origin", github, |args| self.ok(args));
-        refs.branch(branch)
-            .is_ok_and(|at| at.as_deref() != Some(head))
+    /// Is the branch on the remote anywhere but `head` (or gone)? Read with git itself
+    /// (`ls-remote`), through the same sealed git; a read that fails says no.
+    fn branch_moved(&self, branch: &str, head: &str) -> bool {
+        self.ok(&["ls-remote", "origin", &format!("refs/heads/{branch}")])
+            .is_ok_and(|out| out.split_whitespace().next() != Some(head))
     }
 
     /// `<state>/clone`: made once (`git init --bare`, one remote), reused after. Only what a
     /// landing needs is ever fetched into it.
-    fn open(state: &Path, url: &str) -> Result<Git> {
+    fn open(state: &Path, url: &str, tools: &Tools) -> Result<Git> {
         let dir = state.join("clone");
-        let g = Git(dir.clone());
+        let g = Git(dir.clone(), tools.clone());
         if dir.join("HEAD").exists() {
             let have = g.ok(&["remote", "get-url", "origin"])?;
             if have != url {
@@ -1196,15 +1359,20 @@ impl Git {
         Ok(g)
     }
 
-    /// git in the clone, and nowhere else: a `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE` in
-    /// the caller's environment would send it to another repository, so they are taken out.
+    /// git in the clone, and nowhere else: the one git ([`Tools`]), in [`Tools::git_env`] and
+    /// nothing of the caller's (a `GIT_DIR`, `GIT_CONFIG_*`, `GIT_EXEC_PATH`, `GIT_SSH_COMMAND`,
+    /// `GIT_ASKPASS` or `PATH` of the caller's would send it elsewhere or run another program).
+    /// Its one credential helper for github.com is the one gh.
     fn cmd(&self) -> Command {
-        let mut c = Command::new("git");
-        c.arg("-C")
+        let mut c = Command::new(&self.1.git);
+        c.env_clear()
+            .envs(self.1.git_env())
+            .arg("-C")
             .arg(&self.0)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
+            .args(["-c", "credential.helper="]);
+        if let Ok(helper) = self.1.credential_helper() {
+            c.args(["-c", &helper]);
+        }
         c
     }
 
@@ -1342,7 +1510,17 @@ impl Git {
         message_file: &Path,
         check: &signed_by::Verifier,
     ) -> Result<String> {
-        let o = self.cmd()
+        // the one step that reads the account's own git configuration (`<home>/.gitconfig`,
+        // home from the password database, never the caller's): the key is the user's; the format
+        // and the signing program are fixed by `git_signing_args`. Its agent is the caller's
+        // `SSH_AUTH_SOCK`, if any. What it signed is held to the pinned key below, so neither can
+        // make anything else pass.
+        let mut c = self.cmd();
+        c.env_remove("GIT_CONFIG_GLOBAL");
+        if let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") {
+            c.env("SSH_AUTH_SOCK", sock);
+        }
+        let o = c
             .args(crate::approvers::git_signing_args())
             .args(["commit-tree", "-S", "-p", parent, "-F"])
             .arg(message_file)
@@ -1395,16 +1573,18 @@ fn held_to(made: &signed_by::Parts, sha: &str, tree: &str, parent: &str) -> Resu
 
 // ---------------------------------------------------------------- effects: GitHub
 
+/// GitHub, through the one gh ([`Tools`]) in [`Tools::gh_env`] and nothing of the caller's:
+/// github.com only (`--hostname github.com`); `CAKE_GH` and `CAKE_GITHUB` are not read.
 struct Hub {
-    /// `gh`, or a loopback fakehub
-    base: String,
     repo: String,
+    tools: Tools,
 }
 
 impl Hub {
     fn send(&self, method: &str, path: String, body: Value) -> Result<(u16, Value)> {
-        cake_gh::client::send(
-            &self.base,
+        cake_gh::client::send_gh_sealed(
+            &self.tools.gh,
+            &self.tools.gh_env(),
             &cake_gh::Request {
                 method: method.to_string(),
                 path,
@@ -1528,9 +1708,9 @@ struct Land {
     sleeper: Sleeper,
     /// print each pull request's line when it is known (text output; `--json` prints at the end)
     lines: bool,
-    /// the commit each pull request this run merged became, from the merge reply's `sha`: a
-    /// pull request read just after its merge may not show `merge_commit_sha` yet
-    merged_as: BTreeMap<u64, String>,
+    /// this repository's landing records (`<state>/landed`, and those this run proved): the only
+    /// thing that makes a pull request landed. One `Land` is one repository, so a number keys it
+    landings: Vec<Landing>,
     /// the run's record (`cake runs` reads it)
     rec: std::rc::Rc<Recorder>,
     /// who signs (`--signer`)
@@ -1582,10 +1762,11 @@ impl Land {
     }
 
     /// Step 1's judgement of what GitHub says. `Ok(true)`: it already landed on the trunk.
-    /// A pull request merged into any other branch has not landed, and stops. An open one must
+    /// A pull request merged into any other branch has not landed, and stops; so does one
+    /// merged on the trunk that is not proven landed ([`Land::proven_merged`]). An open one must
     /// be landable, and at the head the queue names for it when the queue names one (that head,
     /// or a commit this state directory signed in its place).
-    fn admit(&self, o: &Outcome, view: &View) -> std::result::Result<bool, Stop> {
+    fn admit(&mut self, o: &Outcome, view: &View) -> std::result::Result<bool, Stop> {
         if view.merged {
             if view.base != self.trunk {
                 return Err(stopped(format!(
@@ -1593,6 +1774,7 @@ impl Land {
                     view.base, self.trunk
                 )));
             }
+            self.proven_merged(o, view)?;
             return Ok(true);
         }
         self.landable(view)?;
@@ -1608,20 +1790,113 @@ impl Land {
         Ok(false)
     }
 
-    /// Has pull request `m` landed on the trunk as `onto` has it? Merged is not enough: its base
-    /// must be the trunk, and the commit it became must be in `onto`'s history.
-    fn landed_on_trunk(&self, m: u64, onto: &str) -> Result<bool> {
-        let v = self.hub.view(m)?;
-        let became = if trunk::is_commit_id(&v.merge_commit) {
-            v.merge_commit.clone()
-        } else {
-            self.merged_as.get(&m).cloned().unwrap_or_default()
+    /// A pull request GitHub says was merged on the trunk counts as landed only when the merge is
+    /// this landing's approved head, proven here, never on GitHub's word or its timeline: the
+    /// merged head is a commit this state directory signed for it (and, when the queue names a
+    /// head, signed in that head's place); the commit it became has one parent, on the trunk;
+    /// and its tree is that head's change merged onto that parent, exactly. Anything else (a
+    /// merge by another writer, at another head, or a commit whose tree differs) stops, and is
+    /// not recorded or reported as landed. A proven one is recorded (`<state>/landed`).
+    fn proven_merged(&mut self, o: &Outcome, view: &View) -> std::result::Result<(), Stop> {
+        let n = o.number;
+        let commit = view.merge_commit.to_ascii_lowercase();
+        if self
+            .landings
+            .iter()
+            .any(|l| l.pr == n && l.signed == view.head && l.commit == commit)
+        {
+            return Ok(());
+        }
+        let not = |why: String| {
+            stopped(format!(
+                "GitHub says it was merged at {} as {}, but {why}: it is not recorded as landed, and nothing is done to it",
+                short(&view.head),
+                if commit.is_empty() { "no commit".to_string() } else { short(&commit) }
+            ))
         };
-        Ok(v.merged
-            && v.base == self.trunk
-            && trunk::is_commit_id(&became)
-            && self.git.has(&became)
-            && self.git.is_ancestor(&became, onto)?)
+        if !self.records.iter().any(|r| r.pr == n && r.signed == view.head) {
+            return Err(not(
+                "that head is not a commit this landing signed for it (merged by another writer, or at another head)".to_string(),
+            ));
+        }
+        if let Some(queued) = &o.queued_head
+            && !is_queued_head(&self.records, n, &view.head, queued)
+        {
+            return Err(not(format!(
+                "that head was not signed in place of the queued {}",
+                short(queued)
+            )));
+        }
+        if !trunk::is_commit_id(&commit) {
+            return Err(not("GitHub names no commit it became".to_string()));
+        }
+        let tip = self.git.fetch_trunk(&self.trunk)?;
+        self.git.fetch_commit(&view.head)?;
+        if !self.git.has(&commit) {
+            return Err(not(format!("that commit is not on {}", self.trunk)));
+        }
+        // the parents their own rehashed bytes name: grafts and replace refs play no part
+        let landed = signed_by::parts(&self.git.0, &commit)?;
+        let parents = &landed.parents;
+        let signed_on = signed_by::parts(&self.git.0, &view.head)?.parents;
+        if parents.len() != 1 || signed_on.len() != 1 {
+            return Err(not("that commit or the signed head has not exactly one parent".to_string()));
+        }
+        if !self.git.is_ancestor(&commit, &tip)? {
+            return Err(not(format!("that commit is not on {}", self.trunk)));
+        }
+        let expected = match self.git.merge_tree(&signed_on[0], &parents[0], &view.head)? {
+            Merged::Clean(t) => t,
+            Merged::Conflict(_) => {
+                return Err(not("the signed head does not go cleanly onto that commit's parent".to_string()));
+            }
+        };
+        if landed.tree != expected {
+            return Err(not(
+                "that commit's tree is not the signed head's change on its parent".to_string(),
+            ));
+        }
+        self.record_landing(n, &view.head, &commit)
+            .map_err(|e| stopped(format!("{e:#}")))?;
+        Ok(())
+    }
+
+    /// Append a proven landing to `<state>/landed` (synced) and to this run's list.
+    fn record_landing(&mut self, n: u64, signed: &str, commit: &str) -> Result<()> {
+        append_text(
+            &self.state.join("landed"),
+            &format!("{} {n} {signed} {commit}", self.hub.repo),
+        )?;
+        self.landings.push(Landing {
+            pr: n,
+            signed: signed.to_string(),
+            commit: commit.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Has pull request `m`, stacked on at its head `original`, landed on the trunk as `onto` has
+    /// it? Only a landing record says so (GitHub's `merged` is not read here): one for `m` whose
+    /// signed head this state directory signed in `original`'s place, and whose landing commit is
+    /// in `onto`'s history.
+    fn landed_on_trunk(&self, m: u64, original: &str, onto: &str) -> Result<bool> {
+        for l in self.landings.iter().filter(|l| l.pr == m) {
+            if is_queued_head(&self.records, m, &l.signed, original)
+                && self.git.has(&l.commit)
+                && self.git.is_ancestor(&l.commit, onto)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The files a squash of `tree` onto `onto` changes that the pull request itself (`base` to
+    /// `head`) does not: none, or the squash would carry something that is not its change.
+    fn squash_extras(&self, onto: &str, tree: &str, base: &str, head: &str) -> Result<Vec<String>> {
+        let squash = self.git.ok(&["diff", "--no-renames", "--name-only", onto, tree])?;
+        let own = self.git.ok(&["diff", "--no-renames", "--name-only", base, head])?;
+        Ok(files_outside(&squash, &own))
     }
 
     /// A pull request whose base is not the trunk may be landed only as the child of a pull
@@ -1776,7 +2051,7 @@ impl Land {
         n: u64,
         head: &str,
         onto: &str,
-        landed: &dyn Fn(u64) -> Result<bool>,
+        landed: &dyn Fn(u64, &str) -> Result<bool>,
     ) -> std::result::Result<Built, Stop> {
         let trunk = &self.trunk;
         let mut base = self
@@ -1807,7 +2082,7 @@ impl Land {
         );
         let mut stacked_on = None;
         if let Some((m, original)) = stacked {
-            if !landed(m)? {
+            if !landed(m, &original)? {
                 return Err(stopped(format!(
                     "it stands on pull request {m}, which has not landed on {trunk}: land {m} first (put it earlier in the queue)"
                 )));
@@ -1831,6 +2106,13 @@ impl Land {
         if tree == self.git.tree_of(onto)? {
             return Err(stopped(format!(
                 "it has no change left against {trunk} (was it landed another way?)"
+            )));
+        }
+        let extras = self.squash_extras(onto, &tree, &base, head)?;
+        if !extras.is_empty() {
+            return Err(stopped(format!(
+                "its squash onto {trunk} would change files its own change does not touch: {}",
+                extras.join(", ")
             )));
         }
         if self.signer == Signer::GitHub {
@@ -1913,7 +2195,7 @@ impl Land {
             .and_then(|()| {
                 append_text(
                     &self.state.join("heads"),
-                    &format!("{n} {head} {signed}"),
+                    &format!("{} {n} {head} {signed}", self.hub.repo),
                 )
             })
             .and_then(|()| self.audit(n, "signed", head, &signed, &built.stat))
@@ -1945,7 +2227,7 @@ impl Land {
             let err = String::from_utf8_lossy(&o.stderr);
             // why it was refused is read from the remote, not from git's words: the lease was on
             // `head`, so a branch that is anywhere else by now (or gone) has moved
-            let moved = self.git.branch_moved(&self.hub.base, &view.branch, head);
+            let moved = self.git.branch_moved(&view.branch, head);
             return Err(acting(if moved {
                 "the branch moved since it was read; nothing was overwritten".to_string()
             } else {
@@ -2105,7 +2387,7 @@ impl Land {
         eprintln!("{n}: waiting for the checks of {}", short(sha));
         let path = format!("/repos/{}/commits/{sha}/check-runs", self.hub.repo);
         // the CI doorbell, subscribed before the first read (doorbell.rs); without it, every 20 s
-        let mut bell = match crate::doorbell::path()
+        let mut bell = match crate::doorbell::path(&self.git.1.home)
             .ok_or_else(|| "none named".to_string())
             .and_then(|p| crate::doorbell::Doorbell::subscribe(&p, &self.hub.repo, sha))
         {
@@ -2358,6 +2640,7 @@ impl Land {
         match stood.standing {
             Standing::Current => {
                 let tree = stood.tree.unwrap_or_default();
+                self.current_is_own_change(n, &view.head, sim, &tree)?;
                 o.detail = stat_words(&self.git.ok(&["diff", "--shortstat", sim.as_str(), &tree])?);
                 o.state = if apply { SIGNED_WAITING } else { WOULD_LAND }.to_string();
                 o.signed_head = Some(view.head.clone());
@@ -2370,15 +2653,15 @@ impl Land {
         }
         // step 4, on the simulated trunk: what the commit will be when the loop reaches it
         let on = sim.clone();
-        let built = self.build(n, &view.head, &on, &|m: u64| -> Result<bool> {
-            Ok(pretend.contains(&m) || self.landed_on_trunk(m, &on)?)
+        let built = self.build(n, &view.head, &on, &|m: u64, original: &str| -> Result<bool> {
+            Ok(pretend.contains(&m) || self.landed_on_trunk(m, original, &on)?)
         })?;
         o.stacked_on = built.stacked_on;
         // a base that is not the trunk must be the branch of the pull request it stands on
         self.base_is_sound(&view, &built)?;
         let mut parent_waits = None;
         if let Some(m) = built.stacked_on
-            && !self.landed_on_trunk(m, today)?
+            && !self.landed_on_trunk(m, &built.base, today)?
         {
             parent_waits = Some(m);
         }
@@ -2399,8 +2682,8 @@ impl Land {
             let on_today = if sim.as_str() == today {
                 Ok(built.clone())
             } else {
-                self.build(n, &view.head, today, &|m: u64| -> Result<bool> {
-                    self.landed_on_trunk(m, today)
+                self.build(n, &view.head, today, &|m: u64, original: &str| -> Result<bool> {
+                    self.landed_on_trunk(m, original, today)
                 })
             };
             match on_today {
@@ -2488,19 +2771,23 @@ impl Land {
         };
         self.git.fetch_commit(&candidate)?;
         let stood = self.stood(n, &candidate, &tip)?;
-        let new = match stood.standing {
+        // the tree the landing must become on `tip`, the base it is built and checked on: the
+        // one built here from the approved head, and nothing GitHub says
+        let (new, expected) = match stood.standing {
             Standing::Current => {
+                let tree = stood.tree.clone().unwrap_or_default();
+                self.current_is_own_change(n, &candidate, &tip, &tree)?;
                 eprintln!(
                     "{n}: its head {} is already one signed commit on {}; not signing again",
                     short(&candidate),
                     self.trunk
                 );
-                candidate.clone()
+                (candidate.clone(), tree)
             }
             Standing::Unverified => return Err(unverified(&candidate, &stood.reason)),
             Standing::NotCurrent => {
-                let built = self.build(n, &candidate, &tip, &|m: u64| -> Result<bool> {
-                    self.landed_on_trunk(m, &tip)
+                let built = self.build(n, &candidate, &tip, &|m: u64, original: &str| -> Result<bool> {
+                    self.landed_on_trunk(m, original, &tip)
                 })?;
                 o.stacked_on = built.stacked_on;
                 self.base_is_sound(&view, &built)?;
@@ -2511,7 +2798,7 @@ impl Land {
                 if !verified {
                     return Err(unverified(&s, &reason));
                 }
-                s
+                (s, built.tree)
             }
         };
         o.signed_head = Some(new.clone());
@@ -2535,13 +2822,93 @@ impl Land {
                 last.base, self.trunk
             )));
         }
-        if let Some(became) = self.merge(n, &new)? {
-            self.merged_as.insert(n, became);
+        // the base and the head together: the trunk must still be at the tip the head was built
+        // and checked on, or the squash would land on a base nobody checked. No retry: the next
+        // run builds on the new tip.
+        let now = self.git.fetch_trunk(&self.trunk)?;
+        if now != tip {
+            return Err(stopped(format!(
+                "{} moved from {} to {} while it was checked on {}: it is not merged; the signed commit stays on its branch, and the next run builds it on the new tip",
+                self.trunk,
+                short(&tip),
+                short(&now),
+                short(&tip)
+            )));
         }
+        let reply = self.merge(n, &new)?;
+        let became = match reply {
+            Some(b) => b,
+            None => self.hub.view(n)?.merge_commit.to_ascii_lowercase(),
+        };
+        // proven, not told: the commit the merge made has the pinned tip as its one parent, is
+        // on the trunk, and holds exactly the tree built here
+        if let Err(why) = self.landing_is(&became, &tip, &expected) {
+            self.audit_after(n, "merged-differs", &o.head, &new, &why);
+            return Err(acting(format!(
+                "GitHub merged it, but {why}: it is not recorded as landed; look at {} by hand, and nothing after it is tried",
+                self.trunk
+            )));
+        }
+        self.record_landing(n, &new, &became).map_err(|e| {
+            acting(format!(
+                "it landed as {}, but the landing record could not be written ({e:#})",
+                short(&became)
+            ))
+        })?;
         o.state = LANDED.to_string();
         self.rec.landed();
-        self.audit_after(n, "merged", &o.head, &new, "");
-        eprintln!("{n}: landed on {}", self.trunk);
+        self.audit_after(n, "merged", &o.head, &new, &became);
+        eprintln!("{n}: landed on {} as {}", self.trunk, short(&became));
+        Ok(())
+    }
+
+    /// Is `became` the landing of exactly `expected` on `tip`? Err says what is not so.
+    fn landing_is(&self, became: &str, tip: &str, expected: &str) -> std::result::Result<(), String> {
+        if !trunk::is_commit_id(became) {
+            return Err("GitHub names no commit it became".to_string());
+        }
+        let after = self.git.fetch_trunk(&self.trunk).map_err(|e| format!("{e:#}"))?;
+        if !self.git.has(became) {
+            self.git.fetch_commit(became).map_err(|e| format!("{e:#}"))?;
+        }
+        // read from its own rehashed bytes, never as git or GitHub reports it
+        let made = signed_by::parts(&self.git.0, became).map_err(|e| format!("{e:#}"))?;
+        let parents = made.parents;
+        if parents != [tip.to_string()] {
+            return Err(format!(
+                "the commit it became, {}, does not stand on {} alone (its parents: {})",
+                short(became),
+                short(tip),
+                parents.iter().map(|p| short(p)).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !self.git.is_ancestor(became, &after).map_err(|e| format!("{e:#}"))? {
+            return Err(format!("the commit it became, {}, is not on {}", short(became), self.trunk));
+        }
+        let tree = made.tree;
+        if tree != expected {
+            return Err(format!(
+                "the commit it became, {}, holds tree {}, not the tree {} built from the approved head",
+                short(became),
+                short(&tree),
+                short(expected)
+            ));
+        }
+        Ok(())
+    }
+
+    /// A head already signed and current: its squash onto `onto` (`tree`) must change only
+    /// what the head itself changes on its own parent.
+    fn current_is_own_change(&self, n: u64, head: &str, onto: &str, tree: &str) -> std::result::Result<(), Stop> {
+        let parent = signed_by::parts(&self.git.0, head)?.parents.into_iter().next().unwrap_or_default();
+        let extras = self.squash_extras(onto, tree, &parent, head)?;
+        if !extras.is_empty() {
+            return Err(stopped(format!(
+                "its squash onto {} (signed for {n}) would change files its own change does not touch: {}",
+                self.trunk,
+                extras.join(", ")
+            )));
+        }
         Ok(())
     }
 
@@ -2595,11 +2962,11 @@ impl Land {
 
 /// `cake land --queue` / `--prs`. Prints the lines (or `--json`'s one object); `Ok(false)` when a
 /// pull request stopped, conflicts or was not reached.
-pub fn run(args: &[String], verifier: signed_by::Verifier) -> Result<bool> {
+pub fn run(args: &[String], verifier: signed_by::Verifier, tools: Tools) -> Result<bool> {
     let rec = std::rc::Rc::new(Recorder::new(args.iter().any(|a| a == "--apply")));
     // a panic still ends the record ("stopped"), then goes on as a panic
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_recorded(args, &rec, verifier)
+        run_recorded(args, &rec, verifier, tools)
     })) {
         Ok(result) => result,
         Err(panic) => {
@@ -2667,6 +3034,7 @@ fn run_recorded(
     args: &[String],
     rec: &std::rc::Rc<Recorder>,
     verifier: signed_by::Verifier,
+    tools: Tools,
 ) -> Result<bool> {
     let has = |f: &str| args.iter().any(|a| a == f);
     for f in [
@@ -2713,13 +3081,28 @@ fn run_recorded(
     }
     // the queue is known: from here the run has a record (`cake runs`)
     rec.begin(&queue.repo, queue.prs.len());
-    let github = crate::github_base(args);
+    // GitHub is the one gh, on github.com: no other base, and no CAKE_GITHUB or CAKE_GH
+    for w in args.windows(2).filter(|w| w[0] == "--github") {
+        if w[1] != "gh" {
+            bail!(
+                "cake land talks to GitHub only through gh (--github gh), not `{}`; nothing was done",
+                w[1]
+            );
+        }
+    }
+    let github = "gh".to_string();
+    // the state is the account's own; another directory only in a test build
     let state = if has("--state") {
+        if !cfg!(feature = "test-signers") {
+            bail!("--state is for cake's own tests; a landing's state is <home>/.local/state/cake-land/<owner>/<name>; nothing was done");
+        }
         PathBuf::from(crate::arg(args, "--state", ""))
     } else {
-        default_state(&queue.repo)?
+        default_state(&tools.home, &queue.repo)?
     };
-    // the signed commit is pushed to github.com: gh must read and merge there too
+    tools.credential_helper()?;
+    // the signed commit is pushed to github.com: gh must read and merge there too. (gh is
+    // given GH_HOST=github.com whatever this says; a caller who set another host is told.)
     if let Some(host) = other_host(&github, std::env::var("GH_HOST").ok().as_deref()) {
         bail!(
             "GH_HOST is {host}: cake land pushes to github.com, and would read the pull requests and merge on {host}. Unset GH_HOST; nothing was done"
@@ -2729,7 +3112,7 @@ fn run_recorded(
     let mut script_heads: Vec<(u64, String)> = vec![];
     for w in args.windows(2).filter(|w| w[0] == "--heads-from") {
         let text = std::fs::read_to_string(&w[1]).with_context(|| format!("read {}", w[1]))?;
-        script_heads.extend(parse_script_heads(&text).with_context(|| w[1].clone())?);
+        script_heads.extend(parse_script_heads(&queue.repo, &text).with_context(|| w[1].clone())?);
     }
     std::fs::create_dir_all(&state).with_context(|| format!("create {}", state.display()))?;
     // absolute from here on: git runs inside the clone, where a relative path means another file
@@ -2739,11 +3122,19 @@ fn run_recorded(
     // one run per state directory, a dry run included (it fetches into the clone)
     let _lock = Lock::take(&state)?;
     let hub = Hub {
-        base: github.clone(),
         repo: queue.repo.clone(),
+        tools: tools.clone(),
     };
     // the trunk is what GitHub says it is, never assumed
-    let trunk_name = cake_gh::client::default_branch(&github, &queue.repo)?;
+    let repository = hub.get(&format!("/repos/{}", queue.repo))?;
+    let trunk_name = match repository["default_branch"].as_str() {
+        Some(b) if !b.trim().is_empty() => b.to_string(),
+        _ => bail!(
+            "GitHub names no default branch for {} (GET /repos/{}); nothing was done",
+            queue.repo,
+            queue.repo
+        ),
+    };
     // GitHub signs as the account gh acts as: whose pull requests --signer github may sign
     let viewer = if signer == Signer::GitHub {
         let me = hub.get("/user")?;
@@ -2757,7 +3148,6 @@ fn run_recorded(
     // before any signature: may the account gh acts as push here at all? (gh's account is also
     // the one git pushes as, through gh's credential helper)
     if apply {
-        let repository = hub.get(&format!("/repos/{}", queue.repo))?;
         // (a JSON pointer, so this file holds no quoted git verb: the trunk guard's tripwire
         // looks for one in every source file)
         if repository.pointer("/permissions/push") != Some(&Value::Bool(true)) {
@@ -2767,13 +3157,14 @@ fn run_recorded(
             );
         }
     }
-    // CAKE_LAND_REMOTE (tests only): the URL the clone fetches from and pushes to
-    let url = std::env::var("CAKE_LAND_REMOTE")
-        .ok()
-        .filter(|u| !u.is_empty())
+    // CAKE_LAND_REMOTE (read by a `test-signers` build only): the URL the clone fetches from
+    // and pushes to
+    let url = crate::test_env("CAKE_LAND_REMOTE")
+        .map(|u| u.to_string_lossy().into_owned())
         .unwrap_or_else(|| format!("https://github.com/{}.git", queue.repo));
-    let git = Git::open(&state, &url)?;
-    let trunks = trunk::trunks(&git.0, "origin", &trunk_name, &trunk_name)?;
+    let git = Git::open(&state, &url, &tools)?;
+    let remote_head = git.ok(&["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).ok();
+    let trunks = trunk::trunks_from("origin", remote_head.as_deref(), &trunk_name, &trunk_name)?;
     // the checks the trunk's rules require, read from GitHub, never a list kept here
     let rules = Value::Array(cake_gh::read::get_all(
         &mut |p: &str| hub.get(p),
@@ -2797,8 +3188,22 @@ fn run_recorded(
     });
     let heads_file = state.join("heads");
     let records = if heads_file.exists() {
-        parse_heads(&std::fs::read_to_string(&heads_file)?)
-            .with_context(|| heads_file.display().to_string())?
+        let (records, skipped) = parse_heads(&queue.repo, &std::fs::read_to_string(&heads_file)?)
+            .with_context(|| heads_file.display().to_string())?;
+        if skipped > 0 {
+            eprintln!(
+                "{}: {skipped} line(s) name another repository or none (written before records named one); they are not trusted, and nothing was migrated",
+                heads_file.display()
+            );
+        }
+        records
+    } else {
+        vec![]
+    };
+    let landed_file = state.join("landed");
+    let landings = if landed_file.exists() {
+        parse_landed(&queue.repo, &std::fs::read_to_string(&landed_file)?)
+            .with_context(|| landed_file.display().to_string())?
     } else {
         vec![]
     };
@@ -2818,7 +3223,7 @@ fn run_recorded(
         heads,
         sleeper: Sleeper::from_env(),
         lines: !as_json,
-        merged_as: BTreeMap::new(),
+        landings,
         rec: rec.clone(),
         signer,
         viewer,
@@ -2863,24 +3268,70 @@ mod tests {
     const B: &str = "2222222222222222222222222222222222222222";
     const C: &str = "3333333333333333333333333333333333333333";
 
+    /// The squash-file guard: a squash may change only files the pull request's own change
+    /// touches; any other is named, in order.
     #[test]
-    fn land_push_diagnosis_uses_rest() {
-        use crate::remote_refs::tests::{Fixture, REPO};
+    fn a_squash_that_changes_a_file_outside_the_pull_request_s_own_change_is_named() {
+        assert!(files_outside("a.txt\nb.txt\n", "b.txt\na.txt\nc.txt\n").is_empty());
+        assert!(files_outside("", "a.txt\n").is_empty());
+        assert_eq!(files_outside("a.txt\nx.txt\nd/y\n", "a.txt\n"), ["x.txt", "d/y"]);
+        assert_eq!(files_outside("x.txt\n", ""), ["x.txt"]);
+    }
 
-        let test = Fixture::new(|fake, sha| {
-            fake.set_ref(REPO, "refs/heads/topic", sha);
-        });
-        let git = Git(test.path().to_path_buf());
-        assert!(git.branch_moved(&test.github, "topic", A));
-        assert!(!git.branch_moved(&test.github, "topic", &test.sha));
-        assert!(git.branch_moved(&test.github, "removed", &test.sha));
-        test.git(&[
-            "remote",
-            "set-url",
-            "origin",
-            "git@github.com:example/unreadable.git",
-        ]);
-        assert!(!git.branch_moved(&test.github, "topic", A));
+    /// Every record is keyed by owner/name and pull request: another repository's line, or an
+    /// older line that names none, is never read as this repository's.
+    #[test]
+    fn records_are_read_only_for_their_own_repository() {
+        let text = format!("o/r 7 {A} {B}\nx/r 7 {A} {C}\no/r-x 7 {A} {C}\n7 {A} {C}\n\no/r 8 {B} {C}\n");
+        let (records, skipped) = parse_heads("o/r", &text).unwrap();
+        assert_eq!(
+            records,
+            [
+                Record { pr: 7, original: A.to_string(), signed: B.to_string() },
+                Record { pr: 8, original: B.to_string(), signed: C.to_string() },
+            ]
+        );
+        assert_eq!(skipped, 3);
+        assert!(parse_heads("o/r", &format!("o/r 7 {A}\n")).is_err());
+        assert!(parse_heads("o/r", &format!("o 7 {A} {B}\n")).is_err());
+        let landed = parse_landed("o/r", &format!("o/r 7 {B} {C}\nx/r 7 {A} {A}\n")).unwrap();
+        assert_eq!(landed, [Landing { pr: 7, signed: B.to_string(), commit: C.to_string() }]);
+        assert!(parse_landed("o/r", &format!("7 {B} {C}\n")).is_err());
+        assert!(parse_landed("o/r", &format!("o/r 7 {B}\n")).is_err());
+    }
+
+    /// The state directory is the account's, owner and name as two directories.
+    #[test]
+    fn the_state_directory_is_under_the_account_home_keyed_by_owner_and_name() {
+        let h = Path::new("/home/u");
+        assert_eq!(default_state(h, "a-b/c").unwrap(), Path::new("/home/u/.local/state/cake-land/a-b/c"));
+        assert_ne!(default_state(h, "a-b/c").unwrap(), default_state(h, "a/b-c").unwrap());
+        assert!(default_state(h, "noslash").is_err());
+    }
+
+    /// git and gh children get exactly this environment, the caller's cleared.
+    #[test]
+    fn the_children_s_environment_is_home_path_and_the_pinned_settings_only() {
+        let t = Tools {
+            home: PathBuf::from("/home/u"),
+            git: PathBuf::from("/home/u/.nix-profile/bin/git"),
+            gh: PathBuf::from("/nix/store/x-gh/bin/gh"),
+        };
+        let keys = |e: Vec<(String, OsString)>| e.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        assert_eq!(keys(t.base_env()), ["HOME", "PATH", "LANG", "LC_ALL"]);
+        let g = t.git_env();
+        assert!(g.contains(&("GIT_CONFIG_GLOBAL".to_string(), OsString::from("/dev/null"))));
+        assert!(g.contains(&("GIT_CONFIG_NOSYSTEM".to_string(), OsString::from("1"))));
+        assert!(g.contains(&("PATH".to_string(), OsString::from("/home/u/.nix-profile/bin:/usr/bin:/bin"))));
+        let h = t.gh_env();
+        assert!(h.contains(&("GH_HOST".to_string(), OsString::from("github.com"))));
+        assert!(!h.iter().any(|(k, _)| k.contains("TOKEN") || k == "GH_CONFIG_DIR"));
+        assert_eq!(
+            t.credential_helper().unwrap(),
+            "credential.https://github.com.helper=!'/nix/store/x-gh/bin/gh' auth git-credential"
+        );
+        let q = Tools { gh: PathBuf::from("/x/it's/gh"), ..t };
+        assert!(q.credential_helper().is_err());
     }
 
     fn run_of(name: &str, status: &str, conclusion: &str) -> Run {
@@ -2969,11 +3420,17 @@ mod tests {
     #[test]
     fn the_script_s_heads_file_is_read_as_original_heads_only() {
         assert_eq!(
-            parse_script_heads(&format!("226 {A}\n\n217 {B} {C}\n")).unwrap(),
+            parse_script_heads("o/r", &format!("o/r 226 {A}\n\no/r 217 {B} {C}\nx/y 5 {C}\n")).unwrap(),
             [(226, A.to_string()), (217, B.to_string())]
         );
-        for bad in [format!("226\n"), format!("x {A}\n"), format!("226 abc\n")] {
-            assert!(parse_script_heads(&bad).is_err(), "{bad:?}");
+        // a line that names no repository is refused, not guessed to be this one's
+        for bad in [
+            format!("226 {A}\n"),
+            format!("o/r 226\n"),
+            format!("o/r x {A}\n"),
+            format!("o/r 226 abc\n"),
+        ] {
+            assert!(parse_script_heads("o/r", &bad).is_err(), "{bad:?}");
         }
     }
 
@@ -3474,7 +3931,7 @@ mod tests {
         assert_eq!(utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc(86400 + 3661), "1970-01-02T01:01:01Z");
         assert_eq!(
-            parse_heads(&format!("7 {A} {B}\n\n8 {B} {C}\n")).unwrap(),
+            parse_heads("o/r", &format!("o/r 7 {A} {B}\n\no/r 8 {B} {C}\n")).unwrap().0,
             [
                 Record {
                     pr: 7,
@@ -3488,7 +3945,7 @@ mod tests {
                 }
             ]
         );
-        assert!(parse_heads(&format!("7 {A}\n")).is_err());
+        assert!(parse_heads("o/r", &format!("7 {A}\n")).is_err());
         let pr = json!({
             "state": "open", "merged": false, "title": "Fix it", "draft": true, "node_id": "PR_1",
             "mergeable_state": "blocked",

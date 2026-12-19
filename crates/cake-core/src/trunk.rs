@@ -68,6 +68,28 @@ pub fn trunks(
     plan_trunk: &str,
     github_default: &str,
 ) -> Result<Vec<String>> {
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["symbolic-ref", "-q", &format!("refs/remotes/{remote}/HEAD")])
+        .output();
+    let remote_head = match head {
+        Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+        _ => None,
+    };
+    trunks_from(remote, remote_head.as_deref(), plan_trunk, github_default)
+}
+
+/// [`trunks`], for a caller that read the clone's `refs/remotes/<remote>/HEAD` itself
+/// (`remote_head`, the full ref it points at, as `git symbolic-ref -q` prints it; `None` when
+/// the clone has no such record), with a git it runs its own way (`cake land` runs git by one
+/// exact path in a cleared environment).
+pub fn trunks_from(
+    remote: &str,
+    remote_head: Option<&str>,
+    plan_trunk: &str,
+    github_default: &str,
+) -> Result<Vec<String>> {
     if short(github_default).trim().is_empty() {
         bail!(
             "the repository's default branch was not read from GitHub, so cake cannot tell which branch is its trunk; nothing is pushed"
@@ -76,21 +98,10 @@ pub fn trunks(
     let mut out: Vec<String> = ALWAYS.iter().map(|s| s.to_string()).collect();
     out.push(short(github_default).to_string());
     out.push(short(plan_trunk).to_string());
-    let head = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["symbolic-ref", "-q", &format!("refs/remotes/{remote}/HEAD")])
-        .output();
-    if let Ok(o) = head {
-        if o.status.success() {
-            let full = String::from_utf8_lossy(&o.stdout);
-            if let Some(b) = full
-                .trim()
-                .strip_prefix(&format!("refs/remotes/{remote}/"))
-            {
-                out.push(b.to_string());
-            }
-        }
+    if let Some(b) =
+        remote_head.and_then(|h| h.trim().strip_prefix(&format!("refs/remotes/{remote}/")))
+    {
+        out.push(b.to_string());
     }
     out.sort();
     out.dedup();
