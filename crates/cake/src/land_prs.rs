@@ -4112,7 +4112,7 @@ mod tests {
                 "line 1 (`attempt`) has a `signed_head` that is not a commit id",
             ),
             (
-                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": B.to_uppercase()}).to_string(),
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": "AB".repeat(20)}).to_string(),
                 "line 1 (`attempt`) has a `signed_head` that is not a commit id",
             ),
             (
