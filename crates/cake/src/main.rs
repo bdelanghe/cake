@@ -6,6 +6,7 @@ mod branch_maintenance;
 mod budget;
 mod claims;
 mod cut_trees;
+mod doorbell;
 mod gh_read;
 mod heads;
 mod hook;

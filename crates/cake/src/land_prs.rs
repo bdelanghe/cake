@@ -664,18 +664,25 @@ pub enum Reading {
     Failed(String),
 }
 
-/// The wait for the checks of one commit, as a count of readings 20 seconds apart.
+/// The wait for the checks of one commit, judged on the seconds waited so far (`elapsed`, set by
+/// the wait before each reading): readings come on an event (the CI doorbell) or 20 seconds apart.
 #[derive(Debug, Default)]
 pub struct Watch {
-    readings: u32,
-    cancelled: u32,
+    pub elapsed: u64,
+    cancelled_since: Option<u64>,
     calm: u32,
 }
 
-/// Readings before the wait gives up: 30 minutes, 20 seconds apart.
-const CHECK_READINGS: u32 = 90;
-/// Readings a cancelled run has to be replaced in: 2 minutes.
-const CANCELLED_READINGS: u32 = 6;
+/// Seconds before the wait gives up: 30 minutes.
+const CHECK_SECS: u64 = 1800;
+/// Seconds a cancelled run has to be replaced in: 2 minutes.
+const CANCELLED_SECS: u64 = 120;
+/// Seconds between two readings without a doorbell, and before the reading that confirms a calm one.
+const SETTLE_SECS: u64 = 20;
+/// A run cancelled by its job's `timeout-minutes` (cake's own word, from the run's annotation, never
+/// GitHub's): not final. It waits, as a running check does, until a re-run of it concludes, or the
+/// wait gives up; a timeout while waiting for a runner says nothing about the change.
+pub const TIMEOUT_CANCELLED: &str = "cancelled-by-job-timeout";
 
 fn or_none(names: &[&str]) -> String {
     if names.is_empty() {
@@ -696,7 +703,7 @@ impl Watch {
             .collect();
         let pending: Vec<&str> = runs
             .iter()
-            .filter(|r| r.status != "completed")
+            .filter(|r| r.status != "completed" || r.conclusion == TIMEOUT_CANCELLED)
             .map(|r| r.name.as_str())
             .collect();
         let bad: Vec<String> = runs
@@ -705,7 +712,7 @@ impl Watch {
                 r.status == "completed"
                     && !matches!(
                         r.conclusion.as_str(),
-                        "success" | "skipped" | "neutral" | "cancelled"
+                        "success" | "skipped" | "neutral" | "cancelled" | TIMEOUT_CANCELLED
                     )
             })
             .map(|r| format!("{}={}", r.name, r.conclusion))
@@ -721,10 +728,10 @@ impl Watch {
             .map(|r| r.name.as_str())
             .collect();
         if gone.is_empty() {
-            self.cancelled = 0;
+            self.cancelled_since = None;
         } else {
-            self.cancelled += 1;
-            if self.cancelled > CANCELLED_READINGS {
+            let since = *self.cancelled_since.get_or_insert(self.elapsed);
+            if self.elapsed - since > CANCELLED_SECS {
                 return Reading::Failed(format!(
                     "a check was cancelled and not run again: {}",
                     gone.join(" ")
@@ -748,24 +755,44 @@ impl Watch {
         } else {
             self.calm = 0;
         }
-        self.readings += 1;
-        if self.readings > CHECK_READINGS {
+        if self.elapsed >= CHECK_SECS {
+            let timed: Vec<&str> = runs
+                .iter()
+                .filter(|r| r.conclusion == TIMEOUT_CANCELLED)
+                .map(|r| r.name.as_str())
+                .collect();
             return Reading::Failed(format!(
-                "its checks did not finish in 30 minutes (not reported: {}; still running: {})",
+                "its checks did not finish in 30 minutes (not reported: {}; still running: {}; cancelled by their job timeout and not re-run: {})",
                 or_none(&missing),
-                or_none(&pending)
+                or_none(&pending),
+                or_none(&timed)
             ));
         }
         Reading::Wait
     }
+
+    /// How long the next wait may be, at most: a calm reading is confirmed after
+    /// [`SETTLE_SECS`], a cancelled run is read again when its two minutes end, and otherwise only
+    /// the deadline bounds it (an event ends any wait early).
+    pub fn next_wait(&self) -> u64 {
+        let mut w = CHECK_SECS.saturating_sub(self.elapsed).max(1);
+        if self.calm > 0 {
+            w = w.min(SETTLE_SECS);
+        }
+        if let Some(since) = self.cancelled_since {
+            w = w.min((since + CANCELLED_SECS + 1).saturating_sub(self.elapsed).max(1));
+        }
+        w
+    }
 }
 
 /// Wait until every check of one commit has passed: `read` gives the newest run of each name,
-/// `sleep` waits that many seconds. `Ok` with a summary, or `Err` with why the landing stops.
+/// `sleep` waits at most that many seconds (less when a CI event comes) and gives the seconds it
+/// waited. `Ok` with a summary, or `Err` with why the landing stops.
 pub fn wait_checks(
     read: &mut dyn FnMut() -> std::result::Result<Vec<Run>, String>,
     required: &[String],
-    sleep: &mut dyn FnMut(u64),
+    sleep: &mut dyn FnMut(u64) -> u64,
 ) -> std::result::Result<String, String> {
     wait_checks_noting(read, required, sleep, &mut |_| {})
 }
@@ -776,7 +803,7 @@ pub fn wait_checks(
 pub fn wait_checks_noting(
     read: &mut dyn FnMut() -> std::result::Result<Vec<Run>, String>,
     required: &[String],
-    sleep: &mut dyn FnMut(u64),
+    sleep: &mut dyn FnMut(u64) -> u64,
     note: &mut dyn FnMut(String),
 ) -> std::result::Result<String, String> {
     let mut watch = Watch::default();
@@ -798,17 +825,16 @@ pub fn wait_checks_noting(
                         "its checks could not be read, three times in a row ({e})"
                     ));
                 }
-                sleep(20);
-                waited += 20;
+                waited += sleep(SETTLE_SECS);
             }
             Ok(runs) => {
                 unread = 0;
+                watch.elapsed = waited;
                 match watch.read(&runs, required) {
                     Reading::Passed(s) => return Ok(s),
                     Reading::Failed(s) => return Err(s),
                     Reading::Wait => {
-                        sleep(20);
-                        waited += 20;
+                        waited += sleep(watch.next_wait());
                         if waited / 60 > said {
                             said = waited / 60;
                             let pending: Vec<&str> = runs
@@ -832,6 +858,32 @@ pub fn wait_checks_noting(
             }
         }
     }
+}
+
+/// The newest run of each check name that was cancelled and has annotations: `(id, name)`. Only
+/// these are asked why (one GET each, once).
+pub fn cancelled_with_annotations(v: &Value) -> Vec<(i64, String)> {
+    let mut by: BTreeMap<String, &Value> = BTreeMap::new();
+    for r in v["check_runs"].as_array().into_iter().flatten() {
+        let (Some(id), Some(name)) = (r["id"].as_i64(), r["name"].as_str()) else { continue };
+        if by.get(name).is_none_or(|x| x["id"].as_i64().unwrap_or(0) < id) {
+            by.insert(name.to_string(), r);
+        }
+    }
+    by.into_iter()
+        .filter(|(_, r)| {
+            r["conclusion"] == "cancelled" && r["output"]["annotations_count"].as_u64().unwrap_or(0) > 0
+        })
+        .filter_map(|(n, r)| Some((r["id"].as_i64()?, n)))
+        .collect()
+}
+
+/// A check run's annotations say its job ran out of `timeout-minutes` (GitHub's text: "The job
+/// running on runner … has exceeded the maximum execution time of 2 minutes.").
+pub fn is_job_timeout(annotations: &Value) -> bool {
+    annotations.as_array().into_iter().flatten().any(|a| {
+        a["message"].as_str().is_some_and(|m| m.contains("exceeded the maximum execution time"))
+    })
 }
 
 /// GitHub's own word on whether a pull request can merge.
@@ -1978,14 +2030,53 @@ impl Land {
         self.rec.at(n, runs::WAITING_CHECKS);
         eprintln!("{n}: waiting for the checks of {}", short(sha));
         let path = format!("/repos/{}/commits/{sha}/check-runs", self.hub.repo);
+        // the CI doorbell, subscribed before the first read (doorbell.rs); without it, every 20 s
+        let mut bell = match crate::doorbell::path()
+            .ok_or_else(|| "none named".to_string())
+            .and_then(|p| crate::doorbell::Doorbell::subscribe(&p, &self.hub.repo, sha))
+        {
+            Ok(b) => {
+                eprintln!("{n}: reading the checks on each CI event for {} (hooks-edge's doorbell)", short(sha));
+                Some(b)
+            }
+            Err(e) => {
+                eprintln!("{n}: no CI doorbell ({e}); reading the checks every {SETTLE_SECS} s");
+                None
+            }
+        };
+        // a cancelled run's annotation, read once per run: was it its job's timeout?
+        let mut timed_out: BTreeMap<i64, bool> = BTreeMap::new();
         let done = wait_checks_noting(
             &mut || {
-                cake_gh::land::check_runs(&mut |p: &str| self.hub.get(p), &path)
-                    .and_then(|v| newest_runs(&v))
-                    .map_err(|e| format!("{e:#}"))
+                let v = cake_gh::land::check_runs(&mut |p: &str| self.hub.get(p), &path)
+                    .map_err(|e| format!("{e:#}"))?;
+                let mut runs = newest_runs(&v).map_err(|e| format!("{e:#}"))?;
+                for (id, name) in cancelled_with_annotations(&v) {
+                    let t = *timed_out.entry(id).or_insert_with(|| {
+                        self.hub
+                            .get(&format!("/repos/{}/check-runs/{id}/annotations", self.hub.repo))
+                            .is_ok_and(|a| is_job_timeout(&a))
+                    });
+                    if t {
+                        for r in runs.iter_mut().filter(|r| r.name == name) {
+                            r.conclusion = TIMEOUT_CANCELLED.to_string();
+                        }
+                    }
+                }
+                Ok(runs)
             },
             &self.required,
-            &mut |secs: u64| self.sleeper.sleep(secs),
+            &mut |secs: u64| {
+                if let Some(b) = bell.as_mut().filter(|b| b.open()) {
+                    return b.wait(secs);
+                }
+                if bell.take().is_some() {
+                    eprintln!("{n}: the CI doorbell hung up; reading the checks every {SETTLE_SECS} s");
+                }
+                let s = secs.min(SETTLE_SECS);
+                self.sleeper.sleep(s);
+                s
+            },
             &mut |line: String| {
                 eprintln!("{n}: {line}");
                 self.rec.touch();
@@ -3006,9 +3097,11 @@ mod tests {
         );
         let gone = [run_of("test", "completed", "cancelled")];
         let mut w = Watch::default();
-        for _ in 0..CANCELLED_READINGS {
+        for t in [0, 60, 120] {
+            w.elapsed = t;
             assert_eq!(w.read(&gone, &need(&["test"])), Reading::Wait);
         }
+        w.elapsed = 121;
         assert_eq!(
             w.read(&gone, &need(&["test"])),
             Reading::Failed("a check was cancelled and not run again: test".to_string())
@@ -3016,26 +3109,82 @@ mod tests {
         // replaced in time: the count starts again
         let mut w = Watch::default();
         assert_eq!(w.read(&gone, &need(&["test"])), Reading::Wait);
+        assert_eq!(w.next_wait(), CANCELLED_SECS + 1);
         let again = [run_of("test", "completed", "success")];
         assert_eq!(w.read(&again, &need(&["test"])), Reading::Wait);
         assert!(matches!(w.read(&again, &need(&["test"])), Reading::Passed(_)));
     }
 
     #[test]
+    fn a_check_cancelled_by_its_job_timeout_is_not_final_until_a_re_run_concludes() {
+        // home#2467: draft-gate cancelled by its 2-minute job timeout while waiting for a runner
+        let timed = [run_of("eval", "completed", "success"), run_of("draft-gate", "completed", TIMEOUT_CANCELLED)];
+        let mut w = Watch::default();
+        for t in [0, 200, 1200] {
+            w.elapsed = t;
+            assert_eq!(w.read(&timed, &need(&["draft-gate"])), Reading::Wait);
+        }
+        // re-run and green: it lands
+        let rerun = [run_of("eval", "completed", "success"), run_of("draft-gate", "completed", "success")];
+        assert_eq!(w.read(&rerun, &need(&["draft-gate"])), Reading::Wait);
+        assert!(matches!(w.read(&rerun, &need(&["draft-gate"])), Reading::Passed(_)));
+        // never re-run: the deadline says so by name
+        let mut w = Watch::default();
+        w.elapsed = CHECK_SECS;
+        let Reading::Failed(e) = w.read(&timed, &need(&["draft-gate"])) else { panic!() };
+        assert!(e.contains("cancelled by their job timeout and not re-run: draft-gate"), "{e}");
+        // a re-run that fails is a failure
+        let red = [run_of("draft-gate", "completed", "failure")];
+        assert!(matches!(Watch::default().read(&red, &[]), Reading::Failed(_)));
+    }
+
+    #[test]
+    fn only_a_cancelled_run_with_annotations_is_asked_why_and_only_the_timeout_text_counts() {
+        let v = serde_json::json!({ "check_runs": [
+            { "id": 1, "name": "draft-gate", "conclusion": "cancelled", "output": { "annotations_count": 1 } },
+            { "id": 2, "name": "eval", "conclusion": "cancelled", "output": { "annotations_count": 0 } },
+            { "id": 3, "name": "lint", "conclusion": "success", "output": { "annotations_count": 2 } },
+            { "id": 4, "name": "test", "conclusion": "cancelled", "output": { "annotations_count": 1 } },
+            { "id": 5, "name": "test", "conclusion": "success", "output": { "annotations_count": 0 } },
+        ]});
+        assert_eq!(cancelled_with_annotations(&v), [(1, "draft-gate".to_string())]);
+        let t = serde_json::json!([{ "message": "The job running on runner nix-eval-2 has exceeded the maximum execution time of 2 minutes." }]);
+        assert!(is_job_timeout(&t));
+        assert!(!is_job_timeout(&serde_json::json!([{ "message": "The operation was canceled." }])));
+        assert!(!is_job_timeout(&serde_json::json!({})));
+    }
+
+    #[test]
     fn the_wait_for_checks_sleeps_through_the_injected_sleeper_and_gives_up_after_thirty_minutes() {
         let running = vec![run_of("test", "in_progress", "")];
         let mut slept = vec![];
-        let e = wait_checks(&mut || Ok(running.clone()), &need(&["test"]), &mut |s| slept.push(s))
-            .unwrap_err();
+        // a sleeper that waits the whole time asked: one wait to the deadline, then it gives up
+        let e = wait_checks(&mut || Ok(running.clone()), &need(&["test"]), &mut |s| {
+            slept.push(s);
+            s
+        })
+        .unwrap_err();
         assert!(e.contains("did not finish in 30 minutes"), "{e}");
         assert!(e.contains("still running: test"), "{e}");
-        assert_eq!(slept.len(), CHECK_READINGS as usize);
-        assert!(slept.iter().all(|s| *s == 20));
-        // green from the start: two readings, one sleep between them
+        assert_eq!(slept, [CHECK_SECS]);
+        // the 20-second sleeper (no doorbell): ninety readings, as before
+        let mut slept = vec![];
+        wait_checks(&mut || Ok(running.clone()), &need(&["test"]), &mut |s| {
+            let s = s.min(SETTLE_SECS);
+            slept.push(s);
+            s
+        })
+        .unwrap_err();
+        assert_eq!(slept.len(), 90);
+        // green from the start: two readings, one settle between them
         let green = vec![run_of("test", "completed", "success")];
         let mut slept = vec![];
-        wait_checks(&mut || Ok(green.clone()), &need(&["test"]), &mut |s| slept.push(s)).unwrap();
-        assert_eq!(slept, [20]);
+        wait_checks(&mut || Ok(green.clone()), &need(&["test"]), &mut |s| {
+            slept.push(s);
+            s
+        })
+        .unwrap();
+        assert_eq!(slept, [SETTLE_SECS]);
     }
 
     #[test]
@@ -3060,7 +3209,11 @@ mod tests {
                 })
             },
             &need(&["test", "lint"]),
-            &mut |s| slept += s,
+            &mut |s| {
+                let s = s.min(SETTLE_SECS);
+                slept += s;
+                s
+            },
             &mut |n| notes.push(n),
         );
         assert!(done.is_ok(), "{done:?}");
@@ -3081,7 +3234,10 @@ mod tests {
         let e = wait_checks(
             &mut || Err("GET … -> 403: API rate limit exceeded".to_string()),
             &need(&["test"]),
-            &mut |s| slept.push(s),
+            &mut |s| {
+                slept.push(s);
+                s
+            },
         )
         .unwrap_err();
         assert!(e.contains("could not be read"), "{e}");
@@ -3100,7 +3256,7 @@ mod tests {
                 }
             },
             &need(&["test"]),
-            &mut |_| {},
+            &mut |s| s,
         );
         assert!(done.is_ok(), "{done:?}");
     }
