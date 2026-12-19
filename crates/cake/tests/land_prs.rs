@@ -1226,6 +1226,14 @@ fn a_branch_a_live_sign_pins_moves_only_under_that_sign() {
         .map(|a| a.lines().count())
         .unwrap_or(0);
 
+    // the other sign is withdrawn; while it was live it locked the head against every lander
+    w.pins_record(
+        OTHER_APPROVAL,
+        "withdrawn",
+        json!([{"repo": "o/r", "pr": 7, "branch": null, "head": head}]),
+        "2099-01-01T00:00:00Z",
+    );
+
     let hooks = w.dir.join("hooks");
     std::fs::create_dir(&hooks).unwrap();
     script(
