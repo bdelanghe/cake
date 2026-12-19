@@ -1035,10 +1035,14 @@ pub fn wait_checks_noting(
 }
 
 /// The newest run of each check name that was cancelled and has annotations: `(id, name)`. Only
-/// these are asked why (one GET each, once).
-pub fn cancelled_with_annotations(v: &Value) -> Vec<(i64, String)> {
+/// these are asked why (one GET each, once). Only runs of `sha`, the signed head, count: a run
+/// of another commit is never read, as `newest_runs` does not read it either.
+pub fn cancelled_with_annotations(v: &Value, sha: &str) -> Vec<(i64, String)> {
     let mut by: BTreeMap<String, &Value> = BTreeMap::new();
     for r in v["check_runs"].as_array().into_iter().flatten() {
+        if r["head_sha"].as_str() != Some(sha) {
+            continue;
+        }
         let (Some(id), Some(name)) = (r["id"].as_i64(), r["name"].as_str()) else { continue };
         if by.get(name).is_none_or(|x| x["id"].as_i64().unwrap_or(0) < id) {
             by.insert(name.to_string(), r);
@@ -1830,7 +1834,10 @@ impl Land {
     }
 
     /// Has pull request `m` landed on the trunk as `onto` has it? Merged is not enough: its base
-    /// must be the trunk, and the commit it became must be in `onto`'s history.
+    /// must be the trunk, the commit it became must be in `onto`'s history, and the head it
+    /// merged at must verify under the pinned key (the same check [`Self::merged_by_cake`] makes
+    /// of a merged pull request): a parent merged at a head the pinned key did not sign, or one
+    /// that cannot be read to check, has not landed, so a child is never stacked on it.
     fn landed_on_trunk(&self, m: u64, onto: &str) -> Result<bool> {
         let v = self.hub.view(m)?;
         let became = if trunk::is_commit_id(&v.merge_commit) {
@@ -1838,11 +1845,16 @@ impl Land {
         } else {
             self.merged_as.get(&m).cloned().unwrap_or_default()
         };
-        Ok(v.merged
+        if !(v.merged
             && v.base == self.trunk
             && trunk::is_commit_id(&became)
             && self.git.has(&became)
             && self.git.is_ancestor(&became, onto)?)
+        {
+            return Ok(false);
+        }
+        Ok(self.git.fetch_commit(&v.head).is_ok()
+            && self.verifier.verify(&self.git.0, &v.head).is_ok())
     }
 
     /// A pull request whose base is not the trunk may be landed only as the child of a pull
@@ -2376,7 +2388,7 @@ impl Land {
                 let v = cake_gh::land::check_runs(&mut |p: &str| self.hub.get(p), &path)
                     .map_err(|e| format!("{e:#}"))?;
                 let mut runs = newest_runs(&v, sha).map_err(|e| format!("{e:#}"))?;
-                for (id, name) in cancelled_with_annotations(&v) {
+                for (id, name) in cancelled_with_annotations(&v, sha) {
                     let t = *timed_out.entry(id).or_insert_with(|| {
                         self.hub
                             .get(&format!("/repos/{}/check-runs/{id}/annotations", self.hub.repo))
@@ -3517,13 +3529,18 @@ mod tests {
     #[test]
     fn only_a_cancelled_run_with_annotations_is_asked_why_and_only_the_timeout_text_counts() {
         let v = serde_json::json!({ "check_runs": [
-            { "id": 1, "name": "draft-gate", "conclusion": "cancelled", "output": { "annotations_count": 1 } },
-            { "id": 2, "name": "eval", "conclusion": "cancelled", "output": { "annotations_count": 0 } },
-            { "id": 3, "name": "lint", "conclusion": "success", "output": { "annotations_count": 2 } },
-            { "id": 4, "name": "test", "conclusion": "cancelled", "output": { "annotations_count": 1 } },
-            { "id": 5, "name": "test", "conclusion": "success", "output": { "annotations_count": 0 } },
+            { "id": 1, "name": "draft-gate", "head_sha": HEAD, "conclusion": "cancelled", "output": { "annotations_count": 1 } },
+            { "id": 2, "name": "eval", "head_sha": HEAD, "conclusion": "cancelled", "output": { "annotations_count": 0 } },
+            { "id": 3, "name": "lint", "head_sha": HEAD, "conclusion": "success", "output": { "annotations_count": 2 } },
+            { "id": 4, "name": "test", "head_sha": HEAD, "conclusion": "cancelled", "output": { "annotations_count": 1 } },
+            { "id": 5, "name": "test", "head_sha": HEAD, "conclusion": "success", "output": { "annotations_count": 0 } },
         ]});
-        assert_eq!(cancelled_with_annotations(&v), [(1, "draft-gate".to_string())]);
+        assert_eq!(cancelled_with_annotations(&v, HEAD), [(1, "draft-gate".to_string())]);
+        // a run of another commit is never asked about
+        let other = serde_json::json!({ "check_runs": [
+            { "id": 9, "name": "draft-gate", "head_sha": "f".repeat(40), "conclusion": "cancelled", "output": { "annotations_count": 1 } },
+        ]});
+        assert!(cancelled_with_annotations(&other, HEAD).is_empty());
         let t = serde_json::json!([{ "message": "The job running on runner nix-eval-2 has exceeded the maximum execution time of 2 minutes." }]);
         assert!(is_job_timeout(&t));
         assert!(!is_job_timeout(&serde_json::json!([{ "message": "The operation was canceled." }])));
