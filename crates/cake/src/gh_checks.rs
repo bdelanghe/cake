@@ -3,10 +3,11 @@
 //!
 //! `cake gh checks --github-repo o/r --head <40-hex sha> [--for background|key-run] [--github gh]
 //! [--json]`: each check run on the commit (name, status, conclusion, job URL). For a failed
-//! Actions job: the failing tests (nextest's `FAIL [` lines) and at most [`MAX_LOG_LINES`] lines
-//! of its log, from around the lines that say `panicked`, `FAILED`, `error`, `left:` or `right:`.
-//! For a queued Actions job: the runner labels it asks for, and which of the repository's
-//! registered runners carry them, are online and are idle.
+//! Actions job: its failing tests (nextest's `FAIL [` lines, libtest's `... FAILED` lines), the
+//! locations it panicked at, the names of its failed steps, and the job's URL, where a person
+//! reads the full log on GitHub under their own access. For a queued Actions job: the runner
+//! labels it asks for, and which of the repository's registered runners carry them, are online
+//! and are idle.
 //!
 //! It reads only, through REST, and spends only under `cake budget`'s rule, as `cake gh read`
 //! does (gh_read.rs): `GET /rate_limit` first, and a read is cleared only when the REST pool
@@ -14,9 +15,12 @@
 //! background read that would cut into the reserve is refused before anything is sent, exit 75.
 //! The pass never sends more than it was cleared for: past that it stops and says what it read.
 //!
-//! Every log line and failing test name is passed through [`redact`] before it is printed or put
-//! in JSON: tokens, keys, passwords and URL userinfo are masked as `[redacted]`. This is best
-//! effort, by pattern; it is not a guarantee that a log holds no secret.
+//! It prints no log text. Each field it takes from a job's log or steps is built from a strict
+//! allow-list of characters, and a value with any other character in it, or a token-shaped run,
+//! is dropped whole, never masked: test names (`[A-Za-z0-9_:./-]`), panic locations (a path of
+//! `[A-Za-z0-9_./-]` and two numbers; the panic message is never read) and failed step names (a
+//! test name's characters and spaces). The log's free text, and any secret in it, never reaches
+//! the output.
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -24,25 +28,20 @@ use serde_json::{Value, json};
 use crate::budget;
 use crate::gh_read::{REFUSED, may_spend, owner_name};
 
-/// At most this many lines of one failed job's log.
-pub const MAX_LOG_LINES: usize = 60;
-/// At most this many job reads (a failed job's log, a queued job's labels) in one pass.
+/// At most this many jobs read in one pass: a failed job's steps and log, a queued job's labels.
 pub const MAX_JOB_READS: usize = 10;
 /// The most REST requests one pass may send, cleared before the first: the check runs, a job
 /// read and a log read for each of at most [`MAX_JOB_READS`] jobs, and the runners.
 pub const WORST_CASE: u64 = 1 + 2 * MAX_JOB_READS as u64 + 1;
-/// What a masked secret reads as.
-const REDACTED: &str = "[redacted]";
-/// A `key=value` or `key: value` whose key has one of these (case aside) has its value masked.
-const SECRET_KEYS: [&str; 9] =
-    ["token", "secret", "password", "passwd", "api_key", "apikey", "private", "credential", "auth"];
-/// Said with every excerpt, in the text and the JSON.
-const REDACTION: &str = "log excerpts and test names are redacted, best effort";
-/// A log line with one of these is kept, with a few lines around it.
-const MARKS: [&str; 5] = ["panicked", "FAILED", "error", "left:", "right:"];
-/// Lines kept before and after a marked line.
-const BEFORE: usize = 2;
-const AFTER: usize = 3;
+/// The longest test name, or part of one, that is kept.
+const MAX_NAME: usize = 200;
+/// The longest panic path, or job URL, that is kept.
+const MAX_PATH: usize = 300;
+/// The longest failed step name that is kept.
+const MAX_STEP: usize = 120;
+/// Said with what a failed job gives, in the text and the JSON.
+const NO_LOG_TEXT: &str = "cake prints no log text, only test names, panic locations, step \
+                           names and the job URL; the full log is at the job URL";
 
 /// `--head`: a full commit SHA, 40 hex digits, lowercased. A branch name or a short SHA is refused.
 pub fn head_sha(sha: &str) -> Result<String> {
@@ -110,277 +109,121 @@ fn plain(line: &str) -> String {
     out
 }
 
-/// The test a nextest `FAIL [   0.004s] crate::bin test_name` line names (a `(3/40)` counter
-/// before the name is dropped).
-fn failing_test(line: &str) -> Option<String> {
-    let rest = line.trim_start().strip_prefix("FAIL [")?;
-    let (_, name) = rest.split_once(']')?;
-    let name = name.trim();
-    let name = match name.split_once(' ') {
-        Some((n, r)) if n.starts_with('(') && n.ends_with(')') => r.trim(),
-        _ => name,
-    };
-    (!name.is_empty()).then(|| name.to_string())
+/// Whether `s` has at most `max` bytes, each one `ok` allows, and no token-shaped run: a run of
+/// 16 or more letters and digits with a digit or a capital letter in it, or of 32 or more of any.
+/// A value that fails is dropped whole, never masked.
+fn allowed(s: &str, max: usize, ok: fn(u8) -> bool) -> bool {
+    if s.is_empty() || s.len() > max || !s.bytes().all(ok) {
+        return false;
+    }
+    let mixed = |run: &str| run.bytes().any(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
+    !s.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|run| run.len() >= 32 || (run.len() >= 16 && mixed(run)))
 }
 
-/// What to show of a failed job's log: its failing tests, each named once, and at most
-/// [`MAX_LOG_LINES`] lines (1-based number, text) from around the marked lines, the last ones
-/// when there are more. A log with no marked line gives its last lines. Every line is redacted
-/// first, so the test names are too.
-pub fn excerpt(log: &str) -> (Vec<String>, Vec<(usize, String)>) {
-    let mut pem = false;
-    let lines: Vec<String> = log.lines().map(|l| redact(&plain(l), &mut pem)).collect();
-    let mut keep = vec![false; lines.len()];
+/// A test name's characters: `[A-Za-z0-9_:./-]`.
+fn name_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"_:./-".contains(&c)
+}
+
+/// A panic location's path characters: `[A-Za-z0-9_./-]`.
+fn path_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"_./-".contains(&c)
+}
+
+/// A step name's characters: a test name's, and a space.
+fn step_char(c: u8) -> bool {
+    name_char(c) || c == b' '
+}
+
+/// Whether `s` may be printed as a test name, or one part of one: `^[A-Za-z0-9_:./-]{1,200}$`
+/// with no token-shaped run (see [`allowed`]).
+pub fn test_name(s: &str) -> bool {
+    allowed(s, MAX_NAME, name_char)
+}
+
+/// The test a nextest `FAIL [   0.004s] crate::bin test::path` line (a `(3/40)` counter before
+/// the name is dropped) or a libtest `test test::path ... FAILED` line names, when each part of
+/// it passes [`test_name`]. Anything else in the name, a tab or a third part, drops it.
+fn failing_test(line: &str) -> Option<String> {
+    let line = line.trim_matches(' ');
+    if let Some(name) = line.strip_prefix("test ").and_then(|r| r.strip_suffix(" ... FAILED")) {
+        return test_name(name).then(|| name.to_string());
+    }
+    let (_, rest) = line.strip_prefix("FAIL [")?.split_once(']')?;
+    let mut parts: Vec<&str> = rest.split(' ').filter(|p| !p.is_empty()).collect();
+    if parts.first().is_some_and(|p| p.starts_with('(') && p.ends_with(')')) {
+        parts.remove(0);
+    }
+    match parts[..] {
+        [krate, path] if test_name(krate) && test_name(path) => Some(format!("{krate} {path}")),
+        _ => None,
+    }
+}
+
+/// A run of ASCII digits as a number.
+fn number(s: &str) -> Option<u32> {
+    if s.bytes().all(|c| c.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// The location a `panicked at <path>:<line>:<col>` line names: the path, when it is
+/// `^[A-Za-z0-9_./-]{1,300}$` with no token-shaped run, and the two numbers. The panic message
+/// is never read.
+pub fn panic_at(line: &str) -> Option<(String, u32, u32)> {
+    let (_, rest) = line.split_once("panicked at ")?;
+    let loc = rest.split(' ').next()?;
+    let loc = loc.strip_suffix(':').or_else(|| loc.strip_suffix(',')).unwrap_or(loc);
+    let mut parts = loc.rsplitn(3, ':');
+    let (col, row, path) = (parts.next()?, parts.next()?, parts.next()?);
+    let (row, col) = (number(row)?, number(col)?);
+    allowed(path, MAX_PATH, path_char).then(|| (path.to_string(), row, col))
+}
+
+/// What a failed job's log gives: its failing tests and its panic locations, each once, in the
+/// order the log has them. No other log text is kept.
+pub fn log_facts(log: &str) -> (Vec<String>, Vec<(String, u32, u32)>) {
     let mut tests: Vec<String> = vec![];
-    for (i, l) in lines.iter().enumerate() {
-        if let Some(t) = failing_test(l)
+    let mut panics: Vec<(String, u32, u32)> = vec![];
+    for line in log.lines().map(plain) {
+        if let Some(t) = failing_test(&line)
             && !tests.contains(&t)
         {
             tests.push(t);
         }
-        if MARKS.iter().any(|m| l.contains(m)) {
-            let to = (i + AFTER).min(lines.len() - 1);
-            keep[i.saturating_sub(BEFORE)..=to].fill(true);
-        }
-    }
-    if !keep.contains(&true) {
-        let from = lines.len().saturating_sub(MAX_LOG_LINES);
-        keep[from..].fill(true);
-    }
-    let mut kept: Vec<(usize, String)> = lines
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| keep[*i])
-        .map(|(i, l)| (i + 1, l))
-        .collect();
-    if kept.len() > MAX_LOG_LINES {
-        kept.drain(..kept.len() - MAX_LOG_LINES);
-    }
-    (tests, kept)
-}
-
-/// One log line, or a test name, with what looks like a secret masked as `[redacted]`, the key
-/// name kept: GitHub, AWS and Stripe keys; `Bearer` and `Authorization:` values; the values of
-/// `KEY=value`, `key: value` and `"key": "value"` pairs whose key names a token, secret, password,
-/// private key, credential or auth; the userinfo of a `scheme://user:pass@host` URL; and a run of
-/// 32 or more base64 or hex characters right after `=` or `:`. A line of a PEM private key block
-/// is masked whole; `pem` carries whether the line before was inside one. Best effort, by
-/// pattern: it masks what it recognises, no more.
-pub fn redact(line: &str, pem: &mut bool) -> String {
-    if *pem || (line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----")) {
-        *pem = !(line.contains("-----END ") && line.contains("PRIVATE KEY-----"));
-        return REDACTED.to_string();
-    }
-    let line = userinfo(line);
-    let line = known_tokens(&line);
-    let line = after_word(&line, "bearer ", |c| c.is_ascii_whitespace() || c == b'"' || c == b'\'');
-    let line = after_word(&line, "authorization:", |c| c == b'"' || c == b'\'');
-    let line = key_values(&line);
-    high_entropy(&line)
-}
-
-/// `line` with each byte range of `spans` (in order, not overlapping) replaced by `[redacted]`.
-fn mask(line: &str, spans: &[(usize, usize)]) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut at = 0;
-    for &(from, to) in spans {
-        out.push_str(&line[at..from]);
-        out.push_str(REDACTED);
-        at = to;
-    }
-    out.push_str(&line[at..]);
-    out
-}
-
-fn is_word(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
-
-/// The userinfo of each `scheme://userinfo@host` masked.
-fn userinfo(line: &str) -> String {
-    let b = line.as_bytes();
-    let mut spans = vec![];
-    let mut from = 0;
-    while let Some(at) = line[from..].find("://") {
-        let start = from + at + 3;
-        let end = start
-            + b[start..]
-                .iter()
-                .take_while(|&&c| !c.is_ascii_whitespace() && !b"/?#\"'<>".contains(&c))
-                .count();
-        if let Some(a) = line[start..end].rfind('@')
-            && a > 0
+        if let Some(p) = panic_at(&line)
+            && !panics.contains(&p)
         {
-            spans.push((start, start + a));
+            panics.push(p);
         }
-        from = end;
     }
-    mask(line, &spans)
+    (tests, panics)
 }
 
-/// GitHub tokens (`gh[pousr]_` and `github_pat_`), AWS access keys (`AKIA`) and Stripe secret and
-/// restricted keys (`sk_` and `rk_`, live or test) masked.
-fn known_tokens(line: &str) -> String {
-    let b = line.as_bytes();
-    let mut spans = vec![];
-    let mut i = 0;
-    while i < b.len() {
-        match token_at(b, i) {
-            Some(end) => {
-                spans.push((i, end));
-                i = end;
-            }
-            None => i += 1,
-        }
-    }
-    mask(line, &spans)
+/// The names of a job's failed steps (`steps[].name` where the conclusion is `failure`, from a
+/// `GET .../actions/jobs/{id}` answer), each kept only when it is at most 120 of
+/// `[A-Za-z0-9_:./ -]` with no token-shaped run.
+pub fn failed_steps(job: &Value) -> Vec<String> {
+    job["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["conclusion"] == "failure")
+        .filter_map(|s| s["name"].as_str())
+        .filter(|n| allowed(n, MAX_STEP, step_char))
+        .map(String::from)
+        .collect()
 }
 
-/// The end of a known kind of token that starts at `i`, if one does.
-fn token_at(b: &[u8], i: usize) -> Option<usize> {
-    let rest = &b[i..];
-    let run = |from: usize, ok: fn(u8) -> bool| {
-        from + rest[from..].iter().take_while(|&&c| ok(c)).count()
-    };
-    if rest.len() > 4 && rest.starts_with(b"gh") && b"pousr".contains(&rest[2]) && rest[3] == b'_' {
-        let end = run(4, |c| c.is_ascii_alphanumeric());
-        if end - 4 >= 20 {
-            return Some(i + end);
-        }
-    }
-    if rest.starts_with(b"github_pat_") {
-        let end = run(11, is_word);
-        if end - 11 >= 20 {
-            return Some(i + end);
-        }
-    }
-    if rest.starts_with(b"AKIA") {
-        let end = run(4, |c| c.is_ascii_digit() || c.is_ascii_uppercase());
-        if end - 4 >= 16 {
-            return Some(i + end);
-        }
-    }
-    // a word boundary before a Stripe key, so a test named `disk_test_x` keeps its name
-    let stripe = ["sk_live_", "sk_test_", "rk_live_", "rk_test_"];
-    if (i == 0 || !is_word(b[i - 1])) && stripe.iter().any(|p| rest.starts_with(p.as_bytes())) {
-        let end = run(8, is_word);
-        if end > 8 {
-            return Some(i + end);
-        }
-    }
-    None
-}
-
-/// The value after each `word` (lower case; matched case aside, then any spaces) masked, up to
-/// the first byte `stop` says ends it.
-fn after_word(line: &str, word: &str, stop: fn(u8) -> bool) -> String {
-    let lower = line.to_ascii_lowercase();
-    let b = line.as_bytes();
-    let mut spans = vec![];
-    let mut from = 0;
-    while let Some(at) = lower[from..].find(word) {
-        let start = from + at + word.len();
-        let start = start + b[start..].iter().take_while(|&&c| c == b' ').count();
-        let end = start + b[start..].iter().take_while(|&&c| !stop(c)).count();
-        if end > start {
-            spans.push((start, end));
-        }
-        from = end;
-    }
-    mask(line, &spans)
-}
-
-/// The values of `KEY=value`, `key: value` and `"key": "value"` pairs whose key has one of
-/// [`SECRET_KEYS`] masked. A quoted value is masked to its closing quote; a bare one to the next
-/// space, comma, semicolon, quote or closing bracket. `==`, `!=`, `::` and `://` are not pairs.
-fn key_values(line: &str) -> String {
-    let b = line.as_bytes();
-    let mut spans = vec![];
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        let next = b.get(i + 1).copied();
-        let prev = if i > 0 { Some(b[i - 1]) } else { None };
-        let pair = match c {
-            b'=' => next != Some(b'=') && !prev.is_some_and(|p| b"=!<>".contains(&p)),
-            b':' => !matches!(next, Some(b':' | b'/')) && prev != Some(b':'),
-            _ => false,
-        };
-        if !pair {
-            i += 1;
-            continue;
-        }
-        let mut k = i;
-        while k > 0 && b[k - 1] == b' ' {
-            k -= 1;
-        }
-        if k > 0 && (b[k - 1] == b'"' || b[k - 1] == b'\'') {
-            k -= 1;
-        }
-        let key_end = k;
-        while k > 0 && (is_word(b[k - 1]) || b[k - 1] == b'.' || b[k - 1] == b'-') {
-            k -= 1;
-        }
-        let key = line[k..key_end].to_ascii_lowercase();
-        if !SECRET_KEYS.iter().any(|s| key.contains(s)) {
-            i += 1;
-            continue;
-        }
-        let mut v = i + 1;
-        while v < b.len() && b[v] == b' ' {
-            v += 1;
-        }
-        let (start, end) = match b.get(v) {
-            Some(&(q @ (b'"' | b'\''))) => {
-                let close = b[v + 1..].iter().position(|&c| c == q).map_or(b.len(), |p| v + 1 + p);
-                (v + 1, close)
-            }
-            _ => {
-                let bare = b[v..]
-                    .iter()
-                    .take_while(|&&c| !c.is_ascii_whitespace() && !b",;})]\"'".contains(&c))
-                    .count();
-                (v, v + bare)
-            }
-        };
-        if end > start && !line[start..].starts_with(REDACTED) {
-            spans.push((start, end));
-        }
-        i = end.max(i + 1);
-    }
-    mask(line, &spans)
-}
-
-/// A run of 32 or more base64 or hex characters, with a digit and a letter in it, right after
-/// `=` or `:` (and any spaces and an opening quote) masked.
-fn high_entropy(line: &str) -> String {
-    let b = line.as_bytes();
-    let b64 = |c: u8| c.is_ascii_alphanumeric() || b"+/_-".contains(&c);
-    let mut spans = vec![];
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] != b'=' && b[i] != b':' {
-            i += 1;
-            continue;
-        }
-        let mut s = i + 1;
-        while s < b.len() && b[s] == b' ' {
-            s += 1;
-        }
-        if s < b.len() && (b[s] == b'"' || b[s] == b'\'') {
-            s += 1;
-        }
-        let run = b[s..].iter().take_while(|&&c| b64(c)).count();
-        let pad = b[s + run..].iter().take_while(|&&c| c == b'=').count();
-        let r = &b[s..s + run];
-        if run >= 32 && r.iter().any(u8::is_ascii_digit) && r.iter().any(u8::is_ascii_alphabetic) {
-            spans.push((s, s + run + pad));
-            i = s + run + pad;
-        } else {
-            i += 1;
-        }
-    }
-    mask(line, &spans)
+/// The job's `html_url`, where a person reads its full log on GitHub under their own access:
+/// an `https://` URL of [`name_char`]s only, else none.
+pub fn log_url(job: &Value) -> Option<String> {
+    let url = job["html_url"].as_str()?;
+    let ok = url.starts_with("https://") && url.len() <= MAX_PATH && url.bytes().all(name_char);
+    ok.then(|| url.to_string())
 }
 
 /// Whether `who` may send up to `n` REST requests now: each of them must pass [`may_spend`]'s
@@ -456,6 +299,11 @@ pub fn runners_for(asks: &[String], runners: &Value) -> Value {
     json!({"registered": matching.len(), "online": online.len(), "idle": idle})
 }
 
+/// The strings of a JSON array, or none.
+fn strs(v: &Value) -> Vec<&str> {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
 /// `cake gh checks ...`: the status to exit with.
 pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
     let flag = |name: &str| -> Option<String> {
@@ -506,26 +354,35 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
             break;
         }
         reads += 1;
-        if failed(c) {
-            let path = format!("/repos/{repo}/actions/jobs/{id}/logs");
-            let (status, log) = client.send_text(&cake_gh::Request {
-                method: "GET".into(),
-                path: path.clone(),
-                body: Value::Null,
-                slice: None,
-            })?;
-            if status >= 300 {
-                c["log_error"] = json!(format!("GET {path} -> {status}"));
-                continue;
-            }
-            let (tests, lines) = excerpt(&log);
-            c["failed_tests"] = json!(tests);
-            c["log"] = lines.into_iter().map(|(n, t)| json!({"line": n, "text": t})).collect();
-        } else {
-            let job = crate::gh_get(&client, &format!("/repos/{repo}/actions/jobs/{id}"))?;
+        let job = crate::gh_get(&client, &format!("/repos/{repo}/actions/jobs/{id}"))?;
+        if !failed(c) {
             c["labels"] = job["labels"].clone();
             waiting = true;
+            continue;
         }
+        c["failed_steps"] = json!(failed_steps(&job));
+        c["log_url"] = json!(log_url(&job));
+        if !spend.take() {
+            stopped = Some(stop("the rest of the logs"));
+            break;
+        }
+        let path = format!("/repos/{repo}/actions/jobs/{id}/logs");
+        let (status, log) = client.send_text(&cake_gh::Request {
+            method: "GET".into(),
+            path: path.clone(),
+            body: Value::Null,
+            slice: None,
+        })?;
+        if status >= 300 {
+            c["log_error"] = json!(format!("GET {path} -> {status}"));
+            continue;
+        }
+        let (tests, panics) = log_facts(&log);
+        c["failing_tests"] = json!(tests);
+        c["panics"] = panics
+            .into_iter()
+            .map(|(path, line, column)| json!({"path": path, "line": line, "column": column}))
+            .collect();
     }
     if waiting && !spend.take() {
         stopped.get_or_insert_with(|| stop("the runners"));
@@ -547,14 +404,16 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
             };
         }
     }
-    let excerpts = out.iter().any(|c| c["log"].is_array() || c["failed_tests"].is_array());
+    let read_failed = out.iter().any(|c| c["failed_steps"].is_array());
     let mut a = json!({
         "repo": repo,
         "head": head,
         "total_count": runs["total_count"],
         "checks": out,
-        "redaction": REDACTION,
     });
+    if read_failed {
+        a["log_text"] = json!(NO_LOG_TEXT);
+    }
     if let Some(s) = &stopped {
         a["stopped"] = json!(s);
     }
@@ -573,13 +432,27 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
         if let Some(e) = c["log_error"].as_str() {
             println!("  log not read: {e}");
         }
-        let tests: Vec<&str> =
-            c["failed_tests"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        if !tests.is_empty() {
-            println!("  failed tests: {}", tests.join(", "));
+        let steps = strs(&c["failed_steps"]);
+        if !steps.is_empty() {
+            println!("  failed steps: {}", steps.join(", "));
         }
-        for l in c["log"].as_array().into_iter().flatten() {
-            println!("  {:>6}| {}", l["line"].as_u64().unwrap_or(0), l["text"].as_str().unwrap_or(""));
+        let tests = strs(&c["failing_tests"]);
+        if !tests.is_empty() {
+            println!("  failing tests: {}", tests.join(", "));
+        }
+        let panics: Vec<String> = c["panics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                format!("{}:{}:{}", p["path"].as_str().unwrap_or("?"), p["line"], p["column"])
+            })
+            .collect();
+        if !panics.is_empty() {
+            println!("  panicked at: {}", panics.join(", "));
+        }
+        if let Some(u) = c["log_url"].as_str() {
+            println!("  full log: {u}");
         }
         if let Some(labels) = c["labels"].as_array() {
             let asks: Vec<&str> = labels.iter().filter_map(Value::as_str).collect();
@@ -600,8 +473,8 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
             println!("  asks for: {}; {runners}", asks.join(", "));
         }
     }
-    if excerpts {
-        println!("({REDACTION}: `{REDACTED}` marks what looked like a secret)");
+    if read_failed {
+        println!("({NO_LOG_TEXT})");
     }
     if let Some(s) = &stopped {
         println!("{s}");
@@ -656,38 +529,94 @@ mod tests {
     }
 
     #[test]
-    fn the_excerpt_keeps_the_lines_around_a_panic_and_names_the_failing_tests() {
+    fn the_log_gives_its_failing_tests_and_panic_locations_once_and_no_other_text() {
         let mut log = String::from("\u{feff}2026-12-19T04:25:00.1000000Z Run cargo nextest run\n");
-        for i in 0..100 {
-            log.push_str(&format!("2026-12-19T04:25:01.0000000Z    Compiling crate{i}\n"));
-        }
         log.push_str("2026-12-19T04:25:02.0000000Z         \u{1b}[31mFAIL\u{1b}[0m [   0.004s] (3/40) cake::gh_checks a_test\n");
-        log.push_str("thread 'a_test' panicked at src/x.rs:1:1:\n");
+        log.push_str("thread 'a_test' panicked at src/x.rs:12:5:\n");
         log.push_str("assertion `left == right` failed\n  left: 1\n right: 2\n");
         log.push_str("        FAIL [   0.004s] cake::gh_checks a_test\n");
-        log.push_str("after 1\nafter 2\nafter 3\nafter 4\n");
-        let (tests, lines) = excerpt(&log);
-        assert_eq!(tests, ["cake::gh_checks a_test"]);
-        let texts: Vec<&str> = lines.iter().map(|(_, t)| t.as_str()).collect();
-        assert!(texts.contains(&"thread 'a_test' panicked at src/x.rs:1:1:"), "{texts:?}");
-        assert!(texts.contains(&"  left: 1") && texts.contains(&" right: 2"), "{texts:?}");
-        assert!(texts.contains(&"   Compiling crate99") && !texts.contains(&"   Compiling crate98"), "{texts:?}");
-        assert!(texts.contains(&"after 2") && !texts.contains(&"after 3"), "{texts:?}");
-        assert!(!texts.iter().any(|t| t.contains("2026-12-19T") || t.contains('\u{1b}')), "{texts:?}");
-        assert_eq!(lines[0].0, 101, "line numbers count from 1: {lines:?}");
+        log.push_str("test tests::b_test ... FAILED\n");
+        log.push_str("thread 'b_test' panicked at crates/cake/src/y.rs:3:9: left was 1\n");
+        let (tests, panics) = log_facts(&log);
+        assert_eq!(tests, ["cake::gh_checks a_test", "tests::b_test"]);
+        assert_eq!(
+            panics,
+            [("src/x.rs".to_string(), 12, 5), ("crates/cake/src/y.rs".to_string(), 3, 9)]
+        );
+        assert_eq!(log_facts(""), (vec![], vec![]));
     }
 
     #[test]
-    fn the_excerpt_is_at_most_sixty_lines_and_keeps_the_last() {
-        let log: String = (1..=500).map(|i| format!("error {i}\n")).collect();
-        let (_, lines) = excerpt(&log);
-        assert_eq!(lines.len(), MAX_LOG_LINES);
-        assert_eq!((lines[0].0, lines[59].1.as_str()), (441, "error 500"));
-        let quiet: String = (1..=100).map(|i| format!("ok {i}\n")).collect();
-        let (tests, lines) = excerpt(&quiet);
-        assert!(tests.is_empty());
-        assert_eq!((lines.len(), lines[0].0), (MAX_LOG_LINES, 41), "no marked line: the last lines");
-        assert!(excerpt("").1.is_empty());
+    fn the_allow_list_keeps_a_test_path_and_drops_anything_else() {
+        for kept in ["cake::gh_checks::a_test", "tests/gh_checks.rs", "a-b.c_d", "x"] {
+            assert!(test_name(kept), "{kept}");
+        }
+        // built at run time, so no whole token sits in the source
+        let token = format!("gh{}_{}", "s", "Zx9".repeat(12));
+        let asia = format!("AS{}{}", "IA", "QWERTY2345678901");
+        let hex = "0123456789abcdef".repeat(2);
+        for dropped in [
+            "a=b".to_string(),
+            "a\"b".to_string(),
+            "a'b".to_string(),
+            "a b".to_string(),
+            "a\tb".to_string(),
+            format!("uses_{token}"),
+            format!("cake::{asia}"),
+            format!("sha_{hex}"),
+            String::new(),
+            "a".repeat(MAX_NAME + 1),
+        ] {
+            assert!(!test_name(&dropped), "{dropped:?}");
+        }
+        let line = |name: &str| format!("        FAIL [   0.004s] cake::deploy {name}");
+        assert_eq!(failing_test(&line("a_test")).as_deref(), Some("cake::deploy a_test"));
+        for dropped in ["a_test\tsecret99", "a_test extra", "pw=hunter2", "\"quoted\""] {
+            assert_eq!(failing_test(&line(dropped)), None, "{dropped:?}");
+        }
+        assert_eq!(failing_test(&line(&format!("uses_{token}"))), None);
+        assert_eq!(failing_test("test a=b ... FAILED"), None);
+        assert_eq!(failing_test("test a\tb ... FAILED"), None);
+    }
+
+    #[test]
+    fn a_panic_line_keeps_only_its_path_line_and_column() {
+        let at = panic_at;
+        assert_eq!(
+            at("thread 'a' panicked at src/x.rs:12:5:"),
+            Some(("src/x.rs".to_string(), 12, 5))
+        );
+        assert_eq!(
+            at("thread 'a' panicked at src/x.rs:12:5: password=hunter2"),
+            Some(("src/x.rs".to_string(), 12, 5)),
+            "the message is dropped"
+        );
+        for dropped in [
+            "thread 'a' panicked at 'password=hunter2', src/x.rs:1:1",
+            "thread 'a' panicked at src/x=y.rs:1:1:",
+            "thread 'a' panicked at src/x.rs:1:1:\tsecret",
+            "thread 'a' panicked at src/x.rs:one:1:",
+            "thread 'a' panicked at src/x.rs:+1:1:",
+            "no panic here",
+        ] {
+            assert_eq!(at(dropped), None, "{dropped:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_step_with_a_token_or_a_tab_is_dropped() {
+        let token = format!("gh{}_{}", "s", "Zx9".repeat(12));
+        let job = json!({"html_url": "https://github.com/o/r/actions/runs/5/job/11", "steps": [
+            {"name": "Set up job", "conclusion": "success"},
+            {"name": "Run cargo nextest run", "conclusion": "failure"},
+            {"name": format!("deploy with {token}"), "conclusion": "failure"},
+            {"name": "SECRET\tvalue", "conclusion": "failure"},
+            {"name": "TOKEN=abc", "conclusion": "failure"},
+            {"name": "x".repeat(MAX_STEP + 1), "conclusion": "failure"}]});
+        assert_eq!(failed_steps(&job), ["Run cargo nextest run"]);
+        assert_eq!(log_url(&job).as_deref(), Some("https://github.com/o/r/actions/runs/5/job/11"));
+        assert_eq!(log_url(&json!({"html_url": "https://u:p@x.test/a b"})), None);
+        assert!(failed_steps(&json!({})).is_empty());
     }
 
     #[test]
@@ -726,103 +655,5 @@ mod tests {
         assert!(spend.take() && spend.take());
         assert!(!spend.take() && !spend.take());
         assert_eq!(spend.sent, 2);
-    }
-
-    /// `redact` on one line, outside a PEM block.
-    fn r(line: &str) -> String {
-        redact(line, &mut false)
-    }
-
-    #[test]
-    fn redact_masks_github_aws_and_stripe_keys() {
-        // built at run time, so no whole key sits in the source
-        let gh = format!("gh{}_{}", "p", "A1b2C3d4".repeat(3));
-        let gho = format!("gh{}_{}", "o", "Zz9".repeat(7));
-        let pat = format!("github_{}_{}", "pat", "11AB_cd".repeat(4));
-        let akia = format!("AK{}{}", "IA", "ABCDEFGH23456789");
-        let sk = format!("sk_{}_{}", "live", "abc123");
-        let rk = format!("rk_{}_{}", "test", "xyz");
-        assert_eq!(r(&format!("using {gh} to fetch")), "using [redacted] to fetch");
-        assert_eq!(r(&format!("({gho})")), "([redacted])");
-        assert_eq!(r(&format!("pat {pat} end")), "pat [redacted] end");
-        assert_eq!(r(&format!("aws {akia} ok")), "aws [redacted] ok");
-        assert_eq!(r(&format!("stripe {sk}, {rk}")), "stripe [redacted], [redacted]");
-        assert_eq!(r("ghp_short and a_disk_test_name"), "ghp_short and a_disk_test_name");
-    }
-
-    #[test]
-    fn redact_masks_bearer_and_authorization_values() {
-        assert_eq!(
-            r("curl -H \"Authorization: token abc123\" https://api.github.com"),
-            "curl -H \"Authorization: [redacted]\" https://api.github.com"
-        );
-        assert_eq!(r("Bearer eyJhbGciOi.payload.sig rest"), "Bearer [redacted] rest");
-        assert_eq!(r("authorization: Bearer abc"), "authorization: [redacted]");
-    }
-
-    #[test]
-    fn redact_masks_the_values_of_secret_keys_and_keeps_the_keys() {
-        assert_eq!(r("DB_PASSWORD=hunter2 next"), "DB_PASSWORD=[redacted] next");
-        assert_eq!(r("Auth_Token = abc"), "Auth_Token = [redacted]");
-        assert_eq!(r("  api_key: abc"), "  api_key: [redacted]");
-        assert_eq!(
-            r(r#"{"client_secret": "x y", "name": "n"}"#),
-            r#"{"client_secret": "[redacted]", "name": "n"}"#
-        );
-        assert_eq!(r("PRIVATE_KEY_PATH='/k'"), "PRIVATE_KEY_PATH='[redacted]'");
-        for kept in ["cake::auth::a_test", "if token == other", "name=n", "error: bad"] {
-            assert_eq!(r(kept), kept);
-        }
-    }
-
-    #[test]
-    fn redact_masks_url_userinfo() {
-        assert_eq!(
-            r("fetching https://deploy:s3cret@example.com/r.git"),
-            "fetching https://[redacted]@example.com/r.git"
-        );
-        let kept = "git@github.com:o/r and https://example.com/a@b";
-        assert_eq!(r(kept), kept, "no userinfo: an scp-style remote, an @ in the path");
-    }
-
-    #[test]
-    fn redact_masks_a_long_random_run_after_a_separator() {
-        let hex = "0123456789abcdef".repeat(2) + "01234567";
-        assert_eq!(r(&format!("sha: {hex}")), "sha: [redacted]");
-        assert_eq!(r(&format!("x=\"{hex}==\"")), "x=\"[redacted]\"");
-        let path = "PATH=/home/runner/work/cake/cake/target/debug";
-        assert_eq!(r(path), path, "a path has no digit");
-        assert_eq!(r("x=short1"), "x=short1");
-    }
-
-    #[test]
-    fn redact_drops_every_line_of_a_private_key_block() {
-        let mut pem = false;
-        let lines = [
-            "before",
-            "-----BEGIN RSA PRIVATE KEY-----",
-            "MIIEowIBAAKCAQEA",
-            "-----END RSA PRIVATE KEY-----",
-            "after",
-        ];
-        let out: Vec<String> = lines.iter().map(|l| redact(l, &mut pem)).collect();
-        assert_eq!(out, ["before", "[redacted]", "[redacted]", "[redacted]", "after"]);
-        assert!(!pem);
-    }
-
-    #[test]
-    fn redact_is_idempotent_and_reaches_the_test_names() {
-        for line in [
-            "curl -H \"Authorization: token abc123\" https://api.github.com",
-            "DB_PASSWORD=hunter2 next",
-            "fetching https://deploy:s3cret@example.com/r.git",
-        ] {
-            assert_eq!(r(&r(line)), r(line), "{line}");
-        }
-        let gh = format!("gh{}_{}", "s", "Zx9".repeat(10));
-        let log = format!("        FAIL [   0.004s] cake::deploy uses_{gh}\n");
-        let (tests, lines) = excerpt(&log);
-        assert_eq!(tests, ["cake::deploy uses_[redacted]"]);
-        assert!(!lines.iter().any(|(_, t)| t.contains(&gh)), "{lines:?}");
     }
 }

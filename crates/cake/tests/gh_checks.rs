@@ -90,26 +90,49 @@ const LOG: &str = "2026-12-19T04:25:00.1000000Z Run cargo nextest run\n\
 2026-12-19T04:25:01.0000000Z  right: 2\n\
 2026-12-19T04:25:02.0000000Z ##[error]Process completed with exit code 100.\n";
 
+/// A failed job's JSON: its URL, a step that passed and the step that failed.
+fn failed_job(id: u64) -> Value {
+    json!({"id": id, "status": "completed", "conclusion": "failure",
+           "html_url": format!("https://github.com/o/r/actions/runs/5/job/{id}"),
+           "steps": [{"name": "Set up job", "conclusion": "success"},
+                     {"name": "Run cargo nextest run", "conclusion": "failure"}]})
+}
+
 #[test]
-fn a_failed_job_gives_its_failing_tests_and_the_lines_around_the_panic() {
+fn a_failed_job_gives_its_failing_tests_panic_locations_failed_steps_and_url_and_no_log_text() {
     let runs = json!({"total_count": 2, "check_runs": [
         run(11, "unit", "completed", json!("failure")), run(12, "test", "completed", json!("success"))]});
-    let w = World::new(4000, runs, LOG, json!({}), json!({}));
+    let w = World::new(4000, runs, LOG, failed_job(11), json!({}));
     let (code, out, err) = w.cake(&["--github-repo", "o/r", "--head", HEAD, "--json"]);
     assert_eq!(code, Some(0), "{err}");
     let calls = w.calls();
     assert!(calls[0].contains("rate_limit"), "the budget is read first: {calls:?}");
     assert!(calls[1].contains(&format!("repos/o/r/commits/{HEAD}/check-runs")), "{calls:?}");
-    assert!(calls[2].contains("repos/o/r/actions/jobs/11/logs"), "{calls:?}");
-    assert_eq!(calls.len(), 3, "only the failed job's log is read: {calls:?}");
+    assert!(calls[2].contains("repos/o/r/actions/jobs/11 "), "the job, for its steps: {calls:?}");
+    assert!(calls[3].contains("repos/o/r/actions/jobs/11/logs"), "{calls:?}");
+    assert_eq!(calls.len(), 4, "only the failed job is read: {calls:?}");
     let a: Value = serde_json::from_str(&out).unwrap();
     let unit = &a["checks"][0];
     assert_eq!(unit["url"], "https://github.com/o/r/actions/runs/5/job/11");
-    assert_eq!(unit["failed_tests"], json!(["cake::gh_checks a_test"]));
-    let texts: Vec<&str> = unit["log"].as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap()).collect();
-    assert!(texts.contains(&"thread 'a_test' panicked at src/x.rs:1:1:"), "{texts:?}");
-    assert!(texts.contains(&"  left: 1") && texts.contains(&"##[error]Process completed with exit code 100."), "{texts:?}");
-    assert_eq!((a["checks"][1]["conclusion"].clone(), a["checks"][1]["log"].clone()), (json!("success"), Value::Null));
+    assert_eq!(unit["failing_tests"], json!(["cake::gh_checks a_test"]));
+    assert_eq!(unit["panics"], json!([{"path": "src/x.rs", "line": 1, "column": 1}]));
+    assert_eq!(unit["failed_steps"], json!(["Run cargo nextest run"]));
+    assert_eq!(unit["log_url"], "https://github.com/o/r/actions/runs/5/job/11");
+    assert_eq!(unit["log"], Value::Null, "no log lines: {unit}");
+    assert!(a["log_text"].as_str().unwrap().starts_with("cake prints no log text"), "{a}");
+    let test = &a["checks"][1];
+    assert_eq!((test["conclusion"].clone(), test["failing_tests"].clone()), (json!("success"), Value::Null));
+    let (code, text, err) = w.cake(&["--github-repo", "o/r", "--head", HEAD]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(text.contains("  failed steps: Run cargo nextest run"), "{text}");
+    assert!(text.contains("  failing tests: cake::gh_checks a_test"), "{text}");
+    assert!(text.contains("  panicked at: src/x.rs:1:1"), "{text}");
+    assert!(text.contains("  full log: https://github.com/o/r/actions/runs/5/job/11"), "{text}");
+    let note = "cake prints no log text, only test names, panic locations, step names and the job URL";
+    assert!(text.contains(note), "{text}");
+    for o in [&out, &text] {
+        assert!(!o.contains("left:") && !o.contains("exit code 100") && !o.contains("thread '"), "{o}");
+    }
 }
 
 #[test]
@@ -157,44 +180,64 @@ const WORST_CASE: u64 = 22;
 fn a_background_read_whose_worst_case_reaches_the_reserve_is_refused_and_sends_nothing() {
     let runs = json!({"total_count": 2, "check_runs": [
         run(11, "unit", "completed", json!("failure")), run(12, "lint", "completed", json!("failure"))]});
-    let w = World::new(1500 + 1, runs.clone(), LOG, json!({}), json!({}));
+    let w = World::new(1500 + 1, runs.clone(), LOG, failed_job(11), json!({}));
     let (code, out, err) = w.cake(&["--github-repo", "o/r", "--head", HEAD]);
     assert_eq!((code, out.as_str()), (Some(75), ""), "{err}");
     assert!(err.contains("may send up to 22 REST requests") && err.contains("nothing was sent"), "{err}");
     assert_eq!(w.calls().len(), 1, "only the rate limit was read: {:?}", w.calls());
-    let w = World::new(1500 + WORST_CASE, runs, LOG, json!({}), json!({}));
+    let w = World::new(1500 + WORST_CASE, runs, LOG, failed_job(11), json!({}));
     let (code, _, err) = w.cake(&["--github-repo", "o/r", "--head", HEAD]);
     assert_eq!(code, Some(0), "the reserve plus the worst case is enough: {err}");
     let calls = w.calls();
-    assert_eq!(calls.len(), 4, "the rate limit, the check runs, two logs: {calls:?}");
+    assert_eq!(calls.len(), 6, "the rate limit, the check runs, two jobs and two logs: {calls:?}");
 }
 
 #[test]
-fn a_secret_in_a_failed_jobs_log_is_redacted_in_the_text_and_the_json() {
-    // built at run time, so no whole token sits in the source
-    let token = format!("gh{}_{}", "s", "Zx9".repeat(10));
+fn no_secret_in_a_failed_jobs_log_reaches_the_text_or_the_json() {
+    // built at run time, so no whole secret sits in the source
+    let token = format!("gh{}_{}", "s", "Zx9".repeat(12));
+    let asia = format!("AS{}{}", "IA", "QWERTY2345678901");
+    let sesame = format!("{}{}", "open", "Sesame7");
+    let tabbed = format!("{}{}", "tab", "Secret99");
+    let userinfo = format!("{}{}", "s3cret", "pass");
     let log = format!(
         "2026-12-19T04:25:00.1000000Z Run deploy\n\
          2026-12-19T04:25:01.0000000Z GITHUB_TOKEN: {token}\n\
-         2026-12-19T04:25:01.0000000Z   DB_PASSWORD=hunter2-not-real\n\
-         2026-12-19T04:25:01.0000000Z fatal: could not read from https://deploy:s3cretpass@example.com/r.git\n\
-         2026-12-19T04:25:02.0000000Z         FAIL [   0.004s] cake::deploy uses_{token}\n"
+         2026-12-19T04:25:01.0000000Z AWS_ACCESS_KEY_ID={asia}\n\
+         2026-12-19T04:25:01.0000000Z {{\"db\": {{\"password\": \"a\\\"b\\\" {sesame}\"}}}}\n\
+         2026-12-19T04:25:01.0000000Z SECRET_KEY\t{tabbed}\n\
+         2026-12-19T04:25:01.0000000Z fatal: could not read from https://deploy:{userinfo}@example.com/r.git\n\
+         2026-12-19T04:25:02.0000000Z         FAIL [   0.004s] cake::deploy deploys_the_site\n\
+         2026-12-19T04:25:02.0000000Z         FAIL [   0.004s] cake::deploy uses_{token}\n\
+         2026-12-19T04:25:02.0000000Z         FAIL [   0.004s] cake::deploy {asia}\n\
+         2026-12-19T04:25:02.0000000Z         FAIL [   0.004s] cake::deploy a_test\t{tabbed}\n\
+         2026-12-19T04:25:02.0000000Z thread 'deploys_the_site' panicked at src/deploy.rs:42:9:\n\
+         2026-12-19T04:25:02.0000000Z could not log in to https://deploy:{userinfo}@example.com with {sesame}\n"
     );
+    let job = json!({"id": 11, "html_url": "https://github.com/o/r/actions/runs/5/job/11", "steps": [
+        {"name": format!("deploy with {token}"), "conclusion": "failure"},
+        {"name": format!("SECRET\t{tabbed}"), "conclusion": "failure"},
+        {"name": "Run tests", "conclusion": "failure"}]});
     let runs = json!({"total_count": 1, "check_runs": [run(11, "deploy", "completed", json!("failure"))]});
-    let w = World::new(4000, runs, &log, json!({}), json!({}));
+    let w = World::new(4000, runs, &log, job, json!({}));
     let (code, out, err) = w.cake(&["--github-repo", "o/r", "--head", HEAD]);
     assert_eq!(code, Some(0), "{err}");
     let (code, json_out, err) = w.cake(&["--github-repo", "o/r", "--head", HEAD, "--json"]);
     assert_eq!(code, Some(0), "{err}");
     for o in [&out, &json_out] {
-        assert!(!o.contains(&token) && !o.contains("hunter2") && !o.contains("s3cretpass"), "{o}");
-        assert!(o.contains("GITHUB_TOKEN: [redacted]") && o.contains("DB_PASSWORD=[redacted]"), "{o}");
-        assert!(o.contains("https://[redacted]@example.com/r.git"), "{o}");
-        assert!(o.contains("redacted, best effort"), "{o}");
+        for secret in [&token, &asia, &sesame, &tabbed, &userinfo] {
+            assert!(!o.contains(secret.as_str()), "{secret} in {o}");
+        }
+        assert!(!o.contains("password") && !o.contains("SECRET") && !o.contains("@example.com"), "{o}");
+        assert!(o.contains("cake::deploy deploys_the_site") && o.contains("src/deploy.rs"), "{o}");
     }
-    assert!(out.contains("failed tests: cake::deploy uses_[redacted]"), "{out}");
+    assert!(out.contains("  failing tests: cake::deploy deploys_the_site\n"), "{out}");
+    assert!(out.contains("  panicked at: src/deploy.rs:42:9\n"), "{out}");
+    assert!(out.contains("  failed steps: Run tests\n"), "{out}");
     let a: Value = serde_json::from_str(&json_out).unwrap();
-    assert_eq!(a["checks"][0]["failed_tests"], json!(["cake::deploy uses_[redacted]"]));
+    assert_eq!(a["checks"][0]["failing_tests"], json!(["cake::deploy deploys_the_site"]));
+    assert_eq!(a["checks"][0]["panics"], json!([{"path": "src/deploy.rs", "line": 42, "column": 9}]));
+    assert_eq!(a["checks"][0]["failed_steps"], json!(["Run tests"]));
 }
 
 #[test]
