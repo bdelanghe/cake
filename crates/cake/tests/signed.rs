@@ -41,6 +41,30 @@ struct World {
     pinned: String,
 }
 
+/// The key at `key` (its `.pub` beside it) as cake pins it: `t@t <type> <base64> <fingerprint>`.
+fn pin_of(key: &Path) -> String {
+    let pubkey = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    let fp = Command::new("ssh-keygen")
+        .args(["-l", "-E", "sha256", "-f"])
+        .arg(key.with_extension("pub"))
+        .output()
+        .unwrap();
+    let fp = String::from_utf8_lossy(&fp.stdout).split_whitespace().nth(1).unwrap().to_string();
+    let words: Vec<&str> = pubkey.split_whitespace().collect();
+    format!("t@t {} {} {fp}", words[0], words[1])
+}
+
+/// A fresh throwaway key at `key`, pinned: one that signed nothing here.
+fn pin_of_new_key(key: &Path) -> String {
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "other", "-f"])
+        .arg(key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    pin_of(key)
+}
+
 fn world() -> World {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().to_path_buf();
@@ -61,14 +85,7 @@ fn world() -> World {
     assert!(made.success());
     let pubkey = std::fs::read_to_string(key.with_extension("pub")).unwrap();
     std::fs::write(root.join("allowed-signers"), format!("t@t {pubkey}")).unwrap();
-    let fp = Command::new("ssh-keygen")
-        .args(["-l", "-E", "sha256", "-f"])
-        .arg(key.with_extension("pub"))
-        .output()
-        .unwrap();
-    let fp = String::from_utf8_lossy(&fp.stdout).split_whitespace().nth(1).unwrap().to_string();
-    let words: Vec<&str> = pubkey.split_whitespace().collect();
-    let pinned = format!("t@t {} {} {fp}", words[0], words[1]);
+    let pinned = pin_of(&key);
     for (k, v) in [
         ("commit.gpgsign", "false".to_string()),
         ("gpg.format", "ssh".to_string()),
@@ -407,15 +424,16 @@ fn bobbys_signed_order_bakes_pushes_serves_and_replies_with_the_link() {
 
 /// A served branch carries only commits signed by the approver: signed-serve signs what it pushes,
 /// and a commit git does not verify as signed (here the key is no longer trusted) is never pushed,
-/// with no unsigned fallback; the reply says why and no pull request is touched.
+/// with no unsigned fallback; the reply says why and no pull request is touched. "No longer
+/// trusted" is cake's own pin naming another key: what git's allowed-signers file says plays no
+/// part in what counts as signed.
 #[test]
 fn a_slice_whose_commits_do_not_verify_as_signed_is_never_pushed() {
-    let w = world();
+    let mut w = world();
     let commits = baked_commits(&w);
     let sha = plan_sha(&w);
-    let allowed = w.state.parent().unwrap().join("allowed-signers");
-    let trusted = std::fs::read_to_string(&allowed).unwrap();
-    std::fs::write(&allowed, "").unwrap();
+    let other = w.state.parent().unwrap().join("another-key");
+    let trusted = std::mem::replace(&mut w.pinned, pin_of_new_key(&other));
     inbox(
         &w,
         &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {sha}")})],
@@ -430,7 +448,7 @@ fn a_slice_whose_commits_do_not_verify_as_signed_is_never_pushed() {
     assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
     assert!(!calls.contains("-X POST"), "{calls}");
     // trusted again, the same order is carried out, and origin holds the signed copy
-    std::fs::write(&allowed, trusted).unwrap();
+    w.pinned = trusted;
     inbox(
         &w,
         &[serde_json::json!({"msg_id": "m2", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {sha}")})],
