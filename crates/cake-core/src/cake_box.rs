@@ -294,6 +294,96 @@ pub fn worker(out: &Path, args: &[&str]) -> Result<Option<String>> {
     }
 }
 
+pub const REPORT_USAGE: &str = "cake box [--box <box>] report <name> --github-repo <owner/name> --sha <40-hex> [--apply]";
+
+/// The repositories `cake box report` may post `eval/planar` to. Box jobs are home's evals;
+/// another repository is a widening, added here by a reviewed change, never by an argument.
+pub const REPORT_REPOS: [&str; 1] = ["bdelanghe/home"];
+
+#[derive(Debug)]
+pub struct Report {
+    pub status: Plan,
+    pub repo: String,
+    pub sha: String,
+    pub apply: bool,
+}
+
+pub fn report(args: &[&str]) -> Result<Report> {
+    let (dest, args) = match args {
+        ["--box", dest, rest @ ..] => (checked_box(dest)?, rest),
+        _ => (BOX, args),
+    };
+    let (args, apply) = match args {
+        [rest @ .., "--apply"] => (rest, true),
+        _ => (args, false),
+    };
+    let ["report", name, "--github-repo", repo, "--sha", sha] = args else {
+        bail!("usage: {REPORT_USAGE}");
+    };
+    let valid_component = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && !part.contains("..")
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    };
+    ensure!(
+        repo.split_once('/')
+            .is_some_and(|(owner, name)| valid_component(owner) && valid_component(name)),
+        "--github-repo requires owner/name"
+    );
+    ensure!(
+        REPORT_REPOS.iter().any(|r| r.eq_ignore_ascii_case(repo)),
+        "cake box report posts only to {}; {repo} is not one of them",
+        REPORT_REPOS.join(", ")
+    );
+    ensure!(
+        sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "--sha requires a full 40-digit Git SHA"
+    );
+    Ok(Report {
+        status: status_plan(dest, name, true)?,
+        repo: (*repo).into(),
+        sha: (*sha).into(),
+        apply,
+    })
+}
+
+/// Interpret the worker's status header and, on failure, its last non-empty log line.
+pub fn verdict(status: &str) -> (&'static str, String) {
+    let mut lines = status.lines();
+    let unreadable = || ("error", "unreadable box job status".into());
+    let Some((name, result)) = lines.next().and_then(|line| line.split_once(": ")) else {
+        return unreadable();
+    };
+    if checked_name(name).is_err() {
+        return unreadable();
+    }
+    if result == "no exit code recorded" {
+        return ("pending", format!("box job {name}: no exit code recorded"));
+    }
+    let Some(code) = result
+        .strip_prefix("exit ")
+        .and_then(|code| code.parse::<i32>().ok())
+    else {
+        return unreadable();
+    };
+    let mut description = format!("box job {name}: exit {code}");
+    if code == 0 {
+        return ("success", description);
+    }
+    if let Some(last) = lines.map(str::trim).rfind(|line| !line.is_empty()) {
+        description.push_str("; ");
+        description.push_str(last);
+    }
+    if description.chars().count() > 140 {
+        description = description.chars().take(139).collect();
+        description.push('…');
+    }
+    ("failure", description)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +558,64 @@ mod tests {
         run_job(path, "failed", |_| bail!("setup failed"))?;
         assert_eq!(job_status(path, "failed")?, "failed: exit 1\nsetup failed");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    const SHA: &str = "f284969b013f7ddc5d742613bcc0afa515112f49";
+
+    #[test]
+    fn verdict_reads_worker_status() {
+        assert_eq!(verdict("job: exit 0\nfinished"), ("success", "box job job: exit 0".into()));
+        assert_eq!(
+            verdict("job: exit 2\nfirst\nlast error\n \n"),
+            ("failure", "box job job: exit 2; last error".into())
+        );
+        assert_eq!(
+            verdict("job: no exit code recorded\nworking"),
+            ("pending", "box job job: no exit code recorded".into())
+        );
+        for bad in ["", "garbage", "job: exit nope", "bad/name: exit 0"] {
+            assert_eq!(verdict(bad).0, "error", "{bad}");
+        }
+        let (state, description) = verdict(&format!("job: exit 2\n{}", "é".repeat(150)));
+        assert_eq!(state, "failure");
+        assert_eq!(description.chars().count(), 140);
+        assert!(description.ends_with('…'));
+    }
+
+    #[test]
+    fn report_uses_status_transport_and_posts_only_on_apply() -> Result<()> {
+        let dry = report(&["report", "job", "--github-repo", "bdelanghe/home", "--sha", SHA])?;
+        assert!(!dry.apply);
+        assert_eq!(dry.repo, "bdelanghe/home");
+        assert_eq!(dry.sha, SHA);
+        assert_eq!(dry.status.argv(), plan(&["status", "job", "--apply"])?.argv());
+        let apply = report(&[
+            "--box", "seats-vqw7", "report", "job", "--github-repo", "bdelanghe/home", "--sha", SHA, "--apply",
+        ])?;
+        assert!(apply.apply);
+        assert_eq!(
+            apply.status.argv(),
+            plan(&["--box", "seats-vqw7", "status", "job", "--apply"])?.argv()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn report_refuses_invalid_inputs() {
+        const R: &str = "bdelanghe/home";
+        assert!(report(&["--box", "shared-build", "report", "job", "--github-repo", R, "--sha", SHA]).is_err());
+        for repo in ["o", "o/", "/r", "o/r/s", "o/..", "o/.", "o/r?x", "o/x..y", "o/r", "bdelanghe/cake"] {
+            assert!(report(&["report", "job", "--github-repo", repo, "--sha", SHA]).is_err(), "{repo}");
+        }
+        assert!(report(&["report", "job", "--github-repo", "BDelanghe/Home", "--sha", SHA]).is_ok());
+        assert!(report(&["report", "job", "--github-repo", R, "--sha", "HEAD"]).is_err());
+        assert!(report(&["report", "job", "--github-repo", R]).is_err());
+        assert!(report(&["report", "job", "--sha", SHA]).is_err());
+        assert!(report(&["report", "../job", "--github-repo", R, "--sha", SHA]).is_err());
     }
 }

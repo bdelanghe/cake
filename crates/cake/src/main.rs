@@ -1008,7 +1008,39 @@ fn box_command(args: &[String]) -> Result<()> {
         return Ok(());
     }
     if matches!(words.as_slice(), ["--help" | "-h"]) {
-        println!("usage: {}", cake_box::USAGE);
+        println!("usage: {}\n  {}", cake_box::USAGE, cake_box::REPORT_USAGE);
+        return Ok(());
+    }
+    if matches!(words.as_slice(), ["report", ..] | ["--box", _, "report", ..]) {
+        let report = cake_box::report(&words)?;
+        let argv = report.status.argv();
+        if !report.apply {
+            // a dry run reads nothing from the box: no ssh without --apply
+            println!("{}", serde_json::to_string(argv)?);
+            println!(
+                "dry run: nothing was read from the box; with --apply cake reads that job's status and posts eval/planar to {} at {}",
+                report.repo, report.sha
+            );
+            return Ok(());
+        }
+        let output = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .with_context(|| format!("start {}", argv[0]))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{} finished with {}: {}",
+            argv[0],
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status = std::str::from_utf8(&output.stdout).context("read box job status")?;
+        let (state, description) = cake_box::verdict(status);
+        let req = cake_gh::proof::status_eval_planar(
+            &report.repo, &report.sha, state, &description,
+        );
+        let (code, reply) = cake_gh::client::send(&github_base(args), &req)?;
+        anyhow::ensure!(code < 300, "posting eval/planar answered {code}: {reply}");
         return Ok(());
     }
     let plan = cake_box::plan(&words)?;
