@@ -2339,8 +2339,9 @@ fn another_github_base_is_refused_and_no_variable_redirects_gh() {
     assert!(o.status.success(), "{}", all(&o));
 }
 
-/// No caller-set variable steers a landing: the land path's sources read the environment only
-/// through `crate::test_env` (compiled to nothing without `test-signers`), except `GH_HOST`
+/// No caller-set variable steers a landing or a signing: the land and signing paths' sources
+/// (land_prs, runs, doorbell, approvers, signed_commits) read the environment only through
+/// `crate::test_env` (compiled to nothing without `test-signers`), except `GH_HOST`
 /// (read only to refuse another host), `SSH_AUTH_SOCK` (passed to the signing step alone; the
 /// signature is held to the pinned key), the detached run's own id and log (taken only when
 /// they name a record this run's parent claimed) and `USER` (`cake runs`' owner name, when `id`
@@ -2355,7 +2356,7 @@ fn the_land_path_reads_no_variable_but_the_named_ones() {
         "std::env::var(ENV_LOG)",
         "std::env::var(\"USER\")",
     ];
-    for file in ["land_prs.rs", "runs.rs", "doorbell.rs"] {
+    for file in ["land_prs.rs", "runs.rs", "doorbell.rs", "approvers.rs", "signed_commits.rs"] {
         let text = std::fs::read_to_string(src.join(file)).unwrap();
         for (i, line) in text.lines().enumerate() {
             for at in ["env::var(", "env::var_os(", "env::vars("] {

@@ -13,6 +13,7 @@
 //! `test-signers` turns on) takes the bare name instead when nothing is baked, so the offline tests run their stand-ins. The packaged
 //! binary never has that feature.
 
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -149,6 +150,35 @@ pub fn ssh() -> Result<PathBuf> {
 /// A `Command` for the pinned git.
 pub fn git_command() -> Result<Command> {
     Ok(Command::new(git()?))
+}
+
+/// What every sealed child of a pinned tool starts from, after `env_clear`: `HOME` (`home`, the
+/// account's, from the password database, never the caller's), a `PATH` of the system's own
+/// directories only (the tools are run by their pinned paths and look nothing up), and the C
+/// locale. None of the caller's variables (`GIT_*`, `GH_*`, `GITHUB_TOKEN`, `XDG_*`, `BASH_ENV`,
+/// `ENV`, `LD_PRELOAD`, `DYLD_*`, its `PATH`, its `HOME`) reaches one.
+pub fn base_env(home: &Path) -> Vec<(String, OsString)> {
+    vec![
+        ("HOME".to_string(), home.as_os_str().to_os_string()),
+        ("PATH".to_string(), OsString::from("/usr/bin:/bin")),
+        ("LANG".to_string(), OsString::from("C")),
+        ("LC_ALL".to_string(), OsString::from("C")),
+    ]
+}
+
+/// A sealed git's: [`base_env`], no system and no global configuration (the repository's own is
+/// the only one read), no prompt, no replacement objects.
+pub fn git_env(home: &Path) -> Vec<(String, OsString)> {
+    let mut e = base_env(home);
+    for (k, v) in [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ] {
+        e.push((k.to_string(), OsString::from(v)));
+    }
+    e
 }
 
 /// git's `GIT_SSH_COMMAND` for the pinned ssh, with `options` after it: git runs that ssh and

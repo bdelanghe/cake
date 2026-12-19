@@ -1269,28 +1269,16 @@ impl Tools {
     /// look nothing up), and the C locale. The caller's environment is
     /// cleared first, so none of its variables (`GIT_*`, `GH_*`, `GITHUB_TOKEN`, `XDG_*`,
     /// `BASH_ENV`, `ENV`, `LD_PRELOAD`, `DYLD_*`, its `PATH`, its `HOME`) reaches one.
+    /// (One list, shared with every other sealed child: `cake_core::pinned_tools::base_env`.)
     pub fn base_env(&self) -> Vec<(String, OsString)> {
-        vec![
-            ("HOME".to_string(), self.home.clone().into_os_string()),
-            ("PATH".to_string(), OsString::from("/usr/bin:/bin")),
-            ("LANG".to_string(), OsString::from("C")),
-            ("LC_ALL".to_string(), OsString::from("C")),
-        ]
+        cake_core::pinned_tools::base_env(&self.home)
     }
 
     /// git's: no system and no global configuration (the clone's own is the only one read), no
-    /// prompt, no replacement objects.
+    /// prompt, no replacement objects (`cake_core::pinned_tools::git_env`, shared with
+    /// `signed_commits`).
     pub fn git_env(&self) -> Vec<(String, OsString)> {
-        let mut e = self.base_env();
-        for (k, v) in [
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("GIT_CONFIG_GLOBAL", "/dev/null"),
-            ("GIT_TERMINAL_PROMPT", "0"),
-            ("GIT_NO_REPLACE_OBJECTS", "1"),
-        ] {
-            e.push((k.to_string(), OsString::from(v)));
-        }
-        e
+        cake_core::pinned_tools::git_env(&self.home)
     }
 
     /// gh's: github.com, no prompt, no update check. gh finds its own credential under `HOME`
