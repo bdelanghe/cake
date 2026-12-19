@@ -17,19 +17,23 @@ filegroup(
     visibility = ["//tools/cargo:__subpackages__"],
 )
 
+# cake links OpenSSL through gix's curl transport. A Buildbarn worker or Planar box has no
+# OpenSSL headers, so the Bazel tests build it from source (cake-core's vendored-openssl feature).
+OPENSSL = ["--features", "cake-core/vendored-openssl"]
+
 # The same cargo runs as .github/workflows/check.yml's test jobs, one Bazel test each. On Buildbarn:
 #   bazel test //... --config=remote
 cargo_test(name = "cake_sign", args = ["-p", "cake-sign"])
 cargo_test(name = "cake_sign_test_signers", args = ["-p", "cake-sign", "--features", "test-signers"])
 cargo_test(name = "cake_sign_passkey", args = ["-p", "cake-sign", "--features", "test-signers,passkey"])
-cargo_test(name = "land_sign", args = ["-p", "cake", "--test", "land_sign"])
-cargo_test(name = "land_sign_test_signers", args = ["-p", "cake", "--test", "land_sign", "--features", "test-signers"])
-cargo_test(name = "land_sign_passkey", args = ["-p", "cake", "--test", "land_sign", "--features", "test-signers,passkey"])
+cargo_test(name = "land_sign", args = ["-p", "cake", "--test", "land_sign"] + OPENSSL)
+cargo_test(name = "land_sign_test_signers", args = ["-p", "cake", "--test", "land_sign", "--features", "test-signers"] + OPENSSL)
+cargo_test(name = "land_sign_passkey", args = ["-p", "cake", "--test", "land_sign", "--features", "test-signers,passkey"] + OPENSSL)
 cargo_test(
     name = "standing",
-    args = ["-p", "cake", "--test", "stand_all", "--test", "stand_push", "--test", "stand", "--test", "watch", "--test", "ui"],
+    args = ["-p", "cake", "--test", "stand_all", "--test", "stand_push", "--test", "stand", "--test", "watch", "--test", "ui"] + OPENSSL,
 )
-cargo_test(name = "standing_unit", args = ["-p", "cake", "--bin", "cake", "--", "wip_push::", "standing::"])
+cargo_test(name = "standing_unit", args = ["-p", "cake", "--bin", "cake"] + OPENSSL + ["--", "wip_push::", "standing::"])
 
 # Every test of every crate: not in CI today, so not in //... until it is green.
-cargo_test(name = "workspace", args = ["--workspace"], tags = ["manual"])
+cargo_test(name = "workspace", args = ["--workspace"] + OPENSSL, tags = ["manual"])

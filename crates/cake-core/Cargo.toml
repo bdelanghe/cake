@@ -29,3 +29,10 @@ tree-sitter-svelte-ng.workspace = true
 tree-sitter-toml-ng.workspace = true
 tree-sitter-typescript.workspace = true
 gix-pack = { version = "0.75.0", default-features = false, features = ["sha1", "streaming-input"] }
+# Only so the vendored-openssl feature can reach it; gix's curl transport already depends on it.
+openssl-sys = { version = "0.9.117", optional = true }
+
+[features]
+# Build OpenSSL from source instead of linking the system's. The Bazel tests turn it on
+# (//:BUILD.bazel), so a machine without OpenSSL headers, such as a Buildbarn worker, can run them.
+vendored-openssl = ["dep:openssl-sys", "openssl-sys/vendored"]
