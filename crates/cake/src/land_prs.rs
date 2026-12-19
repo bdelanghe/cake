@@ -65,7 +65,7 @@ pub const NOT_REACHED: &str = "not-reached";
 /// resumes it at the wait for checks, on the commit it already signed and pushed.
 pub const PARKED: &str = "parked";
 
-const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--approved ID] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--approved ID] [--signer git|github] [--github gh]";
+const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--approval ID] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--approval ID] [--signer git|github] [--github gh]";
 
 // ---------------------------------------------------------------- who signs
 
@@ -1621,7 +1621,7 @@ struct Land {
     signer: Signer,
     /// the account gh acts as, with `--signer github` (GitHub signs as it)
     viewer: String,
-    /// `--approved ID`: the approval this run carries out, part of each order's id
+    /// `--approval ID`: the approval this run carries out, part of each order's id
     approved: Option<String>,
     /// the orders this run began an attempt at (`attempt-begun` written): order -> attempt
     begun: BTreeMap<String, u64>,
@@ -1632,7 +1632,7 @@ struct Land {
 
 /// The order a landing carries out: pull request `pr` of `repo` at `head`, the head the queue
 /// pinned (`--prs N@HEAD`, `head = "…"`), which is what was signed for, under the approval that
-/// signed it (`--approved ID`), when the run names one. Derived from that natural key, never
+/// signed it (`--approval ID`), when the run names one. Derived from that natural key, never
 /// minted, so every run of the same order names it alike, and a new approval of the same head is
 /// a new order, with attempts of its own.
 pub fn order_id(repo: &str, pr: u64, head: &str, approved: Option<&str>) -> String {
@@ -1642,7 +1642,7 @@ pub fn order_id(repo: &str, pr: u64, head: &str, approved: Option<&str>) -> Stri
     }
 }
 
-/// `--approved ID`: the id of the approval (the sign) this run carries out. It is part of every
+/// `--approval ID`: the id of the approval (the sign) this run carries out. It is part of every
 /// order id, so it is one path segment of plain characters.
 pub fn approval_id(id: &str) -> Result<String> {
     let id = id.trim();
@@ -1653,7 +1653,7 @@ pub fn approval_id(id: &str) -> Result<String> {
             .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
     {
         bail!(
-            "--approved takes the id of the approval this run carries out (letters, digits, - _ . :, at most 128), and `{id}` is not one; nothing was done"
+            "--approval takes the id of the approval this run carries out (letters, digits, - _ . :, at most 128), and `{id}` is not one; nothing was done"
         );
     }
     Ok(id.to_string())
@@ -1801,7 +1801,7 @@ impl Land {
         let audit = self.audit_text().map_err(|e| stopped(format!("{e:#}")))?;
         if let Some(open) = unended(&audit, &order) {
             let why = format!(
-                "attempt {open} at its order {order} began and wrote no verdict (its run ended first): what came of it is not known, so the order is spent; it takes a new approval (--approved with its id); nothing was done"
+                "attempt {open} at its order {order} began and wrote no verdict (its run ended first): what came of it is not known, so the order is spent; it takes a new approval (--approval with its id); nothing was done"
             );
             let line = json!({
                 "time": utc(now()),
@@ -1952,7 +1952,7 @@ impl Land {
             }
             if let Some(last) = spent_by(&audit, &order) {
                 return Err(spent(format!(
-                    "its order {order} was spent by attempt {last}, which was final: it takes a new approval (--approved with its id); nothing was done"
+                    "its order {order} was spent by attempt {last}, which was final: it takes a new approval (--approval with its id); nothing was done"
                 )));
             }
             // a parked attempt resumes only as it parked: the same words, the same signed commit
@@ -3152,12 +3152,12 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         "--state",
         "--heads-from",
         "--signer",
-        "--approved",
+        "--approval",
     ] {
         crate::valued(args, f)?;
     }
-    let approved = if has("--approved") {
-        Some(approval_id(&crate::arg(args, "--approved", ""))?)
+    let approved = if has("--approval") {
+        Some(approval_id(&crate::arg(args, "--approval", ""))?)
     } else {
         None
     };
@@ -3167,7 +3167,6 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         "--plan",
         "--pins",
         "--accept-failed",
-        "--approval",
         "--signatures-ruling",
         "--sign",
         "--sign-wait",

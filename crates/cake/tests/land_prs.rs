@@ -986,7 +986,7 @@ fn a_recorded_head_that_is_not_derived_from_the_pinned_head_is_not_resumed() {
     );
 }
 
-/// An order is bound to the approval it carries out (`--approved ID`) as well as to the pull
+/// An order is bound to the approval it carries out (`--approval ID`) as well as to the pull
 /// request and its pinned head: a check that fails on the change spends `sign-1`'s order, and the
 /// same approval is refused after; a new approval of the same, unchanged head is a new order,
 /// whose first attempt resumes on the commit already signed and lands it.
@@ -1003,7 +1003,7 @@ fn a_new_approval_of_an_unchanged_head_is_a_new_order_and_the_spent_one_stays_sp
     let pin = format!("7@{h}");
     let first = format!("idem.is/land/o/r/7@{h}/sign-1");
     let second = format!("idem.is/land/o/r/7@{h}/sign-2");
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "sign-1", "--apply"]);
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approval", "sign-1", "--apply"]);
     assert!(!o.status.success(), "{}", all(&o));
     assert!(out(&o).starts_with("stopped: 7 a check failed: test=failure"), "{}", all(&o));
     assert_eq!(attempts(&w, &first), [(1, "stopped".to_string(), true)]);
@@ -1018,21 +1018,21 @@ fn a_new_approval_of_an_unchanged_head_is_a_new_order_and_the_spent_one_stays_sp
         ]),
     )
     .unwrap();
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "sign-1", "--apply"]);
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approval", "sign-1", "--apply"]);
     assert!(!o.status.success(), "{}", all(&o));
     assert!(out(&o).contains(&format!("its order {first} was spent by attempt 1")), "{}", all(&o));
     assert_eq!(w.writes(), writes);
     // a new approval of the same head: a new order, attempt 1, landed on the commit signed before
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "sign-2", "--apply"]);
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approval", "sign-2", "--apply"]);
     assert!(o.status.success(), "{}", all(&o));
     assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
     assert_eq!(w.signatures(), 1);
     assert_eq!(w.merge_body(7)["sha"], signed.as_str());
     assert_eq!(attempts(&w, &second), [(1, "landed".to_string(), true)]);
     // an approval id is one plain path segment
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "a/b"]);
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approval", "a/b"]);
     assert!(!o.status.success(), "{}", all(&o));
-    assert!(all(&o).contains("--approved takes the id of the approval"), "{}", all(&o));
+    assert!(all(&o).contains("--approval takes the id of the approval"), "{}", all(&o));
 }
 
 /// A `land.jsonl` that cannot be read (here: a directory where the file should be) is not an
@@ -1219,7 +1219,7 @@ fn a_parked_land_resumes_only_with_its_words_on_its_parked_commit() {
     )
     .unwrap();
     let pin = format!("7@{h}");
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "a1", "--apply"]);
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approval", "a1", "--apply"]);
     assert!(out(&o).starts_with("parked: 7 "), "{}", all(&o));
     let signed = w.at("fix/one");
     let order = format!("idem.is/land/o/r/7@{h}/a1");
@@ -1234,7 +1234,7 @@ fn a_parked_land_resumes_only_with_its_words_on_its_parked_commit() {
     let writes = w.writes();
     // another queue
     let more = format!("{pin},8");
-    let o = w.land(&["--github-repo", "o/r", "--prs", &more, "--approved", "a1", "--apply"]);
+    let o = w.land(&["--github-repo", "o/r", "--prs", &more, "--approval", "a1", "--apply"]);
     assert!(!o.status.success(), "{}", all(&o));
     let text = out(&o);
     assert!(text.starts_with("stopped: 7 attempt 1 at its order"), "{text}");
@@ -1242,14 +1242,14 @@ fn a_parked_land_resumes_only_with_its_words_on_its_parked_commit() {
     assert!(!text.contains("signer was"), "{text}");
     // the pinned head put back on the branch: derived, but not the commit it parked on
     w.git(&w.origin, &["update-ref", "refs/heads/fix/one", &h]);
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "a1", "--apply"]);
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approval", "a1", "--apply"]);
     assert!(!o.status.success(), "{}", all(&o));
     assert!(out(&o).contains("not the commit it parked on"), "{}", all(&o));
     assert_eq!(w.writes(), writes);
     assert_eq!(w.signatures(), 1);
     // as it parked: it lands, on the commit it signed
     w.git(&w.origin, &["update-ref", "refs/heads/fix/one", &signed]);
-    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "a1", "--apply"]);
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approval", "a1", "--apply"]);
     assert!(o.status.success(), "{}", all(&o));
     assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
     assert_eq!(w.merge_body(7)["sha"], signed.as_str());
