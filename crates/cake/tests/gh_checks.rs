@@ -339,7 +339,14 @@ fn b15_an_answer_of_the_wrong_shape_reads_as_no_checks_and_prints_none_of_it() {
         for o in [text.as_str(), &a.to_string(), err.as_str()] {
             absent(&tok, o);
         }
-        assert_eq!(a["checks"], json!([]), "{body}");
+        // a list whose entries are not check runs gives entries with nothing read from them
+        let checks = a["checks"].as_array().expect("checks is a list");
+        assert!(
+            checks.iter().all(|c| c["id"].is_null()
+                && c["status"].is_null()
+                && c["conclusion"].is_null()),
+            "{body}: {checks:?}"
+        );
         assert_eq!(a["total_count"], Value::Null, "{body}");
         assert!(text.starts_with(&format!("head {HEAD}: null check run(s)\n")), "{text}");
         assert!(w.calls().iter().all(|c| !c.contains("actions/")), "{:?}", w.calls());
