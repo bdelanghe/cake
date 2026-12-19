@@ -2150,6 +2150,18 @@ impl Land {
             ))
         })?;
         let signed = sealed.commit().to_string();
+        // the state clone learns the commit by its id from the scratch repository, hashed (and,
+        // for our own key, verified) again, before it is recorded there
+        sealed
+            .bring_back(
+                &self.git.0,
+                matches!(self.signer, Signer::Git).then_some(&self.verifier),
+            )
+            .map_err(|e| {
+                acting(format!(
+                    "the signed commit could not be read back ({e:#}); nothing was pushed"
+                ))
+            })?;
         self.made_here.insert(signed.clone());
         // on disk before the push: a run that dies here knows the commit as its own
         self.git

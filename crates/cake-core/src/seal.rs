@@ -93,6 +93,7 @@ pub fn redact(text: &str) -> String {
 pub fn remote_url(gh_repo: &str) -> Result<String> {
     let ok = |s: &str| {
         !s.is_empty()
+            && !s.starts_with('-')
             && s != "."
             && s != ".."
             && s.bytes()
@@ -128,6 +129,11 @@ impl Scratch {
             .prefix("cake-seal-")
             .tempdir()
             .context("make the scratch directory")?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .context("make the scratch directory private")?;
+        }
         let repo = dir.path().join("repo.git");
         let s = Scratch {
             dir,
@@ -290,6 +296,29 @@ impl SealedRepo {
     /// The repository's path.
     pub fn repo(&self) -> &Path {
         self.scratch.repo()
+    }
+
+    /// Have the sealed commit in `to` (the state clone) as well, so it can be recorded and read
+    /// there: fetched from the scratch repository by its full id, hashed again, and, when a
+    /// `verifier` is given (a commit made with the user's own key), verified there again. No ref
+    /// is written; the caller names it.
+    pub fn bring_back(&self, to: &Path, verifier: Option<&signed_by::Verifier>) -> Result<()> {
+        let mut c = pinned_tools::sealed_git(&self.scratch.home)?;
+        c.args(HARDEN)
+            .arg("-C")
+            .arg(to)
+            .args(["-c", "protocol.version=2", "-c", "uploadpack.allowAnySHA1InWant=true"])
+            .args(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--"])
+            .arg(self.scratch.repo())
+            .arg(&self.commit);
+        run(c, "bring the sealed commit back into the state clone by id")?;
+        signed_by::raw(to, &self.commit)
+            .with_context(|| format!("the commit read for {} is not {}", self.commit, self.commit))?;
+        if let Some(v) = verifier {
+            v.verify(to, &self.commit)
+                .with_context(|| format!("the commit {} did not verify in the state clone", self.commit))?;
+        }
+        Ok(())
     }
 
     /// A pinned, sealed git for the push (credential helper, ssh and agent), set to this
