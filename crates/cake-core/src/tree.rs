@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -95,7 +94,7 @@ pub(crate) fn git_bytes(
 ) -> Result<Vec<u8>> {
     use std::io::Write;
     use std::process::Stdio;
-    let mut c = Command::new("git");
+    let mut c = crate::pinned_tools::git_command()?;
     c.arg("-C")
         .arg(repo)
         .args(args)

@@ -407,7 +407,7 @@ pub fn token() -> Result<String> {
             return Ok(t);
         }
     }
-    let o = std::process::Command::new("gh")
+    let o = std::process::Command::new(cake_core::pinned_tools::gh()?)
         .args(["auth", "token", "--hostname", "github.com"])
         .output()
         .context("running `gh auth token`")?;

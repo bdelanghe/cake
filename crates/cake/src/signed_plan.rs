@@ -209,7 +209,7 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
     if let Some(b) = &t.from_box {
         from_box(t, b)?;
     }
-    let o = Command::new("git")
+    let o = cake_core::pinned_tools::git_command()?
         .arg("-C")
         .arg(&t.clone)
         .arg("show")
@@ -232,7 +232,7 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
 fn committed_pins(t: &Target) -> Result<Option<Vec<u8>>> {
     let path = t.plan.parent().unwrap_or(Path::new("")).join("cake.pins");
     let spec = format!("{}:{}", t.wip, path.display());
-    let has = Command::new("git")
+    let has = cake_core::pinned_tools::git_command()?
         .arg("-C")
         .arg(&t.clone)
         .args(["cat-file", "-e", &spec])
@@ -240,7 +240,7 @@ fn committed_pins(t: &Target) -> Result<Option<Vec<u8>>> {
     if !has.status.success() {
         return Ok(None);
     }
-    let o = Command::new("git").arg("-C").arg(&t.clone).args(["show", &spec]).output()?;
+    let o = cake_core::pinned_tools::git_command()?.arg("-C").arg(&t.clone).args(["show", &spec]).output()?;
     if !o.status.success() {
         bail!(
             "the pins {} cannot be read from the pinned wip {} in {}: {}",
@@ -264,7 +264,7 @@ pub struct WipBox {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    let o = cake_core::pinned_tools::git_command()?.arg("-C").arg(dir).args(args).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -374,7 +374,7 @@ fn from_box(t: &Target, b: &WipBox) -> Result<()> {
 /// the limits `from_box` describes: file, ssh and https only, no prompt, no stall past
 /// `BOX_FETCH_DEADLINE`. `what` names `from` in an error.
 fn fetch(t: &Target, from: &str, what: &str, branch: &str, kept: &str) -> Result<()> {
-    let mut fetch = Command::new("git");
+    let mut fetch = cake_core::pinned_tools::git_command()?;
     fetch
         .arg("-C")
         .arg(&t.clone)
@@ -387,7 +387,9 @@ fn fetch(t: &Target, from: &str, what: &str, branch: &str, kept: &str) -> Result
         .env("GIT_TERMINAL_PROMPT", "0")
         .env(
             "GIT_SSH_COMMAND",
-            "ssh -oBatchMode=yes -oConnectTimeout=10 -oServerAliveInterval=10 -oServerAliveCountMax=3",
+            cake_core::pinned_tools::git_ssh_command(
+                "-oBatchMode=yes -oConnectTimeout=10 -oServerAliveInterval=10 -oServerAliveCountMax=3",
+            )?,
         )
         .stdin(std::process::Stdio::null());
     let Some((status, stderr)) = run_within(fetch, BOX_FETCH_DEADLINE)? else {

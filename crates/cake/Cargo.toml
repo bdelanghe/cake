@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 # Tests only, never the packaged binary: the signature root may come from CAKE_TEST_ROOT_SPKI and
 # `cake __test-sign` stands in for the Secure Enclave signer (crates/cake-sign).
-test-signers = ["cake-sign/test-signers"]
+test-signers = ["cake-sign/test-signers", "cake-core/test-tools"]
 # The passkey path of `cake land`, `cake passkeys` and `cake serve sign`; off in the packaged binary
 # (Touch ID only).
 passkey = ["cake-sign/passkey"]

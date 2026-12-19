@@ -729,7 +729,7 @@ pub fn classify_all(p: &Policy, changes: &[Change], clk: Clock) -> Vec<Hit> {
 /// file's text at both ends.
 pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Change>> {
     let git = |a: &[&str]| -> Result<std::process::Output> {
-        Ok(std::process::Command::new("git")
+        Ok(cake_core::pinned_tools::git_command()?
             .arg("-C")
             .arg(repo)
             .args(a)

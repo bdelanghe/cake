@@ -18,13 +18,13 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use cake_core::signed_by::{self, Verifier};
 
 fn git(repo: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&str>) -> Result<String> {
-    let mut c = Command::new("git");
+    let mut c = cake_core::pinned_tools::git_command()?;
     c.current_dir(repo)
         .args(args)
         .envs(env.iter().copied())
@@ -259,7 +259,7 @@ mod tests {
 
     /// A throwaway ed25519 key at `key` (its `.pub` beside it), and the check that pins it.
     fn keyed(dir: &Path, key: &Path) -> Verifier {
-        let ok = Command::new(signed_by::SSH_KEYGEN)
+        let ok = std::process::Command::new(signed_by::SSH_KEYGEN)
             .args(["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f"])
             .arg(key)
             .status()
@@ -349,7 +349,7 @@ mod tests {
         std::fs::write(r.join(".git/info/grafts"), format!("{one} {base}\n")).unwrap();
         let raw = String::from_utf8(signed_by::raw(&r, &one).unwrap()).unwrap();
         let copy = raw.replacen(&format!("parent {hidden}"), &format!("parent {base}"), 1);
-        let mut c = Command::new("git");
+        let mut c = cake_core::pinned_tools::git_command().unwrap();
         c.current_dir(&r)
             .args(["hash-object", "-w", "-t", "commit", "--literally", "--stdin"])
             .stdin(Stdio::piped())

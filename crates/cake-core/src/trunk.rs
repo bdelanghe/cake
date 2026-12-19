@@ -68,7 +68,7 @@ pub fn trunks(
     plan_trunk: &str,
     github_default: &str,
 ) -> Result<Vec<String>> {
-    let head = std::process::Command::new("git")
+    let head = crate::pinned_tools::git_command()?
         .arg("-C")
         .arg(repo)
         .args(["symbolic-ref", "-q", &format!("refs/remotes/{remote}/HEAD")])

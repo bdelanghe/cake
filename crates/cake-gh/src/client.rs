@@ -103,6 +103,8 @@ pub struct Client {
     base: String,
     token: Option<Token>,
     require_fresh: bool,
+    /// `gh` is the pinned gh (`cake_core::pinned_tools`), never one on PATH or in `CAKE_GH`
+    pinned_gh: bool,
 }
 
 impl Client {
@@ -112,6 +114,7 @@ impl Client {
             base: base.to_string(),
             token: None,
             require_fresh: false,
+            pinned_gh: false,
         }
     }
 
@@ -125,7 +128,15 @@ impl Client {
             base: base.to_string(),
             token: Some(token),
             require_fresh: false,
+            pinned_gh: true,
         })
+    }
+
+    /// Run gh (when `base` is `gh`) only by the path the nix build pinned: for a signed verb. A
+    /// token always goes that way.
+    pub fn pinned_gh(mut self) -> Self {
+        self.pinned_gh = true;
+        self
     }
 
     /// Reject stale fallback replies while still accepting replies revalidated by the hub.
@@ -143,11 +154,13 @@ impl Client {
     /// `GH_HOST` says, token or not.
     pub(crate) fn send_to(&self, req: &Request, on_github: bool) -> Result<(u16, Value)> {
         if self.base == "gh" {
-            // `CAKE_GH` (a stand-in gh) is honoured only without a token: a token goes to the gh
-            // on PATH, never to whatever program an environment variable names
-            let gh = match self.token {
-                Some(_) => "gh".to_string(),
-                None => std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
+            // a token, or a signed verb, goes to the gh the nix build pinned
+            // (`cake_core::pinned_tools`), never to one on PATH or one `CAKE_GH` names; `CAKE_GH`
+            // (a stand-in gh) is honoured only for an unsigned, tokenless read
+            let gh = if self.token.is_some() || self.pinned_gh {
+                cake_core::pinned_tools::gh()?.to_string_lossy().into_owned()
+            } else {
+                std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into())
             };
             return send_gh_on(&gh, req, self.token.as_ref(), on_github, self.require_fresh, None);
         }

@@ -260,10 +260,10 @@ fn land_tools() -> Result<land_prs::Tools> {
     let tool = |name: &str| -> Result<PathBuf> {
         let at = match &test_root {
             Some(root) => root.join("bin").join(name),
-            None => PathBuf::from(match name {
+            None => match name {
                 "git" => cake_core::pinned_tools::git()?,
                 _ => cake_core::pinned_tools::gh()?,
-            }),
+            },
         };
         let exact = at.canonicalize().with_context(|| {
             format!(
@@ -1103,7 +1103,18 @@ fn box_command(args: &[String]) -> Result<()> {
         println!("{}", serde_json::to_string(plan.argv())?);
     }
     plan.execute(|argv| {
-        let status = std::process::Command::new(&argv[0])
+        // the plan names git or ssh; each runs by the path the nix build pinned, and git's own
+        // ssh (the push to the box) is that ssh too
+        let mut c = match argv[0].as_str() {
+            "git" => {
+                let mut c = cake_core::pinned_tools::git_command()?;
+                c.env("GIT_SSH_COMMAND", cake_core::pinned_tools::git_ssh_command("")?);
+                c
+            }
+            "ssh" => std::process::Command::new(cake_core::pinned_tools::ssh()?),
+            other => anyhow::bail!("cake box runs git or ssh only, by their pinned paths; not {other}"),
+        };
+        let status = c
             .args(&argv[1..])
             .status()
             .with_context(|| format!("start {}", argv[0]))?;
