@@ -230,10 +230,22 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
 fn committed_pins(t: &Target) -> Result<Option<Vec<u8>>> {
     let path = t.plan.parent().unwrap_or(Path::new("")).join("cake.pins");
     let spec = format!("{}:{}", t.wip, path.display());
+    // absent is an answer git gives with success and no line; any failure (a wip that is not
+    // there, a broken object) is refused, never read as "no pins"
+    let path_arg = path.display().to_string();
     let has = sealed_git(&t.clone)?
-        .args(["cat-file", "-e", &spec])
+        .args(["ls-tree", "--full-tree", &t.wip, "--", &path_arg])
         .output()?;
     if !has.status.success() {
+        bail!(
+            "cannot tell whether the pinned wip {} in {} holds the pins {}: {}",
+            t.wip,
+            t.clone.display(),
+            path.display(),
+            String::from_utf8_lossy(&has.stderr).trim()
+        );
+    }
+    if has.stdout.is_empty() {
         return Ok(None);
     }
     let o = sealed_git(&t.clone)?.args(["show", &spec]).output()?;
