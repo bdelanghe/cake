@@ -417,8 +417,12 @@ fn reason_first(e: &anyhow::Error) -> String {
 const SIGNED_TEST_BUILD: bool = cfg!(any(test, feature = "test-signers"));
 
 /// What a serve's cake child gets back (`cake_self`): the account's state, the stand-ins and
-/// targets, and the token and host its send and land need. No `GIT_*`, no `PATH`.
+/// targets, the token and host its send and land need, and the caller's toolchain (`PATH`,
+/// cargo's and rustup's homes, offline mode, `TMPDIR`): a bake runs the caller's cargo, found on
+/// `PATH` (`cake_core::cargo`), and the child's git, gh and ssh are the pinned ones whatever
+/// `PATH` says. No `GIT_*`.
 const SIGNED_PASS: &[&str] = &[
+    "PATH", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_NET_OFFLINE",
     "HOME", "USER", "XDG_STATE_HOME", "RUNS_DIR", "SSH_AUTH_SOCK", "CHITIN_STATE_DIR", "CAKE_CHITIN", "CAKE_GH",
     "CAKE_GITHUB", "CAKE_LAND_REMOTE", "CAKE_TARGETS", "CAKE_MIRRORS", "CAKE_NAMES_DIR", "CAKE_HEAD_BAKERS",
     "CAKE_VOID_APPROVALS", "CAKE_HUB_KEY_FILE", "CAKE_HUB_KEY", "GH_TOKEN", "GH_HOST",

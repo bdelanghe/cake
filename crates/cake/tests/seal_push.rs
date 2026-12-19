@@ -494,6 +494,10 @@ fn wrapped(mode: &str) -> (World, String, String) {
         &keycmd,
         &format!("#!/bin/sh\necho key >> '{}'\nexit 1\n", w.dir.join("marker-key").display()),
     );
+    // `script` runs each file once to wait out ETXTBSY, and that run writes the marker: clear
+    // both, so a marker afterwards can only come from cake's run
+    let _ = std::fs::remove_file(w.dir.join("marker-hook"));
+    let _ = std::fs::remove_file(w.dir.join("marker-key"));
     let fake = w.dir.join("fake-bin");
     std::fs::create_dir_all(&fake).unwrap();
     let text = WRAPPED_GIT
