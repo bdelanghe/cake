@@ -7,12 +7,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use cake_core::signed_by::Tools;
+use cake_core::signed_by::SSH_KEYGEN;
 
 /// A throwaway ed25519 key at `file`: (`<principal> <type> <base64> <fingerprint>`, the
 /// fingerprint).
-fn ssh_key(t: &Tools, file: &Path, principal: &str) -> (String, String) {
-    let ok = Command::new(&t.ssh_keygen)
+fn ssh_key(file: &Path, principal: &str) -> (String, String) {
+    let ok = Command::new(SSH_KEYGEN)
         .args(["-q", "-t", "ed25519", "-N", "", "-C", "throwaway", "-f"])
         .arg(file)
         .status()
@@ -20,7 +20,7 @@ fn ssh_key(t: &Tools, file: &Path, principal: &str) -> (String, String) {
     assert!(ok.success());
     let line = std::fs::read_to_string(file.with_extension("pub")).unwrap();
     let w: Vec<&str> = line.split_whitespace().collect();
-    let o = Command::new(&t.ssh_keygen)
+    let o = Command::new(SSH_KEYGEN)
         .args(["-l", "-E", "sha256", "-f"])
         .arg(file.with_extension("pub"))
         .output()
@@ -29,12 +29,14 @@ fn ssh_key(t: &Tools, file: &Path, principal: &str) -> (String, String) {
     (format!("{principal} {} {} {fp}", w[0], w[1]), fp)
 }
 
-fn git(t: &Tools, home: &Path, repo: &Path, a: &[&str]) -> String {
-    let o = Command::new(&t.git)
+fn git(home: &Path, repo: &Path, a: &[&str]) -> String {
+    // the fixtures' git is whichever the test machine has; the verb runs none
+    let o = Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(a)
         .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -48,9 +50,8 @@ fn git(t: &Tools, home: &Path, repo: &Path, a: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
-fn signed(t: &Tools, home: &Path, repo: &Path, key: &Path, tree: &str, msg: &str) -> String {
+fn signed(home: &Path, repo: &Path, key: &Path, tree: &str, msg: &str) -> String {
     git(
-        t,
         home,
         repo,
         &[
@@ -59,7 +60,7 @@ fn signed(t: &Tools, home: &Path, repo: &Path, key: &Path, tree: &str, msg: &str
             "-c",
             &format!("user.signingkey={}", key.display()),
             "-c",
-            &format!("gpg.ssh.program={}", t.ssh_keygen.display()),
+            &format!("gpg.ssh.program={SSH_KEYGEN}"),
             "commit-tree",
             "-S",
             "-m",
@@ -77,7 +78,7 @@ fn script(path: &Path, text: &str) {
 /// `cake verify-signed <sha> --repo <repo>`, with `pinned` as the pinned key, in an environment
 /// that tries to change the answer: a PATH whose git and ssh-keygen say every signature is
 /// good, a global git config and GIT_CONFIG_COUNT that name an attacker's allowed-signers file,
-/// a HOME of the attacker's, and a GIT_DIR elsewhere.
+/// a HOME of the attacker's, and a GIT_DIR and object directories elsewhere.
 fn verify(dir: &Path, repo: &Path, sha: &str, pinned: &str, hostile: bool) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
     c.current_dir(dir)
@@ -97,6 +98,8 @@ fn verify(dir: &Path, repo: &Path, sha: &str, pinned: &str, hostile: bool) -> Ou
         .env("GIT_CONFIG_KEY_0", "gpg.ssh.allowedSignersFile")
         .env("GIT_CONFIG_VALUE_0", attacker.join("allowed_signers"))
         .env("GIT_DIR", attacker.join("elsewhere.git"))
+        .env("GIT_OBJECT_DIRECTORY", attacker.join("elsewhere.git/objects"))
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", attacker.join("elsewhere.git/objects"))
         .env("GIT_NO_REPLACE_OBJECTS", "0");
     }
     c.output().unwrap()
@@ -106,14 +109,13 @@ fn verify(dir: &Path, repo: &Path, sha: &str, pinned: &str, hostile: bool) -> Ou
 fn verify_signed_passes_only_the_pinned_key_whatever_the_environment_says() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
-    let t = Tools::resolve(dir, "nobody").unwrap();
     let repo = dir.join("r.git");
-    git(&t, dir, dir, &["init", "-q", "--bare", "r.git"]);
-    let tree = git(&t, dir, &repo, &["mktree"]);
-    let (pinned, fp) = ssh_key(&t, &dir.join("bobby"), "bobby@example.com");
-    let (other_line, _) = ssh_key(&t, &dir.join("other"), "bobby@example.com");
-    let good = signed(&t, dir, &repo, &dir.join("bobby"), &tree, "one");
-    let bad = signed(&t, dir, &repo, &dir.join("other"), &tree, "two");
+    git(dir, dir, &["init", "-q", "--bare", "r.git"]);
+    let tree = git(dir, &repo, &["mktree"]);
+    let (pinned, fp) = ssh_key(&dir.join("bobby"), "bobby@example.com");
+    let (other_line, _) = ssh_key(&dir.join("other"), "bobby@example.com");
+    let good = signed(dir, &repo, &dir.join("bobby"), &tree, "one");
+    let bad = signed(dir, &repo, &dir.join("other"), &tree, "two");
 
     // the attacker's world: their allowed signers trust the other key under the pinned
     // principal, and their git and ssh-keygen call everything good
@@ -154,7 +156,7 @@ fn verify_signed_passes_only_the_pinned_key_whatever_the_environment_says() {
     }
 
     // an unsigned commit, and a word that is not a commit id, fail with the reason
-    let plain = git(&t, dir, &repo, &["commit-tree", "-m", "plain", &tree]);
+    let plain = git(dir, &repo, &["commit-tree", "-m", "plain", &tree]);
     let o = verify(dir, &repo, &plain, &pinned, true);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("carries no signature"));

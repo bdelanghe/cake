@@ -5,26 +5,22 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use cake_core::signed_by::{Key, Tools, Verifier};
+use cake_core::signed_by::{Key, SSH_KEYGEN, Verifier};
 
 struct World {
     _d: tempfile::TempDir,
     dir: PathBuf,
     repo: PathBuf,
-    tools: Tools,
     tree: String,
 }
 
 fn world() -> World {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().to_path_buf();
-    // the account's home is the test's own directory: no file of the machine's account is read
-    let tools = Tools::resolve(&dir, "nobody").unwrap();
     let w = World {
         _d: d,
         repo: dir.join("r.git"),
         dir,
-        tools,
         tree: String::new(),
     };
     w.git_in(&w.dir, &["init", "-q", "--bare", "r.git"], None);
@@ -34,11 +30,14 @@ fn world() -> World {
 
 impl World {
     fn git_in(&self, at: &Path, a: &[&str], input: Option<&[u8]>) -> String {
-        let mut c = Command::new(&self.tools.git);
+        // the fixtures' git is whichever the test machine has: only the verifier is pinned, and
+        // it runs no git
+        let mut c = Command::new("git");
         c.arg("-C")
             .arg(at)
             .args(a)
             .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -65,7 +64,7 @@ impl World {
     /// A throwaway ed25519 key: its private key file and its pinned form under `principal`.
     fn key(&self, name: &str, principal: &str) -> (PathBuf, Key) {
         let file = self.dir.join(name);
-        let ok = Command::new(&self.tools.ssh_keygen)
+        let ok = Command::new(SSH_KEYGEN)
             .args(["-q", "-t", "ed25519", "-N", "", "-C", name, "-f"])
             .arg(&file)
             .status()
@@ -73,7 +72,7 @@ impl World {
         assert!(ok.success());
         let line = std::fs::read_to_string(file.with_extension("pub")).unwrap();
         let w: Vec<&str> = line.split_whitespace().collect();
-        let o = Command::new(&self.tools.ssh_keygen)
+        let o = Command::new(SSH_KEYGEN)
             .args(["-l", "-E", "sha256", "-f"])
             .arg(file.with_extension("pub"))
             .output()
@@ -105,7 +104,7 @@ impl World {
                 "-c",
                 &format!("user.signingkey={}", key.display()),
                 "-c",
-                &format!("gpg.ssh.program={}", self.tools.ssh_keygen.display()),
+                &format!("gpg.ssh.program={SSH_KEYGEN}"),
                 "commit-tree",
                 "-S",
                 "-m",
@@ -116,9 +115,13 @@ impl World {
         )
     }
 
-    /// Write a raw commit object as given; its id.
+    /// Write a raw commit object as given, unchecked (`--literally`: git's own checks would
+    /// refuse some of the malformed ones before the verifier saw them); its id.
     fn object(&self, raw: &[u8]) -> String {
-        self.git(&["hash-object", "-t", "commit", "-w", "--stdin"], Some(raw))
+        self.git(
+            &["hash-object", "-t", "commit", "-w", "--literally", "--stdin"],
+            Some(raw),
+        )
     }
 
     fn raw(&self, sha: &str) -> String {
@@ -127,8 +130,9 @@ impl World {
         s
     }
 
+    /// The account's home is the test's own directory: no file of the machine's account is read.
     fn verifier(&self, key: Key) -> Verifier {
-        Verifier::new(self.tools.clone(), key).unwrap()
+        Verifier::new(self.dir.clone(), key).unwrap()
     }
 }
 
@@ -216,20 +220,15 @@ fn a_pinned_fingerprint_that_is_not_the_keys_is_refused() {
         fingerprint: other.fingerprint,
         ..bobby
     };
-    let e = Verifier::new(w.tools.clone(), wrong).unwrap_err().to_string();
+    let e = Verifier::new(w.dir.clone(), wrong).unwrap_err().to_string();
     assert!(e.contains("not the pinned fingerprint"), "{e}");
 }
 
 #[test]
-fn the_tools_are_absolute_paths_never_names_on_path() {
-    let d = tempfile::tempdir().unwrap();
-    let t = Tools::resolve(d.path(), "nobody").unwrap();
-    assert!(t.git.is_absolute() && t.ssh_keygen.is_absolute());
-    if cfg!(target_os = "macos") {
-        assert_ne!(t.git, Path::new("/usr/bin/git"), "Xcode's shim is no pinned git");
-    }
-    assert!(Tools::at("git".into(), t.ssh_keygen.clone(), t.home.clone()).is_err());
-    assert!(Tools::at(t.git.clone(), t.ssh_keygen.clone(), "home".into()).is_err());
+fn a_home_that_is_not_absolute_is_refused() {
+    let w = world();
+    let (_, bobby) = w.key("bobby", "bobby@example.com");
+    assert!(Verifier::new("home".into(), bobby).is_err());
 }
 
 impl World {
@@ -237,7 +236,7 @@ impl World {
     fn sign_payload(&self, key: &Path, namespace: &str, payload: &[u8]) -> String {
         let file = self.dir.join(format!("payload-{namespace}"));
         std::fs::write(&file, payload).unwrap();
-        let ok = Command::new(&self.tools.ssh_keygen)
+        let ok = Command::new(SSH_KEYGEN)
             .args(["-Y", "sign", "-n", namespace, "-f"])
             .arg(key)
             .arg(&file)

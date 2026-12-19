@@ -3,29 +3,33 @@
 //! for some account signed it, and is GitHub's word).
 //!
 //! The check, for a full commit id in a repository:
-//! 1. the raw object (`git --no-replace-objects cat-file commit <id>`), hashed again
-//!    (`git hash-object -t commit --stdin`) and refused unless it hashes to that id: the bytes
-//!    checked are the commit named, not a replacement or another object;
+//! 1. the raw object, read in-process with gix from the repository's object database (opened
+//!    isolated: no system, global or user config, no environment; read with no replacement
+//!    objects), hashed again with gix and refused unless it hashes to that id: the bytes checked
+//!    are the commit named, whatever any ref, config or environment says. No git program runs;
 //! 2. split as git splits it: the ONE `gpgsig` header is the signature, everything else is the
 //!    payload. No signature, two, a `gpgsig-sha256` header or one that is not an SSH signature
 //!    (a GPG one, GitHub's web-flow one) is refused;
-//! 3. `ssh-keygen -Y verify -n git` over the payload, against an allowed-signers file this
-//!    verifier wrote itself, holding the pinned key alone under its principal. Its answer must be
-//!    exactly `Good "git" signature for <principal> with <TYPE> key <fingerprint>`, with the
-//!    pinned fingerprint; anything else is refused.
+//! 3. `ssh-keygen -Y verify -n git` over the payload, run by its one exact path [`SSH_KEYGEN`]
+//!    (no list, no fallback, never `PATH`), against an allowed-signers file this verifier wrote
+//!    itself, holding the pinned key alone under its principal. Its answer must be exactly
+//!    `Good "git" signature for <principal> with <TYPE> key <fingerprint>`, with the pinned
+//!    fingerprint; anything else is refused.
 //!
-//! No ambient setting chooses anything: git and ssh-keygen are run by the absolute paths given
-//! ([`Tools`], resolved once from a fixed list of places, never `PATH`), with the environment
-//! cleared and only `HOME` (the account's, from the password database), `LANG`/`LC_ALL=C`,
-//! `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_NO_REPLACE_OBJECTS=1` and
-//! `GIT_TERMINAL_PROMPT=0` set. git is never asked to verify (so no `gpg.*` setting is read), and
-//! the key's fingerprint is checked against the pinned one when the verifier is made.
+//! ssh-keygen runs with the environment cleared and only `HOME` (the account's, from the password
+//! database, given by the caller) and `LANG`/`LC_ALL=C` set, and the key's fingerprint is checked
+//! against the pinned one when the verifier is made.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+
+/// The one ssh-keygen the check runs: OpenSSH's own, on the sealed system volume on macOS and
+/// from the openssh-client package on Linux. There is no list and no fallback: if it is not
+/// there, no commit verifies.
+pub const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
 
 /// One pinned signing key: who it is (`principal`), the public key line (`ssh-ed25519 AAAA…`,
 /// two words, no comment) and its SHA256 fingerprint (`SHA256:…`).
@@ -34,96 +38,6 @@ pub struct Key {
     pub principal: String,
     pub public: String,
     pub fingerprint: String,
-}
-
-/// The two programs the check runs, by absolute path, and the account's home directory (from the
-/// password database, never `$HOME`), which is the only `HOME` they see.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tools {
-    pub git: PathBuf,
-    pub ssh_keygen: PathBuf,
-    pub home: PathBuf,
-}
-
-/// Where [`Tools::resolve`] looks for git, in order (`~` is the account's home, `@` its name).
-/// `PATH` is never read. On macOS `/usr/bin/git` is not a git but Xcode's shim, which picks a git
-/// by `DEVELOPER_DIR` and xcode-select: it is not on the list there.
-#[cfg(target_os = "macos")]
-pub const GIT_AT: &[&str] = &[
-    "~/.nix-profile/bin/git",
-    "/etc/profiles/per-user/@/bin/git",
-    "/run/current-system/sw/bin/git",
-    "/nix/var/nix/profiles/default/bin/git",
-];
-#[cfg(not(target_os = "macos"))]
-pub const GIT_AT: &[&str] = &[
-    "/usr/bin/git",
-    "/run/current-system/sw/bin/git",
-    "/etc/profiles/per-user/@/bin/git",
-    "/nix/var/nix/profiles/default/bin/git",
-    "~/.nix-profile/bin/git",
-];
-/// Where [`Tools::resolve`] looks for ssh-keygen, in order. `/usr/bin/ssh-keygen` is OpenSSH's
-/// own on macOS (on the sealed system volume) as on Linux.
-pub const SSH_KEYGEN_AT: &[&str] = &[
-    "/usr/bin/ssh-keygen",
-    "/run/current-system/sw/bin/ssh-keygen",
-    "/etc/profiles/per-user/@/bin/ssh-keygen",
-    "/nix/var/nix/profiles/default/bin/ssh-keygen",
-    "~/.nix-profile/bin/ssh-keygen",
-];
-
-/// The first of `places` that is a file, with `~` and `@` filled in, its links resolved.
-fn first_at(places: &[&str], home: &Path, user: &str) -> Option<PathBuf> {
-    places
-        .iter()
-        .map(|p| match p.strip_prefix("~/") {
-            Some(rest) => home.join(rest),
-            None => PathBuf::from(p.replace('@', user)),
-        })
-        .find(|p| p.is_file())
-        .and_then(|p| p.canonicalize().ok())
-}
-
-impl Tools {
-    /// git and ssh-keygen from the first of [`GIT_AT`] and [`SSH_KEYGEN_AT`] that has each, for
-    /// the account `user` whose home is `home` (both from the password database). `PATH` plays
-    /// no part. Resolved once, by the caller, before any check.
-    pub fn resolve(home: &Path, user: &str) -> Result<Tools> {
-        if user.is_empty() || user.contains('/') {
-            bail!("`{user}` is not an account name");
-        }
-        let find = |name: &str, places: &[&str]| {
-            first_at(places, home, user).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no {name} at {} (the signature check runs it by a fixed path, never from PATH)",
-                    places.join(", ")
-                )
-            })
-        };
-        Tools::at(
-            find("git", GIT_AT)?,
-            find("ssh-keygen", SSH_KEYGEN_AT)?,
-            home.to_path_buf(),
-        )
-    }
-
-    /// Both programs given by absolute path, and both files; `home` absolute.
-    pub fn at(git: PathBuf, ssh_keygen: PathBuf, home: PathBuf) -> Result<Tools> {
-        for p in [&git, &ssh_keygen] {
-            if !p.is_absolute() || !p.is_file() {
-                bail!("{} is not an absolute path to a program", p.display());
-            }
-        }
-        if !home.is_absolute() {
-            bail!("the home directory {} is not an absolute path", home.display());
-        }
-        Ok(Tools {
-            git,
-            ssh_keygen,
-            home,
-        })
-    }
 }
 
 /// A commit that verified: the principal and the fingerprint of the key that signed it.
@@ -136,7 +50,9 @@ pub struct Signed {
 /// The check, with its pinned key and its own directory (the allowed-signers file, the signature).
 #[derive(Debug)]
 pub struct Verifier {
-    tools: Tools,
+    /// the account's home directory (from the password database, never `$HOME`): the only
+    /// `HOME` ssh-keygen sees
+    home: PathBuf,
     key: Key,
     /// the key type ssh-keygen names (`ED25519`)
     kind: String,
@@ -152,9 +68,16 @@ fn plain_principal(p: &str) -> bool {
 }
 
 impl Verifier {
-    /// Write the allowed-signers file of `key` alone, and refuse unless ssh-keygen gives the key
-    /// the pinned fingerprint.
-    pub fn new(tools: Tools, key: Key) -> Result<Verifier> {
+    /// Write the allowed-signers file of `key` alone, and refuse unless [`SSH_KEYGEN`] gives the
+    /// key the pinned fingerprint. `home` is the account's home directory, from the password
+    /// database.
+    pub fn new(home: PathBuf, key: Key) -> Result<Verifier> {
+        if !home.is_absolute() {
+            bail!("the home directory {} is not an absolute path", home.display());
+        }
+        if !Path::new(SSH_KEYGEN).is_file() {
+            bail!("no {SSH_KEYGEN} (the signature check runs it by that one path, never from PATH)");
+        }
         if !plain_principal(&key.principal) {
             bail!("the pinned principal `{}` is not one plain name", key.principal);
         }
@@ -177,7 +100,7 @@ impl Verifier {
             format!("{} {} {}\n", key.principal, words[0], words[1]),
         )?;
         let mut v = Verifier {
-            tools,
+            home,
             key,
             kind: String::new(),
             dir,
@@ -185,7 +108,7 @@ impl Verifier {
         };
         // `256 SHA256:… no comment (ED25519)`
         let o = v
-            .sealed(&v.tools.ssh_keygen)
+            .sealed()
             .args(["-l", "-E", "sha256", "-f"])
             .arg(&public)
             .output()
@@ -212,17 +135,13 @@ impl Verifier {
         &self.key
     }
 
-    /// A program by its absolute path, with nothing of the caller's environment.
-    fn sealed(&self, program: &Path) -> Command {
-        let mut c = Command::new(program);
+    /// [`SSH_KEYGEN`], with nothing of the caller's environment.
+    fn sealed(&self) -> Command {
+        let mut c = Command::new(SSH_KEYGEN);
         c.env_clear()
-            .env("HOME", &self.tools.home)
+            .env("HOME", &self.home)
             .env("LANG", "C")
             .env("LC_ALL", "C")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
             .current_dir(self.dir.path())
             .stdin(Stdio::null());
         c
@@ -242,51 +161,51 @@ impl Verifier {
         let _ = writer.join();
         Ok(o)
     }
+}
 
-    /// The raw commit object `sha` in `repo`, refused unless its bytes hash to `sha`.
-    fn raw(&self, repo: &Path, sha: &str) -> Result<Vec<u8>> {
-        if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            bail!("`{sha}` is not a full commit id");
-        }
-        let o = self
-            .sealed(&self.tools.git)
-            .arg("--no-replace-objects")
-            .arg("-C")
-            .arg(repo)
-            .args(["cat-file", "commit", sha])
-            .output()
-            .context("run git cat-file")?;
-        if !o.status.success() {
-            bail!(
-                "{sha} is not a commit in {} ({})",
-                repo.display(),
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-        }
-        let mut c = self.sealed(&self.tools.git);
-        c.arg("-C")
-            .arg(repo)
-            .args(["hash-object", "-t", "commit", "--stdin"]);
-        let h = self.piped(c, &o.stdout).context("run git hash-object")?;
-        let id = String::from_utf8_lossy(&h.stdout).trim().to_string();
-        if !h.status.success() || id != sha {
-            bail!("the object read for {sha} hashes to `{id}`, not to {sha}");
-        }
-        Ok(o.stdout)
+/// The raw commit object `sha` in `repo`, read in-process, refused unless its bytes hash to `sha`.
+///
+/// The repository is opened isolated (no system, global or user config, no environment), and the
+/// object is read from its object database directly, which knows no replacement objects. The
+/// bytes are hashed again in any case, so whatever is read stands for `sha` only if it is `sha`.
+pub fn raw(repo: &Path, sha: &str) -> Result<Vec<u8>> {
+    if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        bail!("`{sha}` is not a full commit id");
     }
+    let id = gix::ObjectId::from_hex(sha.as_bytes()).map_err(|e| e.into_error())?;
+    let git = gix::open_opts(
+        repo,
+        gix::open::Options::default().permissions(gix::open::Permissions::isolated()),
+    )
+    .with_context(|| format!("open {}", repo.display()))?;
+    let hash = git.object_hash();
+    let objects = gix::odb::at(git.common_dir().join("objects"), hash)
+        .with_context(|| format!("open the objects of {}", repo.display()))?;
+    let mut buf = Vec::new();
+    let data = gix::objs::Find::try_find(&objects, &id, &mut buf)
+        .map_err(|e| e.into_error())?
+        .ok_or_else(|| anyhow::anyhow!("{sha} is not an object in {}", repo.display()))?;
+    if data.kind != gix::objs::Kind::Commit {
+        bail!("{sha} is a {}, not a commit", data.kind);
+    }
+    let bytes = data.data.to_vec();
+    let hashed =
+        gix::objs::compute_hash(hash, gix::objs::Kind::Commit, &bytes).map_err(|e| e.into_error())?;
+    if hashed != id {
+        bail!("the object read for {sha} hashes to `{hashed}`, not to {sha}");
+    }
+    Ok(bytes)
+}
 
+impl Verifier {
     /// Did the pinned key sign commit `sha` of `repo`? `Ok` only when it did; the error says why
     /// not.
     pub fn verify(&self, repo: &Path, sha: &str) -> Result<Signed> {
-        // the programs run in this verifier's own directory: a relative path would mean another
-        let repo = repo
-            .canonicalize()
-            .with_context(|| format!("resolve {}", repo.display()))?;
-        let raw = self.raw(&repo, sha)?;
+        let raw = raw(repo, sha)?;
         let (payload, signature) = split(&raw).map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))?;
         let sig = self.dir.path().join(format!("{sha}.sig"));
         std::fs::write(&sig, &signature)?;
-        let mut c = self.sealed(&self.tools.ssh_keygen);
+        let mut c = self.sealed();
         c.args(["-Y", "verify", "-n", "git", "-f"])
             .arg(&self.allowed)
             .arg("-I")
