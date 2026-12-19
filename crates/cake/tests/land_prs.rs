@@ -1589,6 +1589,8 @@ fn a_land_is_marked_how_it_ended_and_its_sign_never_lands_again() {
     let o = w.apply_prs("7", &[]);
     assert!(all(&o).contains("already consumed by cake-land"), "{}", all(&o));
     assert_eq!(w.signatures(), signed);
+    // as chitin leaves it after that refused spend: final again, so it no longer pins the branch
+    w.pins_record(&first, "refused", pins_json(&w.pins_of("7")), "2099-01-01T00:00:00Z");
 
     w.sign_again();
     let o = w.apply_prs("7", &[]);
@@ -1825,6 +1827,8 @@ fn a_run_again_skips_what_landed_and_does_not_sign_a_current_head_twice() {
         all(&o)
     );
     assert_eq!(w.signatures(), 2);
+    // as chitin left it: ran, final, so it no longer pins the branches
+    w.pins_record(APPROVAL, "ran", pins_json(&w.pins_of("7,8")), "2099-01-01T00:00:00Z");
     w.sign_again();
     let o = w.apply_prs("7,8", &[]);
     assert!(o.status.success(), "{}", all(&o));

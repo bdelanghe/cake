@@ -2169,7 +2169,7 @@ impl Land {
         self.approved_branch(o, view)?;
         self.landable(view)?;
         if let Some(queued) = &o.queued_head
-            && !is_queued_head(self.ours(), o.number, &view.head, queued)
+            && !is_queued_head(&self.ours(), o.number, &view.head, queued)
         {
             return Err(stopped(format!(
                 "the head moved since it was queued: it is {} now, and the queue names {}",
@@ -2180,15 +2180,30 @@ impl Land {
         Ok(false)
     }
 
-    /// The commits this landing may treat as its own signed replacements of a queued head:
-    /// under `--approval`, only those this run signed; otherwise all this state directory
-    /// recorded.
-    fn ours(&self) -> &[Record] {
-        if self.under.is_some() {
-            &self.signed_now
-        } else {
-            &self.records
+    /// The commits this landing may treat as its own signed replacements of a queued head.
+    /// Under `--approval`: those this run signed, and an earlier run's record only where its
+    /// signed commit is exactly the head the sign pins for that pull request in this repository,
+    /// so a heads record can never make a commit the sign does not pin count as signed.
+    /// Otherwise: all this state directory recorded.
+    fn ours(&self) -> Vec<Record> {
+        if self.under.is_none() {
+            return self.records.clone();
         }
+        let repo = sign_lock::repo_key(&self.hub.repo);
+        let pinned = |r: &Record| {
+            self.approval_pins.as_ref().is_some_and(|pins| {
+                pins.iter()
+                    .any(|p| p.repo == repo && p.pr == Some(r.pr) && p.head == r.signed)
+            })
+        };
+        let mut ours = self.signed_now.clone();
+        ours.extend(
+            self.records
+                .iter()
+                .filter(|r| pinned(r) && !self.signed_now.contains(r))
+                .cloned(),
+        );
+        ours
     }
 
     fn approved_branch(&self, o: &Outcome, view: &View) -> std::result::Result<(), Stop> {
