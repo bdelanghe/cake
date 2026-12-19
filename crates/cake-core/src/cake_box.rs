@@ -583,26 +583,19 @@ struct Verdict {
     authorizes: Option<bool>,
     executor: Option<String>,
     outcome: Option<String>,
-    /// the ledger chitin spends in; only [`LEDGER`] is taken
+    /// the ledger chitin spends in; only [`crate::chitin_ledger::LEDGER`] is taken
     ledger: Option<String>,
     /// chitin's own parse of the block, when it sends one
     block: Option<serde_json::Value>,
     reason: String,
 }
 
-/// The one ledger a cake-box-push sign may be verified and spent in (chitin#273): chitin parses
-/// cake-box-push/v1 itself and spends every instance in it. Any other value, or none, refuses.
-const LEDGER: &str = "instances/v1";
-
-/// Refuses unless chitin's answer names [`LEDGER`] and, when it carries a `block`, that block is
+/// Refuses unless chitin's answer names chitin#273's one ledger ([`crate::chitin_ledger`], the
+/// check cake land and cake pr open call too; never a fallback) and, when it carries a `block`, that block is
 /// the one cake read from the same text ([`block_fields`]). Cake's own parse stays the check;
 /// chitin's must agree with it.
 fn chitin_agrees(v: &Verdict, text: &str, which: &str) -> Result<()> {
-    ensure!(
-        v.ledger.as_deref() == Some(LEDGER),
-        "chitin's {which} names the ledger {:?}, not {LEDGER:?}",
-        v.ledger
-    );
+    crate::chitin_ledger::require(v.ledger.as_deref(), which)?;
     if let Some(theirs) = &v.block {
         let ours = block_fields(text)?;
         let same = theirs.as_object().is_some_and(|t| {
@@ -2214,16 +2207,16 @@ exit 2
 
     #[test]
     fn a_verify_without_the_instances_ledger_refuses_unspent() {
-        bad_verify(|v| drop(v.as_object_mut().unwrap().remove("ledger")), "names the ledger None");
-        bad_verify(|v| v["ledger"] = Value::Null, "names the ledger None");
-        bad_verify(|v| v["ledger"] = json!("intents/v0"), "names the ledger Some(\"intents/v0\")");
+        bad_verify(|v| drop(v.as_object_mut().unwrap().remove("ledger")), "names no ledger");
+        bad_verify(|v| v["ledger"] = Value::Null, "names no ledger");
+        bad_verify(|v| v["ledger"] = json!("intents/v0"), "names the ledger \"intents/v0\"");
         bad_verify(|v| v["ledger"] = json!("instances/v2"), "not \"instances/v1\"");
-        bad_verify(|v| v["ledger"] = json!(1), "names the ledger None");
+        bad_verify(|v| v["ledger"] = json!(1), "names no ledger");
     }
 
     #[test]
     fn a_spend_without_the_instances_ledger_refuses_spent() {
-        bad_spend(|c| drop(c.as_object_mut().unwrap().remove("ledger")), "chitin's spend names the ledger None");
+        bad_spend(|c| drop(c.as_object_mut().unwrap().remove("ledger")), "chitin's spend names no ledger");
         bad_spend(|c| c["ledger"] = json!("intents/v0"), "chitin's spend names the ledger");
         bad_spend(|c| c["ledger"] = json!(""), "chitin's spend names the ledger");
     }
