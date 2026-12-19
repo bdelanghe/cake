@@ -32,7 +32,25 @@ _REPOS = {
     "aarch64-apple-darwin": "rust_darwin_aarch64",
 }
 
+# Network is opt-in: these repos download only when the build names --config=cargo
+# (which sets --repo_env=CAKE_CARGO_FETCH=1). Without it they are stubs whose ROOT
+# fails to build with a message, so plain Bazel resolution never fetches Rust or crates.
+_GATE = "CAKE_CARGO_FETCH"
+
+def _stub(rctx, what):
+    rctx.file("BUILD.bazel", """package(default_visibility = ["//visibility:public"])
+genrule(
+    name = "stub",
+    outs = ["ROOT"],
+    cmd = "echo '{what}: not fetched. Run with --config=cargo (it downloads the pinned Rust toolchain and the crates).' >&2; exit 1",
+)
+filegroup(name = "files", srcs = ["ROOT"])
+""".format(what = what))
+
 def _rust_dist_impl(rctx):
+    if rctx.getenv(_GATE) != "1":
+        _stub(rctx, "The Rust toolchain " + rctx.attr.triple)
+        return
     triple = rctx.attr.triple
     sysroot = rctx.path("sysroot")
     for name, sha in _COMPONENTS[triple].items():
@@ -64,6 +82,9 @@ rust_dist = repository_rule(
 )
 
 def _cargo_vendor_impl(rctx):
+    if rctx.getenv(_GATE) != "1":
+        _stub(rctx, "The vendored crates")
+        return
     cargo = rctx.path(Label("@{}//:ROOT".format(rctx.attr.host_toolchain))).dirname.get_child("sysroot").get_child("bin").get_child("cargo")
     ws = rctx.path(Label("@@//:Cargo.toml")).dirname
     rctx.watch(Label("@@//:Cargo.lock"))
