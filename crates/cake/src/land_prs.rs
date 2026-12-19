@@ -471,8 +471,8 @@ struct IntentVerdict {
     reason: Option<String>,
     signer: Option<String>,
     text_sha256: Option<String>,
-    /// chitin#271's typed outcome: `verified`, `consumed-by-you` or `refused:<check>`
-    outcome: Option<String>,
+    /// chitin#273: on a spend, who spent it (`{executor, at}`); cake's spend names `cake-land`
+    consumed: Option<Consumed>,
     /// chitin#273: true only on a successful `--consume`; a read-only verify never authorizes
     authorizes: Option<bool>,
     /// chitin#273: the `cake-land/v1` block as chitin read it from the signed text
@@ -480,6 +480,11 @@ struct IntentVerdict {
     /// chitin#273: the ledger the sign is verified and spent in; only
     /// [`cake_core::chitin_ledger::LEDGER`] is taken, never a fallback
     ledger: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Consumed {
+    executor: String,
 }
 
 /// chitin's reading of the block (chitin#273, src/land-block.ts), in its field order.
@@ -864,7 +869,8 @@ fn read_back(
 /// 1. `chitin intent verify <id> --subject ... --consume cake-land`: chitin re-checks the
 ///    signature, subjects, expiry, withdrawal and a fresh read of the pins, then creates the
 ///    consume marker exclusively under its per-id lock. A second consume, by anyone, refuses.
-///    This is the step that makes the spend once-only; only the outcome `consumed-by-you` passes.
+///    This is the step that makes the spend once-only; only a spend that says it authorizes,
+///    names chitin#273's ledger and names `cake-land` as its executor passes.
 /// 2. `chitin pins mark <id> running`, then read the record back: it must say `running`. chitin
 ///    accepts pending→running and running→running too, so the "only approved" rule is cake's read
 ///    in [`verify_approval`] just before, not an atomic step at chitin; the consume in 1 is what
@@ -906,32 +912,42 @@ fn spend_approval(
         let reason = verdict.reason.unwrap_or_else(|| command_detail(&output));
         return Err(refuse(format!("chitin did not spend it: {reason}")));
     }
-    if verdict.outcome.as_deref() != Some("consumed-by-you") {
-        return Err(refuse(format!(
-            "chitin's outcome is {}, not consumed-by-you (a chitin without the typed outcome, chitin#271, cannot spend a sign for cake)",
-            verdict.outcome.as_deref().unwrap_or("missing")
-        )));
-    }
+    // From here chitin has spent the sign. Every refusal below loses it with nothing landed, so
+    // each one says so in the same words. None of them can be checked before the spend: the
+    // read-only verify already required chitin#273's ledger, so these fire only when chitin's
+    // spend answer contradicts its own verify (another binary, a changed state between the calls).
+    let spent = |why: String| {
+        anyhow::anyhow!(
+            "approval {id}: sign spent, nothing landed, needs a fresh sign: {why}. Nothing was signed; a land spends its sign when it begins, so this needs a new sign"
+        )
+    };
     if verdict.authorizes != Some(true) {
-        return Err(refuse(format!(
+        return Err(spent(format!(
             "chitin's spend does not say it authorizes (authorizes is {}; chitin#273)",
             verdict
                 .authorizes
                 .map_or("missing".to_string(), |a| a.to_string())
         )));
     }
+    let by = verdict.consumed.as_ref().map(|c| c.executor.as_str());
+    if by != Some(CONSUMER) {
+        return Err(spent(format!(
+            "chitin's spend names the executor {}, not {CONSUMER} (chitin#273's consumed.executor)",
+            by.unwrap_or("missing")
+        )));
+    }
     // spent, but in which ledger: only chitin#273's one ledger is taken, never a fallback
     if let Err(e) = cake_core::chitin_ledger::require(verdict.ledger.as_deref(), "spend") {
-        return Err(refuse(format!("spent at chitin, but {e:#}")));
+        return Err(spent(format!("spent at chitin, but {e:#}")));
     }
     if let Err(e) = block_agrees(id, verdict.block.as_ref(), &verified.block) {
-        return Err(refuse(format!("spent at chitin, but {e:#}")));
+        return Err(spent(format!("spent at chitin, but {e:#}")));
     }
     if verdict.id != id
         || verdict.signer != verified.identity.signer
         || verdict.text_sha256.as_deref() != Some(verified.text_sha256.as_str())
     {
-        return Err(refuse(
+        return Err(spent(
             "chitin spent a sign whose id, signer or text differs from the one verified".into(),
         ));
     }
@@ -939,20 +955,20 @@ fn spend_approval(
     // chitin's consume marker and pins record say now (a restored chitin state, an ABA replay)
     if let Err(e) = spend_once(id, &verified.text_sha256) {
         settle(chitin, id, "refused", "cake's spent ledger already holds this signed text", rec);
-        return Err(refuse(format!("spent at chitin, but {e:#}")));
+        return Err(spent(format!("spent at chitin, but {e:#}")));
     }
     // voided after the verify: the void list is read again now that the spend has returned
     if let Err(e) = not_void_now(id) {
         settle(chitin, id, "refused", "voided before cake land began", rec);
-        return Err(refuse(format!("spent at chitin, but {e:#}")));
+        return Err(spent(format!("spent at chitin, but {e:#}")));
     }
     mark(chitin, id, "running", "cake land began")
-        .map_err(|e| refuse(format!("spent at chitin, but not marked running: {e:#}")))?;
+        .map_err(|e| spent(format!("spent at chitin, but not marked running: {e:#}")))?;
     match read_back(id, queue, one_at_a_time, verified) {
         Ok(pins) => Ok(pins),
         Err(e) => {
             settle(chitin, id, "refused", "cake land refused its sign on the read-back", rec);
-            Err(refuse(format!("spent at chitin, but {e:#}")))
+            Err(spent(format!("spent at chitin, but {e:#}")))
         }
     }
 }

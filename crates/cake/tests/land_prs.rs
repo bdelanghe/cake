@@ -198,7 +198,7 @@ const OTHER_APPROVAL: &str = "abcdef012346";
 ///   content, `approved/instances/<sha256("chitin-approval-instance\0" from "\0" nonce)>` from
 ///   the approval record's frame, made exclusively (mkdir is atomic). A second consume of the
 ///   same content, by anyone and under any id (a record re-filed under a new id), is refused;
-///   only then does it answer `consumed-by-you` (an `old-chitin` file leaves the outcome out).
+///   only then does it answer `consumed: {executor}` (an `old-chitin` file leaves it out).
 /// - `withdraw <id>` appends `<id>  # withdrawn ...` to CAKE_VOID_APPROVALS, then writes the
 ///   withdrawal: the ledger entry (if no spend made it first) and the pins record `withdrawn`.
 /// - `pins mark` moves the record in CAKE_SIGN_PINS forward only, as chitin's markPinsHeld does: a
@@ -265,14 +265,15 @@ case "$1 $2" in
         if [ -e "$S/void-at-consume" ]; then echo "$id  # voided as it was spent" >> "$CAKE_VOID_APPROVALS"; fi
         v="$S/$id-verdict.json"
         [ -e "$S/consume-verdict" ] && v="$S/consume-verdict"
+        C="\"consumed\":{\"executor\":\"$consume\"},"
         if [ -e "$S/old-chitin" ]; then
-            cat "$v"
+            sed "s|^{|{\"authorizes\":true,\"ledger\":\"$L\",|" "$v"
         elif [ -e "$S/no-authorizes" ]; then
-            sed "s|^{|{\"outcome\":\"consumed-by-you\",\"ledger\":\"$L\",|" "$v"
+            sed "s|^{|{$C\"ledger\":\"$L\",|" "$v"
         elif [ -e "$S/no-ledger-consume" ]; then
-            sed 's/^{/{"outcome":"consumed-by-you","authorizes":true,/' "$v"
+            sed "s|^{|{$C\"authorizes\":true,|" "$v"
         else
-            sed "s|^{|{\"outcome\":\"consumed-by-you\",\"authorizes\":true,\"ledger\":\"$L\",|" "$v"
+            sed "s|^{|{$C\"authorizes\":true,\"ledger\":\"$L\",|" "$v"
         fi
         ;;
     'withdraw '*)
@@ -1542,11 +1543,14 @@ fn a_spend_chitin_does_not_make_refuses_before_any_signature() {
         format!("--subject\ngit:{}\n--consume\ncake-land\n--json\n", w.heads_of(7))
     );
 
-    // a chitin without the typed outcome (before chitin#271) spends it but is not believed
+    // a spend that does not name cake's executor spends it but is not believed: the sign is
+    // lost with nothing landed, and the refusal says so
     std::fs::write(state.join("old-chitin"), "").unwrap();
     let o = w.apply_prs("7", &[]);
     assert!(
-        !o.status.success() && all(&o).contains("not consumed-by-you"),
+        !o.status.success()
+            && all(&o).contains("sign spent, nothing landed, needs a fresh sign")
+            && all(&o).contains("names the executor missing, not cake-land"),
         "{}",
         all(&o)
     );
@@ -2784,7 +2788,7 @@ fn withdraw(w: &World, id: &str) -> Output {
 
 /// A verifier that answers yes to everything for sign `id` (`--chitin` is the caller's to
 /// choose): its verdict names Bobby, the text's digest, the block as read from `text`, and on a
-/// spend `consumed-by-you` and `authorizes`. Its `pins mark` changes nothing.
+/// spend `consumed` by cake-land and `authorizes`. Its `pins mark` changes nothing.
 fn yes_chitin(w: &World, id: &str, block_id: &str, text: &str) -> PathBuf {
     let v = w.dir.join("yes");
     std::fs::create_dir_all(&v).unwrap();
@@ -2806,7 +2810,7 @@ fn yes_chitin(w: &World, id: &str, block_id: &str, text: &str) -> PathBuf {
 case "$1 $2" in
     'intent verify')
         case "$*" in
-            *--consume*) sed 's/^{{/{{"outcome":"consumed-by-you","authorizes":true,"ledger":"instances\/v1",/' "{v}/$3.json" ;;
+            *--consume*) sed 's/^{{/{{"consumed":{{"executor":"cake-land"}},"authorizes":true,"ledger":"instances\/v1",/' "{v}/$3.json" ;;
             *) sed 's/^{{/{{"authorizes":false,"ledger":"instances\/v1",/' "{v}/$3.json" ;;
         esac ;;
     'pins mark') echo "$3 $4" ;;
