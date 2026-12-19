@@ -1,0 +1,445 @@
+//! The programs cake runs by one exact path on its signed and landing paths, fixed when cake is
+//! built: the nix build (flake.nix, cake#441) sets `CAKE_GIT_BIN`, `CAKE_GH_BIN` and
+//! `CAKE_SSH_BIN` to store paths, and they are compiled in here. Nothing at run time chooses
+//! them: no PATH, no profile under the home, no fallback.
+//!
+//! Each baked value is checked before it is used, and anything else refuses, naming the
+//! variable. A value must be absolute, under `/nix/store/`, free of `..`, whitespace and control
+//! characters, and name an executable regular file; symlinks are followed only while they stay
+//! in the store. A cake built without a value (a plain `cargo build`) refuses: "this cake was
+//! built without its pinned git; build it with nix".
+//!
+//! A test build (cake-core's own unit tests, or feature `test-tools`, which only cake's tests turn
+//! on: its dev-dependency and its `test-signers`) takes the program from the caller's `PATH`
+//! instead, baked or not, so the offline tests run their stand-ins; it also lets the test's own
+//! git configuration and identity through ([`git_env`]). The packaged binary never has that
+//! feature, so it reads no variable for any of this.
+
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Result, anyhow, bail};
+
+/// Where every pinned program must live.
+pub const STORE: &str = "/nix/store";
+
+/// git's store path, as the nix build compiled it in.
+pub const GIT: Option<&str> = option_env!("CAKE_GIT_BIN");
+
+/// gh's store path, as the nix build compiled it in.
+pub const GH: Option<&str> = option_env!("CAKE_GH_BIN");
+
+/// ssh's store path, as the nix build compiled it in.
+pub const SSH: Option<&str> = option_env!("CAKE_SSH_BIN");
+
+/// Whether this is a test build (cake-core's own tests, or feature `test-tools`, which only the
+/// tests' dev-dependencies and cake's `test-signers` turn on): only then are stand-ins (a PATH
+/// lookup, `CAKE_GH`) honoured. The packaged binary is never one.
+pub const STAND_INS: bool = cfg!(any(test, feature = "test-tools"));
+
+/// The most symlinks followed from a baked path.
+const MAX_LINKS: usize = 40;
+
+/// `value` (the baked `var`) checked against `store`: the path of an executable regular file in
+/// the store, or the refusal, which names `var`.
+pub fn check(var: &str, value: Option<&str>, store: &Path) -> Result<PathBuf> {
+    let name = var
+        .trim_start_matches("CAKE_")
+        .trim_end_matches("_BIN")
+        .to_ascii_lowercase();
+    let Some(v) = value.filter(|v| !v.is_empty()) else {
+        bail!("this cake was built without its pinned {name}; build it with nix ({var} is not set)");
+    };
+    if v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("{var} holds whitespace or a control character; build cake with nix");
+    }
+    let p = Path::new(v);
+    if !p.is_absolute() {
+        bail!("{var} is {v:?}, which is not an absolute path; build cake with nix");
+    }
+    if p.components().any(|c| c == Component::ParentDir) {
+        bail!("{var} is {v:?}, which holds `..`; build cake with nix");
+    }
+    if !in_store(p, store) {
+        bail!("{var} is {v:?}, which is not under {}/; build cake with nix", store.display());
+    }
+    let mut at = p.to_path_buf();
+    let mut hops = 0;
+    loop {
+        let m = std::fs::symlink_metadata(&at)
+            .map_err(|e| anyhow!("{var} names {}, which is not there ({e}); build cake with nix", at.display()))?;
+        if !m.file_type().is_symlink() {
+            break;
+        }
+        hops += 1;
+        if hops > MAX_LINKS {
+            bail!("{var}: more than {MAX_LINKS} symlinks from {v:?}; build cake with nix");
+        }
+        let to = std::fs::read_link(&at)?;
+        let next = lexical(&if to.is_absolute() {
+            to
+        } else {
+            at.parent().unwrap_or(store).join(to)
+        });
+        if !in_store(&next, store) {
+            bail!(
+                "{var}: {} links to {}, which is not under {}/; build cake with nix",
+                at.display(),
+                next.display(),
+                store.display()
+            );
+        }
+        at = next;
+    }
+    // a directory on the way may itself be a link: where the file really is must be the store too
+    let real = at.canonicalize()?;
+    let real_store = store.canonicalize()?;
+    if !in_store(&real, &real_store) {
+        bail!("{var}: {v:?} resolves to {}, which is not under {}/; build cake with nix", real.display(), store.display());
+    }
+    let m = std::fs::metadata(&real)?;
+    use std::os::unix::fs::PermissionsExt;
+    if !m.is_file() {
+        bail!("{var}: {} is not a regular file; build cake with nix", real.display());
+    }
+    if m.permissions().mode() & 0o111 == 0 {
+        bail!("{var}: {} is not executable; build cake with nix", real.display());
+    }
+    Ok(real)
+}
+
+/// Is `p` strictly inside `store` (lexically)?
+fn in_store(p: &Path, store: &Path) -> bool {
+    p != store && p.starts_with(store)
+}
+
+/// `p` with `.` dropped and each `..` taking off the component before it: a link's target as a
+/// path, without reading the disk.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn resolve(var: &str, baked: Option<&'static str>, bare: &str) -> Result<PathBuf> {
+    #[cfg(any(test, feature = "test-tools"))]
+    {
+        // the stand-in the test put first on its PATH, found here (the sealed child's own PATH is
+        // the system's alone, so a bare name would not find it there)
+        let _ = (var, baked);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        return Ok(std::env::split_paths(&path)
+            .map(|d| d.join(bare))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from(bare)));
+    }
+    #[cfg(not(any(test, feature = "test-tools")))]
+    {
+        let _ = bare;
+        check(var, baked, Path::new(STORE))
+    }
+}
+
+/// git's pinned path, or the refusal.
+pub fn git() -> Result<PathBuf> {
+    resolve("CAKE_GIT_BIN", GIT, "git")
+}
+
+/// gh's pinned path, or the refusal.
+pub fn gh() -> Result<PathBuf> {
+    resolve("CAKE_GH_BIN", GH, "gh")
+}
+
+/// ssh's pinned path, or the refusal.
+pub fn ssh() -> Result<PathBuf> {
+    resolve("CAKE_SSH_BIN", SSH, "ssh")
+}
+
+/// A `Command` for the pinned git.
+pub fn git_command() -> Result<Command> {
+    Ok(Command::new(git()?))
+}
+
+/// What every sealed child of a pinned tool starts from, after `env_clear`: `HOME` (`home`, the
+/// account's, from the password database, never the caller's), a `PATH` of the system's own
+/// directories only (the tools are run by their pinned paths and look nothing up), and the C
+/// locale. None of the caller's variables (`GIT_*`, `GH_*`, `GITHUB_TOKEN`, `XDG_*`, `BASH_ENV`,
+/// `ENV`, `LD_PRELOAD`, `DYLD_*`, its `PATH`, its `HOME`) reaches one.
+pub fn base_env(home: &Path) -> Vec<(String, OsString)> {
+    vec![
+        ("HOME".to_string(), home.as_os_str().to_os_string()),
+        ("PATH".to_string(), OsString::from("/usr/bin:/bin")),
+        ("LANG".to_string(), OsString::from("C")),
+        ("LC_ALL".to_string(), OsString::from("C")),
+    ]
+}
+
+/// A sealed git's: [`base_env`], no system and no global configuration (the repository's own is
+/// the only one read), no prompt, no replacement objects.
+///
+/// A test build (cake-core's own tests, or feature `test-tools`) then lets the test's own
+/// `HOME`, `GIT_CONFIG_GLOBAL` and author and committer variables through, when set: the tests
+/// name their identity and signing key that way, and a CI runner's account has neither. A build
+/// that is not a test reads no variable here.
+pub fn git_env(home: &Path) -> Vec<(String, OsString)> {
+    let mut e = base_env(home);
+    for (k, v) in [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ] {
+        e.push((k.to_string(), OsString::from(v)));
+    }
+    #[cfg(any(test, feature = "test-tools"))]
+    for k in [
+        "HOME",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "GIT_COMMITTER_DATE",
+    ] {
+        if let Some(v) = std::env::var_os(k).filter(|v| !v.is_empty()) {
+            e.retain(|(n, _)| n != k);
+            e.push((k.to_string(), v));
+        }
+    }
+    e
+}
+
+/// The pinned git, sealed: the caller's environment cleared, then [`git_env`] alone.
+pub fn sealed_git(home: &Path) -> Result<Command> {
+    let mut c = git_command()?;
+    c.env_clear().envs(git_env(home));
+    Ok(c)
+}
+
+/// One setting of the user's own (`user.signingkey`, `user.name`, `user.email`), read alone by
+/// the sealed git in `repo` with only `GIT_CONFIG_GLOBAL` lifted, so `<home>/.gitconfig`,
+/// `<home>/.config/git/config` and the repository's own configuration are read, the
+/// repository's winning, as git itself would pick it. `None` when it is not set. The value is
+/// handed back for `-c <key>=<value>`; the call it goes to reads no global configuration.
+pub fn user_setting(repo: &Path, home: &Path, key: &str) -> Result<Option<String>> {
+    let mut c = sealed_git(home)?;
+    #[cfg(not(any(test, feature = "test-tools")))]
+    c.env_remove("GIT_CONFIG_GLOBAL");
+    let o = c
+        .arg("-C")
+        .arg(repo)
+        .args(["config", "--get", key])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| anyhow!("run git config --get {key}: {e}"))?;
+    match o.status.code() {
+        Some(0) => {}
+        // git config --get: 1 is "not set"; anything else is an error, never "not set"
+        Some(1) => return Ok(None),
+        _ => bail!(
+            "git config --get {key}: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+    }
+    let v = String::from_utf8(o.stdout).map_err(|_| anyhow!("{key} is not text"))?;
+    let v = v.strip_suffix('\n').unwrap_or(&v);
+    if v.is_empty() {
+        return Ok(None);
+    }
+    if v.chars().any(char::is_control) || v.len() > 4096 {
+        bail!("{key} holds a control character or is too long");
+    }
+    Ok(Some(v.to_string()))
+}
+
+/// What a signing `git commit-tree -S` takes from outside the repository, as `-c` options: the
+/// user's own `user.signingkey` (required) and, when set, `user.name` and `user.email`. Nothing
+/// else of the global configuration is used.
+pub fn signing_identity_args(repo: &Path, home: &Path) -> Result<Vec<String>> {
+    let mut out = vec![];
+    for key in ["user.name", "user.email", "user.signingkey"] {
+        match user_setting(repo, home, key)? {
+            Some(v) => out.extend(["-c".to_string(), format!("{key}={v}")]),
+            None if key == "user.signingkey" => {
+                bail!("git names no signing key (user.signingkey); nothing was signed")
+            }
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+/// git's one credential helper for github.com, as `-c` options: the inherited helper list is
+/// emptied, then the pinned gh alone (`gh auth git-credential`). (The store path holds no
+/// whitespace or quote: [`check`].)
+pub fn credential_args() -> Result<Vec<String>> {
+    let gh = gh()?;
+    let gh = gh.to_string_lossy();
+    if gh.contains('\'') {
+        bail!("{gh}: a path with a quote in it is not used as git's credential helper");
+    }
+    Ok(vec![
+        "-c".to_string(),
+        "credential.helper=".to_string(),
+        "-c".to_string(),
+        format!("credential.https://github.com.helper=!'{gh}' auth git-credential"),
+    ])
+}
+
+/// The caller's ssh agent socket, for the one call that needs it (a signing or a transport).
+pub fn ssh_auth_sock() -> Option<(&'static str, OsString)> {
+    std::env::var_os("SSH_AUTH_SOCK")
+        .filter(|v| !v.is_empty())
+        .map(|v| ("SSH_AUTH_SOCK", v))
+}
+
+/// A sealed git that may reach a remote: [`sealed_git`], the pinned gh as its one credential
+/// helper, the pinned ssh as `GIT_SSH_COMMAND`, and the agent socket.
+pub fn transport_git(home: &Path) -> Result<Command> {
+    let mut c = sealed_git(home)?;
+    c.args(credential_args()?)
+        .env("GIT_SSH_COMMAND", git_ssh_command("")?);
+    if let Some((k, v)) = ssh_auth_sock() {
+        c.env(k, v);
+    }
+    Ok(c)
+}
+
+/// git's `GIT_SSH_COMMAND` for the pinned ssh, with `options` after it: git runs that ssh and
+/// no ssh on PATH. (The store path holds no whitespace: [`check`].)
+pub fn git_ssh_command(options: &str) -> Result<String> {
+    let ssh = ssh()?;
+    Ok(if options.is_empty() {
+        ssh.display().to_string()
+    } else {
+        format!("{} {options}", ssh.display())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A store with `x-git/bin/git` (executable), `x-git/bin/plain` (not executable),
+    /// `x-git/bin/dir`, `x-git/bin/rel` -> `../libexec/git`, and an executable outside it.
+    fn store() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let s = d.path().join("store");
+        let bin = s.join("x-git/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(s.join("x-git/libexec")).unwrap();
+        std::fs::create_dir_all(bin.join("dir")).unwrap();
+        let exe = |p: &Path| {
+            std::fs::write(p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        exe(&bin.join("git"));
+        exe(&s.join("x-git/libexec/git"));
+        std::fs::write(bin.join("plain"), "").unwrap();
+        std::fs::set_permissions(bin.join("plain"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink("../libexec/git", bin.join("rel")).unwrap();
+        let outside = d.path().join("evil");
+        exe(&outside);
+        std::os::unix::fs::symlink(&outside, bin.join("out")).unwrap();
+        (d, s, outside)
+    }
+
+    fn refused(value: Option<&str>, store: &Path) -> String {
+        format!("{:#}", check("CAKE_GIT_BIN", value, store).unwrap_err())
+    }
+
+    #[test]
+    fn a_baked_store_path_to_an_executable_is_taken() {
+        let (_d, s, _) = store();
+        let p = format!("{}/x-git/bin/git", s.display());
+        assert!(check("CAKE_GIT_BIN", Some(&p), &s).unwrap().ends_with("x-git/bin/git"));
+    }
+
+    #[test]
+    fn a_link_that_stays_in_the_store_is_followed() {
+        let (_d, s, _) = store();
+        let p = format!("{}/x-git/bin/rel", s.display());
+        assert!(check("CAKE_GIT_BIN", Some(&p), &s).unwrap().ends_with("x-git/libexec/git"));
+    }
+
+    #[test]
+    fn a_tool_not_compiled_in_is_refused() {
+        let s = Path::new(STORE);
+        for missing in [None, Some("")] {
+            let e = refused(missing, s);
+            assert!(e.starts_with("this cake was built without its pinned git; build it with nix"), "{e}");
+            assert!(e.contains("CAKE_GIT_BIN"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_relative_path_is_refused() {
+        let e = refused(Some("nix/store/x-git/bin/git"), Path::new(STORE));
+        assert!(e.contains("CAKE_GIT_BIN") && e.contains("not an absolute path"), "{e}");
+    }
+
+    #[test]
+    fn a_path_outside_the_store_is_refused() {
+        let e = refused(Some("/usr/bin/git"), Path::new(STORE));
+        assert!(e.contains("CAKE_GIT_BIN") && e.contains("not under /nix/store/"), "{e}");
+        let e = refused(Some("/nix/store"), Path::new(STORE));
+        assert!(e.contains("not under /nix/store/"), "{e}");
+    }
+
+    #[test]
+    fn a_path_with_dot_dot_is_refused() {
+        let e = refused(Some("/nix/store/x-git/../../usr/bin/git"), Path::new(STORE));
+        assert!(e.contains("CAKE_GIT_BIN") && e.contains("`..`"), "{e}");
+    }
+
+    #[test]
+    fn a_path_with_whitespace_is_refused() {
+        let e = refused(Some("/nix/store/x-git/bin/git --upload-pack=evil"), Path::new(STORE));
+        assert!(e.contains("CAKE_GIT_BIN") && e.contains("whitespace"), "{e}");
+    }
+
+    #[test]
+    fn a_path_with_a_control_character_is_refused() {
+        let e = refused(Some("/nix/store/x-git/bin/git\u{1b}"), Path::new(STORE));
+        assert!(e.contains("CAKE_GIT_BIN") && e.contains("control character"), "{e}");
+    }
+
+    #[test]
+    fn a_path_that_is_not_there_is_refused() {
+        let (_d, s, _) = store();
+        let e = refused(Some(&format!("{}/x-git/bin/none", s.display())), &s);
+        assert!(e.contains("CAKE_GIT_BIN") && e.contains("not there"), "{e}");
+    }
+
+    #[test]
+    fn a_directory_is_refused() {
+        let (_d, s, _) = store();
+        let e = refused(Some(&format!("{}/x-git/bin/dir", s.display())), &s);
+        assert!(e.contains("CAKE_GIT_BIN") && e.contains("not a regular file"), "{e}");
+    }
+
+    #[test]
+    fn a_file_that_is_not_executable_is_refused() {
+        let (_d, s, _) = store();
+        let e = refused(Some(&format!("{}/x-git/bin/plain", s.display())), &s);
+        assert!(e.contains("CAKE_GIT_BIN") && e.contains("not executable"), "{e}");
+    }
+
+    #[test]
+    fn a_link_that_leaves_the_store_is_refused() {
+        let (_d, s, _) = store();
+        let e = refused(Some(&format!("{}/x-git/bin/out", s.display())), &s);
+        assert!(e.contains("CAKE_GIT_BIN") && e.contains("links to"), "{e}");
+    }
+}

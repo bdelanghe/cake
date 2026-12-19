@@ -728,11 +728,14 @@ pub fn classify_all(p: &Policy, changes: &[Change], clk: Clock) -> Vec<Hit> {
 /// The run's changes, read from the local repo: `git diff -M --name-status base head`, and each
 /// file's text at both ends.
 pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Change>> {
+    // the pinned git, sealed: none of the caller's environment, no system or global configuration
+    let home = crate::account_home()?;
     let git = |a: &[&str]| -> Result<std::process::Output> {
-        Ok(std::process::Command::new("git")
+        Ok(cake_core::pinned_tools::sealed_git(&home)?
             .arg("-C")
             .arg(repo)
             .args(a)
+            .stdin(std::process::Stdio::null())
             .output()?)
     };
     for s in [base, head] {

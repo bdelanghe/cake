@@ -209,9 +209,7 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
     if let Some(b) = &t.from_box {
         from_box(t, b)?;
     }
-    let o = Command::new("git")
-        .arg("-C")
-        .arg(&t.clone)
+    let o = sealed_git(&t.clone)?
         .arg("show")
         .arg(format!("{}:{}", t.wip, t.plan.display()))
         .output()?;
@@ -232,15 +230,13 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
 fn committed_pins(t: &Target) -> Result<Option<Vec<u8>>> {
     let path = t.plan.parent().unwrap_or(Path::new("")).join("cake.pins");
     let spec = format!("{}:{}", t.wip, path.display());
-    let has = Command::new("git")
-        .arg("-C")
-        .arg(&t.clone)
+    let has = sealed_git(&t.clone)?
         .args(["cat-file", "-e", &spec])
         .output()?;
     if !has.status.success() {
         return Ok(None);
     }
-    let o = Command::new("git").arg("-C").arg(&t.clone).args(["show", &spec]).output()?;
+    let o = sealed_git(&t.clone)?.args(["show", &spec]).output()?;
     if !o.status.success() {
         bail!(
             "the pins {} cannot be read from the pinned wip {} in {}: {}",
@@ -263,8 +259,16 @@ pub struct WipBox {
     pub branch: String,
 }
 
+/// The pinned git in `dir`, sealed (`cake_core::pinned_tools::sealed_git`): none of the caller's
+/// environment, no system or global configuration.
+fn sealed_git(dir: &Path) -> Result<Command> {
+    let mut c = cake_core::pinned_tools::sealed_git(&crate::account_home()?)?;
+    c.arg("-C").arg(dir).stdin(std::process::Stdio::null());
+    Ok(c)
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    let o = sealed_git(dir)?.args(args).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -374,7 +378,8 @@ fn from_box(t: &Target, b: &WipBox) -> Result<()> {
 /// the limits `from_box` describes: file, ssh and https only, no prompt, no stall past
 /// `BOX_FETCH_DEADLINE`. `what` names `from` in an error.
 fn fetch(t: &Target, from: &str, what: &str, branch: &str, kept: &str) -> Result<()> {
-    let mut fetch = Command::new("git");
+    // the pinned git, sealed, with the pinned gh as its one credential helper and the pinned ssh
+    let mut fetch = cake_core::pinned_tools::transport_git(&crate::account_home()?)?;
     fetch
         .arg("-C")
         .arg(&t.clone)
@@ -387,7 +392,9 @@ fn fetch(t: &Target, from: &str, what: &str, branch: &str, kept: &str) -> Result
         .env("GIT_TERMINAL_PROMPT", "0")
         .env(
             "GIT_SSH_COMMAND",
-            "ssh -oBatchMode=yes -oConnectTimeout=10 -oServerAliveInterval=10 -oServerAliveCountMax=3",
+            cake_core::pinned_tools::git_ssh_command(
+                "-oBatchMode=yes -oConnectTimeout=10 -oServerAliveInterval=10 -oServerAliveCountMax=3",
+            )?,
         )
         .stdin(std::process::Stdio::null());
     let Some((status, stderr)) = run_within(fetch, BOX_FETCH_DEADLINE)? else {
