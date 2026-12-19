@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cut::Cut;
-use crate::resolve::resolve;
-use crate::{selector, tree};
+use crate::diff::Unit;
+use crate::resolve::{Owned, resolve};
+use crate::{diff, selector, tree};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
@@ -43,6 +44,61 @@ impl Lock {
     }
 }
 
+/// The cut's own invariant, counted: base..wip's changed lines (a unit with no lines, such as a
+/// binary or a rename, is one), and how many each owner holds: each slice in plan order, then
+/// the fridge. A cake that ices holds every line in exactly one owner, so the owners' counts add
+/// up to `lines` and nothing is left over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Coverage {
+    pub lines: usize,
+    pub held: Vec<(String, usize)>,
+}
+
+impl Coverage {
+    /// Count what `owned` holds of `us`, in `cut`'s plan order, then the fridge.
+    pub fn of(us: &[Unit], owned: &Owned, cut: &Cut) -> Coverage {
+        let atoms = |u: &Unit| diff::lines(u).len().max(1);
+        let lines = us.iter().map(atoms).sum();
+        let mut order: Vec<String> = cut.slices.iter().map(|s| s.id.clone()).collect();
+        order.push("fridge".into());
+        for o in owned.keys() {
+            if !order.contains(o) {
+                order.push(o.clone());
+            }
+        }
+        let held = order
+            .into_iter()
+            .map(|o| {
+                let n = owned.get(&o).map_or(0, |is| {
+                    is.iter()
+                        .map(|&i| match owned.split(i) {
+                            Some(os) => os.iter().filter(|x| **x == o).count(),
+                            None => atoms(&us[i]),
+                        })
+                        .sum()
+                });
+                (o, n)
+            })
+            .collect();
+        Coverage { lines, held }
+    }
+
+    /// The lines the owners hold, all together.
+    pub fn held_total(&self) -> usize {
+        self.held.iter().map(|(_, n)| n).sum()
+    }
+
+    /// Lines no owner holds: 0 for a cake that ices.
+    pub fn left_over(&self) -> usize {
+        self.lines.saturating_sub(self.held_total())
+    }
+
+    /// Every line in exactly one owner: the owners' counts add up to the lines, no more, no less.
+    pub fn exact(&self) -> bool {
+        self.held_total() == self.lines
+    }
+}
+
 /// Ice the cake: `Ok(lock)` when iced; `Err(reasons)` (the crumbs and problems) when not. The
 /// slices' named selectors are resolved over the diff first, unless `cut` already carries them.
 pub fn ice(
@@ -52,9 +108,21 @@ pub fn ice(
     plan_text: &str,
     cut: &Cut,
 ) -> Result<Lock, Vec<String>> {
+    ice_counted(repo, base, wip, plan_text, cut).map(|(lock, _)| lock)
+}
+
+/// [`ice`], with the cut's invariant counted from the same diff and resolution ([`Coverage`]).
+/// `None` for a plan of commits: each slice is a whole commit, and its lines are not owned one by one.
+pub fn ice_counted(
+    repo: &Path,
+    base: &str,
+    wip: &str,
+    plan_text: &str,
+    cut: &Cut,
+) -> Result<(Lock, Option<Coverage>), Vec<String>> {
     let fail = |e: anyhow::Error| vec![e.to_string()];
     if cut.by_commit() {
-        return ice_by_commit(repo, base, wip, plan_text, cut);
+        return ice_by_commit(repo, base, wip, plan_text, cut).map(|lock| (lock, None));
     }
     let us = tree::units(repo, base, wip).map_err(fail)?;
     let attached = selector::attached(cut, repo, base, wip, Some(&us), None)
@@ -72,7 +140,8 @@ pub fn ice(
             if !why.is_empty() {
                 return Err(why);
             }
-            ice_with(repo, base, wip, plan_text, cut, &us, &owned)
+            let lock = ice_with(repo, base, wip, plan_text, cut, &us, &owned)?;
+            Ok((lock, Some(Coverage::of(&us, &owned, cut))))
         }
     }
 }

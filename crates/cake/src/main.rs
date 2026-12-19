@@ -116,7 +116,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   pr-slice --wip COMMIT --pr-base REF --head REF [--plan PATH] [--base REF]   is a pull request exactly one planned slice, with its intent recorded? the plan (PATH, default cake/live/pr.toml) and the records are read from the pinned wip commit, never from the pull request: an extra or missing hunk, a need of a later slice, no intent record or a wrong one fails; reads only
   recall [--github-repo o/r] [--author LOGIN] [--wip-branch wip/OWNER] [--plan FILE] [--lock FILE] [--github unix:PATH] [--apply --out FILE]   report the author's open PRs as backed (slice or wip), stale, or unbacked. Uses the current cut and exact served head commits. Dry by default. --apply writes an unsigned order for the stale and unbacked PRs, with their exact heads and comments. It never sends the order, closes a PR, or deletes a branch.
   sync [--onto REF] [--apply]   after a landing: mark the slices REF (default the plan's base) has, by content; once the wip is rebased onto REF (cake stand does that), --apply drops them from the plan (keeping open PRs' branches), re-bases it on REF and re-ices; never touches the wip
-  bake [--apply] [--only SLICE] [--gate | --gate-cmd CMD] [--no-gate]   (a gate is one check per line, a shell command or a JSON check scoped to the slice's files or lines (cake_core::gate), each run in the slice's tree with a 120s timeout and never writing to it, CAKE_GATE_TIMEOUT overrides; the first failure names the slice and the command and bake writes nothing) the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author at the base's date (same wip + plan = same commits, and a slice the wip leaves alone keeps its commit); --apply points the local branches, nothing is pushed
+  bake [--apply] [--only SLICE] [--gate | --gate-cmd CMD] [--no-gate]   (a gate is one check per line, a shell command or a JSON check scoped to the slice's files or lines (cake_core::gate), each run in the slice's tree with a 120s timeout and never writing to it, CAKE_GATE_TIMEOUT overrides; the first failure names the slice and the command and bake writes nothing) the slice branches from the one wip commit (bake never rewrites it): one commit per slice, stacked from the base in plan order, the slice's title and prose as its message, the wip's author at the base's date (same wip + plan = same commits, and a slice the wip leaves alone keeps its commit); it first ices the plan and says the cut: the plan's sha256 (the one ice locks), base and wip, and base..wip's changed lines with how many each slice and the fridge hold, each line in exactly one, none left over (else nothing is baked); --apply points the local branches, nothing is pushed
   fix [--apply] [--cache-dir D] [--no-cache] [--max-rounds N] [--only SLICE]... [--check-timeout SECS] [--gate | --gate-cmd CMD] [--no-gate]   each slice's own check ([meta] check / a slice's own), in plan order, cached (PASS only) by its tree in D (default <git-common-dir>/cake/checks): the first failure gets a verified `cake move`, repeated up to N times; prints the move(s) a dry run, or applies them and re-ices with --apply (only when fixed: a stuck or partial run writes nothing). --only (repeatable) narrows which slice fix searches a fix for; a move's destination always gets its own check regardless. --check-timeout (default 600s) kills a check's whole process group past the deadline. Exits non-zero unless fixed. Never moves a hunk into or out of the fridge.
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
@@ -3737,7 +3737,9 @@ fn main() -> Result<()> {
             let text = plan_text()?;
             let cut = cut_of(&text)?;
             let base = base_of(&cut);
-            let iced = match lock::ice(&repo, &base, &wip, &text, &cut) {
+            // the cut in one verb: iced (every base..wip line in exactly one slice or the fridge, the
+            // slices then the fridge rebuild the wip's tree), counted, then baked; no gate unless asked
+            let (iced, coverage) = match lock::ice_counted(&repo, &base, &wip, &text, &cut) {
                 Ok(l) => l,
                 Err(why) => {
                     for x in &why {
@@ -3746,6 +3748,13 @@ fn main() -> Result<()> {
                     bail!("not iced: {} problem(s); nothing baked", why.len());
                 }
             };
+            if let Some(c) = coverage.as_ref().filter(|c| !c.exact()) {
+                bail!(
+                    "not iced: base..wip has {} changed line(s) and the slices and fridge hold {}; nothing baked",
+                    c.lines,
+                    c.held_total()
+                );
+            }
             // --gate: run the plan's gate ([meta] gate) in every slice; --gate-cmd CMD: this one
             valued(&args, "--gate-cmd")?;
             let gate_cmd = arg(&args, "--gate-cmd", "");
@@ -3783,12 +3792,38 @@ fn main() -> Result<()> {
             if apply {
                 cake_core::bake::apply(&repo, &baked)?;
             }
+            let counted = coverage.as_ref().map(|c| {
+                json!({
+                    "lines": c.lines,
+                    "held": c.held.iter().map(|(o, n)| json!({"owner": o, "lines": n})).collect::<Vec<_>>(),
+                    "left_over": c.left_over(),
+                    "each_line_in_one_owner": c.exact(),
+                })
+            });
             if as_json {
-                show(json!({"iced": true, "applied": apply, "branches": baked
+                show(json!({"iced": true, "applied": apply, "plan_sha256": &iced.plan_sha256, "base": &iced.base, "wip": &iced.wip, "final_tree": &iced.final_tree, "coverage": counted, "branches": baked
                     .iter()
                     .map(|b| json!({"slice": b.slice, "branch": b.branch, "commit": b.commit, "parent": b.parent, "tree": b.tree, "was": b.was, "state": b.state(), "dropped_members": b.dropped}))
                     .collect::<Vec<_>>()}));
             } else {
+                println!(
+                    "plan sha256 {} base {} wip {}",
+                    iced.plan_sha256,
+                    &iced.base[..12.min(iced.base.len())],
+                    &iced.wip[..12.min(iced.wip.len())]
+                );
+                if let Some(c) = &coverage {
+                    println!(
+                        "{} changed line(s) in base..wip, each in exactly one owner ({}); {} left over",
+                        c.lines,
+                        c.held
+                            .iter()
+                            .map(|(o, n)| format!("{o} {n}"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        c.left_over()
+                    );
+                }
                 for b in &baked {
                     println!(
                         "{} {}: {} {}",
