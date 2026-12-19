@@ -1488,6 +1488,9 @@ struct Stop {
     /// final. Any other stop leaves the order standing; a run of it again can land only the head
     /// that was pinned, restacked as [`Land::derived`] proves, after its checks pass.
     fin: bool,
+    /// it came of an error (a read, a fetch, a git or GitHub call that failed), not of a
+    /// judgement: what was asked is not known ([`Land::proven`] reads it as evidence unavailable)
+    unread: bool,
 }
 
 fn stopped(detail: impl Into<String>) -> Stop {
@@ -1496,6 +1499,7 @@ fn stopped(detail: impl Into<String>) -> Stop {
         detail: detail.into(),
         acting: false,
         fin: false,
+        unread: false,
     }
 }
 
@@ -1505,6 +1509,7 @@ fn acting(detail: impl Into<String>) -> Stop {
         detail: detail.into(),
         acting: true,
         fin: false,
+        unread: false,
     }
 }
 
@@ -1516,6 +1521,7 @@ fn spent(detail: impl Into<String>) -> Stop {
         detail: detail.into(),
         acting: false,
         fin: true,
+        unread: false,
     }
 }
 
@@ -1526,13 +1532,30 @@ fn parked(detail: impl Into<String>) -> Stop {
         detail: detail.into(),
         acting: false,
         fin: false,
+        unread: false,
     }
 }
 
 impl From<anyhow::Error> for Stop {
     fn from(e: anyhow::Error) -> Stop {
-        stopped(format!("{e:#}"))
+        Stop {
+            unread: true,
+            ..stopped(format!("{e:#}"))
+        }
     }
+}
+
+/// Why a recorded head was not proven derived from the pinned one ([`Land::derived`]).
+enum Unproven {
+    /// the evidence could not be read (a fetch, a git read, GitHub's word on a parent pull
+    /// request): nothing is known against the head, and the order stands
+    Unavailable(String),
+    /// the evidence was read, and it does not hold: final
+    Mismatch(String),
+}
+
+fn unavailable(e: anyhow::Error) -> Unproven {
+    Unproven::Unavailable(format!("{e:#}"))
 }
 
 fn unverified(sha: &str, reason: &str) -> Stop {
@@ -2024,55 +2047,70 @@ impl Land {
     /// are not part of the claim; tree and parent are. Anything else stops, final, and nothing is
     /// resumed or signed. The head the replay ends at is what the queue's pin is checked against
     /// ([`is_queued_head`], in `admit`).
+    /// Evidence that cannot be read (a fetch, a git read, GitHub's word on a parent pull request
+    /// that fails) proves nothing either way: it parks, not final, and the same command tries
+    /// again. Only evidence read and found not to hold spends the order.
     fn proven(&self, n: u64, head: &str, onto: &str) -> std::result::Result<(), Stop> {
-        self.derived(n, head, onto)
-            .map(|_| ())
-            .map_err(|e| spent(format!("{e:#}")))
+        match self.derived(n, head, onto) {
+            Ok(_) => Ok(()),
+            Err(Unproven::Mismatch(why)) => Err(spent(why)),
+            Err(Unproven::Unavailable(why)) => Err(parked(format!(
+                "the proof that {} is derived from the pinned head could not be read ({why}): nothing is known against it, nothing was signed, and the order stands; the same command tries again",
+                short(head)
+            ))),
+        }
     }
 
-    fn derived(&self, n: u64, head: &str, onto: &str) -> Result<String> {
+    fn derived(&self, n: u64, head: &str, onto: &str) -> std::result::Result<String, Unproven> {
+        let mismatch = |why: String| Err(Unproven::Mismatch(why));
         let mut at = head.to_string();
         for _ in 0..=self.records.len() {
             let Some(r) = self.records.iter().find(|r| r.pr == n && r.signed == at) else {
                 return Ok(at);
             };
-            let parents = self.git.parents(&at)?;
+            let parents = self.git.parents(&at).map_err(unavailable)?;
             let [p] = parents.as_slice() else {
-                bail!(
+                return mismatch(format!(
                     "{} is recorded as signed for {}, but it has {} parents, not one: it is not resumed, and nothing is signed",
                     short(&at),
                     short(&r.original),
                     parents.len()
-                );
+                ));
             };
-            if !self.git.is_ancestor(p, onto)? {
-                bail!(
+            if !self.git.is_ancestor(p, onto).map_err(unavailable)? {
+                return mismatch(format!(
                     "{} is recorded as signed for {}, but its parent {} is not on {}: it is not resumed, and nothing is signed",
                     short(&at),
                     short(&r.original),
                     short(p),
                     self.trunk
-                );
+                ));
             }
             if !self.git.has(&r.original) {
-                self.git.fetch_commit(&r.original)?;
+                self.git.fetch_commit(&r.original).map_err(unavailable)?;
             }
-            let made = self
-                .build(n, &r.original, p, &|m: u64| self.landed_on_trunk(m, p))
-                .map_err(|s| anyhow::anyhow!("{}", s.detail))
-                .with_context(|| format!("replaying {} on {}", short(&r.original), short(p)))?;
-            if made.tree != self.git.tree_of(&at)? {
-                bail!(
+            let replaying = format!("replaying {} on {}", short(&r.original), short(p));
+            let made = match self.build(n, &r.original, p, &|m: u64| self.landed_on_trunk(m, p)) {
+                Ok(made) => made,
+                Err(s) if s.unread => {
+                    return Err(Unproven::Unavailable(format!("{replaying}: {}", s.detail)));
+                }
+                Err(s) => return mismatch(format!("{replaying}: {}", s.detail)),
+            };
+            if made.tree != self.git.tree_of(&at).map_err(unavailable)? {
+                return mismatch(format!(
                     "{} is recorded as signed for {}, but its tree is not what this landing makes of {} on {}: it is not resumed, and nothing is signed",
                     short(&at),
                     short(&r.original),
                     short(&r.original),
                     short(p)
-                );
+                ));
             }
             at = r.original.clone();
         }
-        bail!("the heads record for {n} goes round in a loop: it is not resumed, and nothing is signed")
+        mismatch(format!(
+            "the heads record for {n} goes round in a loop: it is not resumed, and nothing is signed"
+        ))
     }
 
     /// Step 4: the tree of ONE commit on `onto` that carries the change of `head`. `landed` says
@@ -2132,6 +2170,7 @@ impl Land {
                     ),
                     acting: false,
                     fin: true,
+                    unread: false,
                 });
             }
         };
@@ -2558,6 +2597,7 @@ impl Land {
                             detail: format!("GitHub says it conflicts with {}", self.trunk),
                             acting: false,
                             fin: true,
+                            unread: false,
                         });
                     }
                     Mergeable::NotYet(why) => last = why,

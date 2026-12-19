@@ -1162,6 +1162,46 @@ fn a_dry_run_pinned_at_a_restack_names_a_command_that_keeps_the_pin() {
     );
 }
 
+/// The proof that a recorded head is derived from the pinned one needs the pinned head itself:
+/// here it cannot be fetched (origin does not have it). That is evidence unavailable, not a
+/// mismatch: the land parks, nothing is signed or sent, and the order stands for the next run.
+#[test]
+fn evidence_the_replay_cannot_read_parks_and_does_not_spend_the_order() {
+    let w = world();
+    w.git(&w.seed, &["checkout", "-q", "-B", "local-only", "main"]);
+    std::fs::write(w.seed.join("a.txt"), "one\nTWO\nthree\n").unwrap();
+    w.git(&w.seed, &["commit", "-q", "-am", "shout two"]);
+    let pinned = w.git(&w.seed, &["rev-parse", "HEAD"]);
+    let main = w.at("main");
+    let restack = w.git(
+        &w.seed,
+        &["commit-tree", &format!("{pinned}^{{tree}}"), "-p", &main, "-m", "Shout the second line"],
+    );
+    w.git(
+        &w.seed,
+        &["push", "-q", &w.origin.to_string_lossy(), &format!("{restack}:refs/heads/fix/one")],
+    );
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::create_dir_all(w.state()).unwrap();
+    std::fs::write(w.state().join("heads"), format!("7 {pinned} {restack}\n")).unwrap();
+    let pin = format!("7@{pinned}");
+    let order = format!("idem.is/land/o/r/7@{pinned}");
+    for _ in 0..2 {
+        let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+        assert!(!o.status.success(), "{}", all(&o));
+        let text = out(&o);
+        assert!(text.starts_with("parked: 7 the proof that "), "{text}");
+        assert!(text.contains("the order stands"), "{text}");
+    }
+    assert_eq!(
+        attempts(&w, &order),
+        [(1, "parked".to_string(), false), (2, "parked".to_string(), false)]
+    );
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(w.writes(), Vec::<String>::new());
+    assert_eq!(w.at("fix/one"), restack);
+}
+
 /// The first run lands 7 and stops at 8, which GitHub will not merge yet; both were signed at
 /// the start. The second run skips 7 and lands 8 on the signature it already has, although the
 /// trunk has moved under it since.
