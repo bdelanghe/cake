@@ -1921,7 +1921,8 @@ fn a_commit_signed_by_another_key_than_the_pinned_one_is_never_pushed() {
     assert!(
         text.lines()
             .any(|l| l.starts_with("stopped: 7 the commit was not signed (")
-                && l.contains("not signed by the pinned key")),
+                && l.contains(" is not signed by signer@example.com (")
+                && l.ends_with("nothing was pushed")),
         "{}",
         all(&o)
     );

@@ -226,8 +226,8 @@ fn a_client_with_a_token_never_runs_the_program_cake_gh_names() {
 }
 
 /// The repository read that guards a push to github.com (its default branch, its name now) asks
-/// github.com, whatever host the caller's `GH_HOST` names; without a token, gh's own credentials
-/// are left as the caller has them.
+/// github.com, whatever host the caller's `GH_HOST` names; none of the caller's tokens
+/// reach gh (it runs sealed, with the account's own login).
 #[test]
 fn the_repository_read_asks_github_com_whatever_gh_host_says() {
     const TEST: &str = "the_repository_read_asks_github_com_whatever_gh_host_says";
@@ -240,10 +240,8 @@ fn the_repository_read_asks_github_com_whatever_gh_host_says() {
         under_a_callers_env(TEST, &[("CAKE_GH", gh.display().to_string())]);
         let read = |f: &str| std::fs::read_to_string(d.path().join(f)).unwrap();
         assert_eq!(read("argv"), "api\n--hostname\ngithub.com\n-X\nGET\nrepos/o/r\n-i\n");
-        assert_eq!(
-            read("env"),
-            "tok-caller-gh|tok-caller-github|tok-caller-enterprise|tok-caller-enterprise-2|github.com"
-        );
+        // the pinned gh runs sealed: none of the caller's tokens, and the host forced
+        assert_eq!(read("env"), "||||github.com");
         return;
     }
     assert!(under_a_callers_env(TEST, &[]));
