@@ -242,6 +242,29 @@ pub fn sealed_sh() -> Result<Command> {
     Ok(sealed_tool(sh()?))
 }
 
+/// Variables a plan's own command text (a gate or a check, run as `sh -c <text>`) gets back from
+/// the caller: the text names the caller's own tools by bare name, so it needs the caller's
+/// `PATH` and the toolchain homes; no token, no `GIT_*`, nothing else.
+pub const PLAN_SH_PASS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "CARGO_TARGET_DIR",
+    "RUSTUP_TOOLCHAIN",
+];
+
+/// The pinned sh for a plan's command text: sealed, then [`PLAN_SH_PASS`] copied back in from
+/// this process. The shell is pinned; the text it runs is the plan's own.
+pub fn plan_sh() -> Result<Command> {
+    let mut c = sealed_sh()?;
+    pass_env(&mut c, PLAN_SH_PASS);
+    Ok(c)
+}
+
 /// The pinned tar, sealed ([`tool_env`] alone).
 pub fn sealed_tar() -> Result<Command> {
     Ok(sealed_tool(tar()?))
@@ -475,6 +498,24 @@ pub fn user_setting(repo: &Path, home: &Path, key: &str) -> Result<Option<String
         bail!("{key} holds a control character or is too long");
     }
     Ok(Some(v.to_string()))
+}
+
+/// The user's own `user.name` and `user.email` (those that are set) as `-c` options, for a commit
+/// made by a sealed git, which reads no global configuration. The account is [`account_home`].
+pub fn account_identity_args(repo: &Path) -> Result<Vec<String>> {
+    let home = account_home()?;
+    let mut out = vec![];
+    for key in ["user.name", "user.email"] {
+        if let Some(v) = user_setting(repo, &home, key)? {
+            out.extend(["-c".to_string(), format!("{key}={v}")]);
+        }
+    }
+    Ok(out)
+}
+
+/// The pinned git, sealed under the account's own home ([`account_home`]).
+pub fn account_git() -> Result<Command> {
+    sealed_git(&account_home()?)
 }
 
 /// What a signing `git commit-tree -S` takes from outside the repository, as `-c` options: the

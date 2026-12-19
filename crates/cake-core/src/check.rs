@@ -254,10 +254,12 @@ fn exec(dir: &Path, cmd: &mut Command, timeout: Duration) -> Result<(bool, Strin
 /// fetch.
 #[cfg(unix)]
 pub fn kill_group(pid: u32) {
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .stderr(std::process::Stdio::null())
-        .status();
+    if let Ok(mut k) = crate::pinned_tools::sealed_kill() {
+        let _ = k
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 #[cfg(not(unix))]
 pub fn kill_group(_pid: u32) {}
@@ -272,7 +274,8 @@ pub(crate) fn extract(repo: &Path, tree: &str, dir: &Path) -> Result<()> {
         &[],
         None,
     )?;
-    let (ok, log, _timed_out) = exec(dir, Command::new("tar").arg("-xf").arg(&tar), DEFAULT_TIMEOUT)?;
+    let mut untar = crate::pinned_tools::sealed_tar()?;
+    let (ok, log, _timed_out) = exec(dir, untar.arg("-xf").arg(&tar), DEFAULT_TIMEOUT)?;
     std::fs::remove_file(&tar).ok();
     if !ok {
         anyhow::bail!("tar -x {tree}: {log}");
@@ -318,7 +321,9 @@ pub fn run(
     extract(repo, &baked.tree, work.path())?;
     let crates = touched_crates(work.path());
     let full_cmd = substitute(cmd, &crates);
-    let mut sh = Command::new("sh");
+    // the pinned sh; the check's text keeps the caller's tools by bare name, so the plan-shell
+    // variables (see `pinned_tools::PLAN_SH_PASS`) come back in, and the CAKE_* ones below on top
+    let mut sh = crate::pinned_tools::plan_sh()?;
     sh.arg("-c").arg(&full_cmd);
     // a check that needs the real repo's history (a secret scan over the commit's own diff, the
     // way the pre-push hook runs it: `gitleaks git "$CAKE_REPO" --log-opts="$CAKE_PARENT..$CAKE_COMMIT"`)
