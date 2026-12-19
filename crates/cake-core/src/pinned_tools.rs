@@ -355,6 +355,20 @@ pub fn caller_named_on_path(name: &str) -> Result<PathBuf> {
     bail!("{name} is not on the PATH (nothing was run)")
 }
 
+/// A program the caller named in a flag or a config line: an absolute path is run as given, a
+/// bare name is found once through [`caller_named_on_path`], and a relative path (`./x`, `a/b`)
+/// is refused. Then [`caller_named`] with `pass`; the caller's site names the list.
+pub fn caller_program(program: &str, pass: &[&str]) -> Result<Command> {
+    let p = Path::new(program);
+    if p.is_absolute() {
+        caller_named(p, pass)
+    } else if program.contains('/') {
+        caller_named(p, pass) // refused, naming it
+    } else {
+        caller_named(&caller_named_on_path(program)?, pass)
+    }
+}
+
 /// chitin by the name the caller or a test gave it, for a test build only. `test_build` is the
 /// calling crate's own mode (`cfg!(any(test, feature = "test-signers"))` or the like), a
 /// parameter so each gate is testable. A build that is not a test has no pinned chitin yet

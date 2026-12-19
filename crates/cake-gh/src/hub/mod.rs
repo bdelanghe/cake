@@ -400,14 +400,17 @@ fn write_key(p: &Path, key: &str) -> std::io::Result<()> {
     std::fs::rename(&new, p)
 }
 
-/// The hub's token, read once at start: `GH_TOKEN`, else `gh auth token`. Never printed.
+/// The hub's token, read once at start: `GH_TOKEN`, else the pinned gh's `auth token` (sealed:
+/// gh's config comes from the account's home, read as the account, nothing from the caller's
+/// environment). Never printed.
 pub fn token() -> Result<String> {
     if let Some(t) = std::env::var("GH_TOKEN").ok().map(|t| t.trim().to_string()) {
         if !t.is_empty() {
             return Ok(t);
         }
     }
-    let o = std::process::Command::new("gh")
+    let home = cake_core::pinned_tools::account_home()?;
+    let o = cake_core::pinned_tools::sealed_gh(&home)?
         .args(["auth", "token", "--hostname", "github.com"])
         .output()
         .context("running `gh auth token`")?;
