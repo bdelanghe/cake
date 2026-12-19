@@ -936,14 +936,25 @@ pub fn infra_end(conclusion: &str, annotations: &Value) -> Option<&'static str> 
     }
 }
 
-/// The runs of commit `sha` a `land.jsonl` records as ended by the infrastructure.
-pub fn infra_runs_of(audit: &str, sha: &str) -> std::collections::BTreeSet<i64> {
-    audit
+/// The runs of commit `sha` a `land.jsonl` records as ended by the infrastructure, each with the
+/// verdict recorded with it: past [`INFRA_RERUNS`] (final) or not. The first line of a run is its
+/// record; a line without `over` is judged by its place in the record (the order the runs were
+/// written in), never by run id.
+pub fn infra_runs_of(audit: &str, sha: &str) -> BTreeMap<i64, bool> {
+    let mut out = BTreeMap::new();
+    for v in audit
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|v| v["event"] == "infra-ended" && v["head"] == sha)
-        .filter_map(|v| v["run"].as_i64())
-        .collect()
+    {
+        let Some(run) = v["run"].as_i64() else { continue };
+        if out.contains_key(&run) {
+            continue;
+        }
+        let over = v["over"].as_bool().unwrap_or(out.len() >= INFRA_RERUNS);
+        out.insert(run, over);
+    }
+    out
 }
 
 /// A check run's annotations say its job ran out of `timeout-minutes` (GitHub's text: "The job
@@ -2430,29 +2441,32 @@ impl Land {
                     .map_err(|e| format!("{e:#}"))?;
                 let mut runs = newest_runs(&v).map_err(|e| format!("{e:#}"))?;
                 for (id, name, conclusion) in ended_with_annotations(&v) {
-                    // an answer is kept; a read that fails is asked again at the next reading,
-                    // and until then the run's own conclusion stands
+                    // an answer is kept. A read that fails is a reading that failed: it goes
+                    // through the count of failed readings (three in a row park the land), and
+                    // the run is not judged on its own conclusion until its annotations are read
                     let end = match ended.get(&id) {
                         Some(e) => *e,
-                        None => match self
-                            .hub
-                            .get(&format!("/repos/{}/check-runs/{id}/annotations", self.hub.repo))
-                        {
-                            Ok(a) => *ended.entry(id).or_insert(infra_end(&conclusion, &a)),
-                            Err(_) => None,
-                        },
+                        None => {
+                            let a = self
+                                .hub
+                                .get(&format!("/repos/{}/check-runs/{id}/annotations", self.hub.repo))
+                                .map_err(|e| {
+                                    format!("the annotations of run {id} ({name}) could not be read: {e:#}")
+                                })?;
+                            *ended.entry(id).or_insert(infra_end(&conclusion, &a))
+                        }
                     };
                     let Some(end) = end else { continue };
-                    let seen = infra_runs_of(&std::fs::read_to_string(&audit).unwrap_or_default(), sha);
-                    let mark = if seen.contains(&id) {
-                        if seen.iter().position(|r| *r == id).unwrap_or(0) >= INFRA_RERUNS {
-                            INFRA_TOO_OFTEN
-                        } else {
-                            end
-                        }
+                    let seen = infra_runs_of(&self.audit_text().map_err(|e| format!("{e:#}"))?, sha);
+                    // a run already recorded keeps the verdict recorded with it, whatever order
+                    // its id has among the others
+                    let mark = if let Some(&over) = seen.get(&id) {
+                        if over { INFRA_TOO_OFTEN } else { end }
                     } else {
-                        // every run the infrastructure ended is recorded, the one past the bound
-                        // too; a record that cannot be written cannot bound the re-runs: final
+                        // every run the infrastructure ended is recorded with its verdict (`over`:
+                        // past the bound), the one past the bound too; a record that cannot be
+                        // written cannot bound the re-runs: final
+                        let over = seen.len() >= INFRA_RERUNS;
                         let line = json!({
                             "time": utc(now()),
                             "repo": self.hub.repo,
@@ -2462,13 +2476,14 @@ impl Land {
                             "check": name,
                             "run": id,
                             "why": end,
+                            "over": over,
                         });
                         match crate::wip_push::append_line(&audit, &line) {
                             Err(e) => {
                                 eprintln!("{n}: the infra-ended line was not written ({e:#}): final");
                                 INFRA_TOO_OFTEN
                             }
-                            Ok(()) if seen.len() >= INFRA_RERUNS => INFRA_TOO_OFTEN,
+                            Ok(()) if over => INFRA_TOO_OFTEN,
                             Ok(()) => end,
                         }
                     };
@@ -3619,7 +3634,26 @@ mod tests {
         .map(|v| v.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-        assert_eq!(infra_runs_of(&audit, &h).into_iter().collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(infra_runs_of(&audit, &h).into_iter().collect::<Vec<_>>(), [(1, false), (3, false)]);
+        // ids out of order (30, 20, 10): the third written is past the bound, whatever its id,
+        // and a reread keeps the verdict recorded with each run
+        let lines = |vs: &[Value]| vs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+        let recorded = lines(&[
+            json!({"event": "infra-ended", "head": h, "run": 30, "over": false}),
+            json!({"event": "infra-ended", "head": h, "run": 20, "over": false}),
+            json!({"event": "infra-ended", "head": h, "run": 10, "over": true}),
+        ]);
+        let seen = infra_runs_of(&recorded, &h);
+        assert_eq!(seen.get(&10), Some(&true));
+        assert_eq!(seen.get(&20), Some(&false));
+        assert_eq!(seen.get(&30), Some(&false));
+        // written before `over` was: judged by the order written, not by id
+        let unmarked = lines(&[
+            json!({"event": "infra-ended", "head": h, "run": 30}),
+            json!({"event": "infra-ended", "head": h, "run": 20}),
+            json!({"event": "infra-ended", "head": h, "run": 10}),
+        ]);
+        assert_eq!(infra_runs_of(&unmarked, &h), infra_runs_of(&recorded, &h));
     }
 
     #[test]

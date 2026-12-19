@@ -74,6 +74,14 @@ case "$method $path" in
     reply '200 OK'; cat "$D/rules.json" ;;
   'GET repos/o/r/check-runs/'*'/annotations')
     id=${path#repos/o/r/check-runs/}; id=${id%/annotations}
+    # annotations-<id>.fail holds how many reads of them fail first
+    if [ -f "$D/annotations-$id.fail" ]; then
+      left=$(cat "$D/annotations-$id.fail")
+      if [ "$left" -gt 0 ]; then
+        echo $((left - 1)) > "$D/annotations-$id.fail"
+        reply '403 Forbidden'; printf '{"message":"API rate limit exceeded"}'; exit 0
+      fi
+    fi
     reply '200 OK'; if [ -f "$D/annotations-$id.json" ]; then cat "$D/annotations-$id.json"; else printf '[]'; fi ;;
   'GET repos/o/r/commits/'*'/check-runs')
     # the state's record made read-only while the checks are read (a disk that fills mid-run)
@@ -885,6 +893,40 @@ fn a_check_the_runner_killed_parks_twice_then_is_final() {
     // the spent order is refused before anything is read further
     let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
     assert!(out(&o).contains("was spent by attempt 3"), "{}", all(&o));
+}
+
+/// A run the runner killed (exit 137) whose annotations cannot be read at first is not judged on
+/// its own conclusion (`failure`, final): the failed read goes through the count of failed
+/// readings, the next reading reads them, and the land parks. Annotations that are never read
+/// park it too, after three readings in a row. Neither spends the order.
+#[test]
+fn an_annotation_read_that_fails_is_read_again_before_the_run_is_judged() {
+    for (fails, says) in [
+        (1, "killed by the runner and not re-run: test"),
+        (99, "its checks could not be read, three times in a row"),
+    ] {
+        let w = world();
+        let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+        w.pr(7, "Shout the second line", "fix/one", "main", false);
+        let runs = [(1, "test", "completed", Some("failure"))];
+        std::fs::write(w.data.join("checks.json"), annotated(&runs, &[1])).unwrap();
+        std::fs::write(
+            w.data.join("annotations-1.json"),
+            r#"[{"message":"Process completed with exit code 137."}]"#,
+        )
+        .unwrap();
+        std::fs::write(w.data.join("annotations-1.fail"), fails.to_string()).unwrap();
+        let o = w.land(&["--github-repo", "o/r", "--prs", &format!("7@{h}"), "--apply"]);
+        assert!(!o.status.success(), "{}", all(&o));
+        let text = out(&o);
+        assert!(text.starts_with("parked: 7 "), "{fails}: {text}");
+        assert!(text.contains(says), "{fails}: {text}");
+        assert!(all(&o).contains("the annotations of run 1 (test) could not be read"), "{}", all(&o));
+        assert_eq!(
+            attempts(&w, &format!("idem.is/land/o/r/7@{h}")),
+            [(1, "parked".to_string(), false)]
+        );
+    }
 }
 
 /// The merge names the signed commit as the head GitHub must merge, so a push to the branch
