@@ -2543,6 +2543,9 @@ fn load_queue(args: &[String]) -> Result<Queue> {
     match (has("--queue"), has("--prs")) {
         (true, true) => bail!("give --queue or --prs, not both; nothing was done"),
         (true, false) => {
+            if has("--why") {
+                bail!("--why is for --prs; a queue file gives its own why; nothing was done");
+            }
             let file = crate::arg(args, "--queue", "");
             let text = std::fs::read_to_string(&file).with_context(|| format!("read {file}"))?;
             let q = parse_queue(&text).with_context(|| file.clone())?;
@@ -2561,10 +2564,16 @@ fn load_queue(args: &[String]) -> Result<Queue> {
             if !has("--github-repo") {
                 bail!("{USAGE}");
             }
-            parse_prs(
+            let mut q = parse_prs(
                 &crate::arg(args, "--github-repo", ""),
                 &crate::arg(args, "--prs", ""),
-            )
+            )?;
+            // the queue file's top-level why, for a queue named on the command line: what the
+            // run is for (the lander's job, the sign it carries out), kept in its record
+            if has("--why") {
+                q.why = one_line("--why", Some(crate::arg(args, "--why", "")))?;
+            }
+            Ok(q)
         }
         (false, false) => bail!("{USAGE}"),
     }
@@ -2599,6 +2608,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         "--state",
         "--heads-from",
         "--signer",
+        "--why",
     ] {
         crate::valued(args, f)?;
     }
@@ -2634,7 +2644,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         rec.hold(runs::lock_repo(&queue.repo)?);
     }
     // the queue is known: from here the run has a record (`cake runs`)
-    rec.begin(&queue.repo, queue.prs.len());
+    rec.begin(&queue.repo, queue.prs.len(), queue.why.as_deref());
     let github = crate::github_base(args);
     let state = if has("--state") {
         PathBuf::from(crate::arg(args, "--state", ""))
@@ -2778,6 +2788,21 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--why` gives a `--prs` queue the queue file's why: one line, kept for the run's record;
+    /// a queue file brings its own, so `--why` with `--queue` is refused.
+    #[test]
+    fn why_names_what_a_prs_run_is_for() {
+        let a = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let q = load_queue(&a(&["--github-repo", "o/r", "--prs", "1", "--why", "land/o-r-1"])).unwrap();
+        assert_eq!(q.why.as_deref(), Some("land/o-r-1"));
+        let q = load_queue(&a(&["--github-repo", "o/r", "--prs", "1"])).unwrap();
+        assert_eq!(q.why, None);
+        let e = load_queue(&a(&["--github-repo", "o/r", "--prs", "1", "--why", "a\nb"])).unwrap_err();
+        assert!(e.to_string().contains("more than one line"), "{e}");
+        let e = load_queue(&a(&["--queue", "q.toml", "--why", "w"])).unwrap_err();
+        assert!(e.to_string().contains("--why is for --prs"), "{e}");
+    }
 
     const A: &str = "1111111111111111111111111111111111111111";
     const B: &str = "2222222222222222222222222222222222222222";

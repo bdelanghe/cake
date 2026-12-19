@@ -290,6 +290,8 @@ struct Fields {
     mode: &'static str,
     started: String,
     repo: String,
+    /// what the run is for: the queue's why (`--why` with `--prs`)
+    why: Option<String>,
     log: Option<String>,
     total: usize,
     current: Option<String>,
@@ -315,6 +317,7 @@ impl Fields {
             "mode": self.mode,
             "log": self.log,
             "repo": self.repo,
+            "why": self.why,
             "started": self.started,
             "last_update": crate::land_prs::utc(crate::land_prs::now()),
             "total": self.total,
@@ -377,6 +380,7 @@ impl Recorder {
                 mode: if apply { "apply" } else { "dry" },
                 started,
                 repo: String::new(),
+                why: None,
                 log,
                 total: 0,
                 current: None,
@@ -401,10 +405,11 @@ impl Recorder {
     }
 
     /// The queue is known: the first write.
-    pub fn begin(&self, repo: &str, total: usize) {
+    pub fn begin(&self, repo: &str, total: usize, why: Option<&str>) {
         {
             let mut f = self.f.borrow_mut();
             f.repo = repo.to_string();
+            f.why = why.map(str::to_string);
             f.total = total;
         }
         self.begun.set(true);
@@ -613,6 +618,9 @@ pub fn line(v: &Value, alive: &dyn Fn(&Value) -> bool) -> String {
         state = format!("stale (pid {pid} is gone, or is another process now; last said running)");
     }
     let mut s = format!("{}: {state}, {}", text("id"), text("mode"));
+    if let Some(w) = v["why"].as_str() {
+        s.push_str(&format!(", for: {w}"));
+    }
     if let Some(c) = v["current"].as_str() {
         s.push_str(&format!(", at {c}"));
     }
@@ -1019,6 +1027,20 @@ pub fn stop(want: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run's line says what it is for when the record has a why, and nothing more when not.
+    #[test]
+    fn a_runs_line_says_what_the_run_is_for() {
+        let mut v = json!({"id": "r1", "state": "done", "mode": "apply", "total": 1});
+        let without = line(&v, &|_| true);
+        assert!(without.starts_with("r1: done, apply, 0 landed"), "{without}");
+        v["why"] = json!("land/home-2467 (sign 76fe383e5916)");
+        let with = line(&v, &|_| true);
+        assert!(
+            with.starts_with("r1: done, apply, for: land/home-2467 (sign 76fe383e5916), 0 landed"),
+            "{with}"
+        );
+    }
 
     /// A pid is the run only while its start time is the one recorded: the same pid with another
     /// start time (a pid given again, as in a fresh container) is not, whatever it runs.
