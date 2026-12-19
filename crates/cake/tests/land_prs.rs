@@ -72,6 +72,17 @@ case "$method $path" in
     reply '200 OK'; printf '{"default_branch":"main","full_name":"o/r","permissions":{"push":%s}}' "$may" ;;
   'GET repos/o/r/rules/branches/main')
     reply '200 OK'; cat "$D/rules.json" ;;
+  'GET repos/o/r/check-runs/'*'/annotations')
+    id=${path#repos/o/r/check-runs/}; id=${id%/annotations}
+    # annotations-<id>.fail holds how many reads of them fail first
+    if [ -f "$D/annotations-$id.fail" ]; then
+      left=$(cat "$D/annotations-$id.fail")
+      if [ "$left" -gt 0 ]; then
+        echo $((left - 1)) > "$D/annotations-$id.fail"
+        reply '403 Forbidden'; printf '{"message":"API rate limit exceeded"}'; exit 0
+      fi
+    fi
+    reply '200 OK'; if [ -f "$D/annotations-$id.json" ]; then cat "$D/annotations-$id.json"; else printf '[]'; fi ;;
   'GET repos/o/r/commits/'*'/check-runs')
     if [ -f "$D/checks-403" ]; then reply '403 Forbidden'; printf '{"message":"API rate limit exceeded"}'; exit 0; fi
     reply '200 OK'; cat "$D/checks.json" ;;
@@ -84,6 +95,7 @@ case "$method $path" in
     printf '%s' "$body" > "$D/merge-$n.json"
     sha=$(printf '%s' "$body" | sed -n 's/.*"sha":"\([0-9a-f]*\)".*/\1/p')
     branch=$(cat "$d/branch")
+    if [ -f "$d/move-before-merge" ]; then git -C "$O" update-ref "refs/heads/$branch" "$(cat "$d/move-before-merge")"; fi
     if [ "$sha" != "$(git -C "$O" rev-parse -q --verify "refs/heads/$branch")" ]; then
       reply '409 Conflict'; printf '{"message":"Head branch was modified. Review and try the merge again."}'; exit 0
     fi
@@ -115,10 +127,13 @@ esac
 "#;
 
 /// The stand-in for the user's signing program (git's `gpg.program`): git gets the status line
-/// it looks for and a signature, and the log gets a `SIGN` line, in order with gh's calls.
+/// it looks for and a signature, and the log gets a `SIGN` line, in order with gh's calls. The
+/// record of attempts as it stood when the key was asked is kept in `audit-at-sign` (the state
+/// directory is `state`, beside the stand-in's data).
 const SIGNER: &str = r#"#!/bin/sh
 cat > /dev/null
 echo SIGN >> '@D@/gh.log'
+cat '@D@/../state/land.jsonl' > '@D@/audit-at-sign' 2>/dev/null || :
 printf '[GNUPG:] BEGIN_SIGNING H8\n[GNUPG:] SIG_CREATED D 1 8 00 1 STANDIN\n' >&2
 printf -- '-----BEGIN PGP SIGNATURE-----\n\nc3RhbmQtaW4=\n-----END PGP SIGNATURE-----\n'
 "#;
@@ -736,7 +751,7 @@ fn a_check_that_fails_stops_the_run_and_later_pull_requests_are_not_reached() {
 
 /// `test` has two runs: an older green one and a newer one still going (marking a pull request
 /// ready can start a second run). The newer one is the check's state, so the wait never ends
-/// green; with every sleep cut to nothing it runs out its 30 minutes of readings and stops.
+/// green; with every sleep cut to nothing it runs out its 30 minutes of readings and parks.
 #[test]
 fn a_newer_run_still_going_is_not_hidden_by_an_older_green_one() {
     let w = world();
@@ -753,9 +768,339 @@ fn a_newer_run_still_going_is_not_hidden_by_an_older_green_one() {
     let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
     assert!(!o.status.success(), "{}", all(&o));
     let text = out(&o);
-    assert!(text.starts_with("stopped: 7 its checks did not finish in 30 minutes"), "{text}");
+    assert!(text.starts_with("parked: 7 its checks did not finish in 30 minutes"), "{text}");
     assert!(text.contains("still running: test"), "{text}");
     assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// The order of pull request 7 of o/r pinned at `root`, under `approved`.
+fn order_at(root: &str, approved: Option<&str>) -> String {
+    match approved {
+        Some(a) => format!("idem.is/land/o/r/7@{root}/{a}"),
+        None => format!("idem.is/land/o/r/7@{root}"),
+    }
+}
+
+/// An `attempt-begun` record of attempt `n` at the order of pull request 7 at `root`.
+fn begun_record(root: &str, approved: Option<&str>, n: u64) -> Value {
+    json!({
+        "time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "attempt-begun",
+        "order": order_at(root, approved), "root": root, "approved": approved, "attempt": n,
+    })
+}
+
+/// The verdict of attempt `n` at the order of pull request 7 at `root`.
+fn verdict_record(root: &str, approved: Option<&str>, n: u64, outcome: &str) -> Value {
+    json!({
+        "time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "attempt",
+        "order": order_at(root, approved), "root": root, "approved": approved, "attempt": n,
+        "outcome": outcome, "final": outcome == "landed" || outcome == "spent", "head": root,
+        "signed_head": null, "onto": null, "detail": "",
+        "terms": {"repo": "o/r", "prs": [format!("7@{root}")], "trunk": "main", "signer": "git", "approved": approved},
+    })
+}
+
+/// The audit's attempt lines for one order, as (attempt, outcome, final); a line that is not a
+/// JSON record is skipped.
+fn attempts(w: &World, order: &str) -> Vec<(u64, String, bool)> {
+    std::fs::read_to_string(w.state().join("land.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|a| a["event"] == "attempt" && a["order"] == order)
+        .map(|a| {
+            (
+                a["attempt"].as_u64().unwrap(),
+                a["outcome"].as_str().unwrap().to_string(),
+                a["final"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A check-runs reply where these run ids carry one annotation each.
+fn annotated(runs: &[(i64, &str, &str, Option<&str>)], ids: &[i64]) -> String {
+    let mut v: Value = serde_json::from_str(&checks(runs)).unwrap();
+    for r in v["check_runs"].as_array_mut().unwrap() {
+        let id = r["id"].as_i64().unwrap();
+        r["output"]["annotations_count"] = json!(if ids.contains(&id) { 1 } else { 0 });
+    }
+    v.to_string()
+}
+
+/// A run the runner killed (exit 137) whose annotations cannot be read at first is not judged on
+/// its own conclusion (`failure`, final): the failed read goes through the count of failed
+/// readings, the next reading reads them, and the land parks. Annotations that are never read
+/// park it too, after three readings in a row. Neither is final.
+#[test]
+fn an_annotation_read_that_fails_is_read_again_before_the_run_is_judged() {
+    for (fails, says) in [
+        (1, "killed by the runner and not re-run: test"),
+        (99, "its checks could not be read, three times in a row"),
+    ] {
+        let w = world();
+        let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+        w.pr(7, "Shout the second line", "fix/one", "main", false);
+        let runs = [(1, "test", "completed", Some("failure"))];
+        std::fs::write(w.data.join("checks.json"), annotated(&runs, &[1])).unwrap();
+        std::fs::write(
+            w.data.join("annotations-1.json"),
+            r#"[{"message":"Process completed with exit code 137."}]"#,
+        )
+        .unwrap();
+        std::fs::write(w.data.join("annotations-1.fail"), fails.to_string()).unwrap();
+        let o = w.land(&["--github-repo", "o/r", "--prs", &format!("7@{h}"), "--apply"]);
+        assert!(!o.status.success(), "{}", all(&o));
+        let text = out(&o);
+        assert!(text.starts_with("parked: 7 "), "{fails}: {text}");
+        assert!(text.contains(says), "{fails}: {text}");
+        assert!(all(&o).contains("the annotations of run 1 (test) could not be read"), "{}", all(&o));
+        assert_eq!(
+            attempts(&w, &format!("idem.is/land/o/r/7@{h}")),
+            [(1, "parked".to_string(), false)]
+        );
+    }
+}
+
+/// The merge names the signed commit as the head GitHub must merge, so a push to the branch
+/// between the last reading and the merge is refused by GitHub itself (409), and nothing lands.
+#[test]
+fn a_head_that_moves_just_before_the_merge_is_refused_by_github() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let theirs = w.branch("theirs", "main", &[("c.txt", "pushed late\n")], "a late push");
+    w.set(7, "move-before-merge", &theirs);
+    let base = w.at("main");
+    let pin = format!("7@{h}");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(text.starts_with("stopped: 7 GitHub refused to merge it at "), "{text}");
+    assert!(text.contains("HTTP 409"), "{text}");
+    let signed = w.heads()[0].2.clone();
+    assert_eq!(w.merge_body(7)["sha"], signed.as_str());
+    assert_eq!(w.at("main"), base);
+    assert_eq!(w.at("fix/one"), theirs);
+    assert_eq!(
+        attempts(&w, &format!("idem.is/land/o/r/7@{h}")),
+        [(1, "stopped".to_string(), false)]
+    );
+}
+
+/// A heads record that names, as signed for the pinned head, a commit that is not what this
+/// landing makes of it (here: another change on the trunk's tip) is refused: the replay of the
+/// recorded link does not give its tree. Nothing is signed or merged, and the attempt is final.
+#[test]
+fn a_recorded_head_that_is_not_derived_from_the_pinned_head_is_not_resumed() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let other = w.branch("other", "main", &[("a.txt", "something else\n")], "not the change");
+    w.git(&w.origin, &["update-ref", "refs/heads/fix/one", &other]);
+    std::fs::create_dir_all(w.state()).unwrap();
+    std::fs::write(w.state().join("heads"), format!("7 {h} {other}\n")).unwrap();
+    let pin = format!("7@{h}");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(text.starts_with("stopped: 7 "), "{text}");
+    assert!(text.contains("its tree is not what this landing makes of"), "{text}");
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(w.writes(), Vec::<String>::new());
+    assert_eq!(
+        attempts(&w, &format!("idem.is/land/o/r/7@{h}")),
+        [(1, "spent".to_string(), true)]
+    );
+}
+
+/// `land.jsonl` records attempts for a person to read; it authorizes nothing and stops nothing.
+/// A check that fails on the change ends the first attempt at `sign-1`'s order, final, and a
+/// second run of the same order (the same pull request, head and approval) is not stopped by
+/// that record: with the checks green it lands the commit already signed, and the record gains
+/// the second attempt. One land per sign is enforced at chitin (#432), not by this record.
+#[test]
+fn a_prior_attempt_at_the_same_order_does_not_stop_a_land() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("failure"))]),
+    )
+    .unwrap();
+    let pin = format!("7@{h}");
+    let order = order_at(&h, Some("sign-1"));
+    let args: [&str; 7] = [
+        "--github-repo",
+        "o/r",
+        "--prs",
+        &pin,
+        "--approval",
+        "sign-1",
+        "--apply",
+    ];
+    let o = w.land(&args);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        out(&o).starts_with("stopped: 7 a check failed: test=failure"),
+        "{}",
+        all(&o)
+    );
+    assert_eq!(attempts(&w, &order), [(1, "spent".to_string(), true)]);
+    let signed = w.at("fix/one");
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[
+            (1, "test", "completed", Some("failure")),
+            (2, "test", "completed", Some("success")),
+        ]),
+    )
+    .unwrap();
+    let o = w.land(&args);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+    assert_eq!(w.signatures(), 1);
+    assert_eq!(w.merge_body(7)["sha"], signed.as_str());
+    assert_eq!(
+        attempts(&w, &order),
+        [(1, "spent".to_string(), true), (2, "landed".to_string(), true)]
+    );
+    // an approval id is one plain path segment
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approval", "a/b"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(all(&o).contains("--approval takes the id of the approval"), "{}", all(&o));
+}
+
+/// A `land.jsonl` that cannot be read or written (here: a directory where the file should be),
+/// or one that holds lines cake did not write (not JSON, a final verdict of the same order, an
+/// attempt begun and never ended), does not stop a land: what cannot be read or written is said
+/// on stderr, and the pull request lands. Lines that can be written are still appended.
+#[test]
+fn an_unreadable_or_garbage_land_log_does_not_stop_a_land() {
+    for garbage in [false, true] {
+        let w = world();
+        let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+        w.pr(7, "Shout the second line", "fix/one", "main", false);
+        let audit = w.state().join("land.jsonl");
+        let seeded = format!(
+            "not json\n{{\"event\":\n{}\n{}\n{}\n",
+            verdict_record(&h, None, 1, "spent"),
+            begun_record(&h, None, 1),
+            begun_record(&h, None, 2),
+        );
+        if garbage {
+            std::fs::create_dir_all(w.state()).unwrap();
+            std::fs::write(&audit, &seeded).unwrap();
+        } else {
+            std::fs::create_dir_all(&audit).unwrap();
+        }
+        let pin = format!("7@{h}");
+        let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+        assert!(o.status.success(), "{garbage}: {}", all(&o));
+        assert!(out(&o).starts_with("landed: 7 "), "{garbage}: {}", all(&o));
+        assert_eq!(w.signatures(), 1, "{garbage}");
+        assert!(w.merge_body(7)["sha"].is_string(), "{garbage}");
+        if garbage {
+            let text = std::fs::read_to_string(&audit).unwrap();
+            assert!(text.starts_with(&seeded), "{text}");
+            assert_eq!(
+                attempts(&w, &order_at(&h, None)),
+                [(1, "spent".to_string(), true), (3, "landed".to_string(), true)]
+            );
+        } else {
+            let err = all(&o);
+            assert!(err.contains("land.jsonl could not be read"), "{err}");
+            assert!(err.contains("was not written to"), "{err}");
+            assert!(audit.is_dir());
+        }
+    }
+}
+
+/// The attempt at an order is recorded as begun before the key is asked, for a commit signed
+/// ahead too: the signer finds the record already holding it, and nothing signed. A run that
+/// dies just after the signature (here: the record put back as the signer found it) leaves the
+/// attempt begun with no verdict, and that stops nothing: the next run under the same approval
+/// lands the commit already signed, as attempt 2, and signs nothing new.
+#[test]
+fn an_attempt_is_begun_before_the_key_is_asked_and_one_left_open_stops_nothing() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("cancelled"))]),
+    )
+    .unwrap();
+    let pin = format!("7@{h}");
+    let order = order_at(&h, Some("sign-1"));
+    let args: [&str; 7] = [
+        "--github-repo",
+        "o/r",
+        "--prs",
+        &pin,
+        "--approval",
+        "sign-1",
+        "--apply",
+    ];
+    let o = w.land(&args);
+    assert!(out(&o).starts_with("parked: 7 "), "{}", all(&o));
+    assert_eq!(w.signatures(), 1);
+    // what the record held when the key was asked: the attempt begun, and nothing signed yet
+    let then = std::fs::read_to_string(w.data.join("audit-at-sign")).unwrap();
+    let lines: Vec<Value> = then.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let events: Vec<&str> = lines.iter().map(|v| v["event"].as_str().unwrap()).collect();
+    assert_eq!(events, ["attempt-begun"], "{then}");
+    assert_eq!(lines[0]["order"], order.as_str());
+    assert_eq!(lines[0]["attempt"], 1);
+    // the run dies there
+    std::fs::write(w.state().join("land.jsonl"), &then).unwrap();
+    let signed = w.at("fix/one");
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("success"))]),
+    )
+    .unwrap();
+    let o = w.land(&args);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+    assert_eq!(w.signatures(), 1);
+    assert_eq!(w.merge_body(7)["sha"], signed.as_str());
+    assert_eq!(attempts(&w, &order), [(2, "landed".to_string(), true)]);
+}
+
+/// The proof that a recorded head is derived from the pinned one needs the pinned head itself:
+/// here it cannot be fetched (origin does not have it). That is evidence unavailable, not a
+/// mismatch: the land parks, not final, and nothing is signed or sent.
+#[test]
+fn evidence_the_replay_cannot_read_parks_and_signs_nothing() {
+    let w = world();
+    w.git(&w.seed, &["checkout", "-q", "-B", "local-only", "main"]);
+    std::fs::write(w.seed.join("a.txt"), "one\nTWO\nthree\n").unwrap();
+    w.git(&w.seed, &["commit", "-q", "-am", "shout two"]);
+    let pinned = w.git(&w.seed, &["rev-parse", "HEAD"]);
+    let main = w.at("main");
+    let restack = w.git(
+        &w.seed,
+        &["commit-tree", &format!("{pinned}^{{tree}}"), "-p", &main, "-m", "Shout the second line"],
+    );
+    w.git(
+        &w.seed,
+        &["push", "-q", &w.origin.to_string_lossy(), &format!("{restack}:refs/heads/fix/one")],
+    );
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::create_dir_all(w.state()).unwrap();
+    std::fs::write(w.state().join("heads"), format!("7 {pinned} {restack}\n")).unwrap();
+    let pin = format!("7@{pinned}");
+    let order = format!("idem.is/land/o/r/7@{pinned}");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(text.starts_with("parked: 7 the proof that "), "{text}");
+    assert_eq!(attempts(&w, &order), [(1, "parked".to_string(), false)]);
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(w.writes(), Vec::<String>::new());
+    assert_eq!(w.at("fix/one"), restack);
 }
 
 /// The first run lands 7 and stops at 8, which GitHub will not merge yet; both were signed at
@@ -1000,7 +1345,7 @@ fn no_push_right_stops_before_a_signature_and_an_unverified_first_commit_stops_t
 }
 
 /// A check-runs read that GitHub refuses is not "nothing has reported yet": after three in a
-/// row the run stops with what GitHub said, instead of waiting out its 30 minutes.
+/// row the run parks with what GitHub said, instead of waiting out its 30 minutes.
 #[test]
 fn a_checks_read_that_fails_stops_with_what_github_said() {
     let w = world();
@@ -1010,7 +1355,7 @@ fn a_checks_read_that_fails_stops_with_what_github_said() {
     let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
     assert!(!o.status.success(), "{}", all(&o));
     let text = out(&o);
-    assert!(text.starts_with("stopped: 7 its checks could not be read"), "{text}");
+    assert!(text.starts_with("parked: 7 its checks could not be read"), "{text}");
     assert!(text.contains("API rate limit exceeded"), "{text}");
     let reads = w.log().iter().filter(|l| l.contains("/check-runs")).count();
     assert_eq!(reads, 3);
