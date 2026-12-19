@@ -31,6 +31,10 @@ use serde_json::Value;
 /// Where the pins directory is named, for a test or another chitin state dir.
 pub const ENV: &str = "CAKE_SIGN_PINS";
 
+/// Set on the push a sign's own lander sends, for the fleet pre-push hook, which reads the same
+/// pins and lets that push through only when it names the pinning sign and replaces its head.
+pub const UNDER_ENV: &str = "CAKE_UNDER_SIGN";
+
 /// The states in which a sign locks nothing.
 const INERT: [&str; 5] = ["ran", "withdrawn", "expired", "declined", "void"];
 

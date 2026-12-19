@@ -1873,7 +1873,17 @@ impl Land {
         )
         .map_err(|e| acting(format!("{e:#}")))?;
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        let o = self.git.raw(&argv).map_err(|e| acting(format!("{e:#}")))?;
+        // the fleet pre-push hook reads the same pins: it lets this push through only as the sign's
+        // own (CAKE_UNDER_SIGN), from the head the sign pins
+        let mut push = self.git.cmd();
+        push.args(&argv).stdin(Stdio::null());
+        if let Some(sign) = &self.under {
+            push.env(cake_core::sign_lock::UNDER_ENV, sign);
+        }
+        let o = push
+            .output()
+            .with_context(|| format!("run git {}", argv.join(" ")))
+            .map_err(|e| acting(format!("{e:#}")))?;
         if !o.status.success() {
             let err = String::from_utf8_lossy(&o.stderr);
             // why it was refused is read from the remote, not from git's words: the lease was on
