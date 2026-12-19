@@ -342,8 +342,11 @@ pub fn parts(repo: &Path, sha: &str) -> Result<Parts> {
 /// 3. exactly one `author …`, then exactly one `committer …`;
 /// 4. at most one `encoding …` (git writes it when the message is not UTF-8);
 /// 5. zero or more `mergetag …` headers, each with its continuation lines;
-/// 6. at most one `gpgsig …` with its continuation lines, last;
-/// 7. a blank line, then the message.
+/// 6. at most one `change-id <32 letters k-z>`, which jj writes (gitoxide puts it after the
+///    standard headers and before the signature it adds); it is payload like any other line, so
+///    the signature covers it, and nothing cake trusts is read from it;
+/// 7. at most one `gpgsig …` with its continuation lines, last;
+/// 8. a blank line, then the message.
 ///
 /// Anything else is refused: a repeated or misplaced header (a `gpgsig` between the parents, a
 /// second `tree`, a `parent` after `author`, a `mergetag` after the signature), an unknown header,
@@ -490,6 +493,12 @@ pub fn parse(raw: &[u8]) -> Result<Commit> {
         h.next();
         mergetags += 1;
     }
+    if h.peek().is_some_and(|x| x.name == b"change-id") {
+        let id = single(h.next(), "change-id")?;
+        if id.len() != 32 || !id.bytes().all(|b| (b'k'..=b'z').contains(&b)) {
+            bail!("its `change-id` header is not 32 letters k-z, as jj writes it");
+        }
+    }
     let mut signature = None;
     let mut sig_span = None;
     if let Some(x) = h.peek().copied().filter(|x| x.name == b"gpgsig") {
@@ -510,7 +519,7 @@ pub fn parse(raw: &[u8]) -> Result<Commit> {
         let name = String::from_utf8_lossy(x.name);
         match &*name {
             "gpgsig-sha256" => bail!("it carries a gpgsig-sha256 header, which this check does not read"),
-            "tree" | "parent" | "author" | "committer" | "encoding" | "mergetag" | "gpgsig" => {
+            "tree" | "parent" | "author" | "committer" | "encoding" | "mergetag" | "change-id" | "gpgsig" => {
                 bail!("its `{name}` header is out of git's order, or repeated")
             }
             _ => bail!("it carries a header git does not write, `{name}`"),
@@ -595,6 +604,8 @@ mod tests {
 
     const T: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     const P1: &str = "1111111111111111111111111111111111111111";
+    /// a change id as jj writes it: 32 letters k-z
+    const J: &str = "kxyzkxyzkxyzkxyzkxyzkxyzkxyzkxyz";
     const P2: &str = "2222222222222222222222222222222222222222";
     const SIG: &str = "gpgsig -----BEGIN SSH SIGNATURE-----\n AAAA\n -----END SSH SIGNATURE-----\n";
 
@@ -662,6 +673,10 @@ mod tests {
             ("a mergetag after the signature", format!("tree {T}\n{a}{c}{SIG}mergetag object {P1}\n type commit\n"), "out of git's order"),
             ("encoding after a mergetag", format!("tree {T}\n{a}{c}mergetag object {P1}\nencoding x\n"), "out of git's order"),
             ("two encodings", format!("tree {T}\n{a}{c}encoding x\nencoding y\n"), "out of git's order"),
+            ("two change-ids", format!("tree {T}\n{a}{c}change-id {J}\nchange-id {J}\n{SIG}"), "out of git's order"),
+            ("a change-id after the signature", format!("tree {T}\n{a}{c}{SIG}change-id {J}\n"), "out of git's order"),
+            ("a change-id before a mergetag", format!("tree {T}\n{a}{c}change-id {J}\nmergetag object {P1}\n type commit\n"), "out of git's order"),
+            ("a change-id jj does not write", format!("tree {T}\n{a}{c}change-id abc\n{SIG}"), "32 letters k-z"),
             ("a continuation on a parent", format!("tree {T}\nparent {P1}\n more\n{a}{c}"), "continuation lines"),
             ("a continuation first", format!(" x\ntree {T}\n{a}{c}"), "starts with a continuation"),
             ("a short parent id", format!("tree {T}\nparent abc\n{a}{c}"), "not a full commit id"),
@@ -689,6 +704,12 @@ mod tests {
         let moved = parsed.payload_on(&[P2.to_string()]);
         let want = format!("tree {T}\nparent {P2}\n{a}{c}encoding ISO-8859-1\n{tag}{tag}\nm\n");
         assert_eq!(String::from_utf8(moved).unwrap(), want);
+        // jj's change-id, between the standard headers and the signature, is read as payload
+        let jj = format!("tree {T}\nparent {P1}\n{a}{c}change-id {J}\n{SIG}");
+        let parsed = parse(&object(&jj)).unwrap();
+        assert_eq!(parsed.parents, vec![P1.to_string()]);
+        let want = format!("tree {T}\nparent {P1}\n{a}{c}change-id {J}\n\nm\n");
+        assert_eq!(String::from_utf8(parsed.payload.clone()).unwrap(), want);
         // a root commit with no message
         let root = parse(format!("tree {T}\n{a}{c}\n").as_bytes()).unwrap();
         assert!(root.parents.is_empty() && root.message.is_empty() && root.signature.is_none());
