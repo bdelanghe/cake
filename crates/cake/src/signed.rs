@@ -412,6 +412,28 @@ fn reason_first(e: &anyhow::Error) -> String {
     }
 }
 
+/// A test build only may run chitin (or a stand-in for cake) by the name it was given; a release
+/// build has no pinned chitin yet (chitin#273).
+const SIGNED_TEST_BUILD: bool = cfg!(any(test, feature = "test-signers"));
+
+/// What a serve's cake child gets back (`cake_self`): the account's state, the stand-ins and
+/// targets, and the token and host its send and land need. No `GIT_*`, no `PATH`.
+const SIGNED_PASS: &[&str] = &[
+    "HOME", "USER", "XDG_STATE_HOME", "RUNS_DIR", "SSH_AUTH_SOCK", "CHITIN_STATE_DIR", "CAKE_CHITIN", "CAKE_GH",
+    "CAKE_GITHUB", "CAKE_LAND_REMOTE", "CAKE_TARGETS", "CAKE_MIRRORS", "CAKE_NAMES_DIR", "CAKE_HEAD_BAKERS",
+    "CAKE_VOID_APPROVALS", "CAKE_HUB_KEY_FILE", "CAKE_HUB_KEY", "GH_TOKEN", "GH_HOST",
+];
+
+/// The command for a program that is not git: this cake's own executable runs again as
+/// `cake_self(SIGNED_PASS)`; anything else is chitin, which only a test build runs (by the name
+/// given), and a release build refuses with `needs pinned chitin`, before any process starts.
+fn other_program(prog: &str, me: Option<&Path>, test_build: bool) -> Result<Command> {
+    if me.is_some_and(|m| m == Path::new(prog)) {
+        return cake_core::pinned_tools::cake_self(SIGNED_PASS);
+    }
+    cake_core::pinned_tools::chitin_for_tests(prog, test_build)
+}
+
 fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
     let mut c = match prog {
         // git is the pinned one, sealed, with the pinned gh as its one credential helper and the
@@ -420,7 +442,7 @@ fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
         // the other programs signed serve runs are this cake (`cake`: the running binary's own
         // path) and chitin (`CAKE_CHITIN`, else chitin on PATH), as main names them; neither is
         // git, gh or ssh, and both need the caller's environment (chitin's socket, cake's state)
-        _ => Command::new(prog),
+        _ => other_program(prog, std::env::current_exe().ok().as_deref(), SIGNED_TEST_BUILD)?,
     };
     let o = c
         .current_dir(dir)
@@ -2083,6 +2105,16 @@ pub fn serve_once(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_serve_refuses_chitin_in_a_release_build() {
+        let e = super::other_program("chitin", None, false).unwrap_err().to_string();
+        assert!(e.contains("needs pinned chitin"), "{e}");
+        assert!(super::other_program("chitin", None, true).is_ok());
+        // not this executable's path, so a release build never runs a cake of another name
+        let e = super::other_program("/x/cake", Some(std::path::Path::new("/y/cake")), false).unwrap_err().to_string();
+        assert!(e.contains("needs pinned chitin"), "{e}");
+    }
+
     use super::*;
 
     fn sha() -> String {

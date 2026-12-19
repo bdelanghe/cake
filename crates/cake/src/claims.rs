@@ -190,8 +190,18 @@ fn save(state: &Path, leases: &[Lease]) -> Result<()> {
     Ok(())
 }
 
+/// A test build only may run chitin by the name it was given; a release build has no pinned chitin
+/// yet (chitin#273) and refuses before any process starts.
+const CHITIN_TEST_BUILD: bool = cfg!(any(test, feature = "test-signers"));
+
+/// The chitin command, or the refusal (`needs pinned chitin`); `test_build` is a parameter so the
+/// gate is testable.
+fn chitin_command(prog: &str, test_build: bool) -> Result<Command> {
+    cake_core::pinned_tools::chitin_for_tests(prog, test_build)
+}
+
 fn chitin(state: &Path, prog: &str, args: &[&str]) -> Result<String> {
-    let o = Command::new(prog)
+    let o = chitin_command(prog, CHITIN_TEST_BUILD)?
         .current_dir(state)
         .args(args)
         .output()
@@ -245,6 +255,13 @@ pub fn serve_once(prog: &str, title: &str, state: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chitin_refuses_in_a_release_build() {
+        let e = super::chitin_command("chitin", false).unwrap_err().to_string();
+        assert!(e.contains("needs pinned chitin"), "{e}");
+        assert!(super::chitin_command("chitin", true).is_ok());
+    }
+
     use super::*;
 
     const H: &str = "0123456789abcdef0123456789abcdef01234567";
