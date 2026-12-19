@@ -23,6 +23,8 @@
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
+use cake_core::change::Proof;
+
 use crate::Request;
 
 /// The status context.
@@ -165,10 +167,14 @@ fn cut(s: &str) -> String {
 
 /// The status request that puts `state` and `description` on `sha` as `cake/slice`.
 pub fn status(repo: &str, sha: &str, state: &str, description: &str) -> Request {
+    status_as(CONTEXT, repo, sha, state, description)
+}
+
+fn status_as(context: &str, repo: &str, sha: &str, state: &str, description: &str) -> Request {
     Request {
         method: "POST".into(),
         path: format!("/repos/{repo}/statuses/{sha}"),
-        body: json!({ "state": state, "context": CONTEXT, "description": description }),
+        body: json!({ "state": state, "context": context, "description": description }),
         slice: None,
     }
 }
@@ -241,4 +247,70 @@ pub fn prove(
     let (state, description) = verdict_tree(&p, t.as_ref());
     let r = status(repo, &p.head, state, &description);
     Ok((p, r))
+}
+
+/// The second context: the slice is the kind of change its intent claims (Bobby, 2026-12-18: cake
+/// derives from the qual before the implementation). The type is only ever the intent's
+/// `change:<type>` claim; the diff is proven against it and never read to choose one. `cake/slice`
+/// and `cake/type` are independent: one proves the head is the planned slice, the other that the
+/// slice is the change it says.
+pub const TYPE_CONTEXT: &str = "cake/type";
+
+/// What `cake/type` is decided from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Type {
+    /// no claim could be read, and why: the head names no one slice, the plan lacks it, it has no
+    /// intent, or the records could not be read
+    Unread(String),
+    /// the slice's intent (its id) claims no `change:` type
+    NoClaim { intent: String },
+    /// it claims `change`, a type cake proves statically (docs, test), but the check could not
+    /// run, and why (the head is not the baked slice)
+    Unchecked { change: String, why: String },
+    /// it claims `change`; `proof` is cake's static check, `None` for a type proven by test runs
+    Claimed { change: String, proof: Option<Proof> },
+}
+
+/// The `cake/type` status: `success` or `failure` only for a claim cake proves statically and
+/// checked; every other case is `pending`, never `success`, whatever the diff looks like.
+pub fn verdict_type(t: &Type) -> (&'static str, String) {
+    let (state, d) = match t {
+        Type::Unread(why) => ("pending", format!("no claim read: {why}")),
+        Type::NoClaim { intent } => {
+            let id: String = intent.chars().take(8).collect();
+            ("pending", format!("no change: claim on intent {id}"))
+        }
+        Type::Unchecked { change, why } => ("pending", format!("claimed {change}; not checked: {why}")),
+        Type::Claimed { change, proof: None } => ("pending", format!("claimed {change}; runs not built yet")),
+        Type::Claimed { change, proof: Some(p) } => match p {
+            Proof::Holds { .. } => ("success", format!("claimed {change} holds")),
+            Proof::Undeclared { domain } => {
+                ("pending", format!("claimed {change}; the registry declares no {domain}"))
+            }
+            Proof::Empty => ("pending", format!("claimed {change}; the slice changes only records")),
+            Proof::Outside(o) => {
+                let parts: Vec<String> = o
+                    .iter()
+                    .map(|x| {
+                        let listed = match x.runs.as_slice() {
+                            [] => String::new(),
+                            [a] => a.clone(),
+                            [a, b] => format!("{a}, {b}"),
+                            [a, b, rest @ ..] => format!("{a}, {b} (+{} more)", rest.len()),
+                        };
+                        let s = if x.count == 1 { "line is" } else { "lines are" };
+                        format!("{} {s} outside {}: {listed}", x.count, x.of)
+                    })
+                    .collect();
+                ("failure", format!("claimed {change}, but {}", parts.join("; ")))
+            }
+        },
+    };
+    (state, cut(&d))
+}
+
+/// The status request that puts [`verdict_type`] of `t` on `sha` as `cake/type`.
+pub fn status_type(repo: &str, sha: &str, t: &Type) -> Request {
+    let (state, description) = verdict_type(t);
+    status_as(TYPE_CONTEXT, repo, sha, state, &description)
 }

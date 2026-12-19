@@ -1,4 +1,8 @@
-use cake_gh::proof::{Commit, PullCommits, Tree, head_slice, prove, query, read, slice_of, status, verdict, verdict_tree};
+use cake_core::change::{Outside, Proof};
+use cake_gh::proof::{
+    Commit, PullCommits, TYPE_CONTEXT, Tree, Type, head_slice, prove, query, read, slice_of, status, status_type, verdict,
+    verdict_tree, verdict_type,
+};
 use serde_json::json;
 
 fn commit(oid: &str, message: &str, verified: bool) -> Commit {
@@ -150,4 +154,54 @@ fn the_heads_tree_must_be_the_slice_the_plan_bakes() {
     assert_eq!(asked, [("x".to_string(), "beef".to_string(), "f00d".to_string())]);
     assert_eq!(r.body["state"], "failure");
     assert_eq!(r.body["description"], "tree is not slice x at wip 0123456: a.rs");
+}
+
+#[test]
+fn cake_type_starts_from_the_claim_and_only_a_static_proof_succeeds_or_fails() {
+    let claimed = |change: &str, proof: Option<Proof>| Type::Claimed { change: change.into(), proof };
+    let v = |t: Type| verdict_type(&t);
+    assert_eq!(v(claimed("docs", Some(Proof::Holds { lines: 3 }))), ("success", "claimed docs holds".into()));
+    assert_eq!(
+        v(claimed(
+            "test",
+            Some(Proof::Outside(vec![Outside {
+                of: "change.test".into(),
+                count: 3,
+                runs: vec!["src/pay.rs:+40-42".into()],
+            }]))
+        )),
+        ("failure", "claimed test, but 3 lines are outside change.test: src/pay.rs:+40-42".into())
+    );
+    // runs are not built: a claim proven by runs is pending, never success
+    assert_eq!(v(claimed("refactor", None)), ("pending", "claimed refactor; runs not built yet".into()));
+    // no claim is pending whatever the diff looks like: the diff never supplies the type
+    assert_eq!(
+        v(Type::NoClaim { intent: "3fa9c1d2deadbeef".into() }),
+        ("pending", "no change: claim on intent 3fa9c1d2".into())
+    );
+    assert_eq!(v(claimed("docs", Some(Proof::Undeclared { domain: "change.docs".into() }))).0, "pending");
+    assert_eq!(v(claimed("docs", Some(Proof::Empty))).0, "pending");
+    assert_eq!(v(Type::Unread("its head names no one slice".into())).0, "pending");
+    assert_eq!(
+        v(Type::Unchecked { change: "docs".into(), why: "the head is not the baked slice".into() }),
+        ("pending", "claimed docs; not checked: the head is not the baked slice".into())
+    );
+
+    // a long list is cut to GitHub's 140 characters
+    let many = (1..=40).map(|i| format!("src/file{i}.rs:+{i}")).collect::<Vec<_>>();
+    let (st, d) = v(claimed(
+        "docs",
+        Some(Proof::Outside(vec![
+            Outside { of: "subject pay".into(), count: 1, runs: vec!["a.rs:+1".into()] },
+            Outside { of: "change.docs".into(), count: 40, runs: many },
+        ])),
+    ));
+    assert_eq!(st, "failure");
+    assert!(d.starts_with("claimed docs, but 1 line is outside subject pay: a.rs:+1; 40 lines are outside change.docs"), "{d}");
+    assert!(d.chars().count() <= 140);
+
+    let r = status_type("o/r", "abc", &claimed("docs", Some(Proof::Holds { lines: 1 })));
+    assert_eq!(r.path, "/repos/o/r/statuses/abc");
+    assert_eq!(r.body["context"], TYPE_CONTEXT);
+    assert_eq!(r.body["state"], "success");
 }
