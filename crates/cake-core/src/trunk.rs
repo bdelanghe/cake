@@ -228,6 +228,41 @@ pub fn pin_push_args(what: &str, remote: &str, sha: &str) -> Result<Vec<String>>
     ])
 }
 
+/// The arguments git runs with to create `refs/heads/<branch>` at `commit` on `url`, for
+/// [`crate::sealed_git`]: create only (the empty lease makes git refuse when the branch is there
+/// at another commit), the source a full lowercase commit id, the destination fully qualified,
+/// never a trunk. No `-q`: with it git prints no `--porcelain` status on success, and that line
+/// is the only proof the caller takes that this push created the branch.
+pub fn create_push_args<S: AsRef<str>>(
+    what: &str,
+    url: &str,
+    branch: &str,
+    commit: &str,
+    trunks: &[S],
+) -> Result<Vec<String>> {
+    refuse(what, branch, trunks)?;
+    if url.is_empty() || url.starts_with('-') || url.contains(char::is_whitespace) {
+        bail!("{what}: `{url}` is not a URL to push to; nothing was sent");
+    }
+    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        bail!("{what}: `{commit}` is not a full lowercase commit id; nothing was sent");
+    }
+    let r = format!("refs/heads/{}", short(branch));
+    Ok(vec![
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
+        PUSH_VERB.to_string(),
+        "--porcelain".to_string(),
+        format!("--force-with-lease={r}:"),
+        "--no-recurse-submodules".to_string(),
+        "--no-follow-tags".to_string(),
+        "--no-signed".to_string(),
+        "--".to_string(),
+        url.to_string(),
+        format!("{commit}:{r}"),
+    ])
+}
+
 /// A full commit id: 40 hex digits (sha1) or 64 (sha256).
 pub fn is_commit_id(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -293,6 +328,36 @@ pub fn stood_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_create_push_names_one_commit_one_qualified_branch_and_an_absent_lease() {
+        let c = "f4894fd7c95072518aa8a44d5a489a4d33b81536";
+        let a = create_push_args("pr open", "https://github.com/o/r.git", "bump", c, &["main"]).unwrap();
+        assert_eq!(
+            a,
+            [
+                "-c",
+                "core.fsmonitor=false",
+                PUSH_VERB,
+                "--porcelain",
+                "--force-with-lease=refs/heads/bump:",
+                "--no-recurse-submodules",
+                "--no-follow-tags",
+                "--no-signed",
+                "--",
+                "https://github.com/o/r.git",
+                format!("{c}:refs/heads/bump").as_str(),
+            ]
+        );
+        assert!(!a.iter().any(|x| x == "-q"), "a quiet push prints no porcelain status");
+        let e = create_push_args("pr open", "u", "main", c, &["develop"]).unwrap_err();
+        assert!(format!("{e}").contains("is a trunk"), "{e}");
+        let upper = c.to_uppercase();
+        for bad in ["f4894fd7c", "bump", upper.as_str()] {
+            assert!(create_push_args("pr open", "u", "bump", bad, &["main"]).is_err(), "{bad}");
+        }
+        assert!(create_push_args("pr open", "--receive-pack=sh", "bump", c, &["main"]).is_err());
+    }
 
     #[test]
     fn a_pin_push_creates_one_pin_ref_and_never_moves_one() {
