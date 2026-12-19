@@ -316,11 +316,25 @@ enum Se {
     Unavailable(String),
 }
 
+/// A test build only may run the signer by the name it was given; a release build has no pinned
+/// chitin yet (chitin#273) and refuses before any process starts.
+const SIGNER_TEST_BUILD: bool = cfg!(any(test, feature = "test-signers"));
+
+/// The signer command, or the refusal (`needs pinned chitin`); `test_build` is a parameter so the
+/// gate is testable.
+fn signer_command(signer: &str, test_build: bool) -> Result<std::process::Command> {
+    if !test_build {
+        bail!("the Touch ID signer needs pinned chitin, and this build has none compiled in; nothing was run");
+    }
+    Ok(std::process::Command::new(signer))
+}
+
 /// Run the signer once for a `say` to `recipient` whose one field is `text`.
 fn se_sign(signer: &str, recipient: &str, text: &str) -> Result<Se> {
     let n = nonce()?;
     let (bytes, fields) = se_input_to(recipient, text, &n);
-    let mut child = match std::process::Command::new(signer)
+    let mut cmd = signer_command(signer, SIGNER_TEST_BUILD)?;
+    let mut child = match cmd
         .args(["sign", BOBBY])
         .env("CHITIN_SIGN_FIELDS", &fields)
         .stdin(std::process::Stdio::piped())
@@ -1628,6 +1642,13 @@ pub mod testkey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_touch_id_signer_refuses_in_a_release_build() {
+        let e = signer_command("chitin-se", false).unwrap_err().to_string();
+        assert!(e.contains("needs pinned chitin"), "{e}");
+        assert!(signer_command("chitin-se", true).is_ok());
+    }
 
     const ROOT: [u8; 32] = [7; 32];
     const AGENT: [u8; 32] = [9; 32];

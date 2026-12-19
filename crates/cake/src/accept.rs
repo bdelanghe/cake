@@ -50,6 +50,16 @@ pub struct Approval {
 /// The approval `id` (a full id, or a prefix of ≥8) from chitin's inbox files under `state`,
 /// checked against chitin's flow log (`chitin flow --json`): received from one of `signers`,
 /// verified by that signer's key or passkey.
+/// Whether this is a test build, the only one that may run chitin by the name it was given: a
+/// release build has no pinned chitin yet (chitin#273) and refuses before any process starts.
+const CHITIN_TEST_BUILD: bool = cfg!(any(test, feature = "test-signers"));
+
+/// The chitin command for `flow`, or the refusal (`needs pinned chitin`). `test_build` is a
+/// parameter so the gate is testable.
+fn chitin_command(chitin: &str, test_build: bool) -> Result<Command> {
+    cake_core::pinned_tools::chitin_for_tests(chitin, test_build)
+}
+
 pub fn approval(chitin: &str, state: &Path, id: &str, signers: &[&str]) -> Result<Approval> {
     if id.len() < 8 {
         bail!("--approval takes a chitin message id (at least 8 characters)");
@@ -95,7 +105,7 @@ pub fn approval(chitin: &str, state: &Path, id: &str, signers: &[&str]) -> Resul
     }
     let ts = m["ts"].as_str().unwrap_or("").to_string();
     let since = ts.get(..16).map(|t| format!("{t}:00Z")).unwrap_or_default();
-    let o = Command::new(chitin)
+    let o = chitin_command(chitin, CHITIN_TEST_BUILD)?
         .args(["flow", "--since", &since, "--json"])
         .env("CHITIN_STATE_DIR", state)
         .output()
@@ -311,6 +321,13 @@ pub fn append_audit(state: &Path, r: &Record) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_flow_read_refuses_in_a_release_build() {
+        let e = super::chitin_command("chitin", false).unwrap_err().to_string();
+        assert!(e.contains("needs pinned chitin"), "{e}");
+        assert!(super::chitin_command("chitin", true).is_ok());
+    }
+
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
