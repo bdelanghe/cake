@@ -476,3 +476,55 @@ fn a_mergetag_header_is_payload_and_its_signature_is_not_the_commits() {
     let moved = w.with_header(&merge, gpgsig(&armor).trim_end_matches('\n'));
     assert!(v.verify(&w.repo, &moved).is_err());
 }
+
+impl World {
+    /// A commit of `lines` (header lines, no newlines) and a message, signed by `key` over all of
+    /// it, with the `gpgsig` header put in before line `at`: its id. Moving the header leaves
+    /// what it signs the same, so only the verifier's reading of git's order can tell.
+    fn signed_at(&self, key: &Path, lines: &[String], at: usize) -> String {
+        let msg = "on two parents\n";
+        let join = |ls: &[String]| ls.iter().map(|l| format!("{l}\n")).collect::<String>();
+        let armor = self.sign_payload(key, "git", format!("{}\n{msg}", join(lines)).as_bytes());
+        let mut with = lines.to_vec();
+        with.insert(at, gpgsig(&armor).trim_end_matches('\n').to_string());
+        self.object(format!("{}\n{msg}", join(&with)).as_bytes())
+    }
+}
+
+/// Codex's finding on b645580: the signature is over the object without its `gpgsig` header, so
+/// a header put between the parents (or a header git never writes) kept a good signature while
+/// the tree and parents were read from elsewhere. Each is refused; the same bytes in git's own
+/// order pass, with both parents.
+#[test]
+fn a_good_signature_on_a_header_out_of_gits_order_is_refused() {
+    let w = world();
+    let (file, bobby) = w.key("bobby", "bobby@example.com");
+    let v = w.verifier(bobby);
+    let (p1, p2) = (w.unsigned("p1"), w.unsigned("p2"));
+    let raw = w.raw(&p1);
+    let line = |name: &str| {
+        raw.lines()
+            .find(|l| l.starts_with(&format!("{name} ")))
+            .unwrap()
+            .to_string()
+    };
+    let (tree, author, committer) = (line("tree"), line("author"), line("committer"));
+    let (a, b) = (format!("parent {p1}"), format!("parent {p2}"));
+    let git_order = vec![tree.clone(), a.clone(), b.clone(), author.clone(), committer.clone()];
+    let good = w.signed_at(&file, &git_order, git_order.len());
+    let s = v.verify(&w.repo, &good).unwrap();
+    assert_eq!(s.parents, vec![p1.clone(), p2.clone()]);
+    // the gpgsig header between the parents
+    let between = w.signed_at(&file, &git_order, 2);
+    assert!(v.verify(&w.repo, &between).is_err(), "gpgsig between the parents");
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        ("a second tree", vec![tree.clone(), tree.clone(), a.clone(), author.clone(), committer.clone()]),
+        ("a parent after author", vec![tree.clone(), a.clone(), author.clone(), b.clone(), committer.clone()]),
+        ("an unknown header", vec![tree.clone(), a.clone(), author.clone(), committer.clone(), "x-cake yes".into()]),
+        ("a second committer", vec![tree.clone(), a.clone(), author.clone(), committer.clone(), committer.clone()]),
+    ];
+    for (what, lines) in cases {
+        let c = w.signed_at(&file, &lines, lines.len());
+        assert!(v.verify(&w.repo, &c).is_err(), "{what}");
+    }
+}
