@@ -68,27 +68,18 @@ Error: not iced: 1 problem(s) (see `cake crumbs`)
 - **`cake plate <slice>`**: done fussing. The next serve marks its PR ready, and `cake ice --check` fails if its tree or PR body moves. `cake unplate` lets it wiggle.
 - **`cake land`**: land the plated, ready, green slices from the bottom, one squash per PR. A dry run until `--apply`. Read [docs/landing.md](docs/landing.md) first.
 
-## Run Clax checks on the cake-box
+## Push to the cake-box
 
-The cake-box answers **can**. Cake provides the CLI Interface with three Operations.
+The cake-box answers **can**. Cake provides the CLI Interface with one Operation.
 `push` sends the current worktree's `HEAD` to `absorb-wip` or `scratch/<name>` in the box's bare repository.
 Pass the full expected remote SHA as the lease. Forty zeroes require a new ref.
-`run` starts a detached Planar session with a fresh job name.
-`status` shows the recorded exit code and log tail. The job log records **did** with the exact commit used by that Activity.
-
-All three Operations print their argument vector as JSON by default. Add `--apply` to execute it.
-Cake uses the configured `planar-jump` SSH alias. The same version of `cake` must be on the box's PATH for run and status.
+It prints its argument vector as JSON by default. Add `--apply` to execute it, through the configured `planar-jump` SSH alias.
 
 ```sh
 cake box push absorb-wip --lease "$EXPECTED_SHA"
-cake box run clax-check-1 -- clax-check
-cake box status clax-check-1
 ```
 
-The `clax-check` recipe snapshots the box's `absorb-wip` once when the job starts and runs the
-deploy-script tests, `cargo check --locked`, and the Clax server admin payments test in that order.
-The job writes `~/out/<name>.log` and publishes `~/out/<name>.rc` when it finishes. Use a fresh job
-name for a retry. The exit code can be absent while a job is running or if Planar interrupted it.
+Checks run in pull request CI, not on the box: cake cuts and serves, it is not a build pipeline.
 
 ## Boring but true
 
