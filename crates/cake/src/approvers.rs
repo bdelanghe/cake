@@ -552,7 +552,8 @@ fn flake_nix(
             });
         }
     }
-    for l in removed.iter().chain(new.iter()) {
+    // the incoming line first, so a refusal names what the head brings in
+    for l in new.iter().chain(removed.iter()) {
         if is_hash(l) {
             continue;
         }
