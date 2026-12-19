@@ -626,14 +626,16 @@ fn chitin_agrees(v: &Verdict, text: &str, which: &str) -> Result<()> {
 fn block_fields(text: &str) -> Result<Vec<(String, String)>> {
     parse_block(text)?;
     let lines: Vec<&str> = text.split('\n').collect();
-    lines[lines.len() - 8..lines.len() - 1]
-        .iter()
-        .map(|l| {
+    // chitin#273 names the block's kind beside its seven lines (src/signed-block.ts): "box-push"
+    let mut fields = vec![("kind".to_string(), "box-push".to_string())];
+    for l in &lines[lines.len() - 8..lines.len() - 1] {
+        fields.push(
             l.split_once(": ")
                 .map(|(k, v)| (k.to_string(), v.to_string()))
-                .with_context(|| format!("the block line {l:?} has no `key: value`"))
-        })
-        .collect()
+                .with_context(|| format!("the block line {l:?} has no `key: value`"))?,
+        );
+    }
+    Ok(fields)
 }
 
 fn chitin_verdict(run: &Run, id: &str, commit: &str, consume: bool) -> Result<Verdict> {
@@ -927,7 +929,9 @@ pub fn apply_pay_push(
         anyhow::anyhow!("approval {id}: {why}. Nothing was pushed, and the sign was not spent")
     };
     let spent = |why: String| {
-        anyhow::anyhow!("approval {id}: {why}. The sign is spent: this push needs a new sign")
+        anyhow::anyhow!(
+            "approval {id}: sign spent, nothing landed, needs a fresh sign: {why}. The sign is spent: this push needs a new sign"
+        )
     };
 
     // 1
@@ -1556,7 +1560,7 @@ mod tests {
     /// 2027-01-15T08:00:00Z
     const NOW: u64 = 1_800_000_000;
     const UNSPENT: &str = "the sign was not spent";
-    const SPENT: &str = "The sign is spent";
+    const SPENT: &str = "sign spent, nothing landed, needs a fresh sign";
     /// a clock reading after FAR
     const LATE: u64 = 5_000_000_000;
 
@@ -2200,7 +2204,7 @@ exit 2
     /// chitin's block for the good sign of `rig.a` → `rig.b`, as cake reads it.
     fn chitin_block(rig: &Rig) -> Value {
         json!({
-            "approval": ID, "operation": "box-push", "box": BOX,
+            "kind": "box-push", "approval": ID, "operation": "box-push", "box": BOX,
             "ref": format!("refs/heads/{PAY_PR_BRANCH}"), "expect": rig.a, "commit": rig.b, "expires": FAR
         })
     }
@@ -2241,7 +2245,7 @@ exit 2
     }
 
     /// Each way chitin's block can differ from cake's parse.
-    fn block_edits() -> [(&'static str, fn(&mut Value)); 11] {
+    fn block_edits() -> [(&'static str, fn(&mut Value)); 13] {
         [
             ("another commit", |b| b["commit"] = json!("ffffffffffffffffffffffffffffffffffffffff")),
             ("another expect", |b| b["expect"] = json!("0000000000000000000000000000000000000000")),
@@ -2249,6 +2253,8 @@ exit 2
             ("another box", |b| b["box"] = json!("seats-vqw7")),
             ("another approval", |b| b["approval"] = json!("ba9876543210")),
             ("another operation", |b| b["operation"] = json!("land")),
+            ("another kind", |b| b["kind"] = json!("pr-open")),
+            ("no kind", |b| drop(b.as_object_mut().unwrap().remove("kind"))),
             ("later expiry", |b| b["expires"] = json!("2100-01-01T00:00:00Z")),
             ("later expiry in seconds", |b| b["expires"] = json!(4_102_444_800u64)),
             ("a field missing", |b| drop(b.as_object_mut().unwrap().remove("expires"))),
