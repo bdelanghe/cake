@@ -33,6 +33,24 @@ pub const GH: Option<&str> = option_env!("CAKE_GH_BIN");
 /// ssh's store path, as the nix build compiled it in.
 pub const SSH: Option<&str> = option_env!("CAKE_SSH_BIN");
 
+/// sh's store path, as the nix build compiled it in.
+pub const SH: Option<&str> = option_env!("CAKE_SH_BIN");
+
+/// tar's store path, as the nix build compiled it in.
+pub const TAR: Option<&str> = option_env!("CAKE_TAR_BIN");
+
+/// cp's store path, as the nix build compiled it in.
+pub const CP: Option<&str> = option_env!("CAKE_CP_BIN");
+
+/// chmod's store path, as the nix build compiled it in.
+pub const CHMOD: Option<&str> = option_env!("CAKE_CHMOD_BIN");
+
+/// kill's store path, as the nix build compiled it in.
+pub const KILL: Option<&str> = option_env!("CAKE_KILL_BIN");
+
+/// ps's store path, as the nix build compiled it in.
+pub const PS: Option<&str> = option_env!("CAKE_PS_BIN");
+
 /// Whether this is a test build (cake-core's own tests, or feature `test-tools`, which only the
 /// tests' dev-dependencies and cake's `test-signers` turn on): only then are stand-ins (a PATH
 /// lookup, `CAKE_GH`) honoured. The packaged binary is never one.
@@ -164,9 +182,165 @@ pub fn ssh() -> Result<PathBuf> {
     resolve("CAKE_SSH_BIN", SSH, "ssh")
 }
 
+/// sh's pinned path, or the refusal. Only the shell is pinned; the command text it runs is the
+/// caller's own, as each site says.
+pub fn sh() -> Result<PathBuf> {
+    resolve("CAKE_SH_BIN", SH, "sh")
+}
+
+/// tar's pinned path, or the refusal.
+pub fn tar() -> Result<PathBuf> {
+    resolve("CAKE_TAR_BIN", TAR, "tar")
+}
+
+/// cp's pinned path, or the refusal.
+pub fn cp() -> Result<PathBuf> {
+    resolve("CAKE_CP_BIN", CP, "cp")
+}
+
+/// chmod's pinned path, or the refusal.
+pub fn chmod() -> Result<PathBuf> {
+    resolve("CAKE_CHMOD_BIN", CHMOD, "chmod")
+}
+
+/// kill's pinned path, or the refusal.
+pub fn kill() -> Result<PathBuf> {
+    resolve("CAKE_KILL_BIN", KILL, "kill")
+}
+
+/// ps's pinned path, or the refusal.
+pub fn ps() -> Result<PathBuf> {
+    resolve("CAKE_PS_BIN", PS, "ps")
+}
+
 /// A `Command` for the pinned git.
 pub fn git_command() -> Result<Command> {
     Ok(Command::new(git()?))
+}
+
+/// What a sealed system tool (`tar`, `cp`, `chmod`, `kill`, `ps`, `sh`) starts from after
+/// `env_clear`: a `PATH` of the system's own directories and the C locale. No `HOME` and none of
+/// the caller's variables.
+pub fn tool_env() -> Vec<(String, OsString)> {
+    vec![
+        ("PATH".to_string(), OsString::from("/usr/bin:/bin")),
+        ("LANG".to_string(), OsString::from("C")),
+        ("LC_ALL".to_string(), OsString::from("C")),
+    ]
+}
+
+/// `program` (a pinned path), the caller's environment cleared, then [`tool_env`] alone.
+fn sealed_tool(program: PathBuf) -> Command {
+    let mut c = Command::new(program);
+    c.env_clear().envs(tool_env());
+    c
+}
+
+/// The pinned sh, sealed ([`tool_env`] alone). The caller adds the arguments (`-c <text>`) and
+/// any variable that one command needs, naming each at its site.
+pub fn sealed_sh() -> Result<Command> {
+    Ok(sealed_tool(sh()?))
+}
+
+/// The pinned tar, sealed ([`tool_env`] alone).
+pub fn sealed_tar() -> Result<Command> {
+    Ok(sealed_tool(tar()?))
+}
+
+/// The pinned cp, sealed ([`tool_env`] alone).
+pub fn sealed_cp() -> Result<Command> {
+    Ok(sealed_tool(cp()?))
+}
+
+/// The pinned chmod, sealed ([`tool_env`] alone).
+pub fn sealed_chmod() -> Result<Command> {
+    Ok(sealed_tool(chmod()?))
+}
+
+/// The pinned kill, sealed ([`tool_env`] alone).
+pub fn sealed_kill() -> Result<Command> {
+    Ok(sealed_tool(kill()?))
+}
+
+/// The pinned ps, sealed ([`tool_env`] alone).
+pub fn sealed_ps() -> Result<Command> {
+    Ok(sealed_tool(ps()?))
+}
+
+/// Copy each variable of `pass` that is set in this process's environment onto `c`; a variable
+/// that is not set is not passed. Nothing else of the environment reaches `c`.
+pub fn pass_env(c: &mut Command, pass: &[&str]) {
+    for k in pass {
+        if let Some(v) = std::env::var_os(k) {
+            c.env(k, v);
+        }
+    }
+}
+
+/// cake running itself: this executable (`std::env::current_exe`), its environment cleared, then
+/// only the variables of `pass` copied in from this process. Every site names its own list in its
+/// doc comment; nothing else (no token, no `GIT_*`, no `PATH`) reaches the child.
+pub fn cake_self(pass: &[&str]) -> Result<Command> {
+    let exe = std::env::current_exe().map_err(|e| anyhow!("cake cannot find its own executable: {e}"))?;
+    let mut c = Command::new(exe);
+    c.env_clear();
+    pass_env(&mut c, pass);
+    Ok(c)
+}
+
+/// A program the caller names by design (a flag, a configured command), run by the absolute path
+/// the caller gave: a relative path or a bare name is refused, naming it, and no lookup happens.
+/// The environment is cleared, then only the variables of `pass` are copied in from this process;
+/// every site names its list. None of this is on cake's signed or landing paths: the landing
+/// paths reach no caller-named program.
+pub fn caller_named(path: &Path, pass: &[&str]) -> Result<Command> {
+    if !path.is_absolute() {
+        bail!(
+            "{} is not an absolute path; a program named by the caller is run by its absolute path only (nothing was run)",
+            path.display()
+        );
+    }
+    let mut c = Command::new(path);
+    c.env_clear();
+    pass_env(&mut c, pass);
+    Ok(c)
+}
+
+/// The one by-name lookup in cake: `name` (a bare file name, no `/`) found as an executable
+/// regular file in an absolute directory of the caller's `PATH`, and returned as an absolute
+/// path, to be run through [`caller_named`]. It is for the caller's own tool (`cargo`, which the
+/// caller's toolchain provides) and nothing on cake's signed or landing paths reaches it: `cake
+/// land` and the sealed git, gh and ssh use the baked paths above only.
+pub fn caller_named_on_path(name: &str) -> Result<PathBuf> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        bail!("{name:?} is not a bare program name");
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for d in std::env::split_paths(&path) {
+        if !d.is_absolute() {
+            continue;
+        }
+        let p = d.join(name);
+        if let Ok(m) = std::fs::metadata(&p)
+            && m.is_file()
+            && m.permissions().mode() & 0o111 != 0
+        {
+            return Ok(p);
+        }
+    }
+    bail!("{name} is not on the PATH (nothing was run)")
+}
+
+/// chitin by the name the caller or a test gave it, for a test build only. `test_build` is the
+/// calling crate's own mode (`cfg!(any(test, feature = "test-signers"))` or the like), a
+/// parameter so each gate is testable. A build that is not a test has no pinned chitin yet
+/// (chitin#273), so it refuses here, before any process starts.
+pub fn chitin_for_tests(program: impl AsRef<std::ffi::OsStr>, test_build: bool) -> Result<Command> {
+    if !test_build {
+        bail!("this needs pinned chitin, and this build has none compiled in; nothing was run");
+    }
+    Ok(Command::new(program))
 }
 
 /// What every sealed child of a pinned tool starts from, after `env_clear`: `HOME` (`home`, the
@@ -502,5 +676,73 @@ mod tests {
         let (_d, s, _) = store();
         let e = refused(Some(&format!("{}/x-git/bin/out", s.display())), &s);
         assert!(e.contains("CAKE_GIT_BIN") && e.contains("links to"), "{e}");
+    }
+
+    fn envs_of(c: &Command) -> Vec<(String, Option<String>)> {
+        let mut v: Vec<_> = c
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn caller_named_refuses_a_relative_path() {
+        for p in ["cargo", "./run.sh", "bin/x"] {
+            let e = caller_named(Path::new(p), &[]).unwrap_err().to_string();
+            assert!(e.contains(p) && e.contains("absolute"), "{e}");
+        }
+    }
+
+    #[test]
+    fn caller_named_passes_only_the_listed_variables() {
+        // SAFETY: the variable names are unique to this test.
+        unsafe {
+            std::env::set_var("CAKE_TEST_PASS_ME", "1");
+            std::env::set_var("CAKE_TEST_NOT_ME", "2");
+        }
+        let c = caller_named(Path::new("/bin/true"), &["CAKE_TEST_PASS_ME", "CAKE_TEST_UNSET"]).unwrap();
+        assert_eq!(
+            envs_of(&c),
+            [("CAKE_TEST_PASS_ME".to_string(), Some("1".to_string()))]
+        );
+    }
+
+    #[test]
+    fn cake_self_passes_only_the_listed_variables() {
+        // SAFETY: the variable name is unique to this test.
+        unsafe { std::env::set_var("CAKE_TEST_SELF_PASS", "x") };
+        let c = cake_self(&["CAKE_TEST_SELF_PASS"]).unwrap();
+        assert_eq!(
+            envs_of(&c),
+            [("CAKE_TEST_SELF_PASS".to_string(), Some("x".to_string()))]
+        );
+    }
+
+    #[test]
+    fn caller_named_on_path_gives_an_absolute_path_or_refuses() {
+        assert!(caller_named_on_path("sh").unwrap().is_absolute());
+        assert!(caller_named_on_path("a/b").is_err());
+        assert!(caller_named_on_path("cake-no-such-program-xyz").is_err());
+    }
+
+    #[test]
+    fn the_chitin_gate_refuses_in_a_release_build() {
+        let e = chitin_for_tests("chitin", false).unwrap_err().to_string();
+        assert!(e.contains("needs pinned chitin"), "{e}");
+        assert!(chitin_for_tests("chitin", true).is_ok());
+    }
+
+    #[test]
+    fn the_system_tools_are_sealed_to_the_tool_env() {
+        let c = sealed_tar().unwrap();
+        let names: Vec<_> = envs_of(&c).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(names, ["LANG", "LC_ALL", "PATH"]);
     }
 }
