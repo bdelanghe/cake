@@ -16,8 +16,11 @@
 //! end cake-pr-open/v1
 //! ```
 //!
-//! The steps, in order ([`run`]); a refusal in 2–5 leaves the sign unspent, a failure from 6 on
-//! leaves it spent, and a rerun then refuses at chitin:
+//! The steps, in order ([`run`]). Everything that can be checked before the spend is (the void
+//! list, the verify, the local commit, the branch absent at the destination, no open pull request
+//! from it, the clock), and a refusal there leaves the sign unspent. Every stop after chitin has
+//! spent it says `approval <id>: sign spent, nothing landed, needs a fresh sign: <why>`, and a
+//! rerun then refuses at chitin:
 //! 1. `--approval` is 12 lowercase hex (without it, `cake pr open` refuses as it always has where
 //!    the push policy requires a signature);
 //! 2. the void list, read now, does not name the id;
@@ -25,14 +28,14 @@
 //!    ok, the same id, signer bobby, the stored text's sha256 the verdict's, a block equal to
 //!    exactly this id, `--github-repo`, `refs/heads/<--head>`, `refs/heads/<--base>` and C, not
 //!    expired by the clock read then, `authorizes` not true, `ledger` exactly `instances/v1`
-//!    (chitin#273), and chitin's own parse of the block, when its JSON carries `block`, equal to
-//!    cake's;
+//!    (chitin#273, [`cake_core::chitin_ledger::require`], checked first, so a wrong or missing
+//!    ledger refuses with the sign intact), and chitin's own parse of the block (`block`, exactly
+//!    eight keys) equal to cake's;
 //! 4. C is a commit by object id only, and the head is no wip, no trunk and not the base;
 //! 5. the remote (the URL the caller pinned) has no such branch and has the base, and no pull
 //!    request from the branch is open. A dry run stops here and says what it would do;
 //! 6. the clock again, then the spend: `--consume cake-pr-open` must exit 0 with ok,
-//!    `authorizes: true`, `consumed.executor == "cake-pr-open"`, `ledger` exactly `instances/v1`
-//!    (any other ledger: the sign may be spent under an old one, and nothing is pushed), any
+//!    `authorizes: true`, `consumed.executor == "cake-pr-open"`, `ledger` exactly `instances/v1`,
 //!    `block` equal to cake's, and the id, signer and digest of step 3;
 //! 7. the void list again, and the clock again: the last checks before the push;
 //! 8. one sealed create-only push of C to `refs/heads/<head>` ([`cake_core::sealed_git`]); only
@@ -91,6 +94,8 @@ pub struct Block {
     pub base: String,
     pub commit: String,
     pub expires: u64,
+    /// `expires` as signed, the text chitin#273 echoes
+    pub expires_text: String,
 }
 
 /// The `cake-pr-open/v1` block at the very end of `text`, read strictly
@@ -123,6 +128,7 @@ pub fn parse_block(text: &str) -> Result<Block> {
     {
         bail!("the block's commit {commit:?} is not 40 lowercase hex other than zeroes");
     }
+    let expires_text = expires.to_string();
     let expires = chitin_intent::utc_seconds(expires)
         .ok_or_else(|| anyhow!("the block's expires {expires:?} is not YYYY-MM-DDTHH:MM:SSZ"))?;
     Ok(Block {
@@ -132,6 +138,7 @@ pub fn parse_block(text: &str) -> Result<Block> {
         base: base.into(),
         commit: commit.into(),
         expires,
+        expires_text,
     })
 }
 
@@ -143,9 +150,9 @@ pub(crate) fn run(o: &Opts, s: &Signed, gr: &str) -> Result<Outcome> {
         bail!("pr open: --approval {id:?} is not a sign id (12 lowercase hex); nothing was sent and no sign was read");
     }
     let unspent = |why: String| anyhow!("approval {id}: {why}. Nothing was pushed, and the sign was not spent");
-    let spent = |why: String| {
-        anyhow!("approval {id}: {why}. The sign is spent: a rerun refuses, and this pull request needs a new sign")
-    };
+    // one wording for every stop after chitin has spent the sign ("Where a sign is spent without
+    // its effect" in the PR that added this)
+    let spent = |why: String| anyhow!("approval {id}: sign spent, nothing landed, needs a fresh sign: {why}");
     let branch = format!("refs/heads/{}", o.head);
     let base = format!("refs/heads/{}", o.base);
     let void_path = s.void_list.to_string_lossy();
@@ -165,11 +172,12 @@ pub(crate) fn run(o: &Opts, s: &Signed, gr: &str) -> Result<Outcome> {
         .ok_or_else(|| unspent(format!("there is no local branch {}", o.head)))?;
     let v = chitin_intent::verify(s.sealed, s.chitin, s.chitin_state, id, &c, None)
         .map_err(|e| unspent(format!("{e:#}")))?;
+    // the ledger first: chitin#273 names it on every answer, refusals included
+    cake_core::chitin_ledger::require(v.ledger.as_deref(), "read-only verify")
+        .map_err(|e| unspent(format!("{e:#}")))?;
     if !v.exit_ok || !v.ok {
         return Err(unspent(format!("chitin refused it: {}", v.reason)));
     }
-    cake_core::chitin_ledger::require(v.ledger.as_deref(), "read-only verify")
-        .map_err(|e| unspent(format!("{e:#}")))?;
     if v.id.as_deref() != Some(id) {
         return Err(unspent(format!("chitin verified {:?}, not {id}", v.id)));
     }
@@ -192,8 +200,9 @@ pub(crate) fn run(o: &Opts, s: &Signed, gr: &str) -> Result<Outcome> {
         base: base.clone(),
         commit: c.clone(),
         expires: b.expires,
+        expires_text: b.expires_text.clone(),
     };
-    chitin_block_ok(v.block.as_ref(), &b).map_err(unspent)?;
+    chitin_block_ok(v.block.as_ref(), &b).map_err(|why| unspent(format!("read-only verify: {why}")))?;
     if b != asked {
         return Err(unspent(format!(
             "the block binds approval {}, {} {} into {} at {}, not approval {id}, {gr} {branch} into {base} at {c}",
@@ -293,14 +302,7 @@ pub(crate) fn run(o: &Opts, s: &Signed, gr: &str) -> Result<Outcome> {
     // 6
     unexpired("before the spend").map_err(unspent)?;
     let sp = chitin_intent::verify(s.sealed, s.chitin, s.chitin_state, id, &c, Some(CONSUMER))
-        .map_err(|e| spent(format!("chitin's answer to the spend cannot be trusted ({e:#})")))?;
-    if sp.exit_ok && sp.ok {
-        if let Err(e) = cake_core::chitin_ledger::require(sp.ledger.as_deref(), "spend") {
-            return Err(anyhow!(
-                "approval {id}: {e:#}. Nothing was pushed, but chitin may have spent the sign under an old ledger: a rerun may refuse, and this pull request then needs a new sign once chitin#273 is deployed"
-            ));
-        }
-    }
+        .map_err(|e| spent(format!("chitin's answer to the spend cannot be read ({e:#})")))?;
     spend_ok(&v, &sp, &b).map_err(|why| {
         if sp.exit_ok && sp.ok {
             spent(why)
@@ -360,40 +362,39 @@ pub(crate) fn run(o: &Opts, s: &Signed, gr: &str) -> Result<Outcome> {
     })
 }
 
-/// chitin's own parse of the block (chitin#273's `"block"`), when its JSON carries one, held to
-/// cake's parse `b`: kind `cake-pr-open/v1` and the same approval, repo, branch, base, commit and
-/// expires (the `YYYY-MM-DDTHH:MM:SSZ` text or unix seconds); other keys are not read. A missing
-/// `block` passes: the caller has already required the `instances/v1` ledger, in which chitin binds
-/// the id, commit and expiry itself, and cake's own parse and equality check still bind every
-/// field, so chitin's echo adds a cross-check and its absence removes none of cake's.
+/// chitin#273's own parse of the block (its answer's top-level `"block"`), held to cake's parse
+/// `b`: exactly the eight keys `kind` and `operation` (both `"pr-open"`), `approval`, `expires`
+/// (the signed text), `repo`, `branch`, `base` and `commit`, each equal to cake's, and no other
+/// key. A missing `block` refuses: chitin#273 returns one on every answer that verifies, so its
+/// absence is an answer cake does not understand, and cake's own parse and equality check still
+/// bind every field either way.
 fn chitin_block_ok(chitin: Option<&Value>, b: &Block) -> std::result::Result<(), String> {
-    let Some(c) = chitin else { return Ok(()) };
-    if !c.is_object() {
-        return Err(format!("chitin's block is not an object: {c}"));
-    }
-    let text = |k: &str| c[k].as_str();
-    let mut differ = Vec::new();
-    if text("kind") != Some(KIND) {
-        differ.push("kind");
-    }
-    for (k, want) in [
-        ("approval", &b.approval),
-        ("repo", &b.repo),
-        ("branch", &b.branch),
-        ("base", &b.base),
-        ("commit", &b.commit),
-    ] {
-        if text(k) != Some(want.as_str()) {
-            differ.push(k);
-        }
-    }
-    let expires = match &c["expires"] {
-        Value::String(t) => chitin_intent::utc_seconds(t),
-        n => n.as_u64(),
+    let Some(c) = chitin else {
+        return Err("chitin's answer carries no block (chitin#273 returns its parse of it)".into());
     };
-    if expires != Some(b.expires) {
-        differ.push("expires");
-    }
+    let Some(map) = c.as_object() else {
+        return Err(format!("chitin's block is not an object: {c}"));
+    };
+    let want = [
+        ("kind", OPERATION),
+        ("operation", OPERATION),
+        ("approval", b.approval.as_str()),
+        ("expires", b.expires_text.as_str()),
+        ("repo", b.repo.as_str()),
+        ("branch", b.branch.as_str()),
+        ("base", b.base.as_str()),
+        ("commit", b.commit.as_str()),
+    ];
+    let mut differ: Vec<String> = want
+        .iter()
+        .filter(|(k, v)| map.get(*k).and_then(Value::as_str) != Some(*v))
+        .map(|(k, _)| k.to_string())
+        .collect();
+    differ.extend(
+        map.keys()
+            .filter(|k| !want.iter().any(|(w, _)| *w == k.as_str()))
+            .map(|k| format!("{k} (not a block key)")),
+    );
     if differ.is_empty() {
         Ok(())
     } else {
@@ -473,6 +474,7 @@ mod tests {
                 base: "refs/heads/main".into(),
                 commit: C.into(),
                 expires: 1_800_000_000,
+                expires_text: "2027-01-15T08:00:00Z".into(),
             }
         );
     }
@@ -520,7 +522,7 @@ mod tests {
             authorizes,
             executor: executor.map(str::to_owned),
             ledger: Some(cake_core::chitin_ledger::LEDGER.into()),
-            block: None,
+            block: Some(chitin_parse()),
             reason: "r".into(),
         }
     }
@@ -529,36 +531,47 @@ mod tests {
         parse_block(&text(good())).unwrap()
     }
 
+    /// chitin#273's `block` for `good()`: eight keys, kind and operation both "pr-open".
     fn chitin_parse() -> Value {
         let g = good();
-        json!({"kind": KIND, "approval": g[0], "repo": g[2], "branch": g[3], "base": g[4],
-               "commit": g[5], "expires": g[6]})
+        json!({"kind": "pr-open", "operation": "pr-open", "approval": g[0], "expires": g[6],
+               "repo": g[2], "branch": g[3], "base": g[4], "commit": g[5]})
     }
 
     #[test]
-    fn chitins_block_passes_only_when_it_is_cakes() {
+    fn chitins_block_passes_only_when_it_is_cakes_exactly() {
         let b = block();
-        assert_eq!(chitin_block_ok(None, &b), Ok(()));
         assert_eq!(chitin_block_ok(Some(&chitin_parse()), &b), Ok(()));
-        let mut seconds = chitin_parse();
-        seconds["expires"] = json!(b.expires);
-        assert_eq!(chitin_block_ok(Some(&seconds), &b), Ok(()));
+        assert!(chitin_block_ok(None, &b).is_err(), "no block");
         for (k, bad) in [
-            ("kind", json!("cake-land/v1")),
+            ("kind", json!("land")),
+            ("kind", json!("cake-pr-open/v1")),
+            ("kind", json!("box-push")),
+            ("operation", json!("land")),
             ("approval", json!("ba9876543210")),
             ("repo", json!("o/other")),
+            ("repo", json!("Empathic/clax")),
             ("branch", json!("refs/heads/other")),
+            ("branch", json!("pay")),
             ("base", json!("refs/heads/other")),
             ("commit", json!("0".repeat(39) + "1")),
             ("expires", json!("2099-01-01T00:00:00Z")),
-            ("expires", json!(b.expires + 1)),
+            ("expires", json!(b.expires)),
             ("commit", Value::Null),
         ] {
             let mut c = chitin_parse();
             c[k] = bad;
             assert!(chitin_block_ok(Some(&c), &b).is_err(), "{k}: {c}");
         }
-        assert!(chitin_block_ok(Some(&json!("cake-pr-open/v1")), &b).is_err());
+        for k in ["kind", "operation", "approval", "expires", "repo", "branch", "base", "commit"] {
+            let mut c = chitin_parse();
+            c.as_object_mut().unwrap().remove(k);
+            assert!(chitin_block_ok(Some(&c), &b).is_err(), "no {k}");
+        }
+        let mut extra = chitin_parse();
+        extra["subject"] = json!("git:x");
+        assert!(chitin_block_ok(Some(&extra), &b).is_err(), "a ninth key");
+        assert!(chitin_block_ok(Some(&json!("pr-open")), &b).is_err());
     }
 
     #[test]

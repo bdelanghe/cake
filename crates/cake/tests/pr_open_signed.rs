@@ -158,7 +158,7 @@ fn world() -> W {
              {{ /usr/bin/env; echo --; }} >> '{r}/chitin-env.log'\n\
              case \" $* \" in\n\
              *' --consume '*)\n\
-             if [ -e '{r}/spent' ]; then printf '{{\"ok\":false,\"reason\":\"already consumed\"}}'; exit 1; fi\n\
+             if [ -e '{r}/spent' ]; then printf '{{\"ok\":false,\"reason\":\"already consumed\",\"ledger\":\"instances/v1\"}}'; exit 1; fi\n\
              : > '{r}/spent'\n\
              if [ -x '{r}/on-consume' ]; then '{r}/on-consume' >> '{r}/hook.log' 2>&1; fi\n\
              cat '{r}/consume.json' ;;\n\
@@ -173,7 +173,7 @@ fn world() -> W {
         &gh,
         &format!(
             "#!/bin/sh\nroot='{root}'\necho \"gh $*\" >> \"$root/calls.log\"\ncase \"$*\" in\n\
-             *'POST repos/o/r/pulls '*) cat > \"$root/posted.json\"; printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7,\"html_url\":\"https://github.com/o/r/pull/7\"}}' ;;\n\
+             *'POST repos/o/r/pulls '*) if [ -e \"$root/post-fails\" ]; then cat > /dev/null; printf 'HTTP/2.0 422 Unprocessable Entity\\n\\n{{\"message\":\"Validation Failed\"}}'; exit 0; fi; cat > \"$root/posted.json\"; printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7,\"html_url\":\"https://github.com/o/r/pull/7\"}}' ;;\n\
              *'GET repos/o/r/pulls?'*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n%s' \"$(cat \"$root/open\")\" ;;\n\
              *'GET repos/o/r -i'*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"main\",\"full_name\":\"o/r\"}}' ;;\n\
              *) cat > /dev/null; printf 'HTTP/2.0 404 Not Found\\n\\n{{}}' ;;\n\
@@ -260,15 +260,18 @@ impl W {
             json!({"id": ID, "frame": {"text": text}}).to_string(),
         )
         .unwrap();
-        let (verify, consume) = self.answers(&text);
+        let (verify, consume) = self.answers(f);
         self.answer("verify.json", &verify);
         self.answer("consume.json", &consume);
     }
-    /// chitin#273's answers for `text`: the read-only verify and the spend.
-    fn answers(&self, text: &str) -> (Value, Value) {
-        let sha = cake_core::pins::sha256(text);
+    /// chitin#273's answers for the sign `f`: the read-only verify and the spend, each with the
+    /// top-level `ledger` and chitin's own parse of the block (`block`, eight keys).
+    fn answers(&self, f: &[String; 7]) -> (Value, Value) {
+        let sha = cake_core::pins::sha256(&signed_text(f));
+        let block = json!({"kind": "pr-open", "operation": f[1], "approval": f[0], "expires": f[6],
+                           "repo": f[2], "branch": f[3], "base": f[4], "commit": f[5]});
         let verify = json!({"ok": true, "id": ID, "signer": "bobby", "text_sha256": sha,
-                            "authorizes": false, "ledger": "instances/v1"});
+                            "authorizes": false, "ledger": "instances/v1", "block": block});
         let mut consume = verify.clone();
         consume["authorizes"] = json!(true);
         consume["consumed"] = json!({"executor": "cake-pr-open"});
@@ -421,6 +424,7 @@ impl W {
         assert!(!o.status.success(), "{why}: {}", text(o));
         let t = text(o);
         assert!(t.contains(says), "{why}: {t}");
+        assert!(t.contains(&format!("approval {ID}: sign spent, nothing landed, needs a fresh sign: ")), "{why}: {t}");
         assert!(self.spent(), "{why}: not spent");
         assert!(!t.contains("pushed:"), "{why}: {t}");
         assert!(self.posted().is_none(), "{why}");
@@ -630,19 +634,69 @@ fn each_hostile_git_config_key_in_the_work_repository_is_ignored() {
 }
 
 #[test]
-fn chitins_own_parse_of_the_block_when_it_equals_cakes_passes() {
+fn a_read_only_verify_without_chitins_block_or_with_another_kind_refuses_unspent() {
+    for (why, change) in [
+        ("no block", None),
+        ("another kind", Some(("kind", Some(json!("land"))))),
+        ("the version as kind", Some(("kind", Some(json!("cake-pr-open/v1"))))),
+        ("no kind", Some(("kind", None))),
+        ("another operation", Some(("operation", Some(json!("land"))))),
+        ("expires as seconds", Some(("expires", Some(json!(4_070_908_800u64))))),
+        ("a ninth key", Some(("subject", Some(json!("git:x"))))),
+    ] {
+        let w = world();
+        let (mut verify, _) = w.answers(&w.fields());
+        match change {
+            None => {
+                verify.as_object_mut().unwrap().remove("block");
+            }
+            Some((k, None)) => {
+                verify["block"].as_object_mut().unwrap().remove(k);
+            }
+            Some((k, Some(v))) => verify["block"][k] = v,
+        }
+        w.answer("verify.json", &verify);
+        let o = w.cake(&["--apply"], &[]);
+        w.refused_unspent(&o, "read-only verify", why);
+    }
+}
+
+#[test]
+fn a_spend_by_another_executor_contradicts_the_verify_and_pushes_nothing() {
     let w = world();
-    let f = w.fields();
-    let text = signed_text(&f);
-    let (mut verify, mut consume) = w.answers(&text);
-    let block = json!({"kind": "cake-pr-open/v1", "approval": ID, "repo": "o/r",
-                       "branch": "refs/heads/pay", "base": "refs/heads/main", "commit": w.c, "expires": FAR});
-    verify["block"] = block.clone();
-    consume["block"] = block;
-    w.answer("verify.json", &verify);
+    let (_, mut consume) = w.answers(&w.fields());
+    consume["consumed"]["executor"] = json!("cake-land");
     w.answer("consume.json", &consume);
     let o = w.cake(&["--apply"], &[]);
-    w.applied(&o, "chitin's block equals cake's");
+    w.refused_spent(&o, "names the executor cake-land", "another executor");
+    assert_eq!(w.remote_has("pay"), None);
+}
+
+#[test]
+fn a_transport_failure_after_the_spend_pushes_nothing() {
+    let w = world();
+    let gone = w.p().join("remote.gone");
+    w.on_consume(&format!("mv '{}' '{}'", w.remote.display(), gone.display()));
+    let o = w.cake(&["--apply"], &[]);
+    w.refused_spent(&o, "the push did not create refs/heads/pay", "transport");
+    let o = git(&gone, &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(o, "refs/heads/main");
+}
+
+#[test]
+fn a_pull_request_that_fails_after_a_proven_push_says_exactly_that() {
+    let w = world();
+    std::fs::write(w.p().join("post-fails"), "").unwrap();
+    let o = w.cake(&["--apply"], &[]);
+    w.refused_spent(
+        &o,
+        &format!("this push created refs/heads/pay at {}, and opening the pull request answered 422", w.c),
+        "pull request after the push",
+    );
+    assert_eq!(w.remote_has("pay"), Some(w.c.clone()));
+    // a rerun refuses before the spend: the branch is there now
+    let o = w.cake(&["--apply"], &[]);
+    assert!(!o.status.success() && text(&o).contains("this sign is for its first push"), "{}", text(&o));
 }
 
 #[test]
@@ -651,7 +705,6 @@ fn a_concurrent_writer_that_creates_the_branch_at_another_commit_is_rejected_by_
     w.writer(&w.main);
     let o = w.cake(&["--apply"], &[]);
     w.refused_spent(&o, "the push did not create refs/heads/pay", "another commit");
-    assert!(text(&o).contains("The sign is spent"), "{}", text(&o));
     assert_eq!(w.remote_has("pay"), Some(w.main.clone()));
 }
 
@@ -744,7 +797,7 @@ fn a_sign_voided_while_it_is_spent_is_not_pushed() {
 fn a_read_only_verify_from_any_ledger_but_instances_v1_refuses_unspent() {
     for ledger in [None, Some("v0"), Some("instances/v0")] {
         let w = world();
-        let (mut verify, _) = w.answers(&signed_text(&w.fields()));
+        let (mut verify, _) = w.answers(&w.fields());
         match ledger {
             Some(l) => verify["ledger"] = json!(l),
             None => {
@@ -758,10 +811,10 @@ fn a_read_only_verify_from_any_ledger_but_instances_v1_refuses_unspent() {
 }
 
 #[test]
-fn a_spend_from_any_ledger_but_instances_v1_says_the_sign_may_be_spent_and_pushes_nothing() {
+fn a_spend_from_any_ledger_but_instances_v1_contradicts_the_verify_and_pushes_nothing() {
     for ledger in [None, Some("v0"), Some("instances/v0")] {
         let w = world();
-        let (_, mut consume) = w.answers(&signed_text(&w.fields()));
+        let (_, mut consume) = w.answers(&w.fields());
         match ledger {
             Some(l) => consume["ledger"] = json!(l),
             None => {
@@ -770,7 +823,7 @@ fn a_spend_from_any_ledger_but_instances_v1_says_the_sign_may_be_spent_and_pushe
         }
         w.answer("consume.json", &consume);
         let o = w.cake(&["--apply"], &[]);
-        w.refused_spent(&o, "may have spent the sign under an old ledger", &format!("consume ledger {ledger:?}"));
+        w.refused_spent(&o, "chitin's spend names", &format!("consume ledger {ledger:?}"));
         assert_eq!(w.remote_has("pay"), None);
     }
 }
@@ -778,17 +831,15 @@ fn a_spend_from_any_ledger_but_instances_v1_says_the_sign_may_be_spent_and_pushe
 #[test]
 fn chitins_parse_of_the_block_that_differs_from_cakes_refuses() {
     let w = world();
-    let (mut verify, _) = w.answers(&signed_text(&w.fields()));
-    verify["block"] = json!({"kind": "cake-pr-open/v1", "approval": ID, "repo": "o/r",
-                             "branch": "refs/heads/pay", "base": "refs/heads/main", "commit": w.main, "expires": FAR});
+    let (mut verify, _) = w.answers(&w.fields());
+    verify["block"]["commit"] = json!(w.main);
     w.answer("verify.json", &verify);
     let o = w.cake(&["--apply"], &[]);
     w.refused_unspent(&o, "chitin's parse of the block differs from cake's in commit", "verify block");
 
     let w = world();
-    let (_, mut consume) = w.answers(&signed_text(&w.fields()));
-    consume["block"] = json!({"kind": "cake-pr-open/v1", "approval": ID, "repo": "o/r",
-                              "branch": "refs/heads/other", "base": "refs/heads/main", "commit": w.c, "expires": FAR});
+    let (_, mut consume) = w.answers(&w.fields());
+    consume["block"]["branch"] = json!("refs/heads/other");
     w.answer("consume.json", &consume);
     let o = w.cake(&["--apply"], &[]);
     w.refused_spent(&o, "chitin's parse of the block differs from cake's in branch", "consume block");
