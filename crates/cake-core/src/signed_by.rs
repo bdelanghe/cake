@@ -194,9 +194,9 @@ impl Verifier {
         &self.key
     }
 
-    /// [`SSH_KEYGEN`], with nothing of the caller's environment, in `/`.
-    fn sealed(&self) -> Command {
-        let mut c = Command::new(SSH_KEYGEN);
+    /// `program` ([`SSH_KEYGEN`]), with nothing of the caller's environment, in `/`.
+    fn sealed(&self, program: &Path) -> Command {
+        let mut c = Command::new(program);
         c.env_clear()
             .env("HOME", &self.home)
             .env("LANG", "C")
@@ -209,15 +209,29 @@ impl Verifier {
     /// Did the pinned key sign commit `sha` of `repo`? `Ok` only when it did, with the tree and
     /// parents its verified bytes name; the error says why not.
     pub fn verify(&self, repo: &Path, sha: &str) -> Result<Signed> {
+        self.verify_by(Path::new(SSH_KEYGEN), repo, sha)
+    }
+
+    /// [`Verifier::verify`], running `program` as ssh-keygen. Only [`SSH_KEYGEN`] is ever passed
+    /// outside this file's own tests, which pass a stand-in that answers exit 0 with another
+    /// line, to show that the answer itself is held to [`good`], not the exit status alone.
+    fn verify_by(&self, program: &Path, repo: &Path, sha: &str) -> Result<Signed> {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
         let raw = raw(repo, sha)?;
-        let parts = parts_of(&raw).map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))?;
-        let (payload, signature) = split(&raw).map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))?;
+        // parsed ONCE: the payload ssh-keygen checks and the tree and parents handed back are
+        // read from the same canonical structure, so they can never disagree
+        let commit = parse(&raw).map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))?;
+        let signature = commit
+            .signature
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("{sha}: it carries no signature"))?;
+        armor(signature).map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))?;
+        let payload = commit.payload.clone();
         let allowed = pipe_of(self.allowed.as_bytes())?;
         let sig = pipe_of(signature.as_bytes())?;
         let (a, s) = (allowed.as_raw_fd(), sig.as_raw_fd());
-        let mut c = self.sealed();
+        let mut c = self.sealed(program);
         c.args(["-Y", "verify", "-n", "git", "-f"])
             .arg(format!("/dev/fd/{a}"))
             .arg("-I")
@@ -259,8 +273,8 @@ impl Verifier {
         Ok(Signed {
             principal: self.key.principal.clone(),
             fingerprint: self.key.fingerprint.clone(),
-            tree: parts.tree,
-            parents: parts.parents,
+            tree: commit.tree,
+            parents: commit.parents,
         })
     }
 }
@@ -308,83 +322,235 @@ pub fn commit_id(bytes: &[u8]) -> Result<String> {
     )
 }
 
-/// The tree and parents of commit `sha` in `repo`, from its rehashed bytes ([`raw`]).
+/// The tree and parents of commit `sha` in `repo`, from its rehashed bytes ([`raw`]), read
+/// through the one canonical parser ([`parse`]): a commit whose header is not in git's own
+/// structure has no parts.
 pub fn parts(repo: &Path, sha: &str) -> Result<Parts> {
-    parts_of(&raw(repo, sha)?).map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))
+    let c = parse(&raw(repo, sha)?).map_err(|e| anyhow::anyhow!("{sha}: {e:#}"))?;
+    Ok(Parts {
+        tree: c.tree,
+        parents: c.parents,
+    })
 }
 
-/// A commit's `tree` line (the first) and the `parent` lines straight after it, each a full id.
-fn parts_of(raw: &[u8]) -> Result<Parts> {
-    let id = |v: &[u8]| -> Option<String> {
-        (v.len() == 40 && v.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-            .then(|| String::from_utf8_lossy(v).into_owned())
-    };
-    let mut lines = raw.split(|&b| b == b'\n');
-    let tree = lines
-        .next()
-        .and_then(|l| l.strip_prefix(b"tree "))
-        .and_then(id)
-        .context("its first line is not `tree <id>`")?;
-    let mut parents = vec![];
-    for l in lines {
-        match l.strip_prefix(b"parent ") {
-            Some(p) => parents.push(id(p).context("a parent line is not `parent <id>`")?),
-            None => break,
+/// A commit object read once, in git's canonical header structure, as git writes it
+/// (`commit.c`, `write_commit_tree`, then `sign_commit_to_strbuf`, which appends the signature
+/// at the end of the header):
+///
+/// 1. exactly one `tree <id>`, first;
+/// 2. zero or more `parent <id>`, in one run straight after it;
+/// 3. exactly one `author …`, then exactly one `committer …`;
+/// 4. at most one `encoding …` (git writes it when the message is not UTF-8);
+/// 5. zero or more `mergetag …` headers, each with its continuation lines;
+/// 6. at most one `gpgsig …` with its continuation lines, last;
+/// 7. a blank line, then the message.
+///
+/// Anything else is refused: a repeated or misplaced header (a `gpgsig` between the parents, a
+/// second `tree`, a `parent` after `author`, a `mergetag` after the signature), an unknown header,
+/// a `gpgsig-sha256` header, a continuation line on a header that has none, a carriage return in
+/// the header, an id that is not 40 lowercase hex digits, or no blank line. Ids are sha1 (the
+/// repositories cake reads are sha1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    pub tree: String,
+    pub parents: Vec<String>,
+    /// the `author` and `committer` values, as written
+    pub author: String,
+    pub committer: String,
+    pub encoding: Option<String>,
+    /// how many `mergetag` headers it carries
+    pub mergetags: usize,
+    /// the `gpgsig` header's value, each continuation line without its leading space
+    pub signature: Option<String>,
+    /// the object without its `gpgsig` header: what the signature covers
+    pub payload: Vec<u8>,
+    /// the header lines after the parents (author through the last mergetag, no `gpgsig`), each
+    /// ending in a newline: [`Commit::payload_on`] puts other parents before them
+    after_parents: Vec<u8>,
+    /// everything after the blank line
+    pub message: Vec<u8>,
+}
+
+impl Commit {
+    /// The payload this commit would have on `parents` instead of its own: `tree`, those parents,
+    /// the rest of its header without the signature, the blank line and the message. On its own
+    /// parents it is [`Commit::payload`].
+    pub fn payload_on(&self, parents: &[String]) -> Vec<u8> {
+        let mut out = format!("tree {}\n", self.tree).into_bytes();
+        for p in parents {
+            out.extend_from_slice(format!("parent {p}\n").as_bytes());
         }
+        out.extend_from_slice(&self.after_parents);
+        out.push(b'\n');
+        out.extend_from_slice(&self.message);
+        out
     }
-    Ok(Parts { tree, parents })
 }
 
-/// A raw commit object, split as git splits a signed one: (the payload, the signature). The
-/// payload is the object without its one `gpgsig` header (that line and its continuation lines);
-/// the signature is that header's value, each continuation line without its leading space.
-/// Refused: no `gpgsig` header, more than one, a `gpgsig-sha256` header, or a signature that is
-/// not an SSH one.
-pub fn split(raw: &[u8]) -> Result<(Vec<u8>, String)> {
-    let end = raw
+/// One header: its name, its first line's value (no newline), whether it has continuation lines,
+/// and where it starts and ends in the object.
+struct Header<'a> {
+    name: &'a [u8],
+    value: &'a [u8],
+    continued: bool,
+    start: usize,
+    end: usize,
+}
+
+fn full_id(v: &[u8]) -> Option<String> {
+    (v.len() == 40 && v.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| String::from_utf8_lossy(v).into_owned())
+}
+
+fn text(v: &[u8], what: &str) -> Result<String> {
+    if v.is_empty() {
+        bail!("its `{what}` header is empty");
+    }
+    String::from_utf8(v.to_vec()).map_err(|_| anyhow::anyhow!("its `{what}` header is not text"))
+}
+
+/// The one parser of a commit object ([`Commit`]). Every reading of a commit's tree, parents or
+/// signature in cake goes through it, so the bytes whose signature is checked are the bytes
+/// whose tree and parents are trusted.
+pub fn parse(raw: &[u8]) -> Result<Commit> {
+    let blank = raw
         .windows(2)
         .position(|w| w == b"\n\n")
-        .map(|i| i + 1)
-        .unwrap_or(raw.len());
-    let mut payload = Vec::with_capacity(raw.len());
-    let mut sig: Vec<u8> = vec![];
-    let mut headers = 0usize;
-    let mut in_sig = false;
+        .context("it has no blank line after its header")?;
+    // the header, each line ending in its newline
+    let head_end = blank + 1;
+    if raw[..head_end].contains(&b'\r') {
+        bail!("its header carries a carriage return");
+    }
+    let mut headers: Vec<Header<'_>> = vec![];
     let mut at = 0;
-    while at < end {
-        let stop = raw[at..end]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|i| at + i + 1)
-            .unwrap_or(end);
-        let line = &raw[at..stop];
-        if let Some(rest) = line.strip_prefix(b"gpgsig ") {
-            headers += 1;
-            in_sig = true;
-            sig.extend_from_slice(rest);
-        } else if in_sig && line.first() == Some(&b' ') {
-            sig.extend_from_slice(&line[1..]);
-        } else {
-            in_sig = false;
-            if line.starts_with(b"gpgsig-sha256 ") {
-                bail!("it carries a gpgsig-sha256 header, which this check does not read");
+    while at < head_end {
+        let stop = at + raw[at..head_end].iter().position(|&b| b == b'\n').map_or(head_end - at, |i| i + 1);
+        let line = &raw[at..stop - 1];
+        if line.first() == Some(&b' ') {
+            match headers.last_mut() {
+                Some(h) => {
+                    h.continued = true;
+                    h.end = stop;
+                }
+                None => bail!("its header starts with a continuation line"),
             }
-            payload.extend_from_slice(line);
+        } else {
+            let Some(sp) = line.iter().position(|&b| b == b' ') else {
+                bail!("a header line `{}` has no value", String::from_utf8_lossy(line));
+            };
+            if sp == 0 {
+                bail!("a header line has no name");
+            }
+            headers.push(Header {
+                name: &line[..sp],
+                value: &line[sp + 1..],
+                continued: false,
+                start: at,
+                end: stop,
+            });
         }
         at = stop;
     }
-    payload.extend_from_slice(&raw[end..]);
-    match headers {
-        0 => bail!("it carries no signature"),
-        1 => {}
-        n => bail!("it carries {n} signature headers"),
+    let signatures = headers.iter().filter(|h| h.name == b"gpgsig").count();
+    if signatures > 1 {
+        bail!("it carries {signatures} signature headers");
     }
-    if raw[..end].contains(&b'\r') {
-        bail!("its header carries a carriage return");
+    let mut h = headers.iter().peekable();
+    let single = |h: Option<&Header<'_>>, name: &str| -> Result<String> {
+        match h {
+            Some(x) if x.name == name.as_bytes() && !x.continued => text(x.value, name),
+            Some(x) if x.name == name.as_bytes() => bail!("its `{name}` header has continuation lines"),
+            Some(x) => bail!(
+                "its header has `{}` where git writes `{name}`",
+                String::from_utf8_lossy(x.name)
+            ),
+            None => bail!("its header ends where git writes `{name}`"),
+        }
+    };
+    let tree = single(h.next(), "tree")?;
+    let tree = full_id(tree.as_bytes()).context("its `tree` is not a full commit id")?;
+    let mut parents = vec![];
+    while let Some(x) = h.peek() {
+        if x.name != b"parent" {
+            break;
+        }
+        let p = single(h.next(), "parent")?;
+        parents.push(full_id(p.as_bytes()).context("a `parent` is not a full commit id")?);
     }
-    let sig = String::from_utf8(sig).map_err(|_| anyhow::anyhow!("its signature is not text"))?;
+    let after_start = h.peek().map_or(head_end, |x| x.start);
+    let author = single(h.next(), "author")?;
+    let committer = single(h.next(), "committer")?;
+    let mut encoding = None;
+    if h.peek().is_some_and(|x| x.name == b"encoding") {
+        encoding = Some(single(h.next(), "encoding")?);
+    }
+    let mut mergetags = 0;
+    while h.peek().is_some_and(|x| x.name == b"mergetag") {
+        h.next();
+        mergetags += 1;
+    }
+    let mut signature = None;
+    let mut sig_span = None;
+    if let Some(x) = h.peek().copied().filter(|x| x.name == b"gpgsig") {
+        let mut sig = x.value.to_vec();
+        sig.push(b'\n');
+        // each continuation line without its leading space, with its newline
+        let mut at = raw[x.start..x.end].iter().position(|&b| b == b'\n').map_or(x.end, |i| x.start + i + 1);
+        while at < x.end {
+            let stop = at + raw[at..x.end].iter().position(|&b| b == b'\n').map_or(x.end - at, |i| i + 1);
+            sig.extend_from_slice(&raw[at + 1..stop]);
+            at = stop;
+        }
+        signature = Some(String::from_utf8(sig).map_err(|_| anyhow::anyhow!("its signature is not text"))?);
+        sig_span = Some((x.start, x.end));
+        h.next();
+    }
+    if let Some(x) = h.next() {
+        let name = String::from_utf8_lossy(x.name);
+        match &*name {
+            "gpgsig-sha256" => bail!("it carries a gpgsig-sha256 header, which this check does not read"),
+            "tree" | "parent" | "author" | "committer" | "encoding" | "mergetag" | "gpgsig" => {
+                bail!("its `{name}` header is out of git's order, or repeated")
+            }
+            _ => bail!("it carries a header git does not write, `{name}`"),
+        }
+    }
+    let (payload, after_parents) = match sig_span {
+        Some((s, e)) => {
+            let mut p = raw[..s].to_vec();
+            p.extend_from_slice(&raw[e..]);
+            (p, raw[after_start..s].to_vec())
+        }
+        None => (raw.to_vec(), raw[after_start..head_end].to_vec()),
+    };
+    let c = Commit {
+        tree,
+        parents,
+        author,
+        committer,
+        encoding,
+        mergetags,
+        signature,
+        payload,
+        after_parents,
+        message: raw[blank + 2..].to_vec(),
+    };
+    // the one structure, two ways round: rebuilt from what was parsed, it is the payload
+    if c.payload_on(&c.parents) != c.payload {
+        bail!("its header does not read back as git's structure");
+    }
+    Ok(c)
+}
+
+/// A raw commit object, split as git splits a signed one: (the payload, the signature), through
+/// [`parse`]. Refused: anything [`parse`] refuses, no `gpgsig` header, or a signature that is not
+/// an SSH one.
+pub fn split(raw: &[u8]) -> Result<(Vec<u8>, String)> {
+    let c = parse(raw)?;
+    let sig = c.signature.context("it carries no signature")?;
     armor(&sig)?;
-    Ok((payload, sig))
+    Ok((c.payload, sig))
 }
 
 const BEGIN: &str = "-----BEGIN SSH SIGNATURE-----";
@@ -427,14 +593,27 @@ fn armor(sig: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    const SIGNED: &[u8] = b"tree t\nparent p\nauthor a\ncommitter c\ngpgsig -----BEGIN SSH SIGNATURE-----\n AAAA\n -----END SSH SIGNATURE-----\n\nmessage\n\ngpgsig in the message\n";
+    const T: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const P1: &str = "1111111111111111111111111111111111111111";
+    const P2: &str = "2222222222222222222222222222222222222222";
+    const SIG: &str = "gpgsig -----BEGIN SSH SIGNATURE-----\n AAAA\n -----END SSH SIGNATURE-----\n";
+
+    /// A commit object of these header lines (each ending in a newline) and message `m`.
+    fn object(header: &str) -> Vec<u8> {
+        format!("{header}\nm\n").into_bytes()
+    }
+
+    fn signed() -> String {
+        format!("tree {T}\nparent {P1}\nauthor a <a@x> 1 +0000\ncommitter c <c@x> 1 +0000\n{SIG}")
+    }
 
     #[test]
     fn the_signature_is_the_one_gpgsig_header_and_the_payload_is_the_rest() {
-        let (payload, sig) = split(SIGNED).unwrap();
+        let raw = format!("{}\nmessage\n\ngpgsig in the message\n", signed());
+        let (payload, sig) = split(raw.as_bytes()).unwrap();
         assert_eq!(
-            payload,
-            b"tree t\nparent p\nauthor a\ncommitter c\n\nmessage\n\ngpgsig in the message\n"
+            String::from_utf8(payload).unwrap(),
+            format!("tree {T}\nparent {P1}\nauthor a <a@x> 1 +0000\ncommitter c <c@x> 1 +0000\n\nmessage\n\ngpgsig in the message\n")
         );
         assert_eq!(
             sig,
@@ -444,14 +623,150 @@ mod tests {
 
     #[test]
     fn no_signature_two_a_sha256_one_or_a_gpg_one_is_refused() {
-        assert!(split(b"tree t\nparent p\n\ngpgsig -----BEGIN SSH SIGNATURE-----\n").is_err());
-        let two = b"tree t\ngpgsig -----BEGIN SSH SIGNATURE-----\n -----END SSH SIGNATURE-----\ngpgsig -----BEGIN SSH SIGNATURE-----\n -----END SSH SIGNATURE-----\n\nm\n";
-        assert!(split(two).is_err());
-        let sha256 = b"tree t\ngpgsig -----BEGIN SSH SIGNATURE-----\n -----END SSH SIGNATURE-----\ngpgsig-sha256 x\n\nm\n";
-        assert!(split(sha256).is_err());
-        let gpg = b"tree t\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n wsBc\n -----END PGP SIGNATURE-----\n\nm\n";
-        let e = split(gpg).unwrap_err().to_string();
+        let base = format!("tree {T}\nauthor a\ncommitter c\n");
+        assert!(split(&object(&base)).is_err());
+        let two = object(&format!("{base}{SIG}{SIG}"));
+        assert!(split(&two).unwrap_err().to_string().contains("2 signature headers"));
+        let sha256 = object(&format!("{base}{SIG}gpgsig-sha256 x\n"));
+        assert!(split(&sha256).unwrap_err().to_string().contains("gpgsig-sha256"));
+        let gpg = object(&format!(
+            "{base}gpgsig -----BEGIN PGP SIGNATURE-----\n \n wsBc\n -----END PGP SIGNATURE-----\n"
+        ));
+        let e = split(&gpg).unwrap_err().to_string();
         assert!(e.contains("not an SSH signature"), "{e}");
+    }
+
+    /// Codex's refusal of b645580: a valid signature header moved between two parent headers
+    /// leaves the payload (the object without that header) unchanged, so the signature still
+    /// verifies, while a reader that stops at the first non-parent line sees one parent. The one
+    /// parser refuses every placement git does not write.
+    #[test]
+    fn a_header_out_of_git_s_order_is_refused() {
+        let a = "author a <a@x> 1 +0000\n";
+        let c = "committer c <c@x> 1 +0000\n";
+        let good = format!("tree {T}\nparent {P1}\nparent {P2}\n{a}{c}{SIG}");
+        let parsed = parse(&object(&good)).unwrap();
+        assert_eq!(parsed.parents, vec![P1.to_string(), P2.to_string()]);
+        for (case, header, says) in [
+            ("gpgsig between the parents", format!("tree {T}\nparent {P1}\n{SIG}parent {P2}\n{a}{c}"), "where git writes `author`"),
+            ("gpgsig between tree and parent", format!("tree {T}\n{SIG}parent {P1}\n{a}{c}"), "where git writes `author`"),
+            ("gpgsig before the committer", format!("tree {T}\n{a}{SIG}{c}"), "where git writes `committer`"),
+            ("a second tree", format!("tree {T}\ntree {T}\n{a}{c}{SIG}"), "where git writes `author`"),
+            ("a tree after the parents", format!("parent {P1}\ntree {T}\n{a}{c}"), "where git writes `tree`"),
+            ("a parent after the author", format!("tree {T}\n{a}parent {P1}\n{c}{SIG}"), "where git writes `committer`"),
+            ("a parent after the committer", format!("tree {T}\n{a}{c}parent {P1}\n{SIG}"), "out of git's order"),
+            ("a second author", format!("tree {T}\n{a}{a}{c}"), "where git writes `committer`"),
+            ("a second committer", format!("tree {T}\n{a}{c}{c}{SIG}"), "out of git's order"),
+            ("an unknown header", format!("tree {T}\n{a}{c}x-cake yes\n{SIG}"), "a header git does not write, `x-cake`"),
+            ("an unknown header after the signature", format!("tree {T}\n{a}{c}{SIG}x-cake yes\n"), "a header git does not write"),
+            ("a mergetag after the signature", format!("tree {T}\n{a}{c}{SIG}mergetag object {P1}\n type commit\n"), "out of git's order"),
+            ("encoding after a mergetag", format!("tree {T}\n{a}{c}mergetag object {P1}\nencoding x\n"), "out of git's order"),
+            ("two encodings", format!("tree {T}\n{a}{c}encoding x\nencoding y\n"), "out of git's order"),
+            ("a continuation on a parent", format!("tree {T}\nparent {P1}\n more\n{a}{c}"), "continuation lines"),
+            ("a continuation first", format!(" x\ntree {T}\n{a}{c}"), "starts with a continuation"),
+            ("a short parent id", format!("tree {T}\nparent abc\n{a}{c}"), "not a full commit id"),
+            ("an upper-case tree id", format!("tree {}\n{a}{c}", T.to_uppercase()), "not a full commit id"),
+            ("no committer", format!("tree {T}\n{a}"), "ends where git writes `committer`"),
+        ] {
+            let e = format!("{:#}", parse(&object(&header)).unwrap_err());
+            assert!(e.contains(says), "{case}: {e}");
+        }
+        // no blank line after the header: refused, not read to the end
+        assert!(parse(format!("tree {T}\n{a}{c}").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn what_git_writes_is_read_whole() {
+        let a = "author a <a@x> 1 +0000\n";
+        let c = "committer c <c@x> 1 +0000\n";
+        let tag = format!("mergetag object {P1}\n type commit\n tag v1\n \n v1\n");
+        let full = format!("tree {T}\nparent {P1}\nparent {P2}\n{a}{c}encoding ISO-8859-1\n{tag}{tag}{SIG}");
+        let parsed = parse(&object(&full)).unwrap();
+        assert_eq!(parsed.encoding.as_deref(), Some("ISO-8859-1"));
+        assert_eq!(parsed.mergetags, 2);
+        assert!(parsed.signature.is_some());
+        // the payload, rebuilt on other parents, is the same object on those parents
+        let moved = parsed.payload_on(&[P2.to_string()]);
+        let want = format!("tree {T}\nparent {P2}\n{a}{c}encoding ISO-8859-1\n{tag}{tag}\nm\n");
+        assert_eq!(String::from_utf8(moved).unwrap(), want);
+        // a root commit with no message
+        let root = parse(format!("tree {T}\n{a}{c}\n").as_bytes()).unwrap();
+        assert!(root.parents.is_empty() && root.message.is_empty() && root.signature.is_none());
+    }
+
+    /// A verifier whose ssh-keygen is a stand-in script, and a repository holding one commit
+    /// object with a well-formed (but meaningless) SSH signature header.
+    fn stand_in(answer: &str, exit: i32) -> (tempfile::TempDir, Verifier, PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let program = d.path().join("ssh-keygen");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{answer}'\nexit {exit}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = d.path().join("r.git");
+        let ok = Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&repo)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let raw = format!(
+            "tree {T}\nauthor a <a@x> 1 +0000\ncommitter a <a@x> 1 +0000\n{SIG}\nm\n"
+        );
+        let mut c = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["hash-object", "-t", "commit", "-w", "--literally", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(raw.as_bytes()).unwrap();
+        let sha = String::from_utf8(c.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        let public = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPTkNpBbmLH/sBG4oNFWP0VTCLxtLaPRxh+OrXTIQVbk";
+        let key = Key {
+            principal: "b@example.com".to_string(),
+            public: public.to_string(),
+            fingerprint: "SHA256:UjassJ0X7kOsmZ5KH0+0GjjbSmJ4iB5Alv+NvimyxPU".to_string(),
+        };
+        let v = Verifier {
+            home: d.path().to_path_buf(),
+            allowed: format!("{} {public}\n", key.principal),
+            key,
+        };
+        (d, v, program, sha)
+    }
+
+    /// The runtime check of ssh-keygen's answer, in [`Verifier::verify`]'s own path (not the
+    /// helper alone): an ssh-keygen that exits 0 but names another key, another principal or
+    /// says more is refused. The real ssh-keygen, given the pinned key alone, cannot answer so,
+    /// so a stand-in answers; it is [`Verifier::verify_by`], the one body `verify` runs.
+    #[test]
+    fn an_exit_zero_with_any_answer_but_the_pinned_good_line_is_refused() {
+        let (p, fp) = ("b@example.com", "SHA256:UjassJ0X7kOsmZ5KH0+0GjjbSmJ4iB5Alv+NvimyxPU");
+        let good_line = format!("Good \"git\" signature for {p} with ED25519 key {fp}");
+        // the stand-in itself: the exact line and exit 0 pass, so the refusals below are the
+        // answer's, not the stand-in's
+        let (_d, v, program, sha) = stand_in(&good_line, 0);
+        let s = v.verify_by(&program, &_d.path().join("r.git"), &sha).unwrap();
+        assert_eq!(s.tree, T);
+        for (answer, exit) in [
+            (format!("Good \"git\" signature for {p} with ED25519 key SHA256:i0DbDAYzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), 0),
+            (format!("Good \"git\" signature for x@example.com with ED25519 key {fp}"), 0),
+            (format!("Good \"git\" signature for {p} with RSA key {fp}"), 0),
+            (String::new(), 0),
+            (good_line.clone(), 1),
+        ] {
+            let (d, v, program, sha) = stand_in(&answer, exit);
+            let e = v.verify_by(&program, &d.path().join("r.git"), &sha).unwrap_err().to_string();
+            assert!(e.contains("is not signed by b@example.com"), "{answer:?} {exit}: {e}");
+        }
     }
 
     #[test]
@@ -492,18 +807,6 @@ mod tests {
         assert!(!good(format!("{}{}", line(p, fp), line(p, other)).as_bytes(), p, fp));
         assert!(!good(line(p, fp).trim_end().as_bytes(), p, fp));
         assert!(!good(b"", p, fp));
-    }
-
-    #[test]
-    fn the_tree_and_parents_are_the_lines_the_object_starts_with() {
-        let t = "a".repeat(40);
-        let (p1, p2) = ("b".repeat(40), "c".repeat(40));
-        let raw = format!("tree {t}\nparent {p1}\nparent {p2}\nauthor a\n\nparent {t}\n");
-        let parts = parts_of(raw.as_bytes()).unwrap();
-        assert_eq!(parts, Parts { tree: t.clone(), parents: vec![p1, p2] });
-        assert!(parts_of(format!("parent {t}\ntree {t}\n").as_bytes()).is_err());
-        assert!(parts_of(b"tree abc\n").is_err());
-        assert!(parts_of(format!("tree {t}\nparent xyz\n").as_bytes()).is_err());
     }
 
     #[test]
