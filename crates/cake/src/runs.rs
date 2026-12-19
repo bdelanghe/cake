@@ -307,6 +307,8 @@ struct Fields {
     exit_code: Option<i32>,
     approval: Option<LandApproval>,
     approval_mark_error: Option<String>,
+    check_waits: std::collections::BTreeMap<u64, Vec<&'static str>>,
+    attempts: std::collections::BTreeMap<u64, Value>,
 }
 
 impl Fields {
@@ -335,6 +337,8 @@ impl Fields {
             "exit_code": self.exit_code,
             "approval": self.approval,
             "approval_mark_error": self.approval_mark_error,
+            "check_waits": self.check_waits,
+            "attempts": self.attempts,
         })
     }
 }
@@ -398,6 +402,8 @@ impl Recorder {
                 exit_code: None,
                 approval: None,
                 approval_mark_error: None,
+                check_waits: Default::default(),
+                attempts: Default::default(),
             }),
             begun: Cell::new(false),
             warned: Cell::new(false),
@@ -480,6 +486,26 @@ impl Recorder {
     /// Rewrite the record as it is: a wait that is still going says so in `last_update`.
     pub fn touch(&self) {
         self.write();
+    }
+
+    pub fn land_attempt(&self, pr: u64, order: &str, number: u64, resumes: Option<u64>) {
+        self.f.borrow_mut().attempts.insert(
+            pr,
+            json!({
+                "order": order, "attempt": number, "resumes": resumes,
+            }),
+        );
+        self.write();
+    }
+
+    pub fn land_wait(&self, pr: u64, method: &'static str) {
+        let mut f = self.f.borrow_mut();
+        let methods = f.check_waits.entry(pr).or_default();
+        if !methods.contains(&method) {
+            methods.push(method);
+            drop(f);
+            self.write();
+        }
     }
 
     pub fn landed(&self) {
