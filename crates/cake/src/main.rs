@@ -249,21 +249,25 @@ fn land_home() -> Result<PathBuf> {
     }
 }
 
-/// The programs `cake land --queue / --prs` runs, by one exact path each:
-/// `<home>/.nix-profile/bin/git` and `<home>/.nix-profile/bin/gh`, `<home>` from the password
-/// database ([`land_home`]). No list, no PATH lookup, no fallback: a tool that is not there
-/// stops the run before anything is read. Each path is resolved once, here, to the file it
-/// names now, so a profile switched during the run changes nothing. (/usr/bin/git is never
-/// taken: on macOS it is the Xcode shim, which picks a git at run time.)
+/// The programs `cake land --queue / --prs` runs, by one exact path each: the store paths the
+/// nix build compiled in (`cake_core::pinned_tools`). Nothing under the home, no PATH lookup, no
+/// fallback: a cake built without them refuses before anything is read. A `test-signers` build
+/// whose test root is set (`CAKE_TEST_HOME`) runs `<root>/bin/git` and `<root>/bin/gh` instead.
 fn land_tools() -> Result<land_prs::Tools> {
     use std::os::unix::fs::PermissionsExt;
     let home = land_home()?;
-    let bin = home.join(".nix-profile/bin");
+    let test_root = test_env("CAKE_TEST_HOME").map(PathBuf::from);
     let tool = |name: &str| -> Result<PathBuf> {
-        let at = bin.join(name);
+        let at = match &test_root {
+            Some(root) => root.join("bin").join(name),
+            None => PathBuf::from(match name {
+                "git" => cake_core::pinned_tools::git()?,
+                _ => cake_core::pinned_tools::gh()?,
+            }),
+        };
         let exact = at.canonicalize().with_context(|| {
             format!(
-                "cake land runs {name} only as {} (the account's nix profile), and there is none there; nothing was done",
+                "cake land runs {name} only as {}, and there is none there; nothing was done",
                 at.display()
             )
         })?;

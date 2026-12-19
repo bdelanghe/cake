@@ -1253,8 +1253,8 @@ fn default_state(home: &Path, repo: &str) -> Result<PathBuf> {
 // ---------------------------------------------------------------- the programs a landing runs
 
 /// The programs a landing runs and the home they run under, each by one exact path (main.rs's
-/// `land_tools`: `<home>/.nix-profile/bin/git` and `.../gh`, `<home>` from the password
-/// database). Every git and gh child gets [`Tools::git_env`] or [`Tools::gh_env`] and nothing of
+/// `land_tools`: the store paths the nix build compiled in, `cake_core::pinned_tools`; `<home>`
+/// from the password database). Every git and gh child gets [`Tools::git_env`] or [`Tools::gh_env`] and nothing of
 /// the caller's environment.
 #[derive(Debug, Clone)]
 pub struct Tools {
@@ -1264,16 +1264,15 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// What every child starts from: `HOME` (the account's), a `PATH` of the account's nix
-    /// profile and the system's own directories, and the C locale. The caller's environment is
+    /// What every child starts from: `HOME` (the account's), a `PATH` of the system's own
+    /// directories only (no profile under any home: git and gh are run by their pinned paths and
+    /// look nothing up), and the C locale. The caller's environment is
     /// cleared first, so none of its variables (`GIT_*`, `GH_*`, `GITHUB_TOKEN`, `XDG_*`,
     /// `BASH_ENV`, `ENV`, `LD_PRELOAD`, `DYLD_*`, its `PATH`, its `HOME`) reaches one.
     pub fn base_env(&self) -> Vec<(String, OsString)> {
-        let mut path = OsString::from(self.home.join(".nix-profile/bin"));
-        path.push(":/usr/bin:/bin");
         vec![
             ("HOME".to_string(), self.home.clone().into_os_string()),
-            ("PATH".to_string(), path),
+            ("PATH".to_string(), OsString::from("/usr/bin:/bin")),
             ("LANG".to_string(), OsString::from("C")),
             ("LC_ALL".to_string(), OsString::from("C")),
         ]
@@ -3314,7 +3313,7 @@ mod tests {
     fn the_children_s_environment_is_home_path_and_the_pinned_settings_only() {
         let t = Tools {
             home: PathBuf::from("/home/u"),
-            git: PathBuf::from("/home/u/.nix-profile/bin/git"),
+            git: PathBuf::from("/nix/store/x-git/bin/git"),
             gh: PathBuf::from("/nix/store/x-gh/bin/gh"),
         };
         let keys = |e: Vec<(String, OsString)>| e.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
@@ -3322,7 +3321,8 @@ mod tests {
         let g = t.git_env();
         assert!(g.contains(&("GIT_CONFIG_GLOBAL".to_string(), OsString::from("/dev/null"))));
         assert!(g.contains(&("GIT_CONFIG_NOSYSTEM".to_string(), OsString::from("1"))));
-        assert!(g.contains(&("PATH".to_string(), OsString::from("/home/u/.nix-profile/bin:/usr/bin:/bin"))));
+        assert!(g.contains(&("PATH".to_string(), OsString::from("/usr/bin:/bin"))));
+        assert!(!g.iter().any(|(_, v)| v.to_string_lossy().contains(".nix-profile")));
         let h = t.gh_env();
         assert!(h.contains(&("GH_HOST".to_string(), OsString::from("github.com"))));
         assert!(!h.iter().any(|(k, _)| k.contains("TOKEN") || k == "GH_CONFIG_DIR"));

@@ -5,9 +5,9 @@
 //! replaced for every command here, and cake is told the throwaway key is the pinned one
 //! (`CAKE_TEST_GIT_SIGNER`, read only by a `test-signers` build: hence the feature).
 //!
-//! cake runs git and gh by one exact path each, `<home>/.nix-profile/bin/{git,gh}`, in an
-//! environment it builds itself. Here `<home>` is the world's (`CAKE_TEST_HOME`, again read
-//! only by a `test-signers` build): its git is a wrapper that refuses, and logs as a leak, any
+//! cake runs git and gh by one exact path each, the store paths the nix build compiled in, in an
+//! environment it builds itself. Here the test root is the world's home (`CAKE_TEST_HOME`, again
+//! read only by a `test-signers` build), and the tools are `<root>/bin/{git,gh}`: its git is a wrapper that refuses, and logs as a leak, any
 //! variable of the caller's that reaches it, then runs the real git; its gh is the stand-in,
 //! which does the same.
 #![cfg(feature = "test-signers")]
@@ -30,7 +30,7 @@ O='@O@'
 if [ -z "${CAKE_TEST_WRAPPED+x}" ]; then
   leak() { echo "LEAK gh $1" >> "$D/leaks"; echo "cake passed $1 to gh" >&2; exit 99; }
   [ "$HOME" = '@H@' ] || leak HOME
-  [ "$PATH" = '@H@/.nix-profile/bin:/usr/bin:/bin' ] || leak PATH
+  [ "$PATH" = '/usr/bin:/bin' ] || leak PATH
   [ "$GH_HOST" = github.com ] || leak GH_HOST
   [ "$2" = --hostname ] && [ "$3" = github.com ] || leak "a call without --hostname github.com"
   for v in @HOSTILE@; do eval "[ -z \"\${$v+x}\" ]" || leak "$v"; done
@@ -159,14 +159,14 @@ case "$method $path" in
 esac
 "#;
 
-/// The account's git (`<home>/.nix-profile/bin/git`): refuses, and logs as a leak, any variable
+/// The test root's git (`<root>/bin/git`, standing in for the pinned one): refuses, and logs as a leak, any variable
 /// of the caller's that reached it (git's own children, which carry `CAKE_TEST_WRAPPED`, are not
 /// checked), then runs the real git.
 const GIT: &str = r#"#!/bin/sh
 if [ -z "${CAKE_TEST_WRAPPED+x}" ]; then
   leak() { echo "LEAK git $1" >> '@D@/leaks'; echo "cake passed $1 to git" >&2; exit 99; }
   [ "$HOME" = '@H@' ] || leak HOME
-  [ "$PATH" = '@H@/.nix-profile/bin:/usr/bin:/bin' ] || leak PATH
+  [ "$PATH" = '/usr/bin:/bin' ] || leak PATH
   case "${GIT_CONFIG_GLOBAL-unset}" in /dev/null|unset) ;; *) leak GIT_CONFIG_GLOBAL ;; esac
   [ "${GIT_CONFIG_NOSYSTEM-}" = 1 ] || leak GIT_CONFIG_NOSYSTEM
   for v in @HOSTILE@ GH_HOST; do eval "[ -z \"\${$v+x}\" ]" || leak "$v"; done
@@ -331,7 +331,7 @@ fn world() -> World {
     let (data, origin, seed) = (dir.join("github"), dir.join("origin.git"), dir.join("seed"));
     std::fs::create_dir_all(data.join("pr")).unwrap();
     let home = dir.join("home");
-    let bin = home.join(".nix-profile/bin");
+    let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let (gh, signer, config) = (bin.join("gh"), dir.join("signer"), home.join(".gitconfig"));
     let ssh_keygen = std::path::PathBuf::from(cake_core::signed_by::SSH_KEYGEN);

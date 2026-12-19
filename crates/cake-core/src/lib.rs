@@ -14,6 +14,7 @@ pub mod lock;
 pub mod mirror;
 pub mod names;
 pub mod pinref;
+pub mod pinned_tools;
 pub mod pins;
 pub mod plan;
 pub mod pressure;
