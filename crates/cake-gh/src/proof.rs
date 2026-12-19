@@ -170,6 +170,15 @@ pub fn status(repo: &str, sha: &str, state: &str, description: &str) -> Request 
     status_as(CONTEXT, repo, sha, state, description)
 }
 
+/// The shadow status context for a box job.
+pub const EVAL_PLANAR_CONTEXT: &str = "eval/planar";
+
+/// Post a shadow status. Home's ruleset requires `eval` from the GitHub Actions app,
+/// which this status does not satisfy or replace.
+pub fn status_eval_planar(repo: &str, sha: &str, state: &str, description: &str) -> Request {
+    status_as(EVAL_PLANAR_CONTEXT, repo, sha, state, description)
+}
+
 fn status_as(context: &str, repo: &str, sha: &str, state: &str, description: &str) -> Request {
     Request {
         method: "POST".into(),
@@ -313,4 +322,22 @@ pub fn verdict_type(t: &Type) -> (&'static str, String) {
 pub fn status_type(repo: &str, sha: &str, t: &Type) -> Request {
     let (state, description) = verdict_type(t);
     status_as(TYPE_CONTEXT, repo, sha, state, &description)
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn status_eval_planar_posts_shadow_context() {
+        let sha = "f284969b013f7ddc5d742613bcc0afa515112f49";
+        let r = status_eval_planar("o/r", sha, "success", "box job job: exit 0");
+        assert_eq!(r.method, "POST");
+        assert_eq!(r.path, format!("/repos/o/r/statuses/{sha}"));
+        assert_eq!(r.body, json!({
+            "state": "success",
+            "context": "eval/planar",
+            "description": "box job job: exit 0",
+        }));
+    }
 }
