@@ -741,8 +741,8 @@ struct PayPlaces {
 
 impl PayPlaces {
     fn resolve() -> Result<Self> {
-        let (home, user) = passwd_home()?;
-        let tool = |name: &str| pinned_tool(&home, &user, name);
+        let (home, _user) = passwd_home()?;
+        let tool = |name: &str| pinned_tool(&home, name);
         Ok(PayPlaces {
             git: tool("git")?,
             ssh: tool("ssh")?,
@@ -809,33 +809,20 @@ fn passwd_home() -> Result<(PathBuf, String)> {
     Ok((home, user))
 }
 
-/// `name` from the first of a fixed list of directories (the login's nix profile, the per-user
-/// and system nix profiles, then the system's), canonicalized so the run holds the program
-/// itself rather than a link that could be repointed mid-run. PATH is never read.
-fn pinned_tool(home: &std::path::Path, user: &str, name: &str) -> Result<PathBuf> {
-    let dirs = [
-        home.join(".nix-profile/bin"),
-        PathBuf::from(format!("/etc/profiles/per-user/{user}/bin")),
-        PathBuf::from("/run/current-system/sw/bin"),
-        PathBuf::from("/nix/var/nix/profiles/default/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-    ];
-    for dir in &dirs {
-        let p = dir.join(name);
-        if p.is_file() {
-            return p
-                .canonicalize()
-                .with_context(|| format!("cannot resolve {}", p.display()));
-        }
-    }
-    bail!(
-        "no {name} in {}; a pay push looks nothing up on PATH",
-        dirs.iter()
-            .map(|d| d.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
+/// `name` at one exact path, `<home>/.nix-profile/bin/<name>` (the home from the password
+/// database), canonicalized so the run holds the program itself rather than a link that could be
+/// repointed mid-run. There is no list and no fallback, and PATH is never read: a missing one is
+/// refused. On macOS `/usr/bin/git` is the Xcode shim, which picks a git at run time, so no system
+/// directory stands in. These run on this machine; the box's side of the push is its own git.
+fn pinned_tool(home: &std::path::Path, name: &str) -> Result<PathBuf> {
+    let p = home.join(".nix-profile/bin").join(name);
+    anyhow::ensure!(
+        p.is_file(),
+        "no {name} at {}; a pay push takes no other place and looks nothing up on PATH",
+        p.display()
+    );
+    p.canonicalize()
+        .with_context(|| format!("cannot resolve {}", p.display()))
 }
 
 /// The approval `id`, refused when it is in the void list (`CAKE_VOID_APPROVALS`, default
@@ -4875,4 +4862,36 @@ fn main() -> Result<()> {
         _ => bail!("{USAGE}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pay_places_tests {
+    use super::pinned_tool;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_tool_missing_from_the_nix_profile_is_refused_not_found_elsewhere() {
+        // a home with no nix profile: no fallback to /usr/bin/git (the Xcode shim on macOS), /bin
+        // or any nix directory, even where those hold the tool
+        let home = tempfile::tempdir().unwrap();
+        for name in ["git", "ssh", "chitin"] {
+            let e = format!("{:#}", pinned_tool(home.path(), name).expect_err(name));
+            let want = home.path().join(".nix-profile/bin").join(name);
+            assert!(e.contains(&format!("no {name} at {}", want.display())), "{e}");
+            assert!(e.contains("looks nothing up on PATH"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_tool_is_taken_from_the_one_exact_path_only() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".nix-profile/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let git = bin.join("git");
+        std::fs::write(&git, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(pinned_tool(home.path(), "git").unwrap(), git.canonicalize().unwrap());
+        // ssh is not there, whatever a system directory holds: refused
+        assert!(pinned_tool(home.path(), "ssh").is_err());
+    }
 }

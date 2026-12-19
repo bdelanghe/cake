@@ -585,40 +585,43 @@ struct Verdict {
     outcome: Option<String>,
     /// the ledger chitin spends in; only [`crate::chitin_ledger::LEDGER`] is taken
     ledger: Option<String>,
-    /// chitin's own parse of the block, when it sends one
+    /// chitin's own parse of the block; chitin#273 sends one on every verdict that verifies,
+    /// and [`chitin_agrees`] refuses a verdict without it
     block: Option<serde_json::Value>,
     reason: String,
 }
 
 /// Refuses unless chitin's answer names chitin#273's one ledger ([`crate::chitin_ledger`], the
-/// check cake land and cake pr open call too; never a fallback) and, when it carries a `block`, that block is
-/// the one cake read from the same text ([`block_fields`]). Cake's own parse stays the check;
-/// chitin's must agree with it.
+/// check cake land and cake pr open call too; never a fallback) and carries a `block` that is
+/// the one cake read from the same text ([`block_fields`]). chitin#273 returns a top-level `block`
+/// on every verdict that verifies, so an answer without one (missing or null) is refused, as
+/// cake land and cake pr open refuse it. Cake's own parse stays the check; chitin's must agree with it.
 fn chitin_agrees(v: &Verdict, text: &str, which: &str) -> Result<()> {
     crate::chitin_ledger::require(v.ledger.as_deref(), which)?;
-    if let Some(theirs) = &v.block {
-        let ours = block_fields(text)?;
-        let same = theirs.as_object().is_some_and(|t| {
-            t.len() == ours.len()
-                && ours.iter().all(|(k, mine)| match (t.get(k.as_str()), k.as_str()) {
-                    (Some(serde_json::Value::String(s)), _) => s == mine,
-                    // chitin may give expires as unix seconds
-                    (Some(serde_json::Value::Number(n)), "expires") => {
-                        n.as_u64().is_some_and(|n| utc_seconds(mine) == Some(n))
-                    }
-                    _ => false,
-                })
-        });
-        ensure!(
-            same,
-            "chitin's {which} reads the block as {theirs}, and cake reads it as {}",
-            serde_json::Value::Object(
-                ours.iter()
-                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                    .collect()
-            )
-        );
-    }
+    let theirs = v.block.as_ref().with_context(|| {
+        format!("chitin's {which} carries no block; chitin#273 returns one on every verdict that verifies")
+    })?;
+    let ours = block_fields(text)?;
+    let same = theirs.as_object().is_some_and(|t| {
+        t.len() == ours.len()
+            && ours.iter().all(|(k, mine)| match (t.get(k.as_str()), k.as_str()) {
+                (Some(serde_json::Value::String(s)), _) => s == mine,
+                // chitin may give expires as unix seconds
+                (Some(serde_json::Value::Number(n)), "expires") => {
+                    n.as_u64().is_some_and(|n| utc_seconds(mine) == Some(n))
+                }
+                _ => false,
+            })
+    });
+    ensure!(
+        same,
+        "chitin's {which} reads the block as {theirs}, and cake reads it as {}",
+        serde_json::Value::Object(
+            ours.iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect()
+        )
+    );
     Ok(())
 }
 
@@ -1879,17 +1882,33 @@ exit 2
         )
     }
 
+    /// chitin#273's top-level `block` for `text`: the kind, and each `key: value` line of the
+    /// seven block keys, as chitin's own parser reads them (src/signed-block.ts).
+    fn block_of(text: &str) -> Value {
+        let mut b = serde_json::Map::new();
+        b.insert("kind".into(), json!("box-push"));
+        for l in text.lines() {
+            if let Some((k, v)) = l.split_once(": ") {
+                if ["approval", "operation", "box", "ref", "expect", "commit", "expires"].contains(&k) {
+                    b.insert(k.into(), json!(v));
+                }
+            }
+        }
+        Value::Object(b)
+    }
+
     fn verdict(text: &str) -> Value {
         json!({
             "ok": true, "id": ID, "signer": "bobby", "text_sha256": crate::pins::sha256(text),
-            "ledger": "instances/v1"
+            "ledger": "instances/v1", "block": block_of(text)
         })
     }
 
     fn spend(text: &str) -> Value {
         json!({
             "ok": true, "id": ID, "signer": "bobby", "text_sha256": crate::pins::sha256(text),
-            "authorizes": true, "consumed": {"executor": "cake-box-push"}, "ledger": "instances/v1"
+            "authorizes": true, "consumed": {"executor": "cake-box-push"}, "ledger": "instances/v1",
+            "block": block_of(text)
         })
     }
 
@@ -2223,6 +2242,18 @@ exit 2
         bad_spend(|c| drop(c.as_object_mut().unwrap().remove("ledger")), "chitin's spend names no ledger");
         bad_spend(|c| c["ledger"] = json!("intents/v0"), "chitin's spend names the ledger");
         bad_spend(|c| c["ledger"] = json!(""), "chitin's spend names the ledger");
+    }
+
+    #[test]
+    fn a_verify_without_a_block_refuses_unspent() {
+        bad_verify(|v| drop(v.as_object_mut().unwrap().remove("block")), "chitin's verify carries no block");
+        bad_verify(|v| v["block"] = Value::Null, "chitin's verify carries no block");
+    }
+
+    #[test]
+    fn a_spend_without_a_block_refuses_spent() {
+        bad_spend(|c| drop(c.as_object_mut().unwrap().remove("block")), "chitin's spend carries no block");
+        bad_spend(|c| c["block"] = Value::Null, "chitin's spend carries no block");
     }
 
     #[test]
