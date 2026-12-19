@@ -3,7 +3,7 @@
 //! hand.
 //!
 //! `cake gh checks --github-repo o/r --head <40-hex sha> [--for background|key-run] [--github gh]
-//! [--json]`. It prints only values cake derives itself, never text from GitHub or a log:
+//! [--json]`. It prints only these, never text from GitHub or a log:
 //! - each check run on the commit: its numeric id, and its status and conclusion, each matched
 //!   against GitHub's fixed list ([`STATUSES`], [`CONCLUSIONS`]); a value outside the list prints
 //!   `unknown`, never the value;
@@ -14,8 +14,17 @@
 //! - counts, and the head SHA it was given (40 hex digits).
 //!
 //! Names are dropped: no check, step, label or runner name is printed, and no log is read. A
-//! person reads them, and the full log, at the job URL under their own access. Errors say what
-//! was wrong and echo no input and no answer from GitHub.
+//! person reads them, and the full log, at the job URL under their own access.
+//!
+//! What it echoes, exactly: the repository and head the caller gave (the head in `head` and the
+//! text header, both in each job URL, and both in the error for a failed check-runs read, which
+//! names the path it asked for); GitHub's numeric ids and counts, as GitHub gives them; status
+//! and conclusion from the fixed lists, or `unknown`; and failed step numbers. These are not
+//! treated as secret: by ruling, the repository name and commit id the caller typed, and
+//! GitHub's numeric ids and counts, are not secret sources, so a secret typed as `--github-repo`
+//! or `--head`, or a number GitHub returned as an id or count, is printed as given. A refused
+//! `--github-repo`, `--head` or `--for` value is not echoed; a failed rate-limit, job or runners
+//! read echoes nothing; and no body or error text from GitHub or gh is printed.
 //!
 //! It reads only, through REST, and spends only under `cake budget`'s rule, as `cake gh read`
 //! does (gh_read.rs): `GET /rate_limit` first, and a read is cleared only when the REST pool
@@ -486,12 +495,13 @@ mod tests {
         assert_eq!(text(&a["checks"][0])[1], "  job not read: the read failed");
     }
 
-    /// Every string value in `v`, at any depth (keys are cake's own).
-    fn strings(v: &Value, out: &mut Vec<String>) {
+    /// Every string value in `v` at any depth, with the key it sits under (an array item keeps
+    /// its array's key; keys are cake's own).
+    fn strings(v: &Value, key: &str, out: &mut Vec<(String, String)>) {
         match v {
-            Value::String(s) => out.push(s.clone()),
-            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
-            Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+            Value::String(s) => out.push((key.to_string(), s.clone())),
+            Value::Array(a) => a.iter().for_each(|x| strings(x, key, out)),
+            Value::Object(o) => o.iter().for_each(|(k, x)| strings(x, k, out)),
             _ => {}
         }
     }
@@ -512,38 +522,162 @@ mod tests {
         let runners = json!({"runners": [
             {"name": tainted("box"), "status": "online", "busy": false,
              "labels": [{"name": "self-hosted"}, {"name": tainted("l")}]}]});
-        let sha = "a".repeat(40);
+        // A plain repo and SHA, then hostile ones: a repo whose parts are shaped like tokens yet
+        // are valid components, and a 40-hex SHA, all built at run time.
+        let hostile_name = format!("{}_{}", "github_pat", "11AbCd9z".repeat(10));
+        let hostile_sha = "0f1e2d3c4b5a6978".repeat(3)[..40].to_string();
+        let cases = [
+            ("o".to_string(), "r".to_string(), "a".repeat(40)),
+            (tok.clone(), hostile_name, hostile_sha),
+        ];
+        for (owner, name, sha) in cases {
+            assert!(repo_parts(&format!("{owner}/{name}")).is_ok(), "{owner}/{name} is valid");
+            assert_eq!(head_sha(&sha).unwrap(), sha);
+            let read = Read {
+                jobs: vec![(11, Some(job.clone())), (12, Some(job.clone()))],
+                runners: Some(Some(runners.clone())),
+                stopped_before: Some("jobs"),
+            };
+            let a = answer(&owner, &name, &sha, &runs, &read);
+            let mut all = vec![];
+            strings(&a, "", &mut all);
+            let prefix = format!("https://github.com/{owner}/{name}/actions/runs/");
+            let built = |s: &str| {
+                s.strip_prefix(prefix.as_str()).and_then(|r| r.split_once("/job/")).is_some_and(
+                    |(run, job)| {
+                        [run, job]
+                            .iter()
+                            .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+                    },
+                )
+            };
+            let mut urls = 0;
+            for (key, s) in &all {
+                match key.as_str() {
+                    "head" => assert_eq!(*s, sha, "{a}"),
+                    "url" => {
+                        assert!(built(s), "{s:?} in {a}");
+                        urls += 1;
+                    }
+                    _ => {
+                        let ok = STATUSES.contains(&s.as_str())
+                            || CONCLUSIONS.contains(&s.as_str())
+                            || [UNKNOWN, "jobs", "runners"].contains(&s.as_str());
+                        assert!(ok, "{key}: {s:?} in {a}");
+                    }
+                }
+            }
+            assert_eq!(all.iter().filter(|(k, _)| k == "head").count(), 1, "{a}");
+            assert_eq!(urls, 2, "{a}");
+            assert_eq!(a["checks"][0]["failed_steps"], json!([3]));
+            assert_eq!(a["checks"][1]["labels_asked"], 2);
+            assert_eq!(a["checks"][1]["runners"]["idle"], 1);
+            assert_eq!(
+                (a["checks"][2]["status"].clone(), a["checks"][2]["conclusion"].clone()),
+                (json!("unknown"), json!("unknown"))
+            );
+            let printed: String = a["checks"].as_array().unwrap().iter().flat_map(text).collect();
+            for part in ["hunter2", "ab12", "cd34", "mn34", "example.com"] {
+                assert!(!printed.contains(part) && !a.to_string().contains(part), "{part}: {a}");
+            }
+            if owner == "o" {
+                assert!(!printed.contains(&tok) && !a.to_string().contains(&tok), "{a}");
+            }
+        }
+    }
+
+    #[test]
+    fn b7_a_malformed_count_or_id_comes_out_null_and_its_raw_text_is_not_printed() {
+        let tok = token();
+        let huge: Value = serde_json::from_str("18446744073709551616").unwrap();
+        let bigger: Value = serde_json::from_str("1e30").unwrap();
+        let bad = [json!(-1), json!(tok), json!(2.5), huge, bigger];
+        for v in bad {
+            let runs = json!({"total_count": v, "check_runs": [
+                {"id": v, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+                {"id": 11, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}]});
+            let job = json!({"run_id": v, "steps": [{"number": v, "conclusion": "failure"}]});
+            let read = Read {
+                jobs: vec![(11, Some(job))],
+                runners: None,
+                stopped_before: None,
+            };
+            let a = answer("o", "r", "h", &runs, &read);
+            assert_eq!(a["total_count"], Value::Null, "{v}: {a}");
+            assert_eq!(a["checks"][0]["id"], Value::Null, "{v}: {a}");
+            assert_eq!(a["checks"][1]["url"], Value::Null, "{v}: {a}");
+            assert_eq!(a["checks"][1]["failed_steps"], json!([]), "{v}: {a}");
+            let printed: String = a["checks"].as_array().unwrap().iter().flat_map(text).collect();
+            assert!(printed.starts_with("check ?: completed failure"), "{printed}");
+            for raw in ["-1", tok.as_str(), "2.5", "18446744073709551616", "1e30", "1e+30"] {
+                assert!(!printed.contains(raw) && !a.to_string().contains(raw), "{raw}: {a}");
+            }
+        }
+    }
+
+    #[test]
+    fn b9_a_repo_part_is_accepted_only_inside_the_allowed_set_and_length() {
+        let at_limit = "a".repeat(100);
+        let full = format!("{at_limit}/{at_limit}");
+        for good in ["A/z", "Z/a", "0/9", "_/-", "./.", "a.b-c_d/0", full.as_str()] {
+            let (o, n) = repo_parts(good).unwrap();
+            assert_eq!(format!("{o}/{n}"), good);
+        }
+        let over = "b".repeat(101);
+        let long_owner = format!("{over}/r");
+        let long_name = format!("o/{over}");
+        let mut bad = vec![long_owner, long_name];
+        for c in ["@", "[", "`", "{", ":", "~", " ", "/", "%", "\u{430}", "\n"] {
+            bad.push(format!("o{c}x/r"));
+            bad.push(format!("o/r{c}x"));
+        }
+        bad.extend(["o/r/s", "/r", "o/", "o", ""].map(String::from));
+        for b in &bad {
+            let why = format!("{:#}", repo_parts(b).unwrap_err());
+            assert!(why.contains("(not echoed)"), "{why}");
+            assert!(b.len() < 3 || !why.contains(b.as_str()), "{b:?} in {why}");
+        }
+    }
+
+    #[test]
+    fn b15_a_malformed_answer_shape_gives_empty_or_null_fields_and_no_panic() {
+        let tok = token();
+        // No panic is reachable here: Value indexing yields null. The nearest path, an answer of
+        // the wrong shape, gives no checks and no fields, and none of its text.
+        let wrong = [
+            json!(tok),
+            json!([tok]),
+            json!({"check_runs": tok}),
+            json!({"check_runs": {"0": tok}}),
+            json!(null),
+        ];
+        for runs in wrong {
+            assert!(checks(&runs).is_empty(), "{runs}");
+            let none = Read { jobs: vec![], runners: None, stopped_before: None };
+            let a = answer("o", "r", "h", &runs, &none);
+            assert_eq!(a["checks"], json!([]));
+            assert!(!a.to_string().contains(&tok), "{a}");
+        }
+        for job in [json!({"steps": tok}), json!({"steps": [tok, 1, null]}), json!(tok)] {
+            assert!(failed_steps(&job).is_empty(), "{job}");
+        }
+        let wrong = [json!(tok), json!({"runners": tok}), json!({"runners": [tok, {"labels": tok}]})];
+        for runners in wrong {
+            let r = runners_for(&["self-hosted".to_string()], &runners);
+            assert_eq!((r["registered"].clone(), r["idle"].clone()), (json!(0), json!(0)), "{r}");
+            assert!(!r.to_string().contains(&tok), "{r}");
+        }
+        let runs = json!({"check_runs": [
+            {"id": 12, "status": "queued", "conclusion": null, "app": {"slug": "github-actions"}}]});
+        let job = json!({"run_id": 5, "labels": tok});
         let read = Read {
-            jobs: vec![(11, Some(job.clone())), (12, Some(job))],
-            runners: Some(Some(runners)),
-            stopped_before: Some("jobs"),
+            jobs: vec![(12, Some(job))],
+            runners: Some(Some(json!(tok))),
+            stopped_before: None,
         };
-        let a = answer("o", "r", &sha, &runs, &read);
-        let mut all = vec![];
-        strings(&a, &mut all);
-        let built = |s: &str| {
-            s.strip_prefix("https://github.com/o/r/actions/runs/")
-                .and_then(|r| r.split_once("/job/"))
-                .is_some_and(|(run, job)| {
-                    [run, job].iter().all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-                })
-        };
-        for s in &all {
-            let ok = STATUSES.contains(&s.as_str())
-                || CONCLUSIONS.contains(&s.as_str())
-                || [UNKNOWN, "jobs", "runners"].contains(&s.as_str())
-                || *s == sha
-                || built(s);
-            assert!(ok, "{s:?} in {a}");
-        }
-        assert_eq!(a["checks"][0]["failed_steps"], json!([3]));
-        assert_eq!(a["checks"][1]["labels_asked"], 2);
-        assert_eq!(a["checks"][1]["runners"]["idle"], 1);
-        assert_eq!((a["checks"][2]["status"].clone(), a["checks"][2]["conclusion"].clone()), (json!("unknown"), json!("unknown")));
-        let printed: String = a["checks"].as_array().unwrap().iter().flat_map(text).collect();
-        for part in ["hunter2", tok.as_str(), "ab12", "cd34", "mn34", "example.com"] {
-            assert!(!printed.contains(part) && !a.to_string().contains(part), "{part}: {printed} / {a}");
-        }
+        let a = answer("o", "r", "h", &runs, &read);
+        assert_eq!(a["checks"][0]["labels_asked"], 0);
+        assert!(!a.to_string().contains(&tok), "{a}");
     }
 
     #[test]
