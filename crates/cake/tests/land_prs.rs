@@ -1725,6 +1725,10 @@ fn a_pull_request_whose_base_has_not_landed_is_stopped_not_landed_with_its_paren
     assert!(!o.status.success(), "{}", all(&o));
     assert_eq!(out(&o).lines().next(), Some(stop));
     for prs in ["8", "8,7"] {
+        // the first land spent its sign when it began, stop or not: the next needs a new one
+        if prs == "8,7" {
+            w.sign_again();
+        }
         let o = w.apply_prs(prs, &[]);
         assert!(!o.status.success(), "{prs}: {}", all(&o));
         let text = out(&o);
