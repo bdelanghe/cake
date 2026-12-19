@@ -22,7 +22,7 @@
 //! the pinned head (which holds when `branch` is null or stale: the head is what the pin
 //! protects). The refusal names the sign and how to go on (withdraw it, or wait for it to run).
 //! The one writer allowed is that sign's own lander: a push that names the sign
-//! (`cake land --prs … --under-sign <id>`) and leases exactly the head the sign pins, so it
+//! (`cake land --prs … --approval <id>`) and leases exactly the head the sign pins, so it
 //! replaces the pinned commit and nothing that came after it. A record that cannot be read
 //! refuses every push until it is fixed or removed: a lock that cannot be read is not open. No
 //! pins directory at all locks nothing.
@@ -52,6 +52,8 @@ pub struct Pin {
     /// the branch name, without `refs/heads/`; `None` when chitin could not read it
     pub branch: Option<String>,
     pub head: String,
+    /// A PR number is required when authorizing a land, but not when locking a push.
+    pub pr: Option<u64>,
 }
 
 /// The pins directory: `CAKE_SIGN_PINS`, else `$CHITIN_STATE_DIR/pins`, else
@@ -123,7 +125,7 @@ pub fn repo_key(repo: &str) -> String {
     r.trim_start_matches([':', '/']).to_ascii_lowercase()
 }
 
-fn branch_key(branch: &str) -> &str {
+pub fn branch_key(branch: &str) -> &str {
     branch.trim().trim_start_matches("refs/heads/")
 }
 
@@ -154,46 +156,118 @@ pub fn live(dir: &Path, now: i64) -> Result<Vec<Pin>> {
     Ok(out)
 }
 
-fn record(f: &Path, now: i64) -> Result<Vec<Pin>> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(f)?)?;
-    let text = |v: &Value, k: &str| -> Result<String> {
-        match v[k].as_str().map(str::trim) {
-            Some(s) if !s.is_empty() => Ok(s.to_string()),
-            _ => bail!("it has no `{k}`"),
-        }
-    };
-    let sign = text(&v, "sign")?;
-    let state = text(&v, "state")?.to_ascii_lowercase();
-    if INERT.contains(&state.as_str()) {
-        return Ok(vec![]);
+fn text(v: &Value, k: &str) -> Result<String> {
+    match v[k].as_str().map(str::trim) {
+        Some(s) if !s.is_empty() => Ok(s.to_string()),
+        _ => bail!("it has no `{k}`"),
     }
-    let expires = text(&v, "expires_at")?;
-    match unix(&expires) {
-        Some(e) if now >= e => return Ok(vec![]),
-        Some(_) => {}
-        None => bail!("its `expires_at` `{expires}` is not an RFC 3339 time"),
-    }
+}
+
+fn expiry(v: &Value) -> Result<i64> {
+    let expires = text(v, "expires_at")?;
+    unix(&expires).with_context(|| format!("its `expires_at` `{expires}` is not an RFC 3339 time"))
+}
+
+fn parse_pins(v: &Value, sign: &str, state: &str) -> Result<Vec<Pin>> {
     let one = |p: &Value| -> Result<Pin> {
         let head = text(p, "head")?;
         if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("its head `{head}` is not a full commit id");
         }
         Ok(Pin {
-            sign: sign.clone(),
-            state: state.clone(),
-            repo: repo_key(&text(p, "repo")?),
+            sign: sign.to_string(),
+            state: state.to_string(),
+            repo: p["repo"]
+                .as_str()
+                .filter(|r| !r.trim().is_empty())
+                .context("it has no `repo`")?
+                .to_string(),
             branch: match &p["branch"] {
                 Value::Null => None,
                 Value::String(b) if !b.trim().is_empty() => Some(branch_key(b).to_string()),
                 _ => bail!("its `branch` is neither a name nor null"),
             },
             head: head.to_ascii_lowercase(),
+            pr: p["pr"].as_u64(),
         })
     };
     match v.get("pins") {
         Some(Value::Array(l)) if !l.is_empty() => l.iter().map(one).collect(),
         _ => bail!("it has no `pins` list"),
     }
+}
+
+fn record(f: &Path, now: i64) -> Result<Vec<Pin>> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(f)?)?;
+    let sign = text(&v, "sign")?;
+    let state = text(&v, "state")?.to_ascii_lowercase();
+    if INERT.contains(&state.as_str()) || now >= expiry(&v)? {
+        return Ok(vec![]);
+    }
+    let mut pins = parse_pins(&v, &sign, &state)?;
+    for pin in &mut pins {
+        pin.repo = repo_key(&pin.repo);
+    }
+    Ok(pins)
+}
+
+/// A sign's record, including states that do not lock a branch.
+pub struct SignRecord {
+    pub state: String,
+    pub expired: bool,
+    pub pins: Vec<Pin>,
+}
+
+/// Read one exact intent id in [`dir`]. Only an absent record returns `None`.
+pub fn read(id: &str) -> Result<Option<SignRecord>> {
+    if id.len() != 12
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        bail!("a sign id must be 12 lowercase hex digits");
+    }
+    let Some(dir) = dir() else {
+        return Ok(None);
+    };
+    let f = dir.join(format!("{id}.json"));
+    let read = || -> Result<Option<SignRecord>> {
+        let contents = match std::fs::read_to_string(&f) {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&f) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    _ => return Err(e.into()),
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let v: Value = serde_json::from_str(&contents)?;
+        if v["sign"].as_str() != Some(id) {
+            bail!("its `sign` does not equal {id}");
+        }
+        if v["v"].as_u64() != Some(1) {
+            bail!("it does not have pins record version 1");
+        }
+        let state = v["state"]
+            .as_str()
+            .context("it has no `state`")?
+            .to_string();
+        let expired = now() >= expiry(&v)?;
+        let mut pins = parse_pins(&v, id, &state)?;
+        for pin in &mut pins {
+            if pin.pr.is_none_or(|n| n == 0) {
+                bail!("a pin has no pull request number");
+            }
+            pin.repo.make_ascii_lowercase();
+        }
+        Ok(Some(SignRecord {
+            state,
+            expired,
+            pins,
+        }))
+    };
+    read().with_context(|| format!("the sign pin {} cannot be read", f.display()))
 }
 
 /// Refuses `what` (a few words, for the message) moving `branch` of `repo` from `lease` while a
@@ -247,7 +321,7 @@ fn refuse_at(
             );
         }
         bail!(
-            "{what}: {repo} {branch} is pinned by sign {} ({}) at {}, and no push moves a branch or head a live sign pins. Withdraw the sign, or wait for it to run (its lander is the one writer, with --under-sign {}); nothing was sent",
+            "{what}: {repo} {branch} is pinned by sign {} ({}) at {}, and no push moves a branch or head a live sign pins. Withdraw the sign, or wait for it to run (its lander is the one writer, with --approval {}); nothing was sent",
             p.sign,
             p.state,
             p.head,
@@ -305,7 +379,7 @@ mod tests {
                 .to_string();
             assert!(e.contains("pinned by sign s1"), "{state}: {e}");
             assert!(e.contains("Withdraw the sign, or wait for it to run"), "{e}");
-            assert!(e.contains("--under-sign s1"), "{e}");
+            assert!(e.contains("--approval s1"), "{e}");
         }
     }
 
