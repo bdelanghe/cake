@@ -58,6 +58,29 @@ pub fn git_signer() -> Result<cake_core::signed_by::Key> {
     })
 }
 
+/// The options every signing git call carries (`git <these> commit-tree -S …`): SSH signing by
+/// [`cake_core::signed_by::SSH_KEYGEN`], so the program that signs is never the ambient
+/// `gpg.ssh.program` or one found on `PATH`. The key is still the user's own (`user.signingkey`),
+/// and what was signed is held to cake's own check afterwards ([`git_signer`]), which has the
+/// final word. A `test-signers` build alone may name another program through
+/// `CAKE_TEST_GIT_SIGNING_PROGRAM` (the tests' wrapper of the same ssh-keygen, which logs each
+/// signature).
+pub fn git_signing_args() -> Vec<String> {
+    let args = |program: &str| {
+        vec![
+            "-c".to_string(),
+            "gpg.format=ssh".to_string(),
+            "-c".to_string(),
+            format!("gpg.ssh.program={program}"),
+        ]
+    };
+    #[cfg(feature = "test-signers")]
+    if let Ok(program) = std::env::var("CAKE_TEST_GIT_SIGNING_PROGRAM") {
+        return args(&program);
+    }
+    args(cake_core::signed_by::SSH_KEYGEN)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Class {

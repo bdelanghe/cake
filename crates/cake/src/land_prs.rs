@@ -22,8 +22,11 @@
 //! `createCommitOnBranch`, on a scratch branch at the trunk's tip) and signs it as the account gh
 //! acts as, so no key is used at all. It signs only pull requests that account opened, and never a
 //! change under `.github/` or one GitHub cannot make exactly (a new executable, a mode change, a
-//! link): those stop, for `--signer git`. The commit's tree must be the one built here, or nothing
-//! is pushed.
+//! link): those stop, for `--signer git`. The commit's tree and its one parent, read from its own
+//! rehashed bytes, must be the ones asked for, or nothing is pushed. Such a commit is never
+//! counted as signed by Bobby: it is GitHub's web-flow signature, which `cake_core::signed_by`
+//! refuses, so it passes nothing that requires his key (`cake verify-signed`, `cake signed-serve`'s
+//! push gate). It stands only where GitHub's own rule is the one signature asked for.
 //!
 //! The decisions are plain functions over values (the queue, [`standing`], [`stacked_base`],
 //! [`Watch`], [`mergeable`], the output lines); the effects (git, GitHub, the state directory)
@@ -606,12 +609,13 @@ pub struct Facts {
     pub parent_is_tip: bool,
     /// merged into the trunk against its parent, it is clean and changes something
     pub merges_clean: bool,
-    /// cake's own check passed on the commit object itself: Bobby's pinned key signed it
-    /// (`--signer git`), or GitHub made it for this run and its tree and parent were checked
-    /// here (`--signer github`). Nothing GitHub says sets it.
-    pub own_signature: bool,
-    /// GitHub says the commit is verified: it can only refuse, never stand in for
-    /// `own_signature`
+    /// the commit is this landing's own, by cake's own finding on its rehashed bytes: Bobby's
+    /// pinned key signed it (`--signer git`), or (`--signer github`) this very run asked GitHub
+    /// for it and its tree and parent are the ones asked for. The second is NOT a signature:
+    /// a commit GitHub made is never counted as signed by Bobby, only as made by this run.
+    /// Nothing GitHub says sets it.
+    pub own_commit: bool,
+    /// GitHub says the commit is verified: it can only refuse, never stand in for `own_commit`
     pub verified: bool,
 }
 
@@ -635,7 +639,7 @@ pub fn standing(f: &Facts, strict: bool) -> Standing {
         || !f.parent_on_trunk
         || (strict && !f.parent_is_tip)
         || !f.merges_clean
-        || !f.own_signature
+        || !f.own_commit
     {
         return Standing::NotCurrent;
     }
@@ -1257,11 +1261,6 @@ impl Git {
             .map(|_| ())
     }
 
-    fn parents(&self, sha: &str) -> Result<Vec<String>> {
-        let line = self.ok(&["rev-list", "--parents", "-n", "1", sha])?;
-        Ok(line.split_whitespace().skip(1).map(String::from).collect())
-    }
-
     fn is_ancestor(&self, a: &str, b: &str) -> Result<bool> {
         let o = self.raw(&["merge-base", "--is-ancestor", a, b])?;
         match o.status.code() {
@@ -1329,11 +1328,13 @@ impl Git {
         Ok(sha)
     }
 
-    /// THE signature: `git commit-tree -S` of `tree` on `parent`, under the user's own git
-    /// configuration. No key and no option is passed, so the key, the format and the program are
-    /// the user's, and so is the touch. git's prompts go to the terminal (stdin and stderr are
-    /// the caller's). An error unless git made a commit that `check` verifies as signed by
-    /// Bobby's pinned key: a signature by any other key, or none, is never pushed.
+    /// THE signature: `git commit-tree -S` of `tree` on `parent`, with the user's own signing key
+    /// (`user.signingkey`, never passed here) and the touch it asks for. The format and the
+    /// program are fixed (`approvers::git_signing_args`: ssh, by `signed_by::SSH_KEYGEN`), never
+    /// the ambient `gpg.ssh.program` or `PATH`. git's prompts go to the terminal (stdin and
+    /// stderr are the caller's). An error unless the commit git made is exactly what was asked
+    /// for, by cake's own reading of its rehashed bytes: Bobby's pinned key signed it, its tree
+    /// is `tree` and its one parent is `parent`. Anything else is never recorded or pushed.
     fn sign(
         &self,
         tree: &str,
@@ -1342,6 +1343,7 @@ impl Git {
         check: &signed_by::Verifier,
     ) -> Result<String> {
         let o = self.cmd()
+            .args(crate::approvers::git_signing_args())
             .args(["commit-tree", "-S", "-p", parent, "-F"])
             .arg(message_file)
             .arg(tree)
@@ -1353,11 +1355,42 @@ impl Git {
         if !o.status.success() || !trunk::is_commit_id(&sha) {
             bail!("git made no signed commit");
         }
-        check
+        let made = check
             .verify(&self.0, &sha)
             .context("the commit git made is not signed by the pinned key")?;
+        let made = signed_by::Parts {
+            tree: made.tree,
+            parents: made.parents,
+        };
+        held_to(&made, &sha, tree, parent)?;
         Ok(sha)
     }
+}
+
+/// A commit made on request is the one asked for: its tree is `tree` and its one parent is
+/// `parent`, as its own rehashed bytes say (`signed_by`), not as git or GitHub reports them.
+fn held_to(made: &signed_by::Parts, sha: &str, tree: &str, parent: &str) -> Result<()> {
+    if made.tree != tree {
+        bail!(
+            "the commit made, {}, holds the tree {}, not the tree asked for, {}",
+            short(sha),
+            short(&made.tree),
+            short(tree)
+        );
+    }
+    if made.parents != [parent.to_string()] {
+        bail!(
+            "the commit made, {}, stands on {}, not on {} alone as asked",
+            short(sha),
+            if made.parents.is_empty() {
+                "no parent".to_string()
+            } else {
+                made.parents.iter().map(|p| short(p)).collect::<Vec<_>>().join(" and ")
+            },
+            short(parent)
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- effects: GitHub
@@ -1663,11 +1696,12 @@ impl Land {
         (false, reason)
     }
 
-    /// Is `head` signed as this landing signs, by cake's own finding? `--signer git`: Bobby's
-    /// pinned key signed the commit object in the clone (GitHub's `verified` plays no part).
-    /// `--signer github`: this run made it (GitHub signs as the account gh acts as, so there is no
-    /// key of Bobby's to check; one made by an earlier run is made again).
-    fn own_signature(&self, n: u64, head: &str) -> bool {
+    /// Is `head` this landing's own commit, by cake's own finding? `--signer git`: Bobby's pinned
+    /// key signed the commit object in the clone (GitHub's `verified` plays no part).
+    /// `--signer github`: this very run asked GitHub for it and checked its tree and parent
+    /// (`made_here`). That is no signature of Bobby's and is never counted as one: GitHub signs
+    /// as the account gh acts as, and a commit an earlier run had GitHub make is made again.
+    fn own_commit(&self, n: u64, head: &str) -> bool {
         match self.signer {
             Signer::Git => match self.verifier.verify(&self.git.0, head) {
                 Ok(_) => true,
@@ -1694,7 +1728,8 @@ impl Land {
         if !self.records.iter().any(|r| r.pr == n && r.signed == head) {
             return Ok(not(""));
         }
-        let parents = self.git.parents(head)?;
+        // the parents its own rehashed bytes name: grafts and replace refs play no part
+        let parents = signed_by::parts(&self.git.0, head)?.parents;
         if parents.len() != 1 {
             return Ok(not(""));
         }
@@ -1713,14 +1748,14 @@ impl Land {
             parent_on_trunk: on_trunk,
             parent_is_tip: parent == onto,
             merges_clean: tree.is_some(),
-            own_signature: true,
+            own_commit: true,
             verified: true,
         };
         // the signature is checked here, on the object, only for a head that fits otherwise
         if standing(&facts, self.strict) != Standing::Current {
             return Ok(not(""));
         }
-        facts.own_signature = self.own_signature(n, head);
+        facts.own_commit = self.own_commit(n, head);
         // GitHub is asked only about a head everything else holds for
         if standing(&facts, self.strict) != Standing::Current {
             return Ok(not(""));
@@ -2025,19 +2060,11 @@ impl Land {
             bail!("GitHub made no commit (HTTP {st}: {v})");
         }
         self.git.fetch_commit(&oid)?;
-        if self.git.tree_of(&oid)? != tree {
-            bail!(
-                "the commit GitHub made, {}, does not hold the tree that was built",
-                short(&oid)
-            );
-        }
-        if self.git.parents(&oid)? != [parent.to_string()] {
-            bail!(
-                "the commit GitHub made, {}, does not stand on {} alone",
-                short(&oid),
-                short(parent)
-            );
-        }
+        // the commit is read and hashed here, never taken as GitHub or git describes it
+        let made = signed_by::parts(&self.git.0, &oid)
+            .with_context(|| format!("read the commit GitHub made, {}", short(&oid)))?;
+        held_to(&made, &oid, tree, parent)
+            .context("GitHub did not make the commit asked for")?;
         let (verified, reason) = self.verified(&oid);
         if !verified {
             bail!(
@@ -3061,7 +3088,7 @@ mod tests {
             parent_on_trunk: true,
             parent_is_tip: false,
             merges_clean: true,
-            own_signature: true,
+            own_commit: true,
             verified: true,
         };
         // signed earlier, and another pull request landed since: still current
@@ -3093,7 +3120,7 @@ mod tests {
             // GitHub calls it verified, but cake's own check did not find Bobby's key on it:
             // GitHub's word never makes a head current
             Facts {
-                own_signature: false,
+                own_commit: false,
                 ..good.clone()
             },
         ] {

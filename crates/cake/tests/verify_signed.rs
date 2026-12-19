@@ -78,7 +78,8 @@ fn script(path: &Path, text: &str) {
 /// `cake verify-signed <sha> --repo <repo>`, with `pinned` as the pinned key, in an environment
 /// that tries to change the answer: a PATH whose git and ssh-keygen say every signature is
 /// good, a global git config and GIT_CONFIG_COUNT that name an attacker's allowed-signers file,
-/// a HOME of the attacker's, and a GIT_DIR and object directories elsewhere.
+/// a HOME of the attacker's, a GIT_DIR and object directories elsewhere, and a TMPDIR of the
+/// attacker's (the check writes no file at all, there or anywhere).
 fn verify(dir: &Path, repo: &Path, sha: &str, pinned: &str, hostile: bool) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
     c.current_dir(dir)
@@ -100,7 +101,8 @@ fn verify(dir: &Path, repo: &Path, sha: &str, pinned: &str, hostile: bool) -> Ou
         .env("GIT_DIR", attacker.join("elsewhere.git"))
         .env("GIT_OBJECT_DIRECTORY", attacker.join("elsewhere.git/objects"))
         .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", attacker.join("elsewhere.git/objects"))
-        .env("GIT_NO_REPLACE_OBJECTS", "0");
+        .env("GIT_NO_REPLACE_OBJECTS", "0")
+        .env("TMPDIR", attacker.join("tmp"));
     }
     c.output().unwrap()
 }
@@ -120,7 +122,7 @@ fn verify_signed_passes_only_the_pinned_key_whatever_the_environment_says() {
     // the attacker's world: their allowed signers trust the other key under the pinned
     // principal, and their git and ssh-keygen call everything good
     let attacker = dir.join("attacker");
-    std::fs::create_dir_all(&attacker).unwrap();
+    std::fs::create_dir_all(attacker.join("tmp")).unwrap();
     let w: Vec<&str> = other_line.split_whitespace().collect();
     std::fs::write(
         attacker.join("allowed_signers"),
@@ -163,4 +165,49 @@ fn verify_signed_passes_only_the_pinned_key_whatever_the_environment_says() {
     let o = verify(dir, &repo, "HEAD", &pinned, false);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("not a full commit id"));
+
+    // the attacker's TMPDIR got nothing: the check keeps the key, the signature and the payload
+    // in pipes, never in a file
+    let left: Vec<_> = std::fs::read_dir(attacker.join("tmp")).unwrap().collect();
+    assert!(left.is_empty(), "written to TMPDIR: {left:?}");
+}
+
+/// A TMPDIR that is not a directory, or one nobody may write, changes nothing either way: the
+/// check never looks at it.
+#[test]
+fn verify_signed_does_not_depend_on_tmpdir() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let repo = dir.join("r.git");
+    git(dir, dir, &["init", "-q", "--bare", "r.git"]);
+    let tree = git(dir, &repo, &["mktree"]);
+    let (pinned, fp) = ssh_key(&dir.join("bobby"), "bobby@example.com");
+    let good = signed(dir, &repo, &dir.join("bobby"), &tree, "one");
+    let (_, _) = ssh_key(&dir.join("other"), "bobby@example.com");
+    let bad = signed(dir, &repo, &dir.join("other"), &tree, "two");
+    let locked = dir.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::write(dir.join("a-file"), "").unwrap();
+    for tmp in [locked.clone(), dir.join("a-file"), dir.join("missing")] {
+        let run = |sha: &str| {
+            Command::new(env!("CARGO_BIN_EXE_cake"))
+                .current_dir(dir)
+                .args(["verify-signed", sha, "--repo"])
+                .arg(&repo)
+                .env("CAKE_TEST_GIT_SIGNER", &pinned)
+                .env("TMPDIR", &tmp)
+                .output()
+                .unwrap()
+        };
+        let o = run(&good);
+        assert!(o.status.success(), "{tmp:?}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).trim(),
+            format!("signed by bobby@example.com with key {fp}: {good}")
+        );
+        assert!(!run(&bad).status.success(), "{tmp:?}");
+    }
+    assert_eq!(std::fs::read_dir(&locked).unwrap().count(), 0);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
 }

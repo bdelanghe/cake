@@ -1,5 +1,8 @@
 //! `cake signed-serve` end to end, offline: a stand-in chitin (the inbox, say, ack), a stand-in gh
-//! that answers from a local bare "origin", and a real git push to it.
+//! that answers from a local bare "origin", and a real git push to it. The approver's key is a
+//! throwaway one, pinned for cake through `CAKE_TEST_GIT_SIGNER` (a `test-signers` build only):
+//! what counts as signed is cake's own check against that key, never git's `%G?`.
+#![cfg(feature = "test-signers")]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -34,6 +37,8 @@ struct World {
     gh: std::path::PathBuf,
     chitin: std::path::PathBuf,
     log: std::path::PathBuf,
+    /// the throwaway approver key as cake pins it: `<principal> <type> <base64> <fingerprint>`
+    pinned: String,
 }
 
 fn world() -> World {
@@ -56,6 +61,14 @@ fn world() -> World {
     assert!(made.success());
     let pubkey = std::fs::read_to_string(key.with_extension("pub")).unwrap();
     std::fs::write(root.join("allowed-signers"), format!("t@t {pubkey}")).unwrap();
+    let fp = Command::new("ssh-keygen")
+        .args(["-l", "-E", "sha256", "-f"])
+        .arg(key.with_extension("pub"))
+        .output()
+        .unwrap();
+    let fp = String::from_utf8_lossy(&fp.stdout).split_whitespace().nth(1).unwrap().to_string();
+    let words: Vec<&str> = pubkey.split_whitespace().collect();
+    let pinned = format!("t@t {} {} {fp}", words[0], words[1]);
     for (k, v) in [
         ("commit.gpgsign", "false".to_string()),
         ("gpg.format", "ssh".to_string()),
@@ -148,6 +161,7 @@ fn world() -> World {
         gh,
         chitin,
         log,
+        pinned,
     }
 }
 
@@ -170,6 +184,7 @@ fn pin_the_plan(w: &World) {
 fn cake(w: &World, args: &[&str]) -> std::process::Output {
     pin_the_plan(w);
     Command::new(env!("CARGO_BIN_EXE_cake"))
+        .env("CAKE_TEST_GIT_SIGNER", &w.pinned)
         .current_dir(&w.work)
         // never the host's state folder: a served slice asks for fresh shop snapshots there
         .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
@@ -1729,6 +1744,7 @@ fn orders_with_path(w: &World, bin: &Path) -> String {
     pin_the_plan(w);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .env("CAKE_TEST_GIT_SIGNER", &w.pinned)
         .current_dir(&w.work)
         .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
         .env("CAKE_GH", &w.gh)
@@ -2562,6 +2578,7 @@ fn serve_through(w: &World, hub: Option<&str>) -> String {
         a.extend(["--hub", h]);
     }
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .env("CAKE_TEST_GIT_SIGNER", &w.pinned)
         .current_dir(&w.work)
         .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
         .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
