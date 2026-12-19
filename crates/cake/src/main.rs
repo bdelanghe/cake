@@ -998,26 +998,34 @@ fn box_command(args: &[String]) -> Result<()> {
     use cake_core::cake_box;
 
     let words: Vec<_> = args[1..].iter().map(String::as_str).collect();
-    if args[0] == "__box-worker" {
-        let home = std::env::var_os("HOME").context("cake-box worker needs HOME")?;
-        if let Some(status) = cake_box::worker(&PathBuf::from(home).join("out"), &words)? {
-            println!("{status}");
-        }
-        return Ok(());
-    }
     if matches!(words.as_slice(), ["--help" | "-h"]) {
         println!("usage: {}", cake_box::USAGE);
         return Ok(());
     }
     let plan = cake_box::plan(&words)?;
     if plan.is_dry_run() {
-        println!("{}", serde_json::to_string(plan.argv())?);
+        // one line per command; a step with stdin gets the fixed box script (cake_box::SCRIPT)
+        for step in plan.steps() {
+            println!("{}", serde_json::to_string(&step.argv)?);
+        }
     }
-    plan.execute(|argv| {
-        let status = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .status()
+    plan.execute(|step| {
+        use std::io::Write;
+        let argv = &step.argv;
+        let mut command = std::process::Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        if step.stdin.is_some() {
+            command.stdin(std::process::Stdio::piped());
+        }
+        let mut child = command
+            .spawn()
             .with_context(|| format!("start {}", argv[0]))?;
+        if let Some(script) = step.stdin {
+            // dropping the handle closes stdin, so the box's bash reads the whole script and ends
+            let mut stdin = child.stdin.take().context("stdin")?;
+            stdin.write_all(script.as_bytes())?;
+        }
+        let status = child.wait()?;
         anyhow::ensure!(status.success(), "{} finished with {status}", argv[0]);
         Ok(())
     })
@@ -1025,7 +1033,7 @@ fn box_command(args: &[String]) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), Some("box" | "__box-worker")) {
+    if matches!(args.first().map(String::as_str), Some("box")) {
         return box_command(&args);
     }
     let as_json = args.iter().any(|a| a == "--json");
