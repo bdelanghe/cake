@@ -505,28 +505,90 @@ pub fn pin_heads(queue: &mut Queue, list: &str) -> Result<()> {
     Ok(())
 }
 
+/// The flags of `cake land --queue` / `--prs` that take a value. The word after one is its value
+/// whatever it says: `--why --apply` is a dry run for "--apply", never one that applies.
+const VALUED: &[&str] = &[
+    "--queue",
+    "--prs",
+    "--github-repo",
+    "--github",
+    "--state",
+    "--heads-from",
+    "--signer",
+    "--why",
+    "--at",
+];
+
+/// The words as given, each valued flag ([`VALUED`]) with the word after it (`None` when it is
+/// the last word), every other word alone: a value is never read as a flag.
+fn words_of(args: &[String]) -> Vec<(&str, Option<&str>)> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let w = args[i].as_str();
+        if VALUED.contains(&w) {
+            out.push((w, args.get(i + 1).map(String::as_str)));
+            i += 2;
+        } else {
+            out.push((w, None));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Whether `flag` is given as a flag (not as another flag's value).
+pub fn given(args: &[String], flag: &str) -> bool {
+    words_of(args).iter().any(|(w, _)| *w == flag)
+}
+
+/// The value of the first `flag` given as a flag, if it has one.
+fn value_of(args: &[String], flag: &str) -> Option<String> {
+    words_of(args)
+        .into_iter()
+        .find(|(w, _)| *w == flag)
+        .and_then(|(_, v)| v.map(str::to_string))
+}
+
+/// Refuse a valued flag of `flags` given with nothing after it, or with an empty value; an empty
+/// `--why` is no why (one_line), not a missing one.
+fn valued(args: &[String], flags: &[&str]) -> Result<()> {
+    for (w, v) in words_of(args) {
+        if !flags.contains(&w) {
+            continue;
+        }
+        match v {
+            None => bail!("{w} is given without a value; nothing was done"),
+            Some("") if w != "--why" => bail!("{w} is given without a value; nothing was done"),
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// The command that does what a dry run showed: the same words, an `--at` naming the head the
 /// dry run read for each pull request still to land (so the run that acts signs only what was
 /// shown), then `--apply`. A word with anything but plain characters in it is quoted for a shell.
 pub fn apply_command(args: &[String], read: &[(u64, String)]) -> String {
-    let mut words = vec!["cake".to_string()];
-    let mut skip = false;
-    for a in args {
-        if std::mem::take(&mut skip) {
-            continue;
-        }
-        if a == "--at" {
-            skip = true;
-            continue;
-        }
+    let quote = |a: &str| {
         let plain = !a.is_empty()
             && a.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-_./,:@=+".contains(c));
-        words.push(if plain {
-            a.clone()
+        if plain {
+            a.to_string()
         } else {
             format!("'{}'", a.replace('\'', "'\\''"))
-        });
+        }
+    };
+    let mut words = vec!["cake".to_string()];
+    for (w, v) in words_of(args) {
+        if w == "--at" {
+            continue;
+        }
+        words.push(quote(w));
+        if let Some(v) = v {
+            words.push(quote(v));
+        }
     }
     let at: Vec<String> = read
         .iter()
@@ -2522,7 +2584,7 @@ impl Land {
 /// `cake land --queue` / `--prs`. Prints the lines (or `--json`'s one object); `Ok(false)` when a
 /// pull request stopped, conflicts or was not reached.
 pub fn run(args: &[String]) -> Result<bool> {
-    let rec = std::rc::Rc::new(Recorder::new(args.iter().any(|a| a == "--apply")));
+    let rec = std::rc::Rc::new(Recorder::new(given(args, "--apply")));
     // a panic still ends the record ("stopped"), then goes on as a panic
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_recorded(args, &rec)
@@ -2539,18 +2601,19 @@ pub fn run(args: &[String]) -> Result<bool> {
 
 /// The queue the words name: `--queue FILE`, or `--github-repo` with `--prs`.
 fn load_queue(args: &[String]) -> Result<Queue> {
-    let has = |f: &str| args.iter().any(|a| a == f);
+    let has = |f: &str| given(args, f);
+    let arg = |f: &str| value_of(args, f).unwrap_or_default();
     match (has("--queue"), has("--prs")) {
         (true, true) => bail!("give --queue or --prs, not both; nothing was done"),
         (true, false) => {
             if has("--why") {
                 bail!("--why is for --prs; a queue file gives its own why; nothing was done");
             }
-            let file = crate::arg(args, "--queue", "");
+            let file = arg("--queue");
             let text = std::fs::read_to_string(&file).with_context(|| format!("read {file}"))?;
             let q = parse_queue(&text).with_context(|| file.clone())?;
             if has("--github-repo") {
-                let named = cake_sign::repo_name(&crate::arg(args, "--github-repo", ""))?;
+                let named = cake_sign::repo_name(&arg("--github-repo"))?;
                 if named != q.repo {
                     bail!(
                         "--github-repo {named} is not the queue's repo {}; nothing was done",
@@ -2564,14 +2627,12 @@ fn load_queue(args: &[String]) -> Result<Queue> {
             if !has("--github-repo") {
                 bail!("{USAGE}");
             }
-            let mut q = parse_prs(
-                &crate::arg(args, "--github-repo", ""),
-                &crate::arg(args, "--prs", ""),
-            )?;
+            let mut q = parse_prs(&arg("--github-repo"), &arg("--prs"))?;
             // the queue file's top-level why, for a queue named on the command line: what the
             // run is for (the lander's job, the sign it carries out), kept in its record
+            // the literal text, whatever it says; "" is no why
             if has("--why") {
-                q.why = one_line("--why", Some(crate::arg(args, "--why", "")))?;
+                q.why = one_line("--why", value_of(args, "--why"))?;
             }
             Ok(q)
         }
@@ -2583,36 +2644,45 @@ fn load_queue(args: &[String]) -> Result<Queue> {
 /// the foreground) and while another run is live on the repo; otherwise the run starts again, by
 /// itself, in a session of its own (runs.rs), and this returns at once.
 pub fn detach(args: &[String]) -> Result<()> {
-    if !args.iter().any(|a| a == "--apply") {
+    if !given(args, "--apply") {
         bail!(
             "--detach needs --apply: a dry run is quick and stays in the foreground; nothing was done"
         );
     }
-    for f in ["--queue", "--prs", "--github-repo"] {
-        crate::valued(args, f)?;
-    }
+    valued(args, &["--queue", "--prs", "--github-repo", "--why"])?;
     let queue = load_queue(args)?;
     runs::refuse_if_live(&queue.repo)?;
     // only a check, for an early message: let go at once, as the detached run takes the lock
     drop(runs::lock_repo(&queue.repo)?);
-    runs::start_detached()
+    // the same words without --detach (a --detach that is another flag's value stays)
+    let mut again = vec![];
+    for (w, v) in words_of(args) {
+        if w == "--detach" {
+            continue;
+        }
+        again.push(w.to_string());
+        again.extend(v.map(str::to_string));
+    }
+    runs::start_detached(&again)
 }
 
 fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
-    let has = |f: &str| args.iter().any(|a| a == f);
-    for f in [
-        "--queue",
-        "--prs",
-        "--github-repo",
-        "--github",
-        "--state",
-        "--heads-from",
-        "--signer",
-        "--why",
-    ] {
-        crate::valued(args, f)?;
-    }
-    let signer = signer_of(&crate::arg(args, "--signer", "git"))?;
+    // a flag's value is never read as a switch: `--why --json` is a why, not JSON output
+    let has = |f: &str| given(args, f);
+    valued(
+        args,
+        &[
+            "--queue",
+            "--prs",
+            "--github-repo",
+            "--github",
+            "--state",
+            "--heads-from",
+            "--signer",
+            "--why",
+        ],
+    )?;
+    let signer = signer_of(&value_of(args, "--signer").unwrap_or_else(|| "git".to_string()))?;
     // the flags of the slice landing mean nothing here, and must not be read as agreed to
     for f in [
         "--plan",
@@ -2632,8 +2702,11 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     }
     let mut queue = load_queue(args)?;
     if has("--at") {
-        pin_heads(&mut queue, &crate::arg(args, "--at", ""))?;
+        pin_heads(&mut queue, &value_of(args, "--at").unwrap_or_default())?;
     }
+    // what the run is for is known before the repo's lock: a detached run that loses the race
+    // for it still ends its record with its repo and why
+    rec.queue(&queue.repo, queue.prs.len(), queue.why.as_deref());
     let apply = has("--apply");
     // one live run per repo, whoever started it: refused before the run has a record. The
     // repo's lock is held for the whole run, until its end is written (the record holds it), so
@@ -2644,10 +2717,10 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         rec.hold(runs::lock_repo(&queue.repo)?);
     }
     // the queue is known: from here the run has a record (`cake runs`)
-    rec.begin(&queue.repo, queue.prs.len(), queue.why.as_deref());
-    let github = crate::github_base(args);
+    rec.begin();
+    let github = cake_gh::client::base(value_of(args, "--github").as_deref());
     let state = if has("--state") {
-        PathBuf::from(crate::arg(args, "--state", ""))
+        PathBuf::from(value_of(args, "--state").unwrap_or_default())
     } else {
         default_state(&queue.repo)?
     };
@@ -2659,9 +2732,10 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     }
     // --heads-from FILE (repeatable): the landing script's record of the heads it landed
     let mut script_heads: Vec<(u64, String)> = vec![];
-    for w in args.windows(2).filter(|w| w[0] == "--heads-from") {
-        let text = std::fs::read_to_string(&w[1]).with_context(|| format!("read {}", w[1]))?;
-        script_heads.extend(parse_script_heads(&text).with_context(|| w[1].clone())?);
+    for (_, file) in words_of(args).into_iter().filter(|(w, _)| *w == "--heads-from") {
+        let file = file.unwrap_or_default();
+        let text = std::fs::read_to_string(file).with_context(|| format!("read {file}"))?;
+        script_heads.extend(parse_script_heads(&text).with_context(|| file.to_string())?);
     }
     std::fs::create_dir_all(&state).with_context(|| format!("create {}", state.display()))?;
     // absolute from here on: git runs inside the clone, where a relative path means another file
@@ -2802,6 +2876,47 @@ mod tests {
         assert!(e.to_string().contains("more than one line"), "{e}");
         let e = load_queue(&a(&["--queue", "q.toml", "--why", "w"])).unwrap_err();
         assert!(e.to_string().contains("--why is for --prs"), "{e}");
+    }
+
+    /// A valued flag's value is never read as a flag: `--why --apply` is a dry run for "--apply",
+    /// `--why --json` prints lines; an empty why is no why, a missing one is refused.
+    #[test]
+    fn a_why_that_looks_like_a_flag_is_only_a_why() {
+        let a = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for f in ["--apply", "--json", "--detach", "--one-at-a-time", "--queue"] {
+            let args = a(&["land", "--github-repo", "o/r", "--prs", "1", "--why", f]);
+            assert!(!given(&args, f), "{f}");
+            assert!(given(&args, "--why") && given(&args, "--prs"), "{f}");
+            valued(&args, VALUED).unwrap();
+            let q = load_queue(&args).unwrap();
+            assert_eq!(q.why.as_deref(), Some(f));
+            // the command that acts keeps the why as it was given
+            assert_eq!(
+                apply_command(&args, &[]),
+                format!("cake land --github-repo o/r --prs 1 --why {f} --apply")
+            );
+        }
+        // the same word as a flag is still one
+        let args = a(&["land", "--why", "nightly", "--prs", "1", "--github-repo", "o/r", "--apply"]);
+        assert!(given(&args, "--apply"));
+        assert_eq!(load_queue(&args).unwrap().why.as_deref(), Some("nightly"));
+        // a why of "--at" is not the pin apply_command replaces
+        let args = a(&["land", "--github-repo", "o/r", "--prs", "1", "--why", "--at", "--at", "1@x"]);
+        assert_eq!(
+            apply_command(&args, &[]),
+            "cake land --github-repo o/r --prs 1 --why --at --apply"
+        );
+        // "" is no why; only a --why with nothing after it is refused
+        let args = a(&["land", "--github-repo", "o/r", "--prs", "1", "--why", ""]);
+        valued(&args, VALUED).unwrap();
+        assert_eq!(load_queue(&args).unwrap().why, None);
+        let args = a(&["land", "--github-repo", "o/r", "--prs", "1", "--why"]);
+        let e = valued(&args, VALUED).unwrap_err();
+        assert!(e.to_string().contains("--why is given without a value"), "{e}");
+        // an empty value of any other flag still is
+        let args = a(&["land", "--github-repo", "o/r", "--prs", ""]);
+        let e = valued(&args, VALUED).unwrap_err();
+        assert!(e.to_string().contains("--prs is given without a value"), "{e}");
     }
 
     const A: &str = "1111111111111111111111111111111111111111";

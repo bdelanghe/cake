@@ -2737,14 +2737,15 @@ fn main() -> Result<()> {
                 Some(other) => bail!("usage: cake runs | cake runs tail <id> | cake runs stop <id> (not: {other})"),
             }
         }
+        // a flag's value is not a flag: `--why --detach` neither detaches nor names a queue
         Some("land")
-            if args.iter().any(|a| a == "--detach")
-                && args.iter().any(|a| a == "--queue" || a == "--prs") =>
+            if land_prs::given(&args, "--detach")
+                && (land_prs::given(&args, "--queue") || land_prs::given(&args, "--prs")) =>
         {
             // the same run, started again in a session of its own; returns at once (runs.rs)
             land_prs::detach(&args)?;
         }
-        Some("land") if args.iter().any(|a| a == "--queue" || a == "--prs") => {
+        Some("land") if land_prs::given(&args, "--queue") || land_prs::given(&args, "--prs") => {
             // ordinary pull requests, not a plan's slices (land_prs.rs): no plan is read. Each is
             // put on the trunk as one commit signed by the user's own git key, pushed to its
             // branch with a lease, and squash-merged once its checks pass. Dry run unless --apply.

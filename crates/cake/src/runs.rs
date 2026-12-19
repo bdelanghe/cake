@@ -404,14 +404,17 @@ impl Recorder {
         *self.lock.borrow_mut() = lock;
     }
 
-    /// The queue is known: the first write.
-    pub fn begin(&self, repo: &str, total: usize, why: Option<&str>) {
-        {
-            let mut f = self.f.borrow_mut();
-            f.repo = repo.to_string();
-            f.why = why.map(str::to_string);
-            f.total = total;
-        }
+    /// The queue is known: its repo, size and why, kept for the record's first write (and for
+    /// the end of a detached run's claimed record, should it stop before [`Recorder::begin`]).
+    pub fn queue(&self, repo: &str, total: usize, why: Option<&str>) {
+        let mut f = self.f.borrow_mut();
+        f.repo = repo.to_string();
+        f.why = why.map(str::to_string);
+        f.total = total;
+    }
+
+    /// The run is past its locks: the first write.
+    pub fn begin(&self) {
         self.begun.set(true);
         if !self.claimed {
             self.claim_file();
@@ -800,7 +803,7 @@ pub fn lock_repo(repo: &str) -> Result<Option<RepoLock>> {
 /// record's. This waits (up to two seconds) until the run is past its locks (its record names a
 /// pull request) or has ended. A run that ended without a record did not start, and one whose
 /// record says it stopped is said with its reason: both exit 1.
-pub fn start_detached() -> Result<()> {
+pub fn start_detached(args: &[String]) -> Result<()> {
     let Some(dir) = runs_dir() else {
         anyhow::bail!("neither RUNS_DIR nor HOME is set: a detached run has no place for its log");
     };
@@ -816,12 +819,8 @@ pub fn start_detached() -> Result<()> {
     };
     let err = log.try_clone().context("duplicate the log handle")?;
     let exe = std::env::current_exe().context("find this cake program")?;
-    let args: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| a != "--detach")
-        .collect();
     let mut cmd = Command::new(&exe);
-    cmd.args(&args)
+    cmd.args(args)
         .env(ENV_ID, &id)
         .env(ENV_LOG, &out)
         .stdin(Stdio::null())
