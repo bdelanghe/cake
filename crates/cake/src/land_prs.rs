@@ -2275,95 +2275,312 @@ pub fn same_words(held: &Value, terms: &Value) -> std::result::Result<(), String
     }
 }
 
-/// Every line of a `land.jsonl` is one the readers above can read: a JSON object with a known
-/// `event`, and each field a reader of that event needs, of its type. An empty line holds no
-/// record and is let through (a record appended after one, too). `Err` names the first line that
-/// is not, by number (from 1): the readers skip nothing, so a record that is not whole refuses
-/// the land (it fails closed).
+/// The outcomes a verdict is recorded with: the states a land ends an attempt in, and [`SPENT`].
+pub const OUTCOMES: [&str; 10] = [
+    LANDED,
+    ALREADY_LANDED,
+    WOULD_LAND,
+    WOULD_SIGN,
+    SIGNED_WAITING,
+    CONFLICT,
+    STOPPED,
+    NOT_REACHED,
+    PARKED,
+    SPENT,
+];
+
+/// `v` with the fields of every object in key order: the one form cake writes a `land.jsonl`
+/// record in, whatever order its fields were built in ([`write_record`]). [`audit_lines`] refuses
+/// a line that is not this form of itself, byte for byte.
+pub fn canonical(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let sorted: BTreeMap<&String, &Value> = m.iter().collect();
+            Value::Object(
+                sorted
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), canonical(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(a) => Value::Array(a.iter().map(canonical).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Append `line` to a `land.jsonl`, in its canonical form ([`canonical`]): the only writer of its
+/// records.
+fn write_record(file: &Path, line: &Value) -> Result<()> {
+    crate::wip_push::append_line(file, &canonical(line))
+}
+
+/// The fields of each record cake writes, each with its one form ([`fits`]). A record has exactly
+/// these: none missing, none more. `None`: an event cake does not write.
+pub fn fields_of(event: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    let fields: &'static [(&'static str, &'static str)] = match event {
+        "attempt-begun" => &[
+            ("time", "time"),
+            ("repo", "repo"),
+            ("pr", "number"),
+            ("event", "text"),
+            ("order", "text"),
+            ("root", "commit"),
+            ("approved", "approval or null"),
+            ("approval", "sign or null"),
+            ("attempt", "number"),
+            ("resumes", "number or null"),
+            ("head", "commit or empty"),
+            ("signed_head", "commit or null"),
+            ("onto", "commit or null"),
+            ("terms", "terms"),
+        ],
+        "attempt-signed" => &[
+            ("time", "time"),
+            ("repo", "repo"),
+            ("pr", "number"),
+            ("event", "text"),
+            ("order", "text"),
+            ("root", "commit"),
+            ("approved", "approval or null"),
+            ("approval", "sign or null"),
+            ("attempt", "number"),
+            ("signed_head", "commit"),
+        ],
+        "attempt-merging" => &[
+            ("time", "time"),
+            ("repo", "repo"),
+            ("pr", "number"),
+            ("event", "text"),
+            ("order", "text"),
+            ("root", "commit"),
+            ("approved", "approval or null"),
+            ("approval", "sign or null"),
+            ("attempt", "number"),
+        ],
+        "attempt" => &[
+            ("time", "time"),
+            ("repo", "repo"),
+            ("pr", "number"),
+            ("event", "text"),
+            ("order", "text"),
+            ("root", "commit"),
+            ("approved", "approval or null"),
+            ("approval", "sign or null"),
+            ("attempt", "number"),
+            ("outcome", "outcome"),
+            ("resumes", "number or null"),
+            ("check_waits", "list of words"),
+            ("final", "yes/no"),
+            ("head", "commit or null"),
+            ("signed_head", "commit or null"),
+            ("onto", "commit or null"),
+            ("detail", "text"),
+            ("terms", "terms"),
+        ],
+        "infra-ended" => &[
+            ("time", "time"),
+            ("repo", "repo"),
+            ("pr", "number"),
+            ("event", "text"),
+            ("head", "commit"),
+            ("check", "words"),
+            ("run", "number"),
+            ("why", "infrastructure end"),
+            ("over", "yes/no"),
+        ],
+        // the story of a land, never read for a decision; written with an empty commit for none
+        // since before attempts were recorded, so an empty one is its form here
+        "signed" | "pushed" | "merged" | "stopped" => &[
+            ("time", "time"),
+            ("repo", "repo"),
+            ("pr", "count"),
+            ("event", "text"),
+            ("head", "commit or empty"),
+            ("signed_head", "commit or empty"),
+            ("detail", "text"),
+            ("approval", "sign or null"),
+        ],
+        _ => return None,
+    };
+    Some(fields)
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`, as [`utc`] writes it.
+fn is_utc(t: &str) -> bool {
+    t.len() == 20
+        && t.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            10 => b == b'T',
+            13 | 16 => b == b':',
+            19 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// `owner/name`, each of plain characters.
+fn is_repo(r: &str) -> bool {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    r.split_once('/')
+        .is_some_and(|(owner, name)| plain(owner) && plain(name))
+}
+
+/// An approval id as `--approval` takes it ([`approval_id`]), exactly.
+fn is_approval(a: &str) -> bool {
+    approval_id(a).is_ok_and(|id| id == a)
+}
+
+/// Whether `f` has `form`, the one way cake writes a field ([`fields_of`]).
+pub fn fits(form: &str, f: &Value) -> bool {
+    let commit = |f: &Value| f.as_str().is_some_and(recorded_commit);
+    match form {
+        "time" => f.as_str().is_some_and(is_utc),
+        "repo" => f.as_str().is_some_and(is_repo),
+        "number" => f.as_u64().is_some_and(|n| n >= 1),
+        "count" => f.is_u64(),
+        "text" => f.is_string(),
+        "words" => f.as_str().is_some_and(|t| !t.is_empty()),
+        "yes/no" => f.is_boolean(),
+        "commit" => commit(f),
+        "commit or null" => f.is_null() || commit(f),
+        "commit or empty" => f == "" || commit(f),
+        "approval or null" => f.is_null() || f.as_str().is_some_and(is_approval),
+        "number or null" => f.is_null() || fits("number", f),
+        "words or null" => f.is_null() || fits("words", f),
+        "list of words" => f
+            .as_array()
+            .is_some_and(|l| l.iter().all(|e| fits("words", e))),
+        // the verified sign a run carries out: its id, and who signed it if that is known
+        "sign or null" => {
+            f.is_null()
+                || f.as_object().is_some_and(|a| {
+                    a.len() == 2
+                        && a.get("id").is_some_and(|i| fits("words", i))
+                        && a.get("signer").is_some_and(|s| fits("words or null", s))
+                })
+        }
+        "outcome" => f.as_str().is_some_and(|o| OUTCOMES.contains(&o)),
+        "infrastructure end" => f
+            .as_str()
+            .is_some_and(|w| w == TIMEOUT_CANCELLED || w == KILLED_BY_RUNNER),
+        "terms" => f.as_object().is_some_and(|t| {
+            t.len() == 7
+                && t.get("repo").is_some_and(|r| fits("repo", r))
+                && t.get("prs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|p| !p.is_empty() && p.iter().all(|e| fits("words", e)))
+                && t.get("trunk").is_some_and(|r| fits("words", r))
+                && t.get("signer").is_some_and(|r| fits("words", r))
+                && t.get("approved")
+                    .is_some_and(|a| fits("approval or null", a))
+                && t.get("lander_sha256")
+                    .is_some_and(|h| fits("words or null", h))
+                && t.get("required").is_some_and(|r| fits("list of words", r))
+        }),
+        _ => false,
+    }
+}
+
+/// Every line of a `land.jsonl` is a record cake wrote, exactly as it writes it, or the line is
+/// refused: `land.jsonl` is local state, so a record that is not whole and canonical is not read
+/// at all. A line is a JSON object with an event cake writes and exactly that event's fields
+/// ([`fields_of`]), each of its one form ([`fits`]); it is, byte for byte, the line cake writes for
+/// them ([`canonical`]), so spacing, padding, another key order, a repeated field or an escape
+/// cake does not write refuses it. An attempt's `order` is derived from its own `repo`, `pr`,
+/// `root` and `approved` ([`order_id`]) and must be that, so no line can leave its order by an
+/// edit of the order alone. A verdict's `final` is read from its outcome ([`is_final`]) and must
+/// say the same; its words name its own repo and approval. An empty line holds no record and is
+/// let through. `Err` names the first line refused, by number (from 1): the readers skip nothing,
+/// so the land is refused (it fails closed).
+///
+/// What a file alone cannot show: whole lines removed, or the file itself. A rerun after that
+/// rests on the sign gate (#432), not on this record.
 pub fn audit_lines(audit: &str) -> std::result::Result<(), String> {
-    for (i, l) in audit.lines().enumerate() {
+    for (i, l) in audit.split('\n').enumerate() {
         let at = i + 1;
-        if l.trim().is_empty() {
+        if l.is_empty() {
             continue;
         }
         let v: Value =
             serde_json::from_str(l).map_err(|e| format!("line {at} is not a JSON line ({e})"))?;
-        let Some(event) = v["event"].as_str() else {
+        let Some(record) = v.as_object() else {
+            return Err(format!("line {at} is not a record (a JSON object)"));
+        };
+        let Some(event) = record.get("event").and_then(Value::as_str) else {
             return Err(format!("line {at} names no event"));
         };
-        // what each field must be: "text", "words" (text, not empty), "number" (1 or more),
-        // "count" (a number of 0 or more), "id" or "yes/no"
-        let need: &[(&str, &str)] = match event {
-            "attempt-begun" | "attempt-merging" => &[("order", "words"), ("attempt", "number")],
-            "attempt-signed" => &[
-                ("order", "words"),
-                ("attempt", "number"),
-                ("signed_head", "text"),
-            ],
-            "attempt" => &[
-                ("order", "words"),
-                ("attempt", "number"),
-                ("outcome", "words"),
-                ("final", "yes/no"),
-            ],
-            "infra-ended" => &[("head", "text"), ("run", "id")],
-            "signed" | "pushed" | "merged" | "stopped" => &[("head", "text")],
-            other => {
-                return Err(format!("line {at} has an event this reader does not know, `{other}`"));
-            }
+        let Some(fields) = fields_of(event) else {
+            return Err(format!(
+                "line {at} has an event this reader does not know, `{event}`"
+            ));
         };
-        if event == "attempt-signed"
-            && !v["signed_head"].as_str().is_some_and(trunk::is_commit_id)
-        {
-            return Err(format!("line {at} (`{event}`) has no full signed commit id"));
+        if let Some(k) = record.keys().find(|k| !fields.iter().any(|(f, _)| f == k)) {
+            return Err(format!(
+                "line {at} (`{event}`) has a field cake does not write, `{k}`"
+            ));
         }
-        for (field, kind) in need {
-            let fits = v.get(*field).is_some_and(|f| match *kind {
-                "text" => f.is_string(),
-                "words" => f.as_str().is_some_and(|t| !t.is_empty()),
-                "number" => f.as_u64().is_some_and(|n| n >= 1),
-                "count" => f.is_u64(),
-                "id" => f.is_i64(),
-                _ => f.is_boolean(),
-            });
-            if !fits {
+        for (field, form) in fields {
+            let Some(f) = record.get(*field) else {
+                return Err(format!("line {at} (`{event}`) has no `{field}`"));
+            };
+            if !fits(form, f) {
+                let what = match *form {
+                    "commit" => "a commit id (40 lowercase hex digits)".to_string(),
+                    "commit or null" => {
+                        "a commit id (40 lowercase hex digits) nor null".to_string()
+                    }
+                    "commit or empty" => {
+                        "a commit id (40 lowercase hex digits) nor empty".to_string()
+                    }
+                    other => format!("of its form ({other})"),
+                };
                 return Err(format!(
-                    "line {at} (`{event}`) has no `{field}` of the kind it needs ({kind})"
+                    "line {at} (`{event}`) has a `{field}` that is not {what}: {f}"
                 ));
             }
         }
-        if !matches!(
-            event,
-            "attempt" | "attempt-begun" | "attempt-signed" | "attempt-merging"
-        ) {
-            continue;
-        }
-        // an attempt's commits are absent or whole; an empty one is not "none"
-        for field in ["signed_head", "onto"] {
-            match v.get(field) {
-                None | Some(Value::Null) => {}
-                Some(f) if f.as_str().is_some_and(recorded_commit) => {}
-                Some(f) => {
-                    return Err(format!(
-                        "line {at} (`{event}`) has a `{field}` that is not a commit id (40 lowercase hex digits) nor null: {f}"
-                    ));
-                }
+        if event.starts_with("attempt") {
+            let derived = order_id(
+                record["repo"].as_str().unwrap_or_default(),
+                record["pr"].as_u64().unwrap_or_default(),
+                record["root"].as_str().unwrap_or_default(),
+                record["approved"].as_str(),
+            );
+            if record["order"] != derived.as_str() {
+                return Err(format!(
+                    "line {at} (`{event}`) names the order {}, and its own repo, pr, root and approval make {derived:?}: an order is derived, never read alone",
+                    record["order"]
+                ));
             }
         }
-        if event != "attempt" {
-            continue;
+        if event == "attempt" {
+            if record["terms"]["repo"] != record["repo"]
+                || record["terms"]["approved"] != record["approved"]
+            {
+                return Err(format!(
+                    "line {at} (`{event}`) records words of another repo or approval than its own"
+                ));
+            }
+            // whether it is final is read from its outcome; a record that says otherwise is refused
+            let outcome = record["outcome"].as_str().unwrap_or_default();
+            if record["final"] != is_final(outcome) {
+                return Err(format!(
+                    "line {at} (`{event}`) records `final` {} with the outcome `{outcome}`, which is {}",
+                    record["final"],
+                    if is_final(outcome) {
+                        "final"
+                    } else {
+                        "not final"
+                    }
+                ));
+            }
         }
-        // whether it is final is read from its outcome; a record that says otherwise is refused
-        let outcome = v["outcome"].as_str().unwrap_or_default();
-        if v["final"] != is_final(outcome) {
+        if canonical(&v).to_string() != l {
             return Err(format!(
-                "line {at} (`{event}`) records `final` {} with the outcome `{outcome}`, which is {}",
-                v["final"],
-                if is_final(outcome) {
-                    "final"
-                } else {
-                    "not final"
-                }
+                "line {at} (`{event}`) is not written as cake writes it: spacing, padding, another key order, a repeated field or an escape cake does not write"
             ));
         }
     }
@@ -2474,6 +2691,8 @@ impl Land {
             "approval": self.audit_approval(),
             "event": "attempt-begun",
             "order": order,
+            "root": root_of(&self.records, o.number, head),
+            "approved": self.approved,
             "attempt": number,
             "resumes": o.resumes,
             "head": o.head,
@@ -2481,7 +2700,7 @@ impl Land {
             "onto": Some(onto).filter(|t| !t.is_empty()),
             "terms": terms,
         });
-        crate::wip_push::append_line(&file, &line).map_err(|e| {
+        write_record(&file, &line).map_err(|e| {
             stopped(format!(
                 "the start of attempt {number} at its order {order} could not be written to {} ({e:#}): without it a verdict could be lost, so it is refused; nothing was done",
                 file.display()
@@ -2555,20 +2774,22 @@ impl Land {
             "event": "attempt",
             "approval": self.audit_approval(),
             "order": order,
+            "root": root_of(&self.records, o.number, head),
+            "approved": self.approved,
             "attempt": number,
             "outcome": outcome,
             "resumes": o.resumes,
             "check_waits": o.check_waits,
             "final": fin,
-            "head": o.head,
+            "head": Some(&o.head).filter(|h| !h.is_empty()),
             "signed_head": o.signed_head,
             "onto": onto,
             "detail": o.detail,
             "terms": terms,
         });
-        if let Err(e) = crate::wip_push::append_line(&file, &line) {
+        if let Err(e) = write_record(&file, &line) {
             let failure = self.failed_verdict(&order);
-            crate::wip_push::append_line(&failure, &line).with_context(|| {
+            write_record(&failure, &line).with_context(|| {
                 format!(
                     "verdict was not written to {} ({e:#}); could not record that failure in {}",
                     file.display(),
@@ -2592,7 +2813,7 @@ impl Land {
     }
 
     fn audit(&self, pr: u64, event: &str, head: &str, signed: &str, detail: &str) -> Result<()> {
-        crate::wip_push::append_line(
+        write_record(
             &self.state.join("land.jsonl"),
             &json!({
                 "time": utc(now()),
@@ -3226,13 +3447,17 @@ impl Land {
                     return Ok(());
                 };
                 let order = self.order_of(n, pin);
-                crate::wip_push::append_line(
+                write_record(
                     &self.state.join("land.jsonl"),
                     &json!({
-                        "event": "attempt-signed",
-                        "approval": self.audit_approval(),
+                        "time": utc(now()),
+                        "repo": self.hub.repo,
                         "pr": n,
+                        "event": "attempt-signed",
                         "order": order,
+                        "root": root_of(&self.records, n, pin),
+                        "approved": self.approved,
+                        "approval": self.audit_approval(),
                         "attempt": self.begun[&order],
                         "signed_head": signed,
                     }),
@@ -3514,7 +3739,7 @@ impl Land {
                             "why": end,
                             "over": over,
                         });
-                        match crate::wip_push::append_line(&audit, &line) {
+                        match write_record(&audit, &line) {
                             Err(e) => {
                                 eprintln!("{n}: the infra-ended line was not written ({e:#}): final");
                                 INFRA_TOO_OFTEN
@@ -4048,11 +4273,18 @@ impl Land {
             let order = self.order_of(n, pin);
             self.audit_text().map_err(evidence)?;
             let file = self.state.join("land.jsonl");
-            crate::wip_push::append_line(
+            write_record(
                 &file,
                 &json!({
-                    "event": "attempt-merging", "order": order, "attempt": self.begun[&order],
+                    "time": utc(now()),
+                    "repo": self.hub.repo,
+                    "pr": n,
+                    "event": "attempt-merging",
+                    "order": order,
+                    "root": root_of(&self.records, n, pin),
+                    "approved": self.approved,
                     "approval": self.audit_approval(),
+                    "attempt": self.begun[&order],
                 }),
             )
             .with_context(|| format!("write {}", file.display()))
@@ -5247,65 +5479,266 @@ mod tests {
 
     #[test]
     fn a_record_of_attempts_is_read_whole_or_refused_by_its_line() {
-        let begun = json!({"event": "attempt-begun", "order": "x", "attempt": 1}).to_string();
-        let ended = json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": B}).to_string();
+        let root = "ab".repeat(20);
+        let order = order_id("o/r", 7, &root, Some("sign-1"));
+        let terms = json!({"repo": "o/r", "prs": [format!("7@{root}")], "trunk": "main", "signer": "git", "approved": "sign-1", "lander_sha256": null, "required": []});
+        let sign = json!({"id": "sign-1", "signer": null});
+        let begun_v = json!({"time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "attempt-begun", "order": order, "root": root, "approved": "sign-1", "approval": sign, "attempt": 1, "resumes": null, "head": root, "signed_head": null, "onto": C, "terms": terms});
+        let ended_v = json!({"time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "attempt", "order": order, "root": root, "approved": "sign-1", "approval": sign, "attempt": 1, "outcome": PARKED, "resumes": null, "check_waits": [], "final": false, "head": root, "signed_head": B, "onto": C, "detail": "", "terms": terms});
+        let signed_v = json!({"time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "attempt-signed", "order": order, "root": root, "approved": "sign-1", "approval": sign, "attempt": 1, "signed_head": B});
+        let merging_v = json!({"time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "attempt-merging", "order": order, "root": root, "approved": "sign-1", "approval": sign, "attempt": 1});
+        let line = |v: &Value| canonical(v).to_string();
+        let with = |v: &Value, field: &str, to: Value| {
+            let mut v = v.clone();
+            if to.is_null() && matches!(field, "attempt" | "order") {
+                v.as_object_mut().unwrap().remove(field);
+            } else {
+                v[field] = to;
+            }
+            line(&v)
+        };
+        let (begun, ended) = (line(&begun_v), line(&ended_v));
         assert_eq!(audit_lines(""), Ok(()));
         assert_eq!(audit_lines(&format!("{begun}\n{ended}\n")), Ok(()));
         // empty lines hold no record: let through, at the end and between records
         assert_eq!(audit_lines(&format!("{begun}\n\n\n")), Ok(()));
         assert_eq!(audit_lines(&format!("{begun}\n\n{ended}\n")), Ok(()));
+        // a resumed attempt, signed, then at the merge
+        let resumed = with(&begun_v, "resumes", json!(1));
+        let (signed, merging) = (line(&signed_v), line(&merging_v));
+        assert_eq!(
+            audit_lines(&format!("{resumed}\n{signed}\n{merging}\n")),
+            Ok(())
+        );
+        // a run with no approval has none in its order
+        let bare =
+            with(&begun_v, "approved", Value::Null).replace(&format!("/{}\"", "sign-1"), "\"");
+        assert_eq!(audit_lines(&bare), Ok(()), "{bare}");
+        let a_root = |r: &str| with(&begun_v, "root", json!(r));
         for (text, says) in [
-            (format!("{begun}\nnot json\n{ended}"), "line 2 is not a JSON line"),
-            (format!("{begun}\n\n{{\"event\"\n{ended}"), "line 3 is not a JSON line"),
-            (format!("{begun}\n{{\"order\": \"x\"}}"), "line 2 names no event"),
             (
-                format!("{}\n{begun}", json!({"event": "attempt-ended", "order": "x"})),
+                format!("{begun}\nnot json\n{ended}"),
+                "line 2 is not a JSON line",
+            ),
+            (
+                format!("{begun}\n\n{{\"event\"\n{ended}"),
+                "line 3 is not a JSON line",
+            ),
+            (format!("{begun}\n \n{ended}"), "line 2 is not a JSON line"),
+            (format!("{begun}\n[1]"), "line 2 is not a record"),
+            (
+                format!("{begun}\n{{\"order\":\"x\"}}"),
+                "line 2 names no event",
+            ),
+            (
+                format!(
+                    "{}\n{begun}",
+                    with(&begun_v, "event", json!("attempt-ended"))
+                ),
                 "line 1 has an event this reader does not know",
             ),
             (
-                json!({"event": "attempt-begun", "order": "x"}).to_string(),
+                with(&begun_v, "attempt", Value::Null),
                 "line 1 (`attempt-begun`) has no `attempt`",
             ),
             (
-                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": "no", "signed_head": B}).to_string(),
-                "line 1 (`attempt`) has no `final`",
-            ),
-            (
-                json!({"event": "attempt-begun", "order": "", "attempt": 1}).to_string(),
+                with(&begun_v, "order", Value::Null),
                 "line 1 (`attempt-begun`) has no `order`",
             ),
             (
-                json!({"event": "attempt-begun", "order": "x", "attempt": 0}).to_string(),
-                "line 1 (`attempt-begun`) has no `attempt`",
+                with(&begun_v, "note", json!("x")),
+                "line 1 (`attempt-begun`) has a field cake does not write, `note`",
             ),
             (
-                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": "", "final": false}).to_string(),
-                "line 1 (`attempt`) has no `outcome`",
+                with(&ended_v, "final", json!("no")),
+                "line 1 (`attempt`) has a `final` that is not of its form (yes/no)",
             ),
             (
-                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": ""}).to_string(),
+                with(&begun_v, "attempt", json!(0)),
+                "line 1 (`attempt-begun`) has a `attempt` that is not of its form (number)",
+            ),
+            (
+                with(&begun_v, "attempt", json!(1.0)),
+                "line 1 (`attempt-begun`) has a `attempt` that is not of its form (number)",
+            ),
+            (
+                with(&begun_v, "pr", json!("7")),
+                "line 1 (`attempt-begun`) has a `pr` that is not of its form (number)",
+            ),
+            (
+                with(&begun_v, "repo", json!("o/r/x")),
+                "line 1 (`attempt-begun`) has a `repo` that is not of its form (repo)",
+            ),
+            (
+                with(&begun_v, "time", json!("2026-12-19 00:00:00")),
+                "line 1 (`attempt-begun`) has a `time` that is not of its form (time)",
+            ),
+            (
+                with(&begun_v, "approved", json!(" sign-1")),
+                "line 1 (`attempt-begun`) has a `approved` that is not of its form (approval or null)",
+            ),
+            // the order is derived from its own line: an edit of it alone is refused
+            (
+                with(&begun_v, "order", json!(" ")),
+                "line 1 (`attempt-begun`) names the order",
+            ),
+            (
+                with(&begun_v, "order", json!(format!("{order} "))),
+                "line 1 (`attempt-begun`) names the order",
+            ),
+            (
+                with(&begun_v, "order", json!(order.to_uppercase())),
+                "line 1 (`attempt-begun`) names the order",
+            ),
+            (
+                with(&begun_v, "order", json!(order.replace("o/r", "\u{43e}/r"))),
+                "line 1 (`attempt-begun`) names the order",
+            ),
+            (
+                with(
+                    &begun_v,
+                    "order",
+                    json!(order_id("o/r", 8, &root, Some("sign-1"))),
+                ),
+                "line 1 (`attempt-begun`) names the order",
+            ),
+            (
+                with(&begun_v, "pr", json!(8)),
+                "line 1 (`attempt-begun`) names the order",
+            ),
+            (
+                with(&ended_v, "order", json!(" ")),
+                "line 1 (`attempt`) names the order",
+            ),
+            (
+                with(&signed_v, "order", json!(" ")),
+                "line 1 (`attempt-signed`) names the order",
+            ),
+            (
+                with(&merging_v, "order", json!(format!("{order} "))),
+                "line 1 (`attempt-merging`) names the order",
+            ),
+            (
+                with(&signed_v, "signed_head", json!(Value::Null)),
+                "line 1 (`attempt-signed`) has a `signed_head` that is not a commit id",
+            ),
+            (
+                with(&begun_v, "approval", json!({"id": "sign-1"})),
+                "line 1 (`attempt-begun`) has a `approval` that is not of its form (sign or null)",
+            ),
+            (
+                with(&begun_v, "resumes", json!(0)),
+                "line 1 (`attempt-begun`) has a `resumes` that is not of its form (number or null)",
+            ),
+            (
+                with(&ended_v, "check_waits", json!([""])),
+                "line 1 (`attempt`) has a `check_waits` that is not of its form (list of words)",
+            ),
+            // a commit is 40 lowercase hex digits, in every field that holds one
+            (
+                a_root(&root.to_uppercase()),
+                "line 1 (`attempt-begun`) has a `root` that is not a commit id",
+            ),
+            (
+                a_root(&root[..39]),
+                "line 1 (`attempt-begun`) has a `root` that is not a commit id",
+            ),
+            (
+                with(&ended_v, "head", json!(root.to_uppercase())),
+                "line 1 (`attempt`) has a `head` that is not a commit id",
+            ),
+            (
+                with(&ended_v, "signed_head", json!("")),
                 "line 1 (`attempt`) has a `signed_head` that is not a commit id",
             ),
             (
-                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": "AB".repeat(20)}).to_string(),
+                with(&ended_v, "signed_head", json!("AB".repeat(20))),
                 "line 1 (`attempt`) has a `signed_head` that is not a commit id",
             ),
             (
-                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": B, "onto": "main"}).to_string(),
+                with(&ended_v, "onto", json!("main")),
                 "line 1 (`attempt`) has a `onto` that is not a commit id",
             ),
             (
-                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": LANDED, "final": false, "signed_head": B}).to_string(),
+                with(&ended_v, "outcome", json!("merged")),
+                "line 1 (`attempt`) has a `outcome` that is not of its form (outcome)",
+            ),
+            (
+                with(&ended_v, "outcome", json!("")),
+                "line 1 (`attempt`) has a `outcome` that is not of its form (outcome)",
+            ),
+            (
+                with(&ended_v, "terms", json!({})),
+                "line 1 (`attempt`) has a `terms` that is not of its form (terms)",
+            ),
+            (
+                with(&ended_v, "outcome", json!(LANDED)),
                 "line 1 (`attempt`) records `final` false with the outcome `landed`, which is final",
             ),
             (
-                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": STOPPED, "final": true, "signed_head": null}).to_string(),
-                "line 1 (`attempt`) records `final` true with the outcome `stopped`, which is not final",
+                with(&ended_v, "final", json!(true)),
+                "line 1 (`attempt`) records `final` true with the outcome `parked`, which is not final",
+            ),
+            // written otherwise than cake writes it
+            (
+                begun.replace(",\"", ", \""),
+                "line 1 (`attempt-begun`) is not written as cake writes it",
+            ),
+            (
+                begun.replacen('{', "{\"attempt\":1,", 1),
+                "line 1 (`attempt-begun`) is not written as cake writes it",
+            ),
+            (
+                begun.replace("attempt-begun", "attempt\\u002dbegun"),
+                "line 1 (`attempt-begun`) is not written as cake writes it",
+            ),
+            (
+                format!("{begun}\r"),
+                "line 1 (`attempt-begun`) is not written as cake writes it",
             ),
         ] {
             let e = audit_lines(&text).unwrap_err();
-            assert!(e.starts_with(says), "{e}");
+            assert!(e.starts_with(says), "{says}: {e}");
         }
+        // an infra-ended line is read as strictly: its head bounds the re-runs
+        let infra_v = json!({"time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "infra-ended", "head": B, "check": "test", "run": 1, "why": KILLED_BY_RUNNER, "over": false});
+        assert_eq!(audit_lines(&line(&infra_v)), Ok(()));
+        for (text, says) in [
+            (
+                with(&infra_v, "head", json!(format!(" {B}"))),
+                "has a `head` that is not a commit id",
+            ),
+            (
+                with(&infra_v, "head", json!(&B[..39])),
+                "has a `head` that is not a commit id",
+            ),
+            (
+                with(&infra_v, "over", json!("no")),
+                "has a `over` that is not of its form (yes/no)",
+            ),
+            (
+                with(&infra_v, "why", json!("flaky")),
+                "has a `why` that is not of its form (infrastructure end)",
+            ),
+            (
+                with(&infra_v, "run", json!(0)),
+                "has a `run` that is not of its form (number)",
+            ),
+        ] {
+            let e = audit_lines(&text).unwrap_err();
+            assert!(
+                e.starts_with(&format!("line 1 (`infra-ended`) {says}")),
+                "{says}: {e}"
+            );
+        }
+        // the story of a land keeps its empty commit for none
+        let story = json!({"time": "2026-12-19T00:00:00Z", "repo": "o/r", "pr": 7, "event": "stopped", "head": "", "signed_head": "", "detail": "x", "approval": null});
+        assert_eq!(audit_lines(&line(&story)), Ok(()));
+        let e = audit_lines(&with(&story, "head", json!(" "))).unwrap_err();
+        assert!(
+            e.starts_with("line 1 (`stopped`) has a `head` that is not a commit id"),
+            "{e}"
+        );
     }
 
     #[test]
