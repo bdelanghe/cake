@@ -19,6 +19,11 @@ const MEMBER_SUFFIX_LEN: usize = 4;
 const ROUTE: &str = "planar-jump";
 const BARE: &str = "/home/bobby/clax.git";
 const ABSORB_REF: &str = "refs/heads/absorb-wip";
+/// The one `pr/` branch a box push may write: the pay sandbox fold the pay lane proves on the
+/// cake-box. A widening past it (another name, a pattern, another box) is a new sign.
+const PAY_PR_BRANCH: &str = "pr/pay-sandbox-fold6";
+/// The `--expect` that says the pay branch does not exist yet.
+const NEW_REF_LEASE: &str = "0000000000000000000000000000000000000000";
 const RECIPE: &str = "clax-check";
 const WORKER: &str = "__box-worker";
 const CHECKS: &[(&str, &[&str])] = &[
@@ -44,7 +49,7 @@ const CHECKS: &[(&str, &[&str])] = &[
     ),
 ];
 
-pub const USAGE: &str = "cake box [--box <box>] push <ref> --lease <sha> [--apply]\n  cake box [--box <box>] run <name> [--apply] -- clax-check\n  cake box [--box <box>] status <name> [--apply]\n  <box>: work-goal1-claxbot-pay (the default) or a member of pool seats (seats-xxxx)";
+pub const USAGE: &str = "cake box [--box <box>] push <ref> --lease <sha> [--apply]\n  cake box push pr/pay-sandbox-fold6 --expect <sha or forty zeroes> --commit <sha> [--apply]\n  cake box [--box <box>] run <name> [--apply] -- clax-check\n  cake box [--box <box>] status <name> [--apply]\n  <box>: work-goal1-claxbot-pay (the default) or a member of pool seats (seats-xxxx)";
 
 #[derive(Debug)]
 pub struct Plan {
@@ -114,8 +119,54 @@ fn target(dest: &str) -> String {
     format!("{dest}@{ROUTE}")
 }
 
+fn is_commit_id(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `pr/pay-sandbox-fold6` and nothing else under `pr/`: only to the cake-box itself, and only from
+/// exactly the commit `--expect` names (forty zeroes: the branch does not exist yet) to exactly the
+/// commit `--commit` names, never `HEAD`. `--expect` is the lease, so the push goes through only
+/// if the box holds that commit there now; it may replace a commit that is not an ancestor (the
+/// fold is rebased), but only that one. There is no deletion and no push without the lease.
+fn pay_push_plan(dest: &str, branch: &str, expect: &str, commit: &str, apply: bool) -> Result<Plan> {
+    ensure!(
+        branch == PAY_PR_BRANCH,
+        "the only pr/ branch a box push writes is {PAY_PR_BRANCH}, not {branch:?}"
+    );
+    ensure!(
+        dest == BOX,
+        "{PAY_PR_BRANCH} is pushed only to {BOX}, not {dest:?}"
+    );
+    ensure!(
+        is_commit_id(expect),
+        "--expect takes the full 40-hex commit id in lowercase that the box holds for {PAY_PR_BRANCH} now (forty zeroes: none yet), the one the sign names"
+    );
+    ensure!(
+        is_commit_id(commit) && commit != NEW_REF_LEASE,
+        "--commit takes the full 40-hex commit id in lowercase, the one the sign names"
+    );
+    ensure!(
+        commit != expect,
+        "--commit and --expect name the same commit: there is nothing to move"
+    );
+    let remote = format!("ssh://{}{BARE}", target(dest));
+    let push = trunk::Push {
+        remote: &remote,
+        branch,
+        lease: expect,
+        source: commit,
+    };
+    let mut argv = vec!["git".into(), "-c".into(), "push.gpgSign=false".into()];
+    argv.extend(trunk::push_args("cake box push", &push, trunk::ALWAYS)?);
+    Ok(Plan { argv, apply })
+}
+
 fn push_plan(dest: &str, reference: &str, lease: &str, apply: bool) -> Result<Plan> {
     let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);
+    ensure!(
+        !branch.starts_with("pr/"),
+        "{branch:?}: a pr/ branch is pushed only as {PAY_PR_BRANCH} with --expect <sha> --commit <sha>"
+    );
     if branch != "absorb-wip" {
         checked_name(
             branch
@@ -188,6 +239,12 @@ fn plan_for(dest: &str, args: &[&str]) -> Result<Plan> {
         [trunk::PUSH_VERB, reference, "--lease", lease] => push_plan(dest, reference, lease, false),
         [trunk::PUSH_VERB, reference, "--lease", lease, "--apply"] => {
             push_plan(dest, reference, lease, true)
+        }
+        [trunk::PUSH_VERB, reference, "--expect", expect, "--commit", commit] => {
+            pay_push_plan(dest, reference, expect, commit, false)
+        }
+        [trunk::PUSH_VERB, reference, "--expect", expect, "--commit", commit, "--apply"] => {
+            pay_push_plan(dest, reference, expect, commit, true)
         }
         ["run", name, "--", RECIPE] => run_plan(dest, name, false),
         ["run", name, "--apply", "--", RECIPE] | ["run", name, "--", RECIPE, "--apply"] => {
@@ -400,6 +457,159 @@ mod tests {
         }
         assert!(plan(&["run", "job", "--", "node", "--test"]).is_err());
         assert!(worker(Path::new("."), &["run", "job", "shell"]).is_err());
+    }
+
+    const PAY_COMMIT: &str = "1234567890abcdef1234567890abcdef12345678";
+    const PAY_REWORK: &str = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+
+    fn pay(dest: Option<&str>, branch: &str, expect: &str, commit: &str) -> Result<Plan> {
+        let mut args: Vec<&str> = Vec::new();
+        if let Some(b) = dest {
+            args.extend(["--box", b]);
+        }
+        args.extend([trunk::PUSH_VERB, branch, "--expect", expect, "--commit", commit]);
+        plan(&args)
+    }
+
+    /// The first push creates the branch (expect forty zeroes); the next moves it from exactly
+    /// the commit it holds to the next one, fast-forward or not (the fold is rebased). Each is
+    /// the exact commit, to the one branch on the cake-box, with the expected commit as the lease.
+    #[test]
+    fn the_pay_branch_moves_from_the_expected_commit_to_the_named_one_on_the_cake_box_only() -> Result<()> {
+        for (expect, commit) in [(NEW_REF_LEASE, PAY_COMMIT), (PAY_COMMIT, PAY_REWORK), (PAY_REWORK, PAY_COMMIT)] {
+            let push = pay(None, "pr/pay-sandbox-fold6", expect, commit)?;
+            assert!(push.is_dry_run());
+            let argv = push.argv();
+            assert_eq!(argv[argv.len() - 1], format!("{commit}:refs/heads/pr/pay-sandbox-fold6"));
+            assert_eq!(
+                argv[argv.len() - 2],
+                "ssh://work-goal1-claxbot-pay@planar-jump/home/bobby/clax.git"
+            );
+            assert!(
+                argv.contains(&format!("--force-with-lease=refs/heads/pr/pay-sandbox-fold6:{expect}")),
+                "{argv:?}"
+            );
+            assert!(!argv.iter().any(|a| a.contains("HEAD") || a == "--force" || a == "-f" || a.starts_with('+') || a.starts_with("--delete") || a == "-d"), "{argv:?}");
+            let apply = plan(&[
+                trunk::PUSH_VERB,
+                "pr/pay-sandbox-fold6",
+                "--expect",
+                expect,
+                "--commit",
+                commit,
+                "--apply",
+            ])?;
+            assert!(!apply.is_dry_run());
+            assert_eq!(apply.argv(), argv);
+        }
+        Ok(())
+    }
+
+    /// Every other pr/ name, every prefix, suffix, case and path trick, with or without --commit.
+    #[test]
+    fn no_other_pr_branch_is_pushed() {
+        for branch in [
+            "pr/pay-sandbox-fold5",
+            "pr/pay-sandbox-fold7",
+            "pr/pay-sandbox-fold",
+            "pr/pay-sandbox-fold66",
+            "pr/pay-sandbox-fold6-x",
+            "pr/pay-sandbox-fold6/x",
+            "pr/x-pay-sandbox-fold6",
+            "pr/pay-sandbox-proof",
+            "pr/main",
+            "pr/",
+            "pr/../main",
+            "pr/pay-sandbox-fold6/../main",
+            "pr/a:b",
+            "pr/-n",
+            "PR/pay-sandbox-fold6",
+            "Pr/pay-sandbox-fold6",
+            "pr/PAY-SANDBOX-FOLD6",
+            "prx/pay-sandbox-fold6",
+            "xpr/pay-sandbox-fold6",
+            "pr//pay-sandbox-fold6",
+            " pr/pay-sandbox-fold6",
+            "pr/pay-sandbox-fold6 ",
+            "refs/heads/pr/pay-sandbox-fold6",
+            "refs/heads/pr/pay-sandbox-fold5",
+            "refs/tags/pr/pay-sandbox-fold6",
+            "scratch/pay-sandbox-fold6",
+            "absorb-wip",
+            "main",
+        ] {
+            for expect in [NEW_REF_LEASE, PAY_REWORK] {
+                assert!(pay(None, branch, expect, PAY_COMMIT).is_err(), "--expect {expect} {branch:?}");
+            }
+            if branch.trim_start_matches("refs/heads/").starts_with("pr/") {
+                for lease in [NEW_REF_LEASE, LEASE] {
+                    assert!(
+                        plan(&[trunk::PUSH_VERB, branch, "--lease", lease]).is_err(),
+                        "{branch:?} with --lease"
+                    );
+                }
+            }
+        }
+        // the pay branch itself never goes as HEAD, nor through --lease
+        for lease in [NEW_REF_LEASE, LEASE] {
+            assert!(plan(&[trunk::PUSH_VERB, "pr/pay-sandbox-fold6", "--lease", lease]).is_err());
+        }
+    }
+
+    /// Another box: a pool member, the golden box, a look-alike.
+    #[test]
+    fn the_pay_branch_goes_to_no_other_box() {
+        for b in ["seats-vqw7", "seats-a1b2", "seats-golden", "work-goal1-claxbot-pay2", "other"] {
+            assert!(pay(Some(b), "pr/pay-sandbox-fold6", NEW_REF_LEASE, PAY_COMMIT).is_err(), "{b}");
+        }
+        assert!(pay(Some("work-goal1-claxbot-pay"), "pr/pay-sandbox-fold6", NEW_REF_LEASE, PAY_COMMIT).is_ok());
+    }
+
+    /// The expected and new commits: full lowercase ids only, never a ref name, never omitted,
+    /// never the same, never "delete" (forty zeroes as --commit), and the flags only in order.
+    #[test]
+    fn the_pay_push_takes_one_exact_expected_and_one_exact_new_commit() {
+        let bad = [
+            "HEAD",
+            "main",
+            "",
+            "0",
+            "1234567",
+            "1234567890ABCDEF1234567890ABCDEF12345678",
+            "1234567890abcdef1234567890abcdef1234567",
+            "1234567890abcdef1234567890abcdef123456789",
+            "1234567890abcdef1234567890abcdef1234567g",
+            "-n",
+            "+1234567890abcdef1234567890abcdef12345678",
+            "1234567890abcdef1234567890abcdef12345678:refs/heads/main",
+        ];
+        for c in bad {
+            assert!(pay(None, "pr/pay-sandbox-fold6", NEW_REF_LEASE, c).is_err(), "--commit {c:?}");
+            assert!(pay(None, "pr/pay-sandbox-fold6", c, PAY_COMMIT).is_err(), "--expect {c:?}");
+        }
+        // a deletion: the new commit forty zeroes
+        assert!(pay(None, "pr/pay-sandbox-fold6", PAY_COMMIT, NEW_REF_LEASE).is_err());
+        // nothing to move
+        assert!(pay(None, "pr/pay-sandbox-fold6", PAY_COMMIT, PAY_COMMIT).is_err());
+        // --expect omitted, --commit omitted, out of order, twice, or --lease in its place
+        let p = "pr/pay-sandbox-fold6";
+        for args in [
+            vec![trunk::PUSH_VERB, p, "--commit", PAY_COMMIT],
+            vec![trunk::PUSH_VERB, p, "--commit", PAY_COMMIT, "--apply"],
+            vec![trunk::PUSH_VERB, p, "--expect", NEW_REF_LEASE],
+            vec![trunk::PUSH_VERB, p, "--expect", NEW_REF_LEASE, "--apply"],
+            vec![trunk::PUSH_VERB, p, "--commit", PAY_COMMIT, "--expect", NEW_REF_LEASE],
+            vec![trunk::PUSH_VERB, p, "--lease", NEW_REF_LEASE, "--commit", PAY_COMMIT],
+            vec![trunk::PUSH_VERB, p, "--expect", NEW_REF_LEASE, "--commit", PAY_COMMIT, "--commit", PAY_REWORK],
+            vec![trunk::PUSH_VERB, p, "--expect", NEW_REF_LEASE, "--expect", PAY_REWORK, "--commit", PAY_COMMIT],
+            vec![trunk::PUSH_VERB, p, "--expect", NEW_REF_LEASE, "--commit", PAY_COMMIT, "--force"],
+            vec![trunk::PUSH_VERB, "--delete", p],
+        ] {
+            assert!(plan(&args).is_err(), "{args:?}");
+        }
+        // --expect/--commit are not taken by the other branches
+        assert!(pay(None, "scratch/a", LEASE, PAY_COMMIT).is_err());
+        assert!(pay(None, "absorb-wip", LEASE, PAY_COMMIT).is_err());
     }
 
     #[test]

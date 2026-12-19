@@ -72,6 +72,7 @@ Error: not iced: 1 problem(s) (see `cake crumbs`)
 
 The cake-box answers **can**. Cake provides the CLI Interface with three Operations.
 `push` sends the current worktree's `HEAD` to `absorb-wip` or `scratch/<name>` in the box's bare repository.
+One `pr/` branch is allowed, and only for the pay lane: `push pr/pay-sandbox-fold6 --expect <sha> --commit <sha>` moves that branch on the default box from exactly the commit `--expect` names (forty zeroes: it does not exist yet) to exactly the commit `--commit` names. `--expect` is the lease, so the push fails unless the box holds that commit; the new commit need not descend from it, since the fold is rebased. There is no deletion. Any other `pr/` name, another box, `HEAD` or `--lease` for it is refused.
 Pass the full expected remote SHA as the lease. Forty zeroes require a new ref.
 `run` starts a detached Planar session with a fresh job name.
 `status` shows the recorded exit code and log tail. The job log records **did** with the exact commit used by that Activity.
