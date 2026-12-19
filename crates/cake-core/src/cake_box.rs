@@ -10,6 +10,10 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::{check, tree, trunk};
 
 const BOX: &str = "work-goal1-claxbot-pay";
+/// The shared Nix builder (home evals, cake's Nix builds, the flake builder): one kept-awake box,
+/// declared in bdelanghe/infra's planar/ module (infra#166). It holds no token; GitHub only
+/// reaches it through cake on the Mac.
+const SHARED_BUILD: &str = "shared-build";
 /// The Planar pool whose members (named `<POOL>-xxxx`) are the only other boxes `--box` may name.
 /// Its one declaration in the mesh is the planar/ module of bdelanghe/infra; this name must match it.
 const POOL: &str = "seats";
@@ -91,11 +95,13 @@ fn checked_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-/// The cake-box itself or one member of pool [`POOL`]: a closed set, so `--box` reaches no other box.
+/// The cake-box itself, the shared builder [`SHARED_BUILD`] or one member of pool [`POOL`]: a
+/// closed set, so `--box` reaches no other box.
 fn checked_box(name: &str) -> Result<&str> {
     let name = checked_name(name)?;
     ensure!(
         name == BOX
+            || name == SHARED_BUILD
             || name
                 .strip_prefix(POOL)
                 .and_then(|rest| rest.strip_prefix('-'))
@@ -105,7 +111,7 @@ fn checked_box(name: &str) -> Result<&str> {
                             .bytes()
                             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
                 }),
-        "--box {name:?} is neither {BOX} nor a member of pool {POOL} ({POOL}-xxxx)"
+        "--box {name:?} is not {BOX}, {SHARED_BUILD} or a member of pool {POOL} ({POOL}-xxxx)"
     );
     Ok(name)
 }
@@ -467,6 +473,19 @@ mod tests {
         assert!(status.ends_with("line 44"));
         run_job(path, "failed", |_| bail!("setup failed"))?;
         assert_eq!(job_status(path, "failed")?, "failed: exit 1\nsetup failed");
+        Ok(())
+    }
+
+    #[test]
+    fn box_may_name_the_shared_builder_and_nothing_like_it() -> Result<()> {
+        let run = plan(&["--box", "shared-build", "run", "c-1", "--", "clax-check"])?;
+        assert_eq!(run.argv()[2], "shared-build@planar-jump");
+        let status = plan(&["--box", "shared-build", "status", "c-1"])?;
+        assert_eq!(status.argv()[2], "shared-build@planar-jump");
+        for dest in ["shared-build2", "shared-builder", "shared", "shared-build-a1b2"] {
+            let err = plan(&["--box", dest, "status", "c-1"]).unwrap_err();
+            assert!(err.to_string().contains("shared-build"), "{dest}: {err}");
+        }
         Ok(())
     }
 }
