@@ -536,6 +536,15 @@ fn derived_plan_only(
     Ok((text, rep, chained))
 }
 
+/// The derived plan's fridge lines a bake refuses: every one but the names registry's own file.
+fn leftover_lines(rep: &cake_core::plan::IntentReport) -> Vec<String> {
+    rep.fridge_lines
+        .iter()
+        .filter(|l| l.split(':').next() != Some(cake_core::names::FILE))
+        .cloned()
+        .collect()
+}
+
 /// What a dry run of a derived plan says beside it, one line each, to stderr.
 fn say_derived(rep: &cake_core::plan::IntentReport, chained: &[(String, String)]) {
     for (id, intents) in &rep.slices {
@@ -1060,6 +1069,19 @@ fn main() -> Result<()> {
                 "no plan file: {} slice(s) derived from the wip's intent records (cake plan --from-intents shows how)",
                 rep.slices.len()
             );
+            // a bake of a derived plan puts every changed line in a quality's slice: a line no
+            // selector reaches is refused, never fridged in silence (the names registry itself,
+            // which served slices never carry, and the Empathic Nix class are the fridge's)
+            if args.first().map(String::as_str) == Some("bake") {
+                let left = leftover_lines(&rep);
+                if !left.is_empty() {
+                    bail!(
+                        "{} changed line range(s) no quality's selector reaches, so nothing is baked:\n  {}\n(name them in a quality's selectors, or say why they stay out in the registry)",
+                        left.len(),
+                        left.join("\n  ")
+                    );
+                }
+            }
             Ok(text)
         }
     };

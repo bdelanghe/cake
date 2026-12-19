@@ -3472,3 +3472,48 @@ fn derived_plan_reports_and_pins_rust_kind_matches() {
     assert!(!cut.fridge.take.iter().any(|take| take.starts_with("greet.rs")));
     assert_eq!(std::fs::read(&file).unwrap(), contents);
 }
+
+/// A bake of a derived plan puts every changed line in a quality's slice: a line no selector
+/// reaches refuses the bake, naming it, and nothing is written; once a selector reaches it, it bakes.
+#[test]
+fn a_derived_bake_refuses_a_line_no_quality_reaches() {
+    let d = repo();
+    let p = d.path();
+    let registry = tempfile::tempdir().unwrap();
+    let owner = registry.path().join("test-owner");
+    std::fs::create_dir(&owner).unwrap();
+    let file = owner.join("test-repo.jsonl");
+    std::fs::write(&file, b"{\"name\":\"quality\",\"value\":[{\"kind\":\"fn\",\"name\":\"greet\"}]}\n").unwrap();
+    let record = intent("i1", "quality", "A user can greet").replace(
+        r#""kind":"intent""#,
+        r#""kind":"intent","tags":["quality:greet"]"#,
+    );
+    std::fs::write(p.join(".qual"), record + "\n").unwrap();
+    std::fs::write(p.join("greet.rs"), "fn greet() {}\n").unwrap();
+    std::fs::write(p.join("stray.rs"), "fn stray() {}\n").unwrap();
+    git(p, &["add", ".qual", "greet.rs", "stray.rs"]);
+    git(p, &["commit", "-qm", "Add a greeting and a stray"]);
+    let bake = || {
+        cake_bin()
+            .current_dir(p)
+            .env("CAKE_NAMES_DIR", registry.path())
+            .args(["bake", "--json", "--wip", "wip"])
+            .args(["--github-repo", "test-owner/test-repo"])
+            .output()
+            .unwrap()
+    };
+    let o = bake();
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("no quality's selector reaches") && err.contains("stray.rs"),
+        "{err}"
+    );
+    std::fs::write(
+        &file,
+        b"{\"name\":\"quality\",\"value\":[{\"kind\":\"fn\",\"name\":\"greet\"},{\"kind\":\"fn\",\"name\":\"stray\"}]}\n",
+    )
+    .unwrap();
+    let o = bake();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
