@@ -9,7 +9,9 @@
 //! - the environment is cleared and holds exactly [`ENV`]: a fixed `PATH`, the account's `HOME`,
 //!   `LANG`/`LC_ALL=C`, no system or global git configuration, no terminal prompt, no replace
 //!   objects and an explicit `GIT_SSH_COMMAND` (ssh by absolute path, `-F /dev/null`, batch);
-//! - git runs with [`Sealed::overrides`] on its command line, which beat every configuration file.
+//! - git runs with [`Sealed::overrides`] on its command line, which beat every configuration file;
+//! - gh, for the GitHub API ([`Sealed::gh_api`]), is the credential helper's gh by the same path,
+//!   with [`GH_ENV`] (github.com fixed) beside [`ENV`] and nothing else.
 //!
 //! What `-c` cannot reset is a key whose name varies (`url.<base>.insteadOf`,
 //! `url.<base>.pushInsteadOf`, `remote.<name>.pushurl`, `credential.<url>.helper`,
@@ -51,6 +53,20 @@ pub const ENV: [&str; 11] = [
     "GIT_ALLOW_PROTOCOL",
 ];
 
+/// What the sealed gh ([`Sealed::gh_api`]) gets on top of [`ENV`], and nothing else: the host
+/// fixed to github.com (the push goes there, so its reads and the pull request do too), no
+/// prompt and no update check. gh's credential is the account's own: its hosts file under the
+/// password-database `HOME` (`~/.config/gh`, since `GH_CONFIG_DIR` and `XDG_CONFIG_HOME` are
+/// cleared) and, on macOS, the login keychain, which gh's keyring library reads by running
+/// `/usr/bin/security` by absolute path (not yet measured under a cleared environment); the keychain belongs to the login session, not to any variable, so nothing more
+/// is passed for it. `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`,
+/// `GH_CONFIG_DIR` and the caller's `GH_HOST` are cleared with the rest.
+pub const GH_ENV: [(&str, &str); 3] = [
+    ("GH_HOST", "github.com"),
+    ("GH_PROMPT_DISABLED", "1"),
+    ("GH_NO_UPDATE_NOTIFIER", "1"),
+];
+
 /// The programs and the home a signed act runs with.
 #[derive(Debug, Clone)]
 pub struct Sealed {
@@ -59,7 +75,8 @@ pub struct Sealed {
     home: PathBuf,
     /// gh, run as git's credential helper (`gh auth git-credential`) for an https remote; the
     /// same credential `cake pr open` pushes with today (the account's git configuration names
-    /// it for https://github.com), now named here instead of read from that configuration
+    /// it for https://github.com), now named here instead of read from that configuration. The
+    /// same program, by the same path, is the one [`Sealed::gh_api`] runs
     credential: Option<PathBuf>,
 }
 
@@ -121,6 +138,20 @@ impl Sealed {
             .current_dir(&self.home)
             .stdin(Stdio::null());
         c
+    }
+
+    /// gh, sealed, for `gh api`: [`Sealed::command`] of the one gh this was made with (the
+    /// credential helper's path, never a `PATH` lookup and never a caller's choice) plus exactly
+    /// [`GH_ENV`]. The caller adds the `api` arguments, `--hostname github.com` among them.
+    pub fn gh_api(&self) -> Result<Command> {
+        let Some(gh) = &self.credential else {
+            bail!("no gh was named for this signed act, so no GitHub request is sent");
+        };
+        let mut c = self.command(gh);
+        for (k, v) in GH_ENV {
+            c.env(k, v);
+        }
+        Ok(c)
     }
 
     /// The `-c` pairs every sealed git runs with. Each one resets a key a configuration file
@@ -484,6 +515,30 @@ mod tests {
         assert!(text.contains(&format!("PATH={PATH}\n")), "{text}");
         assert!(text.contains("GIT_CONFIG_GLOBAL=/dev/null\n"), "{text}");
         assert!(text.contains("GIT_SSH_COMMAND='/usr/bin/ssh' -F /dev/null -o BatchMode=yes\n"), "{text}");
+    }
+
+    /// The sealed gh's whole environment is [`ENV`] plus [`GH_ENV`], with `GH_HOST` github.com,
+    /// and it runs the one gh the [`Sealed`] was made with.
+    #[test]
+    fn the_sealed_gh_sees_only_the_allowlist_and_github_com() {
+        let env = Path::new("/usr/bin/env");
+        if !env.exists() {
+            return;
+        }
+        let home = std::env::temp_dir();
+        let none = Sealed::new("/usr/bin/git".into(), "/usr/bin/ssh".into(), home.clone(), None).unwrap();
+        assert!(none.gh_api().is_err(), "no gh named, no request");
+        let s = Sealed::new("/usr/bin/git".into(), "/usr/bin/ssh".into(), home, Some(env.into())).unwrap();
+        let c = s.gh_api().unwrap();
+        assert_eq!(c.get_program(), env.as_os_str());
+        let o = s.gh_api().unwrap().output().unwrap();
+        let text = String::from_utf8(o.stdout).unwrap();
+        let mut names: Vec<&str> = text.lines().filter_map(|l| l.split_once('=')).map(|(k, _)| k).collect();
+        names.sort();
+        let mut want: Vec<&str> = ENV.iter().copied().chain(GH_ENV.iter().map(|(k, _)| *k)).collect();
+        want.sort();
+        assert_eq!(names, want, "{text}");
+        assert!(text.contains("GH_HOST=github.com\n"), "{text}");
     }
 
     #[test]

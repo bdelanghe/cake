@@ -413,6 +413,19 @@ pub fn send_gh_as(gh: &str, req: &Request, token: Option<&Token>) -> Result<(u16
     send_gh_on(gh, req, token, false, false)
 }
 
+/// One request to github.com through the sealed gh ([`cake_core::sealed_git::Sealed::gh_api`]):
+/// the one gh the signed act was set up with, by absolute path, with a cleared environment
+/// holding exactly the sealed allowlist (so no caller's `GH_HOST`, `GH_TOKEN`, `GITHUB_TOKEN`,
+/// `GH_ENTERPRISE_TOKEN`, `GH_CONFIG_DIR`, `HOME`, `CAKE_GH` or `CAKE_GITHUB` reaches or picks
+/// it), `GH_HOST=github.com` and `--hostname github.com`. A path that is not a plain API path is
+/// refused before gh is started.
+pub fn send_sealed(sealed: &cake_core::sealed_git::Sealed, req: &Request) -> Result<(u16, Value)> {
+    if !req.path.starts_with('/') || req.path.starts_with("//") || req.path.contains("://") {
+        bail!("{}: not an API path on {TOKEN_HOST}; nothing was sent", req.path);
+    }
+    exchange(sealed.gh_api()?, "the sealed gh", req, true, false)
+}
+
 /// [`send_gh_as`]; with `on_github` gh is pointed at github.com (`--hostname github.com` and
 /// `GH_HOST=github.com`) even without a token, for a read about a repository on github.com that a
 /// caller's `GH_HOST` must not send to another host. A token always points it there.
@@ -423,7 +436,7 @@ fn send_gh_on(
     on_github: bool,
     require_fresh: bool,
 ) -> Result<(u16, Value)> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     let on_github = on_github || token.is_some();
     if token.is_some()
         && (!req.path.starts_with('/') || req.path.starts_with("//") || req.path.contains("://"))
@@ -443,6 +456,19 @@ fn send_gh_on(
     if on_github {
         c.env("GH_HOST", TOKEN_HOST);
     }
+    exchange(c, gh, req, on_github, require_fresh)
+}
+
+/// `c` (gh, with its environment already set) run as `gh api [--hostname github.com] ...` for
+/// `req`; the status from the `-i` status line.
+fn exchange(
+    mut c: std::process::Command,
+    gh: &str,
+    req: &Request,
+    on_github: bool,
+    require_fresh: bool,
+) -> Result<(u16, Value)> {
+    use std::process::Stdio;
     c.arg("api");
     if on_github {
         c.args(["--hostname", TOKEN_HOST]);

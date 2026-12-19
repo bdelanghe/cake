@@ -42,7 +42,16 @@
 //!    git's porcelain `*` for exactly that ref says this push created it, and only then does the
 //!    outcome say "pushed";
 //! 9. the ready pull request, with no reviewers and no assignees. If that fails after a proven
-//!    push, cake says exactly that.
+//!    push, cake says exactly that. GitHub's answer to the creation, and the pull request read
+//!    back by its number, must both name the signed repo on head and base, the signed branch at
+//!    the signed commit, and the signed base ([`pr_differs`]); otherwise cake says "pushed, PR
+//!    differs" in the spent wording and does not report it as opened.
+//!
+//! Every GitHub API call (the repository read, the open pull request check, the creation and the
+//! read back) goes through the sealed gh ([`cake_gh::client::send_sealed`]): the one gh
+//! `sealed_setup` named, a cleared environment and github.com fixed. `--github`, `CAKE_GITHUB`,
+//! `CAKE_GH`, `GH_HOST`, `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `GH_CONFIG_DIR`
+//! choose nothing here (main.rs refuses a `--github` other than `gh` with `--approval`).
 //!
 //! The withdraw window: a withdraw is seen only through the void list, read at step 2 and again
 //! at step 7. One written after the step-7 read, while the push runs, does not stop it, and until
@@ -70,7 +79,8 @@ const OTHERS: [&str; 2] = ["cake-land/", "cake-box-push/"];
 /// sources and none read from the environment here.
 pub struct Signed<'a> {
     pub approval: &'a str,
-    /// git, ssh, gh (as git's credential helper) and the home, by absolute path
+    /// git, ssh, gh (as git's credential helper and for every GitHub API call) and the home, by
+    /// absolute path
     pub sealed: &'a Sealed,
     pub chitin: &'a Path,
     /// chitin's state directory: approved/<id>.json, and chitin's own `CHITIN_STATE_DIR`
@@ -227,9 +237,8 @@ pub(crate) fn run(o: &Opts, s: &Signed, gr: &str) -> Result<Outcome> {
 
     // 4
     s.sealed.commit_only(o.repo, &c).map_err(|e| unspent(format!("{e:#}")))?;
-    let r = cake_gh::client::repository(o.github, gr).map_err(|e| unspent(format!("{e:#}")))?;
-    let full = r.full_name.map(|n| n.to_ascii_lowercase()).unwrap_or_default();
-    if full != gr.to_ascii_lowercase() {
+    let (full, default) = repository(s.sealed, gr).map_err(|e| unspent(format!("{e:#}")))?;
+    if !full.eq_ignore_ascii_case(gr) {
         return Err(unspent(format!(
             "GitHub answers {gr} with {full:?}: renamed, transferred or unread"
         )));
@@ -237,7 +246,7 @@ pub(crate) fn run(o: &Opts, s: &Signed, gr: &str) -> Result<Outcome> {
     // the trunks: GitHub's default branch, the base and the fixed names. Not `trunk::trunks`,
     // which reads the clone's record of --remote's HEAD with the git on PATH: this push does not
     // go to --remote, and no program here comes from PATH
-    let default = r.default_branch.trim().trim_start_matches("refs/heads/");
+    let default = default.trim().trim_start_matches("refs/heads/");
     if default.is_empty() {
         return Err(unspent(format!("{gr}'s default branch was not read from GitHub")));
     }
@@ -265,7 +274,7 @@ pub(crate) fn run(o: &Opts, s: &Signed, gr: &str) -> Result<Outcome> {
     }
     let owner = gr.split('/').next().unwrap_or_default();
     let (st, open) = send(
-        o.github,
+        s.sealed,
         "GET",
         format!("/repos/{gr}/pulls?state=open&head={owner}:{}", o.head),
         Value::Null,
@@ -337,12 +346,9 @@ pub(crate) fn run(o: &Opts, s: &Signed, gr: &str) -> Result<Outcome> {
     ));
 
     // 9
-    let made = send(o.github, "POST", format!("/repos/{gr}/pulls"), pr.clone());
-    let (n, link) = match made {
-        Ok((st, made)) if st < 300 => (
-            made["number"].as_u64().unwrap_or(0),
-            made["html_url"].as_str().unwrap_or("").to_string(),
-        ),
+    let made = send(s.sealed, "POST", format!("/repos/{gr}/pulls"), pr.clone());
+    let made = match made {
+        Ok((st, made)) if st < 300 => made,
         Ok((st, made)) => {
             return Err(spent(format!(
                 "this push created {branch} at {c}, and opening the pull request answered {st}: {made}"
@@ -354,6 +360,50 @@ pub(crate) fn run(o: &Opts, s: &Signed, gr: &str) -> Result<Outcome> {
             )));
         }
     };
+    let link = made["html_url"].as_str().unwrap_or("").to_string();
+    let Some(n) = made["number"].as_u64().filter(|n| *n > 0) else {
+        return Err(spent(format!(
+            "this push created {branch} at {c}, and GitHub's answer to opening the pull request names no number, so which pull request it opened is not known: {made}"
+        )));
+    };
+    // what GitHub says it opened, then what it holds when read back by number: the signed repo
+    // on both sides, the signed branch at the signed commit, the signed base
+    let differs = |p: &Value, which: &str| -> Result<()> {
+        let d = pr_differs(p, gr, o.head, o.base, &c);
+        if d.is_empty() {
+            return Ok(());
+        }
+        Err(spent(format!(
+            "pushed, PR differs: this push created {branch} at {c}, and {which} #{n} {link} has {}; it is not the signed pull request: check it, and close it",
+            d.join(", ")
+        )))
+    };
+    differs(&made, "GitHub's answer to opening it says")?;
+    let back = send(s.sealed, "GET", format!("/repos/{gr}/pulls/{n}"), Value::Null);
+    let back = match back {
+        Ok((st, back)) if st < 300 => back,
+        Ok((st, back)) => {
+            return Err(spent(format!(
+                "this push created {branch} at {c} and GitHub opened #{n} {link}, but reading it back answered {st}, so it is not known to be the signed pull request: {back}"
+            )));
+        }
+        Err(e) => {
+            return Err(spent(format!(
+                "this push created {branch} at {c} and GitHub opened #{n} {link}, but reading it back failed ({e:#}), so it is not known to be the signed pull request"
+            )));
+        }
+    };
+    if back["number"].as_u64() != Some(n) {
+        return Err(spent(format!(
+            "pushed, PR differs: this push created {branch} at {c}, and reading #{n} {link} back answered number {}; it is not known to be the signed pull request",
+            back["number"]
+        )));
+    }
+    differs(&back, "the pull request read back as")?;
+    said.push(format!(
+        "checked: #{n} is {gr} {} at {c} into {}, as signed (GitHub's answer and the read back)",
+        o.head, o.base
+    ));
     Ok(Outcome {
         push: Some(argv),
         pr,
@@ -430,9 +480,43 @@ fn spend_ok(v: &Verdict, sp: &Verdict, b: &Block) -> std::result::Result<(), Str
     Ok(())
 }
 
-fn send(github: &str, method: &str, path: String, body: Value) -> Result<(u16, Value)> {
-    cake_gh::client::send(
-        github,
+/// The fields of a pull request (GitHub's answer `p`) that differ from what was signed: the head
+/// branch `head` at the commit `c`, the base `base`, and the repository `gr` on both sides (as
+/// GitHub spells it, case aside). Empty when it is the signed pull request.
+fn pr_differs(p: &Value, gr: &str, head: &str, base: &str, c: &str) -> Vec<String> {
+    let mut d = Vec::new();
+    for (what, at, want, any_case) in [
+        ("head ref", "/head/ref", head, false),
+        ("head sha", "/head/sha", c, false),
+        ("base ref", "/base/ref", base, false),
+        ("head repo", "/head/repo/full_name", gr, true),
+        ("base repo", "/base/repo/full_name", gr, true),
+    ] {
+        let got = p.pointer(at).and_then(Value::as_str);
+        let same = got.is_some_and(|g| if any_case { g.eq_ignore_ascii_case(want) } else { g == want });
+        if !same {
+            d.push(format!("{what} {}, not {want}", got.map_or("missing".into(), |g| format!("{g:?}"))));
+        }
+    }
+    d
+}
+
+/// `GET /repos/{gr}` through the sealed gh: GitHub's `full_name` for it and its default branch.
+fn repository(sealed: &Sealed, gr: &str) -> Result<(String, String)> {
+    let (st, v) = send(sealed, "GET", format!("/repos/{gr}"), Value::Null)?;
+    if st >= 300 {
+        bail!("reading {gr} from GitHub answered {st}, so cake cannot tell which branch is its trunk: {v}");
+    }
+    Ok((
+        v["full_name"].as_str().unwrap_or("").to_string(),
+        v["default_branch"].as_str().unwrap_or("").to_string(),
+    ))
+}
+
+/// One GitHub API request through the sealed gh ([`cake_gh::client::send_sealed`]).
+fn send(sealed: &Sealed, method: &str, path: String, body: Value) -> Result<(u16, Value)> {
+    cake_gh::client::send_sealed(
+        sealed,
         &cake_gh::Request {
             method: method.into(),
             path,
@@ -593,6 +677,27 @@ mod tests {
         let mut same = sp;
         same.block = Some(chitin_parse());
         assert_eq!(spend_ok(&v, &same, &block()), Ok(()));
+    }
+
+    #[test]
+    fn a_pull_request_differs_unless_head_sha_base_and_repo_are_the_signed_ones() {
+        let good = json!({"number": 7,
+            "head": {"ref": "pay", "sha": C, "repo": {"full_name": "Empathic/clax"}},
+            "base": {"ref": "main", "repo": {"full_name": "empathic/clax"}}});
+        assert!(pr_differs(&good, "empathic/clax", "pay", "main", C).is_empty());
+        for (at, bad) in [
+            ("/head/ref", json!("other")),
+            ("/head/sha", json!("1".repeat(40))),
+            ("/head/sha", Value::Null),
+            ("/base/ref", json!("develop")),
+            ("/head/repo/full_name", json!("fork/clax")),
+            ("/base/repo/full_name", json!("empathic/other")),
+        ] {
+            let mut p = good.clone();
+            *p.pointer_mut(at).unwrap() = bad;
+            assert_eq!(pr_differs(&p, "empathic/clax", "pay", "main", C).len(), 1, "{at}: {p}");
+        }
+        assert_eq!(pr_differs(&json!({"number": 7}), "empathic/clax", "pay", "main", C).len(), 5);
     }
 
     #[test]

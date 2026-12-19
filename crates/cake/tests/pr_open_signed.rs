@@ -4,15 +4,20 @@
 //! Test builds only (`test-signers`): `CAKE_TEST_SEALED_ROOT` names one directory holding every
 //! program and place the signed push uses (main.rs `sealed_setup`):
 //! - `bin/git`, a wrapper that logs its argv and environment, then runs the real git;
-//! - `bin/ssh` and `bin/gh` (git's credential helper), which only leave a mark: neither is needed
-//!   for a local destination, so a mark means something ran them;
+//! - `bin/ssh`, which only leaves a mark: it is not needed for a local destination, so a mark
+//!   means something ran it;
+//! - `bin/gh`, the stand-in GitHub: run as git's credential helper (`auth git-credential`) it only
+//!   leaves a mark, as ssh does; run as `gh api` it logs its argv and environment and answers the
+//!   repository read, the open pull request check, the creation and the read back;
 //! - `bin/chitin`, a stand-in that answers `verify.json`, or `consume.json` once (`--consume`; a
 //!   second spend fails, as chitin's does), runs `on-consume` while it spends (a concurrent writer,
 //!   a late void, a slow spend), and logs its argv and environment;
 //! - `home`, `chitin-state/approved/<id>.json`, `void` and `remote.git`, the destination.
 //!
-//! The GitHub API is the stand-in gh of tests/pr_open.rs (`CAKE_GH`), as `cake pr open` reads it
-//! today: it is not sealed (a Limit in the module doc of pr_open_signed.rs).
+//! The GitHub API is reached the way the packaged cake reaches it: through the sealed gh that
+//! `sealed_setup` names (here `bin/gh`), with a cleared environment. No test sets `CAKE_GH` or
+//! `CAKE_GITHUB` except as a hostile row, where each must change nothing. The one test hook is
+//! `CAKE_TEST_SEALED_ROOT`, read only in `test-signers` builds (compiled out of the packaged cake).
 #![cfg(feature = "test-signers")]
 
 use std::path::{Path, PathBuf};
@@ -113,7 +118,6 @@ struct W {
     root: PathBuf,
     work: PathBuf,
     remote: PathBuf,
-    gh: PathBuf,
     /// the local branch `pay`'s commit: what the sign binds and the push creates
     c: String,
     /// main's commit, on the remote
@@ -149,7 +153,6 @@ fn world() -> W {
         ),
     );
     exe(&root.join("bin/ssh"), &format!("#!/bin/sh\ntouch '{r}/ssh-ran'\nexit 1\n"));
-    exe(&root.join("bin/gh"), &format!("#!/bin/sh\ntouch '{r}/credential-ran'\nexit 1\n"));
     exe(
         &root.join("bin/chitin"),
         &format!(
@@ -168,12 +171,14 @@ fn world() -> W {
     );
     std::fs::write(p.join("open"), "[]").unwrap();
     std::fs::write(p.join("body.md"), "takes the money\n").unwrap();
-    let gh = p.join("gh");
+    // the sealed gh: git's credential helper (a mark only) and the stand-in GitHub API
     exe(
-        &gh,
+        &root.join("bin/gh"),
         &format!(
-            "#!/bin/sh\nroot='{root}'\necho \"gh $*\" >> \"$root/calls.log\"\ncase \"$*\" in\n\
-             *'POST repos/o/r/pulls '*) if [ -e \"$root/post-fails\" ]; then cat > /dev/null; printf 'HTTP/2.0 422 Unprocessable Entity\\n\\n{{\"message\":\"Validation Failed\"}}'; exit 0; fi; cat > \"$root/posted.json\"; printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7,\"html_url\":\"https://github.com/o/r/pull/7\"}}' ;;\n\
+            "#!/bin/sh\nroot='{root}'\ncase \"$*\" in\n'auth git-credential'*) touch '{r}/credential-ran'; exit 1 ;;\nesac\n\
+             echo \"gh $*\" >> \"$root/calls.log\"\n{{ /usr/bin/env; echo --; }} >> '{r}/gh-env.log'\ncase \"$*\" in\n\
+             *'POST repos/o/r/pulls '*) if [ -e \"$root/post-fails\" ]; then cat > /dev/null; printf 'HTTP/2.0 422 Unprocessable Entity\\n\\n{{\"message\":\"Validation Failed\"}}'; exit 0; fi; cat > \"$root/posted.json\"; printf 'HTTP/2.0 201 Created\\n\\n%s' \"$(cat \"$root/post-reply\")\" ;;\n\
+             *'GET repos/o/r/pulls/7 '*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n%s' \"$(cat \"$root/pr-7\")\" ;;\n\
              *'GET repos/o/r/pulls?'*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n%s' \"$(cat \"$root/open\")\" ;;\n\
              *'GET repos/o/r -i'*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"main\",\"full_name\":\"o/r\"}}' ;;\n\
              *) cat > /dev/null; printf 'HTTP/2.0 404 Not Found\\n\\n{{}}' ;;\n\
@@ -216,16 +221,21 @@ fn world() -> W {
     std::fs::write(p.join("evil-home/.gitconfig"), &config).unwrap();
     std::fs::write(p.join("evil-xdg/git/config"), &config).unwrap();
     std::fs::write(p.join("empty-void"), "").unwrap();
+    std::fs::write(p.join("evil-env.sh"), format!("touch '{}/evil-ran'\n", p.display())).unwrap();
+    std::fs::create_dir_all(p.join("evil-gh")).unwrap();
+    std::fs::write(p.join("evil-gh/hosts.yml"), "evil.example:\n    oauth_token: evil-token\n").unwrap();
     let w = W {
         t,
         root,
         work,
         remote,
-        gh,
         c,
         main,
         real_git: real,
     };
+    // GitHub's answer to the creation, and #7 read back: the signed pull request
+    w.answer_pr("post-reply", &w.opened());
+    w.answer_pr("pr-7", &w.opened());
     // a hostile chitin state dir holds a sign for another commit: read, it fails the digest
     let mut other = w.fields();
     other[5] = w.main.clone();
@@ -280,6 +290,20 @@ impl W {
     fn answer(&self, file: &str, v: &Value) {
         std::fs::write(self.root.join(file), v.to_string()).unwrap();
     }
+    /// The pull request #7 as GitHub would describe the signed one: o/r on both sides, `pay` at
+    /// the signed commit, into `main`.
+    fn opened(&self) -> Value {
+        json!({"number": 7, "html_url": "https://github.com/o/r/pull/7", "state": "open",
+               "head": {"ref": "pay", "sha": self.c, "repo": {"full_name": "o/r"}},
+               "base": {"ref": "main", "repo": {"full_name": "o/r"}}})
+    }
+    /// What the stand-in gh answers the creation with (`post-reply`) or #7 read back (`pr-7`).
+    fn answer_pr(&self, file: &str, v: &Value) {
+        std::fs::write(self.p().join(file), v.to_string()).unwrap();
+    }
+    fn gh_calls(&self) -> String {
+        std::fs::read_to_string(self.p().join("calls.log")).unwrap_or_default()
+    }
     fn on_consume(&self, body: &str) {
         exe(&self.root.join("on-consume"), &format!("#!/bin/sh\n{body}\n"));
     }
@@ -306,7 +330,6 @@ impl W {
             cmd.args(["--approval", ID]);
         }
         cmd.args(more)
-            .env("CAKE_GH", &self.gh)
             .env("CAKE_TEST_SEALED_ROOT", &self.root)
             .env("RUST_BACKTRACE", "0")
             .env("RUST_LIB_BACKTRACE", "0")
@@ -336,8 +359,8 @@ impl W {
         std::fs::read_to_string(self.root.join("chitin-calls.log")).unwrap_or_default()
     }
 
-    /// Nothing the caller pointed at ran or was written, and every sealed child (git, chitin) got
-    /// exactly the sealed environment.
+    /// Nothing the caller pointed at ran or was written, and every sealed child (git, chitin, gh)
+    /// got exactly the sealed environment; every gh call was `gh api --hostname github.com`.
     fn sealed_and_clean(&self, why: &str) {
         for mark in ["root/ssh-ran", "root/credential-ran", "evil-ran"] {
             assert!(!self.p().join(mark).exists(), "{why}: {mark}: {}", self.path("evil.log"));
@@ -353,14 +376,19 @@ impl W {
         }
         let home = self.root.join("home").to_string_lossy().into_owned();
         let state = self.root.join("chitin-state").to_string_lossy().into_owned();
-        for (log, extra) in [("git-env.log", None), ("chitin-env.log", Some("CHITIN_STATE_DIR"))] {
+        let gh_env: Vec<&str> = cake_core::sealed_git::GH_ENV.iter().map(|(k, _)| *k).collect();
+        for (log, extra) in [
+            ("git-env.log", vec![]),
+            ("chitin-env.log", vec!["CHITIN_STATE_DIR"]),
+            ("gh-env.log", gh_env),
+        ] {
             let all = std::fs::read_to_string(self.root.join(log)).unwrap_or_default();
             for env in all.split("--\n").filter(|b| !b.trim().is_empty()) {
                 for line in env.lines() {
                     let (k, v) = line.split_once('=').unwrap_or((line, ""));
                     let allowed = cake_core::sealed_git::ENV.contains(&k)
                         || SHELL_ADDS.contains(&k)
-                        || Some(k) == extra;
+                        || extra.contains(&k);
                     assert!(allowed, "{why}: {log}: {k} reached a sealed child:\n{env}");
                     match k {
                         "PATH" => assert_eq!(v, cake_core::sealed_git::PATH, "{why}: {log}"),
@@ -370,10 +398,15 @@ impl W {
                         "GIT_TERMINAL_PROMPT" => assert_eq!(v, "0", "{why}: {log}"),
                         "GIT_ALLOW_PROTOCOL" => assert!(v.is_empty() || v == "file", "{why}: {log}: {v}"),
                         "CHITIN_STATE_DIR" => assert_eq!(v, state, "{why}: {log}"),
+                        "GH_HOST" => assert_eq!(v, "github.com", "{why}: {log}"),
+                        "GH_PROMPT_DISABLED" | "GH_NO_UPDATE_NOTIFIER" => assert_eq!(v, "1", "{why}: {log}"),
                         _ => {}
                     }
                 }
             }
+        }
+        for call in self.gh_calls().lines() {
+            assert!(call.starts_with("gh api --hostname github.com -X "), "{why}: {call}");
         }
     }
 
@@ -387,6 +420,11 @@ impl W {
             "{why}: {out}"
         );
         assert!(out.contains("opened #7 (ready)"), "{why}: {out}");
+        assert!(out.contains("checked: #7 is o/r pay at") && out.contains("as signed"), "{why}: {out}");
+        let calls = self.gh_calls();
+        for want in ["-X GET repos/o/r -i", "-X GET repos/o/r/pulls?", "-X POST repos/o/r/pulls -i", "-X GET repos/o/r/pulls/7 -i"] {
+            assert!(calls.contains(want), "{why}: the sealed gh was not asked {want}: {calls}");
+        }
         assert_eq!(self.remote_has("pay"), Some(self.c.clone()), "{why}");
         assert_eq!(self.remote_refs(), ["refs/heads/main", "refs/heads/pay"], "{why}");
         let p = self.posted().expect(why);
@@ -528,6 +566,18 @@ fn hostile_env(w: &W) -> Vec<(&'static str, Vec<(String, String)>)> {
         ("CAKE_CHITIN", kv(&[("CAKE_CHITIN", e.clone())])),
         ("TMPDIR", kv(&[("TMPDIR", w.path("evil-tmp"))])),
         ("LD_PRELOAD", kv(&[("LD_PRELOAD", w.path("evil.so")), ("LD_LIBRARY_PATH", w.path("evil-lib"))])),
+        ("BASH_ENV", kv(&[("BASH_ENV", w.path("evil-env.sh")), ("ENV", w.path("evil-env.sh"))])),
+        // the GitHub API: none of these may pick gh, its host, its token or its configuration
+        ("GH_HOST", kv(&[("GH_HOST", "evil.example".into())])),
+        ("GH_TOKEN", kv(&[("GH_TOKEN", "evil-token".into())])),
+        ("GH_CONFIG_DIR", kv(&[("GH_CONFIG_DIR", w.path("evil-gh"))])),
+        (
+            "GH_ENTERPRISE_TOKEN",
+            kv(&[("GH_ENTERPRISE_TOKEN", "evil-token".into()), ("GITHUB_ENTERPRISE_TOKEN", "evil-token".into())]),
+        ),
+        ("GITHUB_TOKEN", kv(&[("GITHUB_TOKEN", "evil-token".into())])),
+        ("CAKE_GH", kv(&[("CAKE_GH", e.clone())])),
+        ("CAKE_GITHUB", kv(&[("CAKE_GITHUB", "http://127.0.0.1:9".into())])),
     ];
     // a missing inserted library aborts every process on macOS (cake's own included), so the
     // DYLD_ row runs where it is inert to the loader and only the environment check can fail
@@ -854,6 +904,75 @@ fn a_branch_the_destination_already_has_refuses_before_the_spend() {
     assert!(!o.status.success() && text(&o).contains("this sign is for its first push"), "{}", text(&o));
     assert!(!w.spent());
     assert!(w.posted().is_none());
+}
+
+/// After a proven push and a 2xx creation, a pull request that is not the signed one (in GitHub's
+/// answer, or when read back by number) is said as "pushed, PR differs" in the spent wording, and
+/// never as opened.
+fn pr_differs(w: &W, o: &Output, says: &str, why: &str) {
+    assert!(!o.status.success(), "{why}: {}", text(o));
+    let t = text(o);
+    assert!(t.contains(&format!("approval {ID}: sign spent, nothing landed, needs a fresh sign: ")), "{why}: {t}");
+    assert!(t.contains("pushed, PR differs") && t.contains(says), "{why}: {t}");
+    assert!(!t.contains("opened #"), "{why}: {t}");
+    assert!(w.spent(), "{why}");
+    assert_eq!(w.remote_has("pay"), Some(w.c.clone()), "{why}");
+    assert!(w.posted().is_some(), "{why}");
+    w.sealed_and_clean(why);
+}
+
+#[test]
+fn a_pull_request_opened_from_another_head_base_or_repo_is_said_to_differ() {
+    let other = "1".repeat(40);
+    for (file, at, value, says) in [
+        ("post-reply", "/head/sha", json!(other), "head sha"),
+        ("post-reply", "/head/ref", json!("other"), "head ref"),
+        ("post-reply", "/base/ref", json!("develop"), "base ref"),
+        ("post-reply", "/base/repo/full_name", json!("o/other"), "base repo"),
+        ("post-reply", "/head/repo/full_name", json!("fork/r"), "head repo"),
+        ("pr-7", "/head/sha", json!(other), "head sha"),
+        ("pr-7", "/base/ref", json!("develop"), "base ref"),
+        ("pr-7", "/base/repo/full_name", json!("o/other"), "base repo"),
+    ] {
+        let w = world();
+        let mut p = w.opened();
+        *p.pointer_mut(at).unwrap() = value;
+        w.answer_pr(file, &p);
+        let o = w.cake(&["--apply"], &[]);
+        pr_differs(&w, &o, says, &format!("{file} {at}"));
+    }
+}
+
+#[test]
+fn a_creation_answer_without_the_pull_requests_fields_is_said_to_differ() {
+    let w = world();
+    w.answer_pr("post-reply", &json!({"number": 7, "html_url": "https://github.com/o/r/pull/7"}));
+    let o = w.cake(&["--apply"], &[]);
+    pr_differs(&w, &o, "head sha missing", "no head or base in the answer");
+}
+
+#[test]
+fn a_pull_request_read_back_under_another_number_is_said_to_differ() {
+    let w = world();
+    let mut p = w.opened();
+    p["number"] = json!(8);
+    w.answer_pr("pr-7", &p);
+    let o = w.cake(&["--apply"], &[]);
+    pr_differs(&w, &o, "answered number 8", "read back as #8");
+}
+
+#[test]
+fn a_github_other_than_gh_is_refused_with_approval() {
+    for g in ["http://127.0.0.1:9", "unix:/tmp/evil.sock"] {
+        let w = world();
+        let o = w.cake(&["--github", g, "--apply"], &[]);
+        w.refused_unspent(&o, &format!("--github {g} is not gh"), g);
+        assert!(w.chitin_calls().is_empty(), "{g}: {}", w.chitin_calls());
+        assert!(w.gh_calls().is_empty(), "{g}: {}", w.gh_calls());
+    }
+    let w = world();
+    let o = w.cake(&["--github", "gh", "--apply"], &[]);
+    w.applied(&o, "--github gh");
 }
 
 #[test]
