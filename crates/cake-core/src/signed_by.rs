@@ -195,15 +195,15 @@ impl Verifier {
     }
 
     /// `program` ([`SSH_KEYGEN`]), with nothing of the caller's environment, in `/`.
-    fn sealed(&self, program: &Path) -> Command {
-        let mut c = Command::new(program);
+    fn sealed(&self, program: &Path) -> Result<Command> {
+        let mut c = crate::pinned_tools::ssh_keygen_command(program)?;
         c.env_clear()
             .env("HOME", &self.home)
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .current_dir("/")
             .stdin(Stdio::null());
-        c
+        Ok(c)
     }
 
     /// Did the pinned key sign commit `sha` of `repo`? `Ok` only when it did, with the tree and
@@ -231,7 +231,7 @@ impl Verifier {
         let allowed = pipe_of(self.allowed.as_bytes())?;
         let sig = pipe_of(signature.as_bytes())?;
         let (a, s) = (allowed.as_raw_fd(), sig.as_raw_fd());
-        let mut c = self.sealed(program);
+        let mut c = self.sealed(program)?;
         c.args(["-Y", "verify", "-n", "git", "-f"])
             .arg(format!("/dev/fd/{a}"))
             .arg("-I")

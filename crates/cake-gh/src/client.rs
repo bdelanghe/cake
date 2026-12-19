@@ -265,11 +265,9 @@ pub fn check_gh_config(home: &std::path::Path) -> Result<()> {
 
 /// [`check_gh_config`] with the gh program named (a test names its stand-in).
 pub fn check_gh_config_with(gh: &std::path::Path, home: &std::path::Path) -> Result<()> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let ask = |args: &[&str]| -> Result<String> {
-        let o = Command::new(gh)
-            .env_clear()
-            .envs(cake_core::pinned_tools::gh_env(home))
+        let o = cake_core::pinned_tools::sealed_gh_at(gh, home)?
             .arg("config")
             .arg("get")
             .args(args)
@@ -532,7 +530,7 @@ fn send_gh_on(
     on_github: bool,
     require_fresh: bool,
 ) -> Result<(u16, Value)> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let on_github = on_github || token.is_some();
     if token.is_some()
         && (!req.path.starts_with('/') || req.path.starts_with("//") || req.path.contains("://"))
@@ -545,8 +543,7 @@ fn send_gh_on(
     // sealed: none of the caller's environment (`GH_*`, `GITHUB_*`, `HTTPS_PROXY`, `XDG_*`, its
     // `PATH` or `HOME`) reaches gh; `gh_env` pins `GH_HOST` to github.com
     let home = cake_core::pinned_tools::account_home()?;
-    let mut c = Command::new(gh);
-    c.env_clear().envs(cake_core::pinned_tools::gh_env(&home));
+    let mut c = cake_core::pinned_tools::sealed_gh_at(std::path::Path::new(gh), &home)?;
     if let Some(t) = token {
         c.env("GH_TOKEN", &t.0);
     }
