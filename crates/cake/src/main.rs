@@ -107,6 +107,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   land ... --accept-failed ci-definition --approval <chitin msg id> [--state D]   land past ONE check that fails by design, only on Bobby's key- or passkey-verified approval naming this plan's sha256 (as approved, before pins); everything else green and pinned; the record is printed, appended to D/land-audit.jsonl (default ~/.local/state/cake), commented on the PR and put in the squash commit
   land --github-repo o/r --github gh [--apply]   land the longest ready run (pinned, ready, checks green) one PR at a time from the bottom, each with one squash merge-async (expected head sha); a dry run unless --apply
   land --queue FILE | land --github-repo o/r --prs N,N@HEAD,... [--apply [--detach]] [--one-at-a-time] [--json] [--state D] [--heads-from FILE]... [--github gh]   land ordinary pull requests (not a plan's slices) in the order given, where the default branch requires signed commits and squash merges: each one's change becomes ONE commit on the default branch's tip, signed by your own git signing configuration (git commit-tree -S; cake passes no key and signs no other way), pushed to the pull request's branch with a lease on the head it was read at, then its checks are waited for (every check of exactly that commit, each check the rules require), it is marked ready, and GitHub squash-merges exactly that commit; never a push to the default branch, never bypass_rules. FILE is TOML: repo = 'o/r', an optional why, and [[pr]] tables of number, an optional why and an optional head (the full commit id it was queued at; N@HEAD with --prs): a head that moved since stops that pull request before a signature. A pull request whose base is not the default branch lands only as the child of one that landed or is earlier in the queue. With --apply every pull request that can be is signed at the start, back to back (--one-at-a-time: each when it is reached); the first failure stops the run and a second run skips what landed. --heads-from FILE (repeatable) reads the old landing script's '<pr> <original head>' lines, so a child of a pull request the script landed is seen as stacked. One line per pull request, result first, printed when it is known; state in D (default $XDG_STATE_HOME/cake-land/<owner>-<name>), one run at a time (D/lock); a dry run unless --apply, and the dry run's last line names the exact --apply command. Each such run also writes a record, $RUNS_DIR (default ~/.local/state/runs)/<UTC stamp>-cake-land.json, rewritten at each step; a record, or a repo lock, that cannot be written is said once and never stops the run; a wait says what it waits for at least once a minute; a second live --apply run on the same repo is refused with the live run's id and pid (an --apply run holds $RUNS_DIR/<owner>+<name>.lock until its end is written); --detach (needs --apply) claims the record and $RUNS_DIR/logs/<id>.out under one id, starts the same run again in a session of its own, writing its record and output there, waits up to two seconds for it to get past its locks and prints one line (exit 1 when the run ended without a record, or its record says it stopped)
+  verify-signed <full commit id> [--repo R]   did Bobby's git signing key, compiled into cake, sign that commit of R (default .)? cake's own check (cake_core::signed_by), never GitHub's `verified`: the raw object, hashed again to its id, its one gpgsig header verified by ssh-keygen -Y verify -n git against that key alone, git and ssh-keygen by fixed paths (never PATH) with the environment cleared; exit 0 and one line naming the key's fingerprint when it verifies, else non-zero with the reason
   runs [tail ID | stop ID]   list the run records `land --queue` / `--prs` wrote in $RUNS_DIR (default ~/.local/state/runs), one plain line per run, newest first: id, state, mode, the pull request it is at, landed and skipped of the total, last update, and the last line of its log when it has one; a run whose state is still running but whose pid is gone, or is another process now (its start time is not the recorded one), is marked stale; read-only, no GitHub call; tail ID prints one run's line and the last 40 lines of its log; stop ID sends SIGTERM to a live run's process group, only for the run's owner
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes (that is stand --push, below), never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
   stand [--merge|--rebase] [--repo R] [--wip B] [--onto REF] [--apply]   a branch that is not wip/* (a pull request's) is stood by a merge, not a rebase, so its signed commits stay as they are: one merge commit of the stand into it, the merge GitHub will see (no .gitattributes merge driver); a conflicted file both sides declare merge=union keeps both sides' records (the stand's, then the branch's additions), any other conflict is refused, and so is a local branch behind its remote copy; --apply moves only the local branch (a fast-forward), sends nothing. --merge or --rebase picks either way on any branch
@@ -205,6 +206,36 @@ fn github_base(args: &[String]) -> String {
         .position(|a| a == "--github")
         .and_then(|i| args.get(i + 1));
     cake_gh::client::base(flag.map(String::as_str))
+}
+
+/// The account cake runs as, from the password database (`getpwuid_r`), never `$HOME` or
+/// `$USER`: (its name, its home directory).
+fn account() -> Result<(String, PathBuf)> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    let uid = unsafe { libc::getuid() };
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
+    if rc != 0 || found.is_null() || pw.pw_name.is_null() || pw.pw_dir.is_null() {
+        bail!("the password database has no entry for uid {uid}");
+    }
+    let name = unsafe { CStr::from_ptr(pw.pw_name) }
+        .to_str()
+        .context("the account name is not text")?
+        .to_string();
+    let home = PathBuf::from(OsStr::from_bytes(unsafe { CStr::from_ptr(pw.pw_dir) }.to_bytes()));
+    Ok((name, home))
+}
+
+/// The one signature check (`cake_core::signed_by`): git and ssh-keygen resolved here, once, by
+/// fixed paths (never PATH), the account's home from the password database, and Bobby's git
+/// signing key compiled in (approvers.rs).
+fn signature_check() -> Result<cake_core::signed_by::Verifier> {
+    let (user, home) = account()?;
+    let tools = cake_core::signed_by::Tools::resolve(&home, &user)?;
+    cake_core::signed_by::Verifier::new(tools, approvers::git_signer()?)
 }
 
 fn arg(args: &[String], flag: &str, default: &str) -> String {
@@ -2720,6 +2751,19 @@ fn main() -> Result<()> {
                 bail!("{} dependenc(ies) on later owners", ds.len());
             }
         }
+        Some("verify-signed") => {
+            // the same check `cake land --queue / --prs` makes of a head before it is skipped,
+            // and of every commit it signs before the push
+            let Some(sha) = args.get(1).filter(|s| !s.starts_with('-')) else {
+                bail!("usage: cake verify-signed <full commit id> [--repo R]");
+            };
+            valued(&args, "--repo")?;
+            let s = signature_check()?.verify(&repo, sha)?;
+            out(&format!(
+                "signed by {} with key {}: {sha}\n",
+                s.principal, s.fingerprint
+            ));
+        }
         Some("runs") => {
             // the run records `cake land --queue` writes (runs.rs): read-only, no GitHub call
             match args.get(1).map(String::as_str) {
@@ -2748,7 +2792,7 @@ fn main() -> Result<()> {
             // ordinary pull requests, not a plan's slices (land_prs.rs): no plan is read. Each is
             // put on the trunk as one commit signed by the user's own git key, pushed to its
             // branch with a lease, and squash-merged once its checks pass. Dry run unless --apply.
-            if !land_prs::run(&args)? {
+            if !land_prs::run(&args, signature_check()?)? {
                 std::process::exit(1);
             }
         }
