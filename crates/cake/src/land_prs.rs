@@ -214,6 +214,9 @@ pub struct Entry {
     /// the head commit the queue was written for: any other head stops this pull request
     /// before a signature
     pub head: Option<String>,
+    /// that head exactly as the queue or the command line wrote it, not trimmed or lowercased:
+    /// a parked land resumes only under the same words ([`resumes`])
+    pub pin: Option<String>,
 }
 
 /// What to land, in landing order.
@@ -254,6 +257,7 @@ fn queue_of(repo: &str, why: Option<String>, prs: Vec<Entry>) -> Result<Queue> {
             );
         }
         let why = one_line(&format!("pull request {}", e.number), e.why)?;
+        let pin = e.head.clone();
         let head = match e.head.map(|h| h.trim().to_ascii_lowercase()) {
             Some(h) if !trunk::is_commit_id(&h) => bail!(
                 "pull request {}: its head `{h}` is not a full commit id; nothing was done",
@@ -265,6 +269,7 @@ fn queue_of(repo: &str, why: Option<String>, prs: Vec<Entry>) -> Result<Queue> {
             number: e.number,
             why,
             head,
+            pin,
         });
     }
     Ok(Queue {
@@ -286,6 +291,7 @@ pub fn parse_queue(text: &str) -> Result<Queue> {
             number: p.number,
             why: p.why,
             head: p.head,
+            pin: None,
         })
         .collect();
     queue_of(&f.repo, f.why, prs)
@@ -310,6 +316,7 @@ pub fn parse_prs(repo: &str, list: &str) -> Result<Queue> {
             number,
             why: None,
             head,
+            pin: None,
         });
     }
     queue_of(repo, None, prs)
@@ -492,6 +499,7 @@ pub fn pin_heads(queue: &mut Queue, list: &str) -> Result<()> {
         let number: u64 = digits.parse().map_err(|_| {
             anyhow::anyhow!("--at: `{digits}` is not a pull request's number; nothing was done")
         })?;
+        let pin = head.to_string();
         let head = head.trim().to_ascii_lowercase();
         if !trunk::is_commit_id(&head) {
             bail!("--at: pull request {number}'s head `{head}` is not a full commit id; nothing was done");
@@ -503,7 +511,11 @@ pub fn pin_heads(queue: &mut Queue, list: &str) -> Result<()> {
             Some(h) if *h != head => bail!(
                 "pull request {number}: --at says {head} and the queue says {h}; nothing was done"
             ),
-            _ => e.head = Some(head),
+            Some(_) => {}
+            None => {
+                e.head = Some(head);
+                e.pin = Some(pin);
+            }
         }
     }
     Ok(())
@@ -1719,37 +1731,109 @@ pub fn last_attempt(audit: &str, order: &str) -> Option<Value> {
 }
 
 /// What a resumed attempt must hold to of the parked one it resumes: the words that define the
-/// land (`terms`: repo, pull requests with their pins, trunk, signer, approval) must be the ones
-/// recorded with it, and the branch must still hold exactly the commit it signed and parked on.
-/// `Err` names each difference. An attempt that is not parked, or was recorded without terms,
-/// asks nothing.
-pub fn resumes(parked: &Value, terms: &Value, head: &str) -> std::result::Result<(), String> {
+/// land (`terms`: repo, the pins exactly as they were written, trunk, signer, approval) must be
+/// the ones recorded with it, compared as written (no case folding, no prefix, no pin replaced by
+/// the head its chain starts at); the branch must still hold exactly the commit it signed and
+/// parked on; and the trunk must still be at the commit that signed commit stands on (`onto`):
+/// `tip` is the trunk now. A trunk that moved would have the resume sign and push a replacement,
+/// and that needs a new sign. `Err` names each difference. A parked attempt recorded without its
+/// words, or with a signed commit and no trunk commit, is refused (it fails closed). An attempt
+/// that is not parked, or is final, asks nothing.
+pub fn resumes(
+    parked: &Value,
+    terms: &Value,
+    head: &str,
+    tip: &str,
+) -> std::result::Result<(), String> {
     if parked["outcome"] != PARKED || parked["final"] == true {
         return Ok(());
     }
     let mut differ = vec![];
-    if let Some(was) = parked["terms"].as_object() {
-        for k in ["repo", "prs", "trunk", "signer", "approved"] {
-            let then = was.get(k).cloned().unwrap_or(Value::Null);
-            let now = &terms[k];
-            if &then != now {
-                differ.push(format!("{k} was {then} and is {now}"));
+    match parked["terms"].as_object() {
+        Some(was) => {
+            for k in ["repo", "prs", "trunk", "signer", "approved"] {
+                let then = was.get(k).cloned().unwrap_or(Value::Null);
+                let now = &terms[k];
+                if &then != now {
+                    differ.push(format!("{k} was {then} and is {now}"));
+                }
             }
         }
+        None => differ.push("the words it parked with were not recorded".to_string()),
     }
     let signed = parked["signed_head"].as_str().unwrap_or("");
-    if !signed.is_empty() && signed != head {
-        differ.push(format!(
-            "the branch holds {}, not the commit it parked on, {}",
-            short(head),
-            short(signed)
-        ));
+    if !signed.is_empty() {
+        if signed != head {
+            differ.push(format!(
+                "the branch holds {}, not the commit it parked on, {}",
+                short(head),
+                short(signed)
+            ));
+        }
+        match parked["onto"].as_str().filter(|o| !o.is_empty()) {
+            None => differ.push("the trunk commit it parked on was not recorded".to_string()),
+            Some(onto) if onto != tip => differ.push(format!(
+                "trunk moved since the land parked ({} then, {} now); this needs a new sign",
+                short(onto),
+                short(tip)
+            )),
+            Some(_) => {}
+        }
     }
     if differ.is_empty() {
         Ok(())
     } else {
         Err(differ.join("; "))
     }
+}
+
+/// Every line of a `land.jsonl` is one the readers above can read: a JSON object with a known
+/// `event`, and each field a reader of that event needs, of its type. An empty line holds no
+/// record and is let through (a record appended after one, too). `Err` names the first line that
+/// is not, by number (from 1): the readers skip nothing, so a record that is not whole refuses
+/// the land (it fails closed).
+pub fn audit_lines(audit: &str) -> std::result::Result<(), String> {
+    for (i, l) in audit.lines().enumerate() {
+        let at = i + 1;
+        if l.trim().is_empty() {
+            continue;
+        }
+        let v: Value =
+            serde_json::from_str(l).map_err(|e| format!("line {at} is not a JSON line ({e})"))?;
+        let Some(event) = v["event"].as_str() else {
+            return Err(format!("line {at} names no event"));
+        };
+        // what each field must be: "text", "count" (a number of 0 or more), "id" or "yes/no"
+        let need: &[(&str, &str)] = match event {
+            "attempt-begun" => &[("order", "text"), ("attempt", "count")],
+            "attempt" => &[
+                ("order", "text"),
+                ("attempt", "count"),
+                ("outcome", "text"),
+                ("final", "yes/no"),
+                ("signed_head", "text"),
+            ],
+            "infra-ended" => &[("head", "text"), ("run", "id")],
+            "signed" | "pushed" | "merged" | "stopped" => &[("head", "text")],
+            other => {
+                return Err(format!("line {at} has an event this reader does not know, `{other}`"));
+            }
+        };
+        for (field, kind) in need {
+            let fits = v.get(*field).is_some_and(|f| match *kind {
+                "text" => f.is_string(),
+                "count" => f.is_u64(),
+                "id" => f.is_i64(),
+                _ => f.is_boolean(),
+            });
+            if !fits {
+                return Err(format!(
+                    "line {at} (`{event}`) has no `{field}` of the kind it needs ({kind})"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How many attempts at `order` the lines of a `land.jsonl` record.
@@ -1779,7 +1863,13 @@ impl Land {
     fn audit_text(&self) -> Result<String> {
         let file = self.state.join("land.jsonl");
         match std::fs::read_to_string(&file) {
-            Ok(text) => Ok(text),
+            Ok(text) => match audit_lines(&text) {
+                Ok(()) => Ok(text),
+                Err(why) => bail!(
+                    "{}: {why}: a record that cannot be read whole is not known, so this order is refused; nothing was done",
+                    file.display()
+                ),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             Err(e) => bail!(
                 "{} could not be read ({e}): what came of this order's attempts is not known, so it is refused; nothing was done",
@@ -1793,10 +1883,16 @@ impl Land {
     /// it writes what came of the attempt leaves it begun and not ended, and the next run refuses
     /// the order (final: what came of it is not known; it takes a new approval) rather than go on
     /// without the verdict. A record that cannot be read or written refuses it too, not final:
-    /// nothing was done. A pull request the queue pins no head for carries no order.
+    /// nothing was done. A pull request the queue pins no head for carries no order. It is
+    /// written before anything that signs or pushes for the order (a commit signed ahead, in the
+    /// survey, too), so a run that dies after a signature always leaves it begun; an order this
+    /// run already began is not begun again.
     fn begin(&mut self, o: &Outcome) -> std::result::Result<(), Stop> {
         let Some(head) = &o.queued_head else { return Ok(()) };
         let order = self.order_of(o.number, head);
+        if self.begun.contains_key(&order) {
+            return Ok(());
+        }
         let file = self.state.join("land.jsonl");
         let audit = self.audit_text().map_err(|e| stopped(format!("{e:#}")))?;
         if let Some(open) = unended(&audit, &order) {
@@ -1850,10 +1946,26 @@ impl Land {
     /// standing. Only an attempt this run began ([`Land::begin`]) gets a line. A line that cannot
     /// be written is an error: the run fails, and its begun line makes the next run refuse.
     fn attempt(&self, o: &Outcome, fin: bool) -> Result<()> {
+        self.attempt_as(o, &o.state, fin)
+    }
+
+    /// [`Land::attempt`], recorded with `outcome` in place of the line's state. With the signed
+    /// commit it records `onto`, the trunk commit that commit stands on (its one parent, empty
+    /// when that cannot be read): a parked attempt resumes only while the trunk is still there.
+    fn attempt_as(&self, o: &Outcome, outcome: &str, fin: bool) -> Result<()> {
         let Some(head) = &o.queued_head else { return Ok(()) };
         let order = self.order_of(o.number, head);
         let Some(&number) = self.begun.get(&order) else { return Ok(()) };
         let file = self.state.join("land.jsonl");
+        let signed = o.signed_head.clone().unwrap_or_default();
+        let onto = if signed.is_empty() {
+            String::new()
+        } else {
+            match self.git.parents(&signed) {
+                Ok(p) if p.len() == 1 => p[0].clone(),
+                _ => String::new(),
+            }
+        };
         let line = json!({
             "time": utc(now()),
             "repo": self.hub.repo,
@@ -1861,18 +1973,18 @@ impl Land {
             "event": "attempt",
             "order": order,
             "attempt": number,
-            "outcome": o.state,
+            "outcome": outcome,
             "final": fin,
             "head": o.head,
-            "signed_head": o.signed_head.clone().unwrap_or_default(),
+            "signed_head": signed,
+            "onto": onto,
             "detail": o.detail,
             "terms": self.terms,
         });
         crate::wip_push::append_line(&file, &line).with_context(|| {
             format!(
-                "{}: the verdict of attempt {number} at its order {order} ({}, final: {fin}) was not written to {}: the run fails, and the next run refuses this order",
+                "{}: the verdict of attempt {number} at its order {order} ({outcome}, final: {fin}) was not written to {}: the run fails, and the next run refuses this order",
                 o.number,
-                o.state,
                 file.display()
             )
         })
@@ -1917,8 +2029,9 @@ impl Land {
     /// Step 1's judgement of what GitHub says. `Ok(true)`: it already landed on the trunk.
     /// A pull request merged into any other branch has not landed, and stops. An open one must
     /// be landable, and at the head the queue names for it when the queue names one (that head,
-    /// or a commit this state directory signed in its place).
-    fn admit(&self, o: &Outcome, view: &View) -> std::result::Result<bool, Stop> {
+    /// or a commit this state directory signed in its place). `tip`: the trunk as this run last
+    /// fetched it, which a parked attempt must still be on to resume ([`resumes`]).
+    fn admit(&self, o: &Outcome, view: &View, tip: &str) -> std::result::Result<bool, Stop> {
         if view.merged {
             if view.base != self.trunk {
                 return Err(spent(format!(
@@ -1957,7 +2070,7 @@ impl Land {
             }
             // a parked attempt resumes only as it parked: the same words, the same signed commit
             if let Some(parked) = last_attempt(&audit, &order)
-                && let Err(why) = resumes(&parked, &self.terms, &view.head)
+                && let Err(why) = resumes(&parked, &self.terms, &view.head, tip)
             {
                 return Err(stopped(format!(
                     "attempt {} at its order {order} parked, and this run does not resume it as it parked: {why}; run it with the words it parked with; nothing was done",
@@ -2811,7 +2924,7 @@ impl Land {
         let n = o.number;
         let view = self.hub.view(n)?;
         o.fill(&view);
-        if self.admit(o, &view)? {
+        if self.admit(o, &view, today)? {
             o.state = ALREADY_LANDED.to_string();
             return Ok(());
         }
@@ -2881,6 +2994,10 @@ impl Land {
                         )),
                         Merged::Clean(t) => {
                             if apply {
+                                // the attempt at its order is begun, durably, before the key
+                                // is asked: a run that dies after this signature leaves the
+                                // order begun and not ended, and the next run spends it
+                                self.begin(o)?;
                                 let s = self.sign_and_push(n, &view, &view.head, today, &alone)?;
                                 o.signed_head = Some(s.clone());
                                 // the first commit signed ahead proves the key before the
@@ -2939,12 +3056,14 @@ impl Land {
         if o.head.is_empty() {
             o.fill(&view);
         }
-        if self.admit(o, &view)? {
+        // the trunk is read before the pull request is admitted: a parked attempt resumes only
+        // on the trunk it parked on
+        let tip = self.git.fetch_trunk(&self.trunk)?;
+        if self.admit(o, &view, &tip)? {
             o.state = ALREADY_LANDED.to_string();
             self.rec.skipped();
             return Ok(());
         }
-        let tip = self.git.fetch_trunk(&self.trunk)?;
         // what this run pushed is the head, whatever GitHub's pull request shows a moment later
         let candidate = match prepared {
             Some(s) => s.to_string(),
@@ -3032,6 +3151,19 @@ impl Land {
                 if !keep {
                     o.state = NOT_REACHED.to_string();
                     o.detail.clear();
+                }
+                // an order the survey began (it signed ahead, or tried to) and the loop does not
+                // reach gets its verdict here: with a signed commit it is parked, so the next run
+                // resumes it only under the same words, on the same commit and trunk; without one
+                // it stands, not final
+                let outcome = if o.signed_head.is_some() {
+                    PARKED
+                } else {
+                    o.state.as_str()
+                };
+                if let Err(e) = self.attempt_as(o, outcome, false) {
+                    self.tell(o);
+                    return Err(e);
                 }
             } else if o.state != ALREADY_LANDED {
                 let done = match self.begin(o) {
@@ -3286,13 +3418,14 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         records.iter().map(|r| (r.pr, r.original.clone())).collect();
     heads.extend(script_heads);
     let as_json = has("--json");
-    // the words that define this land, each pin named by the head its chain starts at (so a pin
-    // at a restack is the pin it restacks)
+    // the words that define this land, each pin exactly as it was written (not trimmed, not
+    // lowercased, not replaced by the head its chain starts at): a parked land resumes only under
+    // the same words, compared as strings
     let pins: Vec<String> = queue
         .prs
         .iter()
-        .map(|e| match &e.head {
-            Some(h) => format!("{}@{}", e.number, root_of(&records, e.number, h)),
+        .map(|e| match &e.pin {
+            Some(h) => format!("{}@{h}", e.number),
             None => e.number.to_string(),
         })
         .collect();
@@ -3411,12 +3544,14 @@ mod tests {
                 Entry {
                     number: 218,
                     why: Some("no card".to_string()),
-                    head: None
+                    head: None,
+                    pin: None
                 },
                 Entry {
                     number: 217,
                     why: None,
-                    head: None
+                    head: None,
+                    pin: None
                 }
             ]
         );
@@ -3798,25 +3933,47 @@ mod tests {
 
     #[test]
     fn a_parked_attempt_resumes_only_with_its_words_and_on_its_signed_commit() {
-        let terms = json!({"repo": "o/r", "prs": [format!("7@{A}")], "trunk": "main", "signer": "git", "approved": null});
-        let parked = json!({"event": "attempt", "outcome": PARKED, "final": false, "signed_head": B, "terms": terms});
-        assert_eq!(resumes(&parked, &terms, B), Ok(()));
+        let trunk = "4".repeat(40);
+        let pinned = "ab".repeat(20);
+        let terms = json!({"repo": "o/r", "prs": [format!("7@{pinned}")], "trunk": "main", "signer": "git", "approved": null});
+        let parked = json!({"event": "attempt", "outcome": PARKED, "final": false, "signed_head": B, "onto": trunk, "terms": terms});
+        assert_eq!(resumes(&parked, &terms, B, &trunk), Ok(()));
         // another commit on the branch
-        let e = resumes(&parked, &terms, C).unwrap_err();
+        let e = resumes(&parked, &terms, C, &trunk).unwrap_err();
         assert!(e.contains("not the commit it parked on"), "{e}");
         // other words: each difference is named
         let mut other = terms.clone();
         other["signer"] = json!("github");
         other["approved"] = json!("sign-2");
-        let e = resumes(&parked, &other, B).unwrap_err();
+        let e = resumes(&parked, &other, B, &trunk).unwrap_err();
         assert!(e.contains("signer was \"git\" and is \"github\""), "{e}");
         assert!(e.contains("approved was null"), "{e}");
         assert!(!e.contains("repo"), "{e}");
-        // not parked, or recorded without words or a signed commit: nothing asked
-        let stopped = json!({"outcome": STOPPED, "final": false, "signed_head": B, "terms": terms});
-        assert_eq!(resumes(&stopped, &other, C), Ok(()));
+        // a pin is compared as it was written: the same head in capitals, or a prefix, is not it
+        for pin in [
+            format!("7@{}", pinned.to_ascii_uppercase()),
+            format!("7@{}", &pinned[..12]),
+        ] {
+            let mut other = terms.clone();
+            other["prs"] = json!([pin]);
+            let e = resumes(&parked, &other, B, &trunk).unwrap_err();
+            assert!(e.contains("prs was"), "{e}");
+        }
+        // the trunk moved since it parked: a resume would sign a replacement, so it is refused
+        let e = resumes(&parked, &terms, B, C).unwrap_err();
+        assert!(e.contains("trunk moved since the land parked"), "{e}");
+        assert!(e.contains("needs a new sign"), "{e}");
+        // parked without the trunk commit, or without its words: refused, not let through
+        let mut no_onto = parked.clone();
+        no_onto["onto"] = json!("");
+        let e = resumes(&no_onto, &terms, B, &trunk).unwrap_err();
+        assert!(e.contains("trunk commit it parked on was not recorded"), "{e}");
         let bare = json!({"outcome": PARKED, "final": false, "signed_head": ""});
-        assert_eq!(resumes(&bare, &other, C), Ok(()));
+        let e = resumes(&bare, &other, C, &trunk).unwrap_err();
+        assert!(e.contains("words it parked with were not recorded"), "{e}");
+        // not parked: nothing asked
+        let stopped = json!({"outcome": STOPPED, "final": false, "signed_head": B, "terms": terms});
+        assert_eq!(resumes(&stopped, &other, C, &trunk), Ok(()));
         let audit = [
             parked.clone(),
             json!({"event": "attempt", "order": "x", "attempt": 2, "signed_head": B}),
@@ -3828,6 +3985,37 @@ mod tests {
             .join("\n");
         assert_eq!(last_attempt(&audit, "x").unwrap()["attempt"], 2);
         assert_eq!(last_attempt(&audit, "y"), None);
+    }
+
+    #[test]
+    fn a_record_of_attempts_is_read_whole_or_refused_by_its_line() {
+        let begun = json!({"event": "attempt-begun", "order": "x", "attempt": 1}).to_string();
+        let ended = json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": false, "signed_head": B}).to_string();
+        assert_eq!(audit_lines(""), Ok(()));
+        assert_eq!(audit_lines(&format!("{begun}\n{ended}\n")), Ok(()));
+        // empty lines hold no record: let through, at the end and between records
+        assert_eq!(audit_lines(&format!("{begun}\n\n\n")), Ok(()));
+        assert_eq!(audit_lines(&format!("{begun}\n\n{ended}\n")), Ok(()));
+        for (text, says) in [
+            (format!("{begun}\nnot json\n{ended}"), "line 2 is not a JSON line"),
+            (format!("{begun}\n\n{{\"event\"\n{ended}"), "line 3 is not a JSON line"),
+            (format!("{begun}\n{{\"order\": \"x\"}}"), "line 2 names no event"),
+            (
+                format!("{}\n{begun}", json!({"event": "attempt-ended", "order": "x"})),
+                "line 1 has an event this reader does not know",
+            ),
+            (
+                json!({"event": "attempt-begun", "order": "x"}).to_string(),
+                "line 1 (`attempt-begun`) has no `attempt`",
+            ),
+            (
+                json!({"event": "attempt", "order": "x", "attempt": 1, "outcome": PARKED, "final": "no", "signed_head": B}).to_string(),
+                "line 1 (`attempt`) has no `final`",
+            ),
+        ] {
+            let e = audit_lines(&text).unwrap_err();
+            assert!(e.starts_with(says), "{e}");
+        }
     }
 
     #[test]
@@ -3896,7 +4084,12 @@ mod tests {
 
     #[test]
     fn a_parked_line_says_why_as_a_stop_does() {
-        let mut o = Outcome::new(&Entry { number: 7, why: Some("w".to_string()), head: None });
+        let mut o = Outcome::new(&Entry {
+            number: 7,
+            why: Some("w".to_string()),
+            head: None,
+            pin: None,
+        });
         o.state = PARKED.to_string();
         o.detail = "a check was cancelled and not run again: test".to_string();
         assert_eq!(o.line(), "parked: 7 a check was cancelled and not run again: test");
@@ -4061,6 +4254,7 @@ mod tests {
             number: 218,
             why: Some("no card tells Bobby to run cake stand".to_string()),
             head: None,
+            pin: None,
         });
         o.title = "cake shop: a behind wip is fleet work".to_string();
         o.state = WOULD_LAND.to_string();
@@ -4127,6 +4321,7 @@ mod tests {
                         number: 1,
                         why: None,
                         head: None,
+                        pin: None,
                     });
                     o.state = s.to_string();
                     o
