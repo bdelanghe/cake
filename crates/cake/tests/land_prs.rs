@@ -942,6 +942,55 @@ fn a_recorded_head_that_is_not_derived_from_the_pinned_head_is_not_resumed() {
     );
 }
 
+/// An order is bound to the approval it carries out (`--approved ID`) as well as to the pull
+/// request and its pinned head: a check that fails on the change spends `sign-1`'s order, and the
+/// same approval is refused after; a new approval of the same, unchanged head is a new order,
+/// whose first attempt resumes on the commit already signed and lands it.
+#[test]
+fn a_new_approval_of_an_unchanged_head_is_a_new_order_and_the_spent_one_stays_spent() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("failure"))]),
+    )
+    .unwrap();
+    let pin = format!("7@{h}");
+    let first = format!("idem.is/land/o/r/7@{h}/sign-1");
+    let second = format!("idem.is/land/o/r/7@{h}/sign-2");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "sign-1", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("stopped: 7 a check failed: test=failure"), "{}", all(&o));
+    assert_eq!(attempts(&w, &first), [(1, "stopped".to_string(), true)]);
+    let signed = w.at("fix/one");
+    let writes = w.writes();
+    // green now; the same approval is spent all the same
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[
+            (1, "test", "completed", Some("failure")),
+            (2, "test", "completed", Some("success")),
+        ]),
+    )
+    .unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "sign-1", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains(&format!("its order {first} was spent by attempt 1")), "{}", all(&o));
+    assert_eq!(w.writes(), writes);
+    // a new approval of the same head: a new order, attempt 1, landed on the commit signed before
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "sign-2", "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+    assert_eq!(w.signatures(), 1);
+    assert_eq!(w.merge_body(7)["sha"], signed.as_str());
+    assert_eq!(attempts(&w, &second), [(1, "landed".to_string(), true)]);
+    // an approval id is one plain path segment
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "a/b"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(all(&o).contains("--approved takes the id of the approval"), "{}", all(&o));
+}
+
 /// The first run lands 7 and stops at 8, which GitHub will not merge yet; both were signed at
 /// the start. The second run skips 7 and lands 8 on the signature it already has, although the
 /// trunk has moved under it since.

@@ -65,7 +65,7 @@ pub const NOT_REACHED: &str = "not-reached";
 /// resumes it at the wait for checks, on the commit it already signed and pushed.
 pub const PARKED: &str = "parked";
 
-const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]";
+const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--approved ID] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--approved ID] [--signer git|github] [--github gh]";
 
 // ---------------------------------------------------------------- who signs
 
@@ -1587,13 +1587,37 @@ struct Land {
     signer: Signer,
     /// the account gh acts as, with `--signer github` (GitHub signs as it)
     viewer: String,
+    /// `--approved ID`: the approval this run carries out, part of each order's id
+    approved: Option<String>,
 }
 
 /// The order a landing carries out: pull request `pr` of `repo` at `head`, the head the queue
-/// pinned (`--prs N@HEAD`, `head = "…"`), which is what was signed for. Derived from that natural key,
-/// never minted, so every run of the same order names it alike.
-pub fn order_id(repo: &str, pr: u64, head: &str) -> String {
-    format!("idem.is/land/{repo}/{pr}@{head}")
+/// pinned (`--prs N@HEAD`, `head = "…"`), which is what was signed for, under the approval that
+/// signed it (`--approved ID`), when the run names one. Derived from that natural key, never
+/// minted, so every run of the same order names it alike, and a new approval of the same head is
+/// a new order, with attempts of its own.
+pub fn order_id(repo: &str, pr: u64, head: &str, approved: Option<&str>) -> String {
+    match approved {
+        Some(a) => format!("idem.is/land/{repo}/{pr}@{head}/{a}"),
+        None => format!("idem.is/land/{repo}/{pr}@{head}"),
+    }
+}
+
+/// `--approved ID`: the id of the approval (the sign) this run carries out. It is part of every
+/// order id, so it is one path segment of plain characters.
+pub fn approval_id(id: &str) -> Result<String> {
+    let id = id.trim();
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+    {
+        bail!(
+            "--approved takes the id of the approval this run carries out (letters, digits, - _ . :, at most 128), and `{id}` is not one; nothing was done"
+        );
+    }
+    Ok(id.to_string())
 }
 
 /// The head a chain of the heads record starts at: from `head`, each commit this state directory
@@ -1629,6 +1653,17 @@ pub fn attempts_of(audit: &str, order: &str) -> usize {
 }
 
 impl Land {
+    /// The order of pull request `n` pinned at `queued`: named by the head its chain of signatures
+    /// starts at, and by the approval this run carries out.
+    fn order_of(&self, n: u64, queued: &str) -> String {
+        order_id(
+            &self.hub.repo,
+            n,
+            &root_of(&self.records, n, queued),
+            self.approved.as_deref(),
+        )
+    }
+
     /// The did-record of one attempt at an order, in `land.jsonl`: an Activity (this run, an
     /// instance of `cake land`) that used the order, numbered among the attempts at it, with what
     /// came of it and whether that is final. A final attempt spends the order: it landed, a check
@@ -1636,7 +1671,7 @@ impl Land {
     /// standing. A pull request the queue pins no head for carries no order, and gets no line.
     fn attempt(&self, o: &Outcome, fin: bool) {
         let Some(head) = &o.queued_head else { return };
-        let order = order_id(&self.hub.repo, o.number, &root_of(&self.records, o.number, head));
+        let order = self.order_of(o.number, head);
         let file = self.state.join("land.jsonl");
         let before = attempts_of(&std::fs::read_to_string(&file).unwrap_or_default(), &order);
         let line = json!({
@@ -1718,11 +1753,11 @@ impl Land {
             )));
         }
         if let Some(queued) = &o.queued_head {
-            let order = order_id(&self.hub.repo, o.number, &root_of(&self.records, o.number, queued));
+            let order = self.order_of(o.number, queued);
             let audit = std::fs::read_to_string(self.state.join("land.jsonl")).unwrap_or_default();
             if let Some(last) = spent_by(&audit, &order) {
                 return Err(spent(format!(
-                    "its order {order} was spent by attempt {last}, which was final: it takes a new approval; nothing was done"
+                    "its order {order} was spent by attempt {last}, which was final: it takes a new approval (--approved with its id); nothing was done"
                 )));
             }
         }
@@ -2881,9 +2916,15 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         "--state",
         "--heads-from",
         "--signer",
+        "--approved",
     ] {
         crate::valued(args, f)?;
     }
+    let approved = if has("--approved") {
+        Some(approval_id(&crate::arg(args, "--approved", ""))?)
+    } else {
+        None
+    };
     let signer = signer_of(&crate::arg(args, "--signer", "git"))?;
     // the flags of the slice landing mean nothing here, and must not be read as agreed to
     for f in [
@@ -3026,6 +3067,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         rec: rec.clone(),
         signer,
         viewer,
+        approved,
     };
     let prs = land.go(&queue, apply, has("--one-at-a-time"))?;
     let report = Report {
@@ -3484,9 +3526,17 @@ mod tests {
     #[test]
     fn the_order_is_named_by_its_natural_key_and_its_attempts_are_counted_from_the_record() {
         let h = "e91524f32b7eab07fd3fa1598dfbb3acd171e551";
-        let order = order_id("bdelanghe/home", 2467, h);
+        let order = order_id("bdelanghe/home", 2467, h, None);
         assert_eq!(order, format!("idem.is/land/bdelanghe/home/2467@{h}"));
-        let other = order_id("bdelanghe/home", 2468, h);
+        let other = order_id("bdelanghe/home", 2468, h, None);
+        // a new approval of the same head is another order, with its own attempts
+        let signed_again = order_id("bdelanghe/home", 2467, h, Some("sign-2"));
+        assert_eq!(signed_again, format!("idem.is/land/bdelanghe/home/2467@{h}/sign-2"));
+        assert_ne!(signed_again, order);
+        assert_eq!(approval_id(" sign-2 ").unwrap(), "sign-2");
+        assert!(approval_id("").is_err());
+        assert!(approval_id("a/b").is_err());
+        assert!(approval_id("a b").is_err());
         let audit = [
             json!({"event": "signed", "order": order}),
             json!({"event": "attempt", "order": order, "final": false}),
@@ -3505,6 +3555,7 @@ mod tests {
         let audit = format!("{audit}\n{}", json!({"event": "attempt", "order": order, "attempt": 3, "final": true}));
         assert_eq!(spent_by(&audit, &order), Some(3));
         assert_eq!(spent_by(&audit, &other), None);
+        assert_eq!(spent_by(&audit, &signed_again), None);
         // the order is named by the head the chain of signatures starts at
         let (s1, s2) = ("1".repeat(40), "2".repeat(40));
         let records = [
