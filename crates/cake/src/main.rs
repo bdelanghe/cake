@@ -208,21 +208,20 @@ fn github_base(args: &[String]) -> String {
     cake_gh::client::base(flag.map(String::as_str))
 }
 
+/// The GitHub base for `cake land`: a release build ignores `CAKE_GITHUB` and takes `gh` alone,
+/// refusing any other `--github` ([`cake_gh::client::land_base`]).
+fn land_github_base(args: &[String]) -> Result<String> {
+    let flag = args
+        .iter()
+        .position(|a| a == "--github")
+        .and_then(|i| args.get(i + 1));
+    cake_gh::client::land_base(flag.map(String::as_str))
+}
+
 /// The home directory of the account cake runs as, from the password database (`getpwuid_r`),
 /// never `$HOME`.
 fn account_home() -> Result<PathBuf> {
-    use std::ffi::{CStr, OsStr};
-    use std::os::unix::ffi::OsStrExt;
-    let uid = unsafe { libc::getuid() };
-    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
-    if rc != 0 || found.is_null() || pw.pw_dir.is_null() {
-        bail!("the password database has no entry for uid {uid}");
-    }
-    let home = PathBuf::from(OsStr::from_bytes(unsafe { CStr::from_ptr(pw.pw_dir) }.to_bytes()));
-    Ok(home)
+    cake_core::pinned_tools::account_home()
 }
 
 /// The one signature check (`cake_core::signed_by`): the commit read in-process (no git program),

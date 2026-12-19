@@ -226,6 +226,47 @@ pub fn sealed_git(home: &Path) -> Result<Command> {
     Ok(c)
 }
 
+/// A sealed gh's: [`base_env`], the host pinned to github.com, no prompt, no update notice. No
+/// token variable is in it: gh then uses the account's own login, or a caller that holds a token
+/// adds `GH_TOKEN` itself.
+pub fn gh_env(home: &Path) -> Vec<(String, OsString)> {
+    let mut e = base_env(home);
+    for (k, v) in [
+        ("GH_HOST", "github.com"),
+        ("GH_PROMPT_DISABLED", "1"),
+        ("GH_NO_UPDATE_NOTIFIER", "1"),
+    ] {
+        e.push((k.to_string(), OsString::from(v)));
+    }
+    e
+}
+
+/// The pinned gh, sealed: the caller's environment cleared, then [`gh_env`] alone. No lookup of
+/// gh by name in any build; a test build finds its stand-in as [`gh`] says.
+pub fn sealed_gh(home: &Path) -> Result<Command> {
+    let mut c = Command::new(gh()?);
+    c.env_clear().envs(gh_env(home));
+    Ok(c)
+}
+
+/// The home directory of the account cake runs as, from the password database (`getpwuid_r`),
+/// never `$HOME`.
+pub fn account_home() -> Result<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    let uid = unsafe { libc::getuid() };
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
+    if rc != 0 || found.is_null() || pw.pw_dir.is_null() {
+        bail!("the password database has no entry for uid {uid}");
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(
+        unsafe { CStr::from_ptr(pw.pw_dir) }.to_bytes(),
+    )))
+}
+
 /// One setting of the user's own (`user.signingkey`, `user.name`, `user.email`), read alone by
 /// the sealed git in `repo` with only `GIT_CONFIG_GLOBAL` lifted, so `<home>/.gitconfig`,
 /// `<home>/.config/git/config` and the repository's own configuration are read, the
@@ -434,6 +475,26 @@ mod tests {
         let (_d, s, _) = store();
         let e = refused(Some(&format!("{}/x-git/bin/plain", s.display())), &s);
         assert!(e.contains("CAKE_GIT_BIN") && e.contains("not executable"), "{e}");
+    }
+
+    #[test]
+    fn a_sealed_gh_gets_the_base_environment_the_host_and_no_token_or_prompt() {
+        let e = gh_env(Path::new("/home/x"));
+        let keys: Vec<&str> = e.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "HOME",
+                "PATH",
+                "LANG",
+                "LC_ALL",
+                "GH_HOST",
+                "GH_PROMPT_DISABLED",
+                "GH_NO_UPDATE_NOTIFIER"
+            ]
+        );
+        let host = e.iter().find(|(k, _)| k == "GH_HOST").unwrap();
+        assert_eq!(host.1, OsString::from("github.com"));
     }
 
     #[test]

@@ -14,9 +14,12 @@
 //! environment only (never an argument, never the body), with `--hostname github.com` and
 //! `GH_HOST=github.com` whatever the caller's `GH_HOST` says, and without the caller's
 //! `GITHUB_TOKEN` or enterprise tokens beside it. A request path that is a URL of its own is
-//! refused, and a loopback fakehub is never given a token. A client with a token runs the gh on
-//! PATH; `CAKE_GH` (a stand-in gh) is honoured only by a test build, and only by a client without
-//! one. Without a token gh
+//! refused, and a loopback fakehub is never given a token. Every gh runs by its pinned absolute
+//! path (`cake_core::pinned_tools::gh`), never one found by name, with the caller's environment
+//! cleared and only `gh_env` (plus the token's `GH_TOKEN`) given; `CAKE_GH` (a stand-in gh) is
+//! honoured only by a test build, and only by a client without a token. gh's exit status is
+//! checked: a gh that failed is an error whatever its output looks like (gh exits 1 for a 4xx or
+//! 5xx answer, which stays an answer). Without a token gh
 //! decides who it is, and which host it asks, except for the repository read ([`repository`],
 //! [`default_branch`]) that guards a push to github.com: that one is always asked of github.com.
 
@@ -146,11 +149,11 @@ impl Client {
         if self.base == "gh" {
             // `CAKE_GH` (a stand-in gh) is honoured only by a test build
             // (`cake_core::pinned_tools::STAND_INS`), and only without a token: a token goes to
-            // the gh on PATH, never to whatever program an environment variable names, and the
-            // packaged binary reads no such variable at all
+            // the pinned gh, never to whatever program an environment variable names, and the
+            // packaged binary reads no such variable at all. gh is never looked up by name.
             let gh = match (&self.token, std::env::var("CAKE_GH")) {
                 (None, Ok(g)) if cake_core::pinned_tools::STAND_INS && !g.is_empty() => g,
-                _ => "gh".to_string(),
+                _ => cake_core::pinned_tools::gh()?.to_string_lossy().into_owned(),
             };
             return send_gh_on(&gh, req, self.token.as_ref(), on_github, self.require_fresh);
         }
@@ -194,6 +197,109 @@ fn base_from(flag: Option<&str>, env: Option<&str>) -> String {
         .find(|v| !v.is_empty())
         .unwrap_or("gh")
         .to_string()
+}
+
+/// The GitHub base `cake land` talks to. A release build (neither a test nor feature
+/// `test-tools`; [`cake_core::pinned_tools::STAND_INS`]) ignores `CAKE_GITHUB` and takes `gh`
+/// alone: any `--github` other than `gh` is refused, before anything is sent. A test build
+/// chooses as [`base`] does, so its tests may name a fakehub or a stand-in hub socket.
+pub fn land_base(flag: Option<&str>) -> Result<String> {
+    land_base_from(
+        flag,
+        std::env::var("CAKE_GITHUB").ok().as_deref(),
+        !cake_core::pinned_tools::STAND_INS,
+    )
+}
+
+/// [`land_base`] with the build mode given: `release` ignores `env` and refuses any `flag` other
+/// than `gh` (an empty flag counts as not given, as in [`base`]).
+pub fn land_base_from(flag: Option<&str>, env: Option<&str>, release: bool) -> Result<String> {
+    if !release {
+        return Ok(base_from(flag, env));
+    }
+    match flag.filter(|f| !f.is_empty()) {
+        None | Some("gh") => Ok("gh".to_string()),
+        Some(other) => bail!(
+            "--github {other}: cake land needs the pinned gh (--github gh); it takes no other \
+             GitHub, and CAKE_GITHUB is ignored, so nothing was sent"
+        ),
+    }
+}
+
+/// The gh configuration keys that can send a gh call somewhere else, read by asking gh itself
+/// (`gh config get`), never by reading `hosts.yml` or `config.yml` (which hold tokens).
+const REDIRECTING_KEYS: [&str; 2] = ["http_unix_socket", "api_host"];
+
+/// Before the first GitHub call of `cake land`: refuses a gh whose own configuration would send
+/// the call anywhere but github.com, with the pinned gh run sealed
+/// ([`cake_core::pinned_tools::gh_env`]). `home` is the account's.
+///
+/// Refused when `gh config get <key>` is non-empty, globally or for `-h github.com`, for
+/// `http_unix_socket` (every gh request goes through that Unix socket, whatever the host) or
+/// `api_host` (gh's experimental alternative API hostname for a host, named in gh's
+/// `config --help`, checked against gh 2.106). Also refused when gh cannot be asked.
+///
+/// What else under `~/.config/gh` can redirect or alter a call, and why it is not checked:
+/// - `hosts.yml`: per-host `http_unix_socket` and `api_host` are what the `-h github.com` read
+///   covers. A host entry for another host is never reached: every call is made with
+///   `--hostname github.com` and `GH_HOST=github.com`, so only the github.com entry is read. Its
+///   `oauth_token` and `user` decide who gh is, which is the account's own login, not a route.
+/// - `config.yml` `aliases`: `gh api` is a built-in command, and an alias cannot shadow one.
+///   Never used by cake (it passes `api`).
+/// - `extensions` (`~/.local/share/gh/extensions`): run only as `gh <extension-name>`; cake runs
+///   `gh api` and `gh config` alone, which an extension cannot replace. Not reached.
+/// - `git_protocol`, `editor`, `prompt`, `pager`, `browser`, `clipboard`, `spinner`,
+///   `telemetry`, colors: change presentation or interaction, never the destination. The pager
+///   and prompts are off for a non-terminal child.
+/// - `GH_*` variables (`GH_HOST`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GH_CONFIG_DIR`,
+///   `GH_REPO`, `GH_PATH`, `GH_DEBUG`, `GH_BROWSER`, `GH_PAGER`), `GITHUB_TOKEN`, `HTTP_PROXY`
+///   and `HTTPS_PROXY`, `XDG_CONFIG_HOME`, `XDG_*`: none reaches the child, which has
+///   `env_clear` and then [`cake_core::pinned_tools::gh_env`] alone. The config directory is
+///   therefore always `<account home>/.config/gh`.
+/// - the proxy, TLS and DNS the machine itself provides, and any change to `~/.config/gh`
+///   between this check and the call, are outside this check.
+pub fn check_gh_config(home: &std::path::Path) -> Result<()> {
+    let gh = cake_core::pinned_tools::gh()?;
+    check_gh_config_with(&gh, home)
+}
+
+/// [`check_gh_config`] with the gh program named (a test names its stand-in).
+pub fn check_gh_config_with(gh: &std::path::Path, home: &std::path::Path) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let ask = |args: &[&str]| -> Result<String> {
+        let o = Command::new(gh)
+            .env_clear()
+            .envs(cake_core::pinned_tools::gh_env(home))
+            .arg("config")
+            .arg("get")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| anyhow::anyhow!("run {} config get: {e}", gh.display()))?;
+        if !o.status.success() {
+            bail!(
+                "gh config get {}: gh failed ({}): {}; its configuration could not be checked, so nothing was sent",
+                args.join(" "),
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    for key in REDIRECTING_KEYS {
+        for (scope, args) in [
+            ("globally", vec![key]),
+            ("for github.com", vec!["-h", TOKEN_HOST, key]),
+        ] {
+            let v = ask(&args)?;
+            if !v.is_empty() {
+                bail!(
+                    "gh config sets {key} {scope} ({v}); that would send gh's calls somewhere other than github.com. Unset it (gh config set {key} \"\"), then run cake land again; nothing was sent"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Send one request; returns (status, JSON body, `Null` when the body is empty or not JSON).
@@ -436,15 +542,13 @@ fn send_gh_on(
             req.path
         );
     }
+    // sealed: none of the caller's environment (`GH_*`, `GITHUB_*`, `HTTPS_PROXY`, `XDG_*`, its
+    // `PATH` or `HOME`) reaches gh; `gh_env` pins `GH_HOST` to github.com
+    let home = cake_core::pinned_tools::account_home()?;
     let mut c = Command::new(gh);
+    c.env_clear().envs(cake_core::pinned_tools::gh_env(&home));
     if let Some(t) = token {
-        c.env("GH_TOKEN", &t.0)
-            .env_remove("GITHUB_TOKEN")
-            .env_remove("GH_ENTERPRISE_TOKEN")
-            .env_remove("GITHUB_ENTERPRISE_TOKEN");
-    }
-    if on_github {
-        c.env("GH_HOST", TOKEN_HOST);
+        c.env("GH_TOKEN", &t.0);
     }
     c.arg("api");
     if on_github {
@@ -483,6 +587,7 @@ fn send_gh_on(
         }
     }
     let o = child.wait_with_output()?;
+    let failed = !o.status.success();
     let text = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
     let Some(status) = text
         .lines()
@@ -497,6 +602,16 @@ fn send_gh_on(
             String::from_utf8_lossy(&o.stderr).trim()
         );
     };
+    // gh exits non-zero for a 4xx or 5xx answer (that is an answer here) but also when it failed
+    // otherwise; a failed gh whose output looks like a 2xx (or 3xx) head is not an answer
+    if failed && !(400..600).contains(&status) {
+        bail!(
+            "{gh} api {}: gh failed ({}) though its output began HTTP {status}: {}",
+            req.path,
+            o.status,
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
     // `-i` prints the answer's head first: a stale answer from the hub says so there
     let header = text.split_once("\n\n").map_or(text.as_str(), |(h, _)| h);
     if note_stale(header) && require_fresh {
@@ -513,6 +628,31 @@ fn send_gh_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_land_ignores_the_environment_and_takes_gh_alone() {
+        assert_eq!(land_base_from(None, Some("unix:/x.sock"), true).unwrap(), "gh");
+        assert_eq!(land_base_from(Some(""), Some("http://127.0.0.1:1"), true).unwrap(), "gh");
+        assert_eq!(land_base_from(Some("gh"), Some("unix:/x.sock"), true).unwrap(), "gh");
+    }
+
+    #[test]
+    fn a_release_land_refuses_any_other_github_and_says_it_needs_the_pinned_gh() {
+        for flag in ["unix:/x.sock", "http://127.0.0.1:1", "gh2", "/usr/bin/gh"] {
+            let e = land_base_from(Some(flag), None, true).unwrap_err().to_string();
+            assert!(e.contains("needs the pinned gh") && e.contains(flag), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_test_land_chooses_as_the_other_verbs_do() {
+        assert_eq!(land_base_from(None, Some("unix:/x.sock"), false).unwrap(), "unix:/x.sock");
+        assert_eq!(
+            land_base_from(Some("http://127.0.0.1:1"), Some("unix:/x"), false).unwrap(),
+            "http://127.0.0.1:1"
+        );
+        assert_eq!(land_base_from(None, None, false).unwrap(), "gh");
+    }
 
     fn get() -> Request {
         Request {

@@ -2838,7 +2838,7 @@ fn run_recorded(
     }
     // the queue is known: from here the run has a record (`cake runs`)
     rec.begin(&queue.repo, queue.prs.len());
-    let github = crate::github_base(args);
+    let github = crate::land_github_base(args)?;
     let state = if has("--state") {
         PathBuf::from(crate::arg(args, "--state", ""))
     } else {
@@ -2849,6 +2849,11 @@ fn run_recorded(
         bail!(
             "GH_HOST is {host}: cake land pushes to github.com, and would read the pull requests and merge on {host}. Unset GH_HOST; nothing was done"
         );
+    }
+    // the pinned gh's own configuration must not route its calls elsewhere (a Unix socket, another
+    // API host): checked once, before the first GitHub call
+    if github == "gh" {
+        cake_gh::client::check_gh_config(&crate::account_home()?)?;
     }
     // --heads-from FILE (repeatable): the landing script's record of the heads it landed
     let mut script_heads: Vec<(u64, String)> = vec![];
