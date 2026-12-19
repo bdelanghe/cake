@@ -72,6 +72,11 @@ jobs:
         run: design/check-literals.sh && bash design/check-literals.test.sh
       # cachix/install-nix-action v32.1.0 (flakes on)
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+      - name: pinned git, gh and ssh (flake.lock's nixpkgs, as flake.nix bakes them)
+        run: |
+          pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
+          git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       # Swatinem/rust-cache v2.9.3
       # one key with `eat`, so eat restores the debug cake this job builds
@@ -114,6 +119,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           shared-key: sign
+      # cachix/install-nix-action v32.1.0 (flakes on)
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+      - name: pinned git, gh and ssh (flake.lock's nixpkgs, as flake.nix bakes them)
+        run: |
+          pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
+          git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
       - name: cargo test (cake-sign and land_sign, as packaged)
         run: |
           cargo test -p cake-sign --locked
@@ -145,6 +157,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           shared-key: standing
+      # cachix/install-nix-action v32.1.0 (flakes on)
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+      - name: pinned git, gh and ssh (flake.lock's nixpkgs, as flake.nix bakes them)
+        run: |
+          pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
+          git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
       - name: git identity for the tests' own commits
         run: |
           git config --global user.email ci@example.invalid
@@ -190,6 +209,11 @@ jobs:
         run: |
           nix build --inputs-from . nixpkgs#cargo-nextest --out-link "$RUNNER_TEMP/nextest"
           echo "$RUNNER_TEMP/nextest/bin" >> "$GITHUB_PATH"
+      - name: pinned git, gh and ssh (flake.lock's nixpkgs, as flake.nix bakes them)
+        run: |
+          pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
+          git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
       - name: cargo nextest (the workspace tests, in parallel)
         run: cargo nextest run --workspace --all-features --locked --no-fail-fast
       - name: cargo test --doc (the doc-tests nextest does not run)
@@ -297,6 +321,15 @@ jobs:
         with:
           shared-key: gate
           save-if: false
+      # cachix/install-nix-action v32.1.0 (flakes on)
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+        if: steps.plan.outputs.found == 'yes'
+      - name: pinned git, gh and ssh (flake.lock's nixpkgs, as flake.nix bakes them)
+        if: steps.plan.outputs.found == 'yes'
+        run: |
+          pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
+          git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
       - name: cake (debug, the build `test` made)
         if: steps.plan.outputs.found == 'yes'
         run: |
@@ -364,6 +397,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           shared-key: design
+      # cachix/install-nix-action v32.1.0 (flakes on)
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+      - name: pinned git, gh and ssh (flake.lock's nixpkgs, as flake.nix bakes them)
+        run: |
+          pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
+          git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
       - name: SUMMARY.md against the parts (the diff is printed when it is stale)
         run: |
           cargo run --locked -q -p cake -- ui parts --out design/parts

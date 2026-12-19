@@ -47,6 +47,13 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       # Swatinem/rust-cache v2.9.3
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      # cachix/install-nix-action v32.1.0 (flakes on)
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+      - name: pinned git, gh and ssh (flake.lock's nixpkgs, as flake.nix bakes them)
+        run: |
+          pin() { nix build --inputs-from . "nixpkgs#$1^out" --no-link --print-out-paths; }
+          git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
+          { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; } >> "$GITHUB_ENV"
       - name: cargo build (the one crate; both builds need the cake binary)
         run: cargo build --locked -p cake
       - name: the privacy gate catches what it should
