@@ -1730,8 +1730,9 @@ pub fn resumes(parked: &Value, terms: &Value, head: &str) -> std::result::Result
     let mut differ = vec![];
     if let Some(was) = parked["terms"].as_object() {
         for k in ["repo", "prs", "trunk", "signer", "approved"] {
-            let (then, now) = (&was.get(k).cloned().unwrap_or(Value::Null), &terms[k]);
-            if then != now {
+            let then = was.get(k).cloned().unwrap_or(Value::Null);
+            let now = &terms[k];
+            if &then != now {
                 differ.push(format!("{k} was {then} and is {now}"));
             }
         }
@@ -2123,7 +2124,9 @@ impl Land {
     }
 
     fn derived(&self, n: u64, head: &str, onto: &str) -> std::result::Result<String, Unproven> {
-        let mismatch = |why: String| Err(Unproven::Mismatch(why));
+        let mismatch = |why: String| -> std::result::Result<String, Unproven> {
+            Err(Unproven::Mismatch(why))
+        };
         let mut at = head.to_string();
         for _ in 0..=self.records.len() {
             let Some(r) = self.records.iter().find(|r| r.pr == n && r.signed == at) else {
