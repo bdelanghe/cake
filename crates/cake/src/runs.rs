@@ -290,6 +290,8 @@ struct Fields {
     mode: &'static str,
     started: String,
     repo: String,
+    /// what the run is for: the queue's why (`--why` with `--prs`)
+    why: Option<String>,
     log: Option<String>,
     total: usize,
     current: Option<String>,
@@ -315,6 +317,7 @@ impl Fields {
             "mode": self.mode,
             "log": self.log,
             "repo": self.repo,
+            "why": self.why,
             "started": self.started,
             "last_update": crate::land_prs::utc(crate::land_prs::now()),
             "total": self.total,
@@ -377,6 +380,7 @@ impl Recorder {
                 mode: if apply { "apply" } else { "dry" },
                 started,
                 repo: String::new(),
+                why: None,
                 log,
                 total: 0,
                 current: None,
@@ -400,13 +404,17 @@ impl Recorder {
         *self.lock.borrow_mut() = lock;
     }
 
-    /// The queue is known: the first write.
-    pub fn begin(&self, repo: &str, total: usize) {
-        {
-            let mut f = self.f.borrow_mut();
-            f.repo = repo.to_string();
-            f.total = total;
-        }
+    /// The queue is known: its repo, size and why, kept for the record's first write (and for
+    /// the end of a detached run's claimed record, should it stop before [`Recorder::begin`]).
+    pub fn queue(&self, repo: &str, total: usize, why: Option<&str>) {
+        let mut f = self.f.borrow_mut();
+        f.repo = repo.to_string();
+        f.why = why.map(str::to_string);
+        f.total = total;
+    }
+
+    /// The run is past its locks: the first write.
+    pub fn begin(&self) {
         self.begun.set(true);
         if !self.claimed {
             self.claim_file();
@@ -613,6 +621,9 @@ pub fn line(v: &Value, alive: &dyn Fn(&Value) -> bool) -> String {
         state = format!("stale (pid {pid} is gone, or is another process now; last said running)");
     }
     let mut s = format!("{}: {state}, {}", text("id"), text("mode"));
+    if let Some(w) = v["why"].as_str() {
+        s.push_str(&format!(", for: {w}"));
+    }
     if let Some(c) = v["current"].as_str() {
         s.push_str(&format!(", at {c}"));
     }
@@ -792,7 +803,7 @@ pub fn lock_repo(repo: &str) -> Result<Option<RepoLock>> {
 /// record's. This waits (up to two seconds) until the run is past its locks (its record names a
 /// pull request) or has ended. A run that ended without a record did not start, and one whose
 /// record says it stopped is said with its reason: both exit 1.
-pub fn start_detached() -> Result<()> {
+pub fn start_detached(args: &[String]) -> Result<()> {
     let Some(dir) = runs_dir() else {
         anyhow::bail!("neither RUNS_DIR nor HOME is set: a detached run has no place for its log");
     };
@@ -808,12 +819,8 @@ pub fn start_detached() -> Result<()> {
     };
     let err = log.try_clone().context("duplicate the log handle")?;
     let exe = std::env::current_exe().context("find this cake program")?;
-    let args: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| a != "--detach")
-        .collect();
     let mut cmd = Command::new(&exe);
-    cmd.args(&args)
+    cmd.args(args)
         .env(ENV_ID, &id)
         .env(ENV_LOG, &out)
         .stdin(Stdio::null())
@@ -1019,6 +1026,20 @@ pub fn stop(want: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run's line says what it is for when the record has a why, and nothing more when not.
+    #[test]
+    fn a_runs_line_says_what_the_run_is_for() {
+        let mut v = json!({"id": "r1", "state": "done", "mode": "apply", "total": 1});
+        let without = line(&v, &|_| true);
+        assert!(without.starts_with("r1: done, apply, 0 landed"), "{without}");
+        v["why"] = json!("land/home-2467 (sign 76fe383e5916)");
+        let with = line(&v, &|_| true);
+        assert!(
+            with.starts_with("r1: done, apply, for: land/home-2467 (sign 76fe383e5916), 0 landed"),
+            "{with}"
+        );
+    }
 
     /// A pid is the run only while its start time is the one recorded: the same pid with another
     /// start time (a pid given again, as in a fresh container) is not, whatever it runs.
