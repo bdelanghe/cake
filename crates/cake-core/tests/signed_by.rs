@@ -236,6 +236,10 @@ impl World {
     fn sign_payload(&self, key: &Path, namespace: &str, payload: &[u8]) -> String {
         let file = self.dir.join(format!("payload-{namespace}"));
         std::fs::write(&file, payload).unwrap();
+        // ssh-keygen keeps an existing .sig (it asks before overwriting, and with no answer
+        // exits 0), so a second signing would read back the first signature
+        let sig = file.with_file_name(format!("payload-{namespace}.sig"));
+        let _ = std::fs::remove_file(&sig);
         let ok = Command::new(SSH_KEYGEN)
             .args(["-Y", "sign", "-n", namespace, "-f"])
             .arg(key)
@@ -243,7 +247,7 @@ impl World {
             .output()
             .unwrap();
         assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
-        std::fs::read_to_string(file.with_file_name(format!("payload-{namespace}.sig"))).unwrap()
+        std::fs::read_to_string(sig).unwrap()
     }
 
     /// An unsigned commit's raw object with `header` (whole lines, each ending in a newline) put
