@@ -712,6 +712,39 @@ pub fn live_run(repo: &str) -> Option<(String, u32)> {
     None
 }
 
+/// The pull requests of `owner` that a live `--apply` run of cake land is at now, as `repo#N`
+/// (from each record's `current`, `owner/repo#N`): the heads of the land queue, which the shop
+/// refresh keeps hot. A record the start-run wrapper writes for a landing script has no `current`
+/// (null), so it names nothing; the cake land that script starts writes its own record, which does.
+pub fn landing_heads(owner: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let Some(rd) = runs_dir().and_then(|d| std::fs::read_dir(d).ok()) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.extension().is_some_and(|x| x == "json") {
+            continue;
+        }
+        let Some(v) = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            continue;
+        };
+        if v["state"] != "running" || v["mode"] == "dry" || !record_alive(&v) {
+            continue;
+        }
+        let Some((o, head)) = v["current"].as_str().and_then(|c| c.split_once('/')) else {
+            continue;
+        };
+        if o.eq_ignore_ascii_case(owner) && head.contains('#') {
+            out.insert(head.to_string());
+        }
+    }
+    out
+}
+
 fn refusal(repo: &str, id: &str, pid: u32) -> anyhow::Error {
     anyhow::anyhow!(
         "refused: run {id} (pid {pid}) is already landing on {repo}. Check: cake runs   Stop: cake runs stop {id}; nothing was done"

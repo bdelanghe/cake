@@ -957,6 +957,37 @@ fn gh_graphql_heads(
     cake_gh::shop::heads_data(&v)
 }
 
+/// `cake shop`'s `counter` and `next` in `snapshot`, read through `client` for the plated repos in
+/// `read` (all of them when `read` is `None`, or when the `last` snapshot has no whole counter and
+/// next steps to keep), the rest kept from `last` ([`cake_gh::shop_since::counter_patch`]). A
+/// failed read is `counter_error` and `next_error`, as a whole read's is.
+#[allow(clippy::too_many_arguments)]
+fn counter_since(
+    snapshot: &mut serde_json::Value,
+    last: &serde_json::Value,
+    client: &cake_gh::client::Client,
+    owner: &str,
+    user: &str,
+    rows: &[cake_gh::shop::ShopRow],
+    no_wip: &[cake_gh::shop::NoWipRow],
+    read: Option<&std::collections::BTreeSet<String>>,
+) {
+    let plated = cake_gh::shop_since::plated(rows, no_wip);
+    let whole = last["next"].is_array() && last["counter_error"].is_null() && last["next_error"].is_null();
+    let kept = if whole { last["counter"].clone() } else { serde_json::Value::Null };
+    let fresh = cake_gh::shop_since::counter_fresh(&kept, &plated, read);
+    match cake_gh::shop::counter_and_steps(&mut |q: &serde_json::Value| gh_graphql(client, q), owner, &fresh, user) {
+        Ok((counter, next)) => {
+            snapshot["counter"] = cake_gh::shop_since::counter_patch(&kept, &plated, &fresh, &json!(counter));
+            snapshot["next"] = cake_gh::shop_since::counter_patch(&last["next"], &plated, &fresh, &json!(next));
+        }
+        Err(e) => {
+            snapshot["counter_error"] = json!(e.to_string());
+            snapshot["next_error"] = json!(e.to_string());
+        }
+    }
+}
+
 /// What is open on GitHub: recorded replies (`--open`: GET .../pulls?state=open, `--stacks`: GET
 /// .../stacks) or, without them, read through `client` (`--github`: gh, or a fakehub) for the
 /// branches `heads`. `None` when neither is given.
@@ -2351,7 +2382,11 @@ fn main() -> Result<()> {
         }
         Some("shop") => {
             // every repo of --owner that has --branch, against its default branch: read-only
-            let client = cake_gh::client::Client::ambient(&github_base(&args));
+            // Each run's reads name the hot tier to the cake hub; the cold repos and an event's read
+            // name their own (cake-gh shop_since.rs), so /_cake/spend can tell the tiers apart.
+            let github = github_base(&args);
+            let client = cake_gh::client::Client::ambient(&github).with_caller(cake_gh::shop_since::CALLER_HOT);
+            let cold_client = cake_gh::client::Client::ambient(&github).with_caller(cake_gh::shop_since::CALLER_COLD);
             let get = &mut |p: &str| gh_get(&client, p);
             // --repo o/r: that one repo only (never the owner's other repos, never `/user`), for a
             // token that sees only it (a workflow's own); the owner-wide reads below are skipped
@@ -2370,11 +2405,76 @@ fn main() -> Result<()> {
             // `no_wip`: the repos without the branch where the user has open PRs (work that is not a wip)
             // the repo listing is read once, for the rows and for `loose` below; --repo lists nothing
             let post = &mut |q: &serde_json::Value| gh_graphql_heads(&client, q);
-            let (rows, no_wip, listed) = if only.is_empty() {
+            // The snapshot at --out, which this run patches (shop_since.rs): only the repos something
+            // touched are read again. With none (or --full, another owner or branch, or rows an older
+            // cake wrote) every repo is read, and the run is a full sweep.
+            let out_prior: Option<serde_json::Value> = std::fs::read_to_string(arg(&args, "--out", ""))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+            let prior = out_prior
+                .as_ref()
+                .filter(|_| !args.iter().any(|a| a == "--full"))
+                .and_then(|p| cake_gh::shop_since::Prior::from_snapshot(p, &owner, &branch));
+            // --only owner/repo#N: an event names one pull request; its repo alone is read again and
+            // patched in. Where events should call it: the host loop (home's cake-shop-snapshot) when a
+            // land run's record or the CI facts change, in place of waiting for its interval.
+            let event_pr = arg(&args, "--only", "");
+            // the repos read again (`None`: all of them) and what this run saw, for the next one
+            let mut read: Option<std::collections::BTreeSet<String>> = None;
+            let mut seen: Option<cake_gh::shop_since::ShopSeen> = None;
+            let (rows, no_wip, listed) = if !event_pr.is_empty() {
+                if !only.is_empty() {
+                    bail!("--only patches an owner's snapshot and --repo reads one repo whole: give one of them");
+                }
+                let Some((name, _)) = cake_gh::shop_since::parse_only(&owner, &event_pr) else {
+                    bail!("--only takes owner/repo#N of --owner {owner}, got {event_pr:?}");
+                };
+                let Some(prior) = prior else {
+                    bail!("--only patches the snapshot at --out; there is none of {owner} {branch} to patch yet (a run without --only writes one)");
+                };
+                let ev = cake_gh::client::Client::ambient(&github).with_caller(cake_gh::shop_since::CALLER_EVENT);
+                let since = cake_gh::shop_since::shop_pr(
+                    &mut |p: &str| gh_get(&ev, p),
+                    &mut |q: &serde_json::Value| gh_graphql_heads(&ev, q),
+                    &owner,
+                    &branch,
+                    &user,
+                    &name,
+                    prior,
+                    ts,
+                )?;
+                eprintln!("cake shop: {owner}: {event_pr} read again, the rest kept");
+                read = since.read;
+                seen = Some(since.seen);
+                (since.rows, since.no_wip, vec![])
+            } else if only.is_empty() {
                 let listed = cake_gh::shop::repos(get, &owner, &user)?;
-                // one GraphQL read per 50 repos for the rest, never one REST call per repo
-                let (rows, no_wip) = cake_gh::shop::shop_of(post, &owner, &branch, &user, &listed)?;
-                (rows, no_wip, listed)
+                // hot whatever their age: his pull requests on the counter, and the heads running
+                // land runs are at (their run records)
+                let mut named = out_prior.as_ref().map(cake_gh::shop_since::on_the_counter).unwrap_or_default();
+                named.extend(runs::landing_heads(&owner));
+                let cold_secs = match arg(&args, "--cold-secs", "").as_str() {
+                    "" => cake_gh::shop_since::COLD_SECS,
+                    s => s.parse().map_err(|_| anyhow::anyhow!("--cold-secs takes a number of seconds"))?,
+                };
+                // one GraphQL read per 50 repos read again, never one REST call per repo
+                let since = cake_gh::shop_since::shop_since(
+                    get,
+                    post,
+                    &mut |q: &serde_json::Value| gh_graphql_heads(&cold_client, q),
+                    &owner,
+                    &branch,
+                    &user,
+                    &listed,
+                    prior,
+                    &named,
+                    ts,
+                    cold_secs,
+                )?;
+                eprintln!("{}", since.line(&owner, listed.len()));
+                read = since.read;
+                seen = Some(since.seen);
+                (since.rows, since.no_wip, listed)
             } else {
                 (cake_gh::shop::shop_one(get, post, &only, &branch, &user)?, vec![], vec![])
             };
@@ -2388,9 +2488,13 @@ fn main() -> Result<()> {
             if let Some(s) = cake_gh::client::stale_since() {
                 snapshot["stale_since"] = json!(s);
             }
+            if let Some(seen) = &seen {
+                snapshot["shop_seen"] = json!(seen);
+            }
             // --repo: the bakehouse, eaten, loose and counter read the whole owner; a token that sees
-            // one repo cannot, and a published snapshot names no other repo
-            if only.is_empty() {
+            // one repo cannot, and a published snapshot names no other repo. An event's run (--only)
+            // reads one repo: it keeps the last snapshot's owner-wide parts (below).
+            if only.is_empty() && event_pr.is_empty() {
                 let policy = cake_gh::bakehouse::Policy {
                     no_forks: args.iter().any(|a| a == "--no-forks"),
                     no_mirrors: args.iter().any(|a| a == "--no-mirrors"),
@@ -2442,23 +2546,21 @@ fn main() -> Result<()> {
                 // `next`: from the same reads, the next step of each of his open pull requests in
                 // those repos, named by Changeling's section; on failure `next_error`, so a reader
                 // can tell a failed read from nothing to do.
-                let mut plated: Vec<String> = rows.iter().filter(|r| r.prs_ready > 0).map(|r| r.repo.clone()).collect();
-                plated.extend(no_wip.iter().filter(|r| r.pulls.iter().any(|p| !p.draft)).map(|r| r.repo.clone()));
-                match cake_gh::shop::counter_and_steps(
-                    &mut |q: &serde_json::Value| gh_graphql(&client, q),
-                    &owner,
-                    &plated,
-                    &user,
-                ) {
-                    Ok((counter, next)) => {
-                        snapshot["counter"] = json!(counter);
-                        snapshot["next"] = json!(next);
-                    }
-                    Err(e) => {
-                        snapshot["counter_error"] = json!(e.to_string());
-                        snapshot["next_error"] = json!(e.to_string());
+                // Only the plated repos read again are asked; the others keep the last snapshot's rows.
+                let last = out_prior.clone().unwrap_or_default();
+                counter_since(&mut snapshot, &last, &client, &owner, &user, &rows, &no_wip, read.as_ref());
+            } else if !event_pr.is_empty()
+                && let Some(last) = &out_prior
+            {
+                // an event's run: the owner-wide parts stay the last snapshot's, and the counter and
+                // next steps are read again for the one repo when it is plated
+                for k in ["bakehouse", "eaten", "eaten_more", "eaten_error", "loose", "loose_seen", "loose_error"] {
+                    if !last[k].is_null() {
+                        snapshot[k] = last[k].clone();
                     }
                 }
+                let ev = cake_gh::client::Client::ambient(&github).with_caller(cake_gh::shop_since::CALLER_EVENT);
+                counter_since(&mut snapshot, last, &ev, &owner, &user, &rows, &no_wip, read.as_ref());
             }
             let html_path = arg(&args, "--html", "");
             if !html_path.is_empty() {
