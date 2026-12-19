@@ -57,28 +57,59 @@ pub struct Pin {
     pub pr: Option<u64>,
 }
 
-/// The pins directory, first set (and not blank) wins:
-/// 1. `CAKE_SIGN_PINS` (cake's own, for a test or another chitin);
-/// 2. `$CHITIN_STATE_DIR/pins`;
-/// 3. `$XDG_STATE_HOME/chitin/pins`;
-/// 4. `$HOME/.local/state/chitin/pins`.
+/// The pins directory:
+/// 1. `CAKE_SIGN_PINS` (cake's own, for a test or another chitin), when set and not blank;
+/// 2. else `pins` in chitin's state directory, found exactly as chitin finds it
+///    ([`chitin_state_dir`]).
 ///
-/// 2 to 4 are where chitin writes them: `stateDir()` in chitin's src/paths.ts is
-/// `CHITIN_STATE_DIR`, else `join(XDG_STATE_HOME || join(homedir(), ".local/state"), "chitin")`,
-/// and src/pin-records.ts puts the pins in `join(stateDir(), "pins")`. `None` when none of
-/// them nor `HOME` is set.
+/// chitin's src/pin-records.ts puts the pins in `join(stateDir(), "pins")`. `None` only when no
+/// home directory can be found either.
 pub fn dir() -> Option<PathBuf> {
-    dir_from(|k| std::env::var(k).ok())
+    dir_from(|k| std::env::var(k).ok(), home)
 }
 
-/// [`dir`], with the environment read through `get`.
-fn dir_from(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let set = |k: &str| get(k).filter(|v| !v.trim().is_empty());
-    set(ENV)
+/// [`dir`], with the environment read through `get` and the home directory through `home`.
+fn dir_from(
+    get: impl Fn(&str) -> Option<String>,
+    home: impl Fn() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    get(ENV)
+        .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| set("CHITIN_STATE_DIR").map(|d| Path::new(&d).join("pins")))
-        .or_else(|| set("XDG_STATE_HOME").map(|d| Path::new(&d).join("chitin/pins")))
-        .or_else(|| set("HOME").map(|h| Path::new(&h).join(".local/state/chitin/pins")))
+        .or_else(|| chitin_state_dir_from(get, home).map(|d| d.join("pins")))
+}
+
+/// chitin's state directory, as chitin's `stateDir()` in src/paths.ts finds it:
+/// `process.env.CHITIN_STATE_DIR` if truthy, else
+/// `join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "chitin")`.
+///
+/// So, exactly as chitin (measured under bun, which runs chitin, 2026-12-19):
+/// - a variable set to the empty string is not set (JavaScript's `||` and truthiness);
+/// - a variable set to blanks only IS set, and used as it is, a relative path of blanks
+///   (`CHITIN_STATE_DIR=" "` is `" /pins"`; `XDG_STATE_HOME=" "` is `" /chitin/pins"`);
+/// - `homedir()` is `HOME` when set and not empty (blanks kept), else the account's home from
+///   the password database, which is what Rust's `std::env::home_dir` gives too ([`home`]).
+pub fn chitin_state_dir() -> Option<PathBuf> {
+    chitin_state_dir_from(|k| std::env::var(k).ok(), home)
+}
+
+fn chitin_state_dir_from(
+    get: impl Fn(&str) -> Option<String>,
+    home: impl Fn() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let set = |k: &str| get(k).filter(|v| !v.is_empty());
+    set("CHITIN_STATE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| set("XDG_STATE_HOME").map(|d| Path::new(&d).join("chitin")))
+        .or_else(|| home().map(|h| h.join(".local/state/chitin")))
+}
+
+/// The home directory as node's and bun's `os.homedir()` give it: `HOME` when set and not empty,
+/// else the password database's entry for this user. Rust's `std::env::home_dir` does exactly
+/// that since Rust 1.85 (its deprecation note predates the fix).
+#[allow(deprecated)]
+pub fn home() -> Option<PathBuf> {
+    std::env::home_dir()
 }
 
 /// Seconds since the epoch of an RFC 3339 time (`2026-12-19T05:00:00Z`, fractions and offsets
@@ -347,6 +378,45 @@ fn refuse_at(
     Ok(())
 }
 
+/// [`refuse`] for a sign's own lander, once it has checked its own sign's pins itself (cake
+/// land's proof, crates/cake/src/land_prs.rs, holds the head to the pin or to a commit it signed
+/// in the pin's place): a live pin of any OTHER sign on `branch`, or on `lease` as its head,
+/// refuses. `own`'s pins are passed over here, never treated as open.
+pub fn refuse_others(what: &str, repo: &str, branch: &str, lease: &str, own: &str) -> Result<()> {
+    match dir() {
+        Some(d) => refuse_others_at(&d, now(), what, repo, branch, lease, own),
+        None => Ok(()),
+    }
+}
+
+fn refuse_others_at(
+    dir: &Path,
+    now: i64,
+    what: &str,
+    repo: &str,
+    branch: &str,
+    lease: &str,
+    own: &str,
+) -> Result<()> {
+    let (repo, branch) = (repo_key(repo), branch_key(branch));
+    let lease = lease.trim().to_ascii_lowercase();
+    for p in live(dir, now)? {
+        let on_branch = p.branch.as_deref() == Some(branch);
+        let on_head = !lease.is_empty() && lease == p.head;
+        if p.sign == own || p.repo != repo || !(on_branch || on_head) {
+            continue;
+        }
+        bail!(
+            "{what}: {repo} {branch} is pinned by sign {} ({}) at {}, and no push moves a branch or head a live sign pins. Withdraw the sign, or wait for it to run (its lander is the one writer, with --approval {}); nothing was sent",
+            p.sign,
+            p.state,
+            p.head,
+            p.sign
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,7 +435,15 @@ mod tests {
         let at = |env: &[(&str, &str)]| {
             let env: Vec<(String, String)> =
                 env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-            dir_from(move |k| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+            let home = env.iter().find(|(n, _)| n == "HOME").map(|(_, v)| v.clone());
+            dir_from(
+                move |k| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()),
+                // std::env::home_dir: HOME when set and not empty, else the password database
+                move || match &home {
+                    Some(h) if !h.is_empty() => Some(PathBuf::from(h)),
+                    _ => Some(PathBuf::from("/pw")),
+                },
+            )
         };
         let all = [
             ("CAKE_SIGN_PINS", "/c"),
@@ -377,12 +455,38 @@ mod tests {
         assert_eq!(at(&all[1..]), Some(PathBuf::from("/s/pins")));
         assert_eq!(at(&all[2..]), Some(PathBuf::from("/x/chitin/pins")));
         assert_eq!(at(&all[3..]), Some(PathBuf::from("/h/.local/state/chitin/pins")));
-        // a blank one is not set
-        assert_eq!(
-            at(&[("CHITIN_STATE_DIR", " "), ("XDG_STATE_HOME", ""), ("HOME", "/h")]),
-            Some(PathBuf::from("/h/.local/state/chitin/pins"))
-        );
-        assert_eq!(at(&[]), None);
+        assert_eq!(at(&[]), Some(PathBuf::from("/pw/.local/state/chitin/pins")));
+    }
+
+    /// F5 (g): empty and blank values resolve as chitin resolves them, measured under bun with
+    /// chitin's own `stateDir()` (src/paths.ts) on 2026-12-19:
+    /// - `CHITIN_STATE_DIR=""` → the next rule; `CHITIN_STATE_DIR=" "` → `" /pins"`;
+    /// - `XDG_STATE_HOME=""` → the next rule; `XDG_STATE_HOME=" "` → `" /chitin/pins"`;
+    /// - `HOME=""` or unset → the password database's home; `HOME=" "` → `" /.local/state/chitin/pins"`.
+    /// Cake's own `CAKE_SIGN_PINS`, blank, is not set (it falls through to chitin's directory).
+    #[test]
+    fn empty_and_blank_values_resolve_as_chitins_do() {
+        let at = |env: &[(&str, &str)]| {
+            let env: Vec<(String, String)> =
+                env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let home = env.iter().find(|(n, _)| n == "HOME").map(|(_, v)| v.clone());
+            dir_from(
+                move |k| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()),
+                move || match &home {
+                    Some(h) if !h.is_empty() => Some(PathBuf::from(h)),
+                    _ => Some(PathBuf::from("/pw")),
+                },
+            )
+        };
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(at(&[("CHITIN_STATE_DIR", ""), ("HOME", "/h")]), p("/h/.local/state/chitin/pins"));
+        assert_eq!(at(&[("CHITIN_STATE_DIR", " "), ("HOME", "/h")]), p(" /pins"));
+        assert_eq!(at(&[("XDG_STATE_HOME", ""), ("HOME", "/h")]), p("/h/.local/state/chitin/pins"));
+        assert_eq!(at(&[("XDG_STATE_HOME", " "), ("HOME", "/h")]), p(" /chitin/pins"));
+        assert_eq!(at(&[("HOME", "")]), p("/pw/.local/state/chitin/pins"));
+        assert_eq!(at(&[("HOME", " ")]), p(" /.local/state/chitin/pins"));
+        assert_eq!(at(&[("CAKE_SIGN_PINS", " "), ("CHITIN_STATE_DIR", "/s")]), p("/s/pins"));
+        assert_eq!(at(&[("CAKE_SIGN_PINS", ""), ("CHITIN_STATE_DIR", "/s")]), p("/s/pins"));
     }
 
     fn pins(records: &[(&str, &str)]) -> tempfile::TempDir {
@@ -477,6 +581,26 @@ mod tests {
         assert!(e.contains("only the pinned head is replaced"), "{e}");
         // naming another sign is no key
         assert!(refuse_in(d.path(), "cake land", "bdelanghe/home", "fix/x", H, Some("s2")).is_err());
+    }
+
+    /// The proof's lock part under a sign: the sign's own pins are passed over (the proof holds
+    /// them to the pin itself), and any other live sign on the branch, or on the head with the
+    /// branch unknown, refuses.
+    #[test]
+    fn another_signs_pin_refuses_the_lander_and_its_own_is_passed_over() {
+        let other_on_head = rec("s2", "approved", Value::Null, LATER);
+        let d = pins(&[("s1.json", &one("s1", "running")), ("s2.json", &other_on_head)]);
+        let at = |branch: &str, lease: &str, own: &str| {
+            refuse_others_at(d.path(), 0, "cake land", "bdelanghe/home", branch, lease, own)
+        };
+        // s1's own branch at a head nobody else pins: its own pin is not this check's
+        at("fix/x", OTHER, "s1").unwrap();
+        // s2 pins H with its branch unknown: refused on any branch, under any other sign
+        let e = at("fix/y", H, "s1").unwrap_err().to_string();
+        assert!(e.contains("pinned by sign s2"), "{e}");
+        // s1's branch, by name, refuses the lander of s2
+        let e = at("fix/x", OTHER, "s2").unwrap_err().to_string();
+        assert!(e.contains("pinned by sign s1"), "{e}");
     }
 
     #[test]

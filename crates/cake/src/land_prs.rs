@@ -62,7 +62,7 @@ pub const CONFLICT: &str = "conflict";
 pub const STOPPED: &str = "stopped";
 pub const NOT_REACHED: &str = "not-reached";
 
-const USAGE: &str = "usage: cake land --queue <file.toml> [--approval ID] [--chitin PATH] [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--approval ID] [--chitin PATH] [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]\n\n--approval ID: Bobby's sign. Its text ends in one block, and nothing follows it, not even a line end:\n  cake-land/v1\n  approval: ID\n  operation: land\n  mode: stacked|one-at-a-time\n  lander-sha256: <64 hex>\n  expires: YYYY-MM-DDTHH:MM:SSZ\n  pin: owner/name#N@<40 hex>   (one per pull request, in queue order)\n  end cake-land/v1\nEach field is checked by equality: the id, land, this run's mode, a time before expires, and exactly the queue's pins in its order. The pins record and chitin's reading of the block must match too. Every pin is read fresh from GitHub, open or merged at its head, before the spend and again after it. After the spend the land goes by the pins record read back, branch included. Before every push, ref write and merge, after any wait, the void list and the pins record are read again: a void, withdrawn or lapsed sign writes nothing more. A head is the pin, or a commit this run signed. A dry run makes every check but the spend. A stop after the spend costs the sign. The limits are in docs/reference.md, \"Stated limits of --approval\".";
+const USAGE: &str = "usage: cake land --queue <file.toml> [--approval ID] [--chitin PATH] [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--approval ID] [--chitin PATH] [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]\n\n--approval ID: Bobby's sign. Its text ends in one block, and nothing follows it, not even a line end:\n  cake-land/v1\n  approval: ID\n  operation: land\n  mode: stacked|one-at-a-time\n  lander-sha256: <64 hex>\n  expires: YYYY-MM-DDTHH:MM:SSZ\n  pin: owner/name#N@<40 hex>   (one per pull request, in queue order)\n  end cake-land/v1\nEach field is checked by equality: the id, land, this run's mode, a time before expires, and exactly the queue's pins in its order. The pins record and chitin's reading of the block must match too. Every pin is read fresh from GitHub, open or merged at its head, before the spend and again after it. After the spend the land goes by the pins record read back, branch included. Every write (the push, each scratch-branch write, the repoint, the ready mark, the merge) takes a proof made just before it: the sign not void, its pins record running and not expired, its signed block not expired, the head the pin or a commit this run signed, and no other live sign pinning the branch or the head. Under --approval no heads record or --heads-from chooses a merge base, and a signed text cake has spent once (CAKE_SPENT_SIGNS) is refused. A dry run makes every check but the spend. A stop after the spend costs the sign. The limits are in docs/reference.md, \"Stated limits of --approval\".";
 
 // ---------------------------------------------------------------- who signs
 
@@ -652,17 +652,12 @@ fn not_void_now(id: &str) -> Result<()> {
 /// The executor name cake spends a sign under (`chitin intent verify --consume`).
 const CONSUMER: &str = "cake-land";
 
-/// From chitin/src/paths.ts. The text is used only if its digest matches the verifier's verdict.
+/// chitin's `approved/<id>.json`, in chitin's state directory as chitin/src/paths.ts finds it
+/// ([`sign_lock::chitin_state_dir`]: an empty value is unset, a blank one is used as it is).
+/// The text is used only if its digest matches the verifier's verdict.
 fn approval_text(id: &str) -> Result<String> {
-    let env = |key| {
-        std::env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let state = env("CHITIN_STATE_DIR")
-        .or_else(|| env("XDG_STATE_HOME").map(|p| p.join("chitin")))
-        .or_else(|| env("HOME").map(|p| p.join(".local/state/chitin")))
-        .context("cannot locate chitin's approval records")?;
+    let state =
+        sign_lock::chitin_state_dir().context("cannot locate chitin's approval records")?;
     let path = state.join("approved").join(format!("{id}.json"));
     let record: Value = serde_json::from_slice(&std::fs::read(&path)?)
         .with_context(|| format!("parse {}", path.display()))?;
@@ -930,6 +925,12 @@ fn spend_approval(
             "chitin spent a sign whose id, signer or text differs from the one verified".into(),
         ));
     }
+    // cake's own ledger: a signed text cake has spent once is never spent again, whatever
+    // chitin's consume marker and pins record say now (a restored chitin state, an ABA replay)
+    if let Err(e) = spend_once(id, &verified.text_sha256) {
+        settle(chitin, id, "refused", "cake's spent ledger already holds this signed text", rec);
+        return Err(refuse(format!("spent at chitin, but {e:#}")));
+    }
     // voided after the verify: the void list is read again now that the spend has returned
     if let Err(e) = not_void_now(id) {
         settle(chitin, id, "refused", "voided before cake land began", rec);
@@ -943,6 +944,55 @@ fn spend_approval(
             settle(chitin, id, "refused", "cake land refused its sign on the read-back", rec);
             Err(refuse(format!("spent at chitin, but {e:#}")))
         }
+    }
+}
+
+/// cake's ledger of the signed texts it has spent: `CAKE_SPENT_SIGNS`, else
+/// `$XDG_STATE_HOME/cake/spent-signs`, else `~/.local/state/cake/spent-signs` (an empty value is
+/// unset). One file per text, named by its sha256 and made with `create_new`, so of two lands
+/// that spend one text, one makes the file and the other refuses. It lives outside chitin's state,
+/// so a restore of chitin's consume marker and pins record does not reopen a spent text; it is
+/// written by the same Unix user, so it is no bar to one that restores both.
+fn spent_signs_dir() -> Result<PathBuf> {
+    let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = set("CAKE_SPENT_SIGNS") {
+        return Ok(dir);
+    }
+    if let Some(xdg) = set("XDG_STATE_HOME") {
+        return Ok(xdg.join("cake/spent-signs"));
+    }
+    sign_lock::home()
+        .map(|h| h.join(".local/state/cake/spent-signs"))
+        .context("cannot locate cake's spent-signs ledger (no home directory)")
+}
+
+/// Record `text_sha256` as spent by sign `id`; refuses a text already recorded.
+fn spend_once(id: &str, text_sha256: &str) -> Result<()> {
+    if text_sha256.len() != 64 || !text_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("the digest of its signed text is not a sha256");
+    }
+    let dir = spent_signs_dir()?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let path = dir.join(text_sha256);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut f) => {
+            use std::io::Write as _;
+            f.write_all(format!("{id} {}\n", utc(now())).as_bytes())
+                .with_context(|| format!("write {}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let was = std::fs::read_to_string(&path).unwrap_or_default();
+            bail!(
+                "cake's spent ledger ({}) already holds its signed text ({}): a signed text is spent once",
+                path.display(),
+                was.trim()
+            )
+        }
+        Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
     }
 }
 
@@ -1890,7 +1940,8 @@ struct Hub {
 }
 
 impl Hub {
-    fn send(&self, method: &str, path: String, body: Value) -> Result<(u16, Value)> {
+    /// The one call to GitHub; used by [`Hub::read`] (GET) and [`Hub::write`] (a proof) alone.
+    fn call(&self, method: &str, path: String, body: Value) -> Result<(u16, Value)> {
         cake_gh::client::send(
             &self.base,
             &cake_gh::Request {
@@ -1902,8 +1953,28 @@ impl Hub {
         )
     }
 
+    /// A read, with GitHub's status.
+    fn read(&self, path: &str) -> Result<(u16, Value)> {
+        self.call("GET", path.to_string(), Value::Null)
+    }
+
+    /// Every write to GitHub (a ref, a commit, a PATCH, a mutation, a merge): it takes a proof
+    /// made just before it for `branch` at `head`, and uses it up.
+    fn write(
+        &self,
+        fresh: proof::Fresh,
+        branch: &str,
+        head: &str,
+        method: &str,
+        path: String,
+        body: Value,
+    ) -> std::result::Result<(u16, Value), Stop> {
+        fresh.spend(branch, head)?;
+        Ok(self.call(method, path, body)?)
+    }
+
     fn get(&self, path: &str) -> Result<Value> {
-        let (st, v) = self.send("GET", path.to_string(), Value::Null)?;
+        let (st, v) = self.read(path)?;
         if st >= 300 {
             bail!("GET {path} -> {st}: {v}");
         }
@@ -1969,6 +2040,160 @@ fn unverified(sha: &str, reason: &str) -> Stop {
     ))
 }
 
+// ---------------------------------------------------------------- the proof a write is fresh
+
+/// The proof every write of a land takes. A write that changes GitHub (`Hub::write`) or pushes
+/// (`Land::push_signed`) takes a [`proof::Fresh`] BY VALUE, and [`proof::prove`] is the only
+/// function that makes one, so a write without the checks made just before it does not compile,
+/// and one proof is one write.
+mod proof {
+    use super::{Record, Stop, approval_text, land_block, not_void_now, short, sign_lock, stopped};
+
+    /// Proof, made a moment ago, that ONE write to `branch` at `head` may go. Not `Clone`, not
+    /// `Copy`, no `Default`; its fields are private to this module and [`prove`] alone makes one.
+    #[must_use = "a proof is made for one write: give it to that write"]
+    pub(super) struct Fresh {
+        branch: String,
+        head: String,
+        step: String,
+    }
+
+    impl Fresh {
+        /// Used up by the write it was made for, which must be `branch` at `head`: a proof made
+        /// for one branch or head is no proof for another.
+        pub(super) fn spend(self, branch: &str, head: &str) -> Result<(), Stop> {
+            if self.branch == sign_lock::branch_key(branch)
+                && self.head == head.trim().to_ascii_lowercase()
+            {
+                return Ok(());
+            }
+            Err(stopped(format!(
+                "a proof made {} for {} at {} was offered to a write of {} at {}; nothing was sent",
+                self.step,
+                self.branch,
+                short(&self.head),
+                branch,
+                short(head)
+            )))
+        }
+    }
+
+    /// The sign a land carries out (`--approval`), as verified: its id and the sha256 of the
+    /// signed text chitin verified and spent.
+    pub(super) struct Sign<'a> {
+        pub(super) id: &'a str,
+        pub(super) text_sha256: &'a str,
+    }
+
+    /// Everything a write needs, checked at once and read fresh, every time:
+    /// - under a sign: the void list does not name it; its pins record reads `running` and has
+    ///   not expired; its signed text is still the one verified (sha256), and the block in it
+    ///   names this sign and has not expired (`expires`, the signed one, whatever the record
+    ///   says); where the sign pins `branch` or `head`, `head` is the pinned head or a commit
+    ///   this run signed in its place (`signed_now`); and no OTHER live sign pins `branch`, or
+    ///   `head` on any branch ([`sign_lock::refuse_others`]);
+    /// - without a sign: no live sign pins `branch`, or `head` on any branch
+    ///   ([`sign_lock::refuse`]).
+    ///
+    /// `head` is what the write leases or writes at: a head that is not a full commit id (one
+    /// that could not be known) is refused.
+    pub(super) fn prove(
+        sign: Option<Sign<'_>>,
+        repo: &str,
+        signed_now: &[Record],
+        step: &str,
+        branch: &str,
+        head: &str,
+    ) -> Result<Fresh, Stop> {
+        let head = head.trim().to_ascii_lowercase();
+        let branch = sign_lock::branch_key(branch).to_string();
+        if branch.is_empty() || !cake_core::trunk::is_commit_id(&head) {
+            return Err(stopped(format!(
+                "the head of {} is not known {step}, so nothing is written there",
+                if branch.is_empty() { "the branch" } else { branch.as_str() }
+            )));
+        }
+        let what = format!("cake land ({step})");
+        match sign {
+            None => sign_lock::refuse(&what, repo, &branch, &head, None)
+                .map_err(|e| stopped(format!("{e:#}")))?,
+            Some(s) => {
+                let pins = live(&s, step)?;
+                let repo_key = sign_lock::repo_key(repo);
+                for p in pins.iter().filter(|p| {
+                    p.repo == repo_key
+                        && (p.branch.as_deref() == Some(branch.as_str()) || p.head == head)
+                }) {
+                    let replaced = signed_now
+                        .iter()
+                        .any(|r| Some(r.pr) == p.pr && r.original == p.head && r.signed == head);
+                    if p.head != head && !replaced {
+                        return Err(stopped(format!(
+                            "approval {}: it pins {branch} at {} for #{}, and this write ({step}) is at {}, neither that head nor a commit this run signed in its place; nothing was sent",
+                            s.id,
+                            short(&p.head),
+                            p.pr.unwrap_or_default(),
+                            short(&head)
+                        )));
+                    }
+                }
+                sign_lock::refuse_others(&what, repo, &branch, &head, s.id)
+                    .map_err(|e| stopped(format!("{e:#}")))?;
+            }
+        }
+        Ok(Fresh {
+            branch,
+            head,
+            step: step.to_string(),
+        })
+    }
+
+    /// The sign is still live, read now: not void, its record `running` and not expired, its
+    /// signed text the one verified and its block not expired. The record's pins.
+    fn live(s: &Sign<'_>, step: &str) -> Result<Vec<sign_lock::Pin>, Stop> {
+        let id = s.id;
+        not_void_now(id).map_err(|e| {
+            stopped(format!(
+                "{e:#}; it was voided during the run, so nothing more is pushed or merged under it ({step})"
+            ))
+        })?;
+        let gone = |why: String| {
+            stopped(format!(
+                "approval {id}: {why} {step}, so nothing more is pushed or merged under it"
+            ))
+        };
+        let r = match sign_lock::read(id) {
+            Ok(Some(r)) if r.state == "running" && !r.expired => r,
+            Ok(Some(r)) => {
+                return Err(gone(format!(
+                    "its pins record reads {}{}",
+                    r.state,
+                    if r.expired { " (expired)" } else { "" }
+                )));
+            }
+            Ok(None) => return Err(gone("its pins record is gone".to_string())),
+            Err(e) => return Err(gone(format!("its pins record cannot be read ({e:#})"))),
+        };
+        let text = approval_text(id)
+            .map_err(|e| gone(format!("its signed text cannot be read ({e:#})")))?;
+        if cake_core::pins::sha256(&text) != s.text_sha256 {
+            return Err(gone("its signed text is not the one verified".to_string()));
+        }
+        let block = land_block::parse(&text)
+            .map_err(|e| gone(format!("its signed block cannot be read ({e})")))?;
+        if block.approval != id {
+            return Err(gone(format!(
+                "its signed block names approval {}",
+                block.approval
+            )));
+        }
+        if sign_lock::now() >= block.expires_at {
+            return Err(gone(format!("its signed block expired at {}", block.expires)));
+        }
+        Ok(r.pins)
+    }
+}
+
 /// One commit to sign: the pull request's change as a tree on a trunk.
 #[derive(Debug, Clone)]
 struct Built {
@@ -2029,6 +2254,9 @@ struct Land {
     under: Option<String>,
     approval_signer: Option<String>,
     approval_pins: Option<Vec<sign_lock::Pin>>,
+    /// the sha256 of the signed text verified (`--approval`): every proof reads the text again
+    /// and holds it to this
+    approval_sha256: Option<String>,
     /// who signs (`--signer`)
     signer: Signer,
     /// the account gh acts as, with `--signer github` (GitHub signs as it)
@@ -2075,43 +2303,31 @@ impl Land {
         }
     }
 
-    /// Under `--approval`, the sign this run carries out is still live: the void list does not
-    /// name it, and its pins record reads `running` and has not expired. Both are read fresh
-    /// immediately before each write, after any wait (a signature, a check wait, a sleep), so a
-    /// sign voided, withdrawn or lapsed mid-run stops the run there, with nothing more pushed,
-    /// written or merged under it. The writes, each preceded by this check:
-    /// - `sign_and_push`: before the signature, and again after it, right before the git push
-    ///   (with the branch lock read again too);
-    /// - `github_commit`: before the stale scratch branch's DELETE, the scratch ref's POST, the
-    ///   `createCommitOnBranch` mutation and the cleanup DELETE (each with the scratch branch's
-    ///   lock read again, by name);
-    /// - `repoint`: before the PATCH of the pull request's base;
-    /// - `mark_ready`: before the `markPullRequestReadyForReview` mutation;
-    /// - `merge`: before the PUT merge.
-    fn fresh(&self, before: &str) -> std::result::Result<(), Stop> {
-        let Some(id) = &self.under else {
-            return Ok(());
+    /// The proof one write needs ([`proof::prove`]), made now for `branch` at `head`: under
+    /// `--approval` every check of the sign (void list, pins record, signed expiry, its pins)
+    /// and of every other live sign's lock; without it, the lock alone. The writes that take
+    /// one (each by value, so none can be written without it):
+    /// - `push_signed`: the git push of the signed commit, after the signature;
+    /// - `github_commit`: the stale scratch branch's DELETE, the scratch ref's POST, the
+    ///   `createCommitOnBranch` mutation and the cleanup DELETE, each at the scratch branch's
+    ///   head (read, or known: the parent, then the commit GitHub made);
+    /// - `repoint`: the PATCH of the pull request's base;
+    /// - `mark_ready`: the `markPullRequestReadyForReview` mutation;
+    /// - `merge`: the PUT merge.
+    fn proof(&self, step: &str, branch: &str, head: &str) -> std::result::Result<proof::Fresh, Stop> {
+        let sign = match (&self.under, &self.approval_sha256) {
+            (Some(id), Some(sha)) => Some(proof::Sign {
+                id,
+                text_sha256: sha,
+            }),
+            (Some(id), None) => {
+                return Err(stopped(format!(
+                    "approval {id}: the digest of its verified text is not known {step}; nothing is written"
+                )));
+            }
+            (None, _) => None,
         };
-        not_void_now(id).map_err(|e| {
-            stopped(format!(
-                "{e:#}; it was voided during the run, so nothing more is pushed or merged under it ({before})"
-            ))
-        })?;
-        let gone = |why: String| {
-            stopped(format!(
-                "approval {id}: {why} {before}, so nothing more is pushed or merged under it"
-            ))
-        };
-        match sign_lock::read(id) {
-            Ok(Some(r)) if r.state == "running" && !r.expired => Ok(()),
-            Ok(Some(r)) => Err(gone(format!(
-                "its pins record reads {}{}",
-                r.state,
-                if r.expired { " (expired)" } else { "" }
-            ))),
-            Ok(None) => Err(gone("its pins record is gone".to_string())),
-            Err(e) => Err(gone(format!("its pins record cannot be read ({e:#})"))),
-        }
+        proof::prove(sign, &self.hub.repo, &self.signed_now, step, branch, head)
     }
 
     /// With `--approval`: each pull request the sign pins, read fresh from GitHub, is open at
@@ -2473,21 +2689,15 @@ impl Land {
         onto: &str,
         built: &Built,
     ) -> std::result::Result<String, Stop> {
-        // a sign voided since the run began signs and pushes nothing more
-        self.fresh("before the signature").map_err(|s| acting(s.detail))?;
+        // a sign voided, withdrawn or lapsed since the run began, or a branch or head another
+        // live sign pins, costs no signature: the proof the push will need is made now as well,
+        // and used up here (the push makes its own, after the signature)
+        self.proof("before the signature", &view.branch, head)
+            .and_then(|fresh| fresh.spend(&view.branch, head))
+            .map_err(|s| acting(s.detail))?;
         // a branch the guard would refuse costs no signature
         trunk::refuse("cake land", &view.branch, &self.trunks)
             .map_err(|e| acting(format!("{e:#}")))?;
-        // nor a branch a live sign pins: it moves only under that sign (`--approval`), from
-        // exactly the head the sign pins (cake_core::sign_lock)
-        cake_core::sign_lock::refuse(
-            "cake land",
-            &self.hub.repo,
-            &view.branch,
-            head,
-            self.under.as_deref(),
-        )
-        .map_err(|e| acting(format!("{e:#}")))?;
         let text = self
             .message_for(n, &view.title, head, onto, &built.base)
             .map_err(|e| acting(format!("{e:#}")))?;
@@ -2536,26 +2746,35 @@ impl Land {
             signed: signed.clone(),
         });
         self.note(n, head);
-        // the signature may have waited on a person or a key: the sign and the branch lock are
-        // read again now, right before the push
-        self.fresh("before the push").map_err(|s| {
+        // the signature may have waited on a person or a key: the whole proof is made again now,
+        // right before the push, and the push takes it
+        let fresh = self.proof("before the push", &view.branch, head).map_err(|s| {
             acting(format!("{}; the signed commit {} was not pushed", s.detail, short(&signed)))
         })?;
-        cake_core::sign_lock::refuse(
-            "cake land",
-            &self.hub.repo,
-            &view.branch,
-            head,
-            self.under.as_deref(),
-        )
-        .map_err(|e| acting(format!("{e:#}")))?;
+        self.push_signed(fresh, view, head, &signed)?;
+        self.audit_after(n, "pushed", head, &signed, &view.branch);
+        self.rec.phase(runs::PUSHED);
+        eprintln!("{n}: sent {} to {}", short(&signed), view.branch);
+        Ok(signed)
+    }
+
+    /// THE push of a land: the signed commit to the pull request's branch, with a lease on
+    /// `head`. It takes the proof made for that branch at that head, by value.
+    fn push_signed(
+        &self,
+        fresh: proof::Fresh,
+        view: &View,
+        head: &str,
+        signed: &str,
+    ) -> std::result::Result<(), Stop> {
+        fresh.spend(&view.branch, head).map_err(|s| acting(s.detail))?;
         let args = trunk::commit_push_args(
             "cake land",
             &trunk::Push {
                 remote: "origin",
                 branch: &view.branch,
                 lease: head,
-                source: &signed,
+                source: signed,
             },
             &self.trunks,
         )
@@ -2587,10 +2806,7 @@ impl Land {
                 )
             }));
         }
-        self.audit_after(n, "pushed", head, &signed, &view.branch);
-        self.rec.phase(runs::PUSHED);
-        eprintln!("{n}: sent {} to {}", short(&signed), view.branch);
-        Ok(signed)
+        Ok(())
     }
 
     /// `git diff-tree -r -z --no-renames old new`, as git wrote it.
@@ -2639,24 +2855,30 @@ impl Land {
         let scratch = format!("cake-land/github-sign/{n}-{}", short(parent));
         let refs = format!("/repos/{}/git/refs", self.hub.repo);
         let gone = format!("{refs}/heads/{scratch}");
-        // Before each write to the scratch branch: the sign still live, and no live sign pins
-        // the scratch branch by name, at any head (no lease: whatever it points at now is
-        // unknown here), each read fresh.
-        let guard = |step: &str| -> Result<()> {
-            self.fresh(step).map_err(|s| anyhow::anyhow!(s.detail))?;
-            cake_core::sign_lock::refuse(
-                &format!("cake land (scratch branch, {step})"),
-                &self.hub.repo,
-                &scratch,
-                "",
-                None,
-            )
+        // Each write to the scratch branch takes a proof made just before it for the scratch
+        // branch AT ITS HEAD (read from GitHub, or known: the parent the ref is made at and the
+        // commit is made on, then the commit GitHub made), so a live sign that pins the scratch
+        // branch by name, or pins that head with its branch unknown, refuses it. A head that
+        // cannot be known refuses the write.
+        let prove = |step: &str, head: &str| -> Result<proof::Fresh> {
+            self.proof(step, &scratch, head)
+                .map_err(|s| anyhow::anyhow!(s.detail))
         };
-        // a scratch branch a killed run left behind is not this run's to build on
-        guard("before deleting a stale scratch branch")?;
-        let _ = self.hub.send("DELETE", gone.clone(), Value::Null);
-        guard("before making the scratch branch")?;
-        let (st, v) = self.hub.send(
+        let write = |fresh: proof::Fresh, head: &str, method: &str, path: String, body: Value| {
+            self.hub
+                .write(fresh, &scratch, head, method, path, body)
+                .map_err(|s| anyhow::anyhow!(s.detail))
+        };
+        // a scratch branch a killed run left behind is not this run's to build on: it is
+        // deleted at the head it is at now
+        if let Some(stale) = self.branch_head(&scratch)? {
+            let fresh = prove("before deleting a stale scratch branch", &stale)?;
+            let _ = write(fresh, &stale, "DELETE", gone.clone(), Value::Null);
+        }
+        let fresh = prove("before making the scratch branch", parent)?;
+        let (st, v) = write(
+            fresh,
+            parent,
             "POST",
             refs,
             json!({ "ref": format!("refs/heads/{scratch}"), "sha": parent }),
@@ -2667,16 +2889,38 @@ impl Land {
                 said(&v)
             );
         }
-        let made = guard("before GitHub makes the commit")
-            .and_then(|()| self.commit_on_scratch(&scratch, tree, parent, message, &adds, &dels));
-        if let Err(e) = guard("before deleting the scratch branch") {
-            eprintln!("{n}: the scratch branch {scratch} was not deleted ({e:#}); delete it by hand");
-            // a commit made on a branch that is now pinned is not used either
-            return Err(e.context(format!(
-                "the scratch branch {scratch} was left as it is; nothing was pushed"
-            )));
-        }
-        match self.hub.send("DELETE", gone, Value::Null) {
+        let made = prove("before GitHub makes the commit", parent).and_then(|fresh| {
+            self.commit_on_scratch(fresh, &scratch, tree, parent, message, &adds, &dels)
+        });
+        // the cleanup, at the commit GitHub made, or (none made) at the head read now
+        let at = match &made {
+            Ok(oid) => Ok(Some(oid.clone())),
+            Err(_) => self.branch_head(&scratch),
+        };
+        let at = match at {
+            Ok(Some(at)) => at,
+            Ok(None) => return made,
+            Err(e) => {
+                eprintln!(
+                    "{n}: the scratch branch {scratch} was not deleted: its head cannot be read ({e:#}); delete it by hand"
+                );
+                return Err(made.err().unwrap_or(e).context(format!(
+                    "the scratch branch {scratch} was left as it is; nothing was pushed"
+                )));
+            }
+        };
+        let fresh = match prove("before deleting the scratch branch", &at) {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                eprintln!("{n}: the scratch branch {scratch} was not deleted ({e:#}); delete it by hand");
+                // the first refusal is the one said; a commit made on a branch whose cleanup is
+                // refused is not used either
+                return Err(made.err().unwrap_or(e).context(format!(
+                    "the scratch branch {scratch} was left as it is; nothing was pushed"
+                )));
+            }
+        };
+        match write(fresh, &at, "DELETE", gone, Value::Null) {
             Ok((st, _)) if st < 300 => {}
             Ok((st, v)) => eprintln!(
                 "{n}: the scratch branch {scratch} was not deleted (HTTP {st}: {}); delete it by hand",
@@ -2689,8 +2933,28 @@ impl Land {
         made
     }
 
+    /// The commit a branch of the repository is at, read from GitHub now
+    /// (`GET /repos/{repo}/git/ref/heads/{branch}`); `None` when there is no such branch.
+    fn branch_head(&self, branch: &str) -> Result<Option<String>> {
+        let path = format!("/repos/{}/git/ref/heads/{branch}", self.hub.repo);
+        let (st, v) = self.hub.read(&path)?;
+        if st == 404 {
+            return Ok(None);
+        }
+        let sha = v
+            .pointer("/object/sha")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if st >= 300 || !trunk::is_commit_id(&sha) {
+            bail!("GET {path} -> {st}: {}", said(&v));
+        }
+        Ok(Some(sha))
+    }
+
     fn commit_on_scratch(
         &self,
+        fresh: proof::Fresh,
         scratch: &str,
         tree: &str,
         parent: &str,
@@ -2698,11 +2962,18 @@ impl Land {
         adds: &[(String, String)],
         dels: &[String],
     ) -> Result<String> {
-        let (st, v) = self.hub.send(
-            "POST",
-            "/graphql".to_string(),
-            commit_on_branch(&self.hub.repo, scratch, parent, message, adds, dels),
-        )?;
+        // the commit is made on the scratch branch at `parent` (`expectedHeadOid`)
+        let (st, v) = self
+            .hub
+            .write(
+                fresh,
+                scratch,
+                parent,
+                "POST",
+                "/graphql".to_string(),
+                commit_on_branch(&self.hub.repo, scratch, parent, message, adds, dels),
+            )
+            .map_err(|s| anyhow::anyhow!(s.detail))?;
         let oid = v
             .pointer("/data/createCommitOnBranch/commit/oid")
             .and_then(Value::as_str)
@@ -2735,21 +3006,26 @@ impl Land {
         Ok(oid)
     }
 
-    /// A pull request whose base is not the trunk is pointed at it.
-    fn repoint(&self, n: u64, view: &View) -> std::result::Result<(), Stop> {
+    /// A pull request whose base is not the trunk is pointed at it, under a proof made for its
+    /// branch at `head` (the head this run put there, or the pin).
+    fn repoint(&self, n: u64, view: &View, head: &str) -> std::result::Result<(), Stop> {
         if view.base == self.trunk {
             return Ok(());
         }
-        self.fresh("before pointing it at the trunk")
+        let fresh = self
+            .proof("before pointing it at the trunk", &view.branch, head)
             .map_err(|s| acting(s.detail))?;
         let (st, v) = self
             .hub
-            .send(
+            .write(
+                fresh,
+                &view.branch,
+                head,
                 "PATCH",
                 format!("/repos/{}/pulls/{n}", self.hub.repo),
                 json!({ "base": self.trunk }),
             )
-            .map_err(|e| acting(format!("{e:#}")))?;
+            .map_err(|s| acting(s.detail))?;
         if st >= 300 {
             return Err(acting(format!(
                 "it could not be pointed at {} (HTTP {st}: {})",
@@ -2830,9 +3106,12 @@ impl Land {
     }
 
     /// A draft is marked ready for review (GitHub's GraphQL mutation, as gh does).
-    fn mark_ready(&self, n: u64, view: &View) -> std::result::Result<(), Stop> {
-        self.fresh("before marking it ready")?;
-        let (st, v) = self.hub.send(
+    fn mark_ready(&self, n: u64, view: &View, head: &str) -> std::result::Result<(), Stop> {
+        let fresh = self.proof("before marking it ready", &view.branch, head)?;
+        let (st, v) = self.hub.write(
+            fresh,
+            &view.branch,
+            head,
             "POST",
             "/graphql".to_string(),
             json!({
@@ -2885,10 +3164,14 @@ impl Land {
 
     /// Step 7: one squash merge of exactly `sha`, then wait until GitHub says it is merged.
     /// Gives the commit the merge reply says it became, when it says one.
-    fn merge(&self, n: u64, sha: &str) -> std::result::Result<Option<String>, Stop> {
-        // a sign voided, withdrawn or lapsed since the run began merges nothing more
-        self.fresh("before the merge")?;
-        let (st, v) = self.hub.send(
+    fn merge(&self, n: u64, branch: &str, sha: &str) -> std::result::Result<Option<String>, Stop> {
+        // a sign voided, withdrawn or lapsed since the run began, or a lock another sign took on
+        // the branch or the head, merges nothing more
+        let fresh = self.proof("before the merge", branch, sha)?;
+        let (st, v) = self.hub.write(
+            fresh,
+            branch,
+            sha,
             "PUT",
             format!("/repos/{}/pulls/{n}/merge", self.hub.repo),
             merge_body(sha),
@@ -3095,7 +3378,7 @@ impl Land {
                                         )));
                                     }
                                 }
-                                self.repoint(n, &view)?;
+                                self.repoint(n, &view, &s)?;
                                 signed = Some(s);
                             }
                             next_tree = t;
@@ -3180,12 +3463,12 @@ impl Land {
             }
         };
         o.signed_head = Some(new.clone());
-        self.repoint(n, &view)?;
+        self.repoint(n, &view, &new)?;
         self.wait_for_checks(n, &new)?;
         let again = self.hub.view(n)?;
         self.approved_branch(o, &again)?;
         if again.draft {
-            self.mark_ready(n, &again)?;
+            self.mark_ready(n, &again, &new)?;
             eprintln!("{n}: waiting 15 seconds for GitHub to start the checks of the ready pull request");
             self.sleeper.sleep(15);
             self.wait_for_checks(n, &new)?;
@@ -3202,7 +3485,7 @@ impl Land {
                 last.base, self.trunk
             )));
         }
-        if let Some(became) = self.merge(n, &new)? {
+        if let Some(became) = self.merge(n, &last.branch, &new)? {
             self.merged_as.insert(n, became);
         }
         o.state = LANDED.to_string();
@@ -3488,9 +3771,23 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     } else {
         vec![]
     };
-    let mut heads: Vec<(u64, String)> =
-        records.iter().map(|r| (r.pr, r.original.clone())).collect();
-    heads.extend(script_heads);
+    // Under `--approval` no head read from a file chooses a merge base: neither the heads
+    // record's originals nor `--heads-from` (a file any process of this user can write, and
+    // GitHub's squash merge leaves no ancestry that could prove such a head landed). Only heads
+    // this run read from GitHub (the queue's) or signed stand as bases.
+    let heads: Vec<(u64, String)> = if id.is_some() {
+        if !script_heads.is_empty() {
+            eprintln!(
+                "--heads-from is ignored under --approval: only heads this run reads from GitHub or signs choose a base"
+            );
+        }
+        vec![]
+    } else {
+        let mut heads: Vec<(u64, String)> =
+            records.iter().map(|r| (r.pr, r.original.clone())).collect();
+        heads.extend(script_heads);
+        heads
+    };
     let as_json = has("--json");
     let mut land = Land {
         hub,
@@ -3510,6 +3807,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         under: id.map(str::to_string),
         approval_signer: identity.as_ref().and_then(|a| a.signer.clone()),
         approval_pins: pins,
+        approval_sha256: approval.as_ref().map(|a| a.text_sha256.clone()),
         signer,
         viewer,
     };

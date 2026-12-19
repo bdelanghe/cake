@@ -23,6 +23,9 @@ reply() { printf 'HTTP/2.0 %s\n\n' "$1"; }
 # after-<step> in the data dir: once that step is done, its text is appended to the file
 # after-<step>-to names (a pin on the scratch branch, or a line of the void list), once
 after() { if [ -f "$D/after-$1" ]; then cat "$D/after-$1" >> "$(cat "$D/after-$1-to")"; rm -f "$D/after-$1"; fi; }
+# when-<step> in the data dir: a script run once, when that step is done (a test makes a sign
+# stale there: a void line, a pins record replaced, a competing pin, a wait past the expiry)
+when() { if [ -f "$D/when-$1" ]; then sh "$D/when-$1"; rm -f "$D/when-$1"; fi; }
 # GitHub makes a commit itself (`--signer github`): on the branch named, whose head must be the one
 # named; a modified file keeps its mode and a new one is 100644. Needs jq.
 if [ "$2" = graphql ] && printf '%s' "$body" | grep -q createCommitOnBranch; then
@@ -47,6 +50,7 @@ if [ "$2" = graphql ] && printf '%s' "$body" | grep -q createCommitOnBranch; the
   git -C "$O" update-ref "refs/heads/$b" "$new"
   echo "$new" >> "$D/github-made"
   after commit
+  when commit
   reply '200 OK'; printf '{"data":{"createCommitOnBranch":{"commit":{"oid":"%s"}}}}' "$new"; exit 0
 fi
 if [ "$2" = graphql ]; then
@@ -66,6 +70,7 @@ case "$method $path" in
     if git -C "$O" rev-parse -q --verify "$ref" > /dev/null; then reply '422 Unprocessable Entity'; printf '{"message":"Reference already exists"}'; exit 0; fi
     git -C "$O" update-ref "$ref" "$sha"; echo "$ref" >> "$D/refs-made"
     after ref
+    when ref
     reply '201 Created'; printf '{"ref":"%s"}' "$ref" ;;
   'DELETE repos/o/r/git/refs/'*)
     ref=${path#repos/o/r/git/}
@@ -73,6 +78,12 @@ case "$method $path" in
     if ! git -C "$O" rev-parse -q --verify "$ref" > /dev/null; then reply '422 Unprocessable Entity'; printf '{"message":"Reference does not exist"}'; exit 0; fi
     git -C "$O" update-ref -d "$ref"
     reply '204 No Content' ;;
+  'GET repos/o/r/git/ref/'*)
+    ref=refs/${path#repos/o/r/git/ref/}
+    sha=$(git -C "$O" rev-parse -q --verify "$ref")
+    when scratch-read
+    if [ -z "$sha" ]; then reply '404 Not Found'; printf '{"message":"Not Found"}'; exit 0; fi
+    reply '200 OK'; printf '{"ref":"%s","object":{"sha":"%s","type":"commit"}}' "$ref" "$sha" ;;
   'GET repos/o/r')
     if [ -f "$D/no-push" ]; then may=false; else may=true; fi
     reply '200 OK'; printf '{"default_branch":"main","full_name":"o/r","permissions":{"push":%s}}' "$may" ;;
@@ -86,6 +97,8 @@ case "$method $path" in
     if [ -f "$D/void-on-checks" ] && [ "$c" != "$(cat "$D/void-on-checks-not")" ]; then
       cat "$D/void-on-checks" >> "$D/../void"; rm -f "$D/void-on-checks"
     fi
+    # when-checks: run once the checks of a commit other than when-checks-not are read
+    if [ -f "$D/when-checks" ] && [ "$c" != "$(cat "$D/when-checks-not")" ]; then when checks; fi
     reply '200 OK'; cat "$D/checks.json" ;;
   'GET repos/o/r/commits/'*)
     sha=${path##*/}
@@ -95,6 +108,14 @@ case "$method $path" in
       read -r vb vo < "$D/void-at-verify-of"
       if [ "$sha" != "$vo" ] && [ "$sha" = "$(git -C "$O" rev-parse -q --verify "refs/heads/$vb")" ]; then
         cat "$D/void-line" >> "$D/../void"; rm -f "$D/void-at-verify-of"
+      fi
+    fi
+    # when-verify, once the commit read is the new tip of the branch in when-verify-of
+    # (`<branch> <queued head>`)
+    if [ -f "$D/when-verify-of" ]; then
+      read -r wb wo < "$D/when-verify-of"
+      if [ "$sha" != "$wo" ] && [ "$sha" = "$(git -C "$O" rev-parse -q --verify "refs/heads/$wb")" ]; then
+        when verify; rm -f "$D/when-verify-of"
       fi
     fi
     if [ ! -f "$D/unverified" ] && { git -C "$O" cat-file commit "$sha" 2>/dev/null | sed '/^$/q' | grep -q '^gpgsig ' || grep -qx "$sha" "$D/github-made" 2>/dev/null; }; then v=true; why=valid; else v=false; why=unsigned; fi
@@ -149,12 +170,13 @@ esac
 /// the data dir: after the signature is logged, wait until `release` is there (a test kills cake
 /// meanwhile). While it signs, `void-while-signing` is appended to the void list and
 /// `pins-while-signing` replaces sign abcdef012345's pins record (a withdrawal or a lapse that
-/// comes while the signer waits).
+/// comes while the signer waits), and the script `when-signing` is run once.
 const SIGNER: &str = r#"#!/bin/sh
 cat > /dev/null
 [ -f '@D@/sign-fails' ] && exit 1
 if [ -f '@D@/void-while-signing' ]; then cat '@D@/void-while-signing' >> '@D@/../void'; rm -f '@D@/void-while-signing'; fi
 if [ -f '@D@/pins-while-signing' ]; then mv '@D@/pins-while-signing' '@D@/../pins/abcdef012345.json'; fi
+if [ -f '@D@/when-signing' ]; then sh '@D@/when-signing'; rm -f '@D@/when-signing'; fi
 echo SIGN >> '@D@/gh.log'
 if [ -f '@D@/hold' ]; then
   : > '@D@/holding'
@@ -550,6 +572,8 @@ impl World {
             .env("CAKE_SIGN_PINS", self.dir.join("pins"))
             .env("CHITIN_STATE_DIR", self.dir.join("chitin-state"))
             .env("CAKE_VOID_APPROVALS", self.dir.join("void"))
+            // and cake's ledger of spent signed texts is the world's
+            .env("CAKE_SPENT_SIGNS", self.dir.join("spent-signs"))
             .env("GIT_CONFIG_GLOBAL", &self.config)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GH_HOST")
@@ -3537,7 +3561,10 @@ fn a_heads_record_from_an_earlier_run_is_not_this_signs() {
 /// F4: `--signer github` writes a scratch branch. Before each write to it (the stale DELETE, the
 /// POST of the ref, `createCommitOnBranch`, the cleanup DELETE) a live pin on that branch, by
 /// name, at any head, refuses, read fresh each time; so does a sign voided meanwhile. A cleanup
-/// refused leaves the branch as it is, and nothing is pushed.
+/// refused leaves the branch as it is, and nothing is pushed. The stale DELETE is made only when
+/// GitHub shows a scratch branch left behind (here, in the "delete" case), at the head it shows;
+/// with none there, nothing is deleted before the POST, and a cleanup whose proof is refused
+/// deletes nothing (so the "ref" and "commit" cases count no DELETE).
 #[test]
 fn signer_github_checks_the_scratch_branch_before_each_write() {
     if !has_jq() {
@@ -3559,6 +3586,10 @@ fn signer_github_checks_the_scratch_branch_before_each_write() {
             std::fs::write(w.data.join(format!("after-{s}")), text).unwrap();
             std::fs::write(w.data.join(format!("after-{s}-to")), to.to_string_lossy().as_bytes()).unwrap();
         };
+        if step == "delete" {
+            // a scratch branch a killed run left behind, at the trunk's tip
+            w.git(&w.origin, &["update-ref", &format!("refs/heads/{scratch}"), &base]);
+        }
         match step {
             "start" => std::fs::write(&pin_at, &pin).unwrap(),
             "void-after-ref" => then("ref", &format!("{APPROVAL}  # withdrawn mid-commit\n"), &w.dir.join("void")),
@@ -3582,11 +3613,299 @@ fn signer_github_checks_the_scratch_branch_before_each_write() {
         let want = match step {
             "start" => (0, 0, false, false),
             "delete" => (1, 0, false, false),
-            "ref" | "void-after-ref" => (1, 1, false, true),
-            _ => (1, 1, true, true),
+            "ref" | "void-after-ref" => (0, 1, false, true),
+            _ => (0, 1, true, true),
         };
         assert_eq!((deletes, posts, made, left), want, "{step}: {log:?}");
         assert_eq!(w.at("fix/one"), one, "{step}: nothing pushed");
         assert!(!w.data.join("merge-7.json").exists(), "{step}");
     }
+}
+
+/// Seconds since the epoch as `YYYY-MM-DDTHH:MM:SSZ` (civil from days, proleptic Gregorian).
+fn utc_at(secs: u64) -> String {
+    let (days, rem) = ((secs / 86400) as i64, secs % 86400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+fn epoch_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn utc_at_writes_the_calendar_date() {
+    assert_eq!(utc_at(0), "1970-01-01T00:00:00Z");
+    assert_eq!(utc_at(951_782_400), "2000-02-29T00:00:00Z");
+    assert_eq!(utc_at(4_070_908_800), "2099-01-01T00:00:00Z");
+    assert_eq!(utc_at(1_798_761_599), "2026-12-31T23:59:59Z");
+}
+
+/// The competing sign the stale-sign table pins with.
+const COMPETITOR: &str = "abcdef01bbbb";
+
+/// The six ways a sign goes stale between one write's proof and the next, each made by a hook
+/// script at one step of the land: what the script does, and what cake then says.
+/// `ref_` is the ref whose commit is the next write's head (read when the hook runs), `branch`
+/// the branch the next write is to.
+fn stale_hook(w: &World, cond: &str, id: &str, pins: &[(u64, String)], ref_: &str, branch: &str, expires_at: u64) -> (String, &'static str) {
+    let record = |state: &str, expires: &str| {
+        let f = w.dir.join(format!("stale-record-{cond}.json"));
+        std::fs::write(
+            &f,
+            json!({"v": 1, "sign": id, "state": state, "pins": pins_json(pins), "expires_at": expires})
+                .to_string(),
+        )
+        .unwrap();
+        format!("cp '{}' '{}'\n", f.display(), w.dir.join(format!("pins/{id}.json")).display())
+    };
+    let competitor = |pin_branch: Option<&str>| {
+        let branch = match pin_branch {
+            Some(b) => format!("\"{b}\""),
+            None => "null".to_string(),
+        };
+        format!(
+            "h=$(git -C '{o}' rev-parse '{ref_}')\nprintf '{{\"v\":1,\"sign\":\"{COMPETITOR}\",\"state\":\"approved\",\"pins\":[{{\"repo\":\"o/r\",\"pr\":99,\"branch\":{branch},\"head\":\"%s\"}}],\"expires_at\":\"2099-01-01T00:00:00Z\"}}' \"$h\" > '{pins}/{COMPETITOR}.json'\n",
+            o = w.origin.display(),
+            pins = w.dir.join("pins").display(),
+        )
+    };
+    match cond {
+        "void" => (
+            format!("printf '%s  # voided mid-land\\n' '{id}' >> '{}'\n", w.dir.join("void").display()),
+            "voided during the run",
+        ),
+        "withdrawn" => (record("withdrawn", "2099-01-01T00:00:00Z"), "its pins record reads withdrawn"),
+        "lapsed" => (record("running", "2020-01-01T00:00:00Z"), "its pins record reads running (expired)"),
+        "block-expired" => (
+            format!("while [ \"$(date +%s)\" -le {expires_at} ]; do sleep 1; done\n"),
+            "its signed block expired at",
+        ),
+        "branch-pin" => (competitor(Some(branch)), "is pinned by sign abcdef01bbbb"),
+        "head-pin" => (competitor(None), "is pinned by sign abcdef01bbbb"),
+        _ => unreachable!("{cond}"),
+    }
+}
+
+/// How long a sign whose block is to expire mid-land is good for: long enough for any land here
+/// to reach its hook, which then waits it out.
+const SHORT_SIGN: u64 = 45;
+
+/// One land under a sign that goes stale (`cond`) just before one side-effecting call (`site`),
+/// with the proof that call takes made after it: refused at that call, with nothing written there.
+fn stale_at(site: &str, cond: &str) {
+    let w = world();
+    let base = w.at("main");
+    let scratch = format!("cake-land/github-sign/7-{}", &base[..12]);
+    let github = matches!(site, "stale-delete" | "scratch-ref" | "github-commit" | "cleanup");
+    // (pull requests, hook, the next write's head ref, its branch, the step cake names)
+    let (prs, hook, ref_, branch, step) = match site {
+        "push" => ("7", "when-signing", "refs/heads/fix/one".to_string(), "fix/one".to_string(), "before the push"),
+        "stale-delete" => ("7", "when-scratch-read", format!("refs/heads/{scratch}"), scratch.clone(), "before deleting a stale scratch branch"),
+        "scratch-ref" => ("7", "when-scratch-read", "refs/heads/main".to_string(), scratch.clone(), "before making the scratch branch"),
+        "github-commit" => ("7", "when-ref", "refs/heads/main".to_string(), scratch.clone(), "before GitHub makes the commit"),
+        "cleanup" => ("7", "when-commit", format!("refs/heads/{scratch}"), scratch.clone(), "before deleting the scratch branch"),
+        "repoint" => ("7,8", "when-verify", "refs/heads/stack/two".to_string(), "stack/two".to_string(), "before pointing it at the trunk"),
+        "mark-ready" | "merge" => ("7", "when-checks", "refs/heads/fix/one".to_string(), "fix/one".to_string(), if site == "merge" { "before the merge" } else { "before marking it ready" }),
+        _ => unreachable!("{site}"),
+    };
+    let (one, two) = if site == "repoint" {
+        w.branch("stack/one", "main", &[("one.txt", "1\n")], "add one");
+        let two = w.branch("stack/two", "stack/one", &[("two.txt", "2\n")], "add two");
+        w.pr(7, "Add one", "stack/one", "main", false);
+        w.pr(8, "Add two", "stack/two", "stack/one", false);
+        std::fs::write(w.data.join("when-verify-of"), format!("stack/two {two}\n")).unwrap();
+        (String::new(), two)
+    } else {
+        let one = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+        w.pr(7, "Shout the second line", "fix/one", "main", site == "mark-ready");
+        if hook == "when-checks" {
+            std::fs::write(w.data.join("when-checks-not"), &one).unwrap();
+        }
+        (one, String::new())
+    };
+    if site == "stale-delete" {
+        w.git(&w.origin, &["update-ref", &format!("refs/heads/{scratch}"), &base]);
+    }
+    // the sign: its block expires 2099, or SHORT_SIGN seconds from now; its record in 2099
+    let pins = w.pins_of(prs);
+    let id = w.sign();
+    let expires_at = if cond == "block-expired" { epoch_now() + SHORT_SIGN } else { 4_070_908_800 };
+    w.approval_record(&id, &block(&id, "stacked", &utc_at(expires_at), &pins), "bobby", true, "", 0);
+    w.pins_record(&id, "approved", pins_json(&pins), "2099-01-01T00:00:00Z");
+    let (script_text, said) = stale_hook(&w, cond, &id, &pins, &ref_, &branch, expires_at);
+    std::fs::write(w.data.join(hook), script_text).unwrap();
+    let words = pins.iter().map(|(n, h)| format!("{n}@{h}")).collect::<Vec<_>>().join(",");
+    let mut c = w.cake();
+    w.with_approval(&mut c, &id);
+    c.arg("--state").arg(w.state()).args(["--github-repo", "o/r", "--prs", &words, "--apply"]);
+    if github {
+        c.args(["--signer", "github"]);
+    }
+    let o = c.output().unwrap();
+    let at = format!("{site}, {cond}");
+    assert!(!w.data.join(hook).exists(), "{at}: the hook never ran: {}", all(&o));
+    assert!(
+        !o.status.success() && all(&o).contains(said) && all(&o).contains(step),
+        "{at}: {}",
+        all(&o)
+    );
+    let log = w.log();
+    let count = |s: &str| log.iter().filter(|l| l.contains(s)).count();
+    let deletes = count("DELETE repos/o/r/git/refs/heads/cake-land");
+    let posts = count("POST repos/o/r/git/refs");
+    let made = w.data.join("github-made").exists();
+    let left = !w.git(&w.origin, &["for-each-ref", "refs/heads/cake-land"]).is_empty();
+    match site {
+        "push" => {
+            assert_eq!(w.signatures(), 1, "{at}");
+            assert!(all(&o).contains("was not pushed"), "{at}: {}", all(&o));
+        }
+        "stale-delete" => assert_eq!((deletes, posts, made, left), (0, 0, false, true), "{at}: {log:?}"),
+        "scratch-ref" => assert_eq!((deletes, posts, made, left), (0, 0, false, false), "{at}: {log:?}"),
+        "github-commit" => assert_eq!((deletes, posts, made, left), (0, 1, false, true), "{at}: {log:?}"),
+        "cleanup" => assert_eq!((deletes, posts, made, left), (0, 1, true, true), "{at}: {log:?}"),
+        "repoint" => {
+            assert!(w.data.join("merge-7.json").exists(), "{at}");
+            assert_ne!(w.at("stack/two"), two, "{at}: 8 was pushed before the hook");
+            assert_eq!(count("-X PATCH repos/o/r/pulls/8"), 0, "{at}: {log:?}");
+            assert_eq!(std::fs::read_to_string(w.data.join("pr/8/base")).unwrap().trim(), "stack/one", "{at}");
+            assert!(!w.data.join("merge-8.json").exists(), "{at}");
+        }
+        "mark-ready" => {
+            assert_ne!(w.at("fix/one"), one, "{at}: 7 was pushed before the hook");
+            assert_eq!(std::fs::read_to_string(w.data.join("pr/7/draft")).unwrap().trim(), "true", "{at}");
+            assert!(w.writes().is_empty(), "{at}: {:?}", w.writes());
+        }
+        _ => {
+            assert_ne!(w.at("fix/one"), one, "{at}: 7 was pushed before the hook");
+            assert_eq!(count("-X PUT"), 0, "{at}: {log:?}");
+        }
+    }
+    if site != "repoint" {
+        assert!(!w.data.join("merge-7.json").exists(), "{at}");
+    }
+    if site == "push" || github {
+        assert_eq!(w.at("fix/one"), one, "{at}: nothing pushed");
+        assert!(w.writes().iter().all(|l| l.contains("graphql")), "{at}: {:?}", w.writes());
+    }
+}
+
+/// Codex's class "a write after the approval went stale", whole: every side-effecting call of a
+/// land under `--approval` takes a proof made just before it (crates/cake/src/land_prs.rs, `mod
+/// proof`), so each of the six ways a sign goes stale, coming just before each call, refuses that
+/// call and writes nothing there: the void list names the sign; its pins record is withdrawn;
+/// its pins record has lapsed; its SIGNED block's `expires` has passed while the record has not;
+/// another live sign pins the branch; another live sign pins the head alone (no branch). The
+/// calls: the push of the signed commit; with `--signer github`, the stale scratch DELETE, the
+/// scratch ref's POST, `createCommitOnBranch` and the cleanup DELETE; the PATCH that points a
+/// pull request at the trunk; `markPullRequestReadyForReview`; the PUT merge.
+#[test]
+fn every_write_refuses_a_sign_gone_stale_just_before_it() {
+    let jq = has_jq();
+    let sites: Vec<&str> = ["push", "stale-delete", "scratch-ref", "github-commit", "cleanup", "repoint", "mark-ready", "merge"]
+        .into_iter()
+        .filter(|s| jq || !matches!(*s, "stale-delete" | "scratch-ref" | "github-commit" | "cleanup"))
+        .collect();
+    // the expiring sign waits SHORT_SIGN seconds, so the sites run side by side, that one first
+    let failed: Vec<String> = sites
+        .into_iter()
+        .map(|site| {
+            std::thread::spawn(move || {
+                for cond in ["block-expired", "void", "withdrawn", "lapsed", "branch-pin", "head-pin"] {
+                    stale_at(site, cond);
+                }
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|t| t.join().err())
+        .map(|e| {
+            e.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n----\n"));
+}
+
+/// F2 (Codex: the second lock check, right before the push, could be removed with no test
+/// failing): a lock another sign takes on the branch, or on the head alone, while the signer
+/// waits refuses the push. With the check removed the push would go: the first check, before the
+/// signature, saw no pin.
+#[test]
+fn a_lock_taken_while_the_signer_waits_refuses_the_push() {
+    for cond in ["branch-pin", "head-pin"] {
+        stale_at("push", cond);
+    }
+}
+
+/// (d): under `--approval` no head read from a file chooses a merge base. A heads record and a
+/// `--heads-from` file that name a commit inside the pull request (`c1`) as another pull
+/// request's original head would make it the base, and leave c1's change out of the commit
+/// signed; here both are passed over, so the commit carries the whole change.
+#[test]
+fn file_heads_choose_no_base_under_a_sign() {
+    let w = world();
+    let c1 = w.branch("fix/two", "main", &[("one.txt", "1\n")], "add one");
+    w.branch("fix/two", "fix/two", &[("two.txt", "2\n")], "add two");
+    w.pr(8, "Add one and two", "fix/two", "main", false);
+    std::fs::create_dir_all(w.state()).unwrap();
+    std::fs::write(w.state().join("heads"), format!("7 {c1} {c1}\n")).unwrap();
+    let from = w.dir.join("landed-heads");
+    std::fs::write(&from, format!("7 {c1}\n")).unwrap();
+    let o = w.apply_prs("8", &["--heads-from", &from.to_string_lossy()]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(all(&o).contains("--heads-from is ignored under --approval"), "{}", all(&o));
+    let files = w.git(&w.origin, &["ls-tree", "--name-only", "main"]);
+    assert!(files.lines().any(|f| f == "one.txt"), "{files}");
+    assert!(files.lines().any(|f| f == "two.txt"), "{files}");
+    assert_eq!(w.signatures(), 1);
+}
+
+/// (e) ABA: a land pushes and stops; the branch is put back at the pin, chitin's consume marker
+/// deleted and the pins record put back `approved`. Every chitin-side check passes again, and
+/// the pin holds again on GitHub; cake's own ledger of spent signed texts refuses, with nothing
+/// signed.
+#[test]
+fn a_signed_text_cake_spent_is_never_spent_again() {
+    let w = world();
+    let (one, _) = two_independent(&w);
+    let prs = w.approve_prs("7");
+    std::fs::write(w.data.join("checks.json"), checks(&[(1, "test", "completed", Some("failure"))])).unwrap();
+    let o = apply_under(&w, APPROVAL, &prs);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert_eq!(w.signatures(), 1);
+    assert_ne!(w.at("fix/one"), one);
+
+    w.git(&w.origin, &["update-ref", "refs/heads/fix/one", &one]);
+    std::fs::remove_dir_all(w.instance(APPROVAL)).unwrap();
+    w.pins_record(APPROVAL, "approved", pins_json(&[(7, one.clone())]), "2099-01-01T00:00:00Z");
+    let o = apply_under(&w, APPROVAL, &prs);
+    assert!(
+        !o.status.success() && all(&o).contains("cake's spent ledger") && all(&o).contains("a signed text is spent once"),
+        "{}",
+        all(&o)
+    );
+    assert_eq!(w.signatures(), 1);
+    assert_eq!(w.at("fix/one"), one);
+    assert!(!w.data.join("merge-7.json").exists());
+    assert_eq!(w.marks().last().unwrap(), &format!("pins mark {APPROVAL} refused"));
 }
