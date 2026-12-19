@@ -81,7 +81,8 @@ case "$method $path" in
     reply '200 OK'; cat "$D/rules.json" ;;
   'GET repos/o/r/commits/'*'/check-runs')
     if [ -f "$D/checks-403" ]; then reply '403 Forbidden'; printf '{"message":"API rate limit exceeded"}'; exit 0; fi
-    reply '200 OK'; cat "$D/checks.json" ;;
+    sha=${path#repos/o/r/commits/}; sha=${sha%/check-runs}
+    reply '200 OK'; jq -c --arg s "$sha" '.check_runs |= map(.head_sha //= $s)' "$D/checks.json" ;;
   'GET repos/o/r/commits/'*)
     sha=${path##*/}
     if [ ! -f "$D/unverified" ] && git -C "$O" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$D/github-signers" -c gpg.ssh.program='@K@' verify-commit "$sha" > /dev/null 2>&1; then v=true; why=valid; else v=false; why=unsigned; fi
@@ -96,9 +97,13 @@ case "$method $path" in
     fi
     tip=$(git -C "$O" rev-parse refs/heads/main)
     tree=$(git -C "$O" merge-tree --write-tree --merge-base="$(git -C "$O" merge-base "$tip" "$sha")" "$tip" "$sha" | head -n 1)
+    # test knobs: a merge commit whose tree is not the signed commit's, and a pull request that
+    # reads back with another merge commit than the one the merge answered
+    if [ -f "$D/skew-tree" ]; then tree=$(git -C "$O" rev-parse "$tip^{tree}"); fi
     new=$(git -C "$O" -c user.name=GitHub -c user.email=noreply@github.com commit-tree -p "$tip" -m "squash of #$n" "$tree")
     git -C "$O" update-ref refs/heads/main "$new"
     echo merged > "$d/state"; echo "$sha" > "$d/head"; echo "$new" > "$d/merge_commit"
+    if [ -f "$D/lie-merge-commit" ]; then echo "$tip" > "$d/merge_commit"; fi
     reply '200 OK'; printf '{"merged":true,"sha":"%s"}' "$new" ;;
   'PATCH repos/o/r/pulls/'*)
     n=${path##*/}
@@ -212,6 +217,8 @@ fn checks(runs: &[(i64, &str, &str, Option<&str>)]) -> String {
             r["name"] = json!(name);
             r["status"] = json!(status);
             r["conclusion"] = json!(conclusion);
+            // the stand-in gh stamps the commit asked about; a test names another by hand
+            r.as_object_mut().unwrap().remove("head_sha");
             r
         })
         .collect();
@@ -822,6 +829,109 @@ fn a_newer_run_still_going_is_not_hidden_by_an_older_green_one() {
     assert!(text.starts_with("stopped: 7 its checks did not finish in 30 minutes"), "{text}");
     assert!(text.contains("still running: test"), "{text}");
     assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// A conclusion beside a status that is not `completed` is not a result (cake#372's nix run read
+/// `in_progress` beside `success`): the wait does not end green, and nothing is merged.
+#[test]
+fn a_check_with_conclusion_success_but_status_in_progress_is_not_a_pass() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "in_progress", Some("success"))]),
+    )
+    .unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("stopped: 7 its checks did not finish in 30 minutes"), "{}", out(&o));
+    assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// A green `test` that ran on another commit is not a check of the signed head.
+#[test]
+fn a_green_check_of_another_head_sha_is_not_a_pass() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let mut v: Value = serde_json::from_str(&checks(&[(1, "test", "completed", Some("success"))])).unwrap();
+    v["check_runs"][0]["head_sha"] = json!("2222222222222222222222222222222222222222");
+    std::fs::write(w.data.join("checks.json"), v.to_string()).unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("stopped: 7 its checks did not finish in 30 minutes"), "{}", out(&o));
+    assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// The events of the audit, in order.
+fn audit_events(w: &World) -> Vec<String> {
+    std::fs::read_to_string(w.state().join("land.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["event"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Merged by someone else at a head that is not the queued one: not a landing of this queue.
+#[test]
+fn a_pull_request_merged_at_another_head_is_not_recorded_as_landed() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    w.set(7, "state", "merged");
+    w.set(7, "head", "2222222222222222222222222222222222222222");
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("merged outside cake, not recorded as a landing"), "{}", out(&o));
+    assert!(!audit_events(&w).iter().any(|e| e == "landed" || e == "merged"));
+    assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// Merged at the queued head, but that commit is not signed by the pinned key.
+#[test]
+fn a_merged_pull_request_whose_head_is_unsigned_is_not_recorded_as_landed() {
+    let w = world();
+    let head = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    w.set(7, "state", "merged");
+    w.set(7, "head", &head);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("merged outside cake, not recorded as a landing"), "{}", out(&o));
+    assert!(!audit_events(&w).iter().any(|e| e == "landed" || e == "merged"));
+    assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// The merge answers, but the trunk's commit does not hold the signed commit's tree.
+#[test]
+fn a_merge_whose_commit_has_another_tree_is_not_audited_as_merged() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(w.data.join("skew-tree"), "").unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("not as signed"), "{}", out(&o));
+    assert!(!audit_events(&w).iter().any(|e| e == "merged"), "{:?}", audit_events(&w));
+}
+
+/// The pull request reads back with a merge commit other than the one the merge answered.
+#[test]
+fn a_merge_commit_that_differs_from_the_merge_reply_is_not_audited_as_merged() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(w.data.join("lie-merge-commit"), "").unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("not as signed"), "{}", out(&o));
+    assert!(!audit_events(&w).iter().any(|e| e == "merged"), "{:?}", audit_events(&w));
 }
 
 /// The first run lands 7 and stops at 8, which GitHub will not merge yet; both were signed at
