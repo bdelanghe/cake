@@ -274,7 +274,7 @@ pub struct WipBox {
 /// The pinned git in `dir`, sealed (`cake_core::pinned_tools::sealed_git`): none of the caller's
 /// environment, no system or global configuration.
 fn sealed_git(dir: &Path) -> Result<Command> {
-    let mut c = cake_core::pinned_tools::sealed_git(&crate::account_home()?)?;
+    let mut c = cake_core::pinned_tools::sealed_git(&crate::cli::account_home()?)?;
     c.arg("-C").arg(dir).stdin(std::process::Stdio::null());
     Ok(c)
 }
@@ -391,7 +391,7 @@ fn from_box(t: &Target, b: &WipBox) -> Result<()> {
 /// `BOX_FETCH_DEADLINE`. `what` names `from` in an error.
 fn fetch(t: &Target, from: &str, what: &str, branch: &str, kept: &str) -> Result<()> {
     // the pinned git, sealed, with the pinned gh as its one credential helper and the pinned ssh
-    let mut fetch = cake_core::pinned_tools::transport_git(&crate::account_home()?)?;
+    let mut fetch = cake_core::pinned_tools::transport_git(&crate::cli::account_home()?)?;
     fetch
         .arg("-C")
         .arg(&t.clone)

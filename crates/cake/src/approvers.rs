@@ -730,7 +730,7 @@ pub fn classify_all(p: &Policy, changes: &[Change], clk: Clock) -> Vec<Hit> {
 /// file's text at both ends.
 pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Change>> {
     // the pinned git, sealed: none of the caller's environment, no system or global configuration
-    let home = crate::account_home()?;
+    let home = crate::cli::account_home()?;
     let git = |a: &[&str]| -> Result<std::process::Output> {
         Ok(cake_core::pinned_tools::sealed_git(&home)?
             .arg("-C")

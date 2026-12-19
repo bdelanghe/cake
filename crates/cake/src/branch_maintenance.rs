@@ -52,7 +52,7 @@ fn github_list(github: &str, endpoint: &str) -> Result<Vec<Value>> {
 
 pub fn tidy(repo: &Path, args: &[String], json_output: bool) -> Result<()> {
     let repo = gix::open(repo)?;
-    let arg = |flag| crate::arg(args, flag, "");
+    let arg = |flag| crate::cli::arg(args, flag, "");
     let owner = arg("--owner");
     ensure!(
         !owner.is_empty() && !owner.contains('/'),
@@ -70,7 +70,7 @@ pub fn tidy(repo: &Path, args: &[String], json_output: bool) -> Result<()> {
     };
     let bundle = arg("--bundle");
     let apply = args.iter().any(|a| a == "--apply");
-    let github = crate::arg(args, "--github", "gh");
+    let github = crate::cli::arg(args, "--github", "gh");
     let remote = arg("--github-repo");
     let inventory = arg("--remote-branches");
     let open_file = arg("--open-pr-heads");

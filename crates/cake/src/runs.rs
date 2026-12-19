@@ -691,7 +691,7 @@ pub fn list() -> Result<()> {
         Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
     };
     if files.is_empty() {
-        crate::out(&format!("no runs recorded in {}\n", dir.display()));
+        crate::cli::out(&format!("no runs recorded in {}\n", dir.display()));
         return Ok(());
     }
     // the names start with a UTC stamp: by name is by time
@@ -704,12 +704,12 @@ pub fn list() -> Result<()> {
             .and_then(|t| serde_json::from_str::<Value>(t).ok());
         let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
         match v {
-            Some(v) => crate::out(&format!("{}\n", line(&v, &record_alive))),
+            Some(v) => crate::cli::out(&format!("{}\n", line(&v, &record_alive))),
             // claimed by `--detach` for its run, which has not written it (yet)
-            None if text.as_deref() == Some("") => crate::out(&format!(
+            None if text.as_deref() == Some("") => crate::cli::out(&format!(
                 "{name}: claimed for a detached run, no record written in it (yet)\n"
             )),
-            None => crate::out(&format!("{name}: unreadable record\n")),
+            None => crate::cli::out(&format!("{name}: unreadable record\n")),
         }
     }
     Ok(())
@@ -901,7 +901,7 @@ pub fn start_detached() -> Result<()> {
             unclaim();
             anyhow::bail!("{id} did not start (see {})", out.display());
         }
-        crate::out(&format!(
+        crate::cli::out(&format!(
             "started {id} (pid {pid}, detached); its record is not written yet. Log: {}. Check: cake runs   Tail: cake runs tail {id}   Stop: cake runs stop {id}\n",
             out.display()
         ));
@@ -914,7 +914,7 @@ pub fn start_detached() -> Result<()> {
             out.display()
         );
     }
-    crate::out(&format!(
+    crate::cli::out(&format!(
         "started {id} (pid {pid}, detached). Log: {}. Check: cake runs   Tail: cake runs tail {id}   Stop: cake runs stop {id}\n",
         out.display()
     ));
@@ -977,7 +977,7 @@ pub fn tail(want: &str) -> Result<()> {
             {
                 let log = dir.join("logs").join(format!("{want}.out"));
                 if log.is_file() {
-                    crate::out(&format!("{want}: no record (yet); its log follows\n"));
+                    crate::cli::out(&format!("{want}: no record (yet); its log follows\n"));
                     print_tail(&log);
                     return Ok(());
                 }
@@ -985,11 +985,11 @@ pub fn tail(want: &str) -> Result<()> {
             return Err(e);
         }
     };
-    crate::out(&format!("{}\n", line(&v, &record_alive)));
+    crate::cli::out(&format!("{}\n", line(&v, &record_alive)));
     // only a detached run has a log file; no other run's log is guessed at by its id
     match v["log"].as_str() {
         Some(l) => print_tail(Path::new(l)),
-        None => crate::out(&format!(
+        None => crate::cli::out(&format!(
             "run {} has no log file: it ran in the foreground, and its output went where it was started\n",
             v["id"].as_str().unwrap_or(want)
         )),
@@ -1003,12 +1003,12 @@ fn print_tail(log: &Path) {
         Ok(text) => {
             let lines: Vec<&str> = text.lines().collect();
             let from = lines.len().saturating_sub(40);
-            crate::out(&format!("log {}, last {} lines:\n", log.display(), lines.len() - from));
+            crate::cli::out(&format!("log {}, last {} lines:\n", log.display(), lines.len() - from));
             for l in &lines[from..] {
-                crate::out(&format!("{l}\n"));
+                crate::cli::out(&format!("{l}\n"));
             }
         }
-        Err(_) => crate::out(&format!("no log at {}\n", log.display())),
+        Err(_) => crate::cli::out(&format!("no log at {}\n", log.display())),
     }
 }
 
@@ -1027,7 +1027,7 @@ pub fn stop(want: &str) -> Result<()> {
     }
     let state = v["state"].as_str().unwrap_or("unknown");
     if state != "running" {
-        crate::out(&format!("run {id} is not running ({state}); nothing to stop\n"));
+        crate::cli::out(&format!("run {id} is not running ({state}); nothing to stop\n"));
         return Ok(());
     }
     // a pid of 1 or less would signal init, this process group or every process: never sent
@@ -1039,7 +1039,7 @@ pub fn stop(want: &str) -> Result<()> {
         ),
     };
     if !record_alive(&v) {
-        crate::out(&format!(
+        crate::cli::out(&format!(
             "run {id} is stale: its pid {pid} is gone, or is another process now; nothing to stop\n"
         ));
         return Ok(());
@@ -1059,7 +1059,7 @@ pub fn stop(want: &str) -> Result<()> {
     if unsafe { libc::kill(target, libc::SIGTERM) } == -1 {
         return Err(std::io::Error::last_os_error()).context(format!("signal {what}"));
     }
-    crate::out(&format!("sent TERM to {what} of run {id}. Check: cake runs\n"));
+    crate::cli::out(&format!("sent TERM to {what} of run {id}. Check: cake runs\n"));
     Ok(())
 }
 
