@@ -1589,6 +1589,8 @@ struct Land {
     viewer: String,
     /// `--approved ID`: the approval this run carries out, part of each order's id
     approved: Option<String>,
+    /// the orders this run began an attempt at (`attempt-begun` written): order -> attempt
+    begun: BTreeMap<String, u64>,
 }
 
 /// The order a landing carries out: pull request `pr` of `repo` at `head`, the head the queue
@@ -1643,6 +1645,27 @@ pub fn spent_by(audit: &str, order: &str) -> Option<u64> {
         .and_then(|v| v["attempt"].as_u64())
 }
 
+/// An attempt at `order` a `land.jsonl` records as begun (`attempt-begun`) and not as ended
+/// (`attempt`): the run that made it ended before it wrote what came of it, so what came of it is
+/// not known.
+pub fn unended(audit: &str, order: &str) -> Option<u64> {
+    let lines: Vec<Value> = audit
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["order"] == order)
+        .collect();
+    let ended: BTreeSet<u64> = lines
+        .iter()
+        .filter(|v| v["event"] == "attempt")
+        .filter_map(|v| v["attempt"].as_u64())
+        .collect();
+    lines
+        .iter()
+        .filter(|v| v["event"] == "attempt-begun")
+        .filter_map(|v| v["attempt"].as_u64())
+        .find(|n| !ended.contains(n))
+}
+
 /// How many attempts at `order` the lines of a `land.jsonl` record.
 pub fn attempts_of(audit: &str, order: &str) -> usize {
     audit
@@ -1664,32 +1687,108 @@ impl Land {
         )
     }
 
+    /// `land.jsonl`, the record of every order's attempts: empty when it does not exist yet. One
+    /// that cannot be read is an error naming it: nothing is decided on a record that is not
+    /// known, so the landing is refused (it fails closed).
+    fn audit_text(&self) -> Result<String> {
+        let file = self.state.join("land.jsonl");
+        match std::fs::read_to_string(&file) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => bail!(
+                "{} could not be read ({e}): what came of this order's attempts is not known, so it is refused; nothing was done",
+                file.display()
+            ),
+        }
+    }
+
+    /// The start of one attempt at an order, written before anything is done for it
+    /// (`attempt-begun`, numbered as its [`Land::attempt`] line will be). A run that ends before
+    /// it writes what came of the attempt leaves it begun and not ended, and the next run refuses
+    /// the order (final: what came of it is not known; it takes a new approval) rather than go on
+    /// without the verdict. A record that cannot be read or written refuses it too, not final:
+    /// nothing was done. A pull request the queue pins no head for carries no order.
+    fn begin(&mut self, o: &Outcome) -> std::result::Result<(), Stop> {
+        let Some(head) = &o.queued_head else { return Ok(()) };
+        let order = self.order_of(o.number, head);
+        let file = self.state.join("land.jsonl");
+        let audit = self.audit_text().map_err(|e| stopped(format!("{e:#}")))?;
+        if let Some(open) = unended(&audit, &order) {
+            let why = format!(
+                "attempt {open} at its order {order} began and wrote no verdict (its run ended first): what came of it is not known, so the order is spent; it takes a new approval (--approved with its id); nothing was done"
+            );
+            let line = json!({
+                "time": utc(now()),
+                "repo": self.hub.repo,
+                "pr": o.number,
+                "event": "attempt",
+                "order": order,
+                "attempt": open,
+                "outcome": STOPPED,
+                "final": true,
+                "head": o.head,
+                "signed_head": "",
+                "detail": why,
+            });
+            crate::wip_push::append_line(&file, &line).map_err(|e| {
+                stopped(format!(
+                    "{why}; and that could not be written to {} ({e:#})",
+                    file.display()
+                ))
+            })?;
+            return Err(spent(why));
+        }
+        let number = attempts_of(&audit, &order) as u64 + 1;
+        let line = json!({
+            "time": utc(now()),
+            "repo": self.hub.repo,
+            "pr": o.number,
+            "event": "attempt-begun",
+            "order": order,
+            "attempt": number,
+        });
+        crate::wip_push::append_line(&file, &line).map_err(|e| {
+            stopped(format!(
+                "the start of attempt {number} at its order {order} could not be written to {} ({e:#}): without it a verdict could be lost, so it is refused; nothing was done",
+                file.display()
+            ))
+        })?;
+        self.begun.insert(order, number);
+        Ok(())
+    }
+
     /// The did-record of one attempt at an order, in `land.jsonl`: an Activity (this run, an
     /// instance of `cake land`) that used the order, numbered among the attempts at it, with what
     /// came of it and whether that is final. A final attempt spends the order: it landed, a check
     /// failed on the change, the head moved, or a stop a person must read. A parked one leaves it
-    /// standing. A pull request the queue pins no head for carries no order, and gets no line.
-    fn attempt(&self, o: &Outcome, fin: bool) {
-        let Some(head) = &o.queued_head else { return };
+    /// standing. Only an attempt this run began ([`Land::begin`]) gets a line. A line that cannot
+    /// be written is an error: the run fails, and its begun line makes the next run refuse.
+    fn attempt(&self, o: &Outcome, fin: bool) -> Result<()> {
+        let Some(head) = &o.queued_head else { return Ok(()) };
         let order = self.order_of(o.number, head);
+        let Some(&number) = self.begun.get(&order) else { return Ok(()) };
         let file = self.state.join("land.jsonl");
-        let before = attempts_of(&std::fs::read_to_string(&file).unwrap_or_default(), &order);
         let line = json!({
             "time": utc(now()),
             "repo": self.hub.repo,
             "pr": o.number,
             "event": "attempt",
             "order": order,
-            "attempt": before + 1,
+            "attempt": number,
             "outcome": o.state,
             "final": fin,
             "head": o.head,
             "signed_head": o.signed_head.clone().unwrap_or_default(),
             "detail": o.detail,
         });
-        if let Err(e) = crate::wip_push::append_line(&file, &line) {
-            eprintln!("{}: the attempt line was not written: {e:#}", o.number);
-        }
+        crate::wip_push::append_line(&file, &line).with_context(|| {
+            format!(
+                "{}: the verdict of attempt {number} at its order {order} ({}, final: {fin}) was not written to {}: the run fails, and the next run refuses this order",
+                o.number,
+                o.state,
+                file.display()
+            )
+        })
     }
 
     fn audit(&self, pr: u64, event: &str, head: &str, signed: &str, detail: &str) -> Result<()> {
@@ -1754,7 +1853,16 @@ impl Land {
         }
         if let Some(queued) = &o.queued_head {
             let order = self.order_of(o.number, queued);
-            let audit = std::fs::read_to_string(self.state.join("land.jsonl")).unwrap_or_default();
+            let audit = self.audit_text().map_err(|e| stopped(format!("{e:#}")))?;
+            // an attempt an earlier run began and never ended: refused here (the run that acts
+            // spends the order for it, in `begin`); this run's own begun attempt is not one
+            if !self.begun.contains_key(&order)
+                && let Some(open) = unended(&audit, &order)
+            {
+                return Err(stopped(format!(
+                    "attempt {open} at its order {order} began and wrote no verdict (its run ended first): what came of it is not known, so it is refused; nothing was done"
+                )));
+            }
             if let Some(last) = spent_by(&audit, &order) {
                 return Err(spent(format!(
                     "its order {order} was spent by attempt {last}, which was final: it takes a new approval (--approved with its id); nothing was done"
@@ -2807,7 +2915,11 @@ impl Land {
                     o.detail.clear();
                 }
             } else if o.state != ALREADY_LANDED {
-                let fin = match self.land_one(o, ahead.map(String::as_str)) {
+                let done = match self.begin(o) {
+                    Ok(()) => self.land_one(o, ahead.map(String::as_str)),
+                    Err(stop) => Err(stop),
+                };
+                let fin = match done {
                     Ok(()) => true,
                     Err(stop) => {
                         o.state = stop.state.to_string();
@@ -2816,7 +2928,12 @@ impl Land {
                         stop.fin
                     }
                 };
-                self.attempt(o, fin);
+                // the verdict is written before it is said: one that cannot be written fails
+                // the run, after its line
+                if let Err(e) = self.attempt(o, fin) {
+                    self.tell(o);
+                    return Err(e);
+                }
             }
             // its line is known now: said at once, not at the end of an hour of waiting
             self.tell(o);
@@ -3068,6 +3185,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         signer,
         viewer,
         approved,
+        begun: BTreeMap::new(),
     };
     let prs = land.go(&queue, apply, has("--one-at-a-time"))?;
     let report = Report {
@@ -3521,6 +3639,26 @@ mod tests {
         // re-run after the timeout, and the re-run fails: the newest run is the verdict, final
         let e = ask(vec![run_of("test", "completed", "failure")]);
         assert!(e.fin, "{e:?}");
+    }
+
+    #[test]
+    fn an_attempt_begun_and_never_ended_is_found_by_its_order() {
+        let order = order_id("o/r", 7, A, None);
+        let other = order_id("o/r", 7, A, Some("sign-2"));
+        let lines = |vs: &[Value]| vs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+        let audit = lines(&[
+            json!({"event": "attempt-begun", "order": order, "attempt": 1}),
+            json!({"event": "attempt", "order": order, "attempt": 1, "final": false}),
+            json!({"event": "attempt-begun", "order": order, "attempt": 2}),
+        ]);
+        assert_eq!(unended(&audit, &order), Some(2));
+        assert_eq!(unended(&audit, &other), None);
+        let audit = format!(
+            "{audit}\n{}",
+            json!({"event": "attempt", "order": order, "attempt": 2, "final": true})
+        );
+        assert_eq!(unended(&audit, &order), None);
+        assert_eq!(unended("", &order), None);
     }
 
     #[test]

@@ -76,6 +76,8 @@ case "$method $path" in
     id=${path#repos/o/r/check-runs/}; id=${id%/annotations}
     reply '200 OK'; if [ -f "$D/annotations-$id.json" ]; then cat "$D/annotations-$id.json"; else printf '[]'; fi ;;
   'GET repos/o/r/commits/'*'/check-runs')
+    # the state's record made read-only while the checks are read (a disk that fills mid-run)
+    if [ -f "$D/seal" ]; then chmod 0444 "$(cat "$D/seal")"; fi
     if [ -f "$D/checks-403" ]; then reply '403 Forbidden'; printf '{"message":"API rate limit exceeded"}'; exit 0; fi
     reply '200 OK'; cat "$D/checks.json" ;;
   'GET repos/o/r/commits/'*)
@@ -989,6 +991,88 @@ fn a_new_approval_of_an_unchanged_head_is_a_new_order_and_the_spent_one_stays_sp
     let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--approved", "a/b"]);
     assert!(!o.status.success(), "{}", all(&o));
     assert!(all(&o).contains("--approved takes the id of the approval"), "{}", all(&o));
+}
+
+/// A `land.jsonl` that cannot be read (here: a directory where the file should be) is not an
+/// empty record: the order's attempts are not known, so the landing is refused, naming the file,
+/// before any signature.
+#[test]
+fn an_unreadable_record_of_attempts_refuses_the_land_and_names_it() {
+    let w = world();
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::create_dir_all(w.state().join("land.jsonl")).unwrap();
+    let pin = format!("7@{h}");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(text.starts_with("stopped: 7 "), "{text}");
+    assert!(text.contains("land.jsonl could not be read"), "{text}");
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(w.writes(), Vec::<String>::new());
+    assert_eq!(w.at("fix/one"), h);
+}
+
+/// Whether this process may write a file it made read-only (root may): then a read-only record
+/// cannot stand for one that cannot be written.
+fn writes_read_only_files(w: &World) -> bool {
+    let f = w.dir.join("read-only-probe");
+    std::fs::write(&f, "").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::OpenOptions::new().append(true).open(&f).is_ok()
+}
+
+/// The verdict of a final attempt (a check failed on the change) cannot be written: the run
+/// fails, and the next run does not go on without it. Its begun line, written before anything was
+/// done, has no verdict, so the next run spends the order (it takes a new approval) and merges
+/// nothing, though the checks are green by then.
+#[test]
+fn a_verdict_that_cannot_be_written_fails_the_run_and_the_next_run_refuses_the_order() {
+    let w = world();
+    if writes_read_only_files(&w) {
+        eprintln!("skipped: this process writes read-only files (root?)");
+        return;
+    }
+    let h = w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[(1, "test", "completed", Some("failure"))]),
+    )
+    .unwrap();
+    let audit = w.state().join("land.jsonl");
+    std::fs::write(w.data.join("seal"), audit.to_string_lossy().as_bytes()).unwrap();
+    let base = w.at("main");
+    let pin = format!("7@{h}");
+    let order = format!("idem.is/land/o/r/7@{h}");
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("stopped: 7 a check failed: test=failure"), "{}", all(&o));
+    assert!(all(&o).contains("was not written to"), "{}", all(&o));
+    // begun, and no verdict
+    assert_eq!(attempts(&w, &order), Vec::<(u64, String, bool)>::new());
+    // the record is writable again and the checks are green: the order is refused all the same
+    std::fs::remove_file(w.data.join("seal")).unwrap();
+    std::fs::set_permissions(&audit, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(
+        w.data.join("checks.json"),
+        checks(&[
+            (1, "test", "completed", Some("failure")),
+            (2, "test", "completed", Some("success")),
+        ]),
+    )
+    .unwrap();
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    let text = out(&o);
+    assert!(text.starts_with("stopped: 7 attempt 1 at its order"), "{text}");
+    assert!(text.contains("wrote no verdict"), "{text}");
+    assert_eq!(attempts(&w, &order), [(1, "stopped".to_string(), true)]);
+    assert_eq!(w.at("main"), base);
+    // and from then on it is spent
+    let o = w.land(&["--github-repo", "o/r", "--prs", &pin, "--apply"]);
+    assert!(out(&o).contains("was spent by attempt 1"), "{}", all(&o));
+    assert_eq!(w.at("main"), base);
 }
 
 /// The first run lands 7 and stops at 8, which GitHub will not merge yet; both were signed at
