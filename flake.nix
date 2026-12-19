@@ -101,7 +101,9 @@
           # The dependencies alone: what CI pushes to the binary cache so a machine build skips compiling them.
           deps = b.deps;
           # The Storybook, built: `nix build .#design` (design/README.md).
-          design = design pkgs b.default;
+          # Built with `cli` (the one binary that runs `cake ui parts`), not `default`: a consumer that takes `cli` and `design` then
+          # never builds the whole workspace, so a machine that has the published `cli` builds only the Storybook.
+          design = design pkgs b.cli;
         });
       # `cake hub proxy` as a per-user service (nix/hm-module.nix): services.cake-hub, a launchd agent on darwin and a
       # systemd user service on Linux. It changes no caller; switching callers over is the owner's home config.
