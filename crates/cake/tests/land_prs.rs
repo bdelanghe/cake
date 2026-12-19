@@ -202,7 +202,7 @@ fn world() -> World {
     let (data, origin, seed) = (dir.join("github"), dir.join("origin.git"), dir.join("seed"));
     std::fs::create_dir_all(data.join("pr")).unwrap();
     let (gh, signer, config) = (dir.join("gh"), dir.join("signer"), dir.join("gitconfig"));
-    let ssh_keygen = cake_core::signed_by::Tools::resolve(&dir, "nobody").unwrap().ssh_keygen;
+    let ssh_keygen = std::path::PathBuf::from(cake_core::signed_by::SSH_KEYGEN);
     let key = dir.join("signing-key");
     let pinned = ssh_key(&ssh_keygen, &key, "signer@example.com");
     let place = |text: &str| {
