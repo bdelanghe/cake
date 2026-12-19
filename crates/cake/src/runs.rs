@@ -131,17 +131,33 @@ fn claim_pair(
     ))
 }
 
-/// Who runs this: `id -un`, else `$USER`; empty when neither says.
+/// Who runs this: the passwd name of the real uid (read in-process, no `id` run off PATH), else
+/// `$USER`, else the numeric uid.
 fn owner_name() -> String {
-    Command::new("id")
-        .arg("-un")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    passwd_name(uid)
         .or_else(|| std::env::var("USER").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_default()
+        .unwrap_or_else(|| uid.to_string())
+}
+
+/// The login name the passwd database gives `uid`, via `getpwuid_r`.
+fn passwd_name(uid: libc::uid_t) -> Option<String> {
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: pwd, buf and out outlive the call; buf's length is passed; the name is copied out
+    // before any of them drop.
+    let rc = unsafe {
+        libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut out)
+    };
+    if rc != 0 || out.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+        .to_string_lossy()
+        .into_owned();
+    Some(name).filter(|s| !s.is_empty())
 }
 
 /// The terminal on stdin, named as ps names it (`ttys003`, `pts/3`); `None` without one.
@@ -1018,6 +1034,17 @@ pub fn stop(want: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_owner_is_named_from_the_uid_without_running_id() {
+        let uid = unsafe { libc::getuid() };
+        assert!(!owner_name().is_empty());
+        if let Some(n) = passwd_name(uid) {
+            assert_eq!(owner_name(), n);
+        }
+        // a uid nobody has names nothing, and the caller falls back
+        assert_eq!(passwd_name(libc::uid_t::MAX - 1), None);
+    }
+
     use super::*;
 
     /// A pid is the run only while its start time is the one recorded: the same pid with another
