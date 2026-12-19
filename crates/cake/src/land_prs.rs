@@ -101,6 +101,56 @@ pub fn github_signer_allowed(
     Ok(())
 }
 
+/// `cake land`'s plan queue (main.rs) merges a slice PR by squash (`merge-async`, pinned to the
+/// head's `sha`). Where a signature is required, it sends that merge only on Bobby's own signature
+/// over exactly it (`cake_sign`). Required means:
+/// - the repository is one the push policy (`policy/push.toml`) requires a signature for;
+/// - or its owner is `empathic`;
+/// - or its name is not plainly owner/name;
+/// - or GitHub's answer for the pull request does not say whose repository it is, or names one
+///   of those.
+/// A read that failed is held to the gate too.
+pub fn merge_needs_bobbys_signature(
+    policy: &crate::push_policy::Policy,
+    repo: &str,
+    seen: Option<std::result::Result<&Value, &anyhow::Error>>,
+) -> bool {
+    let required = |r: &str| {
+        policy.required_for(r).is_some()
+            || r.split('/').next().is_some_and(|o| o.eq_ignore_ascii_case("empathic"))
+    };
+    required(repo)
+        || cake_sign::repo_name(repo).is_err()
+        || seen.is_some_and(|s| {
+            s.ok()
+                .and_then(|p| p["base"]["repo"]["full_name"].as_str())
+                .is_none_or(required)
+        })
+}
+
+/// `cake land`'s restack (main.rs `restack_after`) pushes PR heads that `tree::reparent_onto`
+/// made again. Those heads are unsigned. Where the push policy requires a signature for the
+/// repository, by its name or by the remote's URL, the new head must pass `verify` (the one
+/// Verifier, Bobby's pinned key) before it is pushed. Otherwise the restack is refused and
+/// nothing is pushed.
+pub fn restacked_may_push(
+    policy: &crate::push_policy::Policy,
+    repo: &str,
+    url: &str,
+    new: &str,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Some(r) = policy.required_for(repo).or_else(|| policy.required_in_url(url)) {
+        verify().with_context(|| {
+            format!(
+                "{repo}: {}, and the restacked head {new} is not signed by that signer's pinned key; nothing was pushed",
+                r.describe()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 pub fn signer_of(word: &str) -> Result<Signer> {
     match word {
         "git" => Ok(Signer::Git),
@@ -3571,6 +3621,48 @@ mod tests {
         let e = github_signer_allowed(&p, "bdelanghe/cake", &url("empathic/clax")).unwrap_err();
         assert!(format!("{e:#}").contains("signature required"), "{e:#}");
         github_signer_allowed(&p, "bdelanghe/cake", &url("bdelanghe/cake")).unwrap();
+    }
+
+    /// The plan queue's merge needs Bobby's merge signature wherever the push policy requires a
+    /// signature, not only under the `empathic` literal, and wherever GitHub's answer is missing,
+    /// failed or names such a repository.
+    #[test]
+    fn a_plan_merge_needs_bobbys_signature_wherever_a_signature_is_required() {
+        let p = crate::push_policy::Policy::compiled().unwrap();
+        let ok = json!({ "base": { "repo": { "full_name": "bdelanghe/cake" } } });
+        assert!(!merge_needs_bobbys_signature(&p, "bdelanghe/cake", None));
+        assert!(!merge_needs_bobbys_signature(&p, "bdelanghe/cake", Some(Ok(&ok))));
+        assert!(merge_needs_bobbys_signature(&p, "empathic/clax", None));
+        assert!(merge_needs_bobbys_signature(&p, "Empathic/clax", Some(Ok(&ok))));
+        assert!(merge_needs_bobbys_signature(&p, "not a repo", None));
+        let moved = json!({ "base": { "repo": { "full_name": "empathic/clax" } } });
+        assert!(merge_needs_bobbys_signature(&p, "bdelanghe/cake", Some(Ok(&moved))));
+        assert!(merge_needs_bobbys_signature(&p, "bdelanghe/cake", Some(Ok(&json!({})))));
+        let failed = anyhow::anyhow!("GET failed");
+        assert!(merge_needs_bobbys_signature(&p, "bdelanghe/cake", Some(Err(&failed))));
+    }
+
+    /// A restacked head is pushed where a signature is required only if the Verifier passes it:
+    /// an unsigned head (what `reparent_onto` makes) is refused there, by name or by URL, and
+    /// the Verifier is not asked where no signature is required.
+    #[test]
+    fn a_restacked_unsigned_head_is_never_pushed_where_a_signature_is_required() {
+        let p = crate::push_policy::Policy::compiled().unwrap();
+        let url = |r: &str| format!("https://github.com/{r}.git");
+        let unsigned = || -> Result<()> { bail!("no gpgsig header") };
+        for (repo, to) in [("empathic/clax", "empathic/clax"), ("bdelanghe/cake", "empathic/clax")] {
+            let e = format!(
+                "{:#}",
+                restacked_may_push(&p, repo, &url(to), "abc1234", unsigned).unwrap_err()
+            );
+            assert!(e.contains("signature required from bobby") && e.contains("nothing was pushed"), "{e}");
+            assert!(e.contains("no gpgsig header"), "{e}");
+        }
+        restacked_may_push(&p, "empathic/clax", &url("empathic/clax"), "abc1234", || Ok(())).unwrap();
+        restacked_may_push(&p, "bdelanghe/cake", &url("bdelanghe/cake"), "abc1234", || {
+            panic!("the Verifier is asked only where a signature is required")
+        })
+        .unwrap();
     }
 
     #[test]
