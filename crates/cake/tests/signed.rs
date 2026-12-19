@@ -2476,6 +2476,86 @@ fn a_wip_branch_is_read_at_origins_head_and_the_signed_order_bakes_that_commit()
     assert!(git(&w.origin, &["show", &format!("{commit}:Cargo.lock")]).contains("name = \"clax-bot\""));
 }
 
+/// The bake child of `signed-orders` runs the caller's cargo, found on `PATH`, and nothing else
+/// of the caller's: with a `git`, `gh` and `ssh` first on `PATH`, none of them runs (the pinned
+/// ones do), and the cargo it finds sees only the variables cake names (cake_core::cargo's
+/// `CARGO_PASS`, after signed.rs's `SIGNED_PASS`), never a variable of the parent outside them.
+#[test]
+fn a_bake_child_finds_the_callers_cargo_on_path_and_nothing_else_of_the_parent_reaches_it() {
+    let w = world();
+    clax_wip(&w);
+    git(&w.work, &["push", "-q", "origin", "wip:refs/heads/wip/bdelanghe"]);
+    target_wip(&w, "wip/bdelanghe");
+    let root = w.state.parent().unwrap().to_path_buf();
+    let bin = root.join("decoy-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ran = root.join("decoy-ran");
+    for name in ["git", "gh", "ssh"] {
+        script(
+            &bin.join(name),
+            &format!("#!/bin/sh\necho {name} >> '{}'\nexit 1\n", ran.display()),
+        );
+    }
+    // the real cargo, by absolute path, behind a wrapper that writes the environment it got
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("cargo"))
+        .find(|p| p.is_file())
+        .expect("cargo on the test's PATH");
+    let seen = root.join("cargo-env");
+    script(
+        &bin.join("cargo"),
+        &format!(
+            "#!/bin/sh\nenv >> '{}'\necho --- >> '{}'\nexec '{}' \"$@\"\n",
+            seen.display(),
+            seen.display(),
+            real.display()
+        ),
+    );
+    pin_the_plan(&w);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .env("CAKE_TEST_GIT_SIGNER", &w.pinned)
+        .current_dir(&w.work)
+        .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
+        .env("CAKE_GH", &w.gh)
+        .env("CAKE_CHITIN", &w.chitin)
+        .env("PATH", &path)
+        // a canary of the parent's that no list names, and two git variables that would steer git
+        .env("CAKE_CANARY_NOT_PASSED", "leaked")
+        .env("GIT_CONFIG_GLOBAL", root.join("decoy-gitconfig"))
+        .env("GIT_SSH_COMMAND", bin.join("ssh"))
+        .args(["signed-orders", "--targets", w.targets.to_str().unwrap(), "--slice", "pr/1"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stderr),
+        String::from_utf8_lossy(&o.stdout)
+    );
+    // the decoy git, gh and ssh never ran
+    assert!(
+        !ran.exists(),
+        "a program on PATH ran in place of a pinned one: {}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    // the bake did run the caller's cargo, found on PATH, and it saw only the named variables
+    let env = std::fs::read_to_string(&seen).expect("the bake ran the cargo found on PATH");
+    const NAMED: &[&str] = &[
+        "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
+        "CARGO_NET_OFFLINE", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+        "SSL_CERT_FILE",
+        // set by the wrapper's own shell
+        "PWD", "OLDPWD", "SHLVL", "_",
+    ];
+    for l in env.lines().filter(|l| *l != "---") {
+        let Some((k, _)) = l.split_once('=') else { continue };
+        assert!(NAMED.contains(&k), "cargo saw {k}, which no list names:\n{env}");
+    }
+    assert!(!env.contains("leaked"), "{env}");
+    assert!(env.lines().any(|l| l == format!("PATH={path}")), "{env}");
+}
+
 #[test]
 fn an_order_without_the_wip_commit_of_a_wip_branch_or_naming_another_than_the_pin_sends_nothing() {
     let w = world();
