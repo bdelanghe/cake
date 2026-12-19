@@ -56,7 +56,9 @@ fn command(g: Git) -> Result<Command> {
         c.stdin(std::process::Stdio::null());
         c
     } else {
-        Command::new("git")
+        // the pinned git, sealed too, but under the account's own home. It reads no system or
+        // global configuration; the commits made through here carry their identity in envs.
+        crate::pinned_tools::account_git()?
     })
 }
 

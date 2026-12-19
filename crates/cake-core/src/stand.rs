@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -247,10 +247,10 @@ struct Out {
 }
 
 fn run_env(repo: &Path, args: &[&str], envs: &[(&str, &str)], stdin: Option<&[u8]>) -> Result<Out> {
-    let mut c = Command::new("git");
+    // the pinned git, sealed (environment cleared, no system or global configuration)
+    let mut c = crate::pinned_tools::account_git()?;
     c.arg("-C").arg(repo).args(args);
-    c.env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0");
+    c.env("GIT_OPTIONAL_LOCKS", "0");
     for (k, v) in envs {
         c.env(k, v);
     }
@@ -1007,7 +1007,17 @@ fn rebase_plan(
         target = stand.to_string();
     } else {
         let sc = Scratch::new(repo, source_tip)?;
-        let ident = run(repo, &["var", "GIT_COMMITTER_IDENT"])?.ok;
+        // the committer as the user's own configuration names it, read alone and passed with `-c`
+        // (the sealed git reads no global configuration)
+        let who = crate::pinned_tools::account_identity_args(repo)?;
+        let who: Vec<&str> = who.iter().map(String::as_str).collect();
+        let ident = run_env(
+            repo,
+            &[who.as_slice(), &["var", "GIT_COMMITTER_IDENT"][..]].concat(),
+            &[],
+            None,
+        )?
+        .ok;
         let envs: Vec<(&str, &str)> = [("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")]
             .into_iter()
             .chain(if ident {
@@ -1022,18 +1032,22 @@ fn rebase_plan(
         let rb = run_env(
             &sc.path,
             &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "rebase.autoSquash=false",
-                "-c",
-                "rebase.updateRefs=false",
-                "rebase",
-                "--no-autosquash",
-                stand,
-            ],
+                who.as_slice(),
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "rebase.autoSquash=false",
+                    "-c",
+                    "rebase.updateRefs=false",
+                    "rebase",
+                    "--no-autosquash",
+                    stand,
+                ][..],
+            ]
+            .concat(),
             &envs,
             None,
         )?;

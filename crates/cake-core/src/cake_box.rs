@@ -234,7 +234,16 @@ fn clax_check(log: &mut File) -> Result<i32> {
     check::extract(repo, &commit, work.path())?;
     for (program, args) in CHECKS {
         writeln!(log, "$ {program} {}", args.join(" "))?;
-        let status = Command::new(program)
+        // Caller-named by design: `node` and `cargo` are the box's own toolchain, found once on
+        // the box's PATH and run by absolute path. Passed back in: PATH, HOME, TMPDIR, LANG,
+        // LC_ALL, CARGO_HOME, RUSTUP_HOME, RUSTUP_TOOLCHAIN, CARGO_TARGET_DIR, NODE_PATH.
+        let status = crate::pinned_tools::caller_named(
+            &crate::pinned_tools::caller_named_on_path(program)?,
+            &[
+                "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CARGO_HOME", "RUSTUP_HOME",
+                "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "NODE_PATH",
+            ],
+        )?
             .args(*args)
             .current_dir(work.path())
             .stdin(Stdio::null())
