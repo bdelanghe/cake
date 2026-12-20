@@ -985,6 +985,52 @@ fn a_genuine_squash_of_the_signed_head_is_counted_as_landed() {
     assert_eq!(out(&o).lines().next(), Some("already landed: 7 Shout the second line"), "{}", all(&o));
 }
 
+/// A two-parent merge commit on the trunk whose other parent is `fix/one`'s head, made with
+/// `strategy` (`ours` keeps the trunk's tree and drops the head's change). Its id.
+fn merge_on_main(w: &World, strategy: &str) -> String {
+    w.git(&w.seed, &["checkout", "-q", "main"]);
+    w.git(
+        &w.seed,
+        &["merge", "-q", "--no-ff", "--no-gpg-sign", "-s", strategy, "-m", "Merge fix/one (#7)", "fix/one"],
+    );
+    w.git(
+        &w.seed,
+        &["push", "-q", "-f", &w.origin.to_string_lossy(), "HEAD:refs/heads/main"],
+    );
+    w.git(&w.seed, &["rev-parse", "HEAD"])
+}
+
+/// Merged at the signed head into a merge commit on the trunk that has the head as a parent but
+/// whose tree drops the head's change (an `ours` merge): having the head in its history is not
+/// carrying it, so it is not a landing.
+#[test]
+fn a_merge_commit_with_the_head_as_a_parent_but_not_its_change_is_not_counted_as_landed() {
+    let w = world();
+    let head = w.signed_branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    let merge = merge_on_main(&w, "ours");
+    let o = land_merged_at_signed_head(&w, &merge, &head);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        out(&o).contains(&format!("cannot establish that {} carries {}; not counted as landed", &merge[..12], &head[..12])),
+        "{}",
+        all(&o)
+    );
+    assert!(!out(&o).contains("already landed"), "{}", all(&o));
+    assert!(!audit_events(&w).iter().any(|e| e == "landed" || e == "merged"));
+}
+
+/// Merged at the signed head into a genuine merge commit on the trunk: the head is a parent and
+/// the tree is the head's change on the other parent. It counts as landed.
+#[test]
+fn a_genuine_merge_commit_of_the_signed_head_is_counted_as_landed() {
+    let w = world();
+    let head = w.signed_branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    let merge = merge_on_main(&w, "recursive");
+    let o = land_merged_at_signed_head(&w, &merge, &head);
+    assert!(o.status.success(), "{}", all(&o));
+    assert_eq!(out(&o).lines().next(), Some("already landed: 7 Shout the second line"), "{}", all(&o));
+}
+
 /// 8 is stacked on 7, and 7 merged on GitHub at a head the pinned key signed, but the merge
 /// commit GitHub names (on the trunk) does not hold that head's change: 7 has not landed, so 8
 /// is not stacked on it.

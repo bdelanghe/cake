@@ -1458,19 +1458,24 @@ impl Git {
     }
 
     /// Does merge commit `m` carry `head`, as `m`'s own rehashed bytes say (`signed_by::parts`,
-    /// not git's or GitHub's report)? It does when it is `head`, when `head` is one of its parents
-    /// (a merge commit), or when it has one parent `p` and its tree is `head` merged onto `p`
-    /// against their merge base (a squash, onto wherever the trunk was). Both are in the clone.
+    /// not git's or GitHub's report)? It does when it is `head`. Otherwise `m`'s tree must be
+    /// `head` merged cleanly onto `m`'s one other parent `p`, against their merge base:
+    /// - a squash: `m` has one parent `p` (wherever the trunk was);
+    /// - a merge commit: `m` has two parents, one of them `head`, and `p` is the other.
+    ///
+    /// Having `head` as a parent is not enough: a merge whose tree drops `head`'s change (an
+    /// `ours` merge, or one edited after) holds `head` in its history but not in its tree. Any
+    /// other shape (an octopus, a merge without `head`) does not carry it. Both are in the clone.
     fn carries(&self, m: &str, head: &str) -> Result<bool> {
         if m == head {
             return Ok(true);
         }
         let parts = signed_by::parts(&self.0, m)?;
-        if parts.parents.iter().any(|p| p == head) {
-            return Ok(true);
-        }
-        let [p] = parts.parents.as_slice() else {
-            return Ok(false);
+        let p = match parts.parents.as_slice() {
+            [p] => p,
+            [a, b] if b == head && a != head => a,
+            [a, b] if a == head && b != head => b,
+            _ => return Ok(false),
         };
         let base = self.merge_base(p, head)?;
         Ok(matches!(self.merge_tree(&base, p, head)?, Merged::Clean(t) if t == parts.tree))
