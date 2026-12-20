@@ -1,7 +1,8 @@
 //! The trunk guard: cake never pushes to a trunk.
 //!
-//! Every `git push` cake runs is built by [`push_args`] (a land's, from a [`SealedRepo`]) or
-//! [`named_push_args`] (the others), and both refuse a trunk. A
+//! Every `git push` cake runs is built by [`push_args`] (a land's, from a [`SealedRepo`]),
+//! [`plain_push_args`] (`cake pr push` and `cake pr open`: from a [`SealedRepo`], no lease), or
+//! [`named_push_args`] (the others), and each refuses a trunk. A
 //! trunk moves only by a pull request merging, which `cake land` asks GitHub for and, where the
 //! repository is gated, only with a signature. A slice's branch is checked with the same
 //! [`refuse`] when a plan is read for serving, so no pull request is opened from a trunk either.
@@ -55,7 +56,9 @@ use std::path::Path;
 /// Branch names that are a trunk in every repository, whatever a plan says.
 pub const ALWAYS: &[&str] = &["main", "master", "trunk"];
 
-pub(crate) const PUSH_VERB: &str = "push";
+/// git's verb for a push, named once here; a caller that matches the word (`cake pr push`) uses
+/// this, so no other source file writes it.
+pub const PUSH_VERB: &str = "push";
 
 /// `branch` without a leading `refs/heads/`.
 fn short(branch: &str) -> &str {
@@ -116,7 +119,11 @@ pub fn trunks(
 
 /// Refuses `branch` as the target of `what` (a few words, for the message) when it is one of
 /// `trunks`, or is not a plain branch name at all: empty, `HEAD`, a name with a `:` or a leading
-/// `+` or `-` (a refspec or an option, not a branch), or a ref outside `refs/heads/`.
+/// `+` or `-` (a refspec or an option, not a branch), a ref outside `refs/heads/`, or a full ref
+/// name of any kind. A trunk is refused as a trunk by either of its names; any other
+/// `refs/heads/<b>` is refused too, because a caller that goes on to use the name it was given
+/// would read `refs/heads/refs/heads/<b>` where the push writes `refs/heads/<b>`: a branch is
+/// given by its short name, so the name cake checks is the name it pushes.
 pub fn refuse<S: AsRef<str>>(what: &str, branch: &str, trunks: &[S]) -> Result<()> {
     let b = short(branch);
     if b.is_empty()
@@ -130,6 +137,11 @@ pub fn refuse<S: AsRef<str>>(what: &str, branch: &str, trunks: &[S]) -> Result<(
     if trunks.iter().any(|t| short(t.as_ref()) == b) || ALWAYS.contains(&b) {
         bail!(
             "{what}: `{b}` is a trunk, and cake never pushes to a trunk or opens a pull request from one: a trunk moves only when a pull request merges. Nothing was sent"
+        );
+    }
+    if branch.starts_with("refs/") {
+        bail!(
+            "{what}: `{branch}` is a full ref name; give the branch by its short name (`{b}`), so the name cake checks is the name it pushes; nothing was sent"
         );
     }
     Ok(())
@@ -219,6 +231,58 @@ pub fn commit_push_args<S: AsRef<str>>(
         );
     }
     push_args(what, sealed, url, branch, lease, trunks)
+}
+
+/// The arguments git runs with to push a sealed commit ([`SealedRepo`]) to `url` as a plain push:
+/// `-c core.fsmonitor=false push -q --atomic --no-verify --no-recurse-submodules --no-follow-tags
+/// -- <url> refs/cake/out:refs/heads/<b>`, for `cake pr push` and `cake pr open`. No force and no
+/// lease in any form, no `+` in the refspec, and one branch only: git itself refuses anything that
+/// is not a new branch or a fast-forward of the remote's. The caller checks the remote's branch is
+/// an ancestor first (so a refusal sends nothing) and reads the remote back after. It refuses a
+/// trunk ([`refuse`]), a wip (`wip/*`, which moves only by the wip push and its lease), and a
+/// branch that is empty, holds a `:`, whitespace or a `+` anywhere, starts with `-`, or is given as a
+/// full ref name, before it returns anything to run. The caller runs them with [`SealedRepo::transport`].
+pub fn plain_push_args<S: AsRef<str>>(
+    what: &str,
+    sealed: &SealedRepo,
+    url: &str,
+    branch: &str,
+    trunks: &[S],
+) -> Result<Vec<String>> {
+    refuse(what, branch, trunks)?;
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.contains(|c: char| c == ':' || c == '+' || c.is_whitespace())
+    {
+        bail!("{what}: `{branch}` is not a branch to push to; nothing was sent");
+    }
+    if short(branch).starts_with("wip/") {
+        bail!(
+            "{what}: `{}` is a wip, and a wip is pushed only by the wip push, with its lease; nothing was sent",
+            short(branch)
+        );
+    }
+    if url.is_empty() || url.starts_with('-') || url.contains(char::is_whitespace) {
+        bail!(
+            "{what}: `{}` is not a URL to push to; nothing was sent",
+            crate::seal::redact(url)
+        );
+    }
+    let _ = sealed.commit();
+    let b = short(branch);
+    Ok(vec![
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
+        PUSH_VERB.to_string(),
+        "-q".to_string(),
+        "--atomic".to_string(),
+        "--no-verify".to_string(),
+        "--no-recurse-submodules".to_string(),
+        "--no-follow-tags".to_string(),
+        "--".to_string(),
+        url.to_string(),
+        format!("{}:refs/heads/{b}", crate::seal::OUT_REF),
+    ])
 }
 
 /// The arguments git runs with to push `p` to the remote it names (`-c core.fsmonitor=false push
@@ -843,6 +907,97 @@ mod tests {
         assert!(commit_push_args_sealed(&s, "origin x", "feat/x", SEALED).is_err());
         assert!(commit_push_args_sealed(&s, "", "feat/x", SEALED).is_err());
         assert!(commit_push_args_sealed(&s, "u", "feat/x:y", SEALED).is_err());
+    }
+
+    /// `cake pr push` and `cake pr open`: the same arguments for a new branch and for a
+    /// fast-forward (git refuses anything else), with no force and no lease in any form.
+    #[test]
+    fn a_plain_push_has_no_force_and_no_lease_for_a_new_branch_or_a_fast_forward() {
+        let s = SealedRepo::fake(SEALED);
+        let url = "https://github.com/o/r.git";
+        // a new branch, and a fast-forward of one the remote holds: the push is the same
+        for branch in ["feat/new"] {
+            let a = plain_push_args("pr push", &s, url, branch, &["main"]).unwrap();
+            assert_eq!(
+                a,
+                [
+                    "-c",
+                    "core.fsmonitor=false",
+                    "push",
+                    "-q",
+                    "--atomic",
+                    "--no-verify",
+                    "--no-recurse-submodules",
+                    "--no-follow-tags",
+                    "--",
+                    url,
+                    "refs/cake/out:refs/heads/feat/new"
+                ]
+            );
+            let joined = a.join(" ");
+            assert!(!joined.contains("force") && !joined.contains("lease"), "{joined}");
+            for bad in ["-f", "--mirror", "--all", "--tags", "--delete", "--prune"] {
+                assert!(!a.iter().any(|x| x == bad), "{bad} in {a:?}");
+            }
+            assert!(!a.iter().any(|x| x.starts_with('+')), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_push_refuses_a_trunk_a_wip_and_a_smuggled_refspec_or_option() {
+        let s = SealedRepo::fake(SEALED);
+        let url = "https://github.com/o/r.git";
+        for branch in [
+            "main",
+            "master",
+            "trunk",
+            "release",
+            "refs/heads/main",
+            "wip/bob",
+            "",
+            "HEAD",
+            "+feature",
+            "fea+ture",
+            "feature+",
+            // a full ref name: a caller would check one ref and push another
+            "refs/heads/feature",
+            "refs/heads/refs/heads/feature",
+            "refs/heads/feat/new",
+            "feature:refs/heads/main",
+            "--force-with-lease=x",
+            "feature --force",
+            "feature\t--force",
+            "-f",
+        ] {
+            assert!(
+                plain_push_args("pr push", &s, url, branch, &["main", "release"]).is_err(),
+                "{branch:?} was not refused"
+            );
+        }
+        for url in ["", "--upload-pack=x", "origin x"] {
+            assert!(plain_push_args("pr push", &s, url, "feat/x", &["main"]).is_err(), "{url:?}");
+        }
+    }
+
+    /// A branch given as a full ref name is refused by every builder, with the short name to give
+    /// instead; one nested in a branch (`refs/heads/refs/heads/<b>`) is no branch name at all.
+    #[test]
+    fn a_full_ref_name_is_refused_with_its_short_name() {
+        let s = SealedRepo::fake(SEALED);
+        let url = "https://github.com/o/r.git";
+        for (branch, short) in [("refs/heads/feature", "feature"), ("refs/heads/stack/1-one", "stack/1-one")] {
+            let e = refuse("pr open", branch, &["main"]).unwrap_err().to_string();
+            assert!(e.contains("is a full ref name") && e.contains(&format!("(`{short}`)")), "{branch}: {e}");
+            let e = plain_push_args("pr push", &s, url, branch, &["main"]).unwrap_err().to_string();
+            assert!(e.contains("is a full ref name"), "{branch}: {e}");
+            let e = push_args("restack", &p(branch), &["main"]).unwrap_err().to_string();
+            assert!(e.contains("is a full ref name"), "{branch}: {e}");
+        }
+        for branch in ["refs/heads/refs/heads/feature", "refs/heads/refs/tags/v1"] {
+            let e = refuse("pr open", branch, &["main"]).unwrap_err().to_string();
+            assert!(e.contains("is not a branch name"), "{branch}: {e}");
+        }
+        assert!(refuse("pr open", "feature", &["main"]).is_ok());
     }
 
     #[test]

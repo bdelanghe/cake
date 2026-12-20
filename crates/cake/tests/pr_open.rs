@@ -1,4 +1,4 @@
-//! `cake pr open`: a plain local branch is pushed with a lease and opened as a ready pull request,
+//! `cake pr open`: a plain local branch is pushed, with no force and no lease, and opened as a ready pull request,
 //! dry by default. Every test builds a throwaway bare `origin.git` and a `work` clone in a temp
 //! dir, and a stand-in gh (`CAKE_GH`) that answers the repository read, the open pull requests
 //! (the file `open`) and the pull request it is asked to open (kept in `posted.json`).
@@ -86,6 +86,8 @@ impl W {
             .args(["--title", "bump the lock", "--body-file", body.to_str().unwrap()])
             .args(more)
             .env("CAKE_GH", &self.gh)
+            // the sealed push goes to the URL built from --github-repo: here, origin on disk
+            .env("CAKE_LAND_REMOTE", &self.origin)
             .envs(ENV)
             .output()
             .unwrap()
@@ -115,7 +117,9 @@ fn a_dry_run_says_the_push_and_the_pull_request_and_sends_nothing() {
     assert!(o.status.success(), "{}", text(&o));
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("would push: git") && out.contains("refs/heads/bump"), "{out}");
-    assert!(out.contains("--force-with-lease=refs/heads/bump:"), "{out}");
+    // the push is plain: no force and no lease in any form, even on a new branch
+    assert!(!out.contains("force") && !out.contains("lease"), "{out}");
+    assert!(out.contains("refs/cake/out:refs/heads/bump"), "{out}");
     assert!(out.contains("would open (ready"), "{out}");
     let last = out.trim_end().lines().last().unwrap();
     assert!(last.starts_with("dry run. To act: cake pr open") && last.ends_with(" --apply"), "{last}");
@@ -196,5 +200,67 @@ fn a_branch_that_is_not_a_fast_forward_of_origins_is_refused() {
     let o = w.cake("o/r", "bump", &["--apply"]);
     assert!(!o.status.success() && text(&o).contains("not a fast-forward"), "{}", text(&o));
     assert_eq!(w.origin_has("bump"), Some(pushed));
+    assert!(w.posted().is_none());
+}
+
+#[test]
+fn an_open_pull_request_read_that_is_no_list_sends_nothing() {
+    // a 200 whose body is not a list is not "none open": no push, no pull request
+    for answer in ["{}", r#"{"message":"moved"}"#, "null", "7", r#""none""#] {
+        let w = world();
+        std::fs::write(w.t.path().join("open"), answer).unwrap();
+        let o = w.cake("o/r", "bump", &["--apply"]);
+        assert!(!o.status.success(), "{answer}: {}", text(&o));
+        assert!(text(&o).contains("with no list"), "{answer}: {}", text(&o));
+        assert!(text(&o).contains("nothing was sent"), "{answer}: {}", text(&o));
+        assert_eq!(w.origin_has("bump"), None, "{answer}");
+        assert!(w.posted().is_none(), "{answer}");
+    }
+}
+
+#[test]
+fn an_apply_in_a_flags_value_never_pushes_or_opens() {
+    let w = world();
+    let body = w.t.path().join("body.md");
+    let body = body.to_str().unwrap();
+    for args in [
+        vec!["--github-repo", "o/r", "--head", "bump", "--body-file", body, "--title", "--apply"],
+        vec!["--github-repo", "o/r", "--head", "bump", "--title", "t", "--body-file", body, "--base", "--apply"],
+        vec!["--github-repo", "o/r", "--head", "bump", "--title", "t", "--body-file", body, "--remote", "--apply"],
+        // a word that is no flag of the verb, and a flag given twice
+        vec!["--github-repo", "o/r", "--head", "bump", "--title", "t", "--body-file", body, "extra", "--apply"],
+        vec!["--github-repo", "o/r", "--head", "bump", "--title", "t", "--body-file", body, "--apply", "--apply"],
+        vec!["--github-repo", "o/r", "--head", "bump", "--title", "t", "--body-file", body, "--head", "main", "--apply"],
+    ] {
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(&w.work)
+            .args(["pr", "open"])
+            .args(&args)
+            .env("CAKE_GH", &w.gh)
+            .env("CAKE_LAND_REMOTE", &w.origin)
+            .envs(ENV)
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{args:?}: {}", text(&o));
+        assert!(text(&o).contains("nothing was done"), "{args:?}: {}", text(&o));
+        assert_eq!(w.origin_has("bump"), None, "{args:?}");
+        assert!(w.posted().is_none(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_clone_of_another_repository_is_said_as_that_mismatch() {
+    // `--github-repo o/r` run in a clone whose origin is another repository on GitHub, one the
+    // push policy requires a signature for: the refusal names the mismatch, not the policy
+    let w = world();
+    git(&w.work, &["remote", "set-url", "origin", "https://github.com/empathic/other.git"]);
+    let o = w.cake("o/r", "bump", &["--apply"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("origin pushes to empathic/other on GitHub, not to --github-repo o/r"),
+        "{}",
+        text(&o)
+    );
+    assert!(!text(&o).contains("push policy"), "{}", text(&o));
     assert!(w.posted().is_none());
 }
