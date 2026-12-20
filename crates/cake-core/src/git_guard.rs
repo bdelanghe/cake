@@ -18,9 +18,10 @@
 //!    keys `init --bare` and one `remote add origin` write. The caller's repository
 //!    ([`check_caller_repo`]) holds the user's own settings, so there only the keys that can run a
 //!    program or redirect a transport refuse ([`denied`]). Either way a repository that holds a
-//!    graft file, a `shallow` file, alternates, an `info/attributes`, a `config.worktree` or a
-//!    `commondir` refuses ([`FORBIDDEN`]); a linked worktree's own `commondir` is git's layout,
-//!    and its common directory is checked in its place.
+//!    graft file, a `shallow` file, alternates, an `info/attributes` or a `commondir` refuses
+//!    ([`FORBIDDEN`]); a linked worktree's own `commondir` is git's layout, and its common
+//!    directory is checked in its place. A `config.worktree` refuses in the state clone; in the
+//!    caller's repository its keys are judged as `config`'s are.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -99,16 +100,13 @@ pub fn fetch<'a>(rest: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// Files of a git directory that change what git reads or runs: grafts, a shallow boundary,
-/// alternates, an attributes file, a per-worktree configuration, and a pointer to another
-/// directory's objects and refs.
-pub const FORBIDDEN: [&str; 6] = [
-    "info/grafts",
-    "shallow",
-    "objects/info/alternates",
-    "info/attributes",
-    "config.worktree",
-    "commondir",
-];
+/// alternates, an attributes file, and a pointer to another directory's objects and refs.
+pub const FORBIDDEN: [&str; 5] =
+    ["info/grafts", "shallow", "objects/info/alternates", "info/attributes", "commondir"];
+
+/// The per-worktree configuration file. cake's own state clone may not hold one; in the caller's
+/// repository its keys are read and judged like `config`'s (a fresh `actions/checkout` writes one).
+pub const WORKTREE_CONFIG: &str = "config.worktree";
 
 /// The keys cake's own state clone may hold: what `git init --bare` and `git remote add origin
 /// <url>` write.
@@ -149,7 +147,12 @@ fn no_forbidden_files(gitdir: &Path, allow_commondir: bool) -> Result<()> {
 /// subsection as written), read by the pinned git, sealed, with no includes followed: reading
 /// runs no program. No file, no keys.
 pub fn config_keys(gitdir: &Path, home: &Path) -> Result<Vec<String>> {
-    let file = gitdir.join("config");
+    file_keys(gitdir, "config", home)
+}
+
+/// The keys of `<gitdir>/<name>`, read as [`config_keys`] reads `config`. No file, no keys.
+fn file_keys(gitdir: &Path, name: &str, home: &Path) -> Result<Vec<String>> {
+    let file = gitdir.join(name);
     match std::fs::symlink_metadata(&file) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -190,6 +193,9 @@ fn keys_of(listed: &[u8]) -> Vec<String> {
 /// [`FORBIDDEN`] file, and no key but [`STATE_CLONE_KEYS`]. Run before every git call in it.
 pub fn check_state_clone(gitdir: &Path, home: &Path) -> Result<()> {
     no_forbidden_files(gitdir, false)?;
+    if std::fs::symlink_metadata(gitdir.join(WORKTREE_CONFIG)).is_ok() {
+        return Err(refusal(gitdir, &format!("the file `{WORKTREE_CONFIG}`")));
+    }
     for k in config_keys(gitdir, home)? {
         if !STATE_CLONE_KEYS.contains(&k.as_str()) {
             return Err(refusal(gitdir, &format!("the setting `{k}`")));
@@ -331,7 +337,8 @@ fn check_dirs(gitdir: &Path, common: &Path, home: &Path) -> Result<()> {
         no_forbidden_files(&common, false)?;
     }
     for dir in if linked { vec![&gitdir, &common] } else { vec![&gitdir] } {
-        for k in config_keys(dir, home)? {
+        let keys = [config_keys(dir, home)?, file_keys(dir, WORKTREE_CONFIG, home)?];
+        for k in keys.concat() {
             if denied(&k) {
                 return Err(refusal(dir, &format!("the setting `{k}`")));
             }
@@ -449,6 +456,24 @@ mod tests {
         std::fs::write(d.path().join(".git/info/grafts"), "").unwrap();
         let e = format!("{:#}", check_caller_repo(d.path(), home.path()).unwrap_err());
         assert!(e.contains("info/grafts"), "{e}");
+    }
+
+    #[test]
+    fn a_caller_repos_per_worktree_configuration_is_judged_by_its_keys_and_a_state_clone_refuses_it() {
+        let home = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init", "-q"]);
+        let wt = d.path().join(".git/config.worktree");
+        std::fs::write(&wt, "[core]\n\tsparseCheckout = false\n").unwrap();
+        check_caller_repo(d.path(), home.path()).unwrap();
+        std::fs::write(&wt, "[core]\n\tfsmonitor = /bin/true\n").unwrap();
+        let e = format!("{:#}", check_caller_repo(d.path(), home.path()).unwrap_err());
+        assert!(e.contains("`core.fsmonitor`"), "{e}");
+        let b = tempfile::tempdir().unwrap();
+        git(b.path(), &["init", "-q", "--bare"]);
+        std::fs::write(b.path().join("config.worktree"), "").unwrap();
+        let e = format!("{:#}", check_state_clone(b.path(), home.path()).unwrap_err());
+        assert!(e.contains("config.worktree"), "{e}");
     }
 
     #[test]

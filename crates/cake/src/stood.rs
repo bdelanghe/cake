@@ -124,7 +124,9 @@ mod tests {
         let test = Fixture::new(|fake, sha| {
             fake.set_ref(REPO, "refs/heads/branch/with#hash", sha);
         });
-        let refs = RemoteRefs::new("origin", &test.github, |args| super::git(test.path(), args));
+        // The fixture sets `core.sshCommand` so no transport can run, which cake's own checked git
+        // refuses; the remote's url is read by the test's git, and every ref comes over REST.
+        let refs = RemoteRefs::new("origin", &test.github, |args| Ok(test.git(args)));
         assert_eq!(trunk_tip(&refs, "branch/with#hash").unwrap(), test.sha);
         let missing = trunk_tip(&refs, "missing").unwrap_err();
         assert!(
