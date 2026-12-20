@@ -13,9 +13,10 @@ use crate::{check, tree, trunk};
 const BOX: &str = "work-goal1-claxbot-pay";
 /// The Planar pool whose members (named `<POOL>-xxxx`) are the only other boxes `--box` may name.
 /// Its one declaration in the mesh is the planar/ module of bdelanghe/infra; this name must match it.
-const POOL: &str = "seats";
+const POOL: &str = "seats-small";
 /// Planar names a member `<pool>-` plus four lowercase letters or digits; the length keeps the
-/// pool's golden box (`seats-golden`) and anything else under the prefix out of the set.
+/// pool's golden box (`seats-golden`), the removed pool `seats` and its old members
+/// (`seats-xxxx`), and anything else under the prefix out of the set.
 const MEMBER_SUFFIX_LEN: usize = 4;
 const ROUTE: &str = "planar-jump";
 const BARE: &str = "/home/bobby/clax.git";
@@ -613,7 +614,7 @@ mod tests {
     fn box_names_a_pool_member_or_the_cake_box_and_nothing_else() -> Result<()> {
         let push = plan(&[
             "--box",
-            "seats-vqw7",
+            "seats-small-vqw7",
             trunk::PUSH_VERB,
             "scratch/run-1",
             "--lease",
@@ -621,36 +622,38 @@ mod tests {
         ])?;
         assert_eq!(
             push.argv().iter().rev().nth(1).map(String::as_str),
-            Some("ssh://seats-vqw7@planar-jump/home/bobby/clax.git")
+            Some("ssh://seats-small-vqw7@planar-jump/home/bobby/clax.git")
         );
-        let run = plan(&["--box", "seats-vqw7", "run", "c-1", "--", "clax-check"])?;
-        assert_eq!(run.argv()[2], "seats-vqw7@planar-jump");
-        let status = plan(&["--box", "seats-vqw7", "status", "c-1", "--apply"])?;
+        let run = plan(&["--box", "seats-small-vqw7", "run", "c-1", "--", "clax-check"])?;
+        assert_eq!(run.argv()[2], "seats-small-vqw7@planar-jump");
+        let status = plan(&["--box", "seats-small-vqw7", "status", "c-1", "--apply"])?;
         assert!(!status.is_dry_run());
-        assert_eq!(status.argv()[2], "seats-vqw7@planar-jump");
+        assert_eq!(status.argv()[2], "seats-small-vqw7@planar-jump");
         let default = plan(&["--box", BOX, "status", "c-1"])?;
         assert_eq!(default.argv(), plan(&["status", "c-1"])?.argv());
         for dest in [
-            "seats-",
-            "seats",
-            "seats-ABC",
-            "seats-a_b",
-            "seats-small-a1b2",
-            "seatsa1b2",
+            "seats-small-",
+            "seats-small",
+            "seats-small-ABCD",
+            "seats-small-a_b1",
+            "seats-small-a1b2-c3d4",
+            "seats-smalla1b2",
             "seats-golden",
-            "seats-abc",
-            "seats-abcde",
+            "seats-small-abc",
+            "seats-small-abcde",
+            "seats-a1b2",
+            "seats",
             "clax-golden-small",
             "work-goal1-claxbot-pay2",
-            "seats-a;id",
-            "seats-../x",
+            "seats-small-a;id",
+            "seats-small-../x",
             "-oProxyCommand=id",
             "planar-jump",
         ] {
             assert!(plan(&["--box", dest, "status", "c-1"]).is_err(), "{dest}");
         }
-        assert!(plan(&["--box", "seats-vqw7", "--box", BOX, "status", "c-1"]).is_err());
-        assert!(plan(&["status", "c-1", "--box", "seats-vqw7"]).is_err());
+        assert!(plan(&["--box", "seats-small-vqw7", "--box", BOX, "status", "c-1"]).is_err());
+        assert!(plan(&["status", "c-1", "--box", "seats-small-vqw7"]).is_err());
         Ok(())
     }
 
@@ -684,7 +687,7 @@ mod tests {
         assert!(dry.is_dry_run());
         let apply = plan(&[
             "--box",
-            "seats-vqw7",
+            "seats-small-vqw7",
             trunk::PUSH_VERB,
             "refs/heads/scratch/run-1",
             "--repo",
@@ -705,7 +708,7 @@ mod tests {
                 "--no-recurse-submodules",
                 "--no-follow-tags",
                 "--",
-                "ssh://seats-vqw7@planar-jump/home/bobby/cake.git",
+                "ssh://seats-small-vqw7@planar-jump/home/bobby/cake.git",
                 "HEAD:refs/heads/scratch/run-1",
             ]
         );
@@ -741,7 +744,7 @@ mod tests {
         let expected = [
             "ssh",
             "-T",
-            "seats-vqw7@planar-jump",
+            "seats-small-vqw7@planar-jump",
             "session",
             "start",
             "cake-box-t-1",
@@ -755,12 +758,12 @@ mod tests {
             "scratch/run-1",
             "local",
         ];
-        let dry = plan(&["--box", "seats-vqw7", "run", "t-1", "--", "bazel-test", "cake", "scratch/run-1", "local"])?;
+        let dry = plan(&["--box", "seats-small-vqw7", "run", "t-1", "--", "bazel-test", "cake", "scratch/run-1", "local"])?;
         dry.execute(|_| panic!("a dry run must never call the transport"))?;
         assert_eq!(dry.argv(), expected);
         for apply in [
-            &["--box", "seats-vqw7", "run", "t-1", "--apply", "--", "bazel-test", "cake", "refs/heads/scratch/run-1", "local"][..],
-            &["--box", "seats-vqw7", "run", "t-1", "--", "bazel-test", "cake", "scratch/run-1", "local", "--apply"][..],
+            &["--box", "seats-small-vqw7", "run", "t-1", "--apply", "--", "bazel-test", "cake", "refs/heads/scratch/run-1", "local"][..],
+            &["--box", "seats-small-vqw7", "run", "t-1", "--", "bazel-test", "cake", "scratch/run-1", "local", "--apply"][..],
         ] {
             let plan = plan(apply)?;
             assert!(!plan.is_dry_run());
