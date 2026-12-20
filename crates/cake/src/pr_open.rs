@@ -228,14 +228,12 @@ fn check<'a>(what: &'static str, o: PushOpts<'a>) -> Result<Checked<'a>> {
         Some(t) if t == local => None,
         there => {
             if let Some(t) = there {
-                let ff = cake_core::pinned_tools::account_git()?
-                    .arg("-C")
-                    .arg(o.repo)
-                    .args(["merge-base", "--is-ancestor", t, &local])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()?;
+                let ff = cake_core::seal::status_redacted(
+                    cake_core::pinned_tools::account_git()?
+                        .arg("-C")
+                        .arg(o.repo)
+                        .args(["merge-base", "--is-ancestor", t, &local]),
+                )?;
                 if !ff.success() {
                     bail!(
                         "{}'s {} is at {t}, and the local {} is not a fast-forward of it (fetch it and build on it); nothing was sent",

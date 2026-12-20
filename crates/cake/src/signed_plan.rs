@@ -209,7 +209,7 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
     if let Some(b) = &t.from_box {
         from_box(t, b)?;
     }
-    let o = sealed_git(&t.clone)?
+    let o = clone_git(&t.clone)?
         .arg("show")
         .arg(format!("{}:{}", t.wip, t.plan.display()))
         .output()?;
@@ -233,7 +233,7 @@ fn committed_pins(t: &Target) -> Result<Option<Vec<u8>>> {
     // absent is an answer git gives with success and no line; any failure (a wip that is not
     // there, a broken object) is refused, never read as "no pins"
     let path_arg = path.display().to_string();
-    let has = sealed_git(&t.clone)?
+    let has = clone_git(&t.clone)?
         .args(["ls-tree", "--full-tree", &t.wip, "--", &path_arg])
         .output()?;
     if !has.status.success() {
@@ -248,7 +248,7 @@ fn committed_pins(t: &Target) -> Result<Option<Vec<u8>>> {
     if has.stdout.is_empty() {
         return Ok(None);
     }
-    let o = sealed_git(&t.clone)?.args(["show", &spec]).output()?;
+    let o = clone_git(&t.clone)?.args(["show", &spec]).output()?;
     if !o.status.success() {
         bail!(
             "the pins {} cannot be read from the pinned wip {} in {}: {}",
@@ -273,14 +273,13 @@ pub struct WipBox {
 
 /// The pinned git in `dir`, sealed (`cake_core::pinned_tools::sealed_git`): none of the caller's
 /// environment, no system or global configuration.
-fn sealed_git(dir: &Path) -> Result<Command> {
-    let mut c = cake_core::pinned_tools::sealed_git(&crate::cli::account_home()?)?;
-    c.arg("-C").arg(dir).stdin(std::process::Stdio::null());
-    Ok(c)
+fn clone_git(dir: &Path) -> Result<Command> {
+    // the clone's own configuration checked first, `git_guard::args` over it
+    cake_core::git_guard::checked_git(dir, &crate::cli::account_home()?)
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let o = sealed_git(dir)?.args(args).output()?;
+    let o = clone_git(dir)?.args(args).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -391,10 +390,9 @@ fn from_box(t: &Target, b: &WipBox) -> Result<()> {
 /// `BOX_FETCH_DEADLINE`. `what` names `from` in an error.
 fn fetch(t: &Target, from: &str, what: &str, branch: &str, kept: &str) -> Result<()> {
     // the pinned git, sealed, with the pinned gh as its one credential helper and the pinned ssh
-    let mut fetch = cake_core::pinned_tools::transport_git(&crate::cli::account_home()?)?;
+    // the serving clone's own configuration checked first (`git_guard`)
+    let mut fetch = cake_core::git_guard::checked_transport_git(&t.clone, &crate::cli::account_home()?)?;
     fetch
-        .arg("-C")
-        .arg(&t.clone)
         .args(["-c", "protocol.ext.allow=never"])
         .args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20"])
         .args(cake_core::git_guard::fetch(&["-q", "--no-tags", "--"]))

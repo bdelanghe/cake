@@ -352,8 +352,10 @@ pub fn tidy(args: &[String]) -> Result<()> {
     let copy = |from: &str, to: &Path| -> Result<()> {
         let _ = std::fs::remove_dir_all(to);
         std::fs::create_dir_all(to)?;
-        let st = cake_core::pinned_tools::sealed_cp()?.arg("-R").arg(format!("{from}/.")).arg(to).status()?;
-        let st2 = cake_core::pinned_tools::sealed_chmod()?.args(["-R", "u+w"]).arg(to).status()?;
+        let st = cake_core::seal::status_redacted(
+            cake_core::pinned_tools::sealed_cp()?.arg("-R").arg(format!("{from}/.")).arg(to),
+        )?;
+        let st2 = cake_core::seal::status_redacted(cake_core::pinned_tools::sealed_chmod()?.args(["-R", "u+w"]).arg(to))?;
         if !st.success() || !st2.success() {
             bail!("copy {from} to {}", to.display());
         }

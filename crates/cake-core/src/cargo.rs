@@ -131,7 +131,7 @@ fn run_gate(src: &Path, g: &str, scoped: Option<&Scoped>, tracked: &[String]) ->
             Ok(o) => o.with_context(|| format!("run {what}"))?,
             Err(_) => {
                 if let Ok(mut k) = crate::pinned_tools::sealed_kill() {
-                    let _ = k.args(["-9", &pid.to_string()]).status();
+                    let _ = crate::seal::status_redacted(k.args(["-9", &pid.to_string()]));
                 }
                 bail!("{what}: timed out after {secs}s (killed): too slow for a quick check");
             }

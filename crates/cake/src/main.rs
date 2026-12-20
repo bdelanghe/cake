@@ -1107,10 +1107,15 @@ fn box_command(args: &[String]) -> Result<()> {
             "ssh" => cake_core::pinned_tools::caller_named(&cake_core::pinned_tools::ssh()?, BOX_PASS)?,
             other => cake_core::pinned_tools::caller_program(other, BOX_PASS)?,
         };
-        let status = cmd
-            .args(&argv[1..])
-            .status()
-            .with_context(|| format!("start {}", argv[0]))?;
+        cmd.args(&argv[1..]);
+        // a push's git output is relayed redacted (seal::status_redacted); ssh and a caller-named
+        // program stream the caller's own command on the box, which cake only starts
+        let status = if argv[0] == "git" {
+            cake_core::seal::status_redacted(&mut cmd)
+        } else {
+            cmd.status()
+        }
+        .with_context(|| format!("start {}", argv[0]))?;
         anyhow::ensure!(status.success(), "{} finished with {status}", argv[0]);
         Ok(())
     })
@@ -1185,6 +1190,9 @@ fn cake_main() -> Result<()> {
     let plan_text = {
         let (args, repo, wip, plan) = (args.clone(), repo.clone(), wip.clone(), plan.clone());
         move || -> Result<String> {
+            // every verb that reads the plan, from a file or derived, then runs git in the
+            // repository: its own configuration is checked before the plan is read (git_guard)
+            cake_core::git_guard::check_caller_repo_if_any(&repo, &account_home()?)?;
             if !derive {
                 return read_plan(&plan);
             }
@@ -3736,11 +3744,14 @@ fn cake_main() -> Result<()> {
                 return Ok(());
             }
             if args.iter().any(|a| a == "--fetch") {
-                let st = cake_core::pinned_tools::account_transport_git()?
-                    .arg("-C")
-                    .arg(&repo)
-                    .args(cake_core::git_guard::fetch(&["--quiet", "--", &remote]))
-                    .status()?;
+                // git's own output relayed through seal::emit, redacted: a remote's userinfo in
+                // a fetch error never reaches the terminal as it was
+                let st = cake_core::seal::status_redacted(
+                    cake_core::pinned_tools::account_transport_git()?
+                        .arg("-C")
+                        .arg(&repo)
+                        .args(cake_core::git_guard::fetch(&["--quiet", "--", &remote])),
+                )?;
                 if !st.success() {
                     bail!("git fetch {remote} failed: the remote tips would be stale");
                 }
