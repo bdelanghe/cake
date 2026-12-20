@@ -1163,6 +1163,11 @@ const CALLER_REPO_FIRST: &[&str] = &["plan", "verify-signed", "apply"];
 
 fn cake_main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // every verb but the box, whose words go on to another program: a flag is never read from
+    // another flag's value, so `--title --apply` is no `--apply` (cli::no_flag_as_value)
+    if !matches!(args.first().map(String::as_str), Some("box" | "__box-worker")) {
+        cli::no_flag_as_value(&args)?;
+    }
     // `cake land`, every form: every git cake-core's tree.rs runs in this process (the plan read
     // or derived, the restack) is the pinned git, sealed (pinned_tools)
     if args.first().map(String::as_str) == Some("land") {
@@ -2171,7 +2176,25 @@ fn cake_main() -> Result<()> {
                 arg(&args, "--remote", "origin"),
                 github_base(&args),
             );
-            let apply = args.iter().any(|a| a == "--apply");
+            // the strict read (cli::flags): every word is one of these flags in its place, none
+            // twice, and `--apply` counts only as a word of its own
+            let apply = cli::flags(
+                &args,
+                2,
+                &[
+                    "--github-repo",
+                    "--head",
+                    "--base",
+                    "--title",
+                    "--body-file",
+                    "--repo",
+                    "--remote",
+                    "--github",
+                ],
+                &["--apply"],
+                "usage: cake pr open --github-repo o/r --head B --title T --body-file F [--base main] [--repo R] [--remote origin] [--github gh] [--apply]",
+            )?
+            .has("--apply");
             let out = pr_open::run(&pr_open::Opts {
                 repo: std::path::Path::new(&repo),
                 remote: &remote,
@@ -2234,7 +2257,19 @@ fn cake_main() -> Result<()> {
                 arg(&args, "--remote", "origin"),
                 github_base(&args),
             );
-            let apply = args.iter().any(|a| a == "--apply");
+            // the strict read (cli::flags), after the branch: no flag twice, no value that is a
+            // flag, and `--apply` counts only as a word of its own
+            let apply = cli::flags(
+                &args,
+                3,
+                &["--github-repo", "--base", "--repo", "--remote", "--github"],
+                &["--apply"],
+                &format!(
+                    "usage: cake pr {} <branch> --github-repo o/r [--base main] [--repo R] [--remote origin] [--github gh] [--apply]",
+                    cake_core::trunk::PUSH_VERB
+                ),
+            )?
+            .has("--apply");
             let out = pr_open::push(pr_open::PushOpts {
                 repo: std::path::Path::new(&repo),
                 remote: &remote,

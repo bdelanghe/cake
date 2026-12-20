@@ -168,6 +168,18 @@ fn check<'a>(what: &'static str, o: PushOpts<'a>) -> Result<Checked<'a>> {
     let policy = Policy::load(o.push_policy)?;
     let url = one_url(o.repo, o.remote)?;
     let named = github_name(&url);
+    // a remote that names another repository than --github-repo is said as that mismatch, not as
+    // the other repository's push policy (`--github-repo a/b` run in a clone of c/d). The policy
+    // of --github-repo itself is still read first.
+    if policy.required_for(&gr).is_none()
+        && let Some(n) = named.as_deref()
+        && n != gr.to_ascii_lowercase()
+    {
+        bail!(
+            "{} pushes to {n} on GitHub, not to --github-repo {gr}; nothing was sent",
+            o.remote
+        );
+    }
     if let Some(r) = policy
         .required_for(&gr)
         .or_else(|| named.as_deref().and_then(|n| policy.required_for(n)))
@@ -211,6 +223,10 @@ fn check<'a>(what: &'static str, o: PushOpts<'a>) -> Result<Checked<'a>> {
             "GitHub answers {gr} with {full}, which matches {}; nothing was sent",
             rule.describe()
         );
+    }
+    // an answer that names no default branch cannot say which branch is the trunk
+    if r.default_branch.trim().is_empty() {
+        bail!("GitHub answers {gr} with no default branch, so its trunk is not known; nothing was sent");
     }
     let trunks = cake_core::trunk::trunks(o.repo, o.remote, o.base, &r.default_branch)?;
     cake_core::trunk::refuse(what, o.head, &trunks)?;
@@ -351,10 +367,17 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         format!("/repos/{gr}/pulls?state=open&head={owner}:{}", o.head),
         Value::Null,
     )?;
-    if st >= 300 {
+    // fail closed: only a 200 that is a list says which pull requests are open. Any other status,
+    // and a 200 with anything but a list, is not "none open": nothing is pushed on it
+    if st != 200 {
         bail!("reading {gr}'s open pull requests answered {st}: {open}; nothing was sent");
     }
-    if let Some(p) = open.as_array().and_then(|a| a.first()) {
+    let Some(list) = open.as_array() else {
+        bail!(
+            "reading {gr}'s open pull requests answered {st} with no list: {open}; nothing was sent"
+        );
+    };
+    if let Some(p) = list.first() {
         bail!(
             "a pull request is already open from {}: #{} {}; nothing was sent",
             o.head,
@@ -373,11 +396,20 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         });
     }
     let (st, made) = send(o.github, "POST", format!("/repos/{gr}/pulls"), pr.clone())?;
-    if st >= 300 {
-        bail!("opening the pull request answered {st}: {made}");
+    // only a 201 that names the pull request is one opened: nothing else is said as "opened"
+    if st != 201 {
+        bail!(
+            "opening the pull request answered {st}: {made}; the branch was pushed, and no pull request is known to be open"
+        );
     }
-    let n = made["number"].as_u64().unwrap_or(0);
-    let link = made["html_url"].as_str().unwrap_or("").to_string();
+    let (Some(n), Some(link)) = (
+        made["number"].as_u64().filter(|n| *n > 0),
+        made["html_url"].as_str().filter(|l| !l.is_empty()).map(str::to_string),
+    ) else {
+        bail!(
+            "opening the pull request answered {st} with no number or link: {made}; the branch was pushed, and a pull request may be open"
+        );
+    };
     Ok(Outcome {
         push: pushed.push,
         pr,
