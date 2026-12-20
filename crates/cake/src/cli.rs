@@ -56,3 +56,98 @@ pub(crate) fn valued(args: &[String], flag: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// The flags of one verb, each read once and in its place ([`flags`]).
+pub(crate) struct Flags {
+    values: Vec<(String, String)>,
+    bare: Vec<String>,
+}
+
+impl Flags {
+    /// The value of a valued flag, when it was given.
+    pub(crate) fn get(&self, flag: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .find(|(k, _)| k == flag)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Whether a bare flag was given.
+    pub(crate) fn has(&self, flag: &str) -> bool {
+        self.bare.iter().any(|b| b == flag)
+    }
+}
+
+/// Reads `args[from..]` as flags and nothing else. A flag in `valued` takes the next word as
+/// its value, and that word is then not a flag: `--why --apply` is a `--why` without a value,
+/// never an `--apply`. A value is not empty and does not start with `--`. A flag in `bare`
+/// stands alone. A flag given twice, and any other word, is an error. So a bare flag that
+/// authorizes a send (`--apply`) is read only where it stands as a word of its own.
+pub(crate) fn flags(
+    args: &[String],
+    from: usize,
+    valued: &[&str],
+    bare: &[&str],
+    usage: &str,
+) -> Result<Flags> {
+    let mut out = Flags {
+        values: Vec::new(),
+        bare: Vec::new(),
+    };
+    let mut i = from;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if valued.contains(&a) {
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.is_empty() && !v.starts_with("--"));
+            let Some(value) = value else {
+                bail!("{a} is given without a value; nothing was done. {usage}");
+            };
+            if out.get(a).is_some() {
+                bail!("{a} is given twice; nothing was done. {usage}");
+            }
+            out.values.push((a.to_string(), value.clone()));
+            i += 2;
+        } else if bare.contains(&a) {
+            if out.has(a) {
+                bail!("{a} is given twice; nothing was done. {usage}");
+            }
+            out.bare.push(a.to_string());
+            i += 1;
+        } else {
+            bail!("`{a}` is not a flag of this verb; nothing was done. {usage}");
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::flags;
+
+    fn words(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_flags_value_is_never_read_as_a_bare_flag() {
+        // `--why --apply`: the value is missing, and `--apply` is not taken from its place
+        let e = flags(&words("--why --apply"), 0, &["--why"], &["--apply"], "U").err().unwrap();
+        assert!(e.to_string().contains("--why is given without a value"), "{e}");
+        let f = flags(&words("--why apply"), 0, &["--why"], &["--apply"], "U").unwrap();
+        assert!(!f.has("--apply"));
+        assert_eq!(f.get("--why"), Some("apply"));
+        let f = flags(&words("--why x --apply"), 0, &["--why"], &["--apply"], "U").unwrap();
+        assert!(f.has("--apply"));
+    }
+
+    #[test]
+    fn a_doubled_flag_an_unknown_word_and_an_empty_value_are_errors() {
+        for bad in ["--why a --why b", "--apply --apply", "--force", "stray", "--why"] {
+            assert!(flags(&words(bad), 0, &["--why"], &["--apply"], "U").is_err(), "{bad}");
+        }
+        let empty = vec!["--why".to_string(), String::new()];
+        assert!(flags(&empty, 0, &["--why"], &["--apply"], "U").is_err());
+    }
+}

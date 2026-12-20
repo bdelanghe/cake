@@ -24,6 +24,7 @@ mod pr_slice;
 mod push_policy;
 mod recall;
 mod remote_refs;
+mod repo_create;
 mod shop_refresh;
 mod signed;
 mod signed_commits;
@@ -2137,6 +2138,9 @@ fn cake_main() -> Result<()> {
             if !go {
                 std::process::exit(1);
             }
+        }
+        Some("repo") if args.get(1).map(String::as_str) == Some("create") => {
+            repo_create::run(&args, &|path, line| append_line(path, line))?;
         }
         Some("pr") if args.get(1).map(String::as_str) == Some("open") => {
             for f in [
