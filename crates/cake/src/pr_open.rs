@@ -61,6 +61,9 @@ pub struct PushOpts<'a> {
     pub apply: bool,
     /// the push policy's text; `None` is the compiled policy/push.toml (tests pass their own)
     pub push_policy: Option<&'a str>,
+    /// the local ref whose commit is pushed; `None` is the local branch `head`. `cake queue
+    /// drain` names the queued ref here, so no local branch is made or moved
+    pub source: Option<&'a str>,
 }
 
 impl<'a> Opts<'a> {
@@ -74,6 +77,7 @@ impl<'a> Opts<'a> {
             base: self.base,
             apply: self.apply,
             push_policy: self.push_policy,
+            source: None,
         }
     }
 }
@@ -218,11 +222,19 @@ fn check<'a>(what: &'static str, o: PushOpts<'a>) -> Result<Checked<'a>> {
     if refs.branch(o.base)?.is_none() {
         bail!("{} has no branch {}; nothing was sent", o.remote, o.base);
     }
-    let local = git(
-        o.repo,
-        &["rev-parse", "--verify", &format!("refs/heads/{}^{{commit}}", o.head)],
-    )
-    .map_err(|_| anyhow::anyhow!("{what}: no local branch {}; nothing was sent", o.head))?;
+    let from = match o.source {
+        Some(r) => r.to_string(),
+        None => format!("refs/heads/{}", o.head),
+    };
+    if !from.starts_with("refs/") || from.contains(char::is_whitespace) {
+        bail!("{what}: `{from}` is not a full ref name; nothing was sent");
+    }
+    let local = git(o.repo, &["rev-parse", "--verify", &format!("{from}^{{commit}}")]).map_err(|_| {
+        match o.source {
+            Some(_) => anyhow::anyhow!("{what}: no local {from} for {}; nothing was sent", o.head),
+            None => anyhow::anyhow!("{what}: no local branch {}; nothing was sent", o.head),
+        }
+    })?;
     let there = refs.branch(o.head)?;
     let plain = match there.as_deref() {
         Some(t) if t == local => None,
@@ -328,6 +340,63 @@ impl Checked<'_> {
             commit: local,
         })
     }
+}
+
+/// The commit `remote` holds on `branch`, read the way the push half reads it; `None`: it has no
+/// such branch. Nothing is sent. `cake queue drain` reads the head it must not move with this.
+pub fn remote_branch(repo: &Path, remote: &str, github: &str, branch: &str) -> Result<Option<String>> {
+    cake_core::trunk::refuse::<&str>("remote branch", branch, &[])?;
+    RemoteRefs::new(remote, github, |args: &[&str]| git_remote(repo, args)).branch(branch)
+}
+
+/// Whether `old` is an ancestor of `new` in `repo`: `Some(false)` is git's own "no", and `None`
+/// is any other failure (a commit the clone does not hold), which is not an answer.
+pub fn ancestor(repo: &Path, old: &str, new: &str) -> Result<Option<bool>> {
+    let o = cake_core::pinned_tools::account_git()?
+        .arg("-C")
+        .arg(repo)
+        .args(["merge-base", "--is-ancestor", old, new])
+        .stdin(Stdio::null())
+        .output()?;
+    Ok(match o.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    })
+}
+
+/// Brings what `place` holds under `spec` into `repo`: one fetch, through the one fetch wrapper
+/// and the transport git, with no tags. `place` is a remote's name or a URL. A place or a spec
+/// that could be read as an option, and a spec that forces, are refused. `cake queue drain`
+/// brings a queued head, and origin's head for its branch, with this.
+pub fn bring(repo: &Path, place: &str, spec: &str) -> Result<()> {
+    if place.is_empty() || place.starts_with('-') || spec.starts_with('-') || spec.starts_with('+') {
+        bail!("`{place}` `{spec}` is not a place and a ref to bring; nothing was read");
+    }
+    git_remote(repo, &cake_core::git_guard::fetch(&["--no-tags", "--", place, spec]))?;
+    Ok(())
+}
+
+/// The refs `place` holds that match `patterns`, as `(name, id)`, by the transport git. Every
+/// line of the answer must be a whole object id and a name: one that is not is an error, never
+/// skipped.
+pub fn held(repo: &Path, place: &str, patterns: &[&str]) -> Result<Vec<(String, String)>> {
+    if place.is_empty() || place.starts_with('-') {
+        bail!("`{place}` is not a place to read; nothing was read");
+    }
+    let mut a = vec!["ls-remote", "--", place];
+    a.extend_from_slice(patterns);
+    let out = git_remote(repo, &a)?;
+    let mut refs = Vec::new();
+    for line in out.lines() {
+        match line.split_once('\t') {
+            Some((id, name)) if cake_core::queue::is_id(id) && !name.is_empty() => {
+                refs.push((name.to_string(), id.to_string()));
+            }
+            _ => bail!("{place} answered a line that is no object id and ref name: {line:?}; nothing was sent"),
+        }
+    }
+    Ok(refs)
 }
 
 /// `cake pr push`: the push half alone. Dry unless `apply`.
@@ -448,6 +517,7 @@ mod tests {
             base: "main",
             apply: true,
             push_policy: None,
+            source: None,
         })
         .unwrap();
         // origin already holds the commit: nothing is pushed, even with apply
