@@ -735,13 +735,7 @@ pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Cha
     // or show would run a textconv, an external diff or an attributes filter it names)
     cake_core::git_guard::check_caller_repo(repo, &home)?;
     let git = |a: &[&str]| -> Result<std::process::Output> {
-        Ok(cake_core::pinned_tools::sealed_git(&home)?
-            .args(cake_core::git_guard::args(cake_core::git_guard::Reach::Https)?)
-            .arg("-C")
-            .arg(repo)
-            .args(a)
-            .stdin(std::process::Stdio::null())
-            .output()?)
+        Ok(cake_core::git_guard::checked_git(repo, &home)?.args(a).output()?)
     };
     for s in [base, head] {
         if !git(&["cat-file", "-e", &format!("{s}^{{commit}}")])?.status.success() {

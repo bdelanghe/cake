@@ -223,6 +223,9 @@ fn every_plan_and_signature_verb_checks_the_repository_configuration_before_git_
         // no --plan and no plan file: the plan is derived from the repository with git
         &["ice"],
         &["slice"],
+        // a plan file named: the configuration is checked before the plan is read
+        &["ice", "--plan", "cut.toml"],
+        &["slice", "--plan", "cut.toml"],
     ];
     for verb in verbs {
         let d = tempfile::tempdir().unwrap();

@@ -642,3 +642,110 @@ fn every_print_and_persisted_record_passes_through_redaction() {
     }
     assert!(bad.is_empty(), "a printed or persisted value can reach its sink unredacted: {bad:#?}");
 }
+
+/// F3b: every git a signing module runs in a repository (a signed target's clone in `signed` and
+/// `signed_plan`, the repository `verify-signed` reads in `signed_commits`, `stood`'s and
+/// `approvers`') is built by `git_guard::checked_git` or `git_guard::checked_transport_git`, and
+/// those two check that repository's own configuration before they build any git. This fails on
+/// a pinned git constructor, or a bare `git`, named in one of those modules.
+#[test]
+fn every_signing_module_git_checks_the_repository_configuration_first() {
+    const SIGNING: &[&str] = &[
+        "crates/cake/src/signed.rs",
+        "crates/cake/src/signed_plan.rs",
+        "crates/cake/src/signed_commits.rs",
+        "crates/cake/src/stood.rs",
+        "crates/cake/src/approvers.rs",
+    ];
+    const BUILDERS: &[&str] =
+        &["sealed_git(", "transport_git(", "account_git(", "account_transport_git(", "Command::new(\"git\")"];
+    let mut bad = Vec::new();
+    let mut seen = 0;
+    for (rel, f) in all_src_files() {
+        if !SIGNING.iter().any(|s| rel.ends_with(s)) {
+            continue;
+        }
+        seen += 1;
+        for (i, line) in non_test_lines(&fs::read_to_string(&f).unwrap()).iter().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if BUILDERS.iter().any(|b| code.contains(b)) && !code.contains("git_guard::checked_") {
+                bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert_eq!(seen, SIGNING.len(), "a signing module moved or was renamed: {SIGNING:?}");
+    let guard = non_test_lines(&fs::read_to_string(root().join("crates/cake-core/src/git_guard.rs")).unwrap());
+    for f in ["checked_git", "checked_transport_git"] {
+        let body = fn_body(&guard, f);
+        let check = body.find("check_caller_repo(");
+        let build = body.find("pinned_tools::");
+        assert!(
+            matches!((check, build), (Some(c), Some(b)) if c < b),
+            "git_guard::{f} must check the repository's configuration before it builds git: {body}"
+        );
+    }
+    assert!(
+        bad.is_empty(),
+        "a signing module builds git without git_guard::checked_git or checked_transport_git (the repository's configuration would go unchecked): {bad:#?}"
+    );
+}
+
+/// F8d: no child cake starts prints to cake's terminal as it was. A child whose output is
+/// inherited (`.status()`) runs through `cake_core::seal::status_redacted` instead, which captures
+/// its output and relays it through `seal::emit`, redacted; a spawned child pipes or drops its
+/// output. Every `.status()` and `.spawn()` left in non-test code is named below, per file, with
+/// how many and why nothing raw reaches the terminal; one more, anywhere, fails until a reviewer
+/// names it or routes it through `status_redacted`.
+#[test]
+fn every_child_process_output_reaches_the_terminal_only_redacted() {
+    // (file, `.status()` count, `.spawn()` count, why)
+    const NAMED: &[(&str, usize, usize, &str)] = &[
+        ("crates/cake-core/src/cake_box.rs", 1, 0, "the box worker's own run of the caller's command: stdout and stderr go to the run's log file, never cake's terminal"),
+        ("crates/cake-core/src/cargo.rs", 0, 1, "the quick check's cargo: stdout and stderr piped, read by cake"),
+        ("crates/cake-core/src/check.rs", 1, 1, "the check's child pipes stdout and stderr; the status is `kill` of its group, stderr to /dev/null, which prints nothing"),
+        ("crates/cake-core/src/signed_by.rs", 0, 1, "ssh-keygen -Y verify: stdout and stderr piped"),
+        ("crates/cake-core/src/stand.rs", 0, 1, "git with stdout and stderr piped"),
+        ("crates/cake-core/src/tree.rs", 0, 1, "git with stdout and stderr piped"),
+        ("crates/cake-gh/src/client.rs", 0, 1, "gh with stdout and stderr piped"),
+        ("crates/cake-gh/src/hub/budget.rs", 2, 1, "the two statuses are HTTP responses'; the spawn is the hub's --on-reserve program, named by the operator at the hub's start, with stdout to /dev/null and every token variable removed"),
+        ("crates/cake-gh/src/hub/cache.rs", 6, 0, "HTTP responses' statuses, no process"),
+        ("crates/cake-gh/src/hub/pace.rs", 2, 0, "HTTP responses' statuses, no process"),
+        ("crates/cake-gh/src/hub/pool.rs", 1, 1, "the status is an HTTP response's; the spawn's stderr goes to /dev/null"),
+        ("crates/cake-gh/src/hub/spend.rs", 2, 0, "HTTP responses' statuses, no process"),
+        ("crates/cake-sign/src/lib.rs", 0, 1, "the Secure Enclave signer: stdout and stderr piped"),
+        ("crates/cake/src/bakehouses.rs", 2, 0, "a child cake (`cake_self`): everything it prints goes through its own seal::emit"),
+        ("crates/cake/src/main.rs", 2, 0, "a child cake (`cake_self`) of `cake land --queue`, which prints through its own seal::emit; and the box plan's ssh or caller-named program, streaming the caller's own command on the box (its git push goes through status_redacted)"),
+        ("crates/cake/src/runs.rs", 0, 1, "the detached run is this cake again (`cake_self`), its output to the run's log, every line of it through seal::emit"),
+        ("crates/cake/src/signed_commits.rs", 0, 1, "git with stdout and stderr piped"),
+        ("crates/cake/src/signed_plan.rs", 0, 1, "git with stdout and stderr piped"),
+        ("crates/cake/src/watch.rs", 1, 0, "git merge-base --is-ancestor, stderr to /dev/null; it prints nothing to stdout"),
+    ];
+    let mut bad = Vec::new();
+    let mut found: Vec<(String, usize, usize)> = Vec::new();
+    for (rel, f) in all_src_files() {
+        let (mut st, mut sp) = (0, 0);
+        for line in non_test_lines(&fs::read_to_string(&f).unwrap()) {
+            st += line.matches(".status()").count();
+            sp += line.matches(".spawn()").count();
+        }
+        if st + sp > 0 {
+            found.push((rel, st, sp));
+        }
+    }
+    for (rel, st, sp) in &found {
+        match NAMED.iter().find(|(f, ..)| rel.ends_with(f)) {
+            Some((_, nst, nsp, _)) if (nst, nsp) == (st, sp) => {}
+            Some((_, nst, nsp, _)) => bad.push(format!("{rel}: {st} .status() and {sp} .spawn(), named as {nst} and {nsp}")),
+            None => bad.push(format!("{rel}: {st} .status() and {sp} .spawn(), none named")),
+        }
+    }
+    for (f, ..) in NAMED {
+        if !found.iter().any(|(rel, ..)| rel.ends_with(f)) {
+            bad.push(format!("{f}: named, but holds no .status() or .spawn() any more (drop it)"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "a child process whose output could reach the terminal unredacted (run it through cake_core::seal::status_redacted, or name it with why nothing raw reaches the terminal): {bad:#?}"
+    );
+}

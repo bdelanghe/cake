@@ -194,6 +194,23 @@ pub fn emit(sink: Sink, newline: bool, args: std::fmt::Arguments<'_>) {
     };
 }
 
+/// A child cake runs to its end, its output relayed: stdout and stderr captured (never inherited
+/// from cake's terminal), then each written through [`emit`], [`redact`]ed, to cake's own stdout
+/// and stderr; the child's exit status is returned. A child that would print to cake's terminal is
+/// run here (`tests/seal_scan.rs` holds every `.status()` and `.spawn()` to it or to a named
+/// site), so a URL's userinfo the child prints (git's `fatal: unable to access
+/// 'https://user:token@host/…'`) never reaches the terminal as it was.
+pub fn status_redacted(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    let o = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output()?;
+    if !o.stdout.is_empty() {
+        emit(Sink::Stdout, false, format_args!("{}", String::from_utf8_lossy(&o.stdout)));
+    }
+    if !o.stderr.is_empty() {
+        emit(Sink::Stderr, false, format_args!("{}", String::from_utf8_lossy(&o.stderr)));
+    }
+    Ok(o.status)
+}
+
 /// `println!`, through `seal::emit`: the line is `seal::redact`ed.
 #[macro_export]
 macro_rules! redacted_println {
