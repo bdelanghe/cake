@@ -138,7 +138,7 @@ pub fn report(repo: &Path, targets: &[PathBuf]) -> Result<Report> {
     let Some(top) = git(repo, &["rev-parse", "--show-toplevel"]) else {
         bail!("{}: not in a git checkout", repo.display());
     };
-    let top = PathBuf::from(top);
+    let top = PathBuf::from(cake_core::git_guard::one_path(&top)?);
     let repository = git(&top, &["remote", "get-url", "origin"]).and_then(|u| slug(&u));
     let branch = git(&top, &["symbolic-ref", "-q", "--short", "HEAD"]);
 

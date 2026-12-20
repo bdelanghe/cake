@@ -339,7 +339,7 @@ enum Taken {
 impl Lock {
     fn take(clone: &Path) -> Result<Taken> {
         let dir = git(clone, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-        let path = Path::new(&dir).join("cake-stand.lock");
+        let path = Path::new(cake_core::git_guard::one_path(&dir)?).join("cake-stand.lock");
         let f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -477,9 +477,10 @@ fn reice(w: &Wip, o: &Opts, stand: &str, tip: &str) -> Result<bool> {
 
 /// The worktree that has `wip` checked out, if any.
 fn holder(clone: &Path, wip: &str) -> Option<String> {
-    let list = git(clone, &["worktree", "list", "--porcelain"]).ok()?;
+    // `-z`: each field ends in NUL, so a worktree path with a newline in it is still one path
+    let list = git(clone, &["worktree", "list", "--porcelain", "-z"]).ok()?;
     let mut path = None;
-    for l in list.lines() {
+    for l in list.split('\0') {
         if let Some(p) = l.strip_prefix("worktree ") {
             path = Some(p.to_string());
         } else if l == format!("branch refs/heads/{wip}") {

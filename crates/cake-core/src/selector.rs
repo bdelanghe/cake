@@ -51,8 +51,9 @@ pub const VERSIONS: &[(&str, &str)] = &[
 /// The selector directory of the repository `repo` is in: [`DIR`] under its top directory.
 pub fn dir(repo: &Path) -> PathBuf {
     git(repo, &["rev-parse", "--show-toplevel"], &[], None)
-        .map(|t| PathBuf::from(t.trim()))
-        .unwrap_or_else(|_| repo.to_path_buf())
+        .ok()
+        .and_then(|t| crate::git_guard::one_path(&t).ok().map(PathBuf::from))
+        .unwrap_or_else(|| repo.to_path_buf())
         .join(DIR)
 }
 
