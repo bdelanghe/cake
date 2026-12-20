@@ -348,7 +348,17 @@ fn home_checks(log: &mut File, sha: &str, repo: &Path, out: &Path) -> Result<i32
         None,
     )?;
 
-    let status = Command::new("bash")
+    // Caller-named by design: home's check script runs under the box's own bash and nix, found
+    // once on the box's PATH and run by absolute path. Passed back in: PATH, HOME, USER, TMPDIR,
+    // LANG, LC_ALL, XDG_CACHE_HOME, XDG_CONFIG_HOME, NIX_PATH, NIX_REMOTE, NIX_CONFIG,
+    // NIX_SSL_CERT_FILE, SSL_CERT_FILE.
+    let status = crate::pinned_tools::caller_named(
+        &crate::pinned_tools::caller_named_on_path("bash")?,
+        &[
+            "PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+            "NIX_PATH", "NIX_REMOTE", "NIX_CONFIG", "NIX_SSL_CERT_FILE", "SSL_CERT_FILE",
+        ],
+    )?
         .arg(".github/workflows-nix/run/prove-checks.sh")
         .current_dir(&checkout)
         .env("CHECKS_SYSTEM", "x86_64-linux")
