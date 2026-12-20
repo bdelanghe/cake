@@ -831,7 +831,7 @@ fn restack_after(
             .iter()
             .map(|p| format!("+refs/heads/{0}:refs/remotes/{remote}/{0}", p.head)),
     );
-    let mut fetch = vec!["fetch", "-q", remote.as_str()];
+    let mut fetch = vec!["fetch", "-q", "--no-recurse-submodules", remote.as_str()];
     fetch.extend(refs.iter().map(String::as_str));
     git(&fetch)?;
     let mut onto = rev(repo, &format!("{remote}/{trunk}"))?;
@@ -2891,6 +2891,10 @@ fn main() -> Result<()> {
         Some("land") => {
             // a bors-style queue (cake-gh land.rs): the longest ready run from the bottom of the
             // first ready chain lands one PR at a time from the bottom. Dry run unless --apply.
+            // The repository's own configuration is checked before any git runs in it: deriving
+            // the plan reads it with git, and restacking fetches into it (git_guard). Outside
+            // any repository there is no such configuration, and a plan file needs none.
+            cake_core::git_guard::check_caller_repo_if_any(&repo, &account_home()?)?;
             let cut = load()?;
             let gh_repo = arg(&args, "--github-repo", "");
             let url = arg(&args, "--github", "");
