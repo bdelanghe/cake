@@ -57,7 +57,9 @@ fn is_name(s: &str) -> bool {
 /// A label this verb will name in a request path as written: letters, digits, `.`, `_`, `-`
 /// and `:`, 1 to 50 long. A label with any other character is not for this verb.
 fn is_label(s: &str) -> bool {
-    (1..=50).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-:".contains(c))
+    (1..=50).contains(&s.len())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-:".contains(c))
+        && s.chars().any(|c| c != '.')
 }
 
 /// Text that may be sent: nothing in it that cake's redaction would take out (a URL's
@@ -142,16 +144,20 @@ pub(crate) struct Plan {
     pub label: Option<String>,
 }
 
-fn get(github: &str, path: &str) -> Result<(u16, Value)> {
-    cake_gh::client::send(
-        github,
-        &cake_gh::Request {
-            method: "GET".into(),
+/// One request, answered now: a hub's stale answer is refused, never read as GitHub's.
+fn ask(github: &str, method: &str, path: &str, body: Value) -> Result<(u16, Value)> {
+    cake_gh::client::Client::ambient(github)
+        .require_fresh()
+        .send(&cake_gh::Request {
+            method: method.into(),
             path: path.to_string(),
-            body: Value::Null,
+            body,
             slice: None,
-        },
-    )
+        })
+}
+
+fn get(github: &str, path: &str) -> Result<(u16, Value)> {
+    ask(github, "GET", path, Value::Null)
 }
 
 /// A string field that must be there and not empty.
@@ -245,16 +251,8 @@ pub(crate) fn create(github: &str, p: &Plan) -> Result<(u64, String)> {
         "an issue may or may not be open in {} now: read its issues before asking again",
         p.full_name
     );
-    let (status, v) = cake_gh::client::send(
-        github,
-        &cake_gh::Request {
-            method: "POST".into(),
-            path: p.path.clone(),
-            body: p.body.clone(),
-            slice: None,
-        },
-    )
-    .map_err(|e| anyhow::anyhow!("POST {} did not answer ({e:#}); {unsure}", p.path))?;
+    let (status, v) = ask(github, "POST", &p.path, p.body.clone())
+        .map_err(|e| anyhow::anyhow!("POST {} did not answer ({e:#}); {unsure}", p.path))?;
     if status != 201 {
         let said = v["message"].as_str().unwrap_or("no message");
         bail!("POST {} -> {status} ({said}); {unsure}", p.path);
@@ -266,6 +264,13 @@ pub(crate) fn create(github: &str, p: &Plan) -> Result<(u64, String)> {
     let Some(page) = v["html_url"].as_str().filter(|u| !u.is_empty()) else {
         bail!("POST {} -> 201 and {at} is open, but the answer named no html_url", p.path);
     };
+    let own = format!("https://github.com/{}/issues/{number}", p.full_name);
+    if !page.eq_ignore_ascii_case(&own) {
+        bail!(
+            "POST {} -> 201 and {at} may be open, but the answer's link is not {own}; {unsure}",
+            p.path
+        );
+    }
     if v["title"] != p.body["title"] {
         bail!(
             "POST {} -> 201 and {at} is open ({page}), but its title is {}, not {}",

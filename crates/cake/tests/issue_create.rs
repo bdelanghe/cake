@@ -188,6 +188,7 @@ fn refusals_send_nothing_and_log_nothing() {
         (vec!["me/app", "--title", "t", "--why", "x", "--label", "broken", "--apply"], "the label could not be read"),
         (vec!["me/app", "--title", "t", "--why", "x", "--label", "other", "--apply"], "answered for the label `another`"),
         (vec!["me/app", "--title", "t", "--why", "x", "--label", "a/b", "--apply"], "is not a label this verb names"),
+        (vec!["me/app", "--title", "t", "--why", "x", "--label", "..", "--apply"], "is not a label this verb names"),
         (vec!["me/app", "--why", "x", "--apply"], "--title is needed"),
         (vec!["me/app", "--title", "t", "--apply"], "--why is needed"),
         // a flag's value is never read as --apply, and a flag is never read as a value
@@ -222,6 +223,9 @@ fn an_answer_that_is_not_what_was_asked_is_an_error_and_is_logged_as_failed() {
         ("201 Created", r#"{"number":7,"html_url":"https://github.com/me/app/issues/7","title":"a claim","state":"closed","labels":[{"name":"claimed"}]}"#, "not open"),
         ("201 Created", r#"{"number":7,"html_url":"https://github.com/me/app/issues/7","title":"a claim","state":"open","labels":[]}"#, "does not carry the label `claimed`"),
         ("201 Created", r#"{"number":7,"html_url":"https://github.com/me/app/issues/7","title":"a claim","state":"open"}"#, "does not carry the label `claimed`"),
+        ("201 Created", r#"{"number":7,"html_url":"https://example.com/me/app/issues/7","title":"a claim","state":"open","labels":[{"name":"claimed"}]}"#, "the answer's link is not https://github.com/me/app/issues/7"),
+        ("201 Created", r#"{"number":7,"html_url":"https://github.com/me/app/issues/8","title":"a claim","state":"open","labels":[{"name":"claimed"}]}"#, "the answer's link is not https://github.com/me/app/issues/7"),
+        ("201 Created", r#"{"number":7,"html_url":"https://github.com/me/other/issues/7","title":"a claim","state":"open","labels":[{"name":"claimed"}]}"#, "the answer's link is not https://github.com/me/app/issues/7"),
     ] {
         let w = world();
         w.answer(status, json);
@@ -243,4 +247,19 @@ fn a_log_that_cannot_be_written_means_nothing_is_sent() {
     assert!(!o.status.success(), "{}", text(&o));
     assert!(text(&o).contains("nothing was sent"), "{}", text(&o));
     assert!(!w.calls().contains("POST"), "{}", w.calls());
+}
+
+#[test]
+fn a_stale_answer_is_never_said_as_an_opened_issue() {
+    let w = world();
+    std::fs::write(
+        w.t.path().join("answer"),
+        format!("HTTP/2.0 201 Created\nX-Cake-Stale: 1\n\n{MADE}"),
+    )
+    .unwrap();
+    let o = w.cake(&["me/app", "--title", "a claim", "--why", "x", "--label", "claimed", "--apply"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("may or may not be open"), "{}", text(&o));
+    assert!(!text(&o).contains("opened me/app#"), "{}", text(&o));
+    assert_eq!(w.steps(), ["asking", "failed"]);
 }
