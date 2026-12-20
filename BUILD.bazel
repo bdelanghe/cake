@@ -19,6 +19,8 @@ filegroup(
 
 # The same cargo runs as .github/workflows/check.yml's test jobs, one Bazel test each. On Buildbarn:
 #   bazel test //... --config=remote
+cargo_test(name = "cake_core_objects", args = ["-p", "cake-core", "--lib", "--", "objects::"])
+cargo_test(name = "cake_gh_objects", args = ["-p", "cake-gh", "--lib", "--", "git_data::tests::a_commit_is_asked"])
 cargo_test(name = "cake_sign", args = ["-p", "cake-sign"])
 cargo_test(name = "cake_sign_test_signers", args = ["-p", "cake-sign", "--features", "test-signers"])
 cargo_test(name = "cake_sign_passkey", args = ["-p", "cake-sign", "--features", "test-signers,passkey"])
