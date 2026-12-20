@@ -315,10 +315,16 @@ impl Scratch {
             .arg(tree)
             .stdin(Stdio::inherit())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            // captured, not passed through: what git or the signing program says can carry a URL
+            // with its userinfo, and is printed redacted
+            .stderr(Stdio::piped());
         let o = c.output().context("run git commit-tree -S")?;
         if !o.status.success() {
-            bail!("git commit-tree -S failed ({})", o.status);
+            bail!(
+                "git commit-tree -S failed ({}): {}",
+                o.status,
+                redact(String::from_utf8_lossy(&o.stderr).trim())
+            );
         }
         let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
         full_id("signed commit", &sha)?;

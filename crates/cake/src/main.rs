@@ -502,7 +502,7 @@ fn derived_plan_only(
         bail!(
             "cannot list {dir} at {sha} in {}: {}",
             repo.display(),
-            String::from_utf8_lossy(&o.stderr).trim()
+            cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
         );
     }
     let names = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -791,9 +791,16 @@ fn restack_after(
             .arg(repo)
             .args(a)
             .stdin(std::process::Stdio::null())
-            .status()?;
-        if !st.success() {
-            bail!("git {}", a.join(" "));
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()?;
+        if !st.status.success() {
+            // the remote's URL, as git prints it, can carry userinfo: redacted, args and all
+            bail!(
+                "git {}: {}",
+                cake_core::seal::redact(&a.join(" ")),
+                cake_core::seal::redact(String::from_utf8_lossy(&st.stderr).trim())
+            );
         }
         Ok(())
     };
@@ -811,8 +818,9 @@ fn restack_after(
             .output()?;
         if !o.status.success() {
             bail!(
-                "restack: the URL of {remote} cannot be read: {}; nothing was pushed",
-                String::from_utf8_lossy(&o.stderr).trim()
+                "restack: the URL of {} cannot be read: {}; nothing was pushed",
+                cake_core::seal::redact(&remote),
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             );
         }
         String::from_utf8_lossy(&o.stdout).trim().to_string()
@@ -2979,7 +2987,7 @@ fn main() -> Result<()> {
                     if !o.status.success() {
                         bail!(
                             "the approved plan's dry run failed: {}",
-                            String::from_utf8_lossy(&o.stderr).trim()
+                            cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
                         );
                     }
                     let v: serde_json::Value = serde_json::from_slice(&o.stdout)?;

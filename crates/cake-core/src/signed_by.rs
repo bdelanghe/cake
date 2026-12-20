@@ -292,7 +292,7 @@ impl Verifier {
                 self.key.principal,
                 self.key.fingerprint,
                 String::from_utf8_lossy(&o.stdout).trim(),
-                String::from_utf8_lossy(&o.stderr).trim()
+                crate::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             );
         }
         Ok(Signed {

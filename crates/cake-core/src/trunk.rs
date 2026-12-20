@@ -106,7 +106,7 @@ pub fn trunks(
         _ => bail!(
             "git symbolic-ref refs/remotes/{remote}/HEAD in {}: {}; nothing is pushed",
             repo.display(),
-            String::from_utf8_lossy(&o.stderr).trim()
+            crate::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
         ),
     }
     out.sort();

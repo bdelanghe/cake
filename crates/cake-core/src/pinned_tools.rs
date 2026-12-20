@@ -552,7 +552,7 @@ pub fn user_setting(repo: &Path, home: &Path, key: &str) -> Result<Option<String
         Some(1) => return Ok(None),
         _ => bail!(
             "git config --get {key}: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
+            crate::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
         ),
     }
     let v = String::from_utf8(o.stdout).map_err(|_| anyhow!("{key} is not text"))?;

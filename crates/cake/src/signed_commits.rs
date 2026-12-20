@@ -46,7 +46,9 @@ fn git(repo: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&str>) ->
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().with_context(|| format!("run git {}", args.join(" ")))?;
+    let mut child = c
+        .spawn()
+        .with_context(|| format!("run git {}", cake_core::seal::redact(&args.join(" "))))?;
     if let Some(i) = input {
         child
             .stdin
@@ -58,8 +60,8 @@ fn git(repo: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&str>) ->
     if !o.status.success() {
         bail!(
             "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&o.stderr).trim()
+            cake_core::seal::redact(&args.join(" ")),
+            cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
         );
     }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())

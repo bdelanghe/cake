@@ -277,9 +277,9 @@ pub fn check_gh_config_with(gh: &std::path::Path, home: &std::path::Path) -> Res
         if !o.status.success() {
             bail!(
                 "gh config get {}: gh failed ({}): {}; its configuration could not be checked, so nothing was sent",
-                args.join(" "),
+                cake_core::seal::redact(&args.join(" ")),
                 o.status,
-                String::from_utf8_lossy(&o.stderr).trim()
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             );
         }
         Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -596,7 +596,7 @@ fn send_gh_on(
         bail!(
             "{gh} api {}: no HTTP status: {}",
             req.path,
-            String::from_utf8_lossy(&o.stderr).trim()
+            cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
         );
     };
     // gh exits non-zero for a 4xx or 5xx answer (that is an answer here) but also when it failed
@@ -606,7 +606,7 @@ fn send_gh_on(
             "{gh} api {}: gh failed ({}) though its output began HTTP {status}: {}",
             req.path,
             o.status,
-            String::from_utf8_lossy(&o.stderr).trim()
+            cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
         );
     }
     // `-i` prints the answer's head first: a stale answer from the hub says so there

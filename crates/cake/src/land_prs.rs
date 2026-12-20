@@ -1386,7 +1386,7 @@ impl Git {
             .args(a)
             .stdin(Stdio::null())
             .output()
-            .with_context(|| format!("run git {}", a.join(" ")))
+            .with_context(|| format!("run git {}", cake_core::seal::redact(&a.join(" "))))
     }
 
     fn ok(&self, a: &[&str]) -> Result<String> {
@@ -1440,8 +1440,10 @@ impl Git {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             _ => bail!(
-                "git merge-base --is-ancestor {a} {b}: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
+                "git merge-base --is-ancestor {} {}: {}",
+                cake_core::seal::redact(a),
+                cake_core::seal::redact(b),
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             ),
         }
     }
@@ -1507,7 +1509,7 @@ impl Git {
                 "git merge-tree of {} into {}: {}",
                 short(theirs),
                 short(ours),
-                String::from_utf8_lossy(&o.stderr).trim()
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             )
         })
     }
@@ -1536,7 +1538,7 @@ impl Git {
         if !o.status.success() || !trunk::is_commit_id(&sha) {
             bail!(
                 "git commit-tree (a simulated landing): {}",
-                String::from_utf8_lossy(&o.stderr).trim()
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             );
         }
         Ok(sha)
@@ -2348,7 +2350,7 @@ impl Land {
                 "git diff-tree {} {}: {}",
                 short(old),
                 short(new),
-                String::from_utf8_lossy(&o.stderr).trim()
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             )));
         }
         Ok(o.stdout)
@@ -4001,6 +4003,27 @@ mod tests {
         .unwrap();
         restack_push_to(&clone, d.path(), &url, &push, &["main"], 3).unwrap();
         assert_eq!(at(), new);
+    }
+
+    /// A git error carrying a URL with its userinfo (in the arguments, or in what git said) is
+    /// printed without it: from the landing's own git (`Git::ok`, `Git::raw`) and from the
+    /// restack path's sealed reads (`cake_core::tree`).
+    #[test]
+    fn a_git_error_never_prints_a_urls_userinfo() {
+        let d = tempfile::tempdir().unwrap();
+        let secret = "https://user:secret@host.invalid/x";
+        let g = Git::open(&d.path().join("state"), "https://github.com/o/r.git", d.path()).unwrap();
+        let e = format!("{:#}", g.ok(&["cat-file", "-t", secret]).unwrap_err());
+        assert!(!e.contains("user:secret") && e.contains("host.invalid/x"), "{e}");
+        let e = format!("{:#}", g.is_ancestor(secret, secret).unwrap_err());
+        assert!(!e.contains("user:secret") && e.contains("host.invalid/x"), "{e}");
+        // the restack path: its reads of the caller's repository go through the sealed tree git
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let o = Command::new("git").arg("-C").arg(&repo).args(["init", "-q"]).output().unwrap();
+        assert!(o.status.success());
+        let e = format!("{:#}", cake_core::tree::sealed_rev(&repo, secret).unwrap_err());
+        assert!(!e.contains("user:secret") && e.contains("host.invalid/x"), "{e}");
     }
 
     /// The landing's state clone holds only what `init` and `remote add origin` wrote. A hooks
