@@ -1062,6 +1062,13 @@ mod tests {
                 "{branch:?} was not refused"
             );
         }
+        // a full ref name: the box push names a branch by its short name, as pr push does
+        for branch in ["refs/heads/scratch/x", "refs/heads/refs/heads/scratch/x"] {
+            assert!(
+                named_plain_push_args("box push", remote, branch, "HEAD", &["main"]).is_err(),
+                "{branch:?} was not refused"
+            );
+        }
         for source in ["", "+HEAD", "HE+AD", "HEAD+", "HEAD:refs/heads/main", "--all", "HEAD x"] {
             assert!(
                 named_plain_push_args("box push", remote, "scratch/x", source, &["main"]).is_err(),
