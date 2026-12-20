@@ -190,8 +190,8 @@ fn git_bytes_by(
     if !o.status.success() {
         bail!(
             "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&o.stderr)
+            crate::seal::redact(&args.join(" ")),
+            crate::seal::redact(&String::from_utf8_lossy(&o.stderr))
         );
     }
     if let Some(fed) = fed {

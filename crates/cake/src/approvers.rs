@@ -750,7 +750,7 @@ pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Cha
     }
     let o = git(&["diff", "-M", "--name-status", "-z", base, head])?;
     if !o.status.success() {
-        bail!("git diff {base} {head}: {}", String::from_utf8_lossy(&o.stderr));
+        bail!("git diff {base} {head}: {}", cake_core::seal::redact(&String::from_utf8_lossy(&o.stderr)));
     }
     let show = |sha: &str, p: &str| -> Option<String> {
         let o = git(&["show", &format!("{sha}:{p}")]).ok()?;
