@@ -25,6 +25,12 @@ use std::process::Command;
 /// Where pending heads live.
 pub const QUEUE: &str = "refs/queue/";
 
+/// Whether `verb` names `cake queue`'s push verb. Only the name is read here: the push itself
+/// is built by `trunk::queue_push_args`, like every other push cake runs.
+pub fn is_push_verb(verb: &str) -> bool {
+    verb == crate::trunk::PUSH_VERB
+}
+
 /// A queued ref's two names: whose it is and the branch it is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queued {

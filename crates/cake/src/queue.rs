@@ -130,20 +130,19 @@ fn push(args: &[String]) -> Result<()> {
     if let Some(why) = queue::refusal(&update, &[], cake_core::trunk::ALWAYS, |_, _| true) {
         bail!("{why}; nothing was done");
     }
-    let mut argv = vec![
-        "-C".to_string(),
-        repo.display().to_string(),
-        "push".to_string(),
-        "--no-recurse-submodules".to_string(),
-        "--no-follow-tags".to_string(),
-        "-o".to_string(),
-        format!("base={base}"),
-    ];
+    let mut options = vec![format!("base={base}")];
     if !seat.is_empty() {
-        argv.push("-o".to_string());
-        argv.push(format!("seat={seat}"));
+        options.push(format!("seat={seat}"));
     }
-    argv.extend(["--".to_string(), to.clone(), format!("{head}:{name}")]);
+    // the push itself is built by the trunk guard, like every other push cake runs
+    let mut argv = vec!["-C".to_string(), repo.display().to_string()];
+    argv.extend(cake_core::trunk::queue_push_args(
+        "cake queue push",
+        &to,
+        &head,
+        &name,
+        &options,
+    )?);
     if !args.iter().any(|a| a == "--apply") {
         println!("would push: git {}", argv.join(" "));
         println!("dry run. To act: add --apply");
@@ -177,7 +176,7 @@ pub fn run(args: &[String], as_json: bool) -> Result<()> {
             let dir = PathBuf::from(crate::arg(args, "--dir", "."));
             receive(args.get(2).map_or("", String::as_str), &dir)?;
         }
-        Some("push") => push(args)?,
+        Some(v) if queue::is_push_verb(v) => push(args)?,
         Some("list") => {
             let dir = PathBuf::from(needed(args, "--dir")?);
             let rows = queue::rows(&queue::refs(&dir)?, &queue::entries(&dir)?);
