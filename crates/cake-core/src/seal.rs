@@ -7,8 +7,10 @@
 //! `git push <sha>:refs/heads/b` send the unsigned commit. So the commit is not pushed from the
 //! state clone, or from any repository a caller names:
 //!
-//! 1. [`Scratch::new`] makes the repository in a `0700` directory cake owns (never under `--state`
-//!    or anything the caller picks), with `git init --bare` of the pinned git. Its configuration is
+//! 1. [`Scratch::new`] makes the repository in a `0700` directory cake owns, under
+//!    `<account home>/.cache/cake/seal` (never under `--state`, `TMPDIR` or anything else the
+//!    caller picks; each directory on the way is checked: [`seal_root`]), with `git init --bare`
+//!    of the pinned git. Its configuration is
 //!    the file `init` wrote and nothing else: no remote, no `pushurl`, no `pushInsteadOf`, no hooks
 //!    path and no signing helper. Every call also carries [`git_guard::args`] (no hooks, no
 //!    fsmonitor, no signing key command, the pinned ssh, only the transports it needs), whatever
@@ -114,6 +116,64 @@ pub fn remote_url(gh_repo: &str) -> Result<String> {
     Ok(format!("https://github.com/{gh_repo}.git"))
 }
 
+/// Where scratch directories are made: `<account home>/.cache/cake/seal`. The account home is
+/// the password database's ([`pinned_tools::account_home`]) in a release build; a test build
+/// takes `home` as given. Each missing directory is made `0700`; then each, the home included,
+/// is read with `symlink_metadata` and refused unless it is a directory (not a symbolic link),
+/// owned by this account, and closed to other accounts: no group or other write bit on the home
+/// and `.cache` (they are the account's own, often `0755`), no group or other bit at all on
+/// `cake` and `seal`. Nothing the caller's environment names (`TMPDIR`, `XDG_CACHE_HOME`) is read.
+pub fn seal_root(home: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    #[cfg(not(any(test, feature = "test-tools")))]
+    let account = pinned_tools::account_home()?;
+    #[cfg(not(any(test, feature = "test-tools")))]
+    let home: &Path = {
+        let _ = home;
+        &account
+    };
+    let uid = unsafe { libc::getuid() };
+    let check = |p: &Path, closed: u32| -> Result<()> {
+        let m = std::fs::symlink_metadata(p)
+            .with_context(|| format!("read {}; no scratch directory was made", p.display()))?;
+        if m.file_type().is_symlink() {
+            bail!("{} is a symbolic link; no scratch directory is made under it", p.display());
+        }
+        if !m.is_dir() {
+            bail!("{} is not a directory; no scratch directory is made under it", p.display());
+        }
+        if m.uid() != uid {
+            bail!(
+                "{} belongs to uid {}, not to this account ({uid}); no scratch directory is made under it",
+                p.display(),
+                m.uid()
+            );
+        }
+        if m.mode() & closed != 0 {
+            bail!(
+                "{} is open to other accounts (mode {:o}); no scratch directory is made under it",
+                p.display(),
+                m.mode() & 0o7777
+            );
+        }
+        Ok(())
+    };
+    check(home, 0o022)?;
+    let mut dir = home.to_path_buf();
+    for (name, closed) in [(".cache", 0o022), ("cake", 0o077), ("seal", 0o077)] {
+        dir.push(name);
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("make {}", dir.display()));
+            }
+        }
+        check(&dir, closed)?;
+    }
+    Ok(dir)
+}
+
 /// A bare repository cake made for one land, empty of everything but what cake puts in it.
 #[derive(Debug)]
 pub struct Scratch {
@@ -124,12 +184,12 @@ pub struct Scratch {
 }
 
 impl Scratch {
-    /// Make the repository: a `0700` directory of cake's own (the system's temporary directory,
-    /// not `--state`), `git init --bare` of the pinned git in it.
+    /// Make the repository: a `0700` directory of cake's own under [`seal_root`] (not the
+    /// caller's `TMPDIR`, not `--state`), `git init --bare` of the pinned git in it.
     pub fn new(home: &Path) -> Result<Scratch> {
         let dir = tempfile::Builder::new()
             .prefix("cake-seal-")
-            .tempdir()
+            .tempdir_in(seal_root(home)?)
             .context("make the scratch directory")?;
         {
             use std::os::unix::fs::PermissionsExt;
@@ -447,9 +507,58 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(s.dir()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
-        assert!(!s.repo().starts_with(home.path()));
+        // under the account's own cache, not the caller's TMPDIR
+        assert!(s.repo().starts_with(home.path().join(".cache/cake/seal")));
+        for d in [".cache/cake", ".cache/cake/seal"] {
+            let mode = std::fs::metadata(home.path().join(d)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "{d}: {mode:o}");
+        }
         assert_eq!(git(s.repo(), &["for-each-ref"]), "");
         assert_eq!(git(s.repo(), &["remote"]), "");
+    }
+
+    /// A directory on the way to the scratch directory that another account could write to, or
+    /// that is a symbolic link, refuses: no scratch directory is made.
+    #[test]
+    fn a_scratch_directory_is_not_made_under_an_open_or_linked_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        // a group- or other-writable parent
+        for (d, m) in [("", 0o777), (".cache", 0o775), (".cache/cake", 0o750), (".cache/cake/seal", 0o701)] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(home.path().join(".cache/cake/seal")).unwrap();
+            for p in [".cache", ".cache/cake", ".cache/cake/seal"] {
+                mode(&home.path().join(p), 0o700);
+            }
+            mode(&home.path().join(d), m);
+            let e = format!("{:#}", Scratch::new(home.path()).unwrap_err());
+            assert!(e.contains("is open to other accounts"), "{d} {m:o}: {e}");
+            mode(&home.path().join(d), 0o700);
+            assert_eq!(
+                std::fs::read_dir(home.path().join(".cache/cake/seal")).unwrap().count(),
+                0,
+                "{d}: a scratch directory was made"
+            );
+        }
+        // a symbolic link on the way, to a private directory of the same account
+        for d in [".cache", ".cache/cake", ".cache/cake/seal"] {
+            let home = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let link = home.path().join(d);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            for p in [".cache", ".cache/cake"] {
+                let p = home.path().join(p);
+                if p != link && p.is_dir() {
+                    mode(&p, 0o700);
+                }
+            }
+            std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+            let e = format!("{:#}", Scratch::new(home.path()).unwrap_err());
+            assert!(e.contains("is a symbolic link"), "{d}: {e}");
+            assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0, "{d}");
+        }
     }
 
     #[test]
