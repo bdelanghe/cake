@@ -237,6 +237,17 @@ fn send(c: &Client, method: &str, path: String, body: Value) -> Result<(u16, Val
     })
 }
 
+/// A GET that refuses a hub's stale answer whatever `c` was made with
+/// ([`Client::send_fresh`]): a read a push stands on.
+fn get_fresh(c: &Client, path: String) -> Result<(u16, Value)> {
+    c.send_fresh(&Request {
+        method: "GET".into(),
+        path,
+        body: Value::Null,
+        slice: None,
+    })
+}
+
 fn sha_of(v: &Value, at: &str) -> Option<String> {
     v.pointer(at).and_then(Value::as_str).map(str::to_string)
 }
@@ -255,13 +266,19 @@ pub fn ref_commit(c: &Client, repo: &str, name: &str) -> Result<Option<String>> 
     let short = name
         .strip_prefix("refs/")
         .ok_or_else(|| anyhow!("{name} is not a full ref name"))?;
+    // every caller's name is held to a ref git would take before anything is asked: the part
+    // after `refs/heads/` of a branch, the part after `refs/` of any other ref
+    let rest = name.strip_prefix("refs/heads/").unwrap_or(short);
+    if !is_branch_name(rest) {
+        bail!("`{name}` is not a ref name git would take, so {repo} was not asked for it");
+    }
     let encoded = short
         .split('/')
         .map(crate::read::enc)
         .collect::<Vec<_>>()
         .join("/");
     let get = |endpoint: &str| {
-        c.send_to(
+        c.send_fresh_to(
             &Request {
                 method: "GET".into(),
                 path: format!("/repos/{repo}/git/{endpoint}/{encoded}"),
@@ -350,7 +367,7 @@ pub fn branch_commit(c: &Client, repo: &str, branch: &str) -> Result<Option<Stri
 
 /// A commit's tree and parents, as GitHub has it.
 pub fn commit_tree(c: &Client, repo: &str, sha: &str) -> Result<(String, Vec<String>)> {
-    let (s, v) = send(c, "GET", format!("/repos/{repo}/git/commits/{sha}"), Value::Null)?;
+    let (s, v) = get_fresh(c, format!("/repos/{repo}/git/commits/{sha}"))?;
     if s != 200 {
         bail!("GitHub has no commit {sha} in {repo} (GET git/commits -> {s})");
     }
@@ -364,7 +381,7 @@ pub fn commit_tree(c: &Client, repo: &str, sha: &str) -> Result<(String, Vec<Str
 
 /// The repository's GraphQL node id and default branch (`GET /repos/{repo}`).
 pub fn repository(c: &Client, repo: &str) -> Result<(String, String)> {
-    let (s, v) = send(c, "GET", format!("/repos/{repo}"), Value::Null)?;
+    let (s, v) = get_fresh(c, format!("/repos/{repo}"))?;
     if s != 200 {
         bail!("GET /repos/{repo} -> {s}");
     }
@@ -687,5 +704,79 @@ mod tests {
             let e = branch_commit(&c, "o/r", bad).unwrap_err().to_string();
             assert!(e.contains("is not a branch name"), "{bad}: {e}");
         }
+    }
+
+    /// `ref_commit` itself holds the name to a ref git would take, so every caller (a branch
+    /// read, the wip's lease, the kept pin, the read back after a swap) is checked, not only
+    /// `branch_commit`.
+    #[test]
+    fn a_ref_that_is_no_ref_name_is_never_asked() {
+        // nothing listens here: a request would be a connection error, not this message
+        let c = Client::ambient("http://127.0.0.1:1");
+        for bad in [
+            "refs/heads/a?state=all",
+            "refs/heads/../x",
+            "refs/heads/a b",
+            "refs/heads/-x",
+            "refs/heads/",
+            "refs/heads/a/",
+            "refs/cake/pins/a..b",
+            "refs/tags/v1?x",
+            "refs/",
+        ] {
+            let e = ref_commit(&c, "o/r", bad).unwrap_err().to_string();
+            assert!(e.contains("is not a ref name git would take"), "{bad}: {e}");
+        }
+        let e = ref_commit(&c, "o/r", "heads/b").unwrap_err().to_string();
+        assert!(e.contains("is not a full ref name"), "{e}");
+    }
+
+    /// [`serve`] for one answer, which the server marks as a hub's stale fallback.
+    fn serve_stale(body: String) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 X\r\nX-Cake-Stale: 1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+        });
+        (base, thread)
+    }
+
+    /// The reads a push stands on (a ref, a commit's tree, the repository) refuse a hub's stale
+    /// answer though the client was not made fresh: each answer here would otherwise be taken.
+    #[test]
+    fn a_ref_a_commit_and_the_repository_refuse_a_stale_answer_from_any_client() {
+        let a_ref = json!({ "ref": "refs/heads/b", "object": { "sha": ID, "type": "commit" } });
+        let (base, thread) = serve_stale(a_ref.to_string());
+        let e = ref_commit(&Client::ambient(&base), "o/r", "refs/heads/b").unwrap_err().to_string();
+        thread.join().unwrap();
+        assert!(e.contains("stale answer"), "{e}");
+
+        let a_commit = json!({ "sha": ID, "tree": { "sha": ID }, "parents": [] });
+        let (base, thread) = serve_stale(a_commit.to_string());
+        let e = commit_tree(&Client::ambient(&base), "o/r", ID).unwrap_err().to_string();
+        thread.join().unwrap();
+        assert!(e.contains("stale answer"), "{e}");
+
+        let a_repo = json!({ "full_name": "o/r", "node_id": "R_1", "default_branch": "main" });
+        let (base, thread) = serve_stale(a_repo.to_string());
+        let e = repository(&Client::ambient(&base), "o/r").unwrap_err().to_string();
+        thread.join().unwrap();
+        assert!(e.contains("stale answer"), "{e}");
     }
 }
