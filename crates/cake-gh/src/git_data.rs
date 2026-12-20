@@ -252,6 +252,21 @@ fn sha_of(v: &Value, at: &str) -> Option<String> {
     v.pointer(at).and_then(Value::as_str).map(str::to_string)
 }
 
+/// `name` without its `refs/`, when it is a full ref name git would take: the part after
+/// `refs/heads/` of a branch, the part after `refs/` of any other ref ([`is_branch_name`]), and no
+/// ref nested in a branch (`refs/heads/refs/…`, which reads as one ref and is written as another).
+/// Every ref cake reads or writes on GitHub is held to it before anything is sent.
+fn ref_name<'a>(repo: &str, name: &'a str) -> Result<&'a str> {
+    let short = name
+        .strip_prefix("refs/")
+        .ok_or_else(|| anyhow!("{name} is not a full ref name"))?;
+    let rest = name.strip_prefix("refs/heads/").unwrap_or(short);
+    if !is_branch_name(rest) || rest.starts_with("refs/") {
+        bail!("`{name}` is not a ref name git would take, so {repo} was not asked for it");
+    }
+    Ok(short)
+}
+
 /// The object a ref names now (`refs/heads/x` or any `refs/…`), `None` when there is no such ref.
 /// The answer is held to what a push may stand on:
 ///
@@ -263,15 +278,7 @@ fn sha_of(v: &Value, at: &str) -> Option<String> {
 ///   object id. An entry that is not that (no name, another prefix, a short or missing id) is an
 ///   error: a list cake cannot read does not say the ref is absent.
 pub fn ref_commit(c: &Client, repo: &str, name: &str) -> Result<Option<String>> {
-    let short = name
-        .strip_prefix("refs/")
-        .ok_or_else(|| anyhow!("{name} is not a full ref name"))?;
-    // every caller's name is held to a ref git would take before anything is asked: the part
-    // after `refs/heads/` of a branch, the part after `refs/` of any other ref
-    let rest = name.strip_prefix("refs/heads/").unwrap_or(short);
-    if !is_branch_name(rest) {
-        bail!("`{name}` is not a ref name git would take, so {repo} was not asked for it");
-    }
+    let short = ref_name(repo, name)?;
     let encoded = short
         .split('/')
         .map(crate::read::enc)
@@ -438,6 +445,7 @@ pub fn create_commit(c: &Client, repo: &str, want: &str, parts: &CommitParts) ->
 
 /// Create `name` at `sha`, deleting nothing: done when it is made, or when it already names `sha`.
 pub fn keep_ref(c: &Client, repo: &str, name: &str, sha: &str) -> Result<()> {
+    ref_name(repo, name)?;
     let (s, v) = send(c, "POST", format!("/repos/{repo}/git/refs"), json!({ "ref": name, "sha": sha }))?;
     if s == 201 {
         return Ok(());
@@ -455,6 +463,7 @@ pub fn keep_ref(c: &Client, repo: &str, name: &str, sha: &str) -> Result<()> {
 /// Move `name` from `before` to `after` in one compare-and-swap (GraphQL `updateRefs`, forced so
 /// `after` need not contain `before`); GitHub refuses when the ref is not `before`.
 pub fn swap_ref(c: &Client, repo_id: &str, name: &str, before: &str, after: &str) -> Result<()> {
+    ref_name(repo_id, name)?;
     let query = "mutation($repositoryId: ID!, $refUpdates: [RefUpdate!]!) { updateRefs(input: {repositoryId: $repositoryId, refUpdates: $refUpdates}) { clientMutationId } }";
     let body = json!({
         "query": query,
@@ -723,8 +732,16 @@ mod tests {
             "refs/cake/pins/a..b",
             "refs/tags/v1?x",
             "refs/",
+            // a ref nested in a branch reads as one ref and is written as another
+            "refs/heads/refs/heads/x",
+            "refs/heads/refs/tags/x",
         ] {
             let e = ref_commit(&c, "o/r", bad).unwrap_err().to_string();
+            assert!(e.contains("is not a ref name git would take"), "{bad}: {e}");
+            // the two writes are held to the same name before anything is sent
+            let e = keep_ref(&c, "o/r", bad, ID).unwrap_err().to_string();
+            assert!(e.contains("is not a ref name git would take"), "{bad}: {e}");
+            let e = swap_ref(&c, "R_1", bad, ID, ID).unwrap_err().to_string();
             assert!(e.contains("is not a ref name git would take"), "{bad}: {e}");
         }
         let e = ref_commit(&c, "o/r", "heads/b").unwrap_err().to_string();
