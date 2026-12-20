@@ -2227,7 +2227,12 @@ fn main() -> Result<()> {
                 src.intents = PathBuf::from(arg(&args, "--intents", ""));
             }
             if args.iter().any(|a| a == "--verdicts") {
-                src.verdicts = PathBuf::from(arg(&args, "--verdicts", ""));
+                // every --verdicts DIR, in the order given
+                src.verdicts = args
+                    .windows(2)
+                    .filter(|w| w[0] == "--verdicts")
+                    .map(|w| PathBuf::from(&w[1]))
+                    .collect();
             }
             let pins = cake_core::pinned_head::pins(head, &src)?;
             if as_json {

@@ -4,8 +4,9 @@
 //! Two kinds of record pin a head, and each is read from files, never from the network:
 //! - an intent, pending or approved: a file of `<intents>/pending` or `<intents>/approved`
 //!   whose text names the head;
-//! - a Codex verdict of PASS or REFUSED: a `*.out.last` file of `<verdicts>` whose last
-//!   `VERDICT:` line says one of the two, and whose name or text names the head.
+//! - a Codex verdict, read from each `<verdicts>` directory in two shapes ([`verdict_of`]):
+//!   a run's `*.out.last` file whose last `VERDICT:` line says PASS or REFUSED, and a
+//!   `codex-verdict-*` file, whatever it says. Either pins the head its name or text names.
 //!
 //! A record names a head when it holds a word of seven or more hex digits that the head starts
 //! with ([`names`]). A short id is enough on purpose: intents and briefs write heads short, and
@@ -24,8 +25,9 @@ use std::path::{Path, PathBuf};
 pub struct Sources {
     /// The directory holding `pending/` and `approved/`.
     pub intents: PathBuf,
-    /// The directory holding the Codex runs' `*.out.last` files.
-    pub verdicts: PathBuf,
+    /// Every directory holding Codex verdicts: runs' `*.out.last` files, `codex-verdict-*`
+    /// files, or both.
+    pub verdicts: Vec<PathBuf>,
 }
 
 impl Sources {
@@ -34,7 +36,7 @@ impl Sources {
     pub fn under(state: &Path) -> Sources {
         Sources {
             intents: state.join("chitin"),
-            verdicts: state.join("runs").join("logs").join("codex"),
+            verdicts: vec![state.join("runs").join("logs").join("codex")],
         }
     }
 }
@@ -47,6 +49,9 @@ pub enum Kind {
     ApprovedIntent,
     CodexPass,
     CodexRefused,
+    /// A `codex-verdict-*` file that says neither PASS nor REFUSED in its first line. A review
+    /// still stands on the head, so it pins.
+    CodexVerdict,
 }
 
 impl Kind {
@@ -56,6 +61,7 @@ impl Kind {
             Kind::ApprovedIntent => "an approved intent",
             Kind::CodexPass => "a Codex PASS",
             Kind::CodexRefused => "a Codex REFUSED",
+            Kind::CodexVerdict => "a Codex verdict",
         }
     }
 }
@@ -93,6 +99,26 @@ pub fn verdict(text: &str) -> Option<Kind> {
     } else {
         None
     }
+}
+
+/// What kind of verdict the file `name` with this `text` is, or `None` when it is no verdict.
+/// A run's `*.out.last` is read by [`verdict`]. A `codex-verdict-*` file is always a verdict:
+/// PASS or REFUSED by its first line with words (or `REFUSE` in its name), else a plain one.
+pub fn verdict_of(name: &str, text: &str) -> Option<Kind> {
+    if name.ends_with(".out.last") {
+        return verdict(text);
+    }
+    if !name.starts_with("codex-verdict-") {
+        return None;
+    }
+    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    Some(if first.contains("REFUSE") || name.contains("REFUSE") {
+        Kind::CodexRefused
+    } else if first.contains("PASS") {
+        Kind::CodexPass
+    } else {
+        Kind::CodexVerdict
+    })
 }
 
 /// The text of an intent that may name a head: every string in the record but its signature
@@ -164,20 +190,25 @@ pub fn pins(head: &str, src: &Sources) -> Result<Vec<Pin>> {
             }
         }
     }
-    for file in files(&src.verdicts)? {
-        let name = file
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if !name.ends_with(".out.last") {
-            continue;
-        }
-        let text = read(&file)?;
-        let Some(kind) = verdict(&text) else {
-            continue;
-        };
-        if names(&name, head) || names(&text, head) {
-            out.push(Pin { kind, file });
+    if src.verdicts.is_empty() {
+        bail!("no directory of Codex verdicts is named: a pinned-head read cannot tell");
+    }
+    for dir in &src.verdicts {
+        for file in files(dir)? {
+            let name = file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !name.ends_with(".out.last") && !name.starts_with("codex-verdict-") {
+                continue;
+            }
+            let text = read(&file)?;
+            let Some(kind) = verdict_of(&name, &text) else {
+                continue;
+            };
+            if names(&name, head) || names(&text, head) {
+                out.push(Pin { kind, file });
+            }
         }
     }
     Ok(out)
@@ -194,7 +225,7 @@ mod tests {
         let src = Sources::under(d.path());
         std::fs::create_dir_all(src.intents.join("pending").join("declined")).unwrap();
         std::fs::create_dir_all(src.intents.join("approved")).unwrap();
-        std::fs::create_dir_all(&src.verdicts).unwrap();
+        std::fs::create_dir_all(&src.verdicts[0]).unwrap();
         (d, src)
     }
 
@@ -234,7 +265,15 @@ mod tests {
         let (_d, src) = world();
         let pending = src.intents.join("pending").join("p.json.claimed");
         let approved = src.intents.join("approved").join("a.json");
-        let pass = src.verdicts.join("run-home-9-7f2ae780.out.last");
+        let logs = src.verdicts[0].clone();
+        let pass = logs.join("run-home-9-7f2ae780.out.last");
+        let refused = logs.join("zz").join("codex-verdict-home9-7f2ae78.md");
+        std::fs::create_dir_all(logs.join("zz")).unwrap();
+        std::fs::write(&refused, "**REFUSE** - home#9. One finding.\n").unwrap();
+        let src = Sources {
+            verdicts: vec![logs.clone(), logs.join("zz")],
+            ..src
+        };
         std::fs::write(&pending, format!(r#"{{"text":"Land x {}"}}"#, &HEAD[..7])).unwrap();
         std::fs::write(
             &approved,
@@ -244,9 +283,9 @@ mod tests {
         std::fs::write(&pass, "reviewed\nVERDICT: PASS\n").unwrap();
         // a verdict that is neither, a log that is not a verdict file, and a signature that
         // happens to spell the head pin nothing
-        let rework = src.verdicts.join("r-7f2ae780.out.last");
+        let rework = logs.join("r-7f2ae780.out.last");
         std::fs::write(rework, "VERDICT: rework\n").unwrap();
-        std::fs::write(src.verdicts.join("r-7f2ae780.out"), "VERDICT: PASS\n").unwrap();
+        std::fs::write(logs.join("r-7f2ae780.out"), "VERDICT: PASS\n").unwrap();
         std::fs::write(
             src.intents.join("approved").join("b.json"),
             format!(r#"{{"frame":{{"text":"other"}},"sig":"{HEAD}"}}"#),
@@ -263,8 +302,21 @@ mod tests {
                 (Kind::PendingIntent, pending),
                 (Kind::ApprovedIntent, approved),
                 (Kind::CodexPass, pass),
+                (Kind::CodexRefused, refused),
             ]
         );
+    }
+
+    #[test]
+    fn a_verdict_file_is_a_verdict_whatever_it_says() {
+        let name = "codex-verdict-cake439-4f119bb.md";
+        assert_eq!(verdict_of(name, "**PASS** - read-only"), Some(Kind::CodexPass));
+        assert_eq!(verdict_of(name, "\n**REFUSE** - x"), Some(Kind::CodexRefused));
+        assert_eq!(verdict_of(name, "Changes requested"), Some(Kind::CodexVerdict));
+        let refused = "codex-verdict-cake439-8cb8ca1-REFUSE.md";
+        assert_eq!(verdict_of(refused, "prose"), Some(Kind::CodexRefused));
+        assert_eq!(verdict_of("brief-cake-439.md", "**PASS**"), None);
+        assert_eq!(verdict_of("run.out.last", "VERDICT: PASS"), Some(Kind::CodexPass));
     }
 
     #[test]
