@@ -77,6 +77,27 @@ pub fn args(reach: Reach) -> Result<Vec<String>> {
         .collect())
 }
 
+/// What every `git fetch` cake runs starts with: submodule recursion off as `-c` options (over
+/// the repository's own file and over a fetched `.gitmodules`), then the subcommand and
+/// `--no-recurse-submodules`. [`fetch`] is the one place a fetch's arguments are built
+/// (`tests/seal_scan.rs` holds every other site to that).
+pub const FETCH_PREFIX: [&str; 6] = [
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "fetch.recurseSubmodules=false",
+    "fetch",
+    "--no-recurse-submodules",
+];
+
+/// The arguments of a `git fetch`: [`FETCH_PREFIX`], then `rest` (the fetch's own options, the
+/// remote and the refspecs). Every fetch in cake goes through here, on whatever git it runs.
+pub fn fetch<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+    let mut v: Vec<&'a str> = FETCH_PREFIX.to_vec();
+    v.extend_from_slice(rest);
+    v
+}
+
 /// Files of a git directory that change what git reads or runs: grafts, a shallow boundary,
 /// alternates, an attributes file, a per-worktree configuration, and a pointer to another
 /// directory's objects and refs.

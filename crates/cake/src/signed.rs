@@ -812,7 +812,7 @@ fn wip_of(t: &Target, repo: &str) -> Result<WipPush> {
     // into the object store when the clone lacks it (FETCH_HEAD, no ref), and must be the one read.
     let have = |c: &str| run(&t.clone, "git", &["cat-file", "-e", &format!("{c}^{{commit}}")]).is_ok();
     if !have(&was) {
-        run(&t.clone, "git", &["fetch", "-q", "origin", &format!("refs/heads/{branch}")])?;
+        run(&t.clone, "git", &cake_core::git_guard::fetch(&["-q", "origin", &format!("refs/heads/{branch}")]))?;
         let fetched = run(&t.clone, "git", &["rev-parse", "FETCH_HEAD"])?.trim().to_string();
         if fetched != was {
             bail!("origin's {branch} moved while it was read ({was}, then {fetched}), so there is no plan order");
@@ -896,7 +896,7 @@ fn push_wip(t: &Target, w: &WipPush, default: &str, from: &str) -> Result<String
     run(
         &t.clone,
         "git",
-        &["fetch", "-q", "origin", &format!("refs/heads/{branch}")],
+        &cake_core::git_guard::fetch(&["-q", "origin", &format!("refs/heads/{branch}")]),
     )?;
     let fetched = run(&t.clone, "git", &["rev-parse", "FETCH_HEAD"])?
         .trim()
@@ -1698,7 +1698,7 @@ fn have_commit(clone: &Path, c: &str) -> Result<()> {
         let _ = run(
             clone,
             "git",
-            &["fetch", "-q", "--no-tags", "--no-recurse-submodules", "origin", c],
+            &cake_core::git_guard::fetch(&["-q", "--no-tags", "origin", c]),
         );
         if commit(c).is_none() {
             bail!(

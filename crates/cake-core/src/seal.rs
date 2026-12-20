@@ -245,7 +245,7 @@ impl Scratch {
         let mut c = self.git()?;
         // `-c` reaches the upload-pack the fetch starts (GIT_CONFIG_PARAMETERS)
         c.args(["-c", "protocol.version=2", "-c", "uploadpack.allowAnySHA1InWant=true"])
-            .args(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--"])
+            .args(git_guard::fetch(&["-q", "--no-tags", "--no-write-fetch-head", "--"]))
             .arg(from)
             .args(ids);
         run(c, "bring objects into the scratch repository by id")?;
@@ -382,7 +382,7 @@ impl SealedRepo {
         c.arg("-C")
             .arg(to)
             .args(["-c", "protocol.version=2", "-c", "uploadpack.allowAnySHA1InWant=true"])
-            .args(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--"])
+            .args(git_guard::fetch(&["-q", "--no-tags", "--no-write-fetch-head", "--"]))
             .arg(self.scratch.repo())
             .arg(&self.commit);
         run(c, "bring the sealed commit back into the state clone by id")?;

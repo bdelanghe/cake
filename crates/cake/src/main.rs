@@ -331,7 +331,7 @@ impl Bakes {
         if git(&["cat-file", "-e", &format!("{tree}^{{tree}}")]).is_none() {
             let _ = run(
                 cake_core::pinned_tools::account_transport_git(),
-                &["fetch", "-q", "--no-tags", "origin", head],
+                &cake_core::git_guard::fetch(&["-q", "--no-tags", "origin", head]),
             );
         }
         git(&["diff-tree", "-r", "--name-only", want, tree])
@@ -831,7 +831,7 @@ fn restack_after(
             .iter()
             .map(|p| format!("+refs/heads/{0}:refs/remotes/{remote}/{0}", p.head)),
     );
-    let mut fetch = vec!["fetch", "-q", "--no-recurse-submodules", remote.as_str()];
+    let mut fetch = cake_core::git_guard::fetch(&["-q", remote.as_str()]);
     fetch.extend(refs.iter().map(String::as_str));
     git(&fetch)?;
     let mut onto = rev(repo, &format!("{remote}/{trunk}"))?;
@@ -3668,7 +3668,7 @@ fn cake_main() -> Result<()> {
                 let st = cake_core::pinned_tools::account_transport_git()?
                     .arg("-C")
                     .arg(&repo)
-                    .args(["fetch", "--quiet", "--", &remote])
+                    .args(cake_core::git_guard::fetch(&["--quiet", "--", &remote]))
                     .status()?;
                 if !st.success() {
                     bail!("git fetch {remote} failed: the remote tips would be stale");
