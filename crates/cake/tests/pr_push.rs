@@ -373,6 +373,30 @@ fn a_plus_anywhere_in_the_branch_is_refused_and_nothing_is_sent() {
 }
 
 #[test]
+fn a_head_or_base_given_as_a_full_ref_name_is_refused_and_nothing_is_sent() {
+    let w = world();
+    // a branch named `refs/heads/feature` is stored as refs/heads/refs/heads/feature: reading it
+    // by the name given and pushing it by its short name would be two refs
+    git(&w.work, &["branch", "refs/heads/feature", "bump"]);
+    git(&w.work, &["branch", "feature", "bump"]);
+    let before = w.origin_refs();
+    for head in ["refs/heads/feature", "refs/heads/bump"] {
+        let o = w.push("o/r", head, &["--apply"]);
+        assert!(!o.status.success(), "{}", text(&o));
+        assert!(text(&o).contains("is a full ref name"), "{}", text(&o));
+        let o = w.open_with_path(head, &["--apply"], None);
+        assert!(!o.status.success(), "{}", text(&o));
+        assert!(text(&o).contains("is a full ref name"), "{}", text(&o));
+    }
+    let o = w.open_with_path("feature", &["--base", "refs/heads/main", "--apply"], None);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("is a full ref name"), "{}", text(&o));
+    assert_eq!(w.origin_refs(), before);
+    assert_eq!(w.origin_has("feature"), None);
+    assert!(!w.posted());
+}
+
+#[test]
 fn a_default_branch_that_is_no_branch_name_sends_nothing() {
     let w = world();
     for bad in ["ma in", "a..b", "-x", "main:x", "x.lock"] {

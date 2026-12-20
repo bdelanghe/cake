@@ -34,8 +34,10 @@ pub fn absorb(
     Ok(())
 }
 
+/// Asked fresh: what tidy deletes stands on these lists (the open pull requests, the branches),
+/// so a hub's stale fallback is an error, never a list.
 fn github_list(github: &str, endpoint: &str) -> Result<Vec<Value>> {
-    let client = cake_gh::client::Client::ambient(github);
+    let client = cake_gh::client::Client::ambient(github).require_fresh();
     let mut get = |path: &str| {
         let request = cake_gh::Request {
             method: "GET".into(),
