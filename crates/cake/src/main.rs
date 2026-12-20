@@ -1108,14 +1108,9 @@ fn box_command(args: &[String]) -> Result<()> {
             other => cake_core::pinned_tools::caller_program(other, BOX_PASS)?,
         };
         cmd.args(&argv[1..]);
-        // a push's git output is relayed redacted (seal::status_redacted); ssh and a caller-named
-        // program stream the caller's own command on the box, which cake only starts
-        let status = if argv[0] == "git" {
-            cake_core::seal::status_redacted(&mut cmd)
-        } else {
-            cmd.status()
-        }
-        .with_context(|| format!("start {}", argv[0]))?;
+        // every child's output (the push's git, ssh, a caller-named program) is captured and relayed
+        // redacted (seal::status_redacted), never streamed to cake's terminal as it was
+        let status = cake_core::seal::status_redacted(&mut cmd).with_context(|| format!("start {}", argv[0]))?;
         anyhow::ensure!(status.success(), "{} finished with {status}", argv[0]);
         Ok(())
     })
