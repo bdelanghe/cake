@@ -241,7 +241,16 @@ fn sha_of(v: &Value, at: &str) -> Option<String> {
     v.pointer(at).and_then(Value::as_str).map(str::to_string)
 }
 
-/// The commit a ref names now (`refs/heads/x` or any `refs/…`), `None` when there is no such ref.
+/// The object a ref names now (`refs/heads/x` or any `refs/…`), `None` when there is no such ref.
+/// The answer is held to what a push may stand on:
+///
+/// - a ref that is there answers 200 with exactly that ref, at a full object id (forty lowercase
+///   hex digits); a branch (`refs/heads/…`) must also name an object of type `commit`. Anything
+///   else is an error, never an id;
+/// - a ref that is not there answers 404, and then `git/matching-refs` must answer 200 with a
+///   list in which every entry is a ref under the name asked for, other than it, at a full
+///   object id. An entry that is not that (no name, another prefix, a short or missing id) is an
+///   error: a list cake cannot read does not say the ref is absent.
 pub fn ref_commit(c: &Client, repo: &str, name: &str) -> Result<Option<String>> {
     let short = name
         .strip_prefix("refs/")
@@ -251,7 +260,7 @@ pub fn ref_commit(c: &Client, repo: &str, name: &str) -> Result<Option<String>> 
         .map(crate::read::enc)
         .collect::<Vec<_>>()
         .join("/");
-    let get = |endpoint| {
+    let get = |endpoint: &str| {
         c.send_to(
             &Request {
                 method: "GET".into(),
@@ -262,15 +271,26 @@ pub fn ref_commit(c: &Client, repo: &str, name: &str) -> Result<Option<String>> 
             true,
         )
     };
+    // a branch is at a commit; another ref (an annotated tag) may name another object
+    let branch = name.starts_with("refs/heads/");
+    let full_id = |entry: &Value| -> Option<String> {
+        entry["object"]["sha"]
+            .as_str()
+            .filter(|sha| cake_core::seal::is_full_id(sha))
+            .map(str::to_string)
+    };
     let (s, v) = get("ref")?;
     match s {
         // GitHub also answers 404 for repositories the caller cannot read. A matching-refs
         // query uses the same Contents permission and answers 200 even with zero matches.
         404 => match get("matching-refs")? {
             (200, Value::Array(refs))
-                if refs
-                    .iter()
-                    .all(|r| r["ref"].as_str().is_some_and(|r| r != name)) =>
+                if refs.iter().all(|r| {
+                    r["ref"]
+                        .as_str()
+                        .is_some_and(|found| found != name && found.starts_with(name))
+                        && full_id(r).is_some()
+                }) =>
             {
                 Ok(None)
             }
@@ -281,13 +301,51 @@ pub fn ref_commit(c: &Client, repo: &str, name: &str) -> Result<Option<String>> 
                 bail!("GET git/ref/{short} on {repo} -> 404, and git/matching-refs -> {status}")
             }
         },
-        200 => match (v["ref"].as_str(), sha_of(&v, "/object/sha")) {
-            // `git/ref` names the ref exactly (`git/refs` would match a prefix)
-            (Some(r), Some(sha)) if r == name => Ok(Some(sha)),
-            _ => bail!("GET git/ref/{short} on {repo} did not answer with that ref"),
-        },
+        200 => {
+            let commit = !branch || v["object"]["type"].as_str() == Some("commit");
+            match (v["ref"].as_str(), full_id(&v)) {
+                // `git/ref` names the ref exactly (`git/refs` would match a prefix)
+                (Some(r), Some(sha)) if r == name && commit => Ok(Some(sha)),
+                _ => bail!(
+                    "GET git/ref/{short} on {repo} did not answer with that ref at a full object id"
+                ),
+            }
+        }
         _ => bail!("GET git/ref/{short} on {repo} -> {s}"),
     }
+}
+
+/// Whether `b` is a branch name as git writes one (`git check-ref-format`'s rules for the part
+/// after `refs/heads/`): not empty, not `@` or `HEAD`, no leading `-`, no empty part (a leading,
+/// trailing or doubled `/`), no part that starts with `.` or ends with `.lock`, no `..` or `@{`,
+/// no trailing `.`, and no space, control character, `~`, `^`, `:`, `?`, `*`, `[` or `\`.
+pub fn is_branch_name(b: &str) -> bool {
+    !b.is_empty()
+        && b != "@"
+        && b != "HEAD"
+        && !b.starts_with('-')
+        && !b.starts_with('/')
+        && !b.ends_with('/')
+        && !b.ends_with('.')
+        && !b.contains("..")
+        && !b.contains("//")
+        && !b.contains("@{")
+        && !b
+            .chars()
+            .any(|c| c.is_ascii_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        && b.split('/')
+            .all(|part| !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+/// The commit the branch `branch` (no `refs/heads/`) is at now, `None` when the repository has
+/// no such branch: [`ref_commit`] of `refs/heads/<branch>`, asked only when `branch` is a branch
+/// name ([`is_branch_name`]). Make `c` with [`Client::require_fresh`] to refuse a hub's stale
+/// fallback.
+pub fn branch_commit(c: &Client, repo: &str, branch: &str) -> Result<Option<String>> {
+    if !is_branch_name(branch) {
+        bail!("`{branch}` is not a branch name, so {repo} was not asked for it");
+    }
+    ref_commit(c, repo, &format!("refs/heads/{branch}"))
 }
 
 /// A commit's tree and parents, as GitHub has it.
@@ -515,5 +573,119 @@ mod tests {
         assert_eq!(iso(951_782_400, "+0000").unwrap(), "2000-02-29T00:00:00+00:00");
         assert_eq!(iso(0, "-0100").unwrap(), "1969-12-31T23:00:00-01:00");
         assert!(iso(0, "0100").is_none() && iso(0, "+01").is_none());
+    }
+
+    /// A loopback HTTP server that answers one connection per item of `answers`, in order, with
+    /// that status and JSON body. Returns its base and the thread to join.
+    fn serve(answers: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+            }
+        });
+        (base, thread)
+    }
+
+    const ID: &str = "f284969b013f7ddc5d742613bcc0afa515112f49";
+
+    /// `branch_commit` of `b`, against a server that gives `answers`.
+    fn asked(answers: &[(u16, serde_json::Value)]) -> Result<Option<String>> {
+        let (base, thread) = serve(answers.iter().map(|(s, v)| (*s, v.to_string())).collect());
+        let got = branch_commit(&Client::ambient(&base).require_fresh(), "o/r", "b");
+        thread.join().unwrap();
+        got
+    }
+
+    #[test]
+    fn a_branch_name_is_one_git_would_take() {
+        for ok in ["main", "topic/child", "a.b", "v1.2-x_y", "a+b", "é"] {
+            assert!(is_branch_name(ok), "{ok}");
+        }
+        for bad in [
+            "", "@", "HEAD", "-x", "/x", "x/", "x.", "a..b", "a//b", "a@{b", "a b", "a\tb", "a~b",
+            "a^b", "a:b", "a?b", "a*b", "a[b", "a\\b", ".a", "a/.b", "a.lock", "a.lock/b", "a\u{7f}b",
+        ] {
+            assert!(!is_branch_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_branch_that_is_there_is_that_ref_a_commit_and_a_full_id() {
+        let entry = |name: &str, sha: &str, kind: &str| json!({ "ref": name, "object": { "sha": sha, "type": kind } });
+        assert_eq!(
+            asked(&[(200, entry("refs/heads/b", ID, "commit"))]).unwrap().as_deref(),
+            Some(ID)
+        );
+        for wrong in [
+            // another ref, a short id, a name where an id goes, a tag object, no object at all
+            entry("refs/heads/b2", ID, "commit"),
+            entry("refs/heads/b", &ID[..12], "commit"),
+            entry("refs/heads/b", "main", "commit"),
+            entry("refs/heads/b", ID, "tag"),
+            json!({ "ref": "refs/heads/b" }),
+            json!([]),
+        ] {
+            let e = asked(&[(200, wrong.clone())]).unwrap_err().to_string();
+            assert!(e.contains("did not answer with that ref at a full object id"), "{wrong}: {e}");
+        }
+        // a status that is neither 200 nor 404 is no answer
+        assert!(asked(&[(301, json!({}))]).is_err());
+        assert!(asked(&[(500, json!({}))]).is_err());
+    }
+
+    #[test]
+    fn a_branch_is_absent_only_when_the_matching_list_can_be_read() {
+        let entry = |name: &str, sha: &str| json!({ "ref": name, "object": { "sha": sha, "type": "commit" } });
+        let gone = (404, json!({ "message": "Not Found" }));
+        assert_eq!(asked(&[gone.clone(), (200, json!([]))]).unwrap(), None);
+        assert_eq!(
+            asked(&[gone.clone(), (200, json!([entry("refs/heads/b2", ID), entry("refs/heads/b/x", ID)]))]).unwrap(),
+            None
+        );
+        for unread in [
+            // the branch itself, an entry with no name, a name that is not text, another prefix,
+            // a short id
+            json!([entry("refs/heads/b", ID)]),
+            json!([{ "object": { "sha": ID, "type": "commit" } }]),
+            json!([{ "ref": 7, "object": { "sha": ID, "type": "commit" } }]),
+            json!([entry("refs/tags/b", ID)]),
+            json!([entry("refs/heads/b2", "abc")]),
+            json!(["refs/heads/b2"]),
+        ] {
+            let e = asked(&[gone.clone(), (200, unread.clone())]).unwrap_err().to_string();
+            assert!(e.contains("could not confirm"), "{unread}: {e}");
+        }
+        let e = asked(&[gone.clone(), (200, json!({}))]).unwrap_err().to_string();
+        assert!(e.contains("could not confirm"), "{e}");
+        assert!(asked(&[gone.clone(), (404, json!({}))]).is_err());
+        assert!(asked(&[gone, (500, json!({}))]).is_err());
+    }
+
+    #[test]
+    fn a_name_that_is_no_branch_is_never_asked() {
+        // nothing listens here: a request would be a connection error, not this message
+        let c = Client::ambient("http://127.0.0.1:1");
+        for bad in ["a?state=all", "refs/heads/../x", "a b", "-x", ""] {
+            let e = branch_commit(&c, "o/r", bad).unwrap_err().to_string();
+            assert!(e.contains("is not a branch name"), "{bad}: {e}");
+        }
     }
 }
