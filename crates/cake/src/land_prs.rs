@@ -1412,6 +1412,7 @@ impl Git {
             "fetch",
             "-q",
             "--no-tags",
+            "--no-recurse-submodules",
             "origin",
             &format!("+refs/heads/{trunk}:{TRUNK_REF}"),
         ])?;
@@ -1424,7 +1425,7 @@ impl Git {
             bail!("`{sha}` is not a full commit id");
         }
         if !self.has(sha) {
-            self.ok(&["fetch", "-q", "--no-tags", "origin", sha])?;
+            self.ok(&["fetch", "-q", "--no-tags", "--no-recurse-submodules", "origin", sha])?;
         }
         self.keep("seen", sha)
     }

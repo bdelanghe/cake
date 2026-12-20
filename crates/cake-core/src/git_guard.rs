@@ -51,6 +51,10 @@ pub fn args(reach: Reach) -> Result<Vec<String>> {
         "core.alternateRefsCommand=",
         "gc.auto=0",
         "maintenance.auto=false",
+        // a fetch recurses into no submodule: a submodule's own repository and configuration
+        // (`.git/modules/*`, `.gitmodules` of the fetched commits) are outside the checked one
+        "submodule.recurse=false",
+        "fetch.recurseSubmodules=false",
         "protocol.allow=never",
         "protocol.https.allow=always",
     ]
@@ -212,6 +216,18 @@ pub fn denied(key: &str) -> bool {
 /// The git directory and common directory of the repository at `repo`, absolute, read by
 /// `rev-parse` (which runs no program), sealed and hardened.
 fn git_dirs(repo: &Path, home: &Path) -> Result<(PathBuf, PathBuf)> {
+    git_dirs_if_any(repo, home)?.ok_or_else(|| {
+        anyhow!(
+            "{} is not in a git repository; nothing was run",
+            repo.display()
+        )
+    })
+}
+
+/// [`git_dirs`], or `None` when `repo` is in no repository at all (git's own answer, exit 128 and
+/// "not a git repository", in the C locale the sealed git runs in): then no repository
+/// configuration exists for git to read there. Any other failure is an error.
+fn git_dirs_if_any(repo: &Path, home: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
     let o = pinned_tools::sealed_git(home)?
         .args(args(Reach::Https)?)
         .arg("-C")
@@ -225,6 +241,11 @@ fn git_dirs(repo: &Path, home: &Path) -> Result<(PathBuf, PathBuf)> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| anyhow!("run git rev-parse: {e}"))?;
+    if o.status.code() == Some(128)
+        && String::from_utf8_lossy(&o.stderr).starts_with("fatal: not a git repository")
+    {
+        return Ok(None);
+    }
     if !o.status.success() {
         bail!(
             "{} is not a repository git can read ({}); nothing was run",
@@ -236,7 +257,7 @@ fn git_dirs(repo: &Path, home: &Path) -> Result<(PathBuf, PathBuf)> {
     let mut lines = out.lines();
     match (lines.next(), lines.next()) {
         (Some(g), Some(c)) if !g.is_empty() && !c.is_empty() => {
-            Ok((PathBuf::from(g), PathBuf::from(c)))
+            Ok(Some((PathBuf::from(g), PathBuf::from(c))))
         }
         _ => bail!("git names no git directory for {}; nothing was run", repo.display()),
     }
@@ -246,6 +267,21 @@ fn git_dirs(repo: &Path, home: &Path) -> Result<(PathBuf, PathBuf)> {
 /// directory, and no [`denied`] key in its configuration. Run before any git runs there.
 pub fn check_caller_repo(repo: &Path, home: &Path) -> Result<()> {
     let (gitdir, common) = git_dirs(repo, home)?;
+    check_dirs(&gitdir, &common, home)
+}
+
+/// [`check_caller_repo`] for a verb that may run outside any repository (`cake land` of a plan
+/// file): where git finds no repository at `repo` there is no repository configuration to check,
+/// and nothing to refuse; where it finds one, that one is checked, before any other git runs.
+pub fn check_caller_repo_if_any(repo: &Path, home: &Path) -> Result<()> {
+    match git_dirs_if_any(repo, home)? {
+        None => Ok(()),
+        Some((gitdir, common)) => check_dirs(&gitdir, &common, home),
+    }
+}
+
+fn check_dirs(gitdir: &Path, common: &Path, home: &Path) -> Result<()> {
+    let (gitdir, common) = (gitdir.to_path_buf(), common.to_path_buf());
     let linked = gitdir != common;
     no_forbidden_files(&gitdir, linked)?;
     if linked {
@@ -398,12 +434,28 @@ mod tests {
     }
 
     #[test]
+    fn outside_any_repository_there_is_nothing_to_check_and_inside_one_it_is_checked() {
+        let home = tempfile::tempdir().unwrap();
+        let none = tempfile::tempdir().unwrap();
+        check_caller_repo_if_any(none.path(), home.path()).unwrap();
+        assert!(check_caller_repo(none.path(), home.path()).is_err());
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init", "-q"]);
+        check_caller_repo_if_any(d.path(), home.path()).unwrap();
+        git(d.path(), &["config", "core.sshCommand", "/bin/sh -c 'touch /tmp/x'"]);
+        let e = format!("{:#}", check_caller_repo_if_any(d.path(), home.path()).unwrap_err());
+        assert!(e.to_lowercase().contains("core.sshcommand"), "{e}");
+    }
+
+    #[test]
     fn every_hardened_call_carries_the_overrides() {
         let a = args(Reach::Https).unwrap();
         for kv in [
             "core.hooksPath=/dev/null",
             "core.fsmonitor=false",
             "gpg.ssh.defaultKeyCommand=",
+            "submodule.recurse=false",
+            "fetch.recurseSubmodules=false",
             "protocol.allow=never",
             "protocol.https.allow=always",
         ] {

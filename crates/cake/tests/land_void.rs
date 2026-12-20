@@ -178,3 +178,33 @@ fn a_void_list_that_cannot_be_read_lands_nothing() {
         assert!(merges(&w).is_empty(), "{void}");
     }
 }
+
+/// A plan landing in a repository whose own configuration names a program (here
+/// `core.sshCommand`) refuses before git runs there and before any GitHub request: the check
+/// comes first, ahead of reading the plan and the restack fetch.
+#[test]
+fn a_plan_landing_in_a_repository_whose_configuration_runs_a_program_refuses_first() {
+    let w = world();
+    let git = |a: &[&str]| {
+        let o = Command::new("git")
+            .current_dir(&w.dir)
+            .args(a)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {a:?}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    git(&["init", "-q"]);
+    let marker = w.dir.join("ran");
+    git(&["config", "core.sshCommand", &format!("touch {}", marker.display())]);
+    let void = w.dir.join("void");
+    std::fs::write(&void, "").unwrap();
+    let o = land(&w, &void);
+    let err = String::from_utf8_lossy(&o.stderr).to_lowercase();
+    assert!(!o.status.success(), "{err}");
+    assert!(err.contains("core.sshcommand"), "{err}");
+    assert!(!marker.exists());
+    assert!(!w.log.exists(), "a GitHub request was made before the refusal");
+    assert!(merges(&w).is_empty());
+}
