@@ -458,19 +458,44 @@ fn repository_of(client: &Client, repo: &str) -> Result<Repository> {
             true,
         )
         .map_err(|e| unread(format!("{e:#}")))?;
-    if status >= 300 {
+    // exactly a 200: no other status is this repository's answer
+    if status != 200 {
         return Err(unread(format!("GET {path} -> {status}")));
     }
     match v["default_branch"].as_str() {
-        Some(b) if !b.is_empty() => Ok(Repository {
+        // a default that is no branch name would leave the real trunk out of the set no push
+        // may reach
+        Some(b) if crate::git_data::is_branch_name(b) => Ok(Repository {
             default_branch: b.to_string(),
             full_name: v["full_name"]
                 .as_str()
                 .filter(|n| !n.is_empty())
                 .map(String::from),
         }),
+        Some(b) if !b.is_empty() => Err(unread(format!(
+            "GET {path} named {b:?} as its default branch, which is not a branch name"
+        ))),
         _ => Err(unread(format!("GET {path} named no default_branch"))),
     }
+}
+
+/// [`repository`] for a caller about to push or open a pull request on the answer: asked fresh
+/// (a hub's stale fallback is an error, [`Client::require_fresh`]) and answered for exactly
+/// `repo` (`full_name`, letter case aside: a renamed or transferred repository answers with
+/// another name). The same errors, and one more for another name or none.
+pub fn repository_exact(base: &str, repo: &str) -> Result<Repository> {
+    let r = repository_of(&Client::ambient(base).require_fresh(), repo)?;
+    let same = r
+        .full_name
+        .as_deref()
+        .is_some_and(|n| n.eq_ignore_ascii_case(repo));
+    if !same {
+        bail!(
+            "GitHub answers {repo} with {:?}: renamed, transferred or unread, so a push would go somewhere {repo} does not name; nothing is pushed",
+            r.full_name
+        );
+    }
+    Ok(r)
 }
 
 fn dechunk(mut s: &str) -> String {

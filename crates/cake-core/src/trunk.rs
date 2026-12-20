@@ -231,7 +231,7 @@ pub fn commit_push_args<S: AsRef<str>>(
 /// is not a new branch or a fast-forward of the remote's. The caller checks the remote's branch is
 /// an ancestor first (so a refusal sends nothing) and reads the remote back after. It refuses a
 /// trunk ([`refuse`]), a wip (`wip/*`, which moves only by the wip push and its lease), and a
-/// branch that is empty or holds a `:` or whitespace or starts with `-` or `+`, before it returns
+/// branch that is empty, holds a `:`, whitespace or a `+` anywhere, or starts with `-`, before it returns
 /// anything to run. The caller runs them with [`SealedRepo::transport`].
 pub fn plain_push_args<S: AsRef<str>>(
     what: &str,
@@ -242,8 +242,8 @@ pub fn plain_push_args<S: AsRef<str>>(
 ) -> Result<Vec<String>> {
     refuse(what, branch, trunks)?;
     if branch.is_empty()
-        || branch.starts_with(['-', '+'])
-        || branch.contains(|c: char| c == ':' || c.is_whitespace())
+        || branch.starts_with('-')
+        || branch.contains(|c: char| c == ':' || c == '+' || c.is_whitespace())
     {
         bail!("{what}: `{branch}` is not a branch to push to; nothing was sent");
     }
@@ -998,6 +998,8 @@ mod tests {
             "",
             "HEAD",
             "+feature",
+            "fea+ture",
+            "feature+",
             "feature:refs/heads/main",
             "--force-with-lease=x",
             "feature --force",
