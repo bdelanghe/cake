@@ -285,6 +285,57 @@ pub fn plain_push_args<S: AsRef<str>>(
     ])
 }
 
+/// The arguments git runs with to push a named source to a named remote as a plain push:
+/// `-c core.fsmonitor=false push -q --no-recurse-submodules --no-follow-tags -- <remote>
+/// <source>:refs/heads/<b>`, for `cake box push --repo`. No force and no lease in any form, no
+/// `+` in the refspec, and one branch only: git itself refuses anything that is not a new branch
+/// or a fast-forward of the remote's. It refuses a trunk ([`refuse`]), a wip, and a remote, a
+/// branch or a source that is empty or could be read as an option, a branch or a source that
+/// carries a refspec of its own (`:`, `+` or white space), or a remote with white space in it,
+/// before it returns anything to run.
+pub fn named_plain_push_args<S: AsRef<str>>(
+    what: &str,
+    remote: &str,
+    branch: &str,
+    source: &str,
+    trunks: &[S],
+) -> Result<Vec<String>> {
+    refuse(what, branch, trunks)?;
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.contains(|c: char| c == ':' || c == '+' || c.is_whitespace())
+    {
+        bail!("{what}: `{branch}` is not a branch to push to; nothing was sent");
+    }
+    if short(branch).starts_with("wip/") {
+        bail!(
+            "{what}: `{}` is a wip, and a wip is pushed only by the wip push, with its lease; nothing was sent",
+            short(branch)
+        );
+    }
+    if remote.is_empty() || remote.starts_with('-') || remote.contains(char::is_whitespace) {
+        bail!("{what}: `{}` is not a remote to push to; nothing was sent", crate::seal::redact(remote));
+    }
+    if source.is_empty()
+        || source.starts_with('-')
+        || source.contains(|c: char| c == ':' || c == '+' || c.is_whitespace())
+    {
+        bail!("{what}: `{source}` is not a commit or a ref to push; nothing was sent");
+    }
+    let b = short(branch);
+    Ok(vec![
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
+        PUSH_VERB.to_string(),
+        "-q".to_string(),
+        "--no-recurse-submodules".to_string(),
+        "--no-follow-tags".to_string(),
+        "--".to_string(),
+        remote.to_string(),
+        format!("{source}:refs/heads/{b}"),
+    ])
+}
+
 /// The arguments git runs with to push `p` to the remote it names (`-c core.fsmonitor=false push
 /// …`): with a lease, to exactly one branch, for the pushes that are not a land's (a slice, a
 /// stand, a wip, a pull request's opening). It refuses a trunk before it returns anything to
@@ -998,6 +1049,37 @@ mod tests {
             assert!(e.contains("is not a branch name"), "{branch}: {e}");
         }
         assert!(refuse("pr open", "feature", &["main"]).is_ok());
+    }
+
+    #[test]
+    fn a_named_plain_push_refuses_a_plus_a_refspec_or_an_option_anywhere() {
+        let remote = "ssh://box/home/u/r.git";
+        let a = named_plain_push_args("box push", remote, "scratch/x", "HEAD", &["main"]).unwrap();
+        assert_eq!(a.last().map(String::as_str), Some("HEAD:refs/heads/scratch/x"));
+        assert!(!a.iter().any(|x| x.contains('+') || x.contains("force") || x.contains("lease")), "{a:?}");
+        for branch in ["main", "wip/bob", "", "+scratch/x", "scra+tch/x", "scratch/x+", "scratch/x:refs/heads/main", "-f", "scratch/x --force"] {
+            assert!(
+                named_plain_push_args("box push", remote, branch, "HEAD", &["main"]).is_err(),
+                "{branch:?} was not refused"
+            );
+        }
+        // a full ref name: this builder refuses one, as pr push does; `cake box push` itself
+        // takes `refs/heads/scratch/<name>` and pushes `scratch/<name>` (`scratch_branch`)
+        for branch in ["refs/heads/scratch/x", "refs/heads/refs/heads/scratch/x"] {
+            assert!(
+                named_plain_push_args("box push", remote, branch, "HEAD", &["main"]).is_err(),
+                "{branch:?} was not refused"
+            );
+        }
+        for source in ["", "+HEAD", "HE+AD", "HEAD+", "HEAD:refs/heads/main", "--all", "HEAD x"] {
+            assert!(
+                named_plain_push_args("box push", remote, "scratch/x", source, &["main"]).is_err(),
+                "{source:?} was not refused"
+            );
+        }
+        for remote in ["", "--upload-pack=x", "origin x"] {
+            assert!(named_plain_push_args("box push", remote, "scratch/x", "HEAD", &["main"]).is_err(), "{remote:?}");
+        }
     }
 
     #[test]
