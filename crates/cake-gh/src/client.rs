@@ -151,6 +151,21 @@ impl Client {
     /// [`Client::send`]; with `on_github`, gh is asked about github.com whatever the caller's
     /// `GH_HOST` says, token or not.
     pub(crate) fn send_to(&self, req: &Request, on_github: bool) -> Result<(u16, Value)> {
+        self.send_with(req, on_github, self.require_fresh)
+    }
+
+    /// [`Client::send`], refusing a hub's stale answer whatever this client was made with: the
+    /// read a push guard stands on.
+    pub fn send_fresh(&self, req: &Request) -> Result<(u16, Value)> {
+        self.send_with(req, false, true)
+    }
+
+    /// [`Client::send_to`], refusing a hub's stale answer whatever this client was made with.
+    pub(crate) fn send_fresh_to(&self, req: &Request, on_github: bool) -> Result<(u16, Value)> {
+        self.send_with(req, on_github, true)
+    }
+
+    fn send_with(&self, req: &Request, on_github: bool, require_fresh: bool) -> Result<(u16, Value)> {
         if self.base == "gh" {
             // `CAKE_GH` (a stand-in gh) is honoured only by a test build
             // (`cake_core::pinned_tools::STAND_INS`), and only without a token: a token goes to
@@ -160,7 +175,7 @@ impl Client {
                 (None, Ok(g)) if cake_core::pinned_tools::STAND_INS && !g.is_empty() => g,
                 _ => cake_core::pinned_tools::gh()?.to_string_lossy().into_owned(),
             };
-            return send_gh_on(&gh, req, self.token.as_ref(), on_github, self.require_fresh);
+            return send_gh_on(&gh, req, self.token.as_ref(), on_github, require_fresh);
         }
         if self.token.is_some() {
             bail!("{}: a token is sent to {TOKEN_HOST} only", self.base);
@@ -172,9 +187,9 @@ impl Client {
             let timeout = Some(std::time::Duration::from_secs(30));
             stream.set_read_timeout(timeout)?;
             stream.set_write_timeout(timeout)?;
-            return send_http_on(stream, "api.github.com", req, None, self.require_fresh);
+            return send_http_on(stream, "api.github.com", req, None, require_fresh);
         }
-        send_http(&self.base, req, self.require_fresh)
+        send_http(&self.base, req, require_fresh)
     }
 
     /// [`default_branch`], asked by this client.
@@ -439,6 +454,9 @@ pub fn repository(base: &str, repo: &str) -> Result<Repository> {
     repository_of(&Client::ambient(base), repo)
 }
 
+/// Always asked fresh ([`Client::send_fresh_to`]), whatever `client` was made with: a signature
+/// Policy check and the set of trunks no push may reach stand on this answer, so a hub's stale
+/// fallback is an error here, never a default branch or a name.
 fn repository_of(client: &Client, repo: &str) -> Result<Repository> {
     let path = format!("/repos/{repo}");
     let unread = |why: String| {
@@ -448,7 +466,7 @@ fn repository_of(client: &Client, repo: &str) -> Result<Repository> {
     };
     // the gate on a push to github.com: asked of github.com, never of a caller's GH_HOST
     let (status, v) = client
-        .send_to(
+        .send_fresh_to(
             &Request {
                 method: "GET".into(),
                 path: path.clone(),
@@ -723,6 +741,50 @@ mod tests {
         });
         let result = Client::ambient(&base).require_fresh().send(&get());
         assert!(result.unwrap_err().to_string().contains("stale answer"));
+        respond.join().unwrap();
+    }
+
+    /// `repository`, `default_branch` and a client's own `default_branch` refuse a hub's stale
+    /// answer though the client was not made fresh: `cake pr open` and `cake stand --push` put
+    /// their signature Policy check and their trunk set on this read.
+    #[test]
+    fn the_repository_read_refuses_a_stale_hub_reply_from_any_client() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let stale = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let respond = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = r#"{"full_name":"o/r","default_branch":"main"}"#;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nX-Cake-Stale: 1\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+            });
+            (base, respond)
+        };
+        let (base, respond) = stale();
+        let e = repository(&base, "o/r").err().unwrap().to_string();
+        assert!(e.contains("stale answer") && e.contains("nothing is pushed"), "{e}");
+        respond.join().unwrap();
+        let (base, respond) = stale();
+        let e = default_branch(&base, "o/r").unwrap_err().to_string();
+        assert!(e.contains("stale answer"), "{e}");
+        respond.join().unwrap();
+        let (base, respond) = stale();
+        let e = Client::ambient(&base).default_branch("o/r").unwrap_err().to_string();
+        assert!(e.contains("stale answer"), "{e}");
         respond.join().unwrap();
     }
 
