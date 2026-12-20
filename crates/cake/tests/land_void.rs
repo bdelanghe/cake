@@ -241,8 +241,19 @@ fn every_plan_and_signature_verb_checks_the_repository_configuration_before_git_
         let marker = dir.join("ran");
         let program = dir.join("program");
         script(&program, &format!("#!/bin/sh\ntouch '{}'\n", marker.display()));
-        git(&["config", "core.fsmonitor", &program.to_string_lossy()]);
-        git(&["config", "core.sshCommand", &program.to_string_lossy()]);
+        // written straight into the configuration: no git runs in the repository once it names
+        // the program, so only cake could start it
+        let config = dir.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "[core]\n\tfsmonitor = {p}\n\tsshCommand = {p}\n",
+            p = program.display()
+        ));
+        std::fs::write(&config, text).unwrap();
+        // `script` runs the program once itself (it waits out a busy text file), so its marker is
+        // cleared here, after the last run that is not cake's
+        let _ = std::fs::remove_file(&marker);
+        assert!(!marker.exists(), "{verb:?}: the program ran before cake did");
         let o = Command::new(env!("CARGO_BIN_EXE_cake"))
             .current_dir(dir)
             .env("XDG_STATE_HOME", dir.join("xdg-state"))
