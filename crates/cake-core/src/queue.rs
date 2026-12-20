@@ -777,4 +777,5 @@ mod tests {
         assert!(is_github("https://proxy.example/github.com/o/r"));
         assert!(!is_github("queue.example:/srv/queue.git"));
         assert!(!is_github("/srv/queue.git"));
+    }
 }
