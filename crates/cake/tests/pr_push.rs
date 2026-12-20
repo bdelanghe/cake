@@ -75,13 +75,19 @@ fn world() -> W {
     std::fs::write(t.path().join("open"), "[]").unwrap();
     std::fs::write(t.path().join("default"), "main").unwrap();
     std::fs::write(t.path().join("body.md"), "bumps the lock\n").unwrap();
+    std::fs::write(t.path().join("open-head"), "HTTP/2.0 200 OK").unwrap();
+    std::fs::write(
+        t.path().join("made"),
+        r#"{"number":7,"html_url":"https://github.com/o/r/pull/7"}"#,
+    )
+    .unwrap();
     let gh = t.path().join("gh");
     script(
         &gh,
         &format!(
             "#!/bin/sh\nroot='{root}'\necho \"gh $*\" >> \"$root/calls.log\"\ncase \"$*\" in\n\
-             *'POST repos/o/r/pulls '*) cat > \"$root/posted.json\"; printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7,\"html_url\":\"https://github.com/o/r/pull/7\"}}' ;;\n\
-             *'GET repos/o/r/pulls?'*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n%s' \"$(cat \"$root/open\")\" ;;\n\
+             *'POST repos/o/r/pulls '*) cat > \"$root/posted.json\"; printf 'HTTP/2.0 201 Created\\n\\n%s' \"$(cat \"$root/made\")\" ;;\n\
+             *'GET repos/o/r/pulls?'*) cat > /dev/null; printf '%s\\n\\n%s' \"$(cat \"$root/open-head\")\" \"$(cat \"$root/open\")\" ;;\n\
              *'GET repos/o/r -i'*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"%s\",\"full_name\":\"o/r\"}}' \"$(cat \"$root/default\")\" ;;\n\
              *) cat > /dev/null; printf 'HTTP/2.0 404 Not Found\\n\\n{{}}' ;;\n\
              esac\n",
@@ -349,4 +355,91 @@ fn an_apply_in_a_flags_value_or_a_flag_given_twice_sends_nothing() {
     }
     assert_eq!(w.origin_refs(), before);
     assert_eq!(w.origin_has("bump"), None);
+}
+
+#[test]
+fn a_plus_anywhere_in_the_branch_is_refused_and_nothing_is_sent() {
+    let w = world();
+    git(&w.work, &["branch", "fea+ture", "bump"]);
+    let before = w.origin_refs();
+    let o = w.push("o/r", "fea+ture", &["--apply"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("holds a `+`"), "{}", text(&o));
+    let o = w.open_with_path("fea+ture", &["--apply"], None);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("holds a `+`"), "{}", text(&o));
+    assert_eq!(w.origin_refs(), before);
+    assert!(!w.posted());
+}
+
+#[test]
+fn a_default_branch_that_is_no_branch_name_sends_nothing() {
+    let w = world();
+    for bad in ["ma in", "a..b", "-x", "main:x", "x.lock"] {
+        std::fs::write(w.t.path().join("default"), bad).unwrap();
+        let o = w.push("o/r", "bump", &["--apply"]);
+        assert!(!o.status.success(), "{bad}: {}", text(&o));
+        assert!(text(&o).contains("which is not a branch name"), "{bad}: {}", text(&o));
+        assert!(text(&o).contains("nothing is pushed"), "{bad}: {}", text(&o));
+        assert_eq!(w.origin_has("bump"), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_stale_list_of_open_pull_requests_sends_nothing() {
+    let w = world();
+    std::fs::write(w.t.path().join("open-head"), "HTTP/2.0 200 OK\nX-Cake-Stale: 1").unwrap();
+    let o = w.open_with_path("bump", &["--apply"], None);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("stale answer"), "{}", text(&o));
+    assert_eq!(w.origin_has("bump"), None);
+    assert!(!w.posted());
+}
+
+#[test]
+fn the_open_pull_request_lookup_encodes_the_owner_and_the_branch() {
+    let w = world();
+    git(&w.work, &["branch", "a&state=closed", "bump"]);
+    let o = w.open_with_path("a&state=closed", &[], None);
+    assert!(o.status.success(), "{}", text(&o));
+    let calls = std::fs::read_to_string(w.t.path().join("calls.log")).unwrap_or_default();
+    assert!(
+        calls.contains("repos/o/r/pulls?state=open&head=o%3Aa%26state%3Dclosed "),
+        "{calls}"
+    );
+    assert_eq!(w.origin_has("a&state=closed"), None);
+    assert!(!w.posted());
+}
+
+#[test]
+fn a_created_pull_request_with_another_link_is_not_said_as_opened() {
+    let w = world();
+    let local = git(&w.work, &["rev-parse", "bump"]);
+    let mut first = true;
+    for made in [
+        r#"{"number":7,"html_url":"https://example.com/o/r/pull/7"}"#,
+        r#"{"number":7,"html_url":"https://github.com/o/other/pull/7"}"#,
+        r#"{"number":7,"html_url":"https://github.com/o/r/pull/8"}"#,
+        r#"{"number":7,"html_url":"https://github.com/o/r/pull/7/files"}"#,
+        r#"{"number":7,"html_url":"x"}"#,
+        r#"{"number":7}"#,
+    ] {
+        std::fs::write(w.t.path().join("made"), made).unwrap();
+        let o = w.open_with_path("bump", &["--apply"], None);
+        assert!(!o.status.success(), "{made}: {}", text(&o));
+        assert!(
+            text(&o).contains("with a link that is not https://github.com/o/r/pull/7"),
+            "{made}: {}",
+            text(&o)
+        );
+        // the error says what the push half did: pushed the first time, already there after
+        let said = if first {
+            "the branch was pushed"
+        } else {
+            "the branch was already there and was not pushed"
+        };
+        assert!(text(&o).contains(said), "{made}: {}", text(&o));
+        assert_eq!(w.origin_has("bump"), Some(local.clone()), "{made}");
+        first = false;
+    }
 }
