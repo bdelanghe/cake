@@ -19,6 +19,7 @@ mod locate;
 mod mascots;
 mod parts;
 mod pr_open;
+mod pr_open_signed;
 mod pr_slice;
 mod push_policy;
 mod recall;
@@ -111,7 +112,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes (that is stand --push, below), never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
   stand [--merge|--rebase] [--repo R] [--wip B] [--onto REF] [--apply]   a branch that is not wip/* (a pull request's) is stood by a merge, not a rebase, so its signed commits stay as they are: one merge commit of the stand into it, the merge GitHub will see (no .gitattributes merge driver); a conflicted file both sides declare merge=union keeps both sides' records (the stand's, then the branch's additions), any other conflict is refused, and so is a local branch behind its remote copy; --apply moves only the local branch (a fast-forward), sends nothing. --merge or --rebase picks either way on any branch
   stand --push --github-repo o/r [--repo R] [--wip W] [--remote origin] [--github gh] [--apply]   push the stood wip (W, default the checked-out branch; wip/*, or a stood pull request's branch as below): reads origin again (git ls-remote) and refuses, sending nothing, unless it still holds the commit the clone last fetched, that commit is kept on a backup/wip-* branch (stand --apply makes it), and no push policy rule requires a signature for the repository (the compiled policy/push.toml; a rule matches an owner or owner/repo, the most specific wins, and it is checked against --github-repo, the push URL and the name GitHub answers; empathic requires Bobby's; a policy cake cannot read refuses every push); then one push with --force-with-lease on that full commit id, never to a trunk (GitHub's default branch, read now), and origin read back. A remote with no such wip is refused (the first push is yours). A dry run unless --apply; deletes nothing. A branch that is not wip/* (a pull request's, stood by stand --merge) is pushed the same way only as a fast-forward of origin's commit, so no backup is needed; anything else is refused, and where the push policy requires a signature the refusal prints the line the rule's signer signs for it (cake stand <owner/repo> <branch> <old> <new>, carried out by signed-serve)
-  pr open --github-repo o/r --head B --title T --body-file F [--base main] [--repo R] [--remote origin] [--github gh] [--apply]   push one plain local branch B (no wip, no trunk) and open a READY pull request from it into --base, with no reviewers or assignees: for a change that is no wip's slice (a lock bump). The push is leased (on no branch, or as a fast-forward of origin's), never to a trunk, never where the push policy requires a signature (by default Empathic); a pull request already open from B is said and nothing is sent. A dry run unless --apply: it prints the push and the pull request, then the --apply line
+  pr open --github-repo o/r --head B --title T --body-file F [--base main] [--repo R] [--remote origin] [--github gh] [--approval ID] [--apply]   push one plain local branch B (no wip, no trunk) and open a READY pull request from it into --base, with no reviewers or assignees: for a change that is no wip's slice (a lock bump). The push is leased (on no branch, or as a fast-forward of origin's), never to a trunk, never where the push policy requires a signature (by default Empathic); a pull request already open from B is said and nothing is sent. A dry run unless --apply: it prints the push and the pull request, then the --apply line. With --approval ID (one of Bobby's cake-pr-open/v1 signs, 12 hex) it is instead the signed first push, also where the push policy requires a signature: the sign's block must name exactly --github-repo, refs/heads/B, refs/heads/<--base> and B's local commit, unexpired and not on the void list; chitin spends it once (cake-pr-open) before the push; the push is one create-only push of that commit id to https://github.com/o/r.git, run by git, ssh, chitin and gh from the account's ~/.nix-profile/bin with a cleared environment and no git configuration of the caller's (cake_core::sealed_git), and it counts as pushed only when git's porcelain line says this push created the branch; every GitHub API call goes through that same gh with github.com fixed (--github other than gh is refused, and CAKE_GITHUB, CAKE_GH, GH_HOST, GH_TOKEN and GH_CONFIG_DIR choose nothing), and the pull request GitHub opened, read back by number, must be the signed repo, branch, commit and base; a dry run verifies the sign without spending it
   stand --all --targets T [--github gh] [--apply] [--json]   stand every wip of the targets file, each on its own: fetch origin in its clone; skip it, saying so, when origin's wip already has its stand (origin/<the plan's trunk>, else origin's default branch) and is one commit on it; else stand --flatten onto it (a wip of more than one commit is flattened even when the stand has not moved) (same proof, tree check and backups); a refusal, predicted conflict (no side ref written), failed tree check or uncommitted change leaves that wip exactly as it was; after a stand, cake sync --apply (with a cake.lock) and cake ice on its plan files, and a failed re-ice puts the plan files and the wip back; then stand --push's steps, leased on the commit just fetched; an Empathic repository is stood and re-iced in the clone and never pushed (the push waits for the owner's signed order). One line per wip; exit 1 when any wip was left untouched, its re-ice failed or its push was refused. A dry run unless --apply
   pr-slice --wip COMMIT --pr-base REF --head REF [--plan PATH] [--base REF]   is a pull request exactly one planned slice, with its intent recorded? the plan (PATH, default cake/live/pr.toml) and the records are read from the pinned wip commit, never from the pull request: an extra or missing hunk, a need of a later slice, no intent record or a wrong one fails; reads only
   recall [--github-repo o/r] [--author LOGIN] [--wip-branch wip/OWNER] [--plan FILE] [--lock FILE] [--github unix:PATH] [--apply --out FILE]   report the author's open PRs as backed (slice or wip), stale, or unbacked. Uses the current cut and exact served head commits. Dry by default. --apply writes an unsigned order for the stale and unbacked PRs, with their exact heads and comments. It never sends the order, closes a PR, or deletes a branch.
@@ -205,6 +206,95 @@ fn github_base(args: &[String]) -> String {
         .position(|a| a == "--github")
         .and_then(|i| args.get(i + 1));
     cake_gh::client::base(flag.map(String::as_str))
+}
+
+/// What `cake pr open --approval` runs with, resolved once here and never from the environment:
+/// git, ssh, chitin and gh (git's credential helper, the one `cake pr open` pushes with through
+/// the account's git configuration today, and the one gh every GitHub API call of the signed path
+/// runs) each at exactly one path, `~/.nix-profile/bin/<tool>`, with no fallback, the home from
+/// the password database (not `$HOME`), chitin's state directory and the void list under it, and
+/// the push destination `https://github.com/<o/r>.git`. `CHITIN_STATE_DIR`, `CAKE_CHITIN`,
+/// `CAKE_VOID_APPROVALS`, `CAKE_GH`, `CAKE_GITHUB`, `GH_HOST`, `PATH` and `HOME` are not read.
+struct SealedSetup {
+    sealed: cake_core::sealed_git::Sealed,
+    chitin: PathBuf,
+    chitin_state: PathBuf,
+    void_list: PathBuf,
+    destination: String,
+}
+
+fn sealed_setup(gh_repo: &str) -> Result<SealedSetup> {
+    // test builds only (the packaged cake has no such feature): one directory a test made holds
+    // every program and place (its bin/gh is the stand-in GitHub too), and its remote.git is the
+    // destination. This is the only test hook on the signed path; CAKE_GH is not one
+    #[cfg(feature = "test-signers")]
+    if let Some(root) = std::env::var_os("CAKE_TEST_SEALED_ROOT") {
+        let root = PathBuf::from(root);
+        let bin = root.join("bin");
+        return Ok(SealedSetup {
+            sealed: cake_core::sealed_git::Sealed::new(
+                bin.join("git"),
+                bin.join("ssh"),
+                root.join("home"),
+                Some(bin.join("gh")),
+            )?,
+            chitin: bin.join("chitin"),
+            chitin_state: root.join("chitin-state"),
+            void_list: root.join("void"),
+            destination: root.join("remote.git").to_string_lossy().into_owned(),
+        });
+    }
+    let gr = cake_sign::repo_name(gh_repo)?;
+    let home = account_home()?;
+    let bin = home.join(".nix-profile/bin");
+    for p in ["git", "ssh", "chitin", "gh"] {
+        if !bin.join(p).is_file() {
+            bail!(
+                "{} is not a program, and a signed push runs {p} from there alone; nothing was sent and no sign was read",
+                bin.join(p).display()
+            );
+        }
+    }
+    Ok(SealedSetup {
+        sealed: cake_core::sealed_git::Sealed::new(
+            bin.join("git"),
+            bin.join("ssh"),
+            home.clone(),
+            Some(bin.join("gh")),
+        )?,
+        chitin: bin.join("chitin"),
+        chitin_state: home.join(".local/state/chitin"),
+        void_list: home.join(".lobby/ops/cake-home/VOID_APPROVALS"),
+        destination: format!("https://github.com/{gr}.git"),
+    })
+}
+
+/// This account's home directory from the password database (`getpwuid_r`), not `$HOME`.
+fn account_home() -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: getpwuid_r writes only into `pw` and `buf`, both owned here and sized as passed;
+    // `pw_dir` points into `buf`, which outlives the read below.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 || found.is_null() || pw.pw_dir.is_null() {
+        bail!("the password database has no home directory for this account (getpwuid_r: {rc})");
+    }
+    let dir = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
+    let home = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+    if !home.is_absolute() {
+        bail!("the password database's home {} is not absolute", home.display());
+    }
+    Ok(home)
 }
 
 fn arg(args: &[String], flag: &str, default: &str) -> String {
@@ -1993,6 +2083,7 @@ fn main() -> Result<()> {
                 "--repo",
                 "--remote",
                 "--github",
+                "--approval",
             ] {
                 valued(&args, f)?;
             }
@@ -2004,7 +2095,7 @@ fn main() -> Result<()> {
             );
             if gh_repo.is_empty() || head.is_empty() || title.is_empty() || body_file.is_empty() {
                 bail!(
-                    "usage: cake pr open --github-repo o/r --head B --title T --body-file F [--base main] [--repo R] [--remote origin] [--github gh] [--apply]"
+                    "usage: cake pr open --github-repo o/r --head B --title T --body-file F [--base main] [--repo R] [--remote origin] [--github gh] [--approval ID] [--apply]"
                 );
             }
             let body = std::fs::read_to_string(&body_file)
@@ -2016,8 +2107,42 @@ fn main() -> Result<()> {
                 github_base(&args),
             );
             let apply = args.iter().any(|a| a == "--apply");
+            // --approval: every program and place the signed push uses is resolved here, once,
+            // from fixed sources (sealed_setup), and the repository by its absolute path
+            let approval = arg(&args, "--approval", "");
+            // the signed path's GitHub is the sealed gh on github.com alone: a --github that
+            // names another is refused, not ignored (CAKE_GITHUB and CAKE_GH are not read)
+            if !approval.is_empty()
+                && let Some(g) = args.iter().position(|a| a == "--github").and_then(|i| args.get(i + 1))
+                && g != "gh"
+            {
+                bail!(
+                    "pr open --approval: --github {g} is not gh; a signed pull request is opened on github.com through the sealed gh alone. Nothing was sent and no sign was read"
+                );
+            }
+            let setup = if approval.is_empty() {
+                None
+            } else {
+                Some(sealed_setup(&gh_repo)?)
+            };
+            let repo_path = if approval.is_empty() {
+                PathBuf::from(&repo)
+            } else {
+                std::fs::canonicalize(&repo).map_err(|e| anyhow::anyhow!("--repo {repo}: {e}"))?
+            };
+            let clock = land_prs::now;
+            let signed = setup.as_ref().map(|t| pr_open_signed::Signed {
+                approval: &approval,
+                sealed: &t.sealed,
+                chitin: &t.chitin,
+                chitin_state: &t.chitin_state,
+                void_list: &t.void_list,
+                destination: &t.destination,
+                signer: approvers::BOBBY,
+                clock: &clock,
+            });
             let out = pr_open::run(&pr_open::Opts {
-                repo: std::path::Path::new(&repo),
+                repo: &repo_path,
                 remote: &remote,
                 github_repo: &gh_repo,
                 github: &github,
@@ -2027,11 +2152,18 @@ fn main() -> Result<()> {
                 body: &body,
                 apply,
                 push_policy: None,
+                signed,
             })?;
             let pushed = if apply { "pushed" } else { "would push" };
-            match &out.push {
-                Some(a) => println!("{pushed}: git -C {repo} {}", a.join(" ")),
-                None => println!("nothing to push: {remote} already holds {head}"),
+            if !out.said.is_empty() {
+                for line in &out.said {
+                    println!("{line}");
+                }
+            } else {
+                match &out.push {
+                    Some(a) => println!("{pushed}: git -C {repo} {}", a.join(" ")),
+                    None => println!("nothing to push: {remote} already holds {head}"),
+                }
             }
             match &out.opened {
                 Some((n, link)) => println!("opened #{n} (ready): {link}"),

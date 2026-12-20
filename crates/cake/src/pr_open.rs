@@ -7,7 +7,9 @@
 //!   remote's recorded default, `--base`, or main, master or trunk ([`cake_core::trunk`]).
 //! - Never a wip (`wip/*`): a wip is served as slices (`cake serve pr`).
 //! - Never where the push policy requires a signature (policy/push.toml: by default Empathic),
-//!   checked against `--github-repo`, the remote's URL and the name GitHub answers.
+//!   checked against `--github-repo`, the remote's URL and the name GitHub answers. With
+//!   `--approval <id>` the push is instead one first push on one of Bobby's signs, sealed and
+//!   create only (`pr_open_signed`); none of the rules below about the remote apply to it.
 //! - The remote has one URL, and a URL on GitHub names `--github-repo`.
 //! - The push is leased: on "no branch" when origin has none, else on origin's commit, and only
 //!   as a fast-forward of it. Origin already at the local commit is "nothing to push".
@@ -38,6 +40,8 @@ pub struct Opts<'a> {
     pub apply: bool,
     /// the push policy's text; `None` is the compiled policy/push.toml (tests pass their own)
     pub push_policy: Option<&'a str>,
+    /// `--approval`: the signed first push (`pr_open_signed`) instead of the unsigned one
+    pub signed: Option<crate::pr_open_signed::Signed<'a>>,
 }
 
 /// What `run` did or would do.
@@ -49,6 +53,8 @@ pub struct Outcome {
     pub pr: Value,
     /// the pull request opened (`apply`): its number and URL
     pub opened: Option<(u64, String)>,
+    /// what a signed run did or would do, in order, said instead of `push` (empty unsigned)
+    pub said: Vec<String>,
 }
 
 fn git(repo: &Path, a: &[&str]) -> Result<String> {
@@ -85,6 +91,9 @@ pub fn run(o: &Opts) -> Result<Outcome> {
             "pr open: `{}` is a wip, and a wip is served as slices (cake serve pr); nothing was sent",
             o.head
         );
+    }
+    if let Some(s) = &o.signed {
+        return crate::pr_open_signed::run(o, s, &gr);
     }
     let policy = Policy::load(o.push_policy)?;
     let url = one_url(o.repo, o.remote)?;
@@ -191,6 +200,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
             push,
             pr,
             opened: None,
+            said: Vec::new(),
         });
     }
     if let Some(a) = &push {
@@ -214,6 +224,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         push,
         pr,
         opened: Some((n, link)),
+        said: Vec::new(),
     })
 }
 
@@ -241,6 +252,7 @@ mod tests {
             body: "",
             apply: false,
             push_policy: None,
+            signed: None,
         })
         .unwrap();
         assert!(out.push.is_none());

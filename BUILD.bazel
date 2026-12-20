@@ -32,6 +32,15 @@ cargo_test(
     args = ["-p", "cake", "--test", "stand_all", "--test", "stand_push", "--test", "stand", "--test", "watch", "--test", "ui"],
 )
 cargo_test(name = "standing_unit", args = ["-p", "cake", "--bin", "cake", "--", "wip_push::", "standing::"])
+cargo_test(
+    name = "pr_open_signed",
+    args = ["-p", "cake", "--test", "pr_open", "--test", "pr_open_signed", "--features", "test-signers"],
+)
+cargo_test(name = "pr_open_signed_unit", args = ["-p", "cake", "--bin", "cake", "--", "pr_open_signed::", "pr_open::"])
+cargo_test(
+    name = "sealed_git_unit",
+    args = ["-p", "cake-core", "--lib", "--", "sealed_git::", "chitin_intent::", "chitin_ledger::", "trunk::"],
+)
 
 # Every test of every crate: not in CI today, so not in //... until it is green.
 cargo_test(name = "workspace", args = ["--workspace"], tags = ["manual"])
