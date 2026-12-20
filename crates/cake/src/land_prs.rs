@@ -1408,14 +1408,12 @@ impl Git {
 
     /// Fetch the trunk's tip; the commit it is at now.
     fn fetch_trunk(&self, trunk: &str) -> Result<String> {
-        self.ok(&[
-            "fetch",
+        self.ok(&cake_core::git_guard::fetch(&[
             "-q",
             "--no-tags",
-            "--no-recurse-submodules",
             "origin",
             &format!("+refs/heads/{trunk}:{TRUNK_REF}"),
-        ])?;
+        ]))?;
         self.ok(&["rev-parse", "--verify", "-q", &format!("{TRUNK_REF}^{{commit}}")])
     }
 
@@ -1425,7 +1423,7 @@ impl Git {
             bail!("`{sha}` is not a full commit id");
         }
         if !self.has(sha) {
-            self.ok(&["fetch", "-q", "--no-tags", "--no-recurse-submodules", "origin", sha])?;
+            self.ok(&cake_core::git_guard::fetch(&["-q", "--no-tags", "origin", sha]))?;
         }
         self.keep("seen", sha)
     }

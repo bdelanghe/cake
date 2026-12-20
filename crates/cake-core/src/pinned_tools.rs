@@ -406,6 +406,16 @@ pub fn base_env(home: &Path) -> Vec<(String, OsString)> {
     ]
 }
 
+/// Settings every sealed git carries as command-scope configuration ([`git_env`]): a fetch, pull,
+/// clone, checkout, reset, merge, rebase or push recurses into no submodule. A submodule's
+/// repository and configuration (`.git/modules/*`, the `.gitmodules` of fetched commits) are
+/// outside the repository cake checked.
+pub const NO_SUBMODULE_RECURSION: [(&str, &str); 3] = [
+    ("submodule.recurse", "false"),
+    ("fetch.recurseSubmodules", "false"),
+    ("push.recurseSubmodules", "no"),
+];
+
 /// A sealed git's: [`base_env`], no system and no global configuration (the repository's own is
 /// the only one read), no prompt, no replacement objects.
 ///
@@ -426,6 +436,17 @@ pub fn git_env(home: &Path) -> Vec<(String, OsString)> {
         ("GIT_GRAFT_FILE", "/dev/null"),
     ] {
         e.push((k.to_string(), OsString::from(v)));
+    }
+    // [`NO_SUBMODULE_RECURSION`] as command-scope configuration (`GIT_CONFIG_COUNT`, read like
+    // `-c`, over the repository's own file): no git cake runs, on any path, recurses into a
+    // submodule, whatever the repository or a fetched `.gitmodules` says
+    e.push((
+        "GIT_CONFIG_COUNT".to_string(),
+        OsString::from(NO_SUBMODULE_RECURSION.len().to_string()),
+    ));
+    for (i, (k, v)) in NO_SUBMODULE_RECURSION.iter().enumerate() {
+        e.push((format!("GIT_CONFIG_KEY_{i}"), OsString::from(*k)));
+        e.push((format!("GIT_CONFIG_VALUE_{i}"), OsString::from(*v)));
     }
     #[cfg(any(test, feature = "test-tools"))]
     for k in [

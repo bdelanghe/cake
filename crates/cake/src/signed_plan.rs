@@ -397,7 +397,7 @@ fn fetch(t: &Target, from: &str, what: &str, branch: &str, kept: &str) -> Result
         .arg(&t.clone)
         .args(["-c", "protocol.ext.allow=never"])
         .args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20"])
-        .args(["fetch", "-q", "--no-tags", "--"])
+        .args(cake_core::git_guard::fetch(&["-q", "--no-tags", "--"]))
         .arg(from)
         .arg(format!("+refs/heads/{branch}:{kept}"))
         .env("GIT_ALLOW_PROTOCOL", "file:ssh:https")

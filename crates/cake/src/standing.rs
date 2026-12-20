@@ -613,15 +613,14 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
     // lease of the push below
     let fetched = git_remote(
         c,
-        &[
-            "fetch",
+        &cake_core::git_guard::fetch(&[
             "--quiet",
             "--no-tags",
             "--",
             "origin",
             &format!("+refs/heads/{trunk}:refs/remotes/origin/{trunk}"),
             &format!("+refs/heads/{wip}:refs/remotes/origin/{wip}"),
-        ],
+        ]),
     );
     if fetched.is_err() {
         out.transient = Some(TRANSIENT_FETCH.into());

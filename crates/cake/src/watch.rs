@@ -471,7 +471,7 @@ fn serve_pass(
     // is shared with the standing fetch, the box fetch and anyone's own `git fetch`, and whichever
     // ran last owns FETCH_HEAD, so a fetch beside this pass could hand it another branch's commit.
     let seen = format!("refs/cake/watch/{}", w.branch);
-    run_remote(c, &["fetch", "-q", "origin", &format!("+refs/heads/{}:{seen}", w.branch)])?;
+    run_remote(c, &cake_core::git_guard::fetch(&["-q", "origin", &format!("+refs/heads/{}:{seen}", w.branch)]))?;
     let head = run(c, "git", &["rev-parse", "--verify", "-q", &format!("{seen}^{{commit}}")])?
         .trim()
         .to_string();
@@ -490,7 +490,7 @@ fn serve_pass(
     let text = std::fs::read_to_string(&plan)?;
     let cut = cake_core::cut::Cut::load(&text)?;
     let trunk = cut.trunk().to_string();
-    run_remote(c, &["fetch", "-q", "origin", &trunk])?;
+    run_remote(c, &cake_core::git_guard::fetch(&["-q", "origin", &trunk]))?;
     let s = |p: &Path| p.to_string_lossy().to_string();
     let (lock, pins) = (s(&w.dir.join("cake.lock")), s(&w.dir.join("cake.pins")));
     let common = [

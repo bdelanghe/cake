@@ -299,3 +299,123 @@ fn nothing_land_prs_reaches_can_use_a_caller_named_program_or_a_chitin_gate() {
 fn src_of_has_main(src: &Path) -> bool {
     src.join("main.rs").is_file() && !src.join("lib.rs").is_file()
 }
+
+/// Every non-test source file of every crate, with its path relative to the workspace root.
+fn all_src_files() -> Vec<(String, PathBuf)> {
+    let root = root();
+    let mut files = Vec::new();
+    if let Ok(rd) = fs::read_dir(root.join("crates")) {
+        let mut crates: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        crates.sort();
+        for c in crates {
+            rs_files(&c.join("src"), &mut files);
+        }
+    }
+    assert!(files.len() > 20, "found only {} source files; wrong root?", files.len());
+    files
+        .into_iter()
+        .map(|f| (f.strip_prefix(&root).unwrap_or(&f).to_string_lossy().replace('\\', "/"), f))
+        .collect()
+}
+
+/// [`non_test`], but a dropped comment line stays as an empty line, so index `i` is line `i + 1`
+/// of the file.
+fn non_test_lines(src: &str) -> Vec<String> {
+    let kept = non_test_cut(src);
+    src.lines()
+        .take(kept)
+        .map(|l| if l.trim_start().starts_with("//") { String::new() } else { l.to_string() })
+        .collect()
+}
+
+/// How many leading lines of `src` are not test code: [`non_test`]'s cut.
+fn non_test_cut(src: &str) -> usize {
+    let lines: Vec<&str> = src.lines().collect();
+    for i in 0..lines.len() {
+        if lines[i].trim() != "#[cfg(test)]" {
+            continue;
+        }
+        let next = lines[i + 1..]
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| !l.starts_with("#[") && !l.is_empty());
+        let is_mod = |l: &str| {
+            let rest = l.strip_prefix("pub").map_or(l, |r| match r.strip_prefix('(') {
+                Some(r) => r.split_once(')').map_or(r, |(_, after)| after),
+                None => r,
+            });
+            rest.trim_start().starts_with("mod ")
+        };
+        if next.is_some_and(is_mod) {
+            return i;
+        }
+    }
+    lines.len()
+}
+
+/// F3a: no git cake runs recurses into a submodule, by construction twice over:
+/// `pinned_tools::git_env` gives every sealed git `NO_SUBMODULE_RECURSION` as `GIT_CONFIG_COUNT`
+/// entries, and every fetch's arguments come from `git_guard::fetch` (`-c` overrides plus
+/// `--no-recurse-submodules`). This fails on a `"fetch"`, `"pull"`, `"clone"` or `"submodule"`
+/// literal in non-test code anywhere but `git_guard.rs` (unless it is a named site below, with
+/// why it is no git argument), on a site that sets or clears the command-scope configuration
+/// variables outside `pinned_tools`, and on any `--recurse-submodules`.
+#[test]
+fn every_git_fetch_goes_through_the_one_wrapper_and_recurses_into_no_submodule() {
+    let env = cake_core::pinned_tools::git_env(Path::new("/"));
+    let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.to_string_lossy().to_string());
+    let want = cake_core::pinned_tools::NO_SUBMODULE_RECURSION;
+    assert_eq!(get("GIT_CONFIG_COUNT"), Some(want.len().to_string()), "{env:?}");
+    for (i, (k, v)) in want.iter().enumerate() {
+        assert_eq!(get(&format!("GIT_CONFIG_KEY_{i}")).as_deref(), Some(*k), "{env:?}");
+        assert_eq!(get(&format!("GIT_CONFIG_VALUE_{i}")).as_deref(), Some(*v), "{env:?}");
+    }
+    for k in ["submodule.recurse", "fetch.recurseSubmodules", "push.recurseSubmodules"] {
+        assert!(want.iter().any(|(n, _)| *n == k), "{k} missing from NO_SUBMODULE_RECURSION");
+    }
+    let f = cake_core::git_guard::fetch(&["-q", "origin"]);
+    let at = f.iter().position(|a| *a == "fetch").expect("the wrapper names fetch");
+    assert!(f[..at].windows(2).any(|w| w == ["-c", "submodule.recurse=false"]), "{f:?}");
+    assert!(f[..at].windows(2).any(|w| w == ["-c", "fetch.recurseSubmodules=false"]), "{f:?}");
+    assert_eq!(f[at + 1], "--no-recurse-submodules", "{f:?}");
+    assert_eq!(&f[f.len() - 2..], ["-q", "origin"], "{f:?}");
+
+    const VERBS: &[&str] = &["\"fetch\"", "\"pull\"", "\"clone\"", "\"submodule\""];
+    // (file, text on the hit line, why it is not a git argument)
+    const NAMED: &[(&str, &str, &str)] = &[
+        ("crates/cake/src/standing.rs", "TRANSIENT_FETCH", "a skip's label in `cake stand --all`'s report"),
+        ("crates/cake/src/main.rs", "Some(\"fetch\") =>", "cake's own `fetch` verb, matched on cake's argv"),
+        ("crates/cake/src/land_prs.rs", "state.join(\"clone\")", "the state clone's directory name"),
+    ];
+    let mut bad = Vec::new();
+    for (rel, f) in all_src_files() {
+        // the hook names git verbs to classify what an agent ran; it runs none
+        if rel.ends_with("crates/cake/src/hook.rs") {
+            continue;
+        }
+        let lines = non_test_lines(&fs::read_to_string(&f).unwrap());
+        for (i, line) in lines.iter().enumerate() {
+            if !rel.ends_with("crates/cake-core/src/pinned_tools.rs") {
+                for w in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_CONFIG_PARAMETERS"] {
+                    if line.contains(w) {
+                        bad.push(format!("{rel}:{} names {w} outside pinned_tools", i + 1));
+                    }
+                }
+            }
+            if line.contains("\"--recurse-submodules") {
+                bad.push(format!("{rel}:{} asks for --recurse-submodules", i + 1));
+            }
+            if rel.ends_with("crates/cake-core/src/git_guard.rs") || !VERBS.iter().any(|v| line.contains(v)) {
+                continue;
+            }
+            if NAMED.iter().any(|(nf, text, _)| rel.ends_with(nf) && line.contains(text)) {
+                continue;
+            }
+            bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "a git fetch, pull, clone or submodule outside cake_core::git_guard::fetch (route it there, or name the site with why it is no git argument): {bad:#?}"
+    );
+}
