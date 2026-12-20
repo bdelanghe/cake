@@ -13,6 +13,7 @@ pub mod gate;
 pub mod lock;
 pub mod mirror;
 pub mod names;
+pub mod pinned_head;
 pub mod pinref;
 pub mod pins;
 pub mod plan;
