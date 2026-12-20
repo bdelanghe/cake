@@ -521,11 +521,15 @@ mod tests {
         assert!(require_signed(&check, &r, &signed, &base).is_err(), "hidden is unsigned");
         let one = g(&["rev-list", "--reverse", &signed, &format!("^{hidden}")]);
         let one = one.lines().next().unwrap().to_string();
-        // git is told `one` stands on `base`: by a graft, and by a replace ref to a copy of `one`
-        // that names `base` as its parent.
+        let raw = String::from_utf8(signed_by::raw(&r, &one).unwrap()).unwrap();
+        // git is told `one` stands on `base` by a graft: cake runs no git under one at all.
         std::fs::create_dir_all(r.join(".git/info")).unwrap();
         std::fs::write(r.join(".git/info/grafts"), format!("{one} {base}\n")).unwrap();
-        let raw = String::from_utf8(signed_by::raw(&r, &one).unwrap()).unwrap();
+        let e = format!("{:#}", require_signed(&check, &r, &signed, &base).unwrap_err());
+        assert!(e.contains("info/grafts") && e.contains("nothing was run"), "{e}");
+        std::fs::remove_file(r.join(".git/info/grafts")).unwrap();
+        // and by a replace ref to a copy of `one` that names `base` as its parent, made by the
+        // test's own git.
         let copy = raw.replacen(&format!("parent {hidden}"), &format!("parent {base}"), 1);
         let mut c = Command::new("git");
         c.current_dir(&r)
@@ -538,7 +542,8 @@ mod tests {
             .unwrap()
             .trim()
             .to_string();
-        g(&["replace", "-f", &one, &copy]);
+        let rep = Command::new("git").current_dir(&r).args(["replace", "-f", &one, &copy]).output().unwrap();
+        assert!(rep.status.success(), "git replace: {}", String::from_utf8_lossy(&rep.stderr));
         // git's own view, as an unsealed git sees it (the sealed one reads no replace refs)
         let seen = Command::new("git")
             .current_dir(&r)
