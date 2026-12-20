@@ -142,10 +142,18 @@
             export HOME="$TMPDIR/home" MARKERS="$TMPDIR/markers" FAKEBIN="$TMPDIR/fakebin"
             mkdir -p "$HOME/.config/gh" "$MARKERS" "$FAKEBIN"
             printf 'http_unix_socket: /nonexistent\n' > "$HOME/.config/gh/config.yml"
-            for t in git gh ssh ssh-keygen id chitin chitin-se; do
-              printf '#!%s\ntouch "%s/%s"\nexit 1\n' "${pkgs.runtimeShell}" "$MARKERS" "$t" > "$FAKEBIN/$t"
+            # every tool the seal pins (CAKE_*_BIN: git gh ssh sh tar cp chmod kill ps), plus ssh-keygen, id and
+            # chitin; each trap names touch by its store path, since PATH holds only the traps
+            for t in git gh ssh sh tar cp chmod kill ps ssh-keygen id chitin chitin-se; do
+              printf '#!%s\n%s "%s/%s"\nexit 1\n' "${pkgs.runtimeShell}" "${pkgs.coreutils}/bin/touch" "$MARKERS" "$t" > "$FAKEBIN/$t"
               chmod +x "$FAKEBIN/$t"
             done
+            # the traps must mark: run each once as cake would find it (PATH only the traps), then clear the markers
+            for t in "$FAKEBIN"/*; do
+              env -i PATH="$FAKEBIN" "$t" || true
+              [ -e "$MARKERS/$(basename "$t")" ] || { echo "packaged-seal: trap $(basename "$t") left no marker" >&2; exit 1; }
+            done
+            rm -f "$MARKERS"/*
             echo "seal:x:$(id -u):$(id -g)::$HOME:/bin/sh" > "$TMPDIR/passwd"
             echo "seal:x:$(id -g):" > "$TMPDIR/group"
             fail() { echo "packaged-seal: $*" >&2; exit 1; }
