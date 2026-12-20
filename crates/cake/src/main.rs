@@ -1141,7 +1141,17 @@ fn signer_command(signer: &str) -> Result<std::process::Command> {
     signer_command_for(signer, cake_core::pinned_tools::STAND_INS)
 }
 
-fn main() -> Result<()> {
+/// Every error cake ends on is printed redacted (`cake_core::seal::redact`): it carries values the
+/// caller gave and git's, gh's and GitHub's own words, and no URL's userinfo is printed. The
+/// format and the exit status are anyhow's own for a `main` that returns an error.
+fn main() {
+    if let Err(e) = cake_main() {
+        eprintln!("Error: {}", cake_core::seal::redact(&format!("{e:?}")));
+        std::process::exit(1);
+    }
+}
+
+fn cake_main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `cake land`, every form: every git cake-core's tree.rs runs in this process (the plan read
     // or derived, the restack) is the pinned git, sealed (pinned_tools)

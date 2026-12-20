@@ -302,7 +302,10 @@ pub fn token_push_args<S: AsRef<str>>(what: &str, p: &Push, trunks: &[S]) -> Res
 /// when the ref is already there, so a pin ref is never moved, and nothing here deletes one.
 pub fn pin_push_args(what: &str, remote: &str, sha: &str) -> Result<Vec<String>> {
     if remote.is_empty() || remote.starts_with('-') || remote.contains(char::is_whitespace) {
-        bail!("{what}: `{remote}` is not a remote's name; nothing was sent");
+        bail!(
+            "{what}: `{}` is not a remote's name; nothing was sent",
+            crate::seal::redact(remote)
+        );
     }
     if !is_commit_id(sha) || sha.bytes().any(|b| b.is_ascii_uppercase()) {
         bail!("{what}: `{sha}` is not a full lowercase commit id; nothing was sent");

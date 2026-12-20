@@ -59,7 +59,7 @@ pub fn is_full_id(s: &str) -> bool {
 
 fn full_id(what: &str, s: &str) -> Result<()> {
     if !is_full_id(s) {
-        bail!("{what} `{s}` is not a full object id");
+        bail!("{what} `{}` is not a full object id", redact(s));
     }
     Ok(())
 }
@@ -105,7 +105,7 @@ pub fn remote_url(gh_repo: &str) -> Result<String> {
     };
     match gh_repo.split_once('/') {
         Some((o, r)) if ok(o) && ok(r) => {}
-        _ => bail!("`{gh_repo}` is not an owner/name repository"),
+        _ => bail!("`{}` is not an owner/name repository", redact(gh_repo)),
     }
     #[cfg(any(test, feature = "test-tools"))]
     if let Some(v) = std::env::var_os("CAKE_LAND_REMOTE").filter(|v| !v.is_empty()) {
@@ -461,6 +461,14 @@ fn run(mut c: Command, what: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_repository_name_or_object_id_is_printed_without_userinfo() {
+        let e = format!("{:#}", remote_url("https://user:secret@h.invalid/o/r").unwrap_err());
+        assert!(!e.contains("user:secret") && e.contains("h.invalid"), "{e}");
+        let e = format!("{:#}", full_id("commit", "https://user:secret@h.invalid/x").unwrap_err());
+        assert!(!e.contains("user:secret") && e.contains("h.invalid"), "{e}");
+    }
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let o = Command::new("git")
