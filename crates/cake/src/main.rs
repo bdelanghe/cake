@@ -2238,7 +2238,7 @@ fn main() -> Result<()> {
             if as_json {
                 show(json!({"head": head, "pinned": !pins.is_empty(), "pins": pins}));
             } else if pins.is_empty() {
-                println!("not pinned: no intent and no Codex PASS or REFUSED names {head}");
+                println!("not pinned: no intent and no Codex verdict names {head}");
             } else {
                 for p in &pins {
                     println!("pinned: {} names {head}: {}", p.kind.text(), p.file.display());
