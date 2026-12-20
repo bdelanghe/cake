@@ -925,6 +925,101 @@ fn a_merged_pull_request_whose_head_is_unsigned_is_not_recorded_as_landed() {
     assert_eq!(w.writes(), Vec::<String>::new());
 }
 
+/// 7 merged on GitHub at the head this state directory signed for it (`<state>/heads`), and
+/// that head verifies; `merge_commit` is what GitHub says it became. The run's output.
+fn land_merged_at_signed_head(w: &World, merge_commit: &str, head: &str) -> Output {
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    w.set(7, "state", "merged");
+    w.set(7, "head", head);
+    w.set(7, "merge_commit", merge_commit);
+    std::fs::create_dir_all(w.state()).unwrap();
+    std::fs::write(w.state().join("heads"), format!("7 {head} {head}\n")).unwrap();
+    w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"])
+}
+
+/// Merged at the signed head, but the commit GitHub says it became is not on the trunk: not a
+/// landing.
+#[test]
+fn a_merge_commit_that_is_not_on_the_trunk_is_not_counted_as_landed() {
+    let w = world();
+    let head = w.signed_branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    // the same change, squashed onto a branch that is not the trunk
+    let elsewhere = w.branch("elsewhere", "main", &[("a.txt", "one\nTWO\nthree\n")], "Shout two (#7)");
+    let o = land_merged_at_signed_head(&w, &elsewhere, &head);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        out(&o).contains(&format!("cannot establish that {} carries {}; not counted as landed", &elsewhere[..12], &head[..12])),
+        "{}",
+        all(&o)
+    );
+    assert!(!out(&o).contains("already landed"), "{}", all(&o));
+    assert!(!audit_events(&w).iter().any(|e| e == "landed" || e == "merged"));
+}
+
+/// Merged at the signed head, and the commit it became is on the trunk, but its tree is not the
+/// head's change on its parent: not a landing.
+#[test]
+fn a_merge_commit_with_another_tree_is_not_counted_as_landed() {
+    let w = world();
+    let head = w.signed_branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    let other = w.branch("main", "main", &[("other.txt", "x\n")], "Something else (#7)");
+    let o = land_merged_at_signed_head(&w, &other, &head);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        out(&o).contains(&format!("cannot establish that {} carries {}; not counted as landed", &other[..12], &head[..12])),
+        "{}",
+        all(&o)
+    );
+    assert!(!audit_events(&w).iter().any(|e| e == "landed" || e == "merged"));
+}
+
+/// Merged at the signed head as a genuine squash on the trunk: its one parent is the trunk as it
+/// was, and its tree is the head's change on it. It counts as landed.
+#[test]
+fn a_genuine_squash_of_the_signed_head_is_counted_as_landed() {
+    let w = world();
+    let head = w.signed_branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    let squash = w.branch("main", "main", &[("a.txt", "one\nTWO\nthree\n")], "Shout two (#7)");
+    let o = land_merged_at_signed_head(&w, &squash, &head);
+    assert!(o.status.success(), "{}", all(&o));
+    assert_eq!(out(&o).lines().next(), Some("already landed: 7 Shout the second line"), "{}", all(&o));
+}
+
+/// 8 is stacked on 7, and 7 merged on GitHub at a head the pinned key signed, but the merge
+/// commit GitHub names (on the trunk) does not hold that head's change: 7 has not landed, so 8
+/// is not stacked on it.
+#[test]
+fn a_stacked_parent_whose_merge_commit_lacks_its_head_has_not_landed() {
+    let w = world();
+    let one = w.signed_branch("stack/one", "main", &[("one.txt", "1\n")], "add one");
+    w.branch("stack/two", "stack/one", &[("two.txt", "2\n")], "add two");
+    // on the trunk, but a change other than 7's
+    let landed = w.branch("main", "main", &[("other.txt", "x\n")], "Add other (#7)");
+    w.pr(7, "Add one", "stack/one", "main", false);
+    w.set(7, "state", "merged");
+    w.set(7, "head", &one);
+    w.set(7, "merge_commit", &landed);
+    w.pr(8, "Add two", "stack/two", "main", false);
+    let heads = w.dir.join("landed-heads");
+    std::fs::write(&heads, format!("7 {one}\n")).unwrap();
+
+    let o = w.land(&[
+        "--github-repo",
+        "o/r",
+        "--prs",
+        "8",
+        "--heads-from",
+        &heads.to_string_lossy(),
+    ]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        all(&o).contains("pull request 7, which has not landed on main"),
+        "{}",
+        all(&o)
+    );
+    assert!(w.writes().is_empty(), "{:?}", w.writes());
+}
+
 /// The merge answers, but the trunk's commit does not hold the signed commit's tree.
 #[test]
 fn a_merge_whose_commit_has_another_tree_is_not_audited_as_merged() {
