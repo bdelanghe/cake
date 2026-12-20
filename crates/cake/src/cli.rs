@@ -40,6 +40,10 @@ pub(crate) fn account_home() -> Result<PathBuf> {
 /// `tests/flag_values.rs` checks this list against the source, so a new valued flag is added
 /// here or the build fails.
 pub(crate) const VALUED: &[&str] = &[
+    "--from-pop",
+    "--from-pr-records",
+    "--now",
+    "--selector",
     "--accept-failed",
     "--approval",
     "--as",
@@ -143,7 +147,7 @@ pub(crate) fn no_flag_as_value(args: &[String]) -> Result<()> {
         };
         if refused {
             bail!(
-                "{a} takes a value, and `{v}` is a flag: a flag is never read from another flag's value; nothing was done"
+                "{a} is given without a value: `{v}` after it is a flag, and a flag is never read from another flag's value; nothing was done"
             );
         }
     }
