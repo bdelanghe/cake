@@ -1605,7 +1605,7 @@ impl Hub {
     fn get(&self, path: &str) -> Result<Value> {
         let (st, v) = self.send("GET", path.to_string(), Value::Null)?;
         if st >= 300 {
-            bail!("GET {path} -> {st}: {v}");
+            bail!("GET {path} -> {st}: {}", cake_core::seal::redact(&v.to_string()));
         }
         Ok(v)
     }
@@ -1636,10 +1636,13 @@ struct Stop {
     acting: bool,
 }
 
+/// A stop, its detail redacted (`cake_core::seal::redact`): a detail is built from git's, gh's and
+/// GitHub's own words and from values the caller gave, and is printed and recorded as it is.
 fn stopped(detail: impl Into<String>) -> Stop {
+    let detail: String = detail.into();
     Stop {
         state: STOPPED,
-        detail: detail.into(),
+        detail: cake_core::seal::redact(&detail),
         acting: false,
     }
 }
@@ -2440,7 +2443,10 @@ impl Land {
             .unwrap_or("")
             .to_string();
         if st >= 300 || v.get("errors").is_some_and(|e| !e.is_null()) || !trunk::is_commit_id(&oid) {
-            bail!("GitHub made no commit (HTTP {st}: {v})");
+            bail!(
+                "GitHub made no commit (HTTP {st}: {})",
+                cake_core::seal::redact(&v.to_string())
+            );
         }
         self.git.fetch_commit(&oid)?;
         // the commit is read and hashed here, never taken as GitHub or git describes it
@@ -3108,6 +3114,7 @@ fn run_recorded(
     };
     // the signed commit is pushed to github.com: gh must read and merge there too
     if let Some(host) = other_host(&github, std::env::var("GH_HOST").ok().as_deref()) {
+        let host = cake_core::seal::redact(&host);
         bail!(
             "GH_HOST is {host}: cake land pushes to github.com, and would read the pull requests and merge on {host}. Unset GH_HOST; nothing was done"
         );
@@ -4009,6 +4016,14 @@ mod tests {
         .unwrap();
         restack_push_to(&clone, d.path(), &url, &push, &["main"], 3).unwrap();
         assert_eq!(at(), new);
+    }
+
+    /// A stop's detail (`stopped`) is redacted where it is made, so neither its printed line nor
+    /// its run record carries a URL's userinfo.
+    #[test]
+    fn a_stop_is_recorded_and_printed_without_userinfo() {
+        let s = stopped("GET /x -> 500: see https://user:secret@h.invalid/y");
+        assert!(!s.detail.contains("user:secret") && s.detail.contains("h.invalid/y"), "{}", s.detail);
     }
 
     /// A git error carrying a URL with its userinfo (in the arguments, or in what git said) is

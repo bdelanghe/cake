@@ -64,7 +64,8 @@ fn note_stale(head: &str) -> bool {
 fn loopback_authority(base: &str) -> Result<String> {
     let Some(rest) = base.strip_prefix("http://") else {
         bail!(
-            "{base}: give --github gh (real GitHub through the GitHub CLI) or http:// on loopback (a fakehub)"
+            "{}: give --github gh (real GitHub through the GitHub CLI) or http:// on loopback (a fakehub)",
+            cake_core::seal::redact(base)
         );
     };
     let authority = rest.split('/').next().unwrap_or("");
@@ -72,7 +73,8 @@ fn loopback_authority(base: &str) -> Result<String> {
     let ok_host = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
     if !ok_host || port.parse::<u16>().is_err() {
         bail!(
-            "{base}: only a loopback address with a port (127.0.0.1:N, localhost:N) is supported"
+            "{}: only a loopback address with a port (127.0.0.1:N, localhost:N) is supported",
+            cake_core::seal::redact(base)
         );
     }
     Ok(if host == "localhost" {
@@ -123,7 +125,10 @@ impl Client {
     /// `base` (a loopback fakehub) is refused: a token is sent to [`TOKEN_HOST`] alone.
     pub fn with_token(base: &str, token: Token) -> Result<Self> {
         if base != "gh" {
-            bail!("{base}: a token is sent to {TOKEN_HOST} only, through gh (--github gh)");
+            bail!(
+                "{}: a token is sent to {TOKEN_HOST} only, through gh (--github gh)",
+                cake_core::seal::redact(base)
+            );
         }
         Ok(Client {
             base: base.to_string(),
@@ -220,8 +225,9 @@ pub fn land_base_from(flag: Option<&str>, env: Option<&str>, release: bool) -> R
     match flag.filter(|f| !f.is_empty()) {
         None | Some("gh") => Ok("gh".to_string()),
         Some(other) => bail!(
-            "--github {other}: cake land needs the pinned gh (--github gh); it takes no other \
-             GitHub, and CAKE_GITHUB is ignored, so nothing was sent"
+            "--github {}: cake land needs the pinned gh (--github gh); it takes no other \
+             GitHub, and CAKE_GITHUB is ignored, so nothing was sent",
+            cake_core::seal::redact(other)
         ),
     }
 }
@@ -291,6 +297,7 @@ pub fn check_gh_config_with(gh: &std::path::Path, home: &std::path::Path) -> Res
         ] {
             let v = ask(&args)?;
             if !v.is_empty() {
+                let v = cake_core::seal::redact(&v);
                 bail!(
                     "gh config sets {key} {scope} ({v}); that would send gh's calls somewhere other than github.com. Unset it (gh config set {key} \"\"), then run cake land again; nothing was sent"
                 );
@@ -625,6 +632,14 @@ fn send_gh_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_github_or_gh_value_is_printed_without_userinfo() {
+        let e = format!("{:#}", land_base_from(Some("https://user:secret@h.invalid/x"), None, true).unwrap_err());
+        assert!(!e.contains("user:secret") && e.contains("h.invalid/x"), "{e}");
+        let e = format!("{:#}", loopback_authority("http://user:secret@h.invalid:1/x").unwrap_err());
+        assert!(!e.contains("user:secret") && e.contains("h.invalid"), "{e}");
+    }
 
     #[test]
     fn a_release_land_ignores_the_environment_and_takes_gh_alone() {
