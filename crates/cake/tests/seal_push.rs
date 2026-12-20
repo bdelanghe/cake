@@ -206,7 +206,7 @@ fn world() -> World {
     let (data, origin, seed) = (dir.join("github"), dir.join("origin.git"), dir.join("seed"));
     std::fs::create_dir_all(data.join("pr")).unwrap();
     let (gh, signer, config) = (dir.join("gh"), dir.join("signer"), dir.join("gitconfig"));
-    let ssh_keygen = std::path::PathBuf::from(cake_core::signed_by::SSH_KEYGEN);
+    let ssh_keygen = std::path::PathBuf::from(cake_core::signed_by::ssh_keygen());
     let key = dir.join("signing-key");
     let pinned = ssh_key(&ssh_keygen, &key, "signer@example.com");
     // GitHub's own web-flow key, and the keys GitHub would verify a signature by

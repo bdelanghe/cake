@@ -4,7 +4,7 @@
 //! and an order can name it before anyone signs. `cake signed-serve` acts only on Bobby's signed
 //! order, so it is the one place the slice's commits are signed: [`sign`] makes each commit cake
 //! made on the plan's base again with `git commit-tree -S` (his own signing key, ssh by
-//! `signed_by::SSH_KEYGEN`), the same tree, author, committer, dates and message, on the signed
+//! `signed_by::ssh_keygen()`), the same tree, author, committer, dates and message, on the signed
 //! copy of its parent. An ssh signature is deterministic, so the same baked commit signs to the
 //! same commit every time.
 //!
@@ -212,7 +212,7 @@ fn parts(repo: &Path, id: &str) -> Result<Parts> {
 }
 
 /// `tip` with every commit it adds on `base` signed (`git commit-tree -S`, the user's own git
-/// signing key, ssh by `signed_by::SSH_KEYGEN`): each is made again with its tree, author,
+/// signing key, ssh by `signed_by::ssh_keygen()`): each is made again with its tree, author,
 /// committer, dates and message, on the signed copy of its parent, and must come out verified by
 /// `check` (Bobby's pinned key, over its rehashed bytes) with that tree and those parents. A
 /// commit that `check` already verifies, on unchanged parents, is kept. The signed tip; nothing
@@ -338,7 +338,7 @@ mod tests {
 
     /// A throwaway ed25519 key at `key` (its `.pub` beside it), and the check that pins it.
     fn keyed(dir: &Path, key: &Path) -> Verifier {
-        let ok = Command::new(signed_by::SSH_KEYGEN)
+        let ok = Command::new(signed_by::ssh_keygen())
             .args(["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f"])
             .arg(key)
             .status()

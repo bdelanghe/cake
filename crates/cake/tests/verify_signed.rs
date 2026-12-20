@@ -7,12 +7,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use cake_core::signed_by::SSH_KEYGEN;
+use cake_core::signed_by::ssh_keygen;
 
 /// A throwaway ed25519 key at `file`: (`<principal> <type> <base64> <fingerprint>`, the
 /// fingerprint).
 fn ssh_key(file: &Path, principal: &str) -> (String, String) {
-    let ok = Command::new(SSH_KEYGEN)
+    let ok = Command::new(ssh_keygen())
         .args(["-q", "-t", "ed25519", "-N", "", "-C", "throwaway", "-f"])
         .arg(file)
         .status()
@@ -20,7 +20,7 @@ fn ssh_key(file: &Path, principal: &str) -> (String, String) {
     assert!(ok.success());
     let line = std::fs::read_to_string(file.with_extension("pub")).unwrap();
     let w: Vec<&str> = line.split_whitespace().collect();
-    let o = Command::new(SSH_KEYGEN)
+    let o = Command::new(ssh_keygen())
         .args(["-l", "-E", "sha256", "-f"])
         .arg(file.with_extension("pub"))
         .output()
@@ -60,7 +60,7 @@ fn signed(home: &Path, repo: &Path, key: &Path, tree: &str, msg: &str) -> String
             "-c",
             &format!("user.signingkey={}", key.display()),
             "-c",
-            &format!("gpg.ssh.program={SSH_KEYGEN}"),
+            &format!("gpg.ssh.program={}", ssh_keygen()),
             "commit-tree",
             "-S",
             "-m",

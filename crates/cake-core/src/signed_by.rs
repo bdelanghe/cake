@@ -12,9 +12,9 @@
 //! 2. split as git splits it: the ONE `gpgsig` header is the signature, everything else is the
 //!    payload. No signature, two, a `gpgsig-sha256` header or one that is not an SSH signature
 //!    (a GPG one, GitHub's web-flow one) is refused;
-//! 3. `ssh-keygen -Y verify -n git` over the payload, run by its one exact path [`SSH_KEYGEN`]
-//!    (no list, no fallback, never `PATH`). Nothing is written to any file: the allowed-signers
-//!    line (the pinned key alone, under its principal) and the signature reach ssh-keygen through
+//! 3. `ssh-keygen -Y verify -n git` over the payload, run by its one exact path [`ssh_keygen`]
+//!    (fixed when cake is built: no list, no fallback, never `PATH`). Nothing is written to any
+//!    file: the allowed-signers line (the pinned key alone, under its principal) and the signature reach ssh-keygen through
 //!    pipes it inherits (`-f /dev/fd/N`, `-s /dev/fd/M`) and the payload on its stdin, so there is
 //!    no scratch directory to choose (`TMPDIR` plays no part) or to swap a file in. Its answer must
 //!    be exactly `Good "git" signature for <principal> with ED25519 key <fingerprint>`, with the
@@ -31,10 +31,32 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
-/// The one ssh-keygen the check runs: OpenSSH's own, on the sealed system volume on macOS and
-/// from the openssh-client package on Linux. There is no list and no fallback: if it is not
-/// there, no commit verifies.
-pub const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
+/// OpenSSH's own ssh-keygen, on the sealed system volume on macOS and from the openssh-client
+/// package on Linux: the one a cake built without baked tools runs (see [`ssh_keygen`]).
+pub const SYSTEM_SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
+
+/// The one ssh-keygen the check runs, fixed when cake is built: in a packaged cake (flake.nix
+/// bakes `CAKE_SSH_BIN`, nixpkgs' openssh), the `ssh-keygen` of that same `/nix/store` output;
+/// in a build without baked tools, [`SYSTEM_SSH_KEYGEN`]. There is no list and no fallback at
+/// run time: if it is not there, no commit verifies.
+pub fn ssh_keygen() -> &'static str {
+    static PATH: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| keygen_beside(crate::pinned_tools::SSH));
+    &PATH
+}
+
+/// The ssh-keygen beside a baked ssh (`<out>/bin/ssh` gives `<out>/bin/ssh-keygen`), or
+/// [`SYSTEM_SSH_KEYGEN`] when none is baked. A baked ssh that is not `<out>/bin/ssh` gives no
+/// path at all (the empty string), so the check refuses rather than run another ssh-keygen.
+pub fn keygen_beside(ssh: Option<&str>) -> String {
+    match ssh {
+        None => SYSTEM_SSH_KEYGEN.to_string(),
+        Some(s) => match s.strip_suffix("/bin/ssh") {
+            Some(out) if !out.is_empty() => format!("{out}/bin/ssh-keygen"),
+            _ => String::new(),
+        },
+    }
+}
 
 /// The key type ssh-keygen names for the one kind of key pinned (`ssh-ed25519`).
 const KIND: &str = "ED25519";
@@ -163,14 +185,17 @@ fn pipe_of(content: &[u8]) -> Result<std::io::PipeReader> {
 
 impl Verifier {
     /// The check of `key`, refused unless `key` is one plain principal and one ssh-ed25519 key
-    /// whose fingerprint, computed here, is the pinned one, and [`SSH_KEYGEN`] is there. `home`
+    /// whose fingerprint, computed here, is the pinned one, and [`ssh_keygen`] is there. `home`
     /// is the account's home directory, from the password database.
     pub fn new(home: PathBuf, key: Key) -> Result<Verifier> {
         if !home.is_absolute() {
             bail!("the home directory {} is not an absolute path", home.display());
         }
-        if !Path::new(SSH_KEYGEN).is_file() {
-            bail!("no {SSH_KEYGEN} (the signature check runs it by that one path, never from PATH)");
+        if !Path::new(ssh_keygen()).is_file() {
+            bail!(
+                "no ssh-keygen at {:?} (the signature check runs it by that one path, fixed when cake was built, never from PATH)",
+                ssh_keygen()
+            );
         }
         if !plain_principal(&key.principal) {
             bail!("the pinned principal `{}` is not one plain name", key.principal);
@@ -194,7 +219,7 @@ impl Verifier {
         &self.key
     }
 
-    /// `program` ([`SSH_KEYGEN`]), with nothing of the caller's environment, in `/`.
+    /// `program` ([`ssh_keygen`]), with nothing of the caller's environment, in `/`.
     fn sealed(&self, program: &Path) -> Result<Command> {
         let mut c = crate::pinned_tools::ssh_keygen_command(program)?;
         c.env_clear()
@@ -209,10 +234,10 @@ impl Verifier {
     /// Did the pinned key sign commit `sha` of `repo`? `Ok` only when it did, with the tree and
     /// parents its verified bytes name; the error says why not.
     pub fn verify(&self, repo: &Path, sha: &str) -> Result<Signed> {
-        self.verify_by(Path::new(SSH_KEYGEN), repo, sha)
+        self.verify_by(Path::new(ssh_keygen()), repo, sha)
     }
 
-    /// [`Verifier::verify`], running `program` as ssh-keygen. Only [`SSH_KEYGEN`] is ever passed
+    /// [`Verifier::verify`], running `program` as ssh-keygen. Only [`ssh_keygen`] is ever passed
     /// outside this file's own tests, which pass a stand-in that answers exit 0 with another
     /// line, to show that the answer itself is held to [`good`], not the exit status alone.
     fn verify_by(&self, program: &Path, repo: &Path, sha: &str) -> Result<Signed> {
@@ -601,6 +626,19 @@ fn armor(sig: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ssh_keygen_is_the_one_beside_the_baked_ssh_or_the_systems_and_never_another() {
+        assert_eq!(
+            keygen_beside(Some("/nix/store/abc-openssh-9.9p1/bin/ssh")),
+            "/nix/store/abc-openssh-9.9p1/bin/ssh-keygen"
+        );
+        assert_eq!(keygen_beside(None), SYSTEM_SSH_KEYGEN);
+        // a baked ssh of another shape names no ssh-keygen: the check refuses, it does not guess
+        assert_eq!(keygen_beside(Some("/nix/store/abc-openssh/libexec/ssh")), "");
+        assert_eq!(keygen_beside(Some("/bin/ssh")), "");
+        assert_eq!(keygen_beside(Some("ssh")), "");
+    }
 
     const T: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     const P1: &str = "1111111111111111111111111111111111111111";
