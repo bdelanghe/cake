@@ -26,7 +26,7 @@ use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -54,7 +54,54 @@ pub fn runs_dir() -> Option<PathBuf> {
 /// How a detached run is told its id and its log file by the process that started it, which
 /// claimed both the record's name and the log's under that id.
 const ENV_ID: &str = "CAKE_RUN_ID";
+
+/// What a `--detach`ed re-run of cake takes from the invoking process: where state lives (`HOME`,
+/// `XDG_STATE_HOME`, `USER`, `RUNS_DIR`), the settings cake itself reads (`CAKE_*`, `CHITIN_STATE_DIR`,
+/// `SSH_AUTH_SOCK`) and `PATH` (read by test builds' tool lookup only; the packaged binary uses
+/// baked store paths). `CAKE_RUN_ID` and `CAKE_RUN_LOG` are set after, not passed.
+const DETACH_PASS: &[&str] = &[
+    "HOME",
+    "PATH",
+    "USER",
+    "XDG_STATE_HOME",
+    "RUNS_DIR",
+    "SSH_AUTH_SOCK",
+    "CHITIN_STATE_DIR",
+    "CAKE_CHITIN",
+    "CAKE_GH",
+    "CAKE_GITHUB",
+    "CAKE_LAND_REMOTE",
+    "CAKE_LAND_POLL_MS",
+    "CAKE_GATE_TIMEOUT",
+    "CAKE_TARGETS",
+    "CAKE_MIRRORS",
+    "CAKE_NAMES_DIR",
+    "CAKE_HEAD_BAKERS",
+    "CAKE_VOID_APPROVALS",
+    "CAKE_PAGE_BUDGET_PRINT",
+    "CAKE_CAST_GALLERY",
+    "CAKE_CI_DOORBELL",
+];
 const ENV_LOG: &str = "CAKE_RUN_LOG";
+
+/// What a `test-signers` build's detached child also takes: the throwaway pinned key and its
+/// signing program (read only by such a build, `approvers.rs`) and the test's own git settings
+/// (`pinned_tools::git_env` lets them through in test builds only). A packaged build has none of
+/// this list: its detached child gets `DETACH_PASS` alone, and `GH_TOKEN` is still left behind.
+#[cfg(feature = "test-signers")]
+const DETACH_PASS_TESTS: &[&str] = &[
+    "CAKE_TEST_GIT_SIGNER",
+    "CAKE_TEST_GIT_SIGNING_PROGRAM",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+];
+#[cfg(not(feature = "test-signers"))]
+const DETACH_PASS_TESTS: &[&str] = &[];
 
 /// `<UTC stamp YYYYMMDDTHHMMSSZ>-cake-land`: the id of a run that starts now.
 fn new_id() -> String {
@@ -131,17 +178,33 @@ fn claim_pair(
     ))
 }
 
-/// Who runs this: `id -un`, else `$USER`; empty when neither says.
+/// Who runs this: the passwd name of the real uid (read in-process, no `id` run off PATH), else
+/// `$USER`, else the numeric uid.
 fn owner_name() -> String {
-    Command::new("id")
-        .arg("-un")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    passwd_name(uid)
         .or_else(|| std::env::var("USER").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_default()
+        .unwrap_or_else(|| uid.to_string())
+}
+
+/// The login name the passwd database gives `uid`, via `getpwuid_r`.
+fn passwd_name(uid: libc::uid_t) -> Option<String> {
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: pwd, buf and out outlive the call; buf's length is passed; the name is copied out
+    // before any of them drop.
+    let rc = unsafe {
+        libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut out)
+    };
+    if rc != 0 || out.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+        .to_string_lossy()
+        .into_owned();
+    Some(name).filter(|s| !s.is_empty())
 }
 
 /// The terminal on stdin, named as ps names it (`ttys003`, `pts/3`); `None` without one.
@@ -216,7 +279,8 @@ fn command_of(pid: u32) -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 fn command_of(pid: u32) -> Option<String> {
-    let o = Command::new("/bin/ps")
+    let o = cake_core::pinned_tools::sealed_ps()
+        .ok()?
         .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
         .output()
         .ok()?;
@@ -297,13 +361,16 @@ struct Fields {
     landed: usize,
     skipped: usize,
     state: &'static str,
-    reason: Option<String>,
+    /// why it stopped: git's, gh's and GitHub's words among it, so held redacted
+    reason: Option<cake_core::seal::Redacted>,
     exit_code: Option<i32>,
 }
 
 impl Fields {
+    /// The record as it is written: every string in it [`cake_core::seal::redact`]ed (the
+    /// command line, the repository, the reason), so no URL's userinfo is ever persisted.
     fn json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "version": 1,
             "id": self.id,
             "kind": "cake-land",
@@ -325,7 +392,9 @@ impl Fields {
             "state": self.state,
             "reason": self.reason,
             "exit_code": self.exit_code,
-        })
+        });
+        cake_core::seal::redact_json(&mut v);
+        v
     }
 }
 
@@ -415,7 +484,7 @@ impl Recorder {
         if self.write()
             && let Some(file) = file
         {
-            eprintln!("run record: {}", file.display());
+            cake_core::redacted_eprintln!("run record: {}", file.display());
         }
     }
 
@@ -507,14 +576,14 @@ impl Recorder {
                 Ok(false) => {
                     f.state = "stopped";
                     f.exit_code = Some(1);
-                    f.reason = Some(self.hint.borrow().clone().unwrap_or_else(|| {
+                    f.reason = Some(cake_core::seal::Redacted::new(self.hint.borrow().clone().unwrap_or_else(|| {
                         "a pull request stopped, conflicted or was not reached".to_string()
-                    }));
+                    })));
                 }
                 Err(e) => {
                     f.state = "stopped";
                     f.exit_code = Some(1);
-                    f.reason = Some(format!("{e:#}"));
+                    f.reason = Some(cake_core::seal::Redacted::new(format!("{e:#}")));
                 }
             }
         }
@@ -542,7 +611,7 @@ impl Recorder {
 
     fn warn(&self, why: &str) {
         if !self.warned.replace(true) {
-            eprintln!("the run record is not written ({why}); the run goes on");
+            cake_core::redacted_eprintln!("the run record is not written ({why}); the run goes on");
         }
     }
 }
@@ -646,7 +715,7 @@ pub fn list() -> Result<()> {
         Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
     };
     if files.is_empty() {
-        crate::out(&format!("no runs recorded in {}\n", dir.display()));
+        crate::cli::out(&format!("no runs recorded in {}\n", dir.display()));
         return Ok(());
     }
     // the names start with a UTC stamp: by name is by time
@@ -659,12 +728,12 @@ pub fn list() -> Result<()> {
             .and_then(|t| serde_json::from_str::<Value>(t).ok());
         let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
         match v {
-            Some(v) => crate::out(&format!("{}\n", line(&v, &record_alive))),
+            Some(v) => crate::cli::out(&format!("{}\n", line(&v, &record_alive))),
             // claimed by `--detach` for its run, which has not written it (yet)
-            None if text.as_deref() == Some("") => crate::out(&format!(
+            None if text.as_deref() == Some("") => crate::cli::out(&format!(
                 "{name}: claimed for a detached run, no record written in it (yet)\n"
             )),
-            None => crate::out(&format!("{name}: unreadable record\n")),
+            None => crate::cli::out(&format!("{name}: unreadable record\n")),
         }
     }
     Ok(())
@@ -747,7 +816,7 @@ pub fn lock_repo(repo: &str) -> Result<Option<RepoLock>> {
     };
     let path = lock_path(&dir, repo);
     let not_made = |e: std::io::Error| {
-        eprintln!(
+        cake_core::redacted_eprintln!(
             "the repo lock {} is not taken ({e}); the run goes on, one at a time only in its state directory",
             path.display()
         );
@@ -812,7 +881,10 @@ pub fn start_detached() -> Result<()> {
         .skip(1)
         .filter(|a| a != "--detach")
         .collect();
-    let mut cmd = Command::new(&exe);
+    // The detached run is this cake again (`cake_self`), its environment cleared and only
+    // `DETACH_PASS` copied in; `GH_TOKEN` and the rest of the caller's environment stay behind.
+    let pass: Vec<&str> = DETACH_PASS.iter().chain(DETACH_PASS_TESTS).copied().collect();
+    let mut cmd = cake_core::pinned_tools::cake_self(&pass)?;
     cmd.args(&args)
         .env(ENV_ID, &id)
         .env(ENV_LOG, &out)
@@ -854,7 +926,7 @@ pub fn start_detached() -> Result<()> {
             unclaim();
             anyhow::bail!("{id} did not start (see {})", out.display());
         }
-        crate::out(&format!(
+        crate::cli::out(&format!(
             "started {id} (pid {pid}, detached); its record is not written yet. Log: {}. Check: cake runs   Tail: cake runs tail {id}   Stop: cake runs stop {id}\n",
             out.display()
         ));
@@ -867,7 +939,7 @@ pub fn start_detached() -> Result<()> {
             out.display()
         );
     }
-    crate::out(&format!(
+    crate::cli::out(&format!(
         "started {id} (pid {pid}, detached). Log: {}. Check: cake runs   Tail: cake runs tail {id}   Stop: cake runs stop {id}\n",
         out.display()
     ));
@@ -930,7 +1002,7 @@ pub fn tail(want: &str) -> Result<()> {
             {
                 let log = dir.join("logs").join(format!("{want}.out"));
                 if log.is_file() {
-                    crate::out(&format!("{want}: no record (yet); its log follows\n"));
+                    crate::cli::out(&format!("{want}: no record (yet); its log follows\n"));
                     print_tail(&log);
                     return Ok(());
                 }
@@ -938,11 +1010,11 @@ pub fn tail(want: &str) -> Result<()> {
             return Err(e);
         }
     };
-    crate::out(&format!("{}\n", line(&v, &record_alive)));
+    crate::cli::out(&format!("{}\n", line(&v, &record_alive)));
     // only a detached run has a log file; no other run's log is guessed at by its id
     match v["log"].as_str() {
         Some(l) => print_tail(Path::new(l)),
-        None => crate::out(&format!(
+        None => crate::cli::out(&format!(
             "run {} has no log file: it ran in the foreground, and its output went where it was started\n",
             v["id"].as_str().unwrap_or(want)
         )),
@@ -956,12 +1028,12 @@ fn print_tail(log: &Path) {
         Ok(text) => {
             let lines: Vec<&str> = text.lines().collect();
             let from = lines.len().saturating_sub(40);
-            crate::out(&format!("log {}, last {} lines:\n", log.display(), lines.len() - from));
+            crate::cli::out(&format!("log {}, last {} lines:\n", log.display(), lines.len() - from));
             for l in &lines[from..] {
-                crate::out(&format!("{l}\n"));
+                crate::cli::out(&format!("{l}\n"));
             }
         }
-        Err(_) => crate::out(&format!("no log at {}\n", log.display())),
+        Err(_) => crate::cli::out(&format!("no log at {}\n", log.display())),
     }
 }
 
@@ -980,7 +1052,7 @@ pub fn stop(want: &str) -> Result<()> {
     }
     let state = v["state"].as_str().unwrap_or("unknown");
     if state != "running" {
-        crate::out(&format!("run {id} is not running ({state}); nothing to stop\n"));
+        crate::cli::out(&format!("run {id} is not running ({state}); nothing to stop\n"));
         return Ok(());
     }
     // a pid of 1 or less would signal init, this process group or every process: never sent
@@ -992,7 +1064,7 @@ pub fn stop(want: &str) -> Result<()> {
         ),
     };
     if !record_alive(&v) {
-        crate::out(&format!(
+        crate::cli::out(&format!(
             "run {id} is stale: its pid {pid} is gone, or is another process now; nothing to stop\n"
         ));
         return Ok(());
@@ -1012,13 +1084,73 @@ pub fn stop(want: &str) -> Result<()> {
     if unsafe { libc::kill(target, libc::SIGTERM) } == -1 {
         return Err(std::io::Error::last_os_error()).context(format!("signal {what}"));
     }
-    crate::out(&format!("sent TERM to {what} of run {id}. Check: cake runs\n"));
+    crate::cli::out(&format!("sent TERM to {what} of run {id}. Check: cake runs\n"));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_owner_is_named_from_the_uid_without_running_id() {
+        let uid = unsafe { libc::getuid() };
+        assert!(!owner_name().is_empty());
+        if let Some(n) = passwd_name(uid) {
+            assert_eq!(owner_name(), n);
+        }
+        // a uid nobody has names nothing, and the caller falls back
+        assert_eq!(passwd_name(libc::uid_t::MAX - 1), None);
+    }
+
     use super::*;
+
+    /// A run that stops on an error naming a URL with its userinfo, or with a hint that does, or
+    /// whose command line or repository holds one: the record on disk shows none of it.
+    #[test]
+    fn a_stopped_runs_record_never_holds_a_urls_userinfo() {
+        let url = "https://user:secret@h.invalid/o/r.git";
+        let d = tempfile::tempdir().unwrap();
+        let fields = || Fields {
+            id: "t".into(),
+            command: format!("cake land --github {url}"),
+            pid_start: None,
+            tty: "none".into(),
+            owner: "t".into(),
+            mode: "dry",
+            started: "t".into(),
+            repo: url.into(),
+            log: None,
+            total: 1,
+            current: Some(format!("#1 from {url}")),
+            phase: READING,
+            landed: 0,
+            skipped: 0,
+            state: "running",
+            reason: None,
+            exit_code: None,
+        };
+        let ends: [(&str, Option<String>, Result<bool>); 2] = [
+            ("err", None, Err(anyhow::anyhow!("git fetch {url}: could not read"))),
+            ("hint", Some(format!("#1 stopped: {url} refused")), Ok(false)),
+        ];
+        for (name, hint, result) in ends {
+            let file = d.path().join(format!("{name}.json"));
+            let r = Recorder {
+                file: RefCell::new(Some(file.clone())),
+                claimed: false,
+                f: RefCell::new(fields()),
+                begun: Cell::new(true),
+                warned: Cell::new(false),
+                hint: RefCell::new(hint),
+                lock: RefCell::new(None),
+            };
+            r.finish(&result);
+            let kept = std::fs::read_to_string(&file).unwrap();
+            assert!(!kept.contains("secret"), "{name}: {kept}");
+            assert!(kept.contains("h.invalid/o/r.git") && kept.contains("\"stopped\""), "{name}: {kept}");
+            let shown = format!("{:?} {}", r.f.borrow().reason, r.f.borrow().json());
+            assert!(!shown.contains("secret"), "{name}: {shown}");
+        }
+    }
 
     /// A pid is the run only while its start time is the one recorded: the same pid with another
     /// start time (a pid given again, as in a fresh container) is not, whatever it runs.

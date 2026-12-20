@@ -16,26 +16,28 @@ pub fn absorb(
     let dest = destination.map(gix::open).transpose()?;
     let report = absorb::run(&repo, recipe, dest.as_ref(), apply)?;
     if json {
-        println!("{}", serde_json::to_string(&report)?);
+        cake_core::redacted_println!("{}", serde_json::to_string(&report)?);
     } else {
-        println!("{} at {}", report.batter, report.base);
+        cake_core::redacted_println!("{} at {}", report.batter, report.base);
         for (reference, status) in report.sources {
-            println!("{reference}: {status}");
+            cake_core::redacted_println!("{reference}: {status}");
         }
         for path in report.paths {
-            println!("  {path}");
+            cake_core::redacted_println!("  {path}");
         }
-        println!("tree {}", report.tree);
+        cake_core::redacted_println!("tree {}", report.tree);
         match report.commit {
-            Some(commit) => println!("commit {commit}"),
-            None => println!("dry run; pass --apply to write the commit"),
+            Some(commit) => cake_core::redacted_println!("commit {commit}"),
+            None => cake_core::redacted_println!("dry run; pass --apply to write the commit"),
         }
     }
     Ok(())
 }
 
+/// Asked fresh: what tidy deletes stands on these lists (the open pull requests, the branches),
+/// so a hub's stale fallback is an error, never a list.
 fn github_list(github: &str, endpoint: &str) -> Result<Vec<Value>> {
-    let client = cake_gh::client::Client::ambient(github);
+    let client = cake_gh::client::Client::ambient(github).require_fresh();
     let mut get = |path: &str| {
         let request = cake_gh::Request {
             method: "GET".into(),
@@ -52,7 +54,7 @@ fn github_list(github: &str, endpoint: &str) -> Result<Vec<Value>> {
 
 pub fn tidy(repo: &Path, args: &[String], json_output: bool) -> Result<()> {
     let repo = gix::open(repo)?;
-    let arg = |flag| crate::arg(args, flag, "");
+    let arg = |flag| crate::cli::arg(args, flag, "");
     let owner = arg("--owner");
     ensure!(
         !owner.is_empty() && !owner.contains('/'),
@@ -70,7 +72,7 @@ pub fn tidy(repo: &Path, args: &[String], json_output: bool) -> Result<()> {
     };
     let bundle = arg("--bundle");
     let apply = args.iter().any(|a| a == "--apply");
-    let github = crate::arg(args, "--github", "gh");
+    let github = crate::cli::arg(args, "--github", "gh");
     let remote = arg("--github-repo");
     let inventory = arg("--remote-branches");
     let open_file = arg("--open-pr-heads");
@@ -153,11 +155,11 @@ pub fn tidy(repo: &Path, args: &[String], json_output: bool) -> Result<()> {
                 .map(str::to_owned),
         );
     } else {
-        eprintln!("open PR branches unverified; use --github-repo or --open-pr-heads");
+        cake_core::redacted_eprintln!("open PR branches unverified; use --github-repo or --open-pr-heads");
     }
     let rows = tidy::local(&repo, &proof, &email, &wip, &open, apply)?;
     if json_output {
-        println!(
+        cake_core::redacted_println!(
             "{}",
             json!({ "applied": apply, "open_prs_checked": !remote.is_empty() || !open_file.is_empty(),
             "local": rows, "orders": intents })
@@ -169,10 +171,10 @@ pub fn tidy(repo: &Path, args: &[String], json_output: bool) -> Result<()> {
                 (true, false) => "candidate",
                 (false, _) => "keep",
             };
-            println!("{state}: {} {} ({})", row.name, row.tip, row.reason);
+            cake_core::redacted_println!("{state}: {} {} ({})", row.name, row.tip, row.reason);
         }
         for order in intents {
-            println!("# Remote deletion intent, requires Bobby's signature\n{order}");
+            cake_core::redacted_println!("# Remote deletion intent, requires Bobby's signature\n{order}");
         }
     }
     Ok(())

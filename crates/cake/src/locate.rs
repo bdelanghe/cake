@@ -8,7 +8,6 @@
 //! `$XDG_STATE_HOME/cake-serve/ui/targets.toml` (`~/.local/state` without the variable) when it exists.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -58,7 +57,8 @@ pub struct Report {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
-    let o = Command::new("git")
+    let o = cake_core::pinned_tools::account_git()
+        .ok()?
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -138,7 +138,7 @@ pub fn report(repo: &Path, targets: &[PathBuf]) -> Result<Report> {
     let Some(top) = git(repo, &["rev-parse", "--show-toplevel"]) else {
         bail!("{}: not in a git checkout", repo.display());
     };
-    let top = PathBuf::from(top);
+    let top = PathBuf::from(cake_core::git_guard::one_path(&top)?);
     let repository = git(&top, &["remote", "get-url", "origin"]).and_then(|u| slug(&u));
     let branch = git(&top, &["symbolic-ref", "-q", "--short", "HEAD"]);
 

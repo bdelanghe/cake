@@ -400,14 +400,17 @@ fn write_key(p: &Path, key: &str) -> std::io::Result<()> {
     std::fs::rename(&new, p)
 }
 
-/// The hub's token, read once at start: `GH_TOKEN`, else `gh auth token`. Never printed.
+/// The hub's token, read once at start: `GH_TOKEN`, else the pinned gh's `auth token` (sealed:
+/// gh's config comes from the account's home, read as the account, nothing from the caller's
+/// environment). Never printed.
 pub fn token() -> Result<String> {
     if let Some(t) = std::env::var("GH_TOKEN").ok().map(|t| t.trim().to_string()) {
         if !t.is_empty() {
             return Ok(t);
         }
     }
-    let o = std::process::Command::new("gh")
+    let home = cake_core::pinned_tools::account_home()?;
+    let o = cake_core::pinned_tools::sealed_gh(&home)?
         .args(["auth", "token", "--hostname", "github.com"])
         .output()
         .context("running `gh auth token`")?;
@@ -781,7 +784,7 @@ async fn accept_unix(l: UnixListener, stack: Stack, book: Arc<Book>) {
         let stream = match l.accept().await {
             Ok((s, _)) => s,
             Err(e) => {
-                eprintln!("cake hub: accept on the socket failed: {e}");
+                cake_core::redacted_eprintln!("cake hub: accept on the socket failed: {e}");
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }
@@ -790,7 +793,7 @@ async fn accept_unix(l: UnixListener, stack: Stack, book: Arc<Book>) {
         let cred = stream.peer_cred().map(|c| (c.uid(), c.pid()));
         let Some(peer) = let_in(&cred, me) else {
             let uid = cred.as_ref().ok().map(|c| c.0);
-            eprintln!("cake hub: refused a socket connection from uid {uid:?}, not this user's");
+            cake_core::redacted_eprintln!("cake hub: refused a socket connection from uid {uid:?}, not this user's");
             continue;
         };
         let conn = Conn {
@@ -808,7 +811,7 @@ async fn accept_tcp(l: TcpListener, key: Option<Arc<str>>, stack: Stack, book: A
         let (stream, addr) = match l.accept().await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("cake hub: accept on TCP failed: {e}");
+                cake_core::redacted_eprintln!("cake hub: accept on TCP failed: {e}");
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }

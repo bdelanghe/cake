@@ -302,19 +302,26 @@ pub fn report(o: &Opts) -> Result<Merged> {
         ));
     }
     let date = format!("@{} +0000", o.now);
+    // the sealed git reads no global config: the account's own name and email ride as -c
+    let who = crate::pinned_tools::account_identity_args(repo)?;
+    let who: Vec<&str> = who.iter().map(String::as_str).collect();
     let c = run_env(
         repo,
         &[
-            "commit-tree",
-            "--no-gpg-sign",
-            &tree,
-            "-p",
-            &tip,
-            "-p",
-            &stand_tip,
-            "-F",
-            "-",
-        ],
+            who.as_slice(),
+            &[
+                "commit-tree",
+                "--no-gpg-sign",
+                &tree,
+                "-p",
+                &tip,
+                "-p",
+                &stand_tip,
+                "-F",
+                "-",
+            ][..],
+        ]
+        .concat(),
         &[
             ("GIT_AUTHOR_DATE", date.as_str()),
             ("GIT_COMMITTER_DATE", date.as_str()),

@@ -209,9 +209,7 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
     if let Some(b) = &t.from_box {
         from_box(t, b)?;
     }
-    let o = Command::new("git")
-        .arg("-C")
-        .arg(&t.clone)
+    let o = clone_git(&t.clone)?
         .arg("show")
         .arg(format!("{}:{}", t.wip, t.plan.display()))
         .output()?;
@@ -232,15 +230,25 @@ fn committed(t: &Target) -> Result<Vec<u8>> {
 fn committed_pins(t: &Target) -> Result<Option<Vec<u8>>> {
     let path = t.plan.parent().unwrap_or(Path::new("")).join("cake.pins");
     let spec = format!("{}:{}", t.wip, path.display());
-    let has = Command::new("git")
-        .arg("-C")
-        .arg(&t.clone)
-        .args(["cat-file", "-e", &spec])
+    // absent is an answer git gives with success and no line; any failure (a wip that is not
+    // there, a broken object) is refused, never read as "no pins"
+    let path_arg = path.display().to_string();
+    let has = clone_git(&t.clone)?
+        .args(["ls-tree", "--full-tree", &t.wip, "--", &path_arg])
         .output()?;
     if !has.status.success() {
+        bail!(
+            "cannot tell whether the pinned wip {} in {} holds the pins {}: {}",
+            t.wip,
+            t.clone.display(),
+            path.display(),
+            String::from_utf8_lossy(&has.stderr).trim()
+        );
+    }
+    if has.stdout.is_empty() {
         return Ok(None);
     }
-    let o = Command::new("git").arg("-C").arg(&t.clone).args(["show", &spec]).output()?;
+    let o = clone_git(&t.clone)?.args(["show", &spec]).output()?;
     if !o.status.success() {
         bail!(
             "the pins {} cannot be read from the pinned wip {} in {}: {}",
@@ -263,8 +271,15 @@ pub struct WipBox {
     pub branch: String,
 }
 
+/// The pinned git in `dir`, sealed (`cake_core::pinned_tools::sealed_git`): none of the caller's
+/// environment, no system or global configuration.
+fn clone_git(dir: &Path) -> Result<Command> {
+    // the clone's own configuration checked first, `git_guard::args` over it
+    cake_core::git_guard::checked_git(dir, &crate::cli::account_home()?)
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    let o = clone_git(dir)?.args(args).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -374,20 +389,22 @@ fn from_box(t: &Target, b: &WipBox) -> Result<()> {
 /// the limits `from_box` describes: file, ssh and https only, no prompt, no stall past
 /// `BOX_FETCH_DEADLINE`. `what` names `from` in an error.
 fn fetch(t: &Target, from: &str, what: &str, branch: &str, kept: &str) -> Result<()> {
-    let mut fetch = Command::new("git");
+    // the pinned git, sealed, with the pinned gh as its one credential helper and the pinned ssh
+    // the serving clone's own configuration checked first (`git_guard`)
+    let mut fetch = cake_core::git_guard::checked_transport_git(&t.clone, &crate::cli::account_home()?)?;
     fetch
-        .arg("-C")
-        .arg(&t.clone)
         .args(["-c", "protocol.ext.allow=never"])
         .args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20"])
-        .args(["fetch", "-q", "--no-tags", "--"])
+        .args(cake_core::git_guard::fetch(&["-q", "--no-tags", "--"]))
         .arg(from)
         .arg(format!("+refs/heads/{branch}:{kept}"))
         .env("GIT_ALLOW_PROTOCOL", "file:ssh:https")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env(
             "GIT_SSH_COMMAND",
-            "ssh -oBatchMode=yes -oConnectTimeout=10 -oServerAliveInterval=10 -oServerAliveCountMax=3",
+            cake_core::pinned_tools::git_ssh_command(
+                "-oBatchMode=yes -oConnectTimeout=10 -oServerAliveInterval=10 -oServerAliveCountMax=3",
+            )?,
         )
         .stdin(std::process::Stdio::null());
     let Some((status, stderr)) = run_within(fetch, BOX_FETCH_DEADLINE)? else {
@@ -404,9 +421,59 @@ fn fetch(t: &Target, from: &str, what: &str, branch: &str, kept: &str) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::run_within;
+    use super::{committed_pins, run_within};
+    use crate::signed::Target;
+    use std::path::Path;
     use std::process::Command;
     use std::time::{Duration, Instant};
+
+    fn plain_git(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    }
+
+    fn target(clone: &Path, wip: &str) -> Target {
+        toml::from_str(&format!(
+            "repo = \"o/r\"\nclone = \"{}\"\nwip = \"{wip}\"\nplan = \"cake/live/pr.toml\"\n",
+            clone.display()
+        ))
+        .unwrap()
+    }
+
+    /// A wip with no pins file reads as no pins; a wip git cannot read (a commit that is not
+    /// there, a branch that does not resolve, a commit whose tree object is gone) is refused, never
+    /// read as "no pins", so an order is not served as if the wip pinned nothing.
+    #[test]
+    fn a_wip_git_cannot_read_is_refused_not_read_as_no_pins() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        plain_git(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("cake/live")).unwrap();
+        std::fs::write(r.join("cake/live/pr.toml"), "x\n").unwrap();
+        plain_git(r, &["add", "-A"]);
+        plain_git(r, &["commit", "-q", "-m", "wip"]);
+        let head = plain_git(r, &["rev-parse", "HEAD"]);
+        assert_eq!(committed_pins(&target(r, &head)).unwrap(), None);
+
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        let e = format!("{:#}", committed_pins(&target(r, missing)).unwrap_err());
+        assert!(e.contains("cannot tell whether the pinned wip"), "{e}");
+        let e = format!("{:#}", committed_pins(&target(r, "wip/not-there")).unwrap_err());
+        assert!(e.contains("cannot tell whether the pinned wip"), "{e}");
+
+        // the tree object of the wip commit removed: the commit is there, its tree is not
+        let tree = plain_git(r, &["rev-parse", "HEAD^{tree}"]);
+        std::fs::remove_file(r.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+        let e = format!("{:#}", committed_pins(&target(r, &head)).unwrap_err());
+        assert!(e.contains("cannot tell whether the pinned wip"), "{e}");
+    }
 
     /// A command that ends within the deadline gives back its exit status and its stderr.
     #[test]

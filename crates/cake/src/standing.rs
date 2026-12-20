@@ -44,7 +44,6 @@
 //! `stand = true`, and keeps the outcome as the target's [`RECORD`].
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -97,10 +96,18 @@ pub fn write_record(w: &Wip, v: &serde_json::Value) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let name = at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, v.to_string())?;
+    // redacted: a persisted record never holds a URL's userinfo
+    std::fs::write(&tmp, cake_core::seal::redacted_json(v).to_string())?;
     std::fs::rename(&tmp, &at).with_context(|| format!("write {}", at.display()))?;
     Ok(())
 }
+
+/// Variables the re-iced child cake gets back (see `cake_self`).
+const STAND_PASS: &[&str] = &[
+    "HOME", "USER", "XDG_STATE_HOME", "RUNS_DIR", "SSH_AUTH_SOCK", "CHITIN_STATE_DIR", "CAKE_CHITIN", "CAKE_GH",
+    "CAKE_GITHUB", "CAKE_LAND_REMOTE", "CAKE_TARGETS", "CAKE_MIRRORS", "CAKE_NAMES_DIR", "CAKE_HEAD_BAKERS",
+    "CAKE_VOID_APPROVALS", "CAKE_HUB_KEY_FILE", "CAKE_HUB_KEY",
+];
 
 pub struct Opts<'a> {
     /// the cake binary, for the re-ice
@@ -245,7 +252,16 @@ impl Outcome {
 }
 
 fn git(dir: &Path, a: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(dir).args(a).output()?;
+    run_git(cake_core::pinned_tools::account_git()?, dir, a)
+}
+
+/// [`git`] for a call that reaches the remote (fetch, push, ls-remote): the transport git.
+fn git_remote(dir: &Path, a: &[&str]) -> Result<String> {
+    run_git(cake_core::pinned_tools::account_transport_git()?, dir, a)
+}
+
+fn run_git(mut cmd: std::process::Command, dir: &Path, a: &[&str]) -> Result<String> {
+    let o = cmd.arg("-C").arg(dir).args(a).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -323,7 +339,7 @@ enum Taken {
 impl Lock {
     fn take(clone: &Path) -> Result<Taken> {
         let dir = git(clone, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-        let path = Path::new(&dir).join("cake-stand.lock");
+        let path = Path::new(cake_core::git_guard::one_path(&dir)?).join("cake-stand.lock");
         let f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -424,7 +440,9 @@ fn reice(w: &Wip, o: &Opts, stand: &str, tip: &str) -> Result<bool> {
         tip.to_string(),
     ];
     let call = |verb: &[&str]| -> Result<()> {
-        let out = Command::new(o.cake)
+        // cake re-running itself (`cake_self`; `o.cake` only matters in a test build). Passed back:
+        // STAND_PASS, the same state and stand-in variables a detached run gets; no token, no GIT_*.
+        let out = cake_core::pinned_tools::cake_self_or_stand_in(o.cake, STAND_PASS)?
             .current_dir(&w.clone)
             .args(verb)
             .args(&common)
@@ -459,9 +477,10 @@ fn reice(w: &Wip, o: &Opts, stand: &str, tip: &str) -> Result<bool> {
 
 /// The worktree that has `wip` checked out, if any.
 fn holder(clone: &Path, wip: &str) -> Option<String> {
-    let list = git(clone, &["worktree", "list", "--porcelain"]).ok()?;
+    // `-z`: each field ends in NUL, so a worktree path with a newline in it is still one path
+    let list = git(clone, &["worktree", "list", "--porcelain", "-z"]).ok()?;
     let mut path = None;
-    for l in list.lines() {
+    for l in list.split('\0') {
         if let Some(p) = l.strip_prefix("worktree ") {
             path = Some(p.to_string());
         } else if l == format!("branch refs/heads/{wip}") {
@@ -572,7 +591,7 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
         bail!("`{wip}` is not a wip branch (wip/*): only a wip is stood");
     }
     let plan = w.dir.join("plan.toml");
-    let refs = crate::remote_refs::RemoteRefs::new("origin", o.github, |args| git(c, args));
+    let refs = crate::remote_refs::RemoteRefs::new("origin", o.github, |args| git_remote(c, args));
     let trunk = stand_branch(c, &plan, &refs)?;
     out.stand = format!("origin/{trunk}");
     // 0. origin is asked which of the two it has. Not reaching it at all (the network, or a
@@ -594,17 +613,16 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
     }
     // 1. one fetch, of the stand and origin's wip only, by explicit refspecs: origin's wip is the
     // lease of the push below
-    let fetched = git(
+    let fetched = git_remote(
         c,
-        &[
-            "fetch",
+        &cake_core::git_guard::fetch(&[
             "--quiet",
             "--no-tags",
             "--",
             "origin",
             &format!("+refs/heads/{trunk}:refs/remotes/origin/{trunk}"),
             &format!("+refs/heads/{wip}:refs/remotes/origin/{wip}"),
-        ],
+        ]),
     );
     if fetched.is_err() {
         out.transient = Some(TRANSIENT_FETCH.into());

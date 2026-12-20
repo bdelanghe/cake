@@ -79,7 +79,7 @@ fn trusted(dir: &Path) -> bool {
     };
     let ok = meta.is_dir() && meta.uid() == euid() && meta.mode() & 0o022 == 0;
     if !ok && !WARNED.swap(true, Ordering::Relaxed) {
-        eprintln!(
+        cake_core::redacted_eprintln!(
             "cake hub: ignoring the lease directory {}: it must be a directory (not a symlink) owned by this user and writable by no one else",
             dir.display()
         );

@@ -312,8 +312,8 @@ pub fn propose(from: &[String], repos: &[String], acts: &[Act], now: u64, days: 
 }
 
 /// Ask Touch ID to sign `d` (one prompt) and check the answer.
-pub fn sign(signer: &str, root: &str, mut d: Delegation) -> Result<Delegation> {
-    match se_sign(signer, DELEGATION_RECIPIENT, &d.text())? {
+pub fn sign(spawn: SignerCommand, signer: &str, root: &str, mut d: Delegation) -> Result<Delegation> {
+    match se_sign(spawn, signer, DELEGATION_RECIPIENT, &d.text())? {
         Se::Signed { nonce, sig } => {
             d.nonce = nonce;
             d.sig = sig;

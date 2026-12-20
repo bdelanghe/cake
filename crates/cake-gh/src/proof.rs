@@ -6,7 +6,9 @@
 //! wip and plan give the same commits, and what reaches the trunk is signed when it lands
 //! (docs/signing.md, "Who signs what"). A proof that asked for a signature failed on every slice
 //! cake serves, so `cake/slice` was red on every pull request until it landed. The read still
-//! carries `signature.isValid`, and the description says how many commits are signed.
+//! carries `signature.isValid`, and the description says how many commits GitHub reports as
+//! signed: GitHub's word, labelled as such, never cake's own check (`cake verify-signed`) and
+//! never a gate.
 //!
 //! The trailer alone is a stamp, so the proof also verifies what serving owns: the head's tree is
 //! the tree the plan bakes the named slice to at the wip the prover stands on (`cake prove` and
@@ -39,8 +41,9 @@ const DESCRIPTION_MAX: usize = 140;
 pub struct Commit {
     pub oid: String,
     pub message: String,
-    /// GitHub verified its signature (`signature.isValid`); false when it has none.
-    pub verified: bool,
+    /// GitHub reports its signature valid (`signature.isValid`); false when it has none. GitHub's
+    /// word only (any key GitHub accepts): shown as "GitHub reports", never as signed by Bobby.
+    pub github_reports_signed: bool,
     /// its tree's object id
     pub tree: String,
 }
@@ -92,7 +95,7 @@ pub fn read(reply: &Value) -> Result<PullCommits> {
             Commit {
                 oid: c["oid"].as_str().unwrap_or("").into(),
                 message: c["message"].as_str().unwrap_or("").into(),
-                verified: c["signature"]["isValid"].as_bool().unwrap_or(false),
+                github_reports_signed: c["signature"]["isValid"].as_bool().unwrap_or(false),
                 tree: c["tree"]["oid"].as_str().unwrap_or("").into(),
             }
         })
@@ -143,12 +146,12 @@ pub fn verdict(p: &PullCommits) -> (&'static str, String) {
         })
         .collect();
     let n = p.commits.len();
-    let signed = p.commits.iter().filter(|c| c.verified).count();
+    let signed = p.commits.iter().filter(|c| c.github_reports_signed).count();
     let description = match wrong.as_slice() {
-        [] if n == 1 && signed == 1 => "its commit names its slice (signed)".to_string(),
-        [] if n == 1 => "its commit names its slice (unsigned; signed when it lands)".to_string(),
-        [] if signed == n => format!("all {n} commits name their slice (all signed)"),
-        [] => format!("all {n} commits name their slice ({signed} signed; signed when it lands)"),
+        [] if n == 1 && signed == 1 => "its commit names its slice (GitHub reports it signed)".to_string(),
+        [] if n == 1 => "its commit names its slice (GitHub reports it unsigned; signed when it lands)".to_string(),
+        [] if signed == n => format!("all {n} commits name their slice (GitHub reports all signed)"),
+        [] => format!("all {n} commits name their slice (GitHub reports {signed} signed; signed when it lands)"),
         [one] => one.clone(),
         [first, ..] => format!("{first}; {} of {n} commits fail", wrong.len()),
     };

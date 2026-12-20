@@ -1,5 +1,8 @@
 //! `cake signed-serve` end to end, offline: a stand-in chitin (the inbox, say, ack), a stand-in gh
-//! that answers from a local bare "origin", and a real git push to it.
+//! that answers from a local bare "origin", and a real git push to it. The approver's key is a
+//! throwaway one, pinned for cake through `CAKE_TEST_GIT_SIGNER` (a `test-signers` build only):
+//! what counts as signed is cake's own check against that key, never git's `%G?`.
+#![cfg(feature = "test-signers")]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -34,6 +37,32 @@ struct World {
     gh: std::path::PathBuf,
     chitin: std::path::PathBuf,
     log: std::path::PathBuf,
+    /// the throwaway approver key as cake pins it: `<principal> <type> <base64> <fingerprint>`
+    pinned: String,
+}
+
+/// The key at `key` (its `.pub` beside it) as cake pins it: `t@t <type> <base64> <fingerprint>`.
+fn pin_of(key: &Path) -> String {
+    let pubkey = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    let fp = Command::new("ssh-keygen")
+        .args(["-l", "-E", "sha256", "-f"])
+        .arg(key.with_extension("pub"))
+        .output()
+        .unwrap();
+    let fp = String::from_utf8_lossy(&fp.stdout).split_whitespace().nth(1).unwrap().to_string();
+    let words: Vec<&str> = pubkey.split_whitespace().collect();
+    format!("t@t {} {} {fp}", words[0], words[1])
+}
+
+/// A fresh throwaway key at `key`, pinned: one that signed nothing here.
+fn pin_of_new_key(key: &Path) -> String {
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "other", "-f"])
+        .arg(key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    pin_of(key)
 }
 
 fn world() -> World {
@@ -56,6 +85,7 @@ fn world() -> World {
     assert!(made.success());
     let pubkey = std::fs::read_to_string(key.with_extension("pub")).unwrap();
     std::fs::write(root.join("allowed-signers"), format!("t@t {pubkey}")).unwrap();
+    let pinned = pin_of(&key);
     for (k, v) in [
         ("commit.gpgsign", "false".to_string()),
         ("gpg.format", "ssh".to_string()),
@@ -148,6 +178,7 @@ fn world() -> World {
         gh,
         chitin,
         log,
+        pinned,
     }
 }
 
@@ -170,6 +201,7 @@ fn pin_the_plan(w: &World) {
 fn cake(w: &World, args: &[&str]) -> std::process::Output {
     pin_the_plan(w);
     Command::new(env!("CARGO_BIN_EXE_cake"))
+        .env("CAKE_TEST_GIT_SIGNER", &w.pinned)
         .current_dir(&w.work)
         // never the host's state folder: a served slice asks for fresh shop snapshots there
         .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
@@ -392,15 +424,16 @@ fn bobbys_signed_order_bakes_pushes_serves_and_replies_with_the_link() {
 
 /// A served branch carries only commits signed by the approver: signed-serve signs what it pushes,
 /// and a commit git does not verify as signed (here the key is no longer trusted) is never pushed,
-/// with no unsigned fallback; the reply says why and no pull request is touched.
+/// with no unsigned fallback; the reply says why and no pull request is touched. "No longer
+/// trusted" is cake's own pin naming another key: what git's allowed-signers file says plays no
+/// part in what counts as signed.
 #[test]
 fn a_slice_whose_commits_do_not_verify_as_signed_is_never_pushed() {
-    let w = world();
+    let mut w = world();
     let commits = baked_commits(&w);
     let sha = plan_sha(&w);
-    let allowed = w.state.parent().unwrap().join("allowed-signers");
-    let trusted = std::fs::read_to_string(&allowed).unwrap();
-    std::fs::write(&allowed, "").unwrap();
+    let other = w.state.parent().unwrap().join("another-key");
+    let trusted = std::mem::replace(&mut w.pinned, pin_of_new_key(&other));
     inbox(
         &w,
         &[serde_json::json!({"msg_id": "m1", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {sha}")})],
@@ -409,13 +442,13 @@ fn a_slice_whose_commits_do_not_verify_as_signed_is_never_pushed() {
     let calls = std::fs::read_to_string(&w.log).unwrap();
     assert!(
         calls.contains("chitin say --as cake-serve bobby pr/1: nothing was sent: ")
-            && calls.contains("not every commit is signed by the approver"),
+            && calls.contains("which the pinned key did not sign"),
         "{calls}"
     );
     assert!(cake_branches_on_origin(&w).is_empty(), "{calls}");
     assert!(!calls.contains("-X POST"), "{calls}");
     // trusted again, the same order is carried out, and origin holds the signed copy
-    std::fs::write(&allowed, trusted).unwrap();
+    w.pinned = trusted;
     inbox(
         &w,
         &[serde_json::json!({"msg_id": "m2", "from": "bobby", "text": format!("cake serve o/r pr/1 plan {sha}")})],
@@ -1729,6 +1762,7 @@ fn orders_with_path(w: &World, bin: &Path) -> String {
     pin_the_plan(w);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .env("CAKE_TEST_GIT_SIGNER", &w.pinned)
         .current_dir(&w.work)
         .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
         .env("CAKE_GH", &w.gh)
@@ -2395,7 +2429,12 @@ fn a_wip_branch_is_read_at_origins_head_and_the_signed_order_bakes_that_commit()
     target_wip(&w, "wip/bdelanghe");
     // both forms name the commit origin's head was when they were listed, before `plan`
     let o = orders(&w, &["--slice", "pr/1"]);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stderr),
+        String::from_utf8_lossy(&o.stdout)
+    );
     let listing = String::from_utf8(o.stdout).unwrap();
     let line = listing.lines().last().unwrap().to_string();
     assert!(
@@ -2435,6 +2474,74 @@ fn a_wip_branch_is_read_at_origins_head_and_the_signed_order_bakes_that_commit()
     let toml = git(&w.origin, &["show", &format!("{commit}:Cargo.toml")]);
     assert!(toml.contains("crates/clax-bot") && !toml.contains("\"crates/clax-fleet\""), "{toml}");
     assert!(git(&w.origin, &["show", &format!("{commit}:Cargo.lock")]).contains("name = \"clax-bot\""));
+}
+
+/// The bake child of `signed-orders` runs the caller's cargo, found on `PATH`, and the cargo it
+/// finds sees only the variables cake names (cake_core::cargo's `CARGO_PASS`, after signed.rs's
+/// `SIGNED_PASS`), never a variable of the parent outside them. (That git, gh and ssh are the
+/// pinned ones whatever `PATH` says holds in a build without `test-tools`, where a test cannot put
+/// a stand-in first: flake.nix's `packaged-seal` check runs the packaged cake with decoys first.)
+#[test]
+fn a_bake_child_finds_the_callers_cargo_on_path_and_nothing_else_of_the_parent_reaches_it() {
+    let w = world();
+    clax_wip(&w);
+    git(&w.work, &["push", "-q", "origin", "wip:refs/heads/wip/bdelanghe"]);
+    target_wip(&w, "wip/bdelanghe");
+    let root = w.state.parent().unwrap().to_path_buf();
+    let bin = root.join("decoy-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // the real cargo, by absolute path, behind a wrapper that writes the environment it got
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("cargo"))
+        .find(|p| p.is_file())
+        .expect("cargo on the test's PATH");
+    let seen = root.join("cargo-env");
+    script(
+        &bin.join("cargo"),
+        &format!(
+            "#!/bin/sh\nenv >> '{}'\necho --- >> '{}'\nexec '{}' \"$@\"\n",
+            seen.display(),
+            seen.display(),
+            real.display()
+        ),
+    );
+    pin_the_plan(&w);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .env("CAKE_TEST_GIT_SIGNER", &w.pinned)
+        .current_dir(&w.work)
+        .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
+        .env("CAKE_GH", &w.gh)
+        .env("CAKE_CHITIN", &w.chitin)
+        .env("PATH", &path)
+        // a canary of the parent's that no list names, and two git variables that would steer git
+        .env("CAKE_CANARY_NOT_PASSED", "leaked")
+        .env("GIT_CONFIG_GLOBAL", root.join("decoy-gitconfig"))
+        .env("GIT_SSH_COMMAND", root.join("decoy-ssh"))
+        .args(["signed-orders", "--targets", w.targets.to_str().unwrap(), "--slice", "pr/1"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&o.stderr),
+        String::from_utf8_lossy(&o.stdout)
+    );
+    // the bake did run the caller's cargo, found on PATH, and it saw only the named variables
+    let env = std::fs::read_to_string(&seen).expect("the bake ran the cargo found on PATH");
+    const NAMED: &[&str] = &[
+        "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
+        "CARGO_NET_OFFLINE", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+        "SSL_CERT_FILE",
+        // set by the wrapper's own shell
+        "PWD", "OLDPWD", "SHLVL", "_",
+    ];
+    for l in env.lines().filter(|l| *l != "---") {
+        let Some((k, _)) = l.split_once('=') else { continue };
+        assert!(NAMED.contains(&k), "cargo saw {k}, which no list names:\n{env}");
+    }
+    assert!(!env.contains("leaked"), "{env}");
+    assert!(env.lines().any(|l| l == format!("PATH={path}")), "{env}");
 }
 
 #[test]
@@ -2562,6 +2669,7 @@ fn serve_through(w: &World, hub: Option<&str>) -> String {
         a.extend(["--hub", h]);
     }
     let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .env("CAKE_TEST_GIT_SIGNER", &w.pinned)
         .current_dir(&w.work)
         .env("XDG_STATE_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/xdg-state"))
         .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
