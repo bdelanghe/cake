@@ -21,6 +21,7 @@ pub mod pins;
 pub mod plan;
 pub mod pressure;
 pub mod qual;
+pub mod queue;
 pub mod records;
 pub mod red;
 pub mod resolve;

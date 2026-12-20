@@ -380,6 +380,33 @@ pub fn pin_push_args(what: &str, remote: &str, sha: &str) -> Result<Vec<String>>
     ])
 }
 
+/// The arguments git runs with to queue `sha` at `name` on the patch queue `to`: a plain push,
+/// with no lease and no force of any kind, so the queue takes it only as a new ref or a
+/// fast-forward. `name` is a `refs/queue/` ref, never a branch, so never a trunk; `options` are
+/// sent as push options (`-o`), in order.
+pub fn queue_push_args(what: &str, to: &str, sha: &str, name: &str, options: &[String]) -> Result<Vec<String>> {
+    if to.is_empty() || to.starts_with('-') || to.contains(char::is_whitespace) {
+        bail!("{what}: `{to}` is not a queue's address; nothing was sent");
+    }
+    if !is_commit_id(sha) || sha.bytes().any(|b| b.is_ascii_uppercase()) {
+        bail!("{what}: `{sha}` is not a full lowercase commit id; nothing was sent");
+    }
+    if !name.starts_with("refs/queue/") || name.contains(char::is_whitespace) || name.contains(':') {
+        bail!("{what}: `{name}` is not a queue ref; nothing was sent");
+    }
+    let mut out = vec![
+        PUSH_VERB.to_string(),
+        "--no-recurse-submodules".to_string(),
+        "--no-follow-tags".to_string(),
+    ];
+    for o in options {
+        out.push("-o".to_string());
+        out.push(o.clone());
+    }
+    out.extend(["--".to_string(), to.to_string(), format!("{sha}:{name}")]);
+    Ok(out)
+}
+
 /// A full commit id: 40 hex digits (sha1) or 64 (sha256).
 pub fn is_commit_id(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -856,6 +883,23 @@ mod tests {
             )
             .unwrap_err();
             assert!(format!("{e}").contains("is a trunk"), "{branch}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_queue_push_is_plain_and_only_to_a_queue_ref() {
+        let options = vec!["base=main".to_string()];
+        let args = queue_push_args("q", "/srv/q.git", NEW, "refs/queue/cake/fix", &options).unwrap();
+        assert_eq!(args[0], PUSH_VERB);
+        assert_eq!(args.last().unwrap(), &format!("{NEW}:refs/queue/cake/fix"));
+        assert!(args.windows(2).any(|w| w[0] == "-o" && w[1] == "base=main"));
+        assert!(!args.iter().any(|a| a.contains("force") || a.starts_with('+')));
+        for (to, sha, name) in [
+            ("--upload-pack=x", NEW, "refs/queue/cake/fix"),
+            ("/srv/q.git", "HEAD", "refs/queue/cake/fix"),
+            ("/srv/q.git", NEW, "refs/heads/main"),
+        ] {
+            assert!(queue_push_args("q", to, sha, name, &options).is_err(), "{to} {sha} {name}");
         }
     }
 

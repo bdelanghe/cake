@@ -22,6 +22,7 @@ mod parts;
 mod pr_open;
 mod pr_slice;
 mod push_policy;
+mod queue;
 mod recall;
 mod remote_refs;
 mod shop_refresh;
@@ -2456,6 +2457,10 @@ fn cake_main() -> Result<()> {
                     println!("pinned: {} names {head}: {}", p.kind.text(), p.file.display());
                 }
             }
+        }
+        Some("queue") => {
+            // the patch queue (queue.rs): init, receive, push, list
+            queue::run(&args, as_json)?;
         }
         Some("where") => {
             // read-only (locate.rs): is this directory served, where is the plan, what is the wip, the next command
