@@ -1,4 +1,4 @@
-//! `cake pr open`: a plain local branch is pushed with a lease and opened as a ready pull request,
+//! `cake pr open`: a plain local branch is pushed, with no force and no lease, and opened as a ready pull request,
 //! dry by default. Every test builds a throwaway bare `origin.git` and a `work` clone in a temp
 //! dir, and a stand-in gh (`CAKE_GH`) that answers the repository read, the open pull requests
 //! (the file `open`) and the pull request it is asked to open (kept in `posted.json`).
@@ -86,6 +86,8 @@ impl W {
             .args(["--title", "bump the lock", "--body-file", body.to_str().unwrap()])
             .args(more)
             .env("CAKE_GH", &self.gh)
+            // the sealed push goes to the URL built from --github-repo: here, origin on disk
+            .env("CAKE_LAND_REMOTE", &self.origin)
             .envs(ENV)
             .output()
             .unwrap()
@@ -115,7 +117,9 @@ fn a_dry_run_says_the_push_and_the_pull_request_and_sends_nothing() {
     assert!(o.status.success(), "{}", text(&o));
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("would push: git") && out.contains("refs/heads/bump"), "{out}");
-    assert!(out.contains("--force-with-lease=refs/heads/bump:"), "{out}");
+    // the push is plain: no force and no lease in any form, even on a new branch
+    assert!(!out.contains("force") && !out.contains("lease"), "{out}");
+    assert!(out.contains("refs/cake/out:refs/heads/bump"), "{out}");
     assert!(out.contains("would open (ready"), "{out}");
     let last = out.trim_end().lines().last().unwrap();
     assert!(last.starts_with("dry run. To act: cake pr open") && last.ends_with(" --apply"), "{last}");
