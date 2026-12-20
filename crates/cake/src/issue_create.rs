@@ -55,10 +55,11 @@ fn is_name(s: &str) -> bool {
 }
 
 /// A label this verb will name in a request path as written: letters, digits, `.`, `_`, `-`
-/// and `:`, 1 to 50 long. A label with any other character is not for this verb.
+/// 1 to 50 long. A label with any other character is not for this verb. No `:`: gh's api
+/// command reads `:name` in a path as a placeholder to fill from the git folder it runs in.
 fn is_label(s: &str) -> bool {
     (1..=50).contains(&s.len())
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-:".contains(c))
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
         && s.chars().any(|c| c != '.')
 }
 
@@ -101,7 +102,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Asked> {
     let label = match f.get("--label") {
         Some(l) if is_label(l) => Some(l.to_string()),
         Some(l) => bail!(
-            "`{l}` is not a label this verb names: letters, digits, `.`, `_`, `-` and `:` only; nothing was done. {USAGE}"
+            "`{l}` is not a label this verb names: letters, digits, `.`, `_`, and `-` only; nothing was done. {USAGE}"
         ),
         None => None,
     };
@@ -262,7 +263,10 @@ pub(crate) fn create(github: &str, p: &Plan) -> Result<(u64, String)> {
     };
     let at = format!("{}#{number}", p.full_name);
     let Some(page) = v["html_url"].as_str().filter(|u| !u.is_empty()) else {
-        bail!("POST {} -> 201 and {at} is open, but the answer named no html_url", p.path);
+        bail!(
+            "POST {} -> 201 and {at} may be open, but the answer named no html_url; {unsure}",
+            p.path
+        );
     };
     let own = format!("https://github.com/{}/issues/{number}", p.full_name);
     if !page.eq_ignore_ascii_case(&own) {
@@ -273,7 +277,7 @@ pub(crate) fn create(github: &str, p: &Plan) -> Result<(u64, String)> {
     }
     if v["title"] != p.body["title"] {
         bail!(
-            "POST {} -> 201 and {at} is open ({page}), but its title is {}, not {}",
+            "POST {} -> 201 and {at} may be open ({page}), but its title is {}, not {}; {unsure}",
             p.path,
             v["title"],
             p.body["title"]
@@ -281,7 +285,7 @@ pub(crate) fn create(github: &str, p: &Plan) -> Result<(u64, String)> {
     }
     if v["state"].as_str() != Some("open") {
         bail!(
-            "POST {} -> 201 for {at} ({page}), but its state is {}, not open",
+            "POST {} -> 201 for {at} ({page}), but its state is {}, not open; {unsure}",
             p.path,
             v["state"]
         );
@@ -291,7 +295,10 @@ pub(crate) fn create(github: &str, p: &Plan) -> Result<(u64, String)> {
             .as_array()
             .is_some_and(|ls| ls.iter().any(|x| x["name"].as_str() == Some(l.as_str())));
         if !held {
-            bail!("POST {} -> 201 and {at} is open ({page}), but it does not carry the label `{l}`", p.path);
+            bail!(
+                "POST {} -> 201 and {at} may be open ({page}), but it does not carry the label `{l}`; {unsure}",
+                p.path
+            );
         }
     }
     Ok((number, page.to_string()))
@@ -401,10 +408,10 @@ mod tests {
         for bad in ["", ".", "..", ".github", "-x", "a/b", "a b", "a?b", "a#b"] {
             assert!(!is_name(bad), "{bad}");
         }
-        for ok in ["claimed", "standing-claim", "kind:bug", "v1.2_x"] {
+        for ok in ["claimed", "standing-claim", "v1.2_x"] {
             assert!(is_label(ok), "{ok}");
         }
-        for bad in ["", "good first issue", "a/b", "a?b", "a#b", "a%20b", "é"] {
+        for bad in ["", "kind:bug", ":owner", "good first issue", "a/b", "a?b", "a#b", "a%20b", "é"] {
             assert!(!is_label(bad), "{bad}");
         }
     }

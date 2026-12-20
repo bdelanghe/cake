@@ -233,6 +233,10 @@ fn an_answer_that_is_not_what_was_asked_is_an_error_and_is_logged_as_failed() {
         assert!(!o.status.success(), "{status} {json}: {}", text(&o));
         assert!(text(&o).contains(why), "{status} {json}: {}", text(&o));
         assert!(!text(&o).contains("opened me/app#"), "{}", text(&o));
+        // An answer not held to what was asked never says the issue is open: every such error
+        // says it may be, and to read the issues before asking again.
+        assert!(text(&o).contains("may or may not be open"), "{status} {json}: {}", text(&o));
+        assert!(!text(&o).contains(" is open"), "{status} {json}: {}", text(&o));
         assert_eq!(w.steps(), ["asking", "failed"], "{status} {json}");
     }
 }
