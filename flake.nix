@@ -153,12 +153,12 @@
             run() {
               want=$1; shift
               rc=0
-              out=$(env -i PATH="$FAKEBIN" HOME="$HOME" CAKE_GITHUB=unix:/nonexistent.sock \
+              said=$(env -i PATH="$FAKEBIN" HOME="$HOME" CAKE_GITHUB=unix:/nonexistent.sock \
                 LD_PRELOAD=${pkgs.nss_wrapper}/lib/libnss_wrapper.so NSS_WRAPPER_PASSWD="$TMPDIR/passwd" NSS_WRAPPER_GROUP="$TMPDIR/group" \
                 ${cake}/bin/cake land "$@" 2>&1) || rc=$?
-              echo "cake land $*: exit $rc: $out"
+              echo "cake land $*: exit $rc: $said"
               [ "$rc" -ne 0 ] || fail "cake land $* exited 0"
-              echo "$out" | grep -qE "$want" || fail "cake land $*: no message matching: $want"
+              echo "$said" | grep -qE "$want" || fail "cake land $*: no message matching: $want"
               [ -z "$(ls -A "$MARKERS")" ] || fail "cake land $* ran a tool off PATH: $(ls "$MARKERS")"
             }
             run 'gh config sets http_unix_socket|needs the pinned gh' --github-repo o/r --prs 1
