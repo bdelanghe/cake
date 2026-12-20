@@ -377,7 +377,13 @@ mod tests {
         std::fs::write(&allowed, format!("t@t {pubkey}")).unwrap();
         std::fs::create_dir_all(&r).unwrap();
         let g = |a: &[&str]| git(&r, a, &[], None).unwrap().trim().to_string();
-        g(&["init", "-q", "-b", "main"]);
+        // cake checks a repository before its git runs there, so the repository is made first.
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&r)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init: {}", String::from_utf8_lossy(&init.stderr));
         for (k, v) in [
             ("user.name", "t"),
             ("user.email", "t@t"),
