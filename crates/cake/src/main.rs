@@ -2205,7 +2205,20 @@ fn cake_main() -> Result<()> {
                 valued(&args, f)?;
             }
             let gh_repo = arg(&args, "--github-repo", "");
+            // one branch, right after the verb, and only the flags above and --apply: a word
+            // anywhere else (a `--force`, a second refspec) is refused, never ignored
             let head = args.get(2).cloned().unwrap_or_default();
+            let mut i = 3;
+            while let Some(a) = args.get(i).map(String::as_str) {
+                match a {
+                    "--github-repo" | "--base" | "--repo" | "--remote" | "--github" => i += 2,
+                    "--apply" => i += 1,
+                    _ => bail!(
+                        "pr {}: unknown argument `{a}`; nothing was sent",
+                        cake_core::trunk::PUSH_VERB
+                    ),
+                }
+            }
             if gh_repo.is_empty() || head.is_empty() {
                 bail!(
                     "usage: cake pr {} <branch> --github-repo o/r [--base main] [--repo R] [--remote origin] [--github gh] [--apply]",

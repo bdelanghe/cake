@@ -276,6 +276,19 @@ fn a_refspec_or_a_lease_smuggled_through_the_branch_is_refused_and_nothing_is_se
 }
 
 #[test]
+fn a_flag_or_refspec_given_beside_the_branch_is_refused_and_nothing_is_sent() {
+    let w = world();
+    let before = w.origin_refs();
+    for more in [["--force", "--apply"], ["--force-with-lease=x", "--apply"], ["+main", "--apply"]] {
+        let o = w.push("o/r", "bump", &more);
+        assert!(!o.status.success(), "{more:?}: {}", text(&o));
+        assert!(text(&o).contains("unknown argument"), "{more:?}: {}", text(&o));
+    }
+    assert_eq!(w.origin_refs(), before);
+    assert_eq!(w.origin_has("bump"), None);
+}
+
+#[test]
 fn a_remote_that_does_not_hold_the_commit_after_the_push_is_a_named_error() {
     let w = world();
     let main = git(&w.work, &["rev-parse", "main"]);
