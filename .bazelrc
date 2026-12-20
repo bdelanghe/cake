@@ -10,5 +10,8 @@ try-import %workspace%/tools/barnburner/bazelrc
 # (--repo_env beats the inherited environment); --config=cargo expands later on the line and wins.
 common --repo_env=CAKE_CARGO_FETCH=0
 common:cargo --repo_env=CAKE_CARGO_FETCH=1
+# `cake box run … -- bazel-test` names --config=box when this file defines one: on a box the
+# cargo tests need the same downloads as --config=cargo.
+common:box --repo_env=CAKE_CARGO_FETCH=1
 
 try-import %workspace%/user.bazelrc

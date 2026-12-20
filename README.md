@@ -92,6 +92,28 @@ deploy-script tests, `cargo check --locked`, and the Clax server admin payments 
 The job writes `~/out/<name>.log` and publishes `~/out/<name>.rc` when it finishes. Use a fresh job
 name for a retry. The exit code can be absent while a job is running or if Planar interrupted it.
 
+### Test a repository's Bazel workspace on a box
+
+The `bazel-test` recipe answers **can** for one repository at one scratch branch. It adds two Operations and one recipe.
+`push scratch/<name> --repo <repo>` sends the current worktree's `HEAD` to that branch of `~/<repo>.git` on the box.
+It is a plain push: a new branch or a fast-forward, with no force and no lease. The box needs no GitHub credential.
+The bare repository must already be on the box. Cake does not make it.
+`run <job> -- bazel-test <repo> scratch/<name> remote|local` snapshots that branch once and runs `bazel test //...` in the snapshot.
+`remote` names the workspace's own `--config=remote`, so actions run on the Buildbarn workers the box is attached to.
+`local` names no remote and keeps a disk cache on the box, in `~/.cache/cake-box`.
+A workspace that needs more to build on a box defines a config named `box` in its own `.bazelrc`. The recipe names it when it is there.
+`log <job>` shows the exit code and a longer end of the log than `status`. The log holds the output of each failing test.
+Exit 0 is a pass. Any other exit code is Bazel's own: 3 means a test failed.
+
+```sh
+cake box --box seats-vqw7 push scratch/run-1 --repo cake
+cake box --box seats-vqw7 run test-1 -- bazel-test cake scratch/run-1 local
+cake box --box seats-vqw7 status test-1
+cake box --box seats-vqw7 log test-1
+```
+
+The job log records **did**: the repository, the branch and the exact commit that Activity tested.
+
 ## Boring but true
 
 - git and GitHub only; the dependency check and `bake`'s workspace handling read Rust and Cargo only. Shallow clones are untested.

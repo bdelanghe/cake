@@ -276,6 +276,54 @@ pub fn plain_push_args<S: AsRef<str>>(
     ])
 }
 
+/// The arguments git runs with to push a named source to a named remote as a plain push:
+/// `-c core.fsmonitor=false push -q --no-recurse-submodules --no-follow-tags -- <remote>
+/// <source>:refs/heads/<b>`, for `cake box push --repo`. No force and no lease in any form, no
+/// `+` in the refspec, and one branch only: git itself refuses anything that is not a new branch
+/// or a fast-forward of the remote's. It refuses a trunk ([`refuse`]), a wip, and a remote, a
+/// branch or a source that is empty, could be read as an option, or carries a refspec of its own,
+/// before it returns anything to run.
+pub fn named_plain_push_args<S: AsRef<str>>(
+    what: &str,
+    remote: &str,
+    branch: &str,
+    source: &str,
+    trunks: &[S],
+) -> Result<Vec<String>> {
+    refuse(what, branch, trunks)?;
+    if branch.is_empty()
+        || branch.starts_with(['-', '+'])
+        || branch.contains(|c: char| c == ':' || c.is_whitespace())
+    {
+        bail!("{what}: `{branch}` is not a branch to push to; nothing was sent");
+    }
+    if short(branch).starts_with("wip/") {
+        bail!(
+            "{what}: `{}` is a wip, and a wip is pushed only by the wip push, with its lease; nothing was sent",
+            short(branch)
+        );
+    }
+    if remote.is_empty() || remote.starts_with('-') || remote.contains(char::is_whitespace) {
+        bail!("{what}: `{}` is not a remote to push to; nothing was sent", crate::seal::redact(remote));
+    }
+    if source.is_empty()
+        || source.starts_with(['-', '+'])
+        || source.contains(|c: char| c == ':' || c.is_whitespace())
+    {
+        bail!("{what}: `{source}` is not a commit or a ref to push; nothing was sent");
+    }
+    let b = short(branch);
+    Ok(vec![
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
+        PUSH_VERB.to_string(),
+        "-q".to_string(),
+        "--no-recurse-submodules".to_string(),
+        "--no-follow-tags".to_string(),
+        "--".to_string(),
+        remote.to_string(),
+        format!("{source}:refs/heads/{b}"),
+
 /// The arguments git runs with to push `p` to the remote it names (`-c core.fsmonitor=false push
 /// …`): with a lease, to exactly one branch, for the pushes that are not a land's (a slice, a
 /// stand, a wip, a pull request's opening). It refuses a trunk before it returns anything to
