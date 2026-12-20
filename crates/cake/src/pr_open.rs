@@ -199,6 +199,14 @@ fn check<'a>(what: &'static str, o: PushOpts<'a>) -> Result<Checked<'a>> {
     let gr = cake_sign::repo_name(o.github_repo)?;
     // a refspec, an option or main, master or trunk is refused before anything is read
     cake_core::trunk::refuse::<&str>(what, o.head, &[])?;
+    // the base is given by its short name too: it is read as `refs/heads/<base>` and sent as the
+    // pull request's base, so a full ref name would be checked as one ref and opened on another
+    if o.base.starts_with("refs/") {
+        bail!(
+            "{what}: the base `{}` is a full ref name; give the branch by its short name, so the name cake checks is the name it opens on; nothing was sent",
+            o.base
+        );
+    }
     // no plus goes into a push's refspec, wherever in the name it stands
     if o.head.contains('+') {
         bail!(
