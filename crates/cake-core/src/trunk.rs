@@ -116,7 +116,11 @@ pub fn trunks(
 
 /// Refuses `branch` as the target of `what` (a few words, for the message) when it is one of
 /// `trunks`, or is not a plain branch name at all: empty, `HEAD`, a name with a `:` or a leading
-/// `+` or `-` (a refspec or an option, not a branch), or a ref outside `refs/heads/`.
+/// `+` or `-` (a refspec or an option, not a branch), a ref outside `refs/heads/`, or a full ref
+/// name of any kind. A trunk is refused as a trunk by either of its names; any other
+/// `refs/heads/<b>` is refused too, because a caller that goes on to use the name it was given
+/// would read `refs/heads/refs/heads/<b>` where the push writes `refs/heads/<b>`: a branch is
+/// given by its short name, so the name cake checks is the name it pushes.
 pub fn refuse<S: AsRef<str>>(what: &str, branch: &str, trunks: &[S]) -> Result<()> {
     let b = short(branch);
     if b.is_empty()
@@ -130,6 +134,11 @@ pub fn refuse<S: AsRef<str>>(what: &str, branch: &str, trunks: &[S]) -> Result<(
     if trunks.iter().any(|t| short(t.as_ref()) == b) || ALWAYS.contains(&b) {
         bail!(
             "{what}: `{b}` is a trunk, and cake never pushes to a trunk or opens a pull request from one: a trunk moves only when a pull request merges. Nothing was sent"
+        );
+    }
+    if branch.starts_with("refs/") {
+        bail!(
+            "{what}: `{branch}` is a full ref name; give the branch by its short name (`{b}`), so the name cake checks is the name it pushes; nothing was sent"
         );
     }
     Ok(())
@@ -575,6 +584,25 @@ mod tests {
             let e = push_args("serve", &p(branch), &["main"]).unwrap_err();
             assert!(format!("{e}").contains("not a branch name"), "{branch}: {e}");
         }
+    }
+
+    /// A branch given as a full ref name is refused, with the short name to give instead; one
+    /// nested in a branch (`refs/heads/refs/heads/<b>`) is no branch name at all. `cake land`
+    /// checks GitHub's reported head ref with this before it signs, so neither form gets as far
+    /// as a signature.
+    #[test]
+    fn a_full_ref_name_is_refused_with_its_short_name() {
+        for (branch, short) in [("refs/heads/feature", "feature"), ("refs/heads/stack/1-one", "stack/1-one")] {
+            let e = refuse("cake land", branch, &["main"]).unwrap_err().to_string();
+            assert!(e.contains("is a full ref name") && e.contains(&format!("(`{short}`)")), "{branch}: {e}");
+            let e = push_args("restack", &p(branch), &["main"]).unwrap_err().to_string();
+            assert!(e.contains("is a full ref name"), "{branch}: {e}");
+        }
+        for branch in ["refs/heads/refs/heads/feature", "refs/heads/refs/tags/v1"] {
+            let e = refuse("cake land", branch, &["main"]).unwrap_err().to_string();
+            assert!(e.contains("is not a branch name"), "{branch}: {e}");
+        }
+        assert!(refuse("cake land", "feature", &["main"]).is_ok());
     }
 
     #[test]
