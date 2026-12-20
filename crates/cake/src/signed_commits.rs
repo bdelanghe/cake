@@ -29,9 +29,9 @@ use cake_core::signed_by::{self, Verifier};
 /// replacement objects. The repository's own configuration is the only one git reads, and
 /// `git_guard::args` is carried over it (no hooks, fsmonitor or signing key command; https alone).
 fn sealed(repo: &Path) -> Result<Command> {
-    let mut c = cake_core::pinned_tools::sealed_git(&crate::cli::account_home()?)?;
-    c.args(cake_core::git_guard::args(cake_core::git_guard::Reach::Https)?)
-        .current_dir(repo);
+    // the repository's own configuration checked first (`git_guard::checked_git`)
+    let mut c = cake_core::git_guard::checked_git(repo, &crate::cli::account_home()?)?;
+    c.current_dir(repo);
     Ok(c)
 }
 

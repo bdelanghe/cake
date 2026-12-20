@@ -301,6 +301,28 @@ pub fn check_caller_repo_if_any(repo: &Path, home: &Path) -> Result<()> {
     }
 }
 
+/// The pinned git, sealed, to run in the repository at `repo` on a plan, signature or
+/// signed-target path: that repository's own configuration is checked first
+/// ([`check_caller_repo`]), then the git is built with [`args`] (https alone) over it, `-C repo`
+/// and no input. Every git the signing modules run in a repository is built here or by
+/// [`checked_transport_git`] (`tests/seal_scan.rs` holds them to it).
+pub fn checked_git(repo: &Path, home: &Path) -> Result<std::process::Command> {
+    check_caller_repo(repo, home)?;
+    let mut c = pinned_tools::sealed_git(home)?;
+    c.args(args(Reach::Https)?).arg("-C").arg(repo).stdin(Stdio::null());
+    Ok(c)
+}
+
+/// The pinned transport git (the pinned gh as its one credential helper, the pinned ssh) to run in
+/// the repository at `repo`, after [`check_caller_repo`] on it: a signed target's fetch. The caller
+/// adds its own transport limits; a fetch's arguments still come from [`fetch`].
+pub fn checked_transport_git(repo: &Path, home: &Path) -> Result<std::process::Command> {
+    check_caller_repo(repo, home)?;
+    let mut c = pinned_tools::transport_git(home)?;
+    c.arg("-C").arg(repo).stdin(Stdio::null());
+    Ok(c)
+}
+
 fn check_dirs(gitdir: &Path, common: &Path, home: &Path) -> Result<()> {
     let (gitdir, common) = (gitdir.to_path_buf(), common.to_path_buf());
     let linked = gitdir != common;

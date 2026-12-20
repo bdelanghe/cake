@@ -148,11 +148,12 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         Some(there) if there == local => None,
         lease => {
             if let Some(there) = lease {
-                let ff = cake_core::pinned_tools::account_git()?
-                    .arg("-C")
-                    .arg(o.repo)
-                    .args(["merge-base", "--is-ancestor", there, &local])
-                    .status()?;
+                let ff = cake_core::seal::status_redacted(
+                    cake_core::pinned_tools::account_git()?
+                        .arg("-C")
+                        .arg(o.repo)
+                        .args(["merge-base", "--is-ancestor", there, &local]),
+                )?;
                 if !ff.success() {
                     bail!(
                         "{}'s {} is at {there}, and the local {} is not a fast-forward of it (fetch it and build on it); nothing was sent",
