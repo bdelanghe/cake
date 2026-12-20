@@ -235,7 +235,7 @@ jobs:
   # nix build itself is found here, on main after the merge, not before it. (The `want` step below always says yes on
   # a push; it only weighed pull requests.)
   nix:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
