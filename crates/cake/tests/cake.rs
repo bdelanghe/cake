@@ -3184,7 +3184,9 @@ fn cake_red_commits_the_record_and_its_selector_onto_the_base_and_pushes_nothing
     let (ok, _, err) = cake(&["red", "blocker", "src/lib.rs:6"]);
     assert!(!ok && err.contains(usage), "{err}");
     let (ok, _, err) = cake(&["red", "blocker", "src/lib.rs:6", "bounded", "--selector"]);
-    assert!(!ok && err.contains("--selector takes a name"), "{err}");
+    // the helper adds `--repo .` after these words, so the flag after --selector is refused by
+    // the shared rule, before the verb reads it
+    assert!(!ok && err.contains("--selector is given without a value"), "{err}");
     let (ok, _, err) = cake(&["red", "blocker", "src/lib.rs:6", "bounded", "--base", "wip"]);
     assert!(!ok && err.contains("has wip checked out"), "{err}");
     assert!(calls().is_empty());
