@@ -96,7 +96,8 @@ pub fn write_record(w: &Wip, v: &serde_json::Value) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let name = at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, v.to_string())?;
+    // redacted: a persisted record never holds a URL's userinfo
+    std::fs::write(&tmp, cake_core::seal::redacted_json(v).to_string())?;
     std::fs::rename(&tmp, &at).with_context(|| format!("write {}", at.display()))?;
     Ok(())
 }

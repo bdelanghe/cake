@@ -218,7 +218,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let _ = std::fs::remove_dir_all(&scratch);
     for (id, tree) in &made {
-        eprintln!("{id}\t{tree}");
+        cake_core::redacted_eprintln!("{id}\t{tree}");
     }
     Ok(())
 }
@@ -272,7 +272,7 @@ pub fn apply(args: &[String]) -> Result<()> {
     let wip = crate::cli::arg(args, "--wip", "");
     let made = without_new_keeps(&repo, || commit_slices(&repo, &base, &wip, when, &prefix, &dirs))?;
     for (branch, id) in made {
-        println!("{branch}\t{id}");
+        cake_core::redacted_println!("{branch}\t{id}");
     }
     Ok(())
 }
@@ -406,7 +406,7 @@ pub fn tidy(args: &[String]) -> Result<()> {
     std::fs::write(out.join("outside"), list(&outside))?;
     std::fs::write(out.join("again"), list(&again.iter().collect::<Vec<_>>()))?;
     let _ = std::fs::remove_dir_all(&scratch);
-    eprintln!(
+    cake_core::redacted_eprintln!(
         "cake tidy: {} batter paths, tidy changed {}, outside the batter {}, a second run changes {}",
         batter.len(), changed.len(), outside.len(), again.len()
     );
@@ -438,6 +438,6 @@ pub fn tidy_apply(args: &[String]) -> Result<()> {
         }
         jj.retree(&wip, &files, &branch)
     })?;
-    println!("{branch}\t{id}");
+    cake_core::redacted_println!("{branch}\t{id}");
     Ok(())
 }

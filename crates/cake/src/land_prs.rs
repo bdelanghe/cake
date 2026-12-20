@@ -1299,7 +1299,8 @@ fn append_text(file: &Path, line: &str) -> Result<()> {
         .create(true)
         .append(true)
         .open(file)?;
-    f.write_all(format!("{line}\n").as_bytes())?;
+    // redacted: a persisted line never holds a URL's userinfo
+    f.write_all(format!("{}\n", cake_core::seal::redact(line)).as_bytes())?;
     f.sync_all()?;
     Ok(())
 }
@@ -1629,7 +1630,9 @@ fn said(v: &Value) -> String {
 struct Stop {
     /// [`STOPPED`] or [`CONFLICT`]
     state: &'static str,
-    detail: String,
+    /// built from git's, gh's and GitHub's words and the caller's values: held redacted, so no
+    /// stop, however it is made, prints or records a URL's userinfo
+    detail: cake_core::seal::Redacted,
     /// it happened while signing or sending, not while reading: no later pull request is tried
     acting: bool,
 }
@@ -1640,7 +1643,7 @@ fn stopped(detail: impl Into<String>) -> Stop {
     let detail: String = detail.into();
     Stop {
         state: STOPPED,
-        detail: cake_core::seal::redact(&detail),
+        detail: cake_core::seal::Redacted::new(detail),
         acting: false,
     }
 }
@@ -1648,7 +1651,7 @@ fn stopped(detail: impl Into<String>) -> Stop {
 fn acting(detail: impl Into<String>) -> Stop {
     Stop {
         state: STOPPED,
-        detail: detail.into(),
+        detail: cake_core::seal::Redacted::new(detail.into()),
         acting: true,
     }
 }
@@ -1749,7 +1752,7 @@ impl Land {
     /// and changes nothing.
     fn audit_after(&self, pr: u64, event: &str, head: &str, signed: &str, detail: &str) {
         if let Err(e) = self.audit(pr, event, head, signed, detail) {
-            eprintln!("{pr}: the audit line for `{event}` was not written: {e:#}");
+            cake_core::redacted_eprintln!("{pr}: the audit line for `{event}` was not written: {e:#}");
         }
     }
 
@@ -2029,7 +2032,7 @@ impl Land {
                 }
                 Err(e) => reason = format!("{e:#}"),
             }
-            eprintln!(
+            cake_core::redacted_eprintln!(
                 "{}: GitHub does not show it as verified yet ({reason}); read {} of 3",
                 short(sha),
                 i + 1
@@ -2048,7 +2051,7 @@ impl Land {
             Signer::Git => match self.verifier.verify(&self.git.0, head) {
                 Ok(_) => true,
                 Err(e) => {
-                    eprintln!(
+                    cake_core::redacted_eprintln!(
                         "{n}: its head {} is recorded as signed here, but {e:#}; it is signed again",
                         short(head)
                     );
@@ -2162,10 +2165,10 @@ impl Land {
             Merged::Conflict(files) => {
                 return Err(Stop {
                     state: CONFLICT,
-                    detail: format!(
+                    detail: cake_core::seal::Redacted::new(format!(
                         "it does not go onto {trunk} cleanly: {}",
                         files.join(", ")
-                    ),
+                    )),
                     acting: false,
                 });
             }
@@ -2236,7 +2239,7 @@ impl Land {
         self.rec.at(n, runs::SIGNING);
         let sealed = match self.signer {
             Signer::Git => {
-                eprintln!("{n}: signing one commit (your own git signing key)");
+                cake_core::redacted_eprintln!("{n}: signing one commit (your own git signing key)");
                 scratch.sign(
                     &self.git.0,
                     &built.tree,
@@ -2248,7 +2251,7 @@ impl Land {
                 )
             }
             Signer::GitHub => {
-                eprintln!("{n}: GitHub makes and signs one commit (as {})", self.viewer);
+                cake_core::redacted_eprintln!("{n}: GitHub makes and signs one commit (as {})", self.viewer);
                 self.github_commit(n, &built.tree, onto, &text)
                     .and_then(|made| scratch.adopt(&self.git.0, &made))
             }
@@ -2342,7 +2345,7 @@ impl Land {
             .map_err(|e| acting(format!("{e:#}")))?;
         self.audit_after(n, "pushed", head, &signed, &view.branch);
         self.rec.phase(runs::PUSHED);
-        eprintln!("{n}: sent {} to {}", short(&signed), view.branch);
+        cake_core::redacted_eprintln!("{n}: sent {} to {}", short(&signed), view.branch);
         Ok(signed)
     }
 
@@ -2374,7 +2377,7 @@ impl Land {
         let changes = github_changes(
             &self
                 .git_diff_tree(parent, tree)
-                .map_err(|s| anyhow::anyhow!(s.detail))?,
+                .map_err(|s| anyhow::anyhow!("{}", s.detail))?,
         )
         .map_err(|why| anyhow::anyhow!("GitHub cannot make this commit: {why}"))?;
         let mut adds = vec![];
@@ -2410,11 +2413,11 @@ impl Land {
         let made = self.commit_on_scratch(&scratch, tree, parent, message, &adds, &dels);
         match self.hub.send("DELETE", gone, Value::Null) {
             Ok((st, _)) if st < 300 => {}
-            Ok((st, v)) => eprintln!(
+            Ok((st, v)) => cake_core::redacted_eprintln!(
                 "{n}: the scratch branch {scratch} was not deleted (HTTP {st}: {}); delete it by hand",
                 said(&v)
             ),
-            Err(e) => eprintln!(
+            Err(e) => cake_core::redacted_eprintln!(
                 "{n}: the scratch branch {scratch} was not deleted ({e:#}); delete it by hand"
             ),
         }
@@ -2482,14 +2485,14 @@ impl Land {
                 said(&v)
             )));
         }
-        eprintln!("{n}: now based on {}", self.trunk);
+        cake_core::redacted_eprintln!("{n}: now based on {}", self.trunk);
         Ok(())
     }
 
     /// Step 6's wait: every check of exactly `sha`.
     fn wait_for_checks(&self, n: u64, sha: &str) -> std::result::Result<(), Stop> {
         self.rec.at(n, runs::WAITING_CHECKS);
-        eprintln!("{n}: waiting for the checks of {}", short(sha));
+        cake_core::redacted_eprintln!("{n}: waiting for the checks of {}", short(sha));
         let path = format!("/repos/{}/commits/{sha}/check-runs", self.hub.repo);
         // the CI doorbell, subscribed before the first read (doorbell.rs); without it, every 20 s
         let mut bell = match crate::doorbell::path()
@@ -2497,11 +2500,11 @@ impl Land {
             .and_then(|p| crate::doorbell::Doorbell::subscribe(&p, &self.hub.repo, sha))
         {
             Ok(b) => {
-                eprintln!("{n}: reading the checks on each CI event for {} (hooks-edge's doorbell)", short(sha));
+                cake_core::redacted_eprintln!("{n}: reading the checks on each CI event for {} (hooks-edge's doorbell)", short(sha));
                 Some(b)
             }
             Err(e) => {
-                eprintln!("{n}: no CI doorbell ({e}); reading the checks every {SETTLE_SECS} s");
+                cake_core::redacted_eprintln!("{n}: no CI doorbell ({e}); reading the checks every {SETTLE_SECS} s");
                 None
             }
         };
@@ -2532,20 +2535,20 @@ impl Land {
                     return b.wait(secs);
                 }
                 if bell.take().is_some() {
-                    eprintln!("{n}: the CI doorbell hung up; reading the checks every {SETTLE_SECS} s");
+                    cake_core::redacted_eprintln!("{n}: the CI doorbell hung up; reading the checks every {SETTLE_SECS} s");
                 }
                 let s = secs.min(SETTLE_SECS);
                 self.sleeper.sleep(s);
                 s
             },
             &mut |line: String| {
-                eprintln!("{n}: {line}");
+                cake_core::redacted_eprintln!("{n}: {line}");
                 self.rec.touch();
             },
         );
         match done {
             Ok(summary) => {
-                eprintln!("{n}: {summary}");
+                cake_core::redacted_eprintln!("{n}: {summary}");
                 Ok(())
             }
             Err(why) => Err(stopped(format!(
@@ -2569,7 +2572,7 @@ impl Land {
                 "it could not be marked ready (HTTP {st}: {v})"
             )));
         }
-        eprintln!("{n}: marked ready for review");
+        cake_core::redacted_eprintln!("{n}: marked ready for review");
         Ok(())
     }
 
@@ -2584,7 +2587,7 @@ impl Land {
                     Mergeable::Conflict => {
                         return Err(Stop {
                             state: CONFLICT,
-                            detail: format!("GitHub says it conflicts with {}", self.trunk),
+                            detail: cake_core::seal::Redacted::new(format!("GitHub says it conflicts with {}", self.trunk)),
                             acting: false,
                         });
                     }
@@ -2594,7 +2597,7 @@ impl Land {
             }
             // a line a minute at least (each pass is 20 seconds), and at once for a failed read
             if i % 3 == 0 || last.starts_with("it could not be read") {
-                eprintln!(
+                cake_core::redacted_eprintln!(
                     "{n}: waiting for GitHub to say it can merge, {} min elapsed ({last})",
                     i / 3
                 );
@@ -2639,7 +2642,7 @@ impl Land {
                 Ok(_) => {
                     // a line a minute at least (each pass is 10 seconds)
                     if i % 6 == 0 {
-                        eprintln!(
+                        cake_core::redacted_eprintln!(
                             "{n}: waiting for GitHub to show it as merged, {} min elapsed",
                             i / 6
                         );
@@ -2647,7 +2650,7 @@ impl Land {
                     }
                 }
                 Err(e) => {
-                    eprintln!(
+                    cake_core::redacted_eprintln!(
                         "{n}: could not ask whether it is merged ({e:#}); {} min elapsed",
                         i / 6
                     );
@@ -2675,7 +2678,7 @@ impl Land {
             match self.hub.view(e.number) {
                 Ok(v) if v.state == "open" => self.note(e.number, &v.head),
                 Ok(_) => {}
-                Err(err) => eprintln!(
+                Err(err) => cake_core::redacted_eprintln!(
                     "{}: GitHub's answer could not be read yet ({err:#}); it is read again when its turn comes",
                     e.number
                 ),
@@ -2706,7 +2709,7 @@ impl Land {
                 &mut s.prepared,
             ) {
                 o.state = stop.state.to_string();
-                o.detail = stop.detail;
+                o.detail = stop.detail.to_string();
                 s.acting_stop = stop.acting;
                 halted = true;
             }
@@ -2880,7 +2883,7 @@ impl Land {
         let stood = self.stood(n, &candidate, &tip)?;
         let new = match stood.standing {
             Standing::Current => {
-                eprintln!(
+                cake_core::redacted_eprintln!(
                     "{n}: its head {} is already one signed commit on {}; not signing again",
                     short(&candidate),
                     self.trunk
@@ -2910,7 +2913,7 @@ impl Land {
         let again = self.hub.view(n)?;
         if again.draft {
             self.mark_ready(n, &again)?;
-            eprintln!("{n}: waiting 15 seconds for GitHub to start the checks of the ready pull request");
+            cake_core::redacted_eprintln!("{n}: waiting 15 seconds for GitHub to start the checks of the ready pull request");
             self.sleeper.sleep(15);
             self.wait_for_checks(n, &new)?;
         }
@@ -2931,7 +2934,7 @@ impl Land {
         o.state = LANDED.to_string();
         self.rec.landed();
         self.audit_after(n, "merged", &o.head, &new, "");
-        eprintln!("{n}: landed on {}", self.trunk);
+        cake_core::redacted_eprintln!("{n}: landed on {}", self.trunk);
         Ok(())
     }
 
@@ -2962,7 +2965,7 @@ impl Land {
                 && let Err(stop) = self.land_one(o, ahead.map(String::as_str))
             {
                 o.state = stop.state.to_string();
-                o.detail = stop.detail;
+                o.detail = stop.detail.to_string();
                 halted = true;
             }
             // its line is known now: said at once, not at the end of an hour of waiting
@@ -4022,6 +4025,35 @@ mod tests {
     fn a_stop_is_recorded_and_printed_without_userinfo() {
         let s = stopped("GET /x -> 500: see https://user:secret@h.invalid/y");
         assert!(!s.detail.contains("user:secret") && s.detail.contains("h.invalid/y"), "{}", s.detail);
+        // every way a stop is made, and every way it is shown or kept: Display, Debug, the
+        // outcome's detail, the error a stop becomes, and the audit line on disk
+        let url = "https://user:secret@h.invalid/y";
+        let made = [
+            stopped(format!("fetch {url} failed")),
+            acting(format!("merge on {url} refused")),
+            Stop::from(anyhow::anyhow!("git push {url}: denied")),
+            Stop {
+                state: STOPPED,
+                detail: cake_core::seal::Redacted::new(format!("conflicts onto {url}")),
+                acting: false,
+            },
+        ];
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("land-audit.txt");
+        for s in &made {
+            let shown = [
+                format!("{}", s.detail),
+                format!("{s:?}"),
+                s.detail.to_string(),
+                format!("{:#}", anyhow::anyhow!("{}", s.detail)),
+            ];
+            for t in &shown {
+                assert!(!t.contains("secret") && t.contains("h.invalid/y"), "{t}");
+            }
+        }
+        append_text(&log, &format!("stopped: {url}")).unwrap();
+        let kept = std::fs::read_to_string(&log).unwrap();
+        assert!(!kept.contains("secret") && kept.contains("h.invalid/y"), "{kept}");
     }
 
     /// A git error carrying a URL with its userinfo (in the arguments, or in what git said) is

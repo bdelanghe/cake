@@ -361,13 +361,16 @@ struct Fields {
     landed: usize,
     skipped: usize,
     state: &'static str,
-    reason: Option<String>,
+    /// why it stopped: git's, gh's and GitHub's words among it, so held redacted
+    reason: Option<cake_core::seal::Redacted>,
     exit_code: Option<i32>,
 }
 
 impl Fields {
+    /// The record as it is written: every string in it [`cake_core::seal::redact`]ed (the
+    /// command line, the repository, the reason), so no URL's userinfo is ever persisted.
     fn json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "version": 1,
             "id": self.id,
             "kind": "cake-land",
@@ -389,7 +392,9 @@ impl Fields {
             "state": self.state,
             "reason": self.reason,
             "exit_code": self.exit_code,
-        })
+        });
+        cake_core::seal::redact_json(&mut v);
+        v
     }
 }
 
@@ -479,7 +484,7 @@ impl Recorder {
         if self.write()
             && let Some(file) = file
         {
-            eprintln!("run record: {}", file.display());
+            cake_core::redacted_eprintln!("run record: {}", file.display());
         }
     }
 
@@ -571,14 +576,14 @@ impl Recorder {
                 Ok(false) => {
                     f.state = "stopped";
                     f.exit_code = Some(1);
-                    f.reason = Some(self.hint.borrow().clone().unwrap_or_else(|| {
+                    f.reason = Some(cake_core::seal::Redacted::new(self.hint.borrow().clone().unwrap_or_else(|| {
                         "a pull request stopped, conflicted or was not reached".to_string()
-                    }));
+                    })));
                 }
                 Err(e) => {
                     f.state = "stopped";
                     f.exit_code = Some(1);
-                    f.reason = Some(format!("{e:#}"));
+                    f.reason = Some(cake_core::seal::Redacted::new(format!("{e:#}")));
                 }
             }
         }
@@ -606,7 +611,7 @@ impl Recorder {
 
     fn warn(&self, why: &str) {
         if !self.warned.replace(true) {
-            eprintln!("the run record is not written ({why}); the run goes on");
+            cake_core::redacted_eprintln!("the run record is not written ({why}); the run goes on");
         }
     }
 }
@@ -811,7 +816,7 @@ pub fn lock_repo(repo: &str) -> Result<Option<RepoLock>> {
     };
     let path = lock_path(&dir, repo);
     let not_made = |e: std::io::Error| {
-        eprintln!(
+        cake_core::redacted_eprintln!(
             "the repo lock {} is not taken ({e}); the run goes on, one at a time only in its state directory",
             path.display()
         );
@@ -1097,6 +1102,55 @@ mod tests {
     }
 
     use super::*;
+
+    /// A run that stops on an error naming a URL with its userinfo, or with a hint that does, or
+    /// whose command line or repository holds one: the record on disk shows none of it.
+    #[test]
+    fn a_stopped_runs_record_never_holds_a_urls_userinfo() {
+        let url = "https://user:secret@h.invalid/o/r.git";
+        let d = tempfile::tempdir().unwrap();
+        let fields = || Fields {
+            id: "t".into(),
+            command: format!("cake land --github {url}"),
+            pid_start: None,
+            tty: "none".into(),
+            owner: "t".into(),
+            mode: "dry",
+            started: "t".into(),
+            repo: url.into(),
+            log: None,
+            total: 1,
+            current: Some(format!("#1 from {url}")),
+            phase: READING,
+            landed: 0,
+            skipped: 0,
+            state: "running",
+            reason: None,
+            exit_code: None,
+        };
+        let ends: [(&str, Option<String>, Result<bool>); 2] = [
+            ("err", None, Err(anyhow::anyhow!("git fetch {url}: could not read"))),
+            ("hint", Some(format!("#1 stopped: {url} refused")), Ok(false)),
+        ];
+        for (name, hint, result) in ends {
+            let file = d.path().join(format!("{name}.json"));
+            let r = Recorder {
+                file: RefCell::new(Some(file.clone())),
+                claimed: false,
+                f: RefCell::new(fields()),
+                begun: Cell::new(true),
+                warned: Cell::new(false),
+                hint: RefCell::new(hint),
+                lock: RefCell::new(None),
+            };
+            r.finish(&result);
+            let kept = std::fs::read_to_string(&file).unwrap();
+            assert!(!kept.contains("secret"), "{name}: {kept}");
+            assert!(kept.contains("h.invalid/o/r.git") && kept.contains("\"stopped\""), "{name}: {kept}");
+            let shown = format!("{:?} {}", r.f.borrow().reason, r.f.borrow().json());
+            assert!(!shown.contains("secret"), "{name}: {shown}");
+        }
+    }
 
     /// A pid is the run only while its start time is the one recorded: the same pid with another
     /// start time (a pid given again, as in a fresh container) is not, whatever it runs.

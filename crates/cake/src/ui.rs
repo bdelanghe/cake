@@ -219,7 +219,7 @@ pub(crate) fn plain_error(what: &str, e: &dyn std::fmt::Display) -> String {
 /// the command's own output (that goes to stderr, the service's log).
 fn plain_why(what: &str, e: &dyn std::fmt::Display) -> &'static str {
     let text = format!("{e:#}");
-    eprintln!("{what}: {text}");
+    cake_core::redacted_eprintln!("{what}: {text}");
     if text.contains("bad object") || text.contains("unknown revision") {
         // a commit the clone has not fetched, or a base the plan misnames: both read the same from here
         "the plan names a commit or branch this target's clone does not have"
@@ -3221,7 +3221,7 @@ impl Ui {
                         )
                     });
                     if !gone {
-                        eprintln!("cake serve ui: {e:#}");
+                        cake_core::redacted_eprintln!("cake serve ui: {e:#}");
                     }
                 }
                 me.active.fetch_sub(1, Ordering::SeqCst);

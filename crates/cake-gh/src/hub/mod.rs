@@ -784,7 +784,7 @@ async fn accept_unix(l: UnixListener, stack: Stack, book: Arc<Book>) {
         let stream = match l.accept().await {
             Ok((s, _)) => s,
             Err(e) => {
-                eprintln!("cake hub: accept on the socket failed: {e}");
+                cake_core::redacted_eprintln!("cake hub: accept on the socket failed: {e}");
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }
@@ -793,7 +793,7 @@ async fn accept_unix(l: UnixListener, stack: Stack, book: Arc<Book>) {
         let cred = stream.peer_cred().map(|c| (c.uid(), c.pid()));
         let Some(peer) = let_in(&cred, me) else {
             let uid = cred.as_ref().ok().map(|c| c.0);
-            eprintln!("cake hub: refused a socket connection from uid {uid:?}, not this user's");
+            cake_core::redacted_eprintln!("cake hub: refused a socket connection from uid {uid:?}, not this user's");
             continue;
         };
         let conn = Conn {
@@ -811,7 +811,7 @@ async fn accept_tcp(l: TcpListener, key: Option<Arc<str>>, stack: Stack, book: A
         let (stream, addr) = match l.accept().await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("cake hub: accept on TCP failed: {e}");
+                cake_core::redacted_eprintln!("cake hub: accept on TCP failed: {e}");
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }

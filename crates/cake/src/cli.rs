@@ -6,9 +6,11 @@
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 
-/// Write to stdout; a closed pipe (`cake list | head`) ends the verb quietly, as other tools do.
+/// Write to stdout, [`cake_core::seal::redact`]ed (no URL's userinfo is printed); a closed pipe
+/// (`cake list | head`) ends the verb quietly, as other tools do.
 pub(crate) fn out(s: &str) {
     use std::io::Write;
+    let s = cake_core::seal::redact(s);
     let mut o = std::io::stdout().lock();
     if let Err(e) = o.write_all(s.as_bytes()).and_then(|()| o.flush()) {
         if e.kind() == std::io::ErrorKind::BrokenPipe {
