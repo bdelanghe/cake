@@ -420,6 +420,10 @@ pub fn git_env(home: &Path) -> Vec<(String, OsString)> {
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GIT_NO_REPLACE_OBJECTS", "1"),
+        // no system attributes file, and no graft file (a repository's `info/grafts` is refused
+        // outright on the land and restack paths: `git_guard`)
+        ("GIT_ATTR_NOSYSTEM", "1"),
+        ("GIT_GRAFT_FILE", "/dev/null"),
     ] {
         e.push((k.to_string(), OsString::from(v)));
     }
@@ -535,6 +539,7 @@ pub fn user_setting(repo: &Path, home: &Path, key: &str) -> Result<Option<String
     #[cfg(not(any(test, feature = "test-tools")))]
     c.env_remove("GIT_CONFIG_GLOBAL");
     let o = c
+        .args(crate::git_guard::args(crate::git_guard::Reach::Https)?)
         .arg("-C")
         .arg(repo)
         .args(["config", "--get", key])

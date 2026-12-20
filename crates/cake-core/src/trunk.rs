@@ -85,6 +85,7 @@ pub fn trunks(
     // the pinned git, sealed (a read inside the clone: it needs no home of anyone's); a read
     // that fails is an error, never "no record" (fewer trunks would refuse less)
     let o = crate::pinned_tools::sealed_git(Path::new("/"))?
+        .args(crate::git_guard::args(crate::git_guard::Reach::Https)?)
         .arg("-C")
         .arg(repo)
         .args(["symbolic-ref", "-q", &format!("refs/remotes/{remote}/HEAD")])

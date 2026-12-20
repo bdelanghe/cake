@@ -1342,6 +1342,8 @@ impl Git {
     fn open(state: &Path, url: &str, home: &Path) -> Result<Git> {
         let dir = state.join("clone");
         let g = Git(dir.clone(), home.to_path_buf());
+        // refused here, before any git runs in it, as well as before each call (`cmd`)
+        cake_core::git_guard::check_state_clone(&dir, home)?;
         if dir.join("HEAD").exists() {
             let have = g.ok(&["remote", "get-url", "origin"])?;
             if have != url {
@@ -1365,9 +1367,17 @@ impl Git {
     /// `GIT_CONFIG_*`, `GIT_EXEC_PATH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS` or `PATH` of the caller's
     /// would send it elsewhere or run another program), no system or global configuration, the
     /// pinned gh as its one credential helper for github.com and the pinned ssh as its ssh.
+    ///
+    /// The clone's own configuration is read first, every call, and anything but what `init` and
+    /// `remote add origin` wrote refuses before git runs (`cake_core::git_guard`): a hooks path, a
+    /// `url.*.insteadOf`, a merge driver or an include written into it by anything else stops the
+    /// landing. Every call also carries `git_guard::args` (https alone) over the file.
     fn cmd(&self) -> Result<Command> {
+        cake_core::git_guard::check_state_clone(&self.0, &self.1)?;
         let mut c = cake_core::pinned_tools::transport_git(&self.1)?;
-        c.arg("-C").arg(&self.0);
+        c.args(cake_core::git_guard::args(cake_core::git_guard::Reach::Https)?)
+            .arg("-C")
+            .arg(&self.0);
         Ok(c)
     }
 
@@ -3930,6 +3940,76 @@ mod tests {
         .unwrap();
         restack_push_to(&clone, d.path(), &url, &push, &["main"], 3).unwrap();
         assert_eq!(at(), new);
+    }
+
+    /// The landing's state clone holds only what `init` and `remote add origin` wrote. A hooks
+    /// path, a `url.*.insteadOf`, a merge driver, an include or a graft file written into it by
+    /// anything else refuses before any git runs in it (each names a program that would write a
+    /// marker; the marker is absent), at `open` and at every call after; a clean clone passes.
+    #[test]
+    fn a_state_clone_with_configuration_of_its_own_refuses_before_any_git_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        let url = "https://github.com/o/r.git";
+        let marker = d.path().join("marker");
+        let script = d.path().join("run.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hooks = d.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        for h in ["reference-transaction", "post-checkout", "pre-auto-gc"] {
+            std::fs::copy(&script, hooks.join(h)).unwrap();
+        }
+        let included = d.path().join("included");
+        std::fs::write(&included, format!("[core]\n\tfsmonitor = {}\n", script.display())).unwrap();
+        let set = |clone: &Path, k: &str, v: &str| {
+            let o = Command::new("git")
+                .args(["config", "--file"])
+                .arg(clone.join("config"))
+                .args([k, v])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        let cases: [(&str, &str, String); 5] = [
+            ("core.hookspath", "core.hooksPath", hooks.display().to_string()),
+            ("url.https://evil.invalid/.insteadof", "url.https://evil.invalid/.insteadOf", "https://github.com/".to_string()),
+            ("merge.x.driver", "merge.x.driver", script.display().to_string()),
+            ("include.path", "include.path", included.display().to_string()),
+            ("info/grafts", "", String::new()),
+        ];
+        for (i, (named, key, value)) in cases.iter().enumerate() {
+            let state = d.path().join(format!("state-{i}"));
+            std::fs::create_dir_all(&state).unwrap();
+            // a clean clone passes, made and opened again
+            let g = Git::open(&state, url, home).unwrap();
+            Git::open(&state, url, home).unwrap();
+            let tree = g.ok(&["mktree"]).unwrap();
+            g.ok(&["update-ref", "refs/cake-land/seen/x", &tree]).unwrap();
+            let clone = state.join("clone");
+            if key.is_empty() {
+                std::fs::create_dir_all(clone.join("info")).unwrap();
+                std::fs::write(clone.join("info/grafts"), format!("{tree}\n")).unwrap();
+            } else {
+                set(&clone, key, value);
+            }
+            for e in [
+                Git::open(&state, url, home).map(|_| ()).unwrap_err(),
+                g.ok(&["update-ref", "refs/cake-land/seen/y", &tree]).map(|_| ()).unwrap_err(),
+                g.fetch_trunk("main").map(|_| ()).unwrap_err(),
+            ] {
+                let e = format!("{e:#}");
+                assert!(
+                    e.contains(&format!("`{named}`")) && e.contains("nothing was run"),
+                    "{named}: {e}"
+                );
+            }
+            assert!(!marker.exists(), "{named}: a program the clone named ran");
+            assert!(!clone.join("refs/cake-land/seen/y").exists(), "{named}: git ran in the clone");
+        }
     }
 
     /// The plan queue's merge needs Bobby's merge signature wherever the push policy requires a
