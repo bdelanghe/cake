@@ -2222,7 +2222,7 @@ fn main() -> Result<()> {
                     None => bail!("neither XDG_STATE_HOME nor HOME is set: {usage}"),
                 },
             };
-            let mut src = cake_core::pinned_head::Sources::under(&state);
+            let mut src = cake_core::pinned_head::Sources::under(&state)?;
             if args.iter().any(|a| a == "--intents") {
                 src.intents = PathBuf::from(arg(&args, "--intents", ""));
             }

@@ -8,7 +8,12 @@ const HEAD: &str = "7f2ae780c0ffee00112233445566778899aabbcc";
 
 fn state() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
-    for sub in ["chitin/pending", "chitin/approved", "runs/logs/codex"] {
+    for sub in [
+        "chitin/pending",
+        "chitin/approved",
+        "runs/logs/codex",
+        "land-queue/verdicts",
+    ] {
         std::fs::create_dir_all(d.path().join(sub)).unwrap();
     }
     d

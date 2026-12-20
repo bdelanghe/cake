@@ -32,12 +32,28 @@ pub struct Sources {
 
 impl Sources {
     /// The fleet's own places under the state directory (`$XDG_STATE_HOME`, else
-    /// `$HOME/.local/state`): `chitin` and `runs/logs/codex`.
-    pub fn under(state: &Path) -> Sources {
-        Sources {
-            intents: state.join("chitin"),
-            verdicts: vec![state.join("runs").join("logs").join("codex")],
+    /// `$HOME/.local/state`): intents in `chitin`; verdicts in `runs/logs/codex` (the runs'
+    /// logs), in `land-queue/verdicts` (the verdict files), and in every folder that
+    /// `land-queue/verdicts/LEGACY-FOLDERS.txt` lists, one path a line, `#` lines aside. That
+    /// file may be absent; one that is there and cannot be read is an error.
+    pub fn under(state: &Path) -> Result<Sources> {
+        let stable = state.join("land-queue").join("verdicts");
+        let legacy = stable.join("LEGACY-FOLDERS.txt");
+        let listed = match std::fs::read_to_string(&legacy) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("read {}", legacy.display())),
+        };
+        let mut verdicts = vec![state.join("runs").join("logs").join("codex"), stable];
+        for line in listed.lines().map(str::trim) {
+            if !line.is_empty() && !line.starts_with('#') {
+                verdicts.push(PathBuf::from(line));
+            }
         }
+        Ok(Sources {
+            intents: state.join("chitin"),
+            verdicts,
+        })
     }
 }
 
@@ -111,9 +127,12 @@ pub fn verdict_of(name: &str, text: &str) -> Option<Kind> {
     if !name.starts_with("codex-verdict-") {
         return None;
     }
+    // a REFUSE or a HOLD, in the name or the first line, is never read as a PASS
     let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     Some(if first.contains("REFUSE") || name.contains("REFUSE") {
         Kind::CodexRefused
+    } else if first.contains("HOLD") || name.contains("HOLD") {
+        Kind::CodexVerdict
     } else if first.contains("PASS") {
         Kind::CodexPass
     } else {
@@ -222,10 +241,23 @@ mod tests {
 
     fn world() -> (tempfile::TempDir, Sources) {
         let d = tempfile::tempdir().unwrap();
-        let src = Sources::under(d.path());
+        // a legacy folder, listed the way the land queue lists it
+        let stable = d.path().join("land-queue").join("verdicts");
+        let old = d.path().join("old-verdicts");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(
+            stable.join("LEGACY-FOLDERS.txt"),
+            format!("# read-only\n{}\n", old.display()),
+        )
+        .unwrap();
+        let src = Sources::under(d.path()).unwrap();
+        assert_eq!(src.verdicts.len(), 3);
+        assert_eq!(src.verdicts[2], old);
         std::fs::create_dir_all(src.intents.join("pending").join("declined")).unwrap();
         std::fs::create_dir_all(src.intents.join("approved")).unwrap();
-        std::fs::create_dir_all(&src.verdicts[0]).unwrap();
+        for dir in &src.verdicts {
+            std::fs::create_dir_all(dir).unwrap();
+        }
         (d, src)
     }
 
@@ -267,13 +299,9 @@ mod tests {
         let approved = src.intents.join("approved").join("a.json");
         let logs = src.verdicts[0].clone();
         let pass = logs.join("run-home-9-7f2ae780.out.last");
-        let refused = logs.join("zz").join("codex-verdict-home9-7f2ae78.md");
-        std::fs::create_dir_all(logs.join("zz")).unwrap();
-        std::fs::write(&refused, "**REFUSE** - home#9. One finding.\n").unwrap();
-        let src = Sources {
-            verdicts: vec![logs.clone(), logs.join("zz")],
-            ..src
-        };
+        // a verdict file in the legacy folder, named by <repo><pr>-<head7> alone
+        let refused = src.verdicts[2].join("codex-verdict-home9-7f2ae78-REFUSE.md");
+        std::fs::write(&refused, "home#9: one finding, and the rest would PASS.\n").unwrap();
         std::fs::write(&pending, format!(r#"{{"text":"Land x {}"}}"#, &HEAD[..7])).unwrap();
         std::fs::write(
             &approved,
@@ -314,7 +342,8 @@ mod tests {
         assert_eq!(verdict_of(name, "\n**REFUSE** - x"), Some(Kind::CodexRefused));
         assert_eq!(verdict_of(name, "Changes requested"), Some(Kind::CodexVerdict));
         let refused = "codex-verdict-cake439-8cb8ca1-REFUSE.md";
-        assert_eq!(verdict_of(refused, "prose"), Some(Kind::CodexRefused));
+        assert_eq!(verdict_of(refused, "would PASS"), Some(Kind::CodexRefused));
+        assert_eq!(verdict_of(name, "**HOLD** - not a PASS"), Some(Kind::CodexVerdict));
         assert_eq!(verdict_of("brief-cake-439.md", "**PASS**"), None);
         assert_eq!(verdict_of("run.out.last", "VERDICT: PASS"), Some(Kind::CodexPass));
     }
