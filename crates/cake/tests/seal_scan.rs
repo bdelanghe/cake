@@ -419,3 +419,80 @@ fn every_git_fetch_goes_through_the_one_wrapper_and_recurses_into_no_submodule()
         "a git fetch, pull, clone or submodule outside cake_core::git_guard::fetch (route it there, or name the site with why it is no git argument): {bad:#?}"
     );
 }
+
+/// F5: on the land, sign and stand paths a commit's ancestry or parents never stands alone as
+/// "it landed this head": what a merge holds is decided by its tree (`land_prs`'s `carries`,
+/// through `landed_as`, or a tree compared after the ancestry). Every site in these files that
+/// reads ancestry (`is_ancestor`, `--is-ancestor`) or parents (`.parents`, `--parents`, `^2`) is
+/// named below with what decides instead, and how many there are; a new site, or one more of a
+/// named shape, fails until a reviewer names it.
+#[test]
+fn land_decisions_read_ancestry_only_at_named_sites() {
+    const FILES: &[&str] = &[
+        "crates/cake/src/land_prs.rs",
+        "crates/cake/src/signed.rs",
+        "crates/cake/src/signed_plan.rs",
+        "crates/cake/src/signed_commits.rs",
+        "crates/cake/src/stood.rs",
+        "crates/cake/src/standing.rs",
+        "crates/cake/src/watch.rs",
+        "crates/cake/src/main.rs",
+        "crates/cake-gh/src/land.rs",
+    ];
+    const SHAPES: &[&str] = &["is_ancestor(", "--is-ancestor", ".parents", "\"--parents\"", "^2"];
+    // (file, text on the line, how many lines, why it is not "it landed")
+    const NAMED: &[(&str, &str, usize, &str)] = &[
+        ("land_prs.rs", "f.parents != 1", 1, "refuses a head of more than one parent"),
+        ("land_prs.rs", "fn is_ancestor(", 1, "the helper"),
+        ("land_prs.rs", "\"--is-ancestor\", a, b", 1, "the helper's git call"),
+        ("land_prs.rs", "git merge-base --is-ancestor {}", 1, "the helper's refusal text"),
+        ("land_prs.rs", "parts.parents.as_slice()", 1, "inside carries: the tree decides"),
+        ("land_prs.rs", "self.is_ancestor(m, tip)", 1, "landed_as: on the trunk; carries decides content"),
+        ("land_prs.rs", "made.parents", 3, "a commit cake made is held to the one parent it was built on"),
+        ("land_prs.rs", "is_ancestor(became, &tip)", 1, "merged_by_cake: on the trunk; the tree is compared after"),
+        ("land_prs.rs", "(&self.git.0, sha)?.parents", 1, "merged_by_cake: the base it was built on; the tree is compared after"),
+        ("land_prs.rs", "(&self.git.0, became)?.parents", 1, "merged_by_cake: the tip it landed on; the tree is compared after"),
+        ("land_prs.rs", "is_ancestor(base, under)", 1, "merged_by_cake: the trunk moved forward; the tree is compared after"),
+        ("land_prs.rs", "is_ancestor(&became, onto)", 1, "landed_on_trunk: on the trunk; landed_as decides content"),
+        ("land_prs.rs", "(&self.git.0, head)?.parents", 1, "already-landed facts: the merge_tree result decides"),
+        ("land_prs.rs", "is_ancestor(parent, onto)", 1, "already-landed facts: the merge_tree result decides"),
+        ("land_prs.rs", "is_ancestor(h, head)", 1, "picks a stacked merge base; the built tree is what is signed"),
+        ("land_prs.rs", "is_ancestor(h, onto)", 1, "picks a stacked merge base; the built tree is what is signed"),
+        ("signed.rs", "is_ancestor(clone, old, new)", 1, "a push's fast-forward precondition"),
+        ("signed_commits.rs", ".parents", 5, "signing keeps each commit's parents; the made commit is held to them"),
+        ("stood.rs", "\"--parents\"", 1, "check_merge_stand: the merge plan's tree is compared after"),
+        ("stood.rs", "is_ancestor(repo, second, &tip)", 1, "check_merge_stand: the merge plan's tree is compared after"),
+        ("standing.rs", "--is-ancestor", 3, "whether origin already holds commits, before a push or an undo"),
+        ("watch.rs", "--is-ancestor", 1, "a push race: someone pushed after the stand"),
+    ];
+    let root = root();
+    let mut seen = vec![0usize; NAMED.len()];
+    let mut bad = Vec::new();
+    for rel in FILES {
+        let Ok(src) = fs::read_to_string(root.join(rel)) else {
+            bad.push(format!("{rel}: not found (moved? update FILES)"));
+            continue;
+        };
+        for (i, line) in non_test_lines(&src).iter().enumerate() {
+            if !SHAPES.iter().any(|s| line.contains(s)) {
+                continue;
+            }
+            match NAMED
+                .iter()
+                .position(|(f, text, ..)| rel.ends_with(&format!("/{f}")) && line.contains(text))
+            {
+                Some(k) => seen[k] += 1,
+                None => bad.push(format!("{rel}:{}: {}", i + 1, line.trim())),
+            }
+        }
+    }
+    for (k, (f, text, n, _)) in NAMED.iter().enumerate() {
+        if seen[k] != *n {
+            bad.push(format!("{f}: `{text}` is at {} line(s), named for {n}", seen[k]));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "ancestry or parents read on a land path outside the named sites (decide by the tree, through land_prs's carries, or name the site with why): {bad:#?}"
+    );
+}
