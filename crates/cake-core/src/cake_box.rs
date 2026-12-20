@@ -907,7 +907,10 @@ mod tests {
         assert_eq!(job_status(path, "job")?.lines().count(), 41);
         let whole = job_log(path, "job")?;
         assert_eq!(whole.lines().count(), 301);
-        assert!(whole.starts_with("job: exit 3\nline 0\n") && whole.ends_with("line 299"));
+        assert!(
+            whole.starts_with("job: exit 3, the command's own\nline 0\n")
+                && whole.ends_with("line 299")
+        );
         assert_eq!(worker(path, &["log", "job"])?, Some(whole));
         Ok(())
     }
