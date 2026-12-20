@@ -362,6 +362,40 @@ pub fn ancestor(repo: &Path, old: &str, new: &str) -> Result<Option<bool>> {
     })
 }
 
+/// Brings what `place` holds under `spec` into `repo`: one fetch, through the one fetch wrapper
+/// and the transport git, with no tags. `place` is a remote's name or a URL. A place or a spec
+/// that could be read as an option, and a spec that forces, are refused. `cake queue drain`
+/// brings a queued head, and origin's head for its branch, with this.
+pub fn bring(repo: &Path, place: &str, spec: &str) -> Result<()> {
+    if place.is_empty() || place.starts_with('-') || spec.starts_with('-') || spec.starts_with('+') {
+        bail!("`{place}` `{spec}` is not a place and a ref to bring; nothing was read");
+    }
+    git_remote(repo, &cake_core::git_guard::fetch(&["--no-tags", "--", place, spec]))?;
+    Ok(())
+}
+
+/// The refs `place` holds that match `patterns`, as `(name, id)`, by the transport git. Every
+/// line of the answer must be a whole object id and a name: one that is not is an error, never
+/// skipped.
+pub fn held(repo: &Path, place: &str, patterns: &[&str]) -> Result<Vec<(String, String)>> {
+    if place.is_empty() || place.starts_with('-') {
+        bail!("`{place}` is not a place to read; nothing was read");
+    }
+    let mut a = vec!["ls-remote", "--", place];
+    a.extend_from_slice(patterns);
+    let out = git_remote(repo, &a)?;
+    let mut refs = Vec::new();
+    for line in out.lines() {
+        match line.split_once('\t') {
+            Some((id, name)) if cake_core::queue::is_id(id) && !name.is_empty() => {
+                refs.push((name.to_string(), id.to_string()));
+            }
+            _ => bail!("{place} answered a line that is no object id and ref name: {line:?}; nothing was sent"),
+        }
+    }
+    Ok(refs)
+}
+
 /// `cake pr push`: the push half alone. Dry unless `apply`.
 pub fn push(o: PushOpts) -> Result<Pushed> {
     check("pr push", o)?.send()
