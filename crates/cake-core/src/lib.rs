@@ -14,6 +14,7 @@ pub mod git_guard;
 pub mod lock;
 pub mod mirror;
 pub mod names;
+pub mod pinned_head;
 pub mod pinned_tools;
 pub mod pinref;
 pub mod pins;

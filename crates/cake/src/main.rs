@@ -2419,6 +2419,44 @@ fn cake_main() -> Result<()> {
             let parent = cake_core::wip_on_base::check(&repo, &wip, &base, how)?;
             cake_core::redacted_println!("{wip} is one commit on {base} (its parent {parent})");
         }
+        Some("pinned") => {
+            // read-only (cake-core pinned_head.rs): does an intent or a Codex verdict name this head
+            let usage = "usage: cake pinned <full commit id> [--intents DIR] [--verdicts DIR] [--json]";
+            let Some(head) = args.get(1).filter(|a| !a.starts_with("--")) else {
+                bail!("{usage}");
+            };
+            valued(&args, "--intents")?;
+            valued(&args, "--verdicts")?;
+            let state = match std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
+                Some(s) => PathBuf::from(s),
+                None => match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+                    Some(h) => PathBuf::from(h).join(".local/state"),
+                    None => bail!("neither XDG_STATE_HOME nor HOME is set: {usage}"),
+                },
+            };
+            let mut src = cake_core::pinned_head::Sources::under(&state)?;
+            if args.iter().any(|a| a == "--intents") {
+                src.intents = PathBuf::from(arg(&args, "--intents", ""));
+            }
+            if args.iter().any(|a| a == "--verdicts") {
+                // every --verdicts DIR, in the order given
+                src.verdicts = args
+                    .windows(2)
+                    .filter(|w| w[0] == "--verdicts")
+                    .map(|w| PathBuf::from(&w[1]))
+                    .collect();
+            }
+            let pins = cake_core::pinned_head::pins(head, &src)?;
+            if as_json {
+                show(json!({"head": head, "pinned": !pins.is_empty(), "pins": pins}));
+            } else if pins.is_empty() {
+                println!("not pinned: no intent and no Codex PASS or REFUSED names {head}");
+            } else {
+                for p in &pins {
+                    println!("pinned: {} names {head}: {}", p.kind.text(), p.file.display());
+                }
+            }
+        }
         Some("where") => {
             // read-only (locate.rs): is this directory served, where is the plan, what is the wip, the next command
             let rep = locate::report(&repo, &targets_of(&args))?;
