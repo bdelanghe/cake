@@ -292,8 +292,8 @@ pub fn named_plain_push_args<S: AsRef<str>>(
 ) -> Result<Vec<String>> {
     refuse(what, branch, trunks)?;
     if branch.is_empty()
-        || branch.starts_with(['-', '+'])
-        || branch.contains(|c: char| c == ':' || c.is_whitespace())
+        || branch.starts_with('-')
+        || branch.contains(|c: char| c == ':' || c == '+' || c.is_whitespace())
     {
         bail!("{what}: `{branch}` is not a branch to push to; nothing was sent");
     }
@@ -307,8 +307,8 @@ pub fn named_plain_push_args<S: AsRef<str>>(
         bail!("{what}: `{}` is not a remote to push to; nothing was sent", crate::seal::redact(remote));
     }
     if source.is_empty()
-        || source.starts_with(['-', '+'])
-        || source.contains(|c: char| c == ':' || c.is_whitespace())
+        || source.starts_with('-')
+        || source.contains(|c: char| c == ':' || c == '+' || c.is_whitespace())
     {
         bail!("{what}: `{source}` is not a commit or a ref to push; nothing was sent");
     }
@@ -1013,6 +1013,29 @@ mod tests {
         }
         for url in ["", "--upload-pack=x", "origin x"] {
             assert!(plain_push_args("pr push", &s, url, "feat/x", &["main"]).is_err(), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn a_named_plain_push_refuses_a_plus_a_refspec_or_an_option_anywhere() {
+        let remote = "ssh://box/home/u/r.git";
+        let a = named_plain_push_args("box push", remote, "scratch/x", "HEAD", &["main"]).unwrap();
+        assert_eq!(a.last().map(String::as_str), Some("HEAD:refs/heads/scratch/x"));
+        assert!(!a.iter().any(|x| x.contains('+') || x.contains("force") || x.contains("lease")), "{a:?}");
+        for branch in ["main", "wip/bob", "", "+scratch/x", "scra+tch/x", "scratch/x+", "scratch/x:refs/heads/main", "-f", "scratch/x --force"] {
+            assert!(
+                named_plain_push_args("box push", remote, branch, "HEAD", &["main"]).is_err(),
+                "{branch:?} was not refused"
+            );
+        }
+        for source in ["", "+HEAD", "HE+AD", "HEAD+", "HEAD:refs/heads/main", "--all", "HEAD x"] {
+            assert!(
+                named_plain_push_args("box push", remote, "scratch/x", source, &["main"]).is_err(),
+                "{source:?} was not refused"
+            );
+        }
+        for remote in ["", "--upload-pack=x", "origin x"] {
+            assert!(named_plain_push_args("box push", remote, "scratch/x", "HEAD", &["main"]).is_err(), "{remote:?}");
         }
     }
 
