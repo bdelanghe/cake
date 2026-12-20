@@ -330,3 +330,23 @@ fn pr_open_apply_on_a_new_branch_pushes_with_no_force_or_lease_and_the_same_body
         serde_json::json!({"head": "bump", "base": "main", "title": "bump the lock", "body": "bumps the lock\n"})
     );
 }
+
+#[test]
+fn an_apply_in_a_flags_value_or_a_flag_given_twice_sends_nothing() {
+    let w = world();
+    let before = w.origin_refs();
+    for more in [
+        &["--base", "--apply"][..],
+        &["--repo", "--apply"],
+        &["--remote", "--apply"],
+        &["--github", "--apply"],
+        &["--apply", "--apply"],
+        &["--base", "main", "--base", "main", "--apply"],
+    ] {
+        let o = w.push("o/r", "bump", more);
+        assert!(!o.status.success(), "{more:?}: {}", text(&o));
+        assert!(text(&o).contains("nothing was"), "{more:?}: {}", text(&o));
+    }
+    assert_eq!(w.origin_refs(), before);
+    assert_eq!(w.origin_has("bump"), None);
+}

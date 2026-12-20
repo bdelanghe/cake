@@ -1163,11 +1163,6 @@ const CALLER_REPO_FIRST: &[&str] = &["plan", "verify-signed", "apply"];
 
 fn cake_main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // every verb but the box, whose words go on to another program: a flag is never read from
-    // another flag's value, so `--title --apply` is no `--apply` (cli::no_flag_as_value)
-    if !matches!(args.first().map(String::as_str), Some("box" | "__box-worker")) {
-        cli::no_flag_as_value(&args)?;
-    }
     // `cake land`, every form: every git cake-core's tree.rs runs in this process (the plan read
     // or derived, the restack) is the pinned git, sealed (pinned_tools)
     if args.first().map(String::as_str) == Some("land") {
