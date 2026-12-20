@@ -679,3 +679,36 @@ fn a_flag_of_the_stand_itself_is_refused_with_push() {
     assert!(text(&o).contains("needs --github-repo"), "{}", text(&o));
     assert_eq!(w.origin_refs(), before);
 }
+
+#[test]
+fn a_wip_a_live_sign_pins_is_not_pushed() {
+    let w = stood();
+    let old = w.origin_wip();
+    let pins = w.t.path().join("pins");
+    std::fs::create_dir_all(&pins).unwrap();
+    std::fs::write(
+        pins.join("abcdef012345.json"),
+        format!(
+            r#"{{"v":1,"sign":"abcdef012345","state":"approved","pins":[{{"repo":"o/r","pr":1,"branch":"wip/bob","head":"{old}"}}],"at":"2026-12-19T05:00:00Z","expires_at":"2099-01-01T00:00:00Z"}}"#
+        ),
+    )
+    .unwrap();
+    let before = w.origin_refs();
+    // a dry run says it would be refused, and so does --apply
+    for more in [&["--github-repo", "o/r"][..], &["--github-repo", "o/r", "--apply"][..]] {
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(&w.work)
+            .args(["stand", "--push", "--json"])
+            .args(more)
+            .args(["--repo", "."])
+            .env("CAKE_GH", &w.gh)
+            .env("CAKE_SIGN_PINS", &pins)
+            .envs(ENV)
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{}", text(&o));
+        assert!(text(&o).contains("is pinned by sign abcdef012345"), "{}", text(&o));
+        assert_eq!(w.origin_refs(), before, "nothing was sent");
+        assert_eq!(w.origin_wip(), old);
+    }
+}

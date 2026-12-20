@@ -1088,3 +1088,41 @@ fn an_opted_in_empathic_wip_is_neither_pushed_nor_watched() {
     assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), was);
     assert!(calls(&w).is_empty(), "{}", calls(&w));
 }
+
+/// A slice branch a live sign pins is not pushed by the watch: the pass fails (the watch itself
+/// goes on, as for any failed entry) with the refusal, and origin has no slice branch.
+#[test]
+fn a_slice_branch_a_live_sign_pins_is_not_pushed() {
+    let w = world();
+    let t = targets(&w, "o/r", true);
+    let pins = w.root.join("pins");
+    std::fs::create_dir_all(&pins).unwrap();
+    std::fs::write(
+        pins.join("abcdef012345.json"),
+        r#"{"v":1,"sign":"abcdef012345","state":"approved","pins":[{"repo":"o/r","pr":1,"branch":"stack/1-one","head":"0123456789abcdef0123456789abcdef01234567"}],"at":"2026-12-19T05:00:00Z","expires_at":"2099-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.work)
+        .env("XDG_STATE_HOME", NO_STATE)
+        .env("CAKE_GH", &w.gh)
+        .env("CAKE_SIGN_PINS", &pins)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["watch", "--targets", t.to_str().unwrap(), "--state"])
+        .arg(w.root.join("state"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(said.contains("is pinned by sign abcdef012345"), "{said}");
+    assert!(
+        !heads(&w).contains("refs/heads/stack/"),
+        "no slice branch was sent: {}",
+        heads(&w)
+    );
+    assert_eq!(calls(&w).matches("-X POST repos/o/r/pulls").count(), 0, "{}", calls(&w));
+}

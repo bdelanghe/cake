@@ -598,6 +598,8 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         lease: &lease,
         source: &local,
     };
+    // no push moves a branch a live sign pins (cake_core::sign_lock); a dry run says so too
+    cake_core::sign_lock::refuse("stand --push", &gr, wip, &lease, None)?;
     let args = if is_wip {
         cake_core::trunk::wip_push_args("stand --push", &push, &trunks)?
     } else {
