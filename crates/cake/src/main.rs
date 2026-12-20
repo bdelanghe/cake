@@ -2210,7 +2210,7 @@ fn main() -> Result<()> {
         }
         Some("queue") => {
             // the patch queue (queue.rs): init, receive, push, list
-            queue::run(&args, as_json)?;
+            queue::run(&args)?;
         }
         Some("where") => {
             // read-only (locate.rs): is this directory served, where is the plan, what is the wip, the next command

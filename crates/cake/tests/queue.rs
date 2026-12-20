@@ -170,3 +170,129 @@ fn a_dry_run_sends_nothing_and_github_a_trunk_and_a_wip_are_never_queued() {
     }
     assert_eq!(list(&w).as_array().unwrap().len(), 0);
 }
+
+fn fails(o: Output) -> String {
+    assert!(
+        !o.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn push_to(w: &World, to: &str, topic: &str) -> Output {
+    let repo = path(&w.work);
+    cake(
+        w,
+        &[
+            "queue", "push", "--repo", repo, "--to", to, "--lane", "cake", "--topic", topic,
+            "--apply",
+        ],
+    )
+}
+
+#[test]
+fn a_flag_is_read_only_in_its_place() {
+    let w = world();
+    commit(&w, "a");
+    let (repo, to) = (path(&w.work), path(&w.queue));
+    let head = ["queue", "push", "--repo", repo, "--to", to, "--lane", "cake"];
+    // `--apply` where a value belongs is a flag without a value, and it enables nothing; a
+    // flag given twice and a word that is no flag are errors too
+    for tail in [
+        vec!["--topic", "--apply"],
+        vec!["--topic", "t", "--base", "--apply"],
+        vec!["--topic", "t", "--apply", "--apply"],
+        vec!["--topic", "t", "--topic", "u", "--apply"],
+        vec!["--topic", "t", "--apply", "now"],
+    ] {
+        let args: Vec<&str> = head.iter().copied().chain(tail.iter().copied()).collect();
+        let said = fails(cake(&w, &args));
+        assert!(said.contains("nothing was done"), "{tail:?}: {said}");
+    }
+    assert_eq!(list(&w).as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn the_place_is_resolved_and_asked_before_anything_is_sent() {
+    let w = world();
+    let head = commit(&w, "a");
+    // a remote's name for the queue is the queue
+    ok(git(&w, &["remote", "add", "q", path(&w.queue)]));
+    ok(push_to(&w, "q", "named"));
+    assert_eq!(list(&w)[0]["head"], head.as_str());
+    // a remote's name, and a rewritten URL, for GitHub are GitHub
+    ok(git(&w, &["remote", "add", "hub", "https://github.com/o/r.git"]));
+    ok(git(&w, &["config", "url.https://github.com/.insteadOf", "hub:"]));
+    for to in ["hub", "hub:o/r.git"] {
+        let said = fails(push_to(&w, to, "t"));
+        assert!(said.contains("is GitHub"), "{to}: {said}");
+    }
+    // a repository without the mark is not a queue
+    let plain = w.root.join("plain.git");
+    ok(git(&w, &["init", "-q", "--bare", path(&plain)]));
+    let said = fails(push_to(&w, path(&plain), "t"));
+    assert!(said.contains("is not a cake queue"), "{said}");
+    // a push rewrite would send the push elsewhere than the reads
+    let key = format!("url.{}.pushInsteadOf", path(&plain));
+    ok(git(&w, &["config", &key, path(&w.queue)]));
+    let said = fails(push_to(&w, path(&w.queue), "t"));
+    assert!(said.contains("pushinsteadof"), "{said}");
+    assert_eq!(list(&w).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn the_hooks_hold_under_another_hooks_path_and_only_a_commit_is_queued() {
+    let w = world();
+    // the user's configuration names another hooks directory: the queue's own still run
+    let elsewhere = w.root.join("no-hooks");
+    std::fs::write(
+        w.root.join("home").join(".gitconfig"),
+        format!("[core]\n\thooksPath = {}\n", path(&elsewhere)),
+    )
+    .unwrap();
+    commit(&w, "a");
+    let to = path(&w.queue);
+    let branch = git(&w, &["push", "-q", to, "HEAD:refs/heads/x"]);
+    assert!(!branch.status.success());
+    // a tag and a tree are not commits
+    ok(git(&w, &["tag", "-a", "v1", "-m", "v1"]));
+    for what in ["refs/tags/v1:refs/queue/cake/tagged", "HEAD^{tree}:refs/queue/cake/tree"] {
+        assert!(!git(&w, &["push", "-q", to, what]).status.success(), "{what}");
+    }
+    assert_eq!(list(&w).as_array().unwrap().len(), 0);
+    // and a commit still is
+    ok(push(&w, "cake", "t"));
+    assert_eq!(list(&w).as_array().unwrap().len(), 1);
+    // the queue's own setting, moved away: the listing says the rules do not hold
+    ok(git(&w, &["--git-dir", to, "config", "core.hooksPath", path(&elsewhere)]));
+    let o = cake(&w, &["queue", "list", "--dir", to, "--json"]);
+    assert!(fails(o).contains("does not hold its rules"));
+}
+
+#[test]
+fn a_head_the_log_does_not_record_is_listed_as_unlogged() {
+    let w = world();
+    commit(&w, "a");
+    ok(push(&w, "cake", "t"));
+    assert_eq!(list(&w)[0]["state"], "queued");
+    std::fs::write(w.queue.join("queue.jsonl"), "").unwrap();
+    let rows = list(&w);
+    assert_eq!(rows[0]["state"], "unlogged");
+    assert_eq!(rows[0]["base"], serde_json::Value::Null);
+}
+
+#[test]
+fn a_topic_another_lane_claimed_is_refused_before_any_ref_is_there() {
+    // what a push meets when another lane's push is between its check and its ref
+    let w = world();
+    commit(&w, "a");
+    std::fs::create_dir_all(w.queue.join("claims")).unwrap();
+    std::fs::write(w.queue.join("claims").join("t"), "home\n").unwrap();
+    let said = fails(push(&w, "cake", "t"));
+    assert!(said.contains("the lane `home`"), "{said}");
+    assert_eq!(list(&w).as_array().unwrap().len(), 0);
+    // the claim is still the other lane's
+    let claim = std::fs::read_to_string(w.queue.join("claims").join("t")).unwrap();
+    assert_eq!(claim, "home\n");
+}
