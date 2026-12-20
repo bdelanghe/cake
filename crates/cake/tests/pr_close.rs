@@ -52,6 +52,7 @@ fn world() -> W {
         &format!(
             "#!/bin/sh\nroot='{root}'\necho \"gh $*\" >> \"$root/calls.log\"\ncase \"$*\" in\n\
              *'PATCH repos/me/app/pulls/7 '*) cat > \"$root/patched.json\"; cat \"$root/answer\" ;;\n\
+             *'POST repos/me/app/issues/7/comments '*) cat > \"$root/commented.json\"; cat \"$root/comment_answer\" ;;\n\
              *'GET user -i'*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n{{\"login\":\"me\"}}' ;;\n\
              {r7}{r8}{r9}{r10}{r12}\
              *'GET repos/me/app/pulls/13 -i'*) cat > /dev/null; printf '%s' 'HTTP/2.0 200 OK\n\n{{\"number\":13,\"state\":\"open\",\"title\":\"a change\",\"base\":{{\"repo\":{{\"full_name\":\"me/app\"}}}}}}' ;;\n\
@@ -216,4 +217,69 @@ fn a_log_that_cannot_be_written_means_nothing_is_sent() {
     assert!(!o.status.success(), "{}", text(&o));
     assert!(text(&o).contains("nothing was sent"), "{}", text(&o));
     assert!(!w.calls().contains("PATCH"), "{}", w.calls());
+}
+
+/// The answer GitHub gives for the comment posted on pull request 7.
+const COMMENTED: &str = r#"{"body":"closed in favour of #6","issue_url":"https://api.github.com/repos/me/app/issues/7","html_url":"https://github.com/me/app/pull/7#issuecomment-1"}"#;
+
+impl W {
+    /// What the stand-in answers the comment's POST with.
+    fn comment_answer(&self, status: &str, json: &str) {
+        std::fs::write(self.t.path().join("comment_answer"), format!("HTTP/2.0 {status}\n\n{json}")).unwrap();
+    }
+
+    fn commented(&self) -> Option<serde_json::Value> {
+        let s = std::fs::read_to_string(self.t.path().join("commented.json")).ok()?;
+        Some(serde_json::from_str(&s).unwrap())
+    }
+}
+
+#[test]
+fn a_dry_run_with_a_comment_posts_nothing() {
+    let w = world();
+    let o = w.cake(&["me/app#7", "--head", HEAD, "--why", "superseded", "--comment", "closed in favour of #6"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("would comment first: POST /repos/me/app/issues/7/comments"), "{}", text(&o));
+    assert!(!w.calls().contains("POST"), "{}", w.calls());
+    assert!(!w.calls().contains("PATCH"), "{}", w.calls());
+    assert!(!w.log.exists());
+}
+
+#[test]
+fn apply_with_a_comment_posts_it_first_then_closes() {
+    let w = world();
+    w.comment_answer("201 Created", COMMENTED);
+    w.answer("200 OK", CLOSED);
+    let o = w.cake(&["me/app#7", "--head", HEAD, "--why", "superseded", "--comment", "closed in favour of #6", "--apply"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(w.commented().unwrap(), serde_json::json!({ "body": "closed in favour of #6" }));
+    assert_eq!(w.patched().unwrap(), serde_json::json!({ "state": "closed" }));
+    let calls = w.calls();
+    let (post, patch) = (calls.find("POST").unwrap(), calls.find("PATCH").unwrap());
+    assert!(post < patch, "{calls}");
+    assert_eq!(calls.matches("POST").count(), 1, "{calls}");
+    assert!(!calls.contains("DELETE"), "{calls}");
+    assert_eq!(w.steps(), ["asking", "commented", "closed"]);
+    assert!(text(&o).contains("commented on me/app#7: https://github.com/me/app/pull/7#issuecomment-1"), "{}", text(&o));
+}
+
+#[test]
+fn a_comment_that_fails_closes_nothing() {
+    for (status, json, why) in [
+        ("403 Forbidden", r#"{"message":"Resource not accessible"}"#, "may or may not have the comment now, and it was not closed"),
+        ("200 OK", COMMENTED, "may or may not have the comment now"),
+        ("201 Created", r#"{"body":"other","issue_url":"https://api.github.com/repos/me/app/issues/7","html_url":"https://github.com/me/app/pull/7#issuecomment-1"}"#, "not the one sent"),
+        ("201 Created", r#"{"body":"closed in favour of #6","issue_url":"https://api.github.com/repos/me/app/issues/77","html_url":"https://github.com/me/app/pull/77#issuecomment-1"}"#, "not me/app#7"),
+        ("201 Created", r#"{"body":"closed in favour of #6","issue_url":"https://evil.example/repos/me/app/issues/7","html_url":"x"}"#, "not me/app#7"),
+        ("201 Created", r#"{"body":"closed in favour of #6","issue_url":"https://api.github.com/repos/me/app/issues/7"}"#, "named no html_url"),
+    ] {
+        let w = world();
+        w.comment_answer(status, json);
+        w.answer("200 OK", CLOSED);
+        let o = w.cake(&["me/app#7", "--head", HEAD, "--why", "x", "--comment", "closed in favour of #6", "--apply"]);
+        assert!(!o.status.success(), "{status} {json}: {}", text(&o));
+        assert!(text(&o).contains(why), "{status} {json}: {}", text(&o));
+        assert!(!w.calls().contains("PATCH"), "{status} {json}: {}", w.calls());
+        assert_eq!(w.steps(), ["asking", "failed"], "{status} {json}");
+    }
 }

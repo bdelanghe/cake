@@ -1,6 +1,10 @@
-//! `cake pr close <owner>/<repo>#<number> --head SHA --why TEXT [--github gh] [--log FILE]
-//! [--apply]`: close one open pull request without merging it, and nothing else: no comment, no
+//! `cake pr close <owner>/<repo>#<number> --head SHA --why TEXT [--comment TEXT] [--github gh]
+//! [--log FILE] [--apply]`: close one open pull request without merging it, and nothing else: no
 //! branch deleted, no label. Dry by default; `--apply` closes it.
+//!
+//! With `--comment`, one comment is posted on the pull request first, and the close is asked for
+//! only once GitHub has answered that the comment is there. A comment that fails means nothing is
+//! closed. The comment is the readers' word; `--why` is the log's.
 //!
 //! The close is pinned to a head: `--head` is the full commit the caller read the pull request
 //! at, and a pull request whose head is another commit by now is refused. Every read fails
@@ -17,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::cli::flags;
 
-pub(crate) const USAGE: &str = "usage: cake pr close <owner>/<repo>#<number> --head SHA --why TEXT [--github gh] [--log FILE] [--apply]";
+pub(crate) const USAGE: &str = "usage: cake pr close <owner>/<repo>#<number> --head SHA --why TEXT [--comment TEXT] [--github gh] [--log FILE] [--apply]";
 
 /// What the command line asks for.
 pub(crate) struct Asked {
@@ -26,6 +30,8 @@ pub(crate) struct Asked {
     pub number: u64,
     pub head: String,
     pub why: String,
+    /// the comment posted before the close, if one is asked for
+    pub comment: Option<String>,
     pub github: Option<String>,
     pub log: Option<String>,
     pub apply: bool,
@@ -64,7 +70,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Asked> {
     let f = flags(
         args,
         3,
-        &["--head", "--why", "--github", "--log"],
+        &["--head", "--why", "--comment", "--github", "--log"],
         &["--apply"],
         USAGE,
     )?;
@@ -86,12 +92,20 @@ pub(crate) fn parse(args: &[String]) -> Result<Asked> {
     let Some(why) = f.get("--why").map(str::trim).filter(|w| !w.is_empty()) else {
         bail!("--why is needed: the log says why each pull request was closed; nothing was done. {USAGE}");
     };
+    let comment = match f.get("--comment") {
+        None => None,
+        Some(c) if c.trim().is_empty() => {
+            bail!("--comment is given with no text; nothing was done. {USAGE}")
+        }
+        Some(c) => Some(c.to_string()),
+    };
     Ok(Asked {
         owner: owner.to_string(),
         name: name.to_string(),
         number: n,
         head: head.to_string(),
         why: why.to_string(),
+        comment,
         github: f.get("--github").map(String::from),
         log: f.get("--log").map(String::from),
         apply: f.has("--apply"),
@@ -109,6 +123,8 @@ pub(crate) struct Plan {
     pub body: Value,
     /// the pull request's title, for the dry run and the log
     pub title: String,
+    /// with `--comment`: the comment's request path and body, sent before the close
+    pub comment: Option<(String, Value)>,
 }
 
 fn get(github: &str, path: &str) -> Result<(u16, Value)> {
@@ -171,6 +187,10 @@ pub(crate) fn check(github: &str, a: &Asked) -> Result<Plan> {
         number: a.number,
         // the state, and nothing else
         path: format!("/repos/{full_name}/pulls/{}", a.number),
+        // a pull request's comments are its issue's
+        comment: a.comment.as_ref().map(|c| {
+            (format!("/repos/{full_name}/issues/{}/comments", a.number), json!({ "body": c }))
+        }),
         full_name,
         body: json!({ "state": "closed" }),
         title,
@@ -212,7 +232,47 @@ pub(crate) fn close(github: &str, p: &Plan) -> Result<String> {
     }
 }
 
-/// One log line: who, what, why and which step (`asking`, `closed` or `failed`).
+/// Post the one comment and hold GitHub's answer to what was asked. Returns the comment's page.
+/// An answer that is not a 201 with this body, on this pull request, is an error that says the
+/// comment may be there all the same and that nothing was closed.
+pub(crate) fn comment(github: &str, p: &Plan, path: &str, body: &Value) -> Result<String> {
+    let at = format!("{}#{}", p.full_name, p.number);
+    let unsure = format!(
+        "{at} may or may not have the comment now, and it was not closed: read it before asking again"
+    );
+    let (status, v) = cake_gh::client::send(
+        github,
+        &cake_gh::Request {
+            method: "POST".into(),
+            path: path.to_string(),
+            body: body.clone(),
+            slice: None,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("POST {path} did not answer ({e:#}); {unsure}"))?;
+    if status != 201 {
+        let said = v["message"].as_str().unwrap_or("no message");
+        bail!("POST {path} -> {status} ({said}); {unsure}");
+    }
+    if v["body"] != body["body"] {
+        bail!("POST {path} -> 201, but the comment's body is not the one sent; {unsure}");
+    }
+    // the issue a comment is on is named only by its API link
+    let on = format!("/repos/{}/issues/{}", p.full_name, p.number);
+    match v["issue_url"].as_str() {
+        Some(u)
+            if u
+                .strip_prefix("https://api.github.com")
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(&on)) => {}
+        _ => bail!("POST {path} -> 201, but for {}, not {at}; {unsure}", v["issue_url"]),
+    }
+    match v["html_url"].as_str() {
+        Some(u) if !u.is_empty() => Ok(u.to_string()),
+        _ => bail!("POST {path} -> 201, but the answer named no html_url; {unsure}"),
+    }
+}
+
+/// One log line: who, what, why and which step (`asking`, `commented`, `closed` or `failed`).
 fn entry(a: &Asked, p: &Plan, at: u64, step: &str, more: Value) -> String {
     json!({
         "at": at,
@@ -255,6 +315,9 @@ pub(crate) fn run(args: &[String], append: &dyn Fn(&str, &str) -> Result<()>) ->
         plan.body
     );
     if !a.apply {
+        if let Some((path, body)) = &plan.comment {
+            cake_core::redacted_println!("would comment first: POST {path} {body}");
+        }
         cake_core::redacted_println!("would close {what}");
         cake_core::redacted_println!("dry run. To act: add --apply");
         return Ok(());
@@ -275,9 +338,24 @@ pub(crate) fn run(args: &[String], append: &dyn Fn(&str, &str) -> Result<()>) ->
         .as_secs();
     append(log, &entry(&a, &plan, at, "asking", Value::Null))
         .map_err(|e| anyhow::anyhow!("the log {log} could not be written ({e:#}); nothing was sent"))?;
+    let mut said = Value::Null;
+    if let Some((path, body)) = &plan.comment {
+        match comment(&github, &plan, path, body) {
+            Ok(page) => {
+                said = Value::String(page.clone());
+                append(log, &entry(&a, &plan, at, "commented", json!({ "comment_url": page })))
+                    .map_err(|e| anyhow::anyhow!("{}#{} has the comment ({page}) and was not closed: the log {log} could not be written: {e:#}", plan.full_name, plan.number))?;
+                cake_core::redacted_println!("commented on {}#{}: {page}", plan.full_name, plan.number);
+            }
+            Err(e) => {
+                let _ = append(log, &entry(&a, &plan, at, "failed", json!({ "error": format!("{e:#}") })));
+                return Err(e);
+            }
+        }
+    }
     match close(&github, &plan) {
         Ok(page) => {
-            append(log, &entry(&a, &plan, at, "closed", json!({ "html_url": page })))
+            append(log, &entry(&a, &plan, at, "closed", json!({ "html_url": page, "comment_url": said })))
                 .map_err(|e| anyhow::anyhow!("{}#{} was closed ({page}), but the log {log} could not be written: {e:#}", plan.full_name, plan.number))?;
             cake_core::redacted_println!("closed {}#{}, not merged: {page}", plan.full_name, plan.number);
             cake_core::redacted_println!("logged in {log}");
@@ -313,7 +391,9 @@ mod tests {
         let a = parse(&words(&format!("pr close o/n#7 --head {HEAD} --why superseded"))).unwrap();
         assert!(!a.apply && a.number == 7 && a.owner == "o" && a.name == "n");
         let a = parse(&words(&format!("pr close o/n#7 --head {HEAD} --why superseded --apply"))).unwrap();
-        assert!(a.apply);
+        assert!(a.apply && a.comment.is_none());
+        let a = parse(&words(&format!("pr close o/n#7 --head {HEAD} --why superseded --comment bye"))).unwrap();
+        assert!(!a.apply && a.comment.as_deref() == Some("bye"));
         for bad in [
             format!("pr close o/n#7 --head 0123456 --why x"),
             format!("pr close o/n#7 --head {} --why x", HEAD.to_uppercase()),
@@ -322,7 +402,9 @@ mod tests {
             format!("pr close o/n#7 --head {HEAD} --why --apply"),
             format!("pr close o/n#7 --head --apply --why x"),
             format!("pr close o/n#7 --head {HEAD} --why x --apply --apply"),
-            format!("pr close o/n#7 --head {HEAD} --why x --comment bye"),
+            format!("pr close o/n#7 --head {HEAD} --why x --comment"),
+            format!("pr close o/n#7 --head {HEAD} --why x --comment --apply"),
+            format!("pr close o/n#7 --head {HEAD} --why x --delete-branch"),
             format!("pr close o/n --head {HEAD} --why x"),
             format!("pr close n#7 --head {HEAD} --why x"),
             format!("pr close o/n#0 --head {HEAD} --why x"),
