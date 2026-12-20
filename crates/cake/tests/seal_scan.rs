@@ -496,3 +496,149 @@ fn land_decisions_read_ancestry_only_at_named_sites() {
         "ancestry or parents read on a land path outside the named sites (decide by the tree, through land_prs's carries, or name the site with why): {bad:#?}"
     );
 }
+
+/// The non-test body of the `fn name` in `lines` (from its line to the first line that closes at
+/// its indent), joined; empty when there is no such fn.
+fn fn_body(lines: &[String], name: &str) -> String {
+    let open = format!("fn {name}(");
+    let Some(at) = lines.iter().position(|l| l.contains(&open)) else {
+        return String::new();
+    };
+    let indent = lines[at].len() - lines[at].trim_start().len();
+    let close = format!("{}}}", " ".repeat(indent));
+    let end = lines[at..]
+        .iter()
+        .position(|l| l.starts_with(&close) && l.trim() == "}")
+        .map_or(lines.len(), |k| at + k + 1);
+    lines[at..end].join("\n")
+}
+
+/// F8d: no value cake prints or keeps reaches its sink unredacted, by construction at the sinks.
+/// Every printed line goes through `cake_core::seal::emit` (the `redacted_*print*` macros), so
+/// this fails on any raw `println!`, `print!`, `eprintln!`, `eprint!` or `dbg!` in non-test code,
+/// on a direct `std::io::stdout()`/`stderr()` handle or an inherited stdout or stderr anywhere but
+/// the named redacting writers, and on a file opened for writing in crate cake whose writer is not
+/// named below: a persisted record or line is named as redacting (and its body must call
+/// `seal::redact`/`redact_json`/`redacted_json`) or with why no outside value reaches it. Anchors
+/// hold the type and the final printer: the stop's detail and the run's reason are
+/// `seal::Redacted`, the run record is `redact_json`ed, and `fn main`'s error is redacted.
+#[test]
+fn every_print_and_persisted_record_passes_through_redaction() {
+    // (file, how many, why the raw macro is there)
+    const RAW_PRINT_OK: &[(&str, usize, &str)] = &[
+        (
+            "crates/cake-sign/src/serve.rs",
+            2,
+            "cake-sign has no cake-core dependency; the lines say a sign request's id and cake's own queued text, never git's or GitHub's words",
+        ),
+        ("crates/cake-gh-gen/src/main.rs", 2, "build-time code generator, not shipped and run on no landing"),
+    ];
+    // (file, text on the line, why that handle is a redacting sink)
+    const HANDLES_OK: &[(&str, &str, &str)] = &[
+        ("crates/cake-core/src/seal.rs", "std::io::stdout().lock()", "`seal::emit`, after `redact`"),
+        ("crates/cake-core/src/seal.rs", "std::io::stderr().lock()", "`seal::emit`, after `redact`"),
+        ("crates/cake/src/cli.rs", "std::io::stdout().lock()", "`cli::out`, after `redact`"),
+        ("crates/cake/src/main.rs", "RedactingWriter::new(std::io::stderr())", "the signer's progress, through `RedactingWriter`"),
+        ("crates/cake-core/src/seal.rs", ".stdin(Stdio::inherit())", "stdin, not an output"),
+    ];
+    // (file, fn, None when it redacts, Some(why) when no outside value is written)
+    const WRITERS: &[(&str, &str, Option<&str>)] = &[
+        ("crates/cake/src/accept.rs", "append_audit", None),
+        ("crates/cake/src/land_prs.rs", "append_text", None),
+        ("crates/cake/src/main.rs", "append_line", None),
+        ("crates/cake/src/wip_push.rs", "append_line", None),
+        ("crates/cake/src/signed_delegated.rs", "receipt", None),
+        ("crates/cake/src/runs.rs", "write_atomic", Some("writes `Fields::json`, which is redacted (anchored below)")),
+        ("crates/cake/src/runs.rs", "claim", Some("creates the file empty")),
+        ("crates/cake/src/runs.rs", "claim_pair", Some("creates the files empty")),
+        ("crates/cake/src/runs.rs", "lock_repo", Some("a lock file: nothing is written")),
+        ("crates/cake/src/land_prs.rs", "take", Some("the state lock: writes this process's pid")),
+        ("crates/cake/src/standing.rs", "take", Some("the stand lock: writes this process's pid")),
+        ("crates/cake/src/hook.rs", "append", Some("the hook's own log of what an agent ran, on no land or plan path")),
+    ];
+    let mut bad = Vec::new();
+    let mut raw_seen = vec![0usize; RAW_PRINT_OK.len()];
+    let mut handle_seen = vec![0usize; HANDLES_OK.len()];
+    let mut writer_seen = vec![0usize; WRITERS.len()];
+    for (rel, f) in all_src_files() {
+        let lines = non_test_lines(&fs::read_to_string(&f).unwrap());
+        let text = lines.join("\n");
+        for mac in ["println!", "print!", "eprintln!", "eprint!", "dbg!"] {
+            for at in word_hits(&text, &mac[..mac.len() - 1]) {
+                if text[at + mac.len() - 1..].starts_with('!') {
+                    match RAW_PRINT_OK.iter().position(|(file, _, _)| rel == *file) {
+                        Some(k) => raw_seen[k] += 1,
+                        None => bad.push(format!("{rel}:{}: raw {mac} (use cake_core::redacted_{mac})", line_of(&text, at))),
+                    }
+                }
+            }
+        }
+        for (i, line) in lines.iter().enumerate() {
+            if ["io::stdout", "io::stderr", "Stdio::inherit", "io::Stdout", "io::Stderr"].iter().any(|h| line.contains(h)) {
+                match HANDLES_OK.iter().position(|(file, t, _)| rel == *file && line.contains(t)) {
+                    Some(k) => handle_seen[k] += 1,
+                    None => bad.push(format!("{rel}:{}: stdout or stderr outside the redacting sinks: {}", i + 1, line.trim())),
+                }
+            }
+            if rel.starts_with("crates/cake/src/") && line.contains("OpenOptions::new()") {
+                let owner = lines[..=i]
+                    .iter()
+                    .rev()
+                    .find_map(|l| {
+                        let (_, after) = l.split_once("fn ")?;
+                        let name: String = after.chars().take_while(|c| is_ident(*c)).collect();
+                        (!name.is_empty()).then_some(name)
+                    })
+                    .unwrap_or_default();
+                match WRITERS.iter().position(|(file, name, _)| rel == *file && owner == *name) {
+                    Some(k) => writer_seen[k] += 1,
+                    None => bad.push(format!("{rel}:{}: a file opened in fn {owner}, a writer not named as redacting", i + 1)),
+                }
+            }
+        }
+    }
+    for (k, (file, n, _)) in RAW_PRINT_OK.iter().enumerate() {
+        if raw_seen[k] != *n {
+            bad.push(format!("{file}: {} raw print(s), named for {n}", raw_seen[k]));
+        }
+    }
+    for (k, (file, t, _)) in HANDLES_OK.iter().enumerate() {
+        if handle_seen[k] != 1 {
+            bad.push(format!("{file}: `{t}` is at {} line(s), named for 1", handle_seen[k]));
+        }
+    }
+    let root = root();
+    for (k, (file, name, why)) in WRITERS.iter().enumerate() {
+        if writer_seen[k] == 0 {
+            bad.push(format!("{file}: fn {name} opens no file now; drop it from WRITERS"));
+        }
+        if why.is_none() {
+            let lines = non_test_lines(&fs::read_to_string(root.join(file)).unwrap());
+            let body = fn_body(&lines, name);
+            if !["seal::redact(", "redact_json(", "redacted_json("].iter().any(|r| body.contains(r)) {
+                bad.push(format!("{file}: fn {name} writes a persisted line without seal::redact"));
+            }
+        }
+    }
+    // anchors: the typed values and the last printer
+    let read = |f: &str| non_test_lines(&fs::read_to_string(root.join(f)).unwrap());
+    let land = read("crates/cake/src/land_prs.rs").join("\n");
+    if !land.contains("detail: cake_core::seal::Redacted,") {
+        bad.push("land_prs.rs: Stop.detail is no longer seal::Redacted".into());
+    }
+    let runs = read("crates/cake/src/runs.rs");
+    if !runs.join("\n").contains("reason: Option<cake_core::seal::Redacted>,") {
+        bad.push("runs.rs: Fields.reason is no longer seal::Redacted".into());
+    }
+    if !fn_body(&runs, "json").contains("redact_json(") {
+        bad.push("runs.rs: Fields::json no longer redact_jsons the record".into());
+    }
+    let main = read("crates/cake/src/main.rs");
+    if !fn_body(&main, "main").contains("seal::redact(") {
+        bad.push("main.rs: fn main prints the final error without seal::redact".into());
+    }
+    if !fn_body(&read("crates/cake/src/cli.rs"), "out").contains("seal::redact(") {
+        bad.push("cli.rs: out prints without seal::redact".into());
+    }
+    assert!(bad.is_empty(), "a printed or persisted value can reach its sink unredacted: {bad:#?}");
+}

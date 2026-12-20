@@ -383,13 +383,13 @@ pub fn run(args: &[String], path: &Path, now: u64, as_json: bool) -> Result<()> 
         order_file = Some(out);
     }
     if as_json {
-        println!(
+        cake_core::redacted_println!(
             "{}",
             json!({"repo": repo, "author": author, "prs": rows, "order_file": order_file})
         );
     } else {
         if rows.is_empty() {
-            println!("{repo}: no open PRs by {author}");
+            cake_core::redacted_println!("{repo}: no open PRs by {author}");
         }
         for row in &rows {
             let status = match row.status {
@@ -398,13 +398,13 @@ pub fn run(args: &[String], path: &Path, now: u64, as_json: bool) -> Result<()> 
                 Status::Stale => "stale (slice branch but head differs from the served slice)",
                 Status::Unbacked => "unbacked",
             };
-            println!(
+            cake_core::redacted_println!(
                 "{repo}#{} {} {} {status}",
                 row.number, row.branch, row.head_sha
             );
         }
         if let Some(file) = order_file {
-            println!("Unsigned recall order written to {file}");
+            cake_core::redacted_println!("Unsigned recall order written to {file}");
         }
     }
     Ok(())

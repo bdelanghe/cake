@@ -88,6 +88,182 @@ pub fn redact(text: &str) -> String {
     out
 }
 
+/// A value from outside cake (a URL, a remote, a host, git's or gh's or GitHub's words, a value
+/// the caller gave), held as its [`redact`]ed text only: the raw text is not kept, so neither its
+/// `Display`, its `Debug`, its `Serialize` nor any accessor can show it. Every stop, persisted
+/// reason and printed line on the land and plan paths carries one, or passes through a sink that
+/// makes one ([`emit`], [`redact_json`], [`RedactingWriter`]).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Redacted(String);
+
+impl Redacted {
+    /// `raw`, displayed, then [`redact`]ed; only that is kept.
+    pub fn new(raw: impl std::fmt::Display) -> Redacted {
+        Redacted(redact(&raw.to_string()))
+    }
+
+    /// The redacted text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Redacted {
+    fn from(raw: String) -> Redacted {
+        Redacted(redact(&raw))
+    }
+}
+
+impl From<&str> for Redacted {
+    fn from(raw: &str) -> Redacted {
+        Redacted(redact(raw))
+    }
+}
+
+impl std::ops::Deref for Redacted {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Redacted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl serde::Serialize for Redacted {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+/// Every string of `v` (object keys too) [`redact`]ed, in place: what a persisted record or a
+/// JSON line passes through before it is written.
+pub fn redact_json(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => *s = redact(s),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(redact_json),
+        serde_json::Value::Object(o) => {
+            let old = std::mem::take(o);
+            for (k, mut x) in old {
+                redact_json(&mut x);
+                o.insert(redact(&k), x);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// [`redact_json`] of a copy.
+pub fn redacted_json(v: &serde_json::Value) -> serde_json::Value {
+    let mut v = v.clone();
+    redact_json(&mut v);
+    v
+}
+
+/// Where [`emit`] writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sink {
+    Stdout,
+    Stderr,
+}
+
+/// The one printer of cake's own lines: `args` formatted, [`redact`]ed, then written to `sink`
+/// (and a newline when `newline`). The `redacted_*print*` macros are its only callers; a write
+/// that fails (a closed pipe) is dropped, never a panic.
+pub fn emit(sink: Sink, newline: bool, args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let mut text = redact(&args.to_string());
+    if newline {
+        text.push('\n');
+    }
+    let _ = match sink {
+        Sink::Stdout => {
+            let mut o = std::io::stdout().lock();
+            o.write_all(text.as_bytes()).and_then(|()| o.flush())
+        }
+        Sink::Stderr => std::io::stderr().lock().write_all(text.as_bytes()),
+    };
+}
+
+/// `println!`, through `seal::emit`: the line is `seal::redact`ed.
+#[macro_export]
+macro_rules! redacted_println {
+    () => { $crate::seal::emit($crate::seal::Sink::Stdout, true, format_args!("")) };
+    ($($t:tt)*) => { $crate::seal::emit($crate::seal::Sink::Stdout, true, format_args!($($t)*)) };
+}
+
+/// `print!`, through `seal::emit`: the text is `seal::redact`ed.
+#[macro_export]
+macro_rules! redacted_print {
+    ($($t:tt)*) => { $crate::seal::emit($crate::seal::Sink::Stdout, false, format_args!($($t)*)) };
+}
+
+/// `eprintln!`, through `seal::emit`: the line is `seal::redact`ed.
+#[macro_export]
+macro_rules! redacted_eprintln {
+    () => { $crate::seal::emit($crate::seal::Sink::Stderr, true, format_args!("")) };
+    ($($t:tt)*) => { $crate::seal::emit($crate::seal::Sink::Stderr, true, format_args!($($t)*)) };
+}
+
+/// `eprint!`, through `seal::emit`: the text is `seal::redact`ed.
+#[macro_export]
+macro_rules! redacted_eprint {
+    ($($t:tt)*) => { $crate::seal::emit($crate::seal::Sink::Stderr, false, format_args!($($t)*)) };
+}
+
+/// A writer that [`redact`]s what passes through it, a line at a time (a URL is never cut in two:
+/// text is held until its newline, or until [`std::io::Write::flush`] or the drop). For a callee
+/// that takes a `Write` to report on (`cake_sign::obtain`'s progress).
+pub struct RedactingWriter<W: std::io::Write> {
+    inner: W,
+    held: Vec<u8>,
+}
+
+impl<W: std::io::Write> RedactingWriter<W> {
+    pub fn new(inner: W) -> Self {
+        RedactingWriter { inner, held: Vec::new() }
+    }
+
+    fn put(&mut self, upto: usize) -> std::io::Result<()> {
+        let rest = self.held.split_off(upto);
+        let line = std::mem::replace(&mut self.held, rest);
+        self.inner.write_all(redact(&String::from_utf8_lossy(&line)).as_bytes())
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for RedactingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.held.extend_from_slice(buf);
+        while let Some(i) = self.held.iter().position(|b| *b == b'\n') {
+            self.put(i + 1)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.held.is_empty() {
+            let n = self.held.len();
+            self.put(n)?;
+        }
+        self.inner.flush()
+    }
+}
+
+impl<W: std::io::Write> Drop for RedactingWriter<W> {
+    fn drop(&mut self) {
+        let _ = std::io::Write::flush(self);
+    }
+}
+
 /// The URL a branch of `gh_repo` (`owner/name`) is pushed to and read from: built from the repo
 /// name alone, never from a remote name or from any repository's configuration.
 ///
@@ -461,6 +637,41 @@ fn run(mut c: Command, what: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `Redacted` keeps only the redacted text: Display, Debug, Serialize, `as_str`, the deref
+    /// and both `From`s all show it without the userinfo; a JSON record and a writer passed a URL
+    /// with its userinfo give it back without, a URL split across two writes included.
+    #[test]
+    fn a_redacted_value_and_every_redacting_sink_drop_a_urls_userinfo() {
+        let raw = "fetch https://user:secret@h.invalid/o/r.git failed";
+        let r = Redacted::new(raw);
+        let shown = [
+            r.to_string(),
+            format!("{r:?}"),
+            serde_json::to_string(&r).unwrap(),
+            r.as_str().to_string(),
+            (*r).to_string(),
+            Redacted::from(raw.to_string()).to_string(),
+            Redacted::from(raw).to_string(),
+        ];
+        for t in &shown {
+            assert!(!t.contains("secret") && t.contains("h.invalid/o/r.git"), "{t}");
+        }
+        let mut m = serde_json::Map::new();
+        m.insert("reason".into(), raw.into());
+        m.insert("list".into(), serde_json::json!([raw, 1, null]));
+        m.insert(raw.into(), serde_json::json!({"deep": raw}));
+        let v = redacted_json(&serde_json::Value::Object(m));
+        let t = v.to_string();
+        assert!(!t.contains("secret") && t.contains("h.invalid/o/r.git"), "{t}");
+
+        let mut w = RedactingWriter::new(Vec::new());
+        std::io::Write::write_all(&mut w, b"one https://user:sec").unwrap();
+        std::io::Write::write_all(&mut w, b"ret@h.invalid/x\ntwo https://a:b@h.invalid/z").unwrap();
+        std::io::Write::flush(&mut w).unwrap();
+        let out = String::from_utf8(w.inner.clone()).unwrap();
+        assert_eq!(out, "one https://h.invalid/x\ntwo https://h.invalid/z");
+    }
 
     #[test]
     fn a_refused_repository_name_or_object_id_is_printed_without_userinfo() {

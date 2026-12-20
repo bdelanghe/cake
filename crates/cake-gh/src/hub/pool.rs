@@ -171,7 +171,7 @@ impl Pool {
                 Some(self.auth(v, m.generation))
             }
             Err(why) => {
-                eprintln!(
+                cake_core::redacted_eprintln!(
                     "cake hub: pool {}: minting its token failed ({why}); its reads go under the user's token for now",
                     self.owner
                 );

@@ -105,7 +105,7 @@ fn run_gate(src: &Path, g: &str, scoped: Option<&Scoped>, tracked: &[String]) ->
     for c in crate::gate::parse(g)? {
         let what = format!("gate `{}`", c.run);
         let Some(cmd) = crate::gate::command(&c, scoped.map(|s| &s.changes))? else {
-            eprintln!(
+            crate::redacted_eprintln!(
                 "{}: {what} skipped: none of the slice's changed files is in its scope",
                 scoped.map(|s| s.slice.as_str()).unwrap_or("the slice")
             );

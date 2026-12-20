@@ -566,7 +566,7 @@ fn serve_pass(
     let mut bake = vec!["bake", "--apply", "--json"];
     if w.no_gate {
         if !gate_cmds.is_empty() {
-            eprintln!("{}: --no-gate: the gate and checks are skipped", w.branch);
+            cake_core::redacted_eprintln!("{}: --no-gate: the gate and checks are skipped", w.branch);
         }
     } else if !gate_cmds.is_empty() {
         bake.extend(["--gate-cmd", &gate_cmds]);

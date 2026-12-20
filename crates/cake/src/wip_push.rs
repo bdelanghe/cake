@@ -330,6 +330,8 @@ pub fn append_line(file: &Path, line: &serde_json::Value) -> Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    // every string of the line redacted: an audit or record line never holds a URL's userinfo
+    let line = cake_core::seal::redacted_json(line);
     f.write_all(format!("{line}\n").as_bytes())?;
     f.sync_all()?;
     Ok(())

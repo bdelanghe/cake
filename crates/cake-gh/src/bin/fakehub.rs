@@ -12,7 +12,7 @@ async fn main() -> anyhow::Result<()> {
         None => 0,
     };
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    println!("fakehub listening on http://{}", listener.local_addr()?);
+    cake_core::redacted_println!("fakehub listening on http://{}", listener.local_addr()?);
     fakehub::serve(listener, Arc::new(Mutex::new(Fake::default()))).await;
     Ok(())
 }

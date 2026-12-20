@@ -315,7 +315,8 @@ pub fn append_audit(state: &Path, r: &Record) -> Result<()> {
         .create(true)
         .append(true)
         .open(state.join("land-audit.jsonl"))?;
-    writeln!(f, "{}", serde_json::to_string(r)?)?;
+    // redacted: a persisted record never holds a URL's userinfo
+    writeln!(f, "{}", cake_core::seal::redact(&serde_json::to_string(r)?))?;
     Ok(())
 }
 
