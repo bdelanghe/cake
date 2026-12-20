@@ -25,6 +25,62 @@ use serde_json::Value;
 pub const POLICY: &str = include_str!("../policy/approvers.toml");
 pub const BOBBY: &str = "bobby";
 
+/// Bobby's git signing key (gpg.format=ssh, user.signingkey), compiled in: the one key whose
+/// signature `cake land --queue / --prs` and `cake verify-signed` count as his. Taken once, when
+/// this was written, from the public line in his git allowed-signers file and checked to hash to
+/// [`BOBBY_GIT_FINGERPRINT`]; no file is read for it at run time. A second key in that file is
+/// not his signing key and is not trusted here.
+pub const BOBBY_GIT_PRINCIPAL: &str = "1240090+bdelanghe@users.noreply.github.com";
+pub const BOBBY_GIT_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPTkNpBbmLH/sBG4oNFWP0VTCLxtLaPRxh+OrXTIQVbk";
+pub const BOBBY_GIT_FINGERPRINT: &str = "SHA256:UjassJ0X7kOsmZ5KH0+0GjjbSmJ4iB5Alv+NvimyxPU";
+
+/// The pinned git signing key: always Bobby's in a packaged build. A build with the
+/// `test-signers` feature (tests only) takes `CAKE_TEST_GIT_SIGNER` instead when it is set:
+/// `<principal> <key type> <base64> <SHA256 fingerprint>`, a throwaway key's.
+pub fn git_signer() -> Result<cake_core::signed_by::Key> {
+    #[cfg(feature = "test-signers")]
+    if let Ok(line) = std::env::var("CAKE_TEST_GIT_SIGNER") {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if w.len() != 4 {
+            bail!("CAKE_TEST_GIT_SIGNER is not `<principal> <type> <base64> <fingerprint>`");
+        }
+        return Ok(cake_core::signed_by::Key {
+            principal: w[0].to_string(),
+            public: format!("{} {}", w[1], w[2]),
+            fingerprint: w[3].to_string(),
+        });
+    }
+    Ok(cake_core::signed_by::Key {
+        principal: BOBBY_GIT_PRINCIPAL.to_string(),
+        public: BOBBY_GIT_KEY.to_string(),
+        fingerprint: BOBBY_GIT_FINGERPRINT.to_string(),
+    })
+}
+
+/// The options every signing git call carries (`git <these> commit-tree -S …`): SSH signing by
+/// [`cake_core::signed_by::ssh_keygen`], so the program that signs is never the ambient
+/// `gpg.ssh.program` or one found on `PATH`. The key is still the user's own (`user.signingkey`),
+/// and what was signed is held to cake's own check afterwards ([`git_signer`]), which has the
+/// final word. A `test-signers` build alone may name another program through
+/// `CAKE_TEST_GIT_SIGNING_PROGRAM` (the tests' wrapper of the same ssh-keygen, which logs each
+/// signature).
+pub fn git_signing_args() -> Vec<String> {
+    let args = |program: &str| {
+        vec![
+            "-c".to_string(),
+            "gpg.format=ssh".to_string(),
+            "-c".to_string(),
+            format!("gpg.ssh.program={program}"),
+        ]
+    };
+    #[cfg(feature = "test-signers")]
+    if let Ok(program) = std::env::var("CAKE_TEST_GIT_SIGNING_PROGRAM") {
+        return args(&program);
+    }
+    args(cake_core::signed_by::ssh_keygen())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Class {
@@ -496,7 +552,8 @@ fn flake_nix(
             });
         }
     }
-    for l in removed.iter().chain(new.iter()) {
+    // the incoming line first, so a refusal names what the head brings in
+    for l in new.iter().chain(removed.iter()) {
         if is_hash(l) {
             continue;
         }
@@ -672,12 +729,13 @@ pub fn classify_all(p: &Policy, changes: &[Change], clk: Clock) -> Vec<Hit> {
 /// The run's changes, read from the local repo: `git diff -M --name-status base head`, and each
 /// file's text at both ends.
 pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Change>> {
+    // the pinned git, sealed: none of the caller's environment, no system or global configuration
+    let home = crate::cli::account_home()?;
+    // and the repository's own configuration checked first, with git_guard::args over it (a diff
+    // or show would run a textconv, an external diff or an attributes filter it names)
+    cake_core::git_guard::check_caller_repo(repo, &home)?;
     let git = |a: &[&str]| -> Result<std::process::Output> {
-        Ok(std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(a)
-            .output()?)
+        Ok(cake_core::git_guard::checked_git(repo, &home)?.args(a).output()?)
     };
     for s in [base, head] {
         if !git(&["cat-file", "-e", &format!("{s}^{{commit}}")])?.status.success() {
@@ -686,7 +744,7 @@ pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Cha
     }
     let o = git(&["diff", "-M", "--name-status", "-z", base, head])?;
     if !o.status.success() {
-        bail!("git diff {base} {head}: {}", String::from_utf8_lossy(&o.stderr));
+        bail!("git diff {base} {head}: {}", cake_core::seal::redact(&String::from_utf8_lossy(&o.stderr)));
     }
     let show = |sha: &str, p: &str| -> Option<String> {
         let o = git(&["show", &format!("{sha}:{p}")]).ok()?;
@@ -698,17 +756,26 @@ pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Cha
     let mut f = raw.split('\0').filter(|s| !s.is_empty());
     let mut out = vec![];
     while let Some(st) = f.next() {
-        let status = st.chars().next().unwrap_or('?');
+        let Some(status) = st.chars().next() else {
+            bail!("git diff {base} {head}: an empty status; nothing lands unclassified");
+        };
         let (old, path) = if matches!(status, 'R' | 'C') {
             let o = f.next().unwrap_or("").to_string();
             (Some(o), f.next().unwrap_or("").to_string())
         } else {
             (None, f.next().unwrap_or("").to_string())
         };
+        if path.is_empty() || old.as_deref() == Some("") {
+            bail!("git diff {base} {head}: status {st:?} without a path (output cut short?); nothing lands unclassified");
+        }
         let base_path = old.clone().unwrap_or_else(|| path.clone());
+        let base_text = if status == 'A' { None } else { show(base, &base_path) };
+        if status != 'A' && base_text.is_none() {
+            bail!("cannot read {base_path} at {base}; nothing lands unclassified");
+        }
         out.push(Change {
             status,
-            base: if status == 'A' { None } else { show(base, &base_path) },
+            base: base_text,
             head: if status == 'D' { None } else { show(head, &path) },
             old_path: old,
             path,
@@ -884,6 +951,26 @@ mod tests {
         assert!(!may(&p, &m("flake.nix", b, fork), CLK, BG));
         let code = "{\n  inputs.cake.url = \"github:bdelanghe/cake\";\n  outputs = x: builtins.exec x;\n}\n";
         assert!(!may(&p, &m("flake.nix", b, code), CLK, BG));
+    }
+
+    #[test]
+    fn a_malformed_pin_line_is_refused_naming_the_line_not_ignored() {
+        let p = pol(&[BG]);
+        let nix = |h: &str| format!("{{\n  FOLD_CORE_WASM_SHA256 = \"{h}\";\n}}\n");
+        let lk = |rev: &str, lm: u64| {
+            lock(serde_json::json!({"root": root(serde_json::json!({"fold-core": "fold-core"})), "fold-core": gh("bdelanghe", "fold-core", rev, lm)}))
+        };
+        // the own node moves, so a well-formed replacement would be delegable; a bad hash is not
+        let v = vec![
+            m("flake.nix", &nix(&"1".repeat(64)), &nix("not-a-hash")),
+            m("flake.lock", &lk("a", 1), &lk("b", 2)),
+        ];
+        let h = classify_all(&p, &v, FRESH);
+        assert!(!p.required(&h).contains(BG), "{h:?}");
+        assert!(
+            h.iter().any(|x| x.class == Class::BobbyOnly && x.why.contains("not-a-hash")),
+            "the refusal names the line: {h:?}"
+        );
     }
 
     #[test]

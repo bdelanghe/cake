@@ -27,6 +27,31 @@ pub struct Derived {
 /// How many of a failed command's stderr lines a refusal quotes (the last ones).
 const GATE_STDERR_LINES: usize = 40;
 
+/// Variables the caller's cargo gets back from the caller: its toolchain and registry settings,
+/// its proxy, and `PATH` (cargo finds rustc and git on it). No token, no `GIT_*`.
+const CARGO_PASS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "CARGO_NET_OFFLINE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "SSL_CERT_FILE",
+];
+
+/// The caller's own cargo: found once on the caller's `PATH` (it is the caller's toolchain, not
+/// a pinned tool), then run by its absolute path with the variables of [`CARGO_PASS`] only.
+fn cargo_cmd() -> Result<Command> {
+    crate::pinned_tools::caller_named(&crate::pinned_tools::caller_named_on_path("cargo")?, CARGO_PASS)
+}
+
 fn run(dir: &Path, cmd: &mut Command, what: &str) -> Result<String> {
     let o = cmd
         .current_dir(dir)
@@ -60,7 +85,7 @@ fn extract(repo: &Path, tree: &str, d: &Path) -> Result<std::path::PathBuf> {
     )?;
     let src = d.join("src");
     std::fs::create_dir(&src)?;
-    run(&src, Command::new("tar").arg("-xf").arg(&tar), "tar -x")?;
+    run(&src, crate::pinned_tools::sealed_tar()?.arg("-xf").arg(&tar), "tar -x")?;
     Ok(src)
 }
 
@@ -80,14 +105,16 @@ fn run_gate(src: &Path, g: &str, scoped: Option<&Scoped>, tracked: &[String]) ->
     for c in crate::gate::parse(g)? {
         let what = format!("gate `{}`", c.run);
         let Some(cmd) = crate::gate::command(&c, scoped.map(|s| &s.changes))? else {
-            eprintln!(
+            crate::redacted_eprintln!(
                 "{}: {what} skipped: none of the slice's changed files is in its scope",
                 scoped.map(|s| s.slice.as_str()).unwrap_or("the slice")
             );
             continue;
         };
         let before = crate::gate::fingerprint(src, tracked);
-        let child = Command::new("sh")
+        // the pinned sh, the gate's text is the plan's; the caller's PATH and toolchain homes
+        // come back in (PLAN_SH_PASS), nothing else
+        let child = crate::pinned_tools::plan_sh()?
             .args(["-c", &cmd])
             .current_dir(src)
             .stdin(std::process::Stdio::null())
@@ -103,7 +130,9 @@ fn run_gate(src: &Path, g: &str, scoped: Option<&Scoped>, tracked: &[String]) ->
         let o = match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
             Ok(o) => o.with_context(|| format!("run {what}"))?,
             Err(_) => {
-                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                if let Ok(mut k) = crate::pinned_tools::sealed_kill() {
+                    let _ = crate::seal::status_redacted(k.args(["-9", &pid.to_string()]));
+                }
                 bail!("{what}: timed out after {secs}s (killed): too slow for a quick check");
             }
         };
@@ -250,7 +279,7 @@ pub fn derive_scoped(
         // use, and `--locked` would refuse it.)
         run(
             &src,
-            Command::new("cargo").args([
+            cargo_cmd()?.args([
                 "metadata",
                 "--format-version",
                 "1",
@@ -265,7 +294,7 @@ pub fn derive_scoped(
         // the lock pins every version)
         let offline = run(
             &src,
-            Command::new("cargo").args(["metadata", "--format-version", "1", "--offline"]),
+            cargo_cmd()?.args(["metadata", "--format-version", "1", "--offline"]),
             "cargo metadata --offline (the slice's workspace does not load)",
         );
         if let Err(e) = offline {
@@ -274,13 +303,13 @@ pub fn derive_scoped(
             }
             run(
                 &src,
-                Command::new("cargo").args(["metadata", "--format-version", "1"]),
+                cargo_cmd()?.args(["metadata", "--format-version", "1"]),
                 "cargo metadata (the slice's workspace does not load)",
             )?;
         }
         run(
             &src,
-            Command::new("cargo").args(["metadata", "--format-version", "1", "--locked"]),
+            cargo_cmd()?.args(["metadata", "--format-version", "1", "--locked"]),
             "cargo metadata --locked",
         )?;
     }

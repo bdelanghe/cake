@@ -137,16 +137,16 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
     let pools = budget::read(&url)
         .map_err(|e| anyhow!("cake gh read: could not read GitHub's rate limit ({e}); nothing was sent"))?;
     if let Err(why) = may_read(&pools, who, now) {
-        eprintln!("cake gh read: {why}");
+        cake_core::redacted_eprintln!("cake gh read: {why}");
         return Ok(REFUSED);
     }
     let data = crate::gh_graphql(&cake_gh::client::Client::ambient(&url), &body)?;
     let a = answer(&repo, &data, &prs, &heads);
     if as_json {
-        println!("{a}");
+        cake_core::redacted_println!("{a}");
     } else {
         for p in a["prs"].as_array().into_iter().flatten() {
-            println!(
+            cake_core::redacted_println!(
                 "{repo}#{} {} draft {} review {} checks {} {}",
                 p["number"],
                 p["state"].as_str().unwrap_or("?"),
@@ -159,7 +159,7 @@ pub fn main(args: &[String], now: u64, as_json: bool) -> Result<i32> {
         for h in a["heads"].as_array().into_iter().flatten() {
             let open: Vec<&str> =
                 h["open"].as_array().into_iter().flatten().filter_map(|n| n["url"].as_str()).collect();
-            println!(
+            cake_core::redacted_println!(
                 "{}: {}",
                 h["head"].as_str().unwrap_or(""),
                 if open.is_empty() { "no open pull request".to_string() } else { open.join(" ") }

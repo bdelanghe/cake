@@ -171,7 +171,7 @@ impl Pool {
                 Some(self.auth(v, m.generation))
             }
             Err(why) => {
-                eprintln!(
+                cake_core::redacted_eprintln!(
                     "cake hub: pool {}: minting its token failed ({why}); its reads go under the user's token for now",
                     self.owner
                 );
@@ -190,7 +190,14 @@ fn mint(command: &[String], owner: &str) -> Result<HeaderValue, String> {
     let Some((program, lead)) = command.split_first() else {
         return Err("no mint command".into());
     };
-    let mut child = std::process::Command::new(program)
+    // Caller-named by design (`--pool-token-cmd`). Passed back in: PATH, HOME, TMPDIR, LANG,
+    // LC_ALL, XDG_CONFIG_HOME, OP_SERVICE_ACCOUNT_TOKEN (the minter's own credential to its
+    // vault). The hub's GH_TOKEN and the other token variables are not passed.
+    let mut child = cake_core::pinned_tools::caller_program(
+        program,
+        &["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "OP_SERVICE_ACCOUNT_TOKEN"],
+    )
+    .map_err(|e| format!("{program} could not run: {e}"))?
         .args(lead)
         .arg(owner)
         .stdin(Stdio::null())

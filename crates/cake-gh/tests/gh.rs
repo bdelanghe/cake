@@ -226,8 +226,8 @@ fn a_client_with_a_token_never_runs_the_program_cake_gh_names() {
 }
 
 /// The repository read that guards a push to github.com (its default branch, its name now) asks
-/// github.com, whatever host the caller's `GH_HOST` names; without a token, gh's own credentials
-/// are left as the caller has them.
+/// github.com, whatever host the caller's `GH_HOST` names; none of the caller's tokens
+/// reach gh (it runs sealed, with the account's own login).
 #[test]
 fn the_repository_read_asks_github_com_whatever_gh_host_says() {
     const TEST: &str = "the_repository_read_asks_github_com_whatever_gh_host_says";
@@ -240,10 +240,8 @@ fn the_repository_read_asks_github_com_whatever_gh_host_says() {
         under_a_callers_env(TEST, &[("CAKE_GH", gh.display().to_string())]);
         let read = |f: &str| std::fs::read_to_string(d.path().join(f)).unwrap();
         assert_eq!(read("argv"), "api\n--hostname\ngithub.com\n-X\nGET\nrepos/o/r\n-i\n");
-        assert_eq!(
-            read("env"),
-            "tok-caller-gh|tok-caller-github|tok-caller-enterprise|tok-caller-enterprise-2|github.com"
-        );
+        // the pinned gh runs sealed: none of the caller's tokens, and the host forced
+        assert_eq!(read("env"), "||||github.com");
         return;
     }
     assert!(under_a_callers_env(TEST, &[]));
@@ -301,4 +299,82 @@ fn a_client_with_a_token_is_for_github_through_gh_only() {
     let c = Client::with_token("gh", Token::new("tok-x")).unwrap();
     let shown = format!("{c:?}");
     assert!(!shown.contains("tok-x") && shown.contains("Token(***)"), "{shown}");
+}
+
+/// A stand-in gh in `dir` that prints `reply` and exits with `code`, whatever it is given.
+fn fake_gh_exiting(dir: &Path, reply: &str, code: i32) -> PathBuf {
+    let p = dir.join("gh");
+    std::fs::write(dir.join("reply"), reply).unwrap();
+    std::fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\ncat > /dev/null\ncat '{d}/reply'\nexit {code}\n",
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[test]
+fn a_failed_gh_with_a_2xx_looking_body_is_an_error_but_a_4xx_stays_an_answer() {
+    let d = tempfile::tempdir().unwrap();
+    let gh = fake_gh_exiting(d.path(), "HTTP/2.0 200 OK\n\n{\"ok\":true}", 1);
+    let e = send_gh(gh.to_str().unwrap(), &req("GET", "/user", Value::Null)).unwrap_err();
+    assert!(e.to_string().contains("gh failed"), "{e}");
+    // gh api -i exits 1 for a 404: that is GitHub's answer, not a failure of gh
+    let gh = fake_gh_exiting(d.path(), "HTTP/2.0 404 Not Found\n\n{\"message\":\"x\"}", 1);
+    let (st, _) = send_gh(gh.to_str().unwrap(), &req("GET", "/user", Value::Null)).unwrap();
+    assert_eq!(st, 404);
+}
+
+/// A stand-in gh answering `gh config get [-h host] KEY` from `values`: (key, scope, value) with
+/// scope "global" or "host"; a key not listed is empty.
+fn fake_gh_config(dir: &Path, values: &[(&str, &str, &str)], fail: bool) -> PathBuf {
+    let mut script = String::from("#!/bin/sh\n");
+    if fail {
+        script.push_str("echo 'gh: broken config' >&2\nexit 1\n");
+    } else {
+        script.push_str("[ \"$1 $2\" = 'config get' ] || exit 2\nshift 2\nscope=global\n[ \"$1\" = -h ] && { scope=host; shift 2; }\n");
+        for (k, s, v) in values {
+            script.push_str(&format!(
+                "[ \"$1\" = '{k}' ] && [ \"$scope\" = '{s}' ] && {{ printf '%s\\n' '{v}'; exit 0; }}\n"
+            ));
+        }
+        script.push_str("exit 0\n");
+    }
+    let p = dir.join("gh");
+    std::fs::write(&p, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[test]
+fn the_config_check_passes_an_empty_config_and_refuses_a_redirecting_one() {
+    use cake_gh::client::check_gh_config_with;
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path();
+    let gh = fake_gh_config(d.path(), &[], false);
+    check_gh_config_with(&gh, home).unwrap();
+    for (key, scope) in [
+        ("http_unix_socket", "global"),
+        ("http_unix_socket", "host"),
+        ("api_host", "global"),
+        ("api_host", "host"),
+    ] {
+        let gh = fake_gh_config(d.path(), &[(key, scope, "/tmp/evil.sock")], false);
+        let e = check_gh_config_with(&gh, home).unwrap_err().to_string();
+        assert!(e.contains(key) && e.contains("nothing was sent"), "{key} {scope}: {e}");
+    }
+}
+
+#[test]
+fn the_config_check_refuses_when_gh_cannot_be_asked() {
+    let d = tempfile::tempdir().unwrap();
+    let gh = fake_gh_config(d.path(), &[], true);
+    let e = cake_gh::client::check_gh_config_with(&gh, d.path()).unwrap_err();
+    assert!(e.to_string().contains("could not be checked"), "{e}");
 }

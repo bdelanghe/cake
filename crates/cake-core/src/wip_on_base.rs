@@ -12,7 +12,6 @@
 //! The fix is always `cake stand --flatten`: the stand plus one commit with the wip's tree.
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Result, bail};
 
@@ -27,7 +26,13 @@ pub enum Base {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
-    let o = Command::new("git").arg("-C").arg(repo).args(args).output().ok()?;
+    let o = crate::pinned_tools::account_git()
+        .ok()?
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .ok()?;
     o.status
         .success()
         .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -78,7 +83,7 @@ mod tests {
     use super::*;
 
     fn g(d: &Path, a: &[&str]) -> String {
-        let o = Command::new("git").arg("-C").arg(d).args(a).output().unwrap();
+        let o = std::process::Command::new("git").arg("-C").arg(d).args(a).output().unwrap();
         assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }

@@ -23,13 +23,12 @@
 //! `report.json`, `fridge`, `base-tree` (the tree id it stands on), `changes` and `files/`.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 fn git(repo: &Path, when: &str, args: &[&str]) -> Result<String> {
-    let o = Command::new("git")
+    let o = cake_core::pinned_tools::account_git()?
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -54,7 +53,7 @@ fn git(repo: &Path, when: &str, args: &[&str]) -> Result<String> {
 }
 
 fn need(args: &[String], flag: &str) -> Result<String> {
-    let v = crate::arg(args, flag, "");
+    let v = crate::cli::arg(args, flag, "");
     if v.is_empty() {
         bail!("cake cut: {flag} is required");
     }
@@ -79,7 +78,7 @@ fn write_changes(r: &Path, when: &str, from: &str, to: &str, out: &Path) -> Resu
         if mode != "100644" && mode != "100755" {
             bail!("{path} has mode {mode}; only plain files are written");
         }
-        let blob = Command::new("git")
+        let blob = cake_core::pinned_tools::account_git()?
             .arg("-C")
             .arg(r)
             .args(["cat-file", "blob", &format!("{to}:{path}")])
@@ -140,12 +139,12 @@ pub fn run(args: &[String]) -> Result<()> {
     let base_tree = abs_dir(args, "--base-tree")?;
     let wip_tree = abs_dir(args, "--wip-tree")?;
     // tree-only by default: the scratch shas then stand for the trees, and nothing else enters
-    let base_rev = crate::arg(args, "--base-rev", "");
-    let wip_rev = crate::arg(args, "--wip-rev", "");
-    let when = crate::arg(args, "--when", "0");
+    let base_rev = crate::cli::arg(args, "--base-rev", "");
+    let wip_rev = crate::cli::arg(args, "--wip-rev", "");
+    let when = crate::cli::arg(args, "--when", "0");
     let named = !base_rev.is_empty() && !wip_rev.is_empty();
     let out = std::env::current_dir()?.join(need(args, "--out")?);
-    let only = crate::arg(args, "--only", "");
+    let only = crate::cli::arg(args, "--only", "");
     let only = (!only.is_empty()).then_some(only.as_str());
 
     let (scratch, r) = scratch_repo("cut", &base_tree, &wip_tree, &base_rev, &wip_rev, &when)?;
@@ -219,7 +218,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let _ = std::fs::remove_dir_all(&scratch);
     for (id, tree) in &made {
-        eprintln!("{id}\t{tree}");
+        cake_core::redacted_eprintln!("{id}\t{tree}");
     }
     Ok(())
 }
@@ -256,7 +255,7 @@ pub fn apply(args: &[String]) -> Result<()> {
     let when: i64 = need(args, "--when")?.parse().context("--when")?;
     // each slice's branch: --prefix + its id, else the plan's rule (Cut::branch_of: its qual's tag,
     // `:` to `/`; a slice with no qual is refused)
-    let prefix = crate::arg(args, "--prefix", "");
+    let prefix = crate::cli::arg(args, "--prefix", "");
     let mut dirs = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -270,10 +269,10 @@ pub fn apply(args: &[String]) -> Result<()> {
     if dirs.is_empty() {
         bail!("cake apply: no slice directories given");
     }
-    let wip = crate::arg(args, "--wip", "");
+    let wip = crate::cli::arg(args, "--wip", "");
     let made = without_new_keeps(&repo, || commit_slices(&repo, &base, &wip, when, &prefix, &dirs))?;
     for (branch, id) in made {
-        println!("{branch}\t{id}");
+        cake_core::redacted_println!("{branch}\t{id}");
     }
     Ok(())
 }
@@ -353,8 +352,10 @@ pub fn tidy(args: &[String]) -> Result<()> {
     let copy = |from: &str, to: &Path| -> Result<()> {
         let _ = std::fs::remove_dir_all(to);
         std::fs::create_dir_all(to)?;
-        let st = Command::new("cp").arg("-R").arg(format!("{from}/.")).arg(to).status()?;
-        let st2 = Command::new("chmod").args(["-R", "u+w"]).arg(to).status()?;
+        let st = cake_core::seal::status_redacted(
+            cake_core::pinned_tools::sealed_cp()?.arg("-R").arg(format!("{from}/.")).arg(to),
+        )?;
+        let st2 = cake_core::seal::status_redacted(cake_core::pinned_tools::sealed_chmod()?.args(["-R", "u+w"]).arg(to))?;
         if !st.success() || !st2.success() {
             bail!("copy {from} to {}", to.display());
         }
@@ -366,7 +367,7 @@ pub fn tidy(args: &[String]) -> Result<()> {
             if paths.is_empty() {
                 continue;
             }
-            let o = Command::new("sh")
+            let o = cake_core::pinned_tools::plan_sh()?
                 .arg("-c")
                 .arg(format!("{cmd} \"$@\""))
                 .arg("cake-tidy")
@@ -407,7 +408,7 @@ pub fn tidy(args: &[String]) -> Result<()> {
     std::fs::write(out.join("outside"), list(&outside))?;
     std::fs::write(out.join("again"), list(&again.iter().collect::<Vec<_>>()))?;
     let _ = std::fs::remove_dir_all(&scratch);
-    eprintln!(
+    cake_core::redacted_eprintln!(
         "cake tidy: {} batter paths, tidy changed {}, outside the batter {}, a second run changes {}",
         batter.len(), changed.len(), outside.len(), again.len()
     );
@@ -439,6 +440,6 @@ pub fn tidy_apply(args: &[String]) -> Result<()> {
         }
         jj.retree(&wip, &files, &branch)
     })?;
-    println!("{branch}\t{id}");
+    cake_core::redacted_println!("{branch}\t{id}");
     Ok(())
 }

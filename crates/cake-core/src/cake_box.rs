@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -173,7 +173,7 @@ fn push_plan(dest: &str, recipe: Recipe, reference: &str, lease: &str, apply: bo
         source: "HEAD",
     };
     let mut argv = vec!["git".into(), "-c".into(), "push.gpgSign=false".into()];
-    argv.extend(trunk::push_args("cake box push", &push, trunk::ALWAYS)?);
+    argv.extend(trunk::named_push_args("cake box push", &push, trunk::ALWAYS)?);
     Ok(Plan { argv, apply })
 }
 
@@ -284,7 +284,16 @@ fn clax_check(log: &mut File) -> Result<i32> {
     check::extract(repo, &commit, work.path())?;
     for (program, args) in CHECKS {
         writeln!(log, "$ {program} {}", args.join(" "))?;
-        let status = Command::new(program)
+        // Caller-named by design: `node` and `cargo` are the box's own toolchain, found once on
+        // the box's PATH and run by absolute path. Passed back in: PATH, HOME, TMPDIR, LANG,
+        // LC_ALL, CARGO_HOME, RUSTUP_HOME, RUSTUP_TOOLCHAIN, CARGO_TARGET_DIR, NODE_PATH.
+        let status = crate::pinned_tools::caller_named(
+            &crate::pinned_tools::caller_named_on_path(program)?,
+            &[
+                "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CARGO_HOME", "RUSTUP_HOME",
+                "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "NODE_PATH",
+            ],
+        )?
             .args(*args)
             .current_dir(work.path())
             .stdin(Stdio::null())

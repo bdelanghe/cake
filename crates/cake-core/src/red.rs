@@ -6,7 +6,7 @@
 //! changes that item. The commit is local: nothing is pushed.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -188,7 +188,18 @@ pub fn red(
     // a worktree of the base branch, removed when this returns
     let wt = Scratch::on(repo, branch)
         .with_context(|| format!("cake red: a worktree of {branch}"))?;
-    let out = Command::new(qualifier)
+    // The qualifier CLI is a program the caller names (a bare name is looked up once on the
+    // caller's PATH; a path must be absolute). Passed back in from the caller's environment:
+    // HOME, PATH, TMPDIR, LANG, LC_ALL; nothing else (no token, no GIT_*).
+    let qualifier_path = if qualifier.contains('/') {
+        std::path::PathBuf::from(qualifier)
+    } else {
+        crate::pinned_tools::caller_named_on_path(qualifier)?
+    };
+    let out = crate::pinned_tools::caller_named(
+        &qualifier_path,
+        &["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL"],
+    )?
         .args(["record", kind, loc, msg, "--format", "json"])
         .current_dir(&wt.path)
         .stdin(Stdio::null())
@@ -285,7 +296,15 @@ pub fn red(
             s.name, s.item, s.path
         );
     }
-    git(&wt.path, &["commit", "-q", "-m", &message], &[], None)?;
+    // the sealed git reads no global config: the account's own name and email ride as -c
+    let who = crate::pinned_tools::account_identity_args(&wt.path)?;
+    let who: Vec<&str> = who.iter().map(String::as_str).collect();
+    git(
+        &wt.path,
+        &[who.as_slice(), &["commit", "-q", "-m", message.as_str()][..]].concat(),
+        &[],
+        None,
+    )?;
     let commit = git(&wt.path, &["rev-parse", "HEAD"], &[], None)?
         .trim()
         .to_string();

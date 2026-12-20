@@ -349,6 +349,51 @@ fn a_cancelled_touch_id_fails_closed_with_no_link() {
     }
 }
 
+/// The packaged cake takes no word of Bobby's from chitin: `--approval`, `--accept-failed` and
+/// `--signatures-ruling` each stop `cake land` before anything is read (no plan, no GitHub call,
+/// no chitin run), until a pinned chitin and state dir are compiled in. A `test-signers` build
+/// keeps them (tests/land_void.rs).
+#[cfg(not(feature = "test-signers"))]
+#[test]
+fn the_packaged_cake_refuses_each_flag_that_reads_bobbys_word_from_chitin() {
+    for flag in ["--approval", "--accept-failed", "--signatures-ruling"] {
+        let w = world();
+        let ran = w.dir.join("chitin-ran");
+        let chitin = script(&w, "chitin", &format!("touch '{}'\nexit 0", ran.display()));
+        // script() runs it once to wait out ETXTBSY: only a run by cake counts
+        let _ = std::fs::remove_file(&ran);
+        std::fs::create_dir_all(w.dir.join("chitin-state/inbox")).unwrap();
+        let calls = std::fs::read_to_string(&w.log).unwrap_or_default();
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(&w.dir)
+            .env("XDG_STATE_HOME", w.dir.join("xdg-state"))
+            .env("CAKE_GH", &w.gh)
+            .env("CAKE_CHITIN", &chitin)
+            .env("CHITIN_STATE_DIR", w.dir.join("chitin-state"))
+            .env("CAKE_SIGN_SEAT", w.dir.join("no-seat.json"))
+            .env_remove("CAKE_SE_SIGNER")
+            .args(["land", "--plan", "plan.toml", "--pins", "cake.pins", "--github", "gh"])
+            .args(["--github-repo", "empathic/toolpath", "--apply", "--sign-wait", "0"])
+            .args([flag, "257512d8-2fb3-48a5-832e-f5ce751ce04c", "--state"])
+            .arg(w.dir.join("state"))
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{flag}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr)
+                .contains("needs a pinned chitin and state dir; not in this build"),
+            "{flag}: {o:?}"
+        );
+        assert!(!ran.exists(), "{flag}: chitin ran");
+        assert_eq!(merges(&w), 0, "{flag}");
+        assert_eq!(
+            std::fs::read_to_string(&w.log).unwrap_or_default(),
+            calls,
+            "{flag}: gh was called"
+        );
+    }
+}
+
 /// The packaged cake has no sign page to serve and no passkey grant to read or sign.
 #[cfg(not(feature = "passkey"))]
 #[test]

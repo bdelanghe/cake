@@ -178,3 +178,95 @@ fn a_void_list_that_cannot_be_read_lands_nothing() {
         assert!(merges(&w).is_empty(), "{void}");
     }
 }
+
+/// A plan landing in a repository whose own configuration names a program (here
+/// `core.sshCommand`) refuses before git runs there and before any GitHub request: the check
+/// comes first, ahead of reading the plan and the restack fetch.
+#[test]
+fn a_plan_landing_in_a_repository_whose_configuration_runs_a_program_refuses_first() {
+    let w = world();
+    let git = |a: &[&str]| {
+        let o = Command::new("git")
+            .current_dir(&w.dir)
+            .args(a)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {a:?}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    git(&["init", "-q"]);
+    let marker = w.dir.join("ran");
+    git(&["config", "core.sshCommand", &format!("touch {}", marker.display())]);
+    let void = w.dir.join("void");
+    std::fs::write(&void, "").unwrap();
+    let o = land(&w, &void);
+    let err = String::from_utf8_lossy(&o.stderr).to_lowercase();
+    assert!(!o.status.success(), "{err}");
+    assert!(err.contains("core.sshcommand"), "{err}");
+    assert!(!marker.exists());
+    assert!(!w.log.exists(), "a GitHub request was made before the refusal");
+    assert!(merges(&w).is_empty());
+}
+
+/// F3b, every verb: each plan and signature verb that runs git in the caller's repository
+/// (`CALLER_REPO_FIRST` in main.rs, a derived plan's read through `ice` and `slice`, and `cake
+/// land` of a plan above) refuses a repository whose own configuration names a program before
+/// any git runs there. The program is an fsmonitor (which an index-reading git would start) and
+/// an ssh command; the marker it would write never appears, and the refusal names the key.
+#[test]
+fn every_plan_and_signature_verb_checks_the_repository_configuration_before_git_runs() {
+    let verbs: &[&[&str]] = &[
+        &["plan"],
+        &["verify-signed", HEAD],
+        &["apply", "--base", "main", "--when", "0"],
+        // no --plan and no plan file: the plan is derived from the repository with git
+        &["ice"],
+        &["slice"],
+        // a plan file named: the configuration is checked before the plan is read
+        &["ice", "--plan", "cut.toml"],
+        &["slice", "--plan", "cut.toml"],
+    ];
+    for verb in verbs {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let git = |a: &[&str]| {
+            let o = Command::new("git")
+                .current_dir(dir)
+                .args(a)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {a:?}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q"]);
+        let marker = dir.join("ran");
+        let program = dir.join("program");
+        script(&program, &format!("#!/bin/sh\ntouch '{}'\n", marker.display()));
+        // written straight into the configuration: no git runs in the repository once it names
+        // the program, so only cake could start it
+        let config = dir.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "[core]\n\tfsmonitor = {p}\n\tsshCommand = {p}\n",
+            p = program.display()
+        ));
+        std::fs::write(&config, text).unwrap();
+        // `script` runs the program once itself (it waits out a busy text file), so its marker is
+        // cleared here, after the last run that is not cake's
+        let _ = std::fs::remove_file(&marker);
+        assert!(!marker.exists(), "{verb:?}: the program ran before cake did");
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(dir)
+            .env("XDG_STATE_HOME", dir.join("xdg-state"))
+            .args(*verb)
+            .args(["--repo", "."])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).to_lowercase();
+        assert!(!o.status.success(), "{verb:?}: {err}");
+        assert!(err.contains("core.fsmonitor"), "{verb:?} did not refuse on the configuration first: {err}");
+        assert!(!marker.exists(), "{verb:?} ran a program the repository named");
+    }
+}

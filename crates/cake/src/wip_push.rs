@@ -54,7 +54,6 @@
 //! docs/signing.md "Pushing a stood pull request branch in Empathic").
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -162,7 +161,16 @@ impl Outcome {
 }
 
 fn git(repo: &Path, a: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(repo).args(a).output()?;
+    run_git(cake_core::pinned_tools::account_git()?, repo, a)
+}
+
+/// [`git`] for a call that reaches the remote (fetch, push, ls-remote): the transport git.
+fn git_remote(repo: &Path, a: &[&str]) -> Result<String> {
+    run_git(cake_core::pinned_tools::account_transport_git()?, repo, a)
+}
+
+fn run_git(mut cmd: std::process::Command, repo: &Path, a: &[&str]) -> Result<String> {
+    let o = cmd.arg("-C").arg(repo).args(a).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -322,6 +330,8 @@ pub fn append_line(file: &Path, line: &serde_json::Value) -> Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    // every string of the line redacted: an audit or record line never holds a URL's userinfo
+    let line = cake_core::seal::redacted_json(line);
     f.write_all(format!("{line}\n").as_bytes())?;
     f.sync_all()?;
     Ok(())
@@ -452,7 +462,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     // rule's signer signs for this exact push,
     // printed only after origin is read now and the push is found to be a real fast-forward and
     // the merge stand signed-serve checks for (`None`: nothing to push, so nothing to sign)
-    let refs = crate::remote_refs::RemoteRefs::new(remote, o.github, |args| git(repo, args));
+    let refs = crate::remote_refs::RemoteRefs::new(remote, o.github, |args| git_remote(repo, args));
     let signed_order: &dyn Fn() -> Result<Option<String>> = &|| {
         let Some(new) = commit_of(repo, &format!("refs/heads/{wip}")) else {
             bail!("there is no local branch {wip}; nothing was sent");
@@ -649,7 +659,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     // set when git reported an error and the remote holds the pushed commit all the same
     let mut made_despite: Option<String> = None;
-    if let Err(e) = git(repo, &a) {
+    if let Err(e) = git_remote(repo, &a) {
         // An error from git is not proof that nothing was sent: the connection can drop after the
         // remote took the push and before git heard so. The remote itself says which it was.
         match refs.branch(wip) {
