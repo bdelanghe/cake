@@ -849,7 +849,7 @@ fn is_binary_blob(repo: &Path, oid: &str) -> bool {
 /// conflict GitHub sees.
 fn info_attributes_set_merge(repo: &Path) -> Result<bool> {
     let p = git(repo, &["rev-parse", "--git-path", "info/attributes"])?;
-    let p = Path::new(p.trim());
+    let p = Path::new(crate::git_guard::one_path(&p)?);
     let p = if p.is_absolute() { p.to_path_buf() } else { repo.join(p) };
     let Ok(text) = std::fs::read_to_string(&p) else {
         return Ok(false);
@@ -1836,9 +1836,10 @@ pub fn report(o: &Opts) -> Result<Report> {
     let wts = worktrees(repo)?;
     let mut uncommitted = vec![];
     let mut seen = BTreeSet::new();
-    let here = git(repo, &["rev-parse", "--show-toplevel"])
-        .map(|s| s.trim().to_string())
-        .ok();
+    let here = match git(repo, &["rev-parse", "--show-toplevel"]) {
+        Ok(s) => Some(crate::git_guard::one_path(&s)?.to_string()),
+        Err(_) => None,
+    };
     let holder = wts
         .iter()
         .find(|w| w.branch.as_deref() == Some(&wip))
@@ -2114,7 +2115,7 @@ fn rebasing_branch(worktree: &str) -> Option<String> {
             &["rev-parse", "--git-path", &format!("{d}/head-name")],
         )
         .ok()?;
-        let p = PathBuf::from(o.out.trim());
+        let p = PathBuf::from(crate::git_guard::one_path(&o.out).ok()?);
         let p = if p.is_absolute() {
             p
         } else {

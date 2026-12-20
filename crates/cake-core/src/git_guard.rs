@@ -281,13 +281,31 @@ fn git_dirs_if_any(repo: &Path, home: &Path) -> Result<Option<(PathBuf, PathBuf)
         );
     }
     let out = String::from_utf8(o.stdout).map_err(|_| anyhow!("git printed a path that is not text"))?;
-    let mut lines = out.lines();
-    match (lines.next(), lines.next()) {
-        (Some(g), Some(c)) if !g.is_empty() && !c.is_empty() => {
-            Ok(Some((PathBuf::from(g), PathBuf::from(c))))
-        }
-        _ => bail!("git names no git directory for {}; nothing was run", repo.display()),
+    let dirs = path_lines(&out, 2)
+        .map_err(|e| anyhow!("{e}: the git directories of {}; nothing was run", repo.display()))?;
+    Ok(Some((PathBuf::from(dirs[0]), PathBuf::from(dirs[1]))))
+}
+
+/// `n` paths git printed one to a line (`rev-parse --absolute-git-dir --git-common-dir`), each
+/// without the newline git ends it with. A path that holds a newline cannot be told apart from two
+/// lines, so any answer that is not exactly `n` non-empty lines, each ended by one newline, is
+/// refused: no path is guessed, and no configuration is read from a guessed directory.
+pub fn path_lines(out: &str, n: usize) -> Result<Vec<&str>> {
+    let body = out.strip_suffix('\n').unwrap_or(out);
+    let paths: Vec<&str> = body.split('\n').collect();
+    if paths.len() != n || paths.iter().any(|p| p.is_empty()) {
+        bail!(
+            "git printed {} line(s) where {n} path(s) were asked for: a path with a newline in it, or no path, is refused",
+            body.split('\n').count()
+        );
     }
+    Ok(paths)
+}
+
+/// The one path git printed on its own line (`rev-parse --show-toplevel`, `--git-common-dir`,
+/// `--git-path`): [`path_lines`] for one path.
+pub fn one_path(out: &str) -> Result<&str> {
+    Ok(path_lines(out, 1)?[0])
 }
 
 /// The caller's repository at `repo`: no [`FORBIDDEN`] file in its git directory or its common
@@ -499,6 +517,34 @@ mod tests {
         );
         let e = format!("{:#}", check_state_clone(d.path(), home.path()).unwrap_err());
         assert!(e.contains("url.https://host/x") && !e.contains("user:secret"), "{e}");
+    }
+
+    #[test]
+    fn a_path_answer_must_be_exactly_its_lines() {
+        assert_eq!(path_lines("/a/.git\n/a/.git\n", 2).unwrap(), ["/a/.git", "/a/.git"]);
+        assert_eq!(one_path("/a\n").unwrap(), "/a");
+        assert_eq!(one_path("/a").unwrap(), "/a");
+        // a directory named "x\n/evil" printed by git reads as two lines: refused, never guessed
+        for (out, n) in [("/x\n/evil/.git\n/x\n/evil/.git\n", 2), ("/x\n/evil\n", 1), ("\n", 1), ("", 1), ("/a\n\n", 2)] {
+            assert!(path_lines(out, n).is_err(), "{out:?} for {n}");
+        }
+    }
+
+    #[test]
+    fn a_repository_whose_path_holds_a_newline_is_refused_before_any_configuration_is_read() {
+        let home = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let ok = d.path().join("plain");
+        std::fs::create_dir(&ok).unwrap();
+        git(&ok, &["init", "-q"]);
+        check_caller_repo(&ok, home.path()).unwrap();
+        let odd = d.path().join("x\nevil");
+        std::fs::create_dir(&odd).unwrap();
+        git(&odd, &["init", "-q"]);
+        let e = format!("{:#}", check_caller_repo(&odd, home.path()).unwrap_err());
+        assert!(e.contains("a path with a newline in it") && e.contains("nothing was run"), "{e}");
+        let e = format!("{:#}", check_caller_repo_if_any(&odd, home.path()).unwrap_err());
+        assert!(e.contains("a path with a newline in it"), "{e}");
     }
 
     #[test]

@@ -207,7 +207,7 @@ fn git_bytes_by(
 /// `repo`.
 pub fn git_common_dir(repo: &Path) -> Result<std::path::PathBuf> {
     let out = git(repo, &["rev-parse", "--git-common-dir"], &[], None)?;
-    let p = Path::new(out.trim());
+    let p = Path::new(crate::git_guard::one_path(&out)?);
     Ok(if p.is_absolute() {
         p.to_path_buf()
     } else {

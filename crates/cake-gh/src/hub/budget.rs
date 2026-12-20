@@ -441,8 +441,15 @@ impl Limits {
                     return;
                 }
             };
-            // `--` first: a pool name can never be read as an option
-            c.args(lead).arg("--").args(&args).stdin(Stdio::null()).stdout(Stdio::null());
+            // `--` first: a pool name can never be read as an option. stdout and stderr go to
+            // /dev/null: the program's own output never reaches the hub's terminal unredacted, and
+            // the hub reports only its exit, through seal::emit
+            c.args(lead)
+                .arg("--")
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             for (name, _) in std::env::vars_os() {
                 if is_token_var(&name) {
                     c.env_remove(name);
