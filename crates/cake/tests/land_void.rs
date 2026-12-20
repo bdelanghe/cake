@@ -208,3 +208,51 @@ fn a_plan_landing_in_a_repository_whose_configuration_runs_a_program_refuses_fir
     assert!(!w.log.exists(), "a GitHub request was made before the refusal");
     assert!(merges(&w).is_empty());
 }
+
+/// F3b, every verb: each plan and signature verb that runs git in the caller's repository
+/// (`CALLER_REPO_FIRST` in main.rs, a derived plan's read through `ice` and `slice`, and `cake
+/// land` of a plan above) refuses a repository whose own configuration names a program before
+/// any git runs there. The program is an fsmonitor (which an index-reading git would start) and
+/// an ssh command; the marker it would write never appears, and the refusal names the key.
+#[test]
+fn every_plan_and_signature_verb_checks_the_repository_configuration_before_git_runs() {
+    let verbs: &[&[&str]] = &[
+        &["plan"],
+        &["verify-signed", HEAD],
+        &["apply", "--base", "main", "--when", "0"],
+        // no --plan and no plan file: the plan is derived from the repository with git
+        &["ice"],
+        &["slice"],
+    ];
+    for verb in verbs {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let git = |a: &[&str]| {
+            let o = Command::new("git")
+                .current_dir(dir)
+                .args(a)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {a:?}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q"]);
+        let marker = dir.join("ran");
+        let program = dir.join("program");
+        script(&program, &format!("#!/bin/sh\ntouch '{}'\n", marker.display()));
+        git(&["config", "core.fsmonitor", &program.to_string_lossy()]);
+        git(&["config", "core.sshCommand", &program.to_string_lossy()]);
+        let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+            .current_dir(dir)
+            .env("XDG_STATE_HOME", dir.join("xdg-state"))
+            .args(*verb)
+            .args(["--repo", "."])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).to_lowercase();
+        assert!(!o.status.success(), "{verb:?}: {err}");
+        assert!(err.contains("core.fsmonitor"), "{verb:?} did not refuse on the configuration first: {err}");
+        assert!(!marker.exists(), "{verb:?} ran a program the repository named");
+    }
+}

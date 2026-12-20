@@ -479,6 +479,9 @@ fn derived_plan_only(
     gh_repo: Option<&str>,
     only: Option<&str>,
 ) -> Result<(String, cake_core::plan::IntentReport, Vec<(String, String)>)> {
+    // every derived plan (`cake plan`, a verb with no `--plan`, `cake cut`, `cake recall`) reads
+    // `repo` with git: its own configuration is checked first (git_guard)
+    cake_core::git_guard::check_caller_repo_if_any(repo, &account_home()?)?;
     let sha = tree::rev(repo, wip)?;
     let base_sha = tree::rev(repo, base)?;
     let us = tree::units(repo, &base_sha, &sha)?;
@@ -1151,6 +1154,11 @@ fn main() {
     }
 }
 
+/// Verbs whose first git runs in the caller's repository on a plan or signature path: the
+/// repository's own configuration is checked before any of it (`git_guard::check_caller_repo_if_any`).
+/// `tests/land_void.rs` runs each against a repository whose configuration names a program.
+const CALLER_REPO_FIRST: &[&str] = &["plan", "verify-signed", "apply"];
+
 fn cake_main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `cake land`, every form: every git cake-core's tree.rs runs in this process (the plan read
@@ -1182,6 +1190,9 @@ fn cake_main() -> Result<()> {
             if std::path::Path::new(&plan).is_file() {
                 bail!("{}", plan_file_refused(&plan));
             }
+            // deriving reads the repository with git (its origin's name first): its own
+            // configuration is checked before any of that runs (git_guard)
+            cake_core::git_guard::check_caller_repo_if_any(&repo, &account_home()?)?;
             let base = arg(&args, "--base", "main");
             let (text, rep, _) =
                 derived_plan(&repo, &base, &wip, plan_repo(&args, &repo).as_deref())?;
@@ -1222,6 +1233,12 @@ fn cake_main() -> Result<()> {
     let verb = args
         .first()
         .map(|v| VERB_ALIASES.iter().find(|(a, _)| a == v).map_or(v.as_str(), |(_, to)| to));
+    // the plan and signature verbs that run git in the caller's repository check its own
+    // configuration before any git runs there (git_guard); `cake land` of a plan checks in its
+    // own arm, and every derived plan in `derived_plan_only`
+    if verb.is_some_and(|v| CALLER_REPO_FIRST.contains(&v)) {
+        cake_core::git_guard::check_caller_repo_if_any(&repo, &account_home()?)?;
+    }
     // a verb that changes what GitHub shows asks for a fresh shop snapshot when it ends
     let _ask_shop = shop_refresh::AskOnExit::for_verb(verb, &args);
     match verb {
