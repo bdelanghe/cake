@@ -18,7 +18,6 @@ use anyhow::{bail, Context, Result};
 use cake_core::queue;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const USAGE: &str = "usage: cake queue init --dir D [--cake PROGRAM] | cake queue receive check|log [--dir D] | cake queue push --to PLACE --lane L --topic T [--base main] [--seat S] [--repo R] [--apply] | cake queue list --dir D [--json]";
 
@@ -112,7 +111,7 @@ fn receive(step: &str, dir: &Path) -> Result<()> {
                 match queue::refusal(u, &queued, cake_core::trunk::ALWAYS, forward, kind) {
                     Some(why) => {
                         refused += 1;
-                        eprintln!("refused: {}: {why}", u.name);
+                        cake_core::redacted_eprintln!("refused: {}: {why}", u.name);
                     }
                     // a later ref of the same push meets this one as already queued
                     None => {
@@ -121,7 +120,7 @@ fn receive(step: &str, dir: &Path) -> Result<()> {
                             Ok(q) => taken.push(q),
                             Err(why) => {
                                 refused += 1;
-                                eprintln!("refused: {}: {why}", u.name);
+                                cake_core::redacted_eprintln!("refused: {}: {why}", u.name);
                             }
                         }
                     }
@@ -137,14 +136,14 @@ fn receive(step: &str, dir: &Path) -> Result<()> {
                         Ok(queue::Claim::Held) => {}
                         Ok(queue::Claim::Other(lane)) => {
                             refused += 1;
-                            eprintln!(
+                            cake_core::redacted_eprintln!(
                                 "refused: {}{}/{}: the topic `{}` is queued by the lane `{lane}` until it lands",
                                 queue::QUEUE, q.lane, q.topic, q.topic
                             );
                         }
                         Err(e) => {
                             refused += 1;
-                            eprintln!(
+                            cake_core::redacted_eprintln!(
                                 "refused: {}{}/{}: its claim could not be made: {e:#}",
                                 queue::QUEUE, q.lane, q.topic
                             );
@@ -156,7 +155,7 @@ fn receive(step: &str, dir: &Path) -> Result<()> {
                 // a claim this refused push made is given back; one that cannot be is said
                 for q in made {
                     if let Err(e) = queue::release(dir, q) {
-                        eprintln!("the claim on `{}` stays with `{}`: {e:#}", q.topic, q.lane);
+                        cake_core::redacted_eprintln!("the claim on `{}` stays with `{}`: {e:#}", q.topic, q.lane);
                     }
                 }
                 bail!(
@@ -192,7 +191,7 @@ fn receive(step: &str, dir: &Path) -> Result<()> {
                     });
                 if let Err(e) = logged {
                     failed += 1;
-                    eprintln!("not logged: {} at {}: {e:#}", u.name, u.new);
+                    cake_core::redacted_eprintln!("not logged: {} at {}: {e:#}", u.name, u.new);
                 }
             }
             if failed > 0 {
@@ -210,7 +209,7 @@ fn receive(step: &str, dir: &Path) -> Result<()> {
 
 /// Runs `git -C repo <args>` and hands back how it ended and what it printed.
 fn git(repo: &Path, args: &[&str]) -> Result<(Option<i32>, String, String)> {
-    let o = Command::new("git")
+    let o = cake_core::pinned_tools::git_command()?
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -357,18 +356,17 @@ fn push(args: &[String]) -> Result<()> {
         &options,
     )?);
     if !f.has("--apply") {
-        println!("would push: git {}", argv.join(" "));
-        println!("dry run. To act: add --apply");
+        cake_core::redacted_println!("would push: git {}", argv.join(" "));
+        cake_core::redacted_println!("dry run. To act: add --apply");
         return Ok(());
     }
-    let status = Command::new("git")
-        .args(&argv)
-        .status()
-        .context("start git push")?;
+    let mut child = cake_core::pinned_tools::git_command()?;
+    child.args(&argv);
+    let status = cake_core::seal::status_redacted(&mut child).context("start git push")?;
     if !status.success() {
         bail!("the queue did not take {name} at {head} ({status}); nothing was forced");
     }
-    println!("queued {lane}/{topic} at {head} (base {base})");
+    cake_core::redacted_println!("queued {lane}/{topic} at {head} (base {base})");
     Ok(())
 }
 
@@ -382,7 +380,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 None => std::env::current_exe().context("find this program")?,
             };
             queue::init(&dir, &cake)?;
-            println!("the queue at {} is ready", dir.display());
+            cake_core::redacted_println!("the queue at {} is ready", dir.display());
         }
         Some("receive") => {
             let f = flags(args, 3, &["--dir"], &[])?;
@@ -397,14 +395,14 @@ pub fn run(args: &[String]) -> Result<()> {
             queue::in_force(&dir)?;
             let rows = queue::rows(&queue::refs(&dir)?, &queue::entries(&dir)?);
             if f.has("--json") {
-                println!("{}", serde_json::to_string(&rows)?);
+                cake_core::redacted_println!("{}", serde_json::to_string(&rows)?);
             } else if rows.is_empty() {
-                println!("nothing is queued");
+                cake_core::redacted_println!("nothing is queued");
             } else {
                 for r in &rows {
                     let base = r.base.as_deref().unwrap_or("not known");
                     let why = r.why.as_deref().map_or(String::new(), |w| format!(": {w}"));
-                    println!(
+                    cake_core::redacted_println!(
                         "{} {} at {} (base {base}): {}{why}",
                         r.lane, r.topic, r.head, r.state
                     );

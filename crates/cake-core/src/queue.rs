@@ -30,7 +30,6 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Where pending heads live.
 pub const QUEUE: &str = "refs/queue/";
@@ -321,7 +320,7 @@ pub fn rows(refs: &[(String, String)], log: &[Entry]) -> Vec<Row> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let o = Command::new("git")
+    let o = crate::pinned_tools::git_command()?
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -371,7 +370,8 @@ pub fn object_type(dir: &Path, id: &str) -> Option<String> {
     if !is_id(id) {
         return None;
     }
-    let o = Command::new("git")
+    let o = crate::pinned_tools::git_command()
+        .ok()?
         .arg("-C")
         .arg(dir)
         .args(["cat-file", "-t", id])
@@ -388,12 +388,13 @@ pub fn object_type(dir: &Path, id: &str) -> Option<String> {
 pub fn fast_forward(dir: &Path, old: &str, new: &str) -> bool {
     is_id(old)
         && is_id(new)
-        && Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["merge-base", "--is-ancestor", old, new])
-            .output()
-            .is_ok_and(|o| o.status.success())
+        && crate::pinned_tools::git_command().is_ok_and(|mut git| {
+            git.arg("-C")
+                .arg(dir)
+                .args(["merge-base", "--is-ancestor", old, new])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
 }
 
 /// The two receive hooks and the step of `cake queue receive` each one runs.
