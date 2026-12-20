@@ -139,9 +139,19 @@ impl Client {
         self.send_to(req, false)
     }
 
+    /// [`Client::send`], refusing a stale hub answer whatever this client was made with: the
+    /// read a push guard stands on.
+    pub fn send_fresh(&self, req: &Request) -> Result<(u16, Value)> {
+        self.send_with(req, false, true)
+    }
+
     /// [`Client::send`]; with `on_github`, gh is asked about github.com whatever the caller's
     /// `GH_HOST` says, token or not.
     pub(crate) fn send_to(&self, req: &Request, on_github: bool) -> Result<(u16, Value)> {
+        self.send_with(req, on_github, self.require_fresh)
+    }
+
+    fn send_with(&self, req: &Request, on_github: bool, require_fresh: bool) -> Result<(u16, Value)> {
         if self.base == "gh" {
             // `CAKE_GH` (a stand-in gh) is honoured only without a token: a token goes to the gh
             // on PATH, never to whatever program an environment variable names
@@ -149,7 +159,7 @@ impl Client {
                 Some(_) => "gh".to_string(),
                 None => std::env::var("CAKE_GH").unwrap_or_else(|_| "gh".into()),
             };
-            return send_gh_on(&gh, req, self.token.as_ref(), on_github, self.require_fresh);
+            return send_gh_on(&gh, req, self.token.as_ref(), on_github, require_fresh);
         }
         if self.token.is_some() {
             bail!("{}: a token is sent to {TOKEN_HOST} only", self.base);
@@ -161,9 +171,9 @@ impl Client {
             let timeout = Some(std::time::Duration::from_secs(30));
             stream.set_read_timeout(timeout)?;
             stream.set_write_timeout(timeout)?;
-            return send_http_on(stream, "api.github.com", req, None, self.require_fresh);
+            return send_http_on(stream, "api.github.com", req, None, require_fresh);
         }
-        send_http(&self.base, req, self.require_fresh)
+        send_http(&self.base, req, require_fresh)
     }
 
     /// [`default_branch`], asked by this client.

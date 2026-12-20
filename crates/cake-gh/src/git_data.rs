@@ -290,18 +290,117 @@ pub fn ref_commit(c: &Client, repo: &str, name: &str) -> Result<Option<String>> 
     }
 }
 
-/// A commit's tree and parents, as GitHub has it.
+/// A full sha1 commit id as GitHub writes it: 40 lowercase hex digits. The objects store is keyed
+/// by this one form, so a commit has one file and no short or upper-case id names another.
+fn is_full_id(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn full_id(sha: &str) -> Result<()> {
+    if !is_full_id(sha) {
+        bail!("{sha:?} is not a full commit id (40 lowercase hex digits): nothing is looked up or read");
+    }
+    Ok(())
+}
+
+/// `(tree, parents)`, only when each is a full id.
+fn whole(sha: &str, tree: String, parents: Vec<String>) -> Result<(String, Vec<String>)> {
+    if !is_full_id(&tree) {
+        bail!("commit {sha}'s tree {tree:?} is not a full id");
+    }
+    if let Some(p) = parents.iter().find(|p| !is_full_id(p)) {
+        bail!("commit {sha}'s parent {p:?} is not a full id");
+    }
+    Ok((tree, parents))
+}
+
+/// A commit's tree and parents, as GitHub has it. A commit never changes, so the answer is kept
+/// in the objects store (kind `commit`, keyed by the full commit id, and naming that id inside)
+/// and GitHub is asked once per commit, not once per run. Not for a push guard: a guard asks
+/// GitHub itself ([`read_commit_tree`]), since a file on disk is not GitHub's word.
 pub fn commit_tree(c: &Client, repo: &str, sha: &str) -> Result<(String, Vec<String>)> {
-    let (s, v) = send(c, "GET", format!("/repos/{repo}/git/commits/{sha}"), Value::Null)?;
+    commit_tree_with(sha, || read_commit_tree(c, repo, sha))
+}
+
+/// `commit_tree` over any reader, so a test can count the reads. With no ambient store the
+/// reader is asked each time, under the same checks.
+pub fn commit_tree_with<F>(sha: &str, read: F) -> Result<(String, Vec<String>)>
+where
+    F: FnOnce() -> Result<(String, Vec<String>)>,
+{
+    match cake_core::objects::Store::ambient() {
+        Some(store) => commit_tree_in(&store, sha, read),
+        None => {
+            full_id(sha)?;
+            let (tree, parents) = read()?;
+            whole(sha, tree, parents)
+        }
+    }
+}
+
+/// `commit_tree_with` over a given store, not the ambient one. `sha` must be a full id before
+/// anything is looked up. A stored answer is taken only when it names `sha` itself; one that
+/// names another commit, or is not in this shape, is refused and never read around.
+pub fn commit_tree_in<F>(
+    store: &cake_core::objects::Store,
+    sha: &str,
+    read: F,
+) -> Result<(String, Vec<String>)>
+where
+    F: FnOnce() -> Result<(String, Vec<String>)>,
+{
+    full_id(sha)?;
+    if let Some(kept) = store.get::<Value>("commit", sha) {
+        return kept_commit(sha, &kept)
+            .map_err(|e| anyhow!("the objects store's commit {sha} is refused: {e}; nothing is taken from it"));
+    }
+    let (tree, parents) = read()?;
+    let (tree, parents) = whole(sha, tree, parents)?;
+    let _ = store.put("commit", sha, &json!({ "sha": sha, "tree": tree, "parents": parents }));
+    Ok((tree, parents))
+}
+
+/// A stored commit answer, held to the id it is filed under.
+fn kept_commit(sha: &str, kept: &Value) -> Result<(String, Vec<String>)> {
+    match kept["sha"].as_str() {
+        Some(named) if named == sha => {}
+        named => bail!("it is filed under {sha} and names {named:?}"),
+    }
+    let tree = sha_of(kept, "/tree").ok_or_else(|| anyhow!("it has no tree"))?;
+    let parents = kept["parents"]
+        .as_array()
+        .ok_or_else(|| anyhow!("it has no parents list"))?
+        .iter()
+        .map(|p| p.as_str().map(str::to_string).ok_or_else(|| anyhow!("a parent is not a string")))
+        .collect::<Result<Vec<_>>>()?;
+    whole(sha, tree, parents)
+}
+
+/// A commit's tree and parents, asked of GitHub now: never the objects store, and never a stale
+/// hub answer ([`Client::send_fresh`]). The answer must name the commit asked for.
+fn read_commit_tree(c: &Client, repo: &str, sha: &str) -> Result<(String, Vec<String>)> {
+    full_id(sha)?;
+    let (s, v) = c.send_fresh(&Request {
+        method: "GET".into(),
+        path: format!("/repos/{repo}/git/commits/{sha}"),
+        body: Value::Null,
+        slice: None,
+    })?;
     if s != 200 {
         bail!("GitHub has no commit {sha} in {repo} (GET git/commits -> {s})");
+    }
+    match v["sha"].as_str() {
+        Some(named) if named == sha => {}
+        named => bail!("GitHub answered for commit {sha} with {named:?}"),
     }
     let tree = sha_of(&v, "/tree/sha").ok_or_else(|| anyhow!("commit {sha} has no tree in GitHub's answer"))?;
     let parents = v["parents"]
         .as_array()
-        .map(|a| a.iter().filter_map(|p| sha_of(p, "/sha")).collect())
-        .unwrap_or_default();
-    Ok((tree, parents))
+        .ok_or_else(|| anyhow!("commit {sha} has no parents list in GitHub's answer"))?
+        .iter()
+        .map(|p| sha_of(p, "/sha").ok_or_else(|| anyhow!("commit {sha} has a parent with no sha in GitHub's answer")))
+        .collect::<Result<Vec<_>>>()?;
+    whole(sha, tree, parents)
 }
 
 /// The repository's GraphQL node id and default branch (`GET /repos/{repo}`).
@@ -456,7 +555,8 @@ pub fn push_commit(
     if parts.signed {
         bail!("the tip {tip} is signed (a gpgsig header): the one wip commit is unsigned; nothing was sent");
     }
-    let (lease_tree, _) = commit_tree(c, repo, lease)?;
+    // the guard's tree is GitHub's own answer now, not a file in the objects store
+    let (lease_tree, _) = read_commit_tree(c, repo, lease)?;
     if parts.tree != lease_tree {
         bail!(
             "the tip {tip}'s tree {} is not the lease {lease}'s tree {lease_tree}: a stand-push only flattens, it changes no file; nothing was sent",
@@ -476,6 +576,88 @@ pub fn push_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const T: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const P: &str = "1111111111111111111111111111111111111111";
+
+    #[test]
+    fn a_commit_is_asked_of_github_once_per_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = cake_core::objects::Store::at(dir.path());
+        let calls = Cell::new(0);
+        let read = || {
+            calls.set(calls.get() + 1);
+            Ok((T.to_string(), vec![P.to_string()]))
+        };
+        let a = commit_tree_in(&store, A, read).unwrap();
+        let b = commit_tree_in(&store, A, read).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a, (T.to_string(), vec![P.to_string()]));
+        assert_eq!(calls.get(), 1, "the second ask is a hit");
+        commit_tree_in(&store, B, read).unwrap();
+        assert_eq!(calls.get(), 2, "another sha is another read");
+        let kept: Value = store.get("commit", A).unwrap();
+        assert_eq!(kept["sha"], A, "the stored answer names its commit");
+    }
+
+    #[test]
+    fn a_commit_is_asked_by_its_full_id_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = cake_core::objects::Store::at(dir.path());
+        let calls = Cell::new(0);
+        let read = || {
+            calls.set(calls.get() + 1);
+            Ok((T.to_string(), vec![]))
+        };
+        let upper = A.to_uppercase();
+        let long = format!("{A}{}", &A[..24]);
+        for id in ["abc123", "", &A[..39], upper.as_str(), long.as_str(), "refs/heads/main", "../aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+            let e = commit_tree_in(&store, id, read).unwrap_err().to_string();
+            assert!(e.contains("not a full commit id"), "{id}: {e}");
+        }
+        assert_eq!(calls.get(), 0, "nothing was read");
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "nothing was stored");
+    }
+
+    #[test]
+    fn a_commit_is_asked_and_a_stored_answer_for_another_commit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = cake_core::objects::Store::at(dir.path());
+        let calls = Cell::new(0);
+        let read = || {
+            calls.set(calls.get() + 1);
+            Ok((T.to_string(), vec![]))
+        };
+        // B's answer filed under A, an answer that names no commit (the older tuple shape),
+        // and one whose tree is not a full id
+        for kept in [
+            json!({ "sha": B, "tree": T, "parents": [] }),
+            json!([T, []]),
+            json!({ "tree": T, "parents": [] }),
+            json!({ "sha": A, "tree": "tree1", "parents": [] }),
+            json!({ "sha": A, "tree": T, "parents": ["p1"] }),
+            json!({ "sha": A, "tree": T }),
+        ] {
+            store.put("commit", A, &kept).unwrap();
+            let e = commit_tree_in(&store, A, read).unwrap_err().to_string();
+            assert!(e.contains("is refused") && e.contains("nothing is taken from it"), "{kept}: {e}");
+        }
+        assert_eq!(calls.get(), 0, "a refused file is not read around");
+    }
+
+    #[test]
+    fn a_commit_is_asked_and_an_answer_with_a_short_id_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = cake_core::objects::Store::at(dir.path());
+        for (tree, parents) in [("tree1", vec![]), (T, vec!["p1".to_string()])] {
+            let e = commit_tree_in(&store, A, || Ok((tree.to_string(), parents.clone()))).unwrap_err().to_string();
+            assert!(e.contains("is not a full id"), "{e}");
+            assert!(store.get::<Value>("commit", A).is_none(), "nothing was stored");
+        }
+    }
 
     #[test]
     fn a_commit_object_parses_with_its_dates_at_their_own_offset() {
