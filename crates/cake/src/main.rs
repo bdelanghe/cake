@@ -916,6 +916,20 @@ fn github_client(args: &[String], url: &str, gh_repo: &str) -> Result<cake_gh::c
     acting.client()
 }
 
+/// `--github` for a verb that writes to GitHub through [`github_client`] (plan `cake land`'s merges,
+/// `cake serve pr`'s pull requests): [`cli::land_github_base`], so a release build takes `gh` alone
+/// and refuses any other base (a fakehub URL, `CAKE_GITHUB`) before anything is sent, then checks
+/// that the pinned gh's own configuration routes nowhere else
+/// ([`cake_gh::client::check_gh_config`], as `cake land --prs` does). A test build keeps the
+/// fakehub and its gh stand-in.
+fn gh_for_writes(args: &[String]) -> Result<String> {
+    let url = cli::land_github_base(args)?;
+    if !cake_core::pinned_tools::STAND_INS && url == "gh" {
+        cake_gh::client::check_gh_config(&account_home()?)?;
+    }
+    Ok(url)
+}
+
 /// One GET through `client` (gh, or a fakehub): the JSON body of a 2xx.
 fn gh_get(client: &cake_gh::client::Client, path: &str) -> Result<serde_json::Value> {
     let (st, v) = client.send(
@@ -2877,6 +2891,10 @@ fn main() -> Result<()> {
                     "usage: cake land --github-repo owner/name --github gh|http://127.0.0.1:PORT [--apply]"
                 );
             }
+            // the landing merges: a release build takes the pinned gh alone (`--github gh`), as
+            // `cake land --prs` does, and refuses a fakehub URL or CAKE_GITHUB before anything is
+            // sent; a test build keeps its fakehub
+            let url = gh_for_writes(&args)?;
             let ws = cake_gh::wants(&cut)?;
             // every GitHub request of this landing, as the declared account when there is one
             let client = github_client(&args, &url, &gh_repo)?;
@@ -4146,6 +4164,9 @@ fn main() -> Result<()> {
                     );
                 }
             }
+            // a run that sends opens and edits pull requests: a release build takes the pinned gh
+            // alone (`--github gh`), as `cake land` does; a dry run only reads
+            let url = if !dry && !url.is_empty() { gh_for_writes(&args)? } else { url };
             // every GitHub request of this run, as the declared account when there is one
             let client = if url.is_empty() {
                 None
