@@ -102,7 +102,8 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   stand [--repo R] [--wip W] [--onto REF] [--remote origin] [--fetch] [--flatten [--from local|remote]] [--resolve SIDE_REF] [--apply]   move the wip onto its stand (REF, default the plan's base at the remote): the remote and local tips, ahead/behind, and a patch-id proof that every local-only commit is on the remote (a patch-equal, b same subject and paths, c UNMATCHED), uncommitted changes, other unpushed local work, and the rebase predicted in a temporary worktree (commits already on the stand drop; conflicts named); exit nonzero unless proven and clean. --apply refuses on UNMATCHED or uncommitted work or a predicted conflict, else keeps the old tip on backup/wip-<UTC>, rebases (a series, not a squash), checks the tree equals the three-way merge of old wip and stand, and prints the push (--force-with-lease) and cake sync/ice it did NOT do; never pushes (that is stand --push, below), never deletes. --flatten: the new wip is the stand plus ONE commit whose tree is the three-way merge of the wip and the stand (no history replay; a conflict goes to the wip's one side ref stand/<wip> with a decision list, the wip untouched, exit nonzero; diverged local and remote wips are merged first); --resolve SIDE_REF needs a Cake-Resolved: <path> = wip|stand|merged|deleted line per conflicted file on a commit on top of the one cake wrote, verifies each against the tree, and moves the wip. Without --json read `refusals` and `side_ref`; exit 1 means something needs a human
   stand [--merge|--rebase] [--repo R] [--wip B] [--onto REF] [--apply]   a branch that is not wip/* (a pull request's) is stood by a merge, not a rebase, so its signed commits stay as they are: one merge commit of the stand into it, the merge GitHub will see (no .gitattributes merge driver); a conflicted file both sides declare merge=union keeps both sides' records (the stand's, then the branch's additions), any other conflict is refused, and so is a local branch behind its remote copy; --apply moves only the local branch (a fast-forward), sends nothing. --merge or --rebase picks either way on any branch
   stand --push --github-repo o/r [--repo R] [--wip W] [--remote origin] [--github gh] [--apply]   push the stood wip (W, default the checked-out branch; wip/*, or a stood pull request's branch as below): reads origin again (git ls-remote) and refuses, sending nothing, unless it still holds the commit the clone last fetched, that commit is kept on a backup/wip-* branch (stand --apply makes it), and no push policy rule requires a signature for the repository (the compiled policy/push.toml; a rule matches an owner or owner/repo, the most specific wins, and it is checked against --github-repo, the push URL and the name GitHub answers; empathic requires Bobby's; a policy cake cannot read refuses every push); then one push with --force-with-lease on that full commit id, never to a trunk (GitHub's default branch, read now), and origin read back. A remote with no such wip is refused (the first push is yours). A dry run unless --apply; deletes nothing. A branch that is not wip/* (a pull request's, stood by stand --merge) is pushed the same way only as a fast-forward of origin's commit, so no backup is needed; anything else is refused, and where the push policy requires a signature the refusal prints the line the rule's signer signs for it (cake stand <owner/repo> <branch> <old> <new>, carried out by signed-serve)
-  pr open --github-repo o/r --head B --title T --body-file F [--base main] [--repo R] [--remote origin] [--github gh] [--apply]   push one plain local branch B (no wip, no trunk) and open a READY pull request from it into --base, with no reviewers or assignees: for a change that is no wip's slice (a lock bump). The push is leased (on no branch, or as a fast-forward of origin's), never to a trunk, never where the push policy requires a signature (by default Empathic); a pull request already open from B is said and nothing is sent. A dry run unless --apply: it prints the push and the pull request, then the --apply line
+  pr open --github-repo o/r --head B --title T --body-file F [--base main] [--repo R] [--remote origin] [--github gh] [--apply]   push one plain local branch B (no wip, no trunk) and open a READY pull request from it into --base, with no reviewers or assignees: for a change that is no wip's slice (a lock bump). The push is plain, no force and no lease (a new branch, or a fast-forward of origin's, from a sealed scratch repository, read back after), never to a trunk, never where the push policy requires a signature (by default Empathic); a pull request already open from B is said and nothing is sent. A dry run unless --apply: it prints the push and the pull request, then the --apply line
+  pr push <branch> --github-repo o/r [--base main] [--repo R] [--remote origin] [--github gh] [--apply]   pr open's push alone, and no pull request: the same checks, the same plain push (no force, no lease; a new branch or a fast-forward of origin's, never a trunk or a wip) and the same read-back. A dry run unless --apply: it prints the git arguments, then the --apply line
   stand --all --targets T [--github gh] [--apply] [--json]   stand every wip of the targets file, each on its own: fetch origin in its clone; skip it, saying so, when origin's wip already has its stand (origin/<the plan's trunk>, else origin's default branch) and is one commit on it; else stand --flatten onto it (a wip of more than one commit is flattened even when the stand has not moved) (same proof, tree check and backups); a refusal, predicted conflict (no side ref written), failed tree check or uncommitted change leaves that wip exactly as it was; after a stand, cake sync --apply (with a cake.lock) and cake ice on its plan files, and a failed re-ice puts the plan files and the wip back; then stand --push's steps, leased on the commit just fetched; an Empathic repository is stood and re-iced in the clone and never pushed (the push waits for the owner's signed order). One line per wip; exit 1 when any wip was left untouched, its re-ice failed or its push was refused. A dry run unless --apply
   pr-slice --wip COMMIT --pr-base REF --head REF [--plan PATH] [--base REF]   is a pull request exactly one planned slice, with its intent recorded? the plan (PATH, default cake/live/pr.toml) and the records are read from the pinned wip commit, never from the pull request: an extra or missing hunk, a need of a later slice, no intent record or a wrong one fails; reads only
   recall [--github-repo o/r] [--author LOGIN] [--wip-branch wip/OWNER] [--plan FILE] [--lock FILE] [--github unix:PATH] [--apply --out FILE]   report the author's open PRs as backed (slice or wip), stale, or unbacked. Uses the current cut and exact served head commits. Dry by default. --apply writes an unsigned order for the stale and unbacked PRs, with their exact heads and comments. It never sends the order, closes a PR, or deletes a branch.
@@ -1162,6 +1163,11 @@ const CALLER_REPO_FIRST: &[&str] = &["plan", "verify-signed", "apply"];
 
 fn cake_main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // every verb but the box, whose words go on to another program: a flag is never read from
+    // another flag's value, so `--title --apply` is no `--apply` (cli::no_flag_as_value)
+    if !matches!(args.first().map(String::as_str), Some("box" | "__box-worker")) {
+        cli::no_flag_as_value(&args)?;
+    }
     // `cake land`, every form: every git cake-core's tree.rs runs in this process (the plan read
     // or derived, the restack) is the pinned git, sealed (pinned_tools)
     if args.first().map(String::as_str) == Some("land") {
@@ -2170,7 +2176,25 @@ fn cake_main() -> Result<()> {
                 arg(&args, "--remote", "origin"),
                 github_base(&args),
             );
-            let apply = args.iter().any(|a| a == "--apply");
+            // the strict read (cli::flags): every word is one of these flags in its place, none
+            // twice, and `--apply` counts only as a word of its own
+            let apply = cli::flags(
+                &args,
+                2,
+                &[
+                    "--github-repo",
+                    "--head",
+                    "--base",
+                    "--title",
+                    "--body-file",
+                    "--repo",
+                    "--remote",
+                    "--github",
+                ],
+                &["--apply"],
+                "usage: cake pr open --github-repo o/r --head B --title T --body-file F [--base main] [--repo R] [--remote origin] [--github gh] [--apply]",
+            )?
+            .has("--apply");
             let out = pr_open::run(&pr_open::Opts {
                 repo: std::path::Path::new(&repo),
                 remote: &remote,
@@ -2185,7 +2209,10 @@ fn cake_main() -> Result<()> {
             })?;
             let pushed = if apply { "pushed" } else { "would push" };
             match &out.push {
-                Some(a) => cake_core::redacted_println!("{pushed}: git -C {repo} {}", a.join(" ")),
+                Some(a) => cake_core::redacted_println!(
+                    "{pushed}: git {} (from a sealed scratch repository holding only {head}'s commit)",
+                    a.join(" ")
+                ),
                 None => cake_core::redacted_println!("nothing to push: {remote} already holds {head}"),
             }
             match &out.opened {
@@ -2195,18 +2222,78 @@ fn cake_main() -> Result<()> {
                         "would open (ready, no reviewers or assignees): POST /repos/{gh_repo}/pulls {}",
                         out.pr
                     );
-                    let quoted: Vec<String> = args
-                        .iter()
-                        .map(|a| {
-                            if a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@".contains(c)) {
-                                a.clone()
-                            } else {
-                                format!("'{}'", a.replace('\'', "'\\''"))
-                            }
-                        })
-                        .collect();
-                    cake_core::redacted_println!("dry run. To act: cake {} --apply", quoted.join(" "));
+                    cake_core::redacted_println!("dry run. To act: {}", pr_open::to_act(&args));
                 }
+            }
+        }
+        Some("pr") if args.get(1).map(String::as_str) == Some(cake_core::trunk::PUSH_VERB) => {
+            for f in ["--github-repo", "--base", "--repo", "--remote", "--github"] {
+                valued(&args, f)?;
+            }
+            let gh_repo = arg(&args, "--github-repo", "");
+            // one branch, right after the verb, and only the flags above and --apply: a word
+            // anywhere else (a `--force`, a second refspec) is refused, never ignored
+            let head = args.get(2).cloned().unwrap_or_default();
+            let mut i = 3;
+            while let Some(a) = args.get(i).map(String::as_str) {
+                match a {
+                    "--github-repo" | "--base" | "--repo" | "--remote" | "--github" => i += 2,
+                    "--apply" => i += 1,
+                    _ => bail!(
+                        "pr {}: unknown argument `{a}`; nothing was sent",
+                        cake_core::trunk::PUSH_VERB
+                    ),
+                }
+            }
+            if gh_repo.is_empty() || head.is_empty() {
+                bail!(
+                    "usage: cake pr {} <branch> --github-repo o/r [--base main] [--repo R] [--remote origin] [--github gh] [--apply]",
+                    cake_core::trunk::PUSH_VERB
+                );
+            }
+            let (repo, base, remote, github) = (
+                arg(&args, "--repo", "."),
+                arg(&args, "--base", "main"),
+                arg(&args, "--remote", "origin"),
+                github_base(&args),
+            );
+            // the strict read (cli::flags), after the branch: no flag twice, no value that is a
+            // flag, and `--apply` counts only as a word of its own
+            let apply = cli::flags(
+                &args,
+                3,
+                &["--github-repo", "--base", "--repo", "--remote", "--github"],
+                &["--apply"],
+                &format!(
+                    "usage: cake pr {} <branch> --github-repo o/r [--base main] [--repo R] [--remote origin] [--github gh] [--apply]",
+                    cake_core::trunk::PUSH_VERB
+                ),
+            )?
+            .has("--apply");
+            let out = pr_open::push(pr_open::PushOpts {
+                repo: std::path::Path::new(&repo),
+                remote: &remote,
+                github_repo: &gh_repo,
+                github: &github,
+                head: &head,
+                base: &base,
+                apply,
+                push_policy: None,
+            })?;
+            let pushed = if apply { "pushed" } else { "would push" };
+            match &out.push {
+                Some(a) => cake_core::redacted_println!(
+                    "{pushed}: git {} (from a sealed scratch repository holding only {})",
+                    a.join(" "),
+                    out.commit
+                ),
+                None => cake_core::redacted_println!(
+                    "nothing to push: {remote} already holds {} on {head}",
+                    out.commit
+                ),
+            }
+            if !apply && out.push.is_some() {
+                cake_core::redacted_println!("dry run. To act: {}", pr_open::to_act(&args));
             }
         }
         Some("prove") => {

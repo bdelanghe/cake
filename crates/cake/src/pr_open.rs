@@ -1,4 +1,5 @@
-//! `cake pr open`: push one plain local branch and open a ready pull request from it.
+//! `cake pr open`: push one plain local branch and open a ready pull request from it. `cake pr
+//! push`: the same push, and no pull request.
 //!
 //! For a change that is no wip's slice (a lock bump, a pin): `cake serve pr` needs a wip and its
 //! plan, and `cake stand --push` pushes only a wip or a stood pull request's branch, so such a
@@ -8,20 +9,28 @@
 //! - Never a wip (`wip/*`): a wip is served as slices (`cake serve pr`).
 //! - Never where the push policy requires a signature (policy/push.toml: by default Empathic),
 //!   checked against `--github-repo`, the remote's URL and the name GitHub answers.
-//! - The remote has one URL, and a URL on GitHub names `--github-repo`.
-//! - The push is leased: on "no branch" when origin has none, else on origin's commit, and only
-//!   as a fast-forward of it. Origin already at the local commit is "nothing to push".
-//! - No second pull request: one already open from the head is said, and nothing is sent.
-//! - The pull request is ready (no `draft` field), with no reviewers and no assignees.
-//! - A dry run unless `apply`: it reads, checks everything above, and says the push and the pull
-//!   request it would make.
+//! - The remote has one URL, and a URL on GitHub names `--github-repo`; a URL off GitHub is the
+//!   one the push goes to, or nothing is sent.
+//! - The push is plain: no force and no lease in any form ([`cake_core::trunk::plain_push_args`]).
+//!   It goes only where origin has no branch, or as a fast-forward of origin's, checked before
+//!   anything is sent. Origin already at the local commit is "nothing to push".
+//! - The push runs from a sealed scratch repository holding the one commit
+//!   ([`cake_core::seal`]), to the URL built from `--github-repo`, and is read back: origin must
+//!   hold the commit after it, or nothing more happens.
+//! - `pr open` only: no second pull request (one already open from the head is said, and nothing
+//!   is sent), and the pull request is ready (no `draft` field), with no reviewers and no
+//!   assignees.
+//! - A dry run unless `apply`: it reads, checks everything above, and says the push (and, for
+//!   `pr open`, the pull request) it would make.
 
 use std::path::Path;
+use std::process::Stdio;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::push_policy::Policy;
+use crate::remote_refs::RemoteRefs;
 use crate::wip_push::{github_name, one_url};
 
 pub struct Opts<'a> {
@@ -39,6 +48,36 @@ pub struct Opts<'a> {
     pub push_policy: Option<&'a str>,
 }
 
+/// What `cake pr push` takes: the part of [`Opts`] the push uses.
+#[derive(Clone, Copy)]
+pub struct PushOpts<'a> {
+    pub repo: &'a Path,
+    pub remote: &'a str,
+    pub github_repo: &'a str,
+    /// `gh`, or a loopback fakehub
+    pub github: &'a str,
+    pub head: &'a str,
+    pub base: &'a str,
+    pub apply: bool,
+    /// the push policy's text; `None` is the compiled policy/push.toml (tests pass their own)
+    pub push_policy: Option<&'a str>,
+}
+
+impl<'a> Opts<'a> {
+    fn push_opts(&self) -> PushOpts<'a> {
+        PushOpts {
+            repo: self.repo,
+            remote: self.remote,
+            github_repo: self.github_repo,
+            github: self.github,
+            head: self.head,
+            base: self.base,
+            apply: self.apply,
+            push_policy: self.push_policy,
+        }
+    }
+}
+
 /// What `run` did or would do.
 #[derive(Debug)]
 pub struct Outcome {
@@ -48,6 +87,16 @@ pub struct Outcome {
     pub pr: Value,
     /// the pull request opened (`apply`): its number and URL
     pub opened: Option<(u64, String)>,
+}
+
+/// What [`push`] did or would do.
+#[derive(Debug)]
+pub struct Pushed {
+    /// git's arguments for the push, run in the sealed scratch repository; `None`: origin already
+    /// holds the head's commit
+    pub push: Option<Vec<String>>,
+    /// the head's full commit id
+    pub commit: String,
 }
 
 fn git(repo: &Path, a: &[&str]) -> Result<String> {
@@ -83,33 +132,67 @@ fn send(github: &str, method: &str, path: String, body: Value) -> Result<(u16, V
     )
 }
 
-pub fn run(o: &Opts) -> Result<Outcome> {
+/// The push, ready to run: the sealed commit, the URL and git's arguments.
+struct Plain {
+    sealed: cake_core::seal::SealedRepo,
+    target: String,
+    args: Vec<String>,
+}
+
+/// The push half, checked: everything is read and refused or allowed, nothing is sent.
+struct Checked<'a> {
+    what: &'static str,
+    o: PushOpts<'a>,
+    /// `--github-repo`, as `cake_sign::repo_name` reads it
+    gr: String,
+    /// the head's full commit id
+    local: String,
+    /// `None`: origin already holds `local`
+    plain: Option<Plain>,
+}
+
+/// The push half's checks, in order: the branch is a branch and no trunk of every repository, no
+/// wip, the push policy, one URL, the GitHub name, the trunk, the base, the local commit, and
+/// origin's branch (none, the commit, or an ancestor of it). When a push is needed, the commit
+/// is adopted into a sealed scratch repository and the plain push's arguments are built.
+fn check<'a>(what: &'static str, o: PushOpts<'a>) -> Result<Checked<'a>> {
     let gr = cake_sign::repo_name(o.github_repo)?;
-    if o.title.trim().is_empty() {
-        bail!("pr open needs a --title; nothing was sent");
-    }
+    // a refspec, an option or main, master or trunk is refused before anything is read
+    cake_core::trunk::refuse::<&str>(what, o.head, &[])?;
     if o.head.starts_with("wip/") {
         bail!(
-            "pr open: `{}` is a wip, and a wip is served as slices (cake serve pr); nothing was sent",
+            "{what}: `{}` is a wip, and a wip is served as slices (cake serve pr); nothing was sent",
             o.head
         );
     }
     let policy = Policy::load(o.push_policy)?;
     let url = one_url(o.repo, o.remote)?;
     let named = github_name(&url);
+    // a remote that names another repository than --github-repo is said as that mismatch, not as
+    // the other repository's push policy (`--github-repo a/b` run in a clone of c/d). The policy
+    // of --github-repo itself is still read first.
+    if policy.required_for(&gr).is_none()
+        && let Some(n) = named.as_deref()
+        && n != gr.to_ascii_lowercase()
+    {
+        bail!(
+            "{} pushes to {n} on GitHub, not to --github-repo {gr}; nothing was sent",
+            o.remote
+        );
+    }
     if let Some(r) = policy
         .required_for(&gr)
         .or_else(|| named.as_deref().and_then(|n| policy.required_for(n)))
         .or_else(|| policy.required_in_url(&url))
     {
         bail!(
-            "{gr} matches {}: nothing there is pushed without a signature from {}, and cake pr open has none; nothing was sent",
+            "{gr} matches {}: nothing there is pushed without a signature from {}, and cake {what} has none; nothing was sent",
             r.describe(),
             r.who()
         );
     }
     match named {
-        Some(n) if n != gr.to_ascii_lowercase() => bail!(
+        Some(ref n) if *n != gr.to_ascii_lowercase() => bail!(
             "{} pushes to {n} on GitHub, not to --github-repo {gr}; nothing was sent",
             o.remote
         ),
@@ -119,11 +202,20 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         ),
         _ => {}
     }
+    // the push goes to the URL built from --github-repo, never to the remote's: a remote off
+    // GitHub is read below, so it must be that same place
+    let target = cake_core::seal::remote_url(&gr)?;
+    if named.is_none() && url != target {
+        bail!(
+            "{what}: {}'s URL {url:?} is not GitHub's {gr}, where the push would go; nothing was sent",
+            o.remote
+        );
+    }
     let r = cake_gh::client::repository(o.github, &gr)?;
     let full = r.full_name.map(|n| n.to_ascii_lowercase()).unwrap_or_default();
     if full != gr.to_ascii_lowercase() {
         bail!(
-            "GitHub answers {gr} with {full:?}: renamed, transferred or unread, so the pull request would open somewhere --github-repo does not name; nothing was sent"
+            "GitHub answers {gr} with {full:?}: renamed, transferred or unread, so the push would go somewhere --github-repo does not name; nothing was sent"
         );
     }
     if let Some(rule) = policy.required_for(&full) {
@@ -132,9 +224,13 @@ pub fn run(o: &Opts) -> Result<Outcome> {
             rule.describe()
         );
     }
+    // an answer that names no default branch cannot say which branch is the trunk
+    if r.default_branch.trim().is_empty() {
+        bail!("GitHub answers {gr} with no default branch, so its trunk is not known; nothing was sent");
+    }
     let trunks = cake_core::trunk::trunks(o.repo, o.remote, o.base, &r.default_branch)?;
-    cake_core::trunk::refuse("pr open", o.head, &trunks)?;
-    let refs = crate::remote_refs::RemoteRefs::new(o.remote, o.github, |args| git_remote(o.repo, args));
+    cake_core::trunk::refuse(what, o.head, &trunks)?;
+    let refs = RemoteRefs::new(o.remote, o.github, |args| git_remote(o.repo, args));
     if refs.branch(o.base)?.is_none() {
         bail!("{} has no branch {}; nothing was sent", o.remote, o.base);
     }
@@ -142,39 +238,128 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         o.repo,
         &["rev-parse", "--verify", &format!("refs/heads/{}^{{commit}}", o.head)],
     )
-    .map_err(|_| anyhow::anyhow!("pr open: no local branch {}; nothing was sent", o.head))?;
-    let lease = refs.branch(o.head)?;
-    let push = match lease.as_deref() {
-        Some(there) if there == local => None,
-        lease => {
-            if let Some(there) = lease {
+    .map_err(|_| anyhow::anyhow!("{what}: no local branch {}; nothing was sent", o.head))?;
+    let there = refs.branch(o.head)?;
+    let plain = match there.as_deref() {
+        Some(t) if t == local => None,
+        there => {
+            if let Some(t) = there {
                 let ff = cake_core::seal::status_redacted(
                     cake_core::pinned_tools::account_git()?
                         .arg("-C")
                         .arg(o.repo)
-                        .args(["merge-base", "--is-ancestor", there, &local]),
+                        .args(["merge-base", "--is-ancestor", t, &local]),
                 )?;
                 if !ff.success() {
                     bail!(
-                        "{}'s {} is at {there}, and the local {} is not a fast-forward of it (fetch it and build on it); nothing was sent",
+                        "{}'s {} is at {t}, and the local {} is not a fast-forward of it (fetch it and build on it); nothing was sent",
                         o.remote,
                         o.head,
                         o.head
                     );
                 }
             }
-            Some(cake_core::trunk::named_push_args(
-                "pr open",
-                &cake_core::trunk::Push {
-                    remote: o.remote,
-                    branch: o.head,
-                    lease: lease.unwrap_or(""),
-                    source: &local,
-                },
-                &trunks,
-            )?)
+            // the commit goes into a fresh scratch repository by its full id, and is pushed from
+            // there: nothing in the clone's configuration or refs can send, or stand in for,
+            // another commit or another place (as `land_prs::restack_push_to`)
+            // the scratch repository's git runs in the scratch directory, so the clone is named
+            // by its whole path: `.` there would be the scratch repository itself
+            let from = o
+                .repo
+                .canonicalize()
+                .with_context(|| format!("{what}: find {}", o.repo.display()))?;
+            let sealed =
+                cake_core::seal::Scratch::new(&crate::cli::account_home()?)?.adopt(&from, &local)?;
+            let args =
+                cake_core::trunk::plain_push_args(what, &sealed, &target, o.head, &trunks)?;
+            Some(Plain {
+                sealed,
+                target,
+                args,
+            })
         }
     };
+    Ok(Checked {
+        what,
+        o,
+        gr,
+        local,
+        plain,
+    })
+}
+
+impl Checked<'_> {
+    /// The push half's send: only with `apply`, the push and its read-back. Without `apply`, or
+    /// with nothing to push, nothing is sent.
+    fn send(self) -> Result<Pushed> {
+        let Checked {
+            what,
+            o,
+            local,
+            plain,
+            ..
+        } = self;
+        let Some(p) = plain else {
+            return Ok(Pushed {
+                push: None,
+                commit: local,
+            });
+        };
+        if !o.apply {
+            return Ok(Pushed {
+                push: Some(p.args),
+                commit: local,
+            });
+        }
+        let out = p
+            .sealed
+            .transport()?
+            .args(&p.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "{what}: git could not send {local} to {}; no pull request was opened ({})",
+                o.head,
+                cake_core::seal::redact(String::from_utf8_lossy(&out.stderr).trim())
+            );
+        }
+        let refs = RemoteRefs::new(o.remote, o.github, |args| git_remote(o.repo, args));
+        let got = refs.branch(o.head)?;
+        if got.as_deref() != Some(local.as_str()) {
+            bail!(
+                "{what}: {} holds {} on {} after the push, not {local}; no pull request was opened",
+                o.remote,
+                got.as_deref().unwrap_or("no branch"),
+                o.head
+            );
+        }
+        p.sealed.confirm(&p.target, o.head).with_context(|| {
+            format!("{what}: the push's URL does not hold {local} on {} after the push; no pull request was opened", o.head)
+        })?;
+        Ok(Pushed {
+            push: Some(p.args),
+            commit: local,
+        })
+    }
+}
+
+/// `cake pr push`: the push half alone. Dry unless `apply`.
+pub fn push(o: PushOpts) -> Result<Pushed> {
+    check("pr push", o)?.send()
+}
+
+/// `cake pr open`: the push half's checks, the open half's checks (the title, no pull request
+/// open from the head), then, with `apply`, the push and its read-back, then the pull request.
+/// Nothing is sent until every check has passed.
+pub fn run(o: &Opts) -> Result<Outcome> {
+    if o.title.trim().is_empty() {
+        bail!("pr open needs a --title; nothing was sent");
+    }
+    let checked = check("pr open", o.push_opts())?;
+    let gr = checked.gr.clone();
     let owner = gr.split('/').next().unwrap_or_default();
     let (st, open) = send(
         o.github,
@@ -182,10 +367,17 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         format!("/repos/{gr}/pulls?state=open&head={owner}:{}", o.head),
         Value::Null,
     )?;
-    if st >= 300 {
+    // fail closed: only a 200 that is a list says which pull requests are open. Any other status,
+    // and a 200 with anything but a list, is not "none open": nothing is pushed on it
+    if st != 200 {
         bail!("reading {gr}'s open pull requests answered {st}: {open}; nothing was sent");
     }
-    if let Some(p) = open.as_array().and_then(|a| a.first()) {
+    let Some(list) = open.as_array() else {
+        bail!(
+            "reading {gr}'s open pull requests answered {st} with no list: {open}; nothing was sent"
+        );
+    };
+    if let Some(p) = list.first() {
         bail!(
             "a pull request is already open from {}: #{} {}; nothing was sent",
             o.head,
@@ -195,40 +387,55 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     }
     // ready: no `draft` field (cake-gh lib.rs, "every PR opens ready"); no reviewers or assignees
     let pr = json!({"head": o.head, "base": o.base, "title": o.title, "body": o.body});
+    let pushed = checked.send()?;
     if !o.apply {
         return Ok(Outcome {
-            push,
+            push: pushed.push,
             pr,
             opened: None,
         });
     }
-    if let Some(a) = &push {
-        let args: Vec<&str> = a.iter().map(String::as_str).collect();
-        git_remote(o.repo, &args)?;
-        if refs.branch(o.head)?.as_deref() != Some(local.as_str()) {
-            bail!(
-                "{} does not hold {local} on {} after the push; no pull request was opened",
-                o.remote,
-                o.head
-            );
-        }
-    }
     let (st, made) = send(o.github, "POST", format!("/repos/{gr}/pulls"), pr.clone())?;
-    if st >= 300 {
-        bail!("opening the pull request answered {st}: {made}");
+    // only a 201 that names the pull request is one opened: nothing else is said as "opened"
+    if st != 201 {
+        bail!(
+            "opening the pull request answered {st}: {made}; the branch was pushed, and no pull request is known to be open"
+        );
     }
-    let n = made["number"].as_u64().unwrap_or(0);
-    let link = made["html_url"].as_str().unwrap_or("").to_string();
+    let (Some(n), Some(link)) = (
+        made["number"].as_u64().filter(|n| *n > 0),
+        made["html_url"].as_str().filter(|l| !l.is_empty()).map(str::to_string),
+    ) else {
+        bail!(
+            "opening the pull request answered {st} with no number or link: {made}; the branch was pushed, and a pull request may be open"
+        );
+    };
     Ok(Outcome {
-        push,
+        push: pushed.push,
         pr,
         opened: Some((n, link)),
     })
 }
 
+/// The line that runs `args` (cake's own, after `cake`) again with `--apply`, each word quoted
+/// for a shell where it needs it.
+pub fn to_act(args: &[String]) -> String {
+    let quoted: Vec<String> = args
+        .iter()
+        .map(|a| {
+            if a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@".contains(c)) {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect();
+    format!("cake {} --apply", quoted.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Opts, run};
+    use super::{Opts, PushOpts, push, run};
     use crate::remote_refs::tests::{Fixture, REPO};
 
     #[test]
@@ -254,5 +461,29 @@ mod tests {
         .unwrap();
         assert!(out.push.is_none());
         assert_eq!(out.pr["head"], head);
+    }
+
+    #[test]
+    fn pr_push_reads_base_and_head_with_rest() {
+        let test = Fixture::new(|fake, sha| {
+            fake.set_ref(REPO, "refs/heads/main", sha);
+            fake.set_ref(REPO, "refs/heads/topic/child", sha);
+        });
+        let head = "topic/child";
+        test.git(&["branch", head]);
+        let out = push(PushOpts {
+            repo: test.path(),
+            remote: "origin",
+            github_repo: REPO,
+            github: &test.github,
+            head,
+            base: "main",
+            apply: true,
+            push_policy: None,
+        })
+        .unwrap();
+        // origin already holds the commit: nothing is pushed, even with apply
+        assert!(out.push.is_none());
+        assert_eq!(out.commit, test.sha);
     }
 }
