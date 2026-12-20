@@ -1450,6 +1450,47 @@ impl Git {
         self.ok(&["rev-parse", "--verify", "-q", &format!("{commit}^{{tree}}")])
     }
 
+    /// The best common ancestor of `a` and `b`.
+    fn merge_base(&self, a: &str, b: &str) -> Result<String> {
+        self.ok(&["merge-base", a, b])
+    }
+
+    /// Does merge commit `m` carry `head`, as `m`'s own rehashed bytes say (`signed_by::parts`,
+    /// not git's or GitHub's report)? It does when it is `head`, when `head` is one of its parents
+    /// (a merge commit), or when it has one parent `p` and its tree is `head` merged onto `p`
+    /// against their merge base (a squash, onto wherever the trunk was). Both are in the clone.
+    fn carries(&self, m: &str, head: &str) -> Result<bool> {
+        if m == head {
+            return Ok(true);
+        }
+        let parts = signed_by::parts(&self.0, m)?;
+        if parts.parents.iter().any(|p| p == head) {
+            return Ok(true);
+        }
+        let [p] = parts.parents.as_slice() else {
+            return Ok(false);
+        };
+        let base = self.merge_base(p, head)?;
+        Ok(matches!(self.merge_tree(&base, p, head)?, Merged::Clean(t) if t == parts.tree))
+    }
+
+    /// Merge commit `m` is on the trunk (`tip` has it) and carries `head` ([`Self::carries`]),
+    /// both fetched by id; `Err` says why not.
+    fn landed_as(&self, m: &str, head: &str, tip: &str, trunk: &str) -> Result<()> {
+        if !trunk::is_commit_id(m) {
+            bail!("GitHub names no merge commit for it");
+        }
+        self.fetch_commit(m)?;
+        self.fetch_commit(head)?;
+        if !self.is_ancestor(m, tip)? {
+            bail!("{} is not on {trunk}", short(m));
+        }
+        if !self.carries(m, head)? {
+            bail!("{} does not hold {}'s change", short(m), short(head));
+        }
+        Ok(())
+    }
+
     /// The tree of `theirs` merged into `ours` against `base`, or the files in conflict.
     fn merge_tree(&self, base: &str, ours: &str, theirs: &str) -> Result<Merged> {
         let o = self.raw(&[
@@ -1787,7 +1828,28 @@ impl Land {
                 short(&view.head)
             )));
         }
+        // the signed head is not enough: the commit the pull request became must be on the trunk
+        // and hold that head's change, by its own bytes
+        let m = self.merge_commit_of(o.number, view);
+        let tip = self.git.fetch_trunk(&self.trunk)?;
+        if let Err(e) = self.git.landed_as(&m, &view.head, &tip, &self.trunk) {
+            return Err(stopped(format!(
+                "cannot establish that {} carries {}; not counted as landed ({e:#})",
+                if m.is_empty() { "its merge commit".to_string() } else { short(&m) },
+                short(&view.head)
+            )));
+        }
         Ok(())
+    }
+
+    /// The commit pull request `n` became on the trunk: GitHub's `merge_commit_sha`, else what
+    /// this run's merge answered. Empty when neither names one.
+    fn merge_commit_of(&self, n: u64, view: &View) -> String {
+        if trunk::is_commit_id(&view.merge_commit) {
+            view.merge_commit.clone()
+        } else {
+            self.merged_as.get(&n).cloned().unwrap_or_default()
+        }
     }
 
     /// After the merge: GitHub's pull request must read back merged at exactly the signed head,
@@ -1879,11 +1941,7 @@ impl Land {
     /// that cannot be read to check, has not landed, so a child is never stacked on it.
     fn landed_on_trunk(&self, m: u64, onto: &str) -> Result<bool> {
         let v = self.hub.view(m)?;
-        let became = if trunk::is_commit_id(&v.merge_commit) {
-            v.merge_commit.clone()
-        } else {
-            self.merged_as.get(&m).cloned().unwrap_or_default()
-        };
+        let became = self.merge_commit_of(m, &v);
         if !(v.merged
             && v.base == self.trunk
             && trunk::is_commit_id(&became)
@@ -1892,8 +1950,11 @@ impl Land {
         {
             return Ok(false);
         }
+        // and the commit it became carries the head that verified: a merge commit that holds
+        // another change has not landed this one (any error reading it counts as not landed)
         Ok(self.git.fetch_commit(&v.head).is_ok()
-            && self.verifier.verify(&self.git.0, &v.head).is_ok())
+            && self.verifier.verify(&self.git.0, &v.head).is_ok()
+            && self.git.landed_as(&became, &v.head, onto, &self.trunk).is_ok())
     }
 
     /// A pull request whose base is not the trunk may be landed only as the child of a pull
